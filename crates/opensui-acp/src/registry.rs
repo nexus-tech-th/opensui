@@ -139,24 +139,34 @@ impl ProviderAdapter for AcpRegistryAdapter {
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
-        let launch = match self.manager.installed_launch(&self.agent_id) {
-            Ok(launch) => {
-                // `install_or_update_agent` is still consulted so a newly synced
-                // catalog version replaces an older installed launch on demand.
-                self.manager
-                    .install_or_update_agent(&self.agent_id)
-                    .await
-                    .unwrap_or(launch)
+        let installed = self.manager.installed_launch(&self.agent_id).ok();
+        let installed_valid = installed
+            .as_ref()
+            .map(|launch| crate::acp_registry::verify_launch_integrity(launch).is_ok())
+            .unwrap_or(false);
+        let launch = match self.manager.install_or_update_agent(&self.agent_id).await {
+            Ok(launch) => launch,
+            Err(err) => {
+                if installed_valid {
+                    installed.expect("checked above")
+                } else {
+                    return Err(ProviderError::ExecutionFailed {
+                        provider: self.provider_id.into(),
+                        message: format!(
+                            "failed to install/update ACP registry agent or existing install failed integrity validation: {err}"
+                        ),
+                    });
+                }
             }
-            Err(_) => self
-                .manager
-                .install_or_update_agent(&self.agent_id)
-                .await
-                .map_err(|err| ProviderError::ExecutionFailed {
-                    provider: self.provider_id.into(),
-                    message: format!("failed to install/update ACP registry agent: {err}"),
-                })?,
         };
+        crate::acp_registry::verify_launch_integrity(&launch).map_err(|reason| {
+            ProviderError::ExecutionFailed {
+                provider: self.provider_id.into(),
+                message: format!(
+                    "ACP registry binary failed integrity validation and will not execute: {reason}"
+                ),
+            }
+        })?;
         let spec = launch.command_spec();
         AcpProtocolClient::new()
             .execute_turn(&spec, req)

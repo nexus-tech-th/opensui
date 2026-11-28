@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, OsStr, OsString};
-use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use opensui_worktree::SharedToolchainCachePool;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::adapter::{ProviderError, ProviderTurnRequest, ProviderTurnResponse, TokenUsage};
@@ -129,7 +129,12 @@ impl AcpProtocolClient {
             context.container_image.clone(),
             redaction.clone(),
         ));
-        let mut connection = AcpConnection::spawn(child, Arc::clone(&handler), spawned.env_file);
+        let mut connection = AcpConnection::spawn(
+            child,
+            Arc::clone(&handler),
+            spawned.env_file,
+            spawned.container_cleanup,
+        );
         let result = self
             .execute_protocol_turn(
                 &mut connection,
@@ -164,9 +169,9 @@ impl AcpProtocolClient {
                     "auth": {"terminal": false},
                     "fs": {
                         "readTextFile": true,
-                        "writeTextFile": req.permission_ceiling != AccessPolicy::WorkspaceOnly
+                        "writeTextFile": req.permission_ceiling >= AccessPolicy::AutonomousPr
                     },
-                    "terminal": req.permission_ceiling != AccessPolicy::WorkspaceOnly
+                    "terminal": req.permission_ceiling >= AccessPolicy::AutonomousPr
                 },
                 "clientInfo": {
                     "name": "opensui",
@@ -377,10 +382,7 @@ fn provider_error(provider: &str, message: impl Into<String>) -> ProviderError {
     }
 }
 
-fn validate_acp_session_id(
-    value: &str,
-    redaction: &RedactionRegistry,
-) -> Result<String, String> {
+fn validate_acp_session_id(value: &str, redaction: &RedactionRegistry) -> Result<String, String> {
     if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
         return Err("agent returned an invalid sessionId".into());
     }
@@ -560,9 +562,10 @@ impl TurnEventProcessor {
                     let safe = self.redaction.redact_text(&text);
                     if !safe.is_empty() {
                         if self.assistant_text.len() < 1024 * 1024 {
-                    let remaining = 1024 * 1024 - self.assistant_text.len();
-                    self.assistant_text.push_str(&safe.chars().take(remaining).collect::<String>());
-                }
+                            let remaining = 1024 * 1024 - self.assistant_text.len();
+                            self.assistant_text
+                                .push_str(&safe.chars().take(remaining).collect::<String>());
+                        }
                         if let Some(callback) = &self.on_delta {
                             callback(safe);
                         }
@@ -627,6 +630,30 @@ fn parse_prompt_usage(result: &Value) -> TokenUsage {
     }
 }
 
+fn kill_child_process_group(child: &Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            let pgid = -(pid as i32);
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn remove_named_container(cleanup: Option<ContainerCleanup>) {
+    let Some(cleanup) = cleanup else {
+        return;
+    };
+    let removal = Command::new(cleanup.runtime)
+        .arg("rm")
+        .arg("-f")
+        .arg(cleanup.name)
+        .output();
+    let _ = tokio::time::timeout(Duration::from_secs(2), removal).await;
+}
+
 type PendingResult = Result<Value, RpcFailure>;
 type PendingSender = oneshot::Sender<PendingResult>;
 type PendingMap = Arc<Mutex<HashMap<String, PendingSender>>>;
@@ -634,6 +661,7 @@ type PendingMap = Arc<Mutex<HashMap<String, PendingSender>>>;
 struct AcpConnection {
     child: Child,
     _env_file: Option<EnvFileGuard>,
+    container_cleanup: Option<ContainerCleanup>,
     handler: Arc<ClientRequestHandler>,
     next_id: AtomicU64,
     write_tx: mpsc::UnboundedSender<Value>,
@@ -650,6 +678,7 @@ impl AcpConnection {
         mut child: Child,
         handler: Arc<ClientRequestHandler>,
         env_file: Option<EnvFileGuard>,
+        container_cleanup: Option<ContainerCleanup>,
     ) -> Self {
         let stdin = child.stdin.take().expect("spawned ACP child stdin pipe");
         let stdout = child.stdout.take().expect("spawned ACP child stdout pipe");
@@ -689,6 +718,7 @@ impl AcpConnection {
         Self {
             child,
             _env_file: env_file,
+            container_cleanup,
             handler,
             next_id: AtomicU64::new(1),
             write_tx,
@@ -756,9 +786,11 @@ impl AcpConnection {
         // survives a completed/aborted OpenSUI turn.
         let exited = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
         if exited.is_err() {
+            kill_child_process_group(&self.child);
             let _ = self.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         }
+        remove_named_container(self.container_cleanup.clone()).await;
         self.stdout_task.abort();
         self.stderr_task.abort();
     }
@@ -771,22 +803,32 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 ) -> Result<Option<()>, String> {
     buffer.clear();
     loop {
-        let before = buffer.len();
-        let read = reader
-            .read_line(buffer)
+        let available = reader
+            .fill_buf()
             .await
             .map_err(|err| format!("framing read failed: {err}"))?;
-        if read == 0 {
-            return Ok(None);
+        if available.is_empty() {
+            return if buffer.is_empty() {
+                Ok(None)
+            } else {
+                // EOF without a newline is still a complete final line, but it
+                // can never exceed max_bytes because every chunk is prechecked.
+                Ok(Some(()))
+            };
         }
-        if buffer.len() > max_bytes {
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let chunk_len = newline.map(|index| index + 1).unwrap_or(available.len());
+        if buffer.len().saturating_add(chunk_len) > max_bytes {
             return Err(format!("framing line exceeded {max_bytes} bytes"));
         }
-        if buffer.ends_with('\n') {
+        let chunk = &available[..chunk_len];
+        let text = std::str::from_utf8(chunk)
+            .map_err(|_| "framing line is not valid UTF-8".to_string())?;
+        buffer.push_str(text);
+        let consumed = chunk_len;
+        reader.consume(consumed);
+        if newline.is_some() {
             return Ok(Some(()));
-        }
-        if buffer.len() == before {
-            return Err("framing reader made no progress".into());
         }
     }
 }
@@ -914,15 +956,16 @@ struct EnvFileGuard {
 
 impl Drop for EnvFileGuard {
     fn drop(&mut self) {
-        if let Ok(metadata) = std::fs::metadata(&self.path) {
-            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
-                use std::io::Write;
-                let _ = file.write_all(&vec![0u8; metadata.len() as usize]);
-                let _ = file.sync_all();
-            }
-        }
+        // Unlink the exact temporary path without reopening it. In particular,
+        // never follow a symlink an attacker may have substituted after use.
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+#[derive(Clone)]
+struct ContainerCleanup {
+    runtime: PathBuf,
+    name: String,
 }
 
 struct SpawnPlan {
@@ -931,11 +974,13 @@ struct SpawnPlan {
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     env_file: Option<EnvFileGuard>,
+    container_cleanup: Option<ContainerCleanup>,
 }
 
 struct SpawnedProcess {
     child: Child,
     env_file: Option<EnvFileGuard>,
+    container_cleanup: Option<ContainerCleanup>,
 }
 
 async fn spawn_sandboxed_command(
@@ -954,6 +999,8 @@ async fn spawn_sandboxed_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    process.process_group(0);
     let child = process.spawn().map_err(|err| {
         format!(
             "failed to spawn sandboxed ACP command '{}': {err}",
@@ -963,6 +1010,7 @@ async fn spawn_sandboxed_command(
     Ok(SpawnedProcess {
         child,
         env_file: plan.env_file,
+        container_cleanup: plan.container_cleanup,
     })
 }
 
@@ -985,9 +1033,12 @@ async fn build_spawn_plan(
     {
         return Err("ACP command arguments must not contain NUL or newlines".into());
     }
-    if let Some(reason) =
-        semantic_command_risk_error(&command.program, &command.args, context.sandbox_tier, redaction)
-    {
+    if let Some(reason) = semantic_command_risk_error(
+        &command.program,
+        &command.args,
+        context.sandbox_tier,
+        redaction,
+    ) {
         return Err(format!(
             "ACP command refused by semantic risk policy: {reason}"
         ));
@@ -1040,6 +1091,7 @@ async fn build_spawn_plan(
             cwd: execution_cwd.clone(),
             env: full_env,
             env_file: None,
+            container_cleanup: None,
         }),
         SandboxTier::Tier1OsSandbox => {
             build_tier1_plan(
@@ -1126,6 +1178,7 @@ async fn build_tier1_plan(
         cwd: execution_cwd.clone(),
         env,
         env_file: None,
+        container_cleanup: None,
     })
 }
 
@@ -1171,12 +1224,15 @@ async fn build_tier2_plan(
         cache_dirs,
     };
     let mut args = build_container_args(&plan).map_err(|err| err.to_string())?;
+    let container_name = format!("opensui-acp-{}", Uuid::new_v4().simple());
     if args
         .first()
         .map(|arg| arg == OsStr::new("run"))
         .unwrap_or(false)
     {
         args.insert(1, OsString::from("--interactive"));
+        args.insert(2, OsString::from("--name"));
+        args.insert(3, OsString::from(&container_name));
     }
     if let Some(install_dir) = registry_install_mount(command) {
         insert_container_read_only_mount(&mut args, &install_dir);
@@ -1189,15 +1245,21 @@ async fn build_tier2_plan(
             args.insert(image_index + 1, file.path.clone().into_os_string());
         }
     }
+    let runtime_path = runtime
+        .binary
+        .path
+        .clone()
+        .ok_or_else(|| "container runtime probe did not return a path".to_string())?;
     Ok(SpawnPlan {
-        program: runtime
-            .binary
-            .path
-            .ok_or_else(|| "container runtime probe did not return a path".to_string())?,
+        program: runtime_path.clone(),
         args,
         cwd: execution_cwd,
         env: safe_inherited_env(),
         env_file,
+        container_cleanup: Some(ContainerCleanup {
+            runtime: runtime_path,
+            name: container_name,
+        }),
     })
 }
 
@@ -1208,16 +1270,14 @@ fn create_container_env_file(
         return Ok(None);
     }
     for (key, value) in env {
-        if key.contains('\n') || key.contains('\r') || value.contains('\n') || value.contains('\r') {
+        if key.contains('\n') || key.contains('\r') || value.contains('\n') || value.contains('\r')
+        {
             return Err(format!(
                 "container environment entry '{key}' must not contain newlines"
             ));
         }
     }
-    let path = std::env::temp_dir().join(format!(
-        "opensui-acp-env-{}",
-        Uuid::new_v4().simple()
-    ));
+    let path = std::env::temp_dir().join(format!("opensui-acp-env-{}", Uuid::new_v4().simple()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1371,7 +1431,10 @@ fn risk_rank(level: RiskLevel) -> u8 {
 
 fn shell_payload(command: &str, args: &[String]) -> Result<Option<String>, String> {
     let shell = executable_basename(command);
-    if !matches!(shell.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish") {
+    if !matches!(
+        shell.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+    ) {
         return Ok(None);
     }
     for (index, arg) in args.iter().enumerate() {
@@ -1392,15 +1455,196 @@ fn shell_payload(command: &str, args: &[String]) -> Result<Option<String>, Strin
     ))
 }
 
+fn finish_shell_word(
+    commands: &mut Vec<Vec<String>>,
+    command: &mut Vec<String>,
+    word: &mut String,
+    has_word: &mut bool,
+    end_command: bool,
+) {
+    if *has_word {
+        command.push(std::mem::take(word));
+        *has_word = false;
+    }
+    if end_command && !command.is_empty() {
+        commands.push(std::mem::take(command));
+    }
+}
+
+fn shell_script_commands(script: &str) -> Result<Vec<Vec<String>>, String> {
+    if script.len() > 1024 * 1024 {
+        return Err("shell payload exceeds the machine-analysis size cap".into());
+    }
+    // Command substitution and process substitution are intentionally not
+    // approximated: their nested text is itself executable shell syntax.
+    if script.contains("$(")
+        || script.contains('`')
+        || script.contains("${")
+        || script.contains("<(")
+        || script.contains(">(")
+    {
+        return Err("shell payload contains command/process substitution".into());
+    }
+
+    let mut commands = Vec::new();
+    let mut command = Vec::new();
+    let mut word = String::new();
+    let mut has_word = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = script.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(active_quote) = quote {
+            if ch == active_quote {
+                quote = None;
+            } else if ch == '\\' && active_quote == '"' {
+                escaped = true;
+            } else {
+                word.push(ch);
+            }
+            has_word = true;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                has_word = true;
+            }
+            '\\' => {
+                escaped = true;
+                has_word = true;
+            }
+            c if c.is_whitespace() => {
+                let end_command = c == '\n';
+                finish_shell_word(
+                    &mut commands,
+                    &mut command,
+                    &mut word,
+                    &mut has_word,
+                    end_command,
+                );
+            }
+            ';' | '&' | '|' => {
+                finish_shell_word(&mut commands, &mut command, &mut word, &mut has_word, true);
+                if matches!(ch, '&' | '|') && chars.peek() == Some(&ch) {
+                    chars.next();
+                }
+            }
+            '(' | ')' | '{' | '}' => {
+                return Err(
+                    "shell payload contains an uninspectable subshell/group construct".into(),
+                );
+            }
+            _ => {
+                word.push(ch);
+                has_word = true;
+            }
+        }
+    }
+    if quote.is_some() || escaped {
+        return Err("shell payload has an unclosed quote or dangling escape".into());
+    }
+    finish_shell_word(&mut commands, &mut command, &mut word, &mut has_word, true);
+    Ok(commands)
+}
+
+fn unwrap_env_invocation(args: &[String]) -> Result<Option<(String, Vec<String>)>, String> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if !arg.starts_with('-') && arg.contains('=') {
+            index += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "-i" | "-0" | "--ignore-environment" => index += 1,
+            "-u" | "--unset" | "-C" | "--chdir" => {
+                if index + 1 >= args.len() {
+                    return Err(format!("env option '{arg}' is missing its value"));
+                }
+                index += 2;
+            }
+            "-S" | "--split-string" => {
+                let Some(split) = args.get(index + 1) else {
+                    return Err(format!("env option '{arg}' is missing its value"));
+                };
+                if split.contains(['\'', '"', '\\']) {
+                    return Err("env --split-string payload is not machine-checkable".into());
+                }
+                let mut words = split
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                if words.is_empty() {
+                    return Err("env --split-string does not expose an executable".into());
+                }
+                let inner = words.remove(0);
+                words.extend(args[index + 2..].iter().cloned());
+                return Ok(Some((inner, words)));
+            }
+            _ if arg.starts_with("--unset=") || arg.starts_with("--chdir=") => index += 1,
+            _ if arg.starts_with('-') => {
+                return Err(format!("unknown env option '{arg}'"));
+            }
+            _ => {
+                return Ok(Some((arg.clone(), args[index + 1..].to_vec())));
+            }
+        }
+    }
+    Err("env invocation does not expose an executable".into())
+}
+
+fn unwrap_sudo_invocation(args: &[String]) -> Result<Option<(String, Vec<String>)>, String> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--" => {
+                return args
+                    .get(index + 1)
+                    .map(|inner| Some((inner.clone(), args[index + 2..].to_vec())))
+                    .ok_or_else(|| "sudo -- does not expose an executable".into());
+            }
+            "-H" | "-S" | "-n" | "-b" | "-E" | "-k" | "-K" | "-v" => index += 1,
+            "-u" | "--user" | "-g" | "--group" | "-p" | "--prompt" | "-h" | "--host" => {
+                if index + 1 >= args.len() {
+                    return Err(format!("sudo option '{arg}' is missing its value"));
+                }
+                index += 2;
+            }
+            _ if arg.starts_with("--user=")
+                || arg.starts_with("--group=")
+                || arg.starts_with("--prompt=")
+                || arg.starts_with("--host=") =>
+            {
+                index += 1
+            }
+            _ if arg.starts_with('-') => return Err(format!("unknown sudo option '{arg}'")),
+            _ => return Ok(Some((arg.clone(), args[index + 1..].to_vec()))),
+        }
+    }
+    Err("sudo invocation does not expose an executable".into())
+}
+
 fn semantic_invocations(
     command: &str,
     args: &[String],
     depth: usize,
 ) -> Result<Vec<String>, String> {
-    if depth > 5 {
+    if depth > 6 {
         return Err("wrapper command nesting is too deep to analyze".into());
     }
     let base = executable_basename(command);
+    if matches!(base.as_str(), "eval" | "xargs") {
+        return Err(format!(
+            "'{base}' command indirection is not machine-checkable"
+        ));
+    }
     let mut out = vec![
         std::iter::once(command.to_string())
             .chain(args.iter().cloned())
@@ -1411,55 +1655,75 @@ fn semantic_invocations(
             .collect::<Vec<_>>()
             .join(" "),
     ];
+
     if let Some(payload) = shell_payload(command, args)? {
-        out.push(payload.clone());
-        // Recurse into simple shell words as well as the full script; the risk
-        // classifier itself understands shell operators but this preserves the
-        // first executable position even when the payload is a single invocation.
-        let mut words = payload.split_whitespace();
-        if let Some(inner_command) = words.next() {
-            let inner_args = words.map(str::to_string).collect::<Vec<_>>();
-            if inner_command != command {
-                out.extend(semantic_invocations(inner_command, &inner_args, depth + 1)?);
+        let script_commands = shell_script_commands(&payload)?;
+        if script_commands.is_empty() {
+            return Err("shell payload does not expose a command".into());
+        }
+        for words in script_commands {
+            let Some((inner, inner_args)) = words.split_first() else {
+                continue;
+            };
+            if inner.contains('$') {
+                return Err("shell command position uses an uninspectable expansion".into());
             }
+            if matches!(
+                executable_basename(inner).as_str(),
+                "if" | "then"
+                    | "else"
+                    | "elif"
+                    | "fi"
+                    | "for"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "case"
+                    | "esac"
+                    | "select"
+                    | "function"
+                    | "coproc"
+            ) {
+                return Err("shell control-flow constructs are not machine-checkable".into());
+            }
+            out.extend(semantic_invocations(inner, inner_args, depth + 1)?);
         }
     }
 
-    // Unwrap common indirection so wrappers cannot hide the real executable.
-    // The original invocation remains in `out`, so sudo/env themselves are
-    // still classified even when unwrapping is incomplete.
-    if matches!(base.as_str(), "env" | "command" | "nohup" | "exec") {
-        let mut index = 0usize;
-        while index < args.len()
-            && (args[index].starts_with('-') || args[index].contains('='))
-        {
-            index += 1;
+    if base == "env" {
+        if let Some((inner, rest)) = unwrap_env_invocation(args)? {
+            out.extend(semantic_invocations(&inner, &rest, depth + 1)?);
         }
-        if let Some(inner) = args.get(index) {
-            let rest = args[index + 1..].to_vec();
-            out.extend(semantic_invocations(inner, &rest, depth + 1)?);
-        } else {
+    } else if base == "sudo" {
+        if let Some((inner, rest)) = unwrap_sudo_invocation(args)? {
+            out.extend(semantic_invocations(&inner, &rest, depth + 1)?);
+        }
+    } else if matches!(base.as_str(), "command" | "nohup" | "exec") {
+        let Some((inner, rest)) = args.split_first() else {
             return Err(format!("wrapper '{base}' does not expose an executable"));
-        }
-    } else if matches!(base.as_str(), "nice" | "time" | "sudo") {
+        };
+        out.extend(semantic_invocations(inner, rest, depth + 1)?);
+    } else if matches!(base.as_str(), "nice" | "time") {
         let mut index = 0usize;
-        while index < args.len() && args[index].starts_with('-') {
-            // Common wrapper options with values. Unknown forms conservatively
-            // stop unwrapping but the original string remains classified.
-            if matches!(args[index].as_str(), "-n" | "--adjustment" | "-u" | "--user" | "-g" | "--group") {
+        while index < args.len() {
+            let arg = &args[index];
+            if matches!(arg.as_str(), "-n" | "--adjustment") {
+                if index + 1 >= args.len() {
+                    return Err(format!("wrapper option '{arg}' is missing its value"));
+                }
                 index += 2;
-            } else {
+            } else if arg.starts_with("--adjustment=") || (base == "time" && arg.starts_with('-')) {
                 index += 1;
+            } else if arg.starts_with('-') {
+                return Err(format!("unknown {base} option '{arg}'"));
+            } else {
+                break;
             }
         }
         if let Some(inner) = args.get(index) {
-            let rest = args[index + 1..].to_vec();
-            out.extend(semantic_invocations(inner, &rest, depth + 1)?);
-        } else if base == "sudo" {
-            return Err("sudo invocation does not expose an executable".into());
+            out.extend(semantic_invocations(inner, &args[index + 1..], depth + 1)?);
         }
-    } else if base == "xargs" {
-        return Err("xargs command fan-out is not machine-checkable for terminal auto-approval".into());
     }
     out.sort();
     out.dedup();
@@ -1479,8 +1743,7 @@ fn invocation_is_catastrophic_rm(invocation: &str) -> bool {
     }
     let args = &words[1..];
     let recursive = args.iter().any(|arg| {
-        arg.starts_with('-')
-            && (arg.chars().skip(1).any(|ch| ch == 'r') || arg == "--recursive")
+        arg.starts_with('-') && (arg.chars().skip(1).any(|ch| ch == 'r') || arg == "--recursive")
     });
     let force = args.iter().any(|arg| {
         arg.starts_with('-') && (arg.chars().skip(1).any(|ch| ch == 'f') || arg == "--force")
@@ -1517,7 +1780,10 @@ fn semantic_command_risk_error(
             continue;
         }
         let decision = CommandRiskClassifier::classify(&invocation, sandbox_tier, redaction);
-        if matches!(decision.risk_level, RiskLevel::Allow | RiskLevel::AllowWithAudit) {
+        if matches!(
+            decision.risk_level,
+            RiskLevel::Allow | RiskLevel::AllowWithAudit
+        ) {
             continue;
         }
         let rank = risk_rank(decision.risk_level);
@@ -1527,7 +1793,11 @@ fn semantic_command_risk_error(
             redaction.redact_text(&invocation),
             decision.reasons.join("; ")
         );
-        if highest.as_ref().map(|(current, _)| rank > *current).unwrap_or(true) {
+        if highest
+            .as_ref()
+            .map(|(current, _)| rank > *current)
+            .unwrap_or(true)
+        {
             highest = Some((rank, reason));
         }
     }
@@ -1547,6 +1817,8 @@ struct ClientRequestHandler {
     sandbox_tier: SandboxTier,
     container_image: Option<String>,
     redaction: RedactionRegistry,
+    #[cfg(unix)]
+    workspace_fd: Option<OwnedFd>,
     terminals: TerminalManager,
     permission_log: Mutex<Vec<Value>>,
 }
@@ -1559,11 +1831,15 @@ impl ClientRequestHandler {
         container_image: Option<String>,
         redaction: RedactionRegistry,
     ) -> Self {
+        #[cfg(unix)]
+        let workspace_fd = open_workspace_root(&workspace_root).ok();
         Self {
             workspace_root,
             permission_ceiling,
             sandbox_tier,
             container_image,
+            #[cfg(unix)]
+            workspace_fd,
             redaction,
             terminals: TerminalManager::new(),
             permission_log: Mutex::new(Vec::new()),
@@ -1677,15 +1953,25 @@ impl ClientRequestHandler {
             .unwrap_or("other")
             .to_string();
         let command = extract_command_from_tool_input(tool_call.get("rawInput"));
-        let locations = extract_tool_locations(&tool_call);
-        let locations_inside = locations
-            .iter()
-            .all(|location| workspace_path_contained(&self.workspace_root, Path::new(location)));
+        let mut locations = extract_tool_locations(&tool_call);
+        if locations.is_empty() && tool_kind != "think" {
+            locations = extract_paths_from_tool_input(tool_call.get("rawInput"));
+        }
+        let locations_inside = !locations.is_empty()
+            && locations.iter().all(|location| {
+                workspace_path_contained(&self.workspace_root, Path::new(location))
+            });
         let mut reason = "allowed read/search operation".to_string();
         let allowed = match tool_kind.as_str() {
-            "read" | "search" | "think" => {
+            "think" => true,
+            "read" | "search" => {
                 if locations_inside {
                     true
+                } else if locations.is_empty() {
+                    reason =
+                        "read/search request did not expose a machine-checkable workspace path"
+                            .into();
+                    false
                 } else {
                     reason = "tool locations escape the canonical workspace".into();
                     false
@@ -1779,9 +2065,16 @@ impl ClientRequestHandler {
             .max(1) as usize;
         let limit = params.get("limit").and_then(Value::as_u64);
         let workspace = self.workspace_root.clone();
-        let content = tokio::task::spawn_blocking(move || read_workspace_file_pinned(&workspace, &path))
-            .await
-            .map_err(|err| (-32000, format!("file reader task failed: {err}")))??;
+        let pinned_root = self
+            .workspace_fd
+            .as_ref()
+            .map(duplicate_workspace_fd)
+            .transpose()?;
+        let content = tokio::task::spawn_blocking(move || {
+            read_workspace_file_pinned(&workspace, &path, pinned_root)
+        })
+        .await
+        .map_err(|err| (-32000, format!("file reader task failed: {err}")))??;
         let selected = if start_line > 1 || limit.is_some() {
             split_lines_inclusive(&content)
                 .into_iter()
@@ -1826,8 +2119,12 @@ impl ClientRequestHandler {
                 format!("file write exceeds {MAX_FILE_WRITE_BYTES} bytes"),
             ));
         }
-        let normalized = lexical_normalize(&path)
-            .ok_or_else(|| (-32602, "path escapes filesystem root or is malformed".to_string()))?;
+        let normalized = lexical_normalize(&path).ok_or_else(|| {
+            (
+                -32602,
+                "path escapes filesystem root or is malformed".to_string(),
+            )
+        })?;
         if !normalized.starts_with(&self.workspace_root) {
             return Err((
                 -32001,
@@ -1842,9 +2139,16 @@ impl ClientRequestHandler {
         }
         let bytes = content.as_bytes().to_vec();
         let workspace = self.workspace_root.clone();
-        tokio::task::spawn_blocking(move || write_workspace_file_pinned(&workspace, &path, &bytes))
-            .await
-            .map_err(|err| (-32000, format!("file writer task failed: {err}")))??;
+        let pinned_root = self
+            .workspace_fd
+            .as_ref()
+            .map(duplicate_workspace_fd)
+            .transpose()?;
+        tokio::task::spawn_blocking(move || {
+            write_workspace_file_pinned(&workspace, &path, &bytes, pinned_root)
+        })
+        .await
+        .map_err(|err| (-32000, format!("file writer task failed: {err}")))??;
         Ok(json!({}))
     }
 }
@@ -1886,14 +2190,11 @@ fn open_workspace_root(workspace: &Path) -> Result<OwnedFd, (i64, String)> {
 }
 
 #[cfg(unix)]
-fn openat_dir(
-    parent: &OwnedFd,
-    component: &OsStr,
-) -> Result<OwnedFd, (i64, String)> {
+fn openat_dir(parent: RawFd, component: &OsStr) -> Result<OwnedFd, (i64, String)> {
     let name = c_path_component(component)?;
     let fd = unsafe {
         libc::openat(
-            parent.as_raw_fd(),
+            parent,
             name.as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
@@ -1919,8 +2220,12 @@ fn workspace_relative_components(
     if !input.is_absolute() {
         return Err((-32602, "filesystem path must be absolute".into()));
     }
-    let normalized = lexical_normalize(input)
-        .ok_or_else(|| (-32602, "path escapes filesystem root or is malformed".to_string()))?;
+    let normalized = lexical_normalize(input).ok_or_else(|| {
+        (
+            -32602,
+            "path escapes filesystem root or is malformed".to_string(),
+        )
+    })?;
     let relative = normalized.strip_prefix(workspace).map_err(|_| {
         (
             -32001,
@@ -1949,22 +2254,45 @@ fn workspace_relative_components(
 }
 
 #[cfg(unix)]
+fn duplicate_workspace_fd(fd: &OwnedFd) -> Result<OwnedFd, (i64, String)> {
+    let duplicated = unsafe { libc::dup(fd.as_raw_fd()) };
+    if duplicated < 0 {
+        return Err((
+            -32000,
+            format!(
+                "failed to duplicate pinned workspace fd: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+}
+
+#[cfg(unix)]
 fn open_workspace_parent_read(
     workspace: &Path,
     input: &Path,
+    pinned_root: Option<OwnedFd>,
 ) -> Result<(OwnedFd, OsString), (i64, String)> {
     let components = workspace_relative_components(workspace, input)?;
     let (leaf, directories) = components.split_last().expect("non-empty components");
-    let mut fd = open_workspace_root(workspace)?;
+    let mut fd = match pinned_root {
+        Some(fd) => fd,
+        None => open_workspace_root(workspace)?,
+    };
     for component in directories {
-        fd = openat_dir(&fd, component)?;
+        fd = openat_dir(fd.as_raw_fd(), component)?;
     }
     Ok((fd, leaf.clone()))
 }
 
 #[cfg(unix)]
-fn read_workspace_file_pinned(workspace: &Path, input: &Path) -> Result<String, (i64, String)> {
-    let (parent, leaf) = open_workspace_parent_read(workspace, input)?;
+fn read_workspace_file_pinned(
+    workspace: &Path,
+    input: &Path,
+    pinned_root: Option<OwnedFd>,
+) -> Result<String, (i64, String)> {
+    let (parent, leaf) = open_workspace_parent_read(workspace, input, pinned_root)?;
     let name = c_path_component(&leaf)?;
     let fd = unsafe {
         libc::openat(
@@ -2005,20 +2333,16 @@ fn read_workspace_file_pinned(workspace: &Path, input: &Path) -> Result<String, 
             format!("file exceeds the {MAX_FILE_READ_BYTES}-byte read cap"),
         ));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| (-32000, "file is not valid UTF-8 text".to_string()))
+    String::from_utf8(bytes).map_err(|_| (-32000, "file is not valid UTF-8 text".to_string()))
 }
 
 #[cfg(unix)]
-fn open_or_create_dir(
-    parent: &OwnedFd,
-    component: &OsStr,
-) -> Result<OwnedFd, (i64, String)> {
+fn open_or_create_dir(parent: RawFd, component: &OsStr) -> Result<OwnedFd, (i64, String)> {
     match openat_dir(parent, component) {
         Ok(fd) => Ok(fd),
         Err(_) => {
             let name = c_path_component(component)?;
-            let created = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) };
+            let created = unsafe { libc::mkdirat(parent, name.as_ptr(), 0o755) };
             if created < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EEXIST) {
@@ -2035,12 +2359,16 @@ fn write_workspace_file_pinned(
     workspace: &Path,
     input: &Path,
     bytes: &[u8],
+    pinned_root: Option<OwnedFd>,
 ) -> Result<(), (i64, String)> {
     let components = workspace_relative_components(workspace, input)?;
     let (leaf, directories) = components.split_last().expect("non-empty components");
-    let mut parent = open_workspace_root(workspace)?;
+    let mut parent = match pinned_root {
+        Some(fd) => fd,
+        None => open_workspace_root(workspace)?,
+    };
     for component in directories {
-        parent = open_or_create_dir(&parent, component)?;
+        parent = open_or_create_dir(parent.as_raw_fd(), component)?;
     }
 
     let leaf_name = c_path_component(leaf)?;
@@ -2068,20 +2396,13 @@ fn write_workspace_file_pinned(
         }
     }
 
-    let tmp_name = format!(
-        ".opensui-acp-write-{}.tmp",
-        Uuid::new_v4().simple()
-    );
+    let tmp_name = format!(".opensui-acp-write-{}.tmp", Uuid::new_v4().simple());
     let tmp_c = c_path_component(OsStr::new(&tmp_name))?;
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
             tmp_c.as_ptr(),
-            libc::O_WRONLY
-                | libc::O_CREAT
-                | libc::O_EXCL
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600,
         )
     };
@@ -2126,7 +2447,10 @@ fn write_workspace_file_pinned(
 
 #[cfg(not(unix))]
 fn read_workspace_file_pinned(_workspace: &Path, _input: &Path) -> Result<String, (i64, String)> {
-    Err((-32001, "descriptor-relative filesystem mediation is unavailable on non-Unix platforms".into()))
+    Err((
+        -32001,
+        "descriptor-relative filesystem mediation is unavailable on non-Unix platforms".into(),
+    ))
 }
 
 #[cfg(not(unix))]
@@ -2135,7 +2459,10 @@ fn write_workspace_file_pinned(
     _input: &Path,
     _bytes: &[u8],
 ) -> Result<(), (i64, String)> {
-    Err((-32001, "descriptor-relative filesystem mediation is unavailable on non-Unix platforms".into()))
+    Err((
+        -32001,
+        "descriptor-relative filesystem mediation is unavailable on non-Unix platforms".into(),
+    ))
 }
 
 fn required_path(params: &Value) -> Result<PathBuf, (i64, String)> {
@@ -2183,6 +2510,44 @@ fn extract_command_from_tool_input(value: Option<&Value>) -> Option<String> {
             .find_map(|nested| extract_command_from_tool_input(Some(nested))),
         _ => None,
     }
+}
+
+fn extract_paths_from_tool_input(value: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for key in [
+                    "path",
+                    "file",
+                    "filePath",
+                    "file_path",
+                    "targetPath",
+                    "target_path",
+                    "uri",
+                ] {
+                    if let Some(path) = map.get(key).and_then(Value::as_str) {
+                        out.push(path.strip_prefix("file://").unwrap_or(path).to_string());
+                    }
+                }
+                for nested in map.values() {
+                    walk(nested, out);
+                }
+            }
+            Value::Array(values) => {
+                for nested in values {
+                    walk(nested, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(value) = value {
+        walk(value, &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn extract_tool_locations(tool_call: &Value) -> Vec<String> {
@@ -2337,16 +2702,17 @@ fn is_execution_control_path(workspace: &Path, path: &Path) -> bool {
         )
 }
 
-
 #[derive(Clone)]
 struct TerminalManager {
     processes: Arc<Mutex<HashMap<String, TerminalProcess>>>,
+    slots: Arc<Semaphore>,
 }
 
 impl TerminalManager {
     fn new() -> Self {
         Self {
             processes: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::new(Semaphore::new(8)),
         }
     }
 
@@ -2364,9 +2730,11 @@ impl TerminalManager {
                 ),
             ));
         }
-        if self.processes.lock().expect("terminal lock").len() >= 8 {
-            return Err((-32001, "active terminal limit of 8 reached".into()));
-        }
+        let terminal_permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| (-32001, "active terminal limit of 8 reached".to_string()))?;
         let command = params
             .get("command")
             .and_then(Value::as_str)
@@ -2382,12 +2750,9 @@ impl TerminalManager {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if let Some(reason) = semantic_command_risk_error(
-            command,
-            &args,
-            handler.sandbox_tier,
-            &handler.redaction,
-        ) {
+        if let Some(reason) =
+            semantic_command_risk_error(command, &args, handler.sandbox_tier, &handler.redaction)
+        {
             return Err((
                 -32001,
                 format!("terminal command refused by semantic risk policy: {reason}"),
@@ -2438,6 +2803,8 @@ impl TerminalManager {
             TerminalProcess {
                 child,
                 _env_file: spawned.env_file,
+                container_cleanup: spawned.container_cleanup,
+                _permit: terminal_permit,
                 output,
                 exit_status: None,
                 released: false,
@@ -2485,6 +2852,7 @@ impl TerminalManager {
         let process = processes
             .get_mut(&terminal_id)
             .ok_or_else(|| (-32002, "unknown terminal".to_string()))?;
+        kill_child_process_group(&process.child);
         process
             .child
             .start_kill()
@@ -2505,9 +2873,11 @@ impl TerminalManager {
         if let Some(mut process) = process {
             if process.exit_status.is_none() {
                 let _ = process.child.start_kill();
+                kill_child_process_group(&process.child);
                 let _ =
                     tokio::time::timeout(Duration::from_millis(500), process.child.wait()).await;
             }
+            remove_named_container(process.container_cleanup.clone()).await;
         }
         Ok(json!({}))
     }
@@ -2515,13 +2885,19 @@ impl TerminalManager {
     async fn shutdown_all(&self) {
         let processes = {
             let mut guard = self.processes.lock().expect("terminal lock");
-            guard.drain().map(|(_, process)| process).collect::<Vec<_>>()
+            guard
+                .drain()
+                .map(|(_, process)| process)
+                .collect::<Vec<_>>()
         };
         for mut process in processes {
             if process.exit_status.is_none() {
+                kill_child_process_group(&process.child);
                 let _ = process.child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_millis(300), process.child.wait()).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(300), process.child.wait()).await;
             }
+            remove_named_container(process.container_cleanup.clone()).await;
         }
     }
 }
@@ -2567,6 +2943,8 @@ fn parse_env_variables(value: Option<&Value>) -> Result<BTreeMap<String, String>
 struct TerminalProcess {
     child: Child,
     _env_file: Option<EnvFileGuard>,
+    container_cleanup: Option<ContainerCleanup>,
+    _permit: OwnedSemaphorePermit,
     output: Arc<Mutex<TerminalOutput>>,
     exit_status: Option<TerminalExitStatus>,
     released: bool,
@@ -2679,6 +3057,54 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_creation_cap_is_atomic_under_concurrency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        let handler = Arc::new(ClientRequestHandler::new(
+            workspace,
+            AccessPolicy::AutonomousPr,
+            SandboxTier::Tier0LocalTrusted,
+            None,
+            RedactionRegistry::new(),
+        ));
+        let params = json!({"command": "/bin/sleep", "args": ["30"]});
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let handler = Arc::clone(&handler);
+            let params = params.clone();
+            tasks.push(tokio::spawn(async move {
+                handler.terminals.create(&handler, &params).await
+            }));
+        }
+        let mut successes = 0usize;
+        let mut failures = 0usize;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => successes += 1,
+                Err(_) => failures += 1,
+            }
+        }
+        assert_eq!(successes, 8, "successes={successes} failures={failures}");
+        assert_eq!(failures, 4);
+        assert!(handler.terminals.slots.try_acquire().is_err());
+        handler.terminals.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_rejects_newline_free_overflow_before_buffering_it() {
+        let max = 1024usize;
+        let bytes = vec![b'x'; max + 1024];
+        let mut reader = BufReader::new(&bytes[..]);
+        let mut line = String::new();
+        let err = read_bounded_line(&mut reader, &mut line, max)
+            .await
+            .expect_err("oversized newline-free frame must fail");
+        assert!(err.contains("exceeded"), "{err}");
+        assert!(line.len() <= max);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn pinned_workspace_io_rejects_symlink_escapes_and_oversized_reads() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2690,25 +3116,37 @@ mod tests {
         std::os::unix::fs::symlink(&outside, workspace.join("linked-parent")).unwrap();
         assert!(read_workspace_file_pinned(
             &workspace,
-            &workspace.join("linked-parent/secret.txt")
+            &workspace.join("linked-parent/secret.txt"),
+            None
         )
         .is_err());
         assert!(write_workspace_file_pinned(
             &workspace,
             &workspace.join("linked-parent/new.txt"),
-            b"bad"
+            b"bad",
+            None
         )
         .is_err());
 
         std::fs::write(workspace.join("real.txt"), "real").unwrap();
-        std::os::unix::fs::symlink(workspace.join("real.txt"), workspace.join("leaf-link")).unwrap();
-        assert!(read_workspace_file_pinned(&workspace, &workspace.join("leaf-link")).is_err());
-        assert!(write_workspace_file_pinned(&workspace, &workspace.join("leaf-link"), b"bad").is_err());
+        std::os::unix::fs::symlink(workspace.join("real.txt"), workspace.join("leaf-link"))
+            .unwrap();
+        assert!(
+            read_workspace_file_pinned(&workspace, &workspace.join("leaf-link"), None).is_err()
+        );
+        assert!(write_workspace_file_pinned(
+            &workspace,
+            &workspace.join("leaf-link"),
+            b"bad",
+            None
+        )
+        .is_err());
 
         write_workspace_file_pinned(
             &workspace,
             &workspace.join("new/nested/file.txt"),
             b"nested",
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2718,7 +3156,9 @@ mod tests {
 
         let oversized = vec![b'x'; MAX_FILE_READ_BYTES + 1];
         std::fs::write(workspace.join("oversized.txt"), oversized).unwrap();
-        assert!(read_workspace_file_pinned(&workspace, &workspace.join("oversized.txt")).is_err());
+        assert!(
+            read_workspace_file_pinned(&workspace, &workspace.join("oversized.txt"), None).is_err()
+        );
     }
 
     #[tokio::test]
@@ -2757,6 +3197,10 @@ mod tests {
             ("sh", vec!["-c", "rm -rf /"]),
             ("/bin/bash", vec!["-lc", "rm -rf $HOME"]),
             ("/bin/rm", vec!["-rf", "/"]),
+            ("/bin/sh", vec!["-c", "echo harmless; /bin/rm -rf /"]),
+            ("/bin/sh", vec!["-c", "echo ok; env /bin/rm -rf /"]),
+            ("/bin/sh", vec!["-c", "echo ok; echo / | xargs rm -rf"]),
+            ("env", vec!["-u", "X", "/bin/rm", "-rf", "/"]),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(
@@ -2770,6 +3214,45 @@ mod tests {
                 "{command} {args:?} unexpectedly passed"
             );
         }
+        for (command, args) in [
+            ("cargo", vec!["test"]),
+            ("git", vec!["status"]),
+            ("ls", vec!["-la"]),
+            ("sh", vec!["-c", "echo ok && ls -la"]),
+        ] {
+            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+            assert_eq!(
+                semantic_command_risk_error(
+                    command,
+                    &args,
+                    SandboxTier::Tier0LocalTrusted,
+                    &redaction
+                ),
+                None,
+                "{command} {args:?} was over-blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn permission_read_with_empty_locations_and_external_raw_path_is_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        let handler = ClientRequestHandler::new(
+            workspace,
+            AccessPolicy::AutonomousPr,
+            SandboxTier::Tier0LocalTrusted,
+            None,
+            RedactionRegistry::new(),
+        );
+        let evaluation = handler.evaluate_permission(&json!({
+            "toolCall": {
+                "kind": "read",
+                "locations": [],
+                "rawInput": {"path": "/etc/passwd"}
+            }
+        }));
+        assert!(!evaluation.allowed, "{}", evaluation.reason);
     }
 
     #[test]

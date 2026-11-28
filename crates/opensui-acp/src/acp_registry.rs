@@ -424,24 +424,25 @@ impl AcpRegistryManager {
             request = request.header(IF_NONE_MATCH, etag);
         }
 
-        let response = match send_validated_request(request, self.allow_insecure_loopback_for_tests).await {
-            Ok(response) => response,
-            Err(err) => {
-                if let Ok(document) = self.read_cached_registry() {
-                    let (document, overridden_agents) = self.apply_overrides(document)?;
-                    return Ok(AcpRegistrySyncResult {
-                        document,
-                        source: AcpRegistrySource::CacheFallback,
-                        etag: prior_state.etag,
-                        used_cache_fallback: true,
-                        overridden_agents,
+        let response =
+            match send_validated_request(request, self.allow_insecure_loopback_for_tests).await {
+                Ok(response) => response,
+                Err(err) => {
+                    if let Ok(document) = self.read_cached_registry() {
+                        let (document, overridden_agents) = self.apply_overrides(document)?;
+                        return Ok(AcpRegistrySyncResult {
+                            document,
+                            source: AcpRegistrySource::CacheFallback,
+                            etag: prior_state.etag,
+                            used_cache_fallback: true,
+                            overridden_agents,
+                        });
+                    }
+                    return Err(AcpRegistryError::CacheUnavailable {
+                        reason: err.to_string(),
                     });
                 }
-                return Err(AcpRegistryError::CacheUnavailable {
-                    reason: err.to_string(),
-                });
-            }
-        };
+            };
 
         if response.status() == StatusCode::NOT_MODIFIED {
             let document =
@@ -650,8 +651,7 @@ impl AcpRegistryManager {
                             .read_installed()?
                             .get(agent_id)
                             .map(|record| {
-                                record.active.version == pinned
-                                    && launch_is_usable(&record.active)
+                                record.active.version == pinned && launch_is_usable(&record.active)
                             })
                             .unwrap_or(false);
                         if !already_installed {
@@ -760,6 +760,11 @@ impl AcpRegistryManager {
             },
         );
         self.write_installed(&installed)?;
+        verify_launch_integrity(&launch).map_err(|reason| {
+            AcpRegistryError::UnsafeArchive(format!(
+                "installed launch for '{agent_id}' failed integrity validation: {reason}"
+            ))
+        })?;
         Ok(launch)
     }
 
@@ -1061,7 +1066,11 @@ fn validate_package_spec(spec: &str) -> AcpRegistryResult<()> {
         || spec.len() > 256
         || spec.starts_with('-')
         || spec.chars().any(|ch| {
-            ch.is_control() || matches!(ch, ';' | '&' | '|' | '`' | '$' | '<' | '>' | '\\' | '\'' | '"' | ' ' | '\t')
+            ch.is_control()
+                || matches!(
+                    ch,
+                    ';' | '&' | '|' | '`' | '$' | '<' | '>' | '\\' | '\'' | '"' | ' ' | '\t'
+                )
         })
     {
         return Err(AcpRegistryError::InvalidRegistry(format!(
@@ -1095,7 +1104,7 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn verify_launch_integrity(launch: &AcpAgentLaunch) -> Result<(), String> {
+pub(crate) fn verify_launch_integrity(launch: &AcpAgentLaunch) -> Result<(), String> {
     if launch.distribution_kind != AcpDistributionKind::Binary {
         return Ok(());
     }
@@ -1126,7 +1135,7 @@ fn verify_launch_integrity(launch: &AcpAgentLaunch) -> Result<(), String> {
 
 fn launch_is_usable(launch: &AcpAgentLaunch) -> bool {
     match launch.distribution_kind {
-        AcpDistributionKind::Binary => Path::new(&launch.program).is_file(),
+        AcpDistributionKind::Binary => verify_launch_integrity(launch).is_ok(),
         AcpDistributionKind::Npx | AcpDistributionKind::Uvx | AcpDistributionKind::Override => {
             Path::new(&launch.program).is_absolute() || executable_in_path(&launch.program)
         }
@@ -1220,10 +1229,9 @@ fn sanitize_path_component(value: &str) -> String {
         .collect()
 }
 
-
 fn validate_url_shape(value: &str, allow_loopback_http: bool) -> AcpRegistryResult<reqwest::Url> {
-    let url = reqwest::Url::parse(value)
-        .map_err(|_| AcpRegistryError::InsecureUrl(value.to_string()))?;
+    let url =
+        reqwest::Url::parse(value).map_err(|_| AcpRegistryError::InsecureUrl(value.to_string()))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(AcpRegistryError::InsecureUrl(format!(
             "URL userinfo is forbidden: {value}"
@@ -1253,43 +1261,62 @@ fn ip_is_forbidden(ip: std::net::IpAddr) -> bool {
                 || ip.is_broadcast()
                 || matches!(o, [100, b, _, _] if (64..=127).contains(&b))
                 || matches!(o, [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _])
+                || matches!(
+                    o,
+                    [0, _, _, _] | [192, 0, 0, _] | [198, 18 | 19, _, _] | [240..=255, _, _, _]
+                )
         }
         std::net::IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return ip_is_forbidden(std::net::IpAddr::V4(mapped));
+            }
+            let segments = ip.segments();
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
-                || (ip.segments()[0] & 0xffc0) == 0xfe80
-                || (ip.segments()[0] & 0xfe00) == 0xfc00
-                || (ip.segments()[0] & 0xff1f) == 0x2001 && ip.segments()[1] == 0x0db8
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         }
     }
 }
 
-async fn validate_network_destination(
+async fn resolve_validated_destination(
     url: &reqwest::Url,
     allow_loopback: bool,
-) -> AcpRegistryResult<()> {
+) -> AcpRegistryResult<Vec<std::net::SocketAddr>> {
     let Some(host) = url.host_str() else {
         return Err(AcpRegistryError::InsecureUrl(url.to_string()));
     };
-    if allow_loopback && is_loopback_host(host) {
-        return Ok(());
-    }
     let port = url.port_or_known_default().unwrap_or(443);
+    if allow_loopback && is_loopback_host(host) {
+        return tokio::net::lookup_host((host, port))
+            .await
+            .map(|addresses| addresses.collect::<Vec<_>>())
+            .map_err(|err| {
+                AcpRegistryError::InvalidRegistry(format!(
+                    "loopback DNS resolution failed for {host}: {err}"
+                ))
+            });
+    }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         if ip_is_forbidden(ip) {
             return Err(AcpRegistryError::InsecureUrl(format!(
                 "private or non-public IP destination is forbidden: {url}"
             )));
         }
-        return Ok(());
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
-    let addresses = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|err| AcpRegistryError::InvalidRegistry(format!("DNS resolution failed for {host}: {err}")))?;
-    let mut any = false;
-    for address in addresses {
-        any = true;
+    let addresses = tokio::net::lookup_host((host, port)).await.map_err(|err| {
+        AcpRegistryError::InvalidRegistry(format!("DNS resolution failed for {host}: {err}"))
+    })?;
+    let validated = addresses.collect::<Vec<_>>();
+    if validated.is_empty() {
+        return Err(AcpRegistryError::InvalidRegistry(format!(
+            "host '{host}' resolved to no addresses"
+        )));
+    }
+    for address in &validated {
         if ip_is_forbidden(address.ip()) {
             return Err(AcpRegistryError::InsecureUrl(format!(
                 "host '{host}' resolves to private or non-public IP {}",
@@ -1297,14 +1324,19 @@ async fn validate_network_destination(
             )));
         }
     }
-    if !any {
-        return Err(AcpRegistryError::InvalidRegistry(format!(
-            "host '{host}' resolved to no addresses"
-        )));
-    }
-    Ok(())
+    Ok(validated)
 }
 
+async fn validate_network_destination(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+) -> AcpRegistryResult<()> {
+    resolve_validated_destination(url, allow_loopback)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(test)]
 async fn validate_url_security(
     value: &str,
     allow_loopback: bool,
@@ -1324,19 +1356,26 @@ async fn send_validated_request(
         .build()?;
     let mut current = original.url().to_string();
     let mut headers = original.headers().clone();
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("opensui-acp/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
     for _hop in 0..=5 {
-        let url = validate_url_security(&current, allow_loopback).await?;
+        let url = validate_url_shape(&current, allow_loopback)?;
+        let resolved = resolve_validated_destination(&url, allow_loopback).await?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| AcpRegistryError::InsecureUrl(url.to_string()))?;
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("opensui-acp/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(host, &resolved)
+            .build()?;
         let response = client
             .get(url.clone())
             .headers(headers.clone())
             .send()
             .await?;
-        if response.status().is_redirection() && response.status() != reqwest::StatusCode::NOT_MODIFIED {
+        if response.status().is_redirection()
+            && response.status() != reqwest::StatusCode::NOT_MODIFIED
+        {
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
                 return Err(AcpRegistryError::InsecureUrl(format!(
                     "redirect without Location from {url}"
@@ -1345,9 +1384,12 @@ async fn send_validated_request(
             let location = location
                 .to_str()
                 .map_err(|_| AcpRegistryError::InsecureUrl("non-UTF8 redirect location".into()))?;
-            current = url.join(location).map_err(|_| {
-                AcpRegistryError::InsecureUrl(format!("invalid redirect location '{location}'"))
-            })?.to_string();
+            current = url
+                .join(location)
+                .map_err(|_| {
+                    AcpRegistryError::InsecureUrl(format!("invalid redirect location '{location}'"))
+                })?
+                .to_string();
             headers.remove(reqwest::header::AUTHORIZATION);
             continue;
         }
@@ -1406,7 +1448,6 @@ async fn read_response_capped(
     }
     Ok(bytes)
 }
-
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -1506,7 +1547,14 @@ fn extract_tar_reader<R: Read>(reader: R, destination: &Path) -> AcpRegistryResu
         #[cfg(unix)]
         if let Ok(mode) = entry.header().mode() {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(if mode & 0o111 != 0 { mode & 0o755 } else { mode & 0o644 }))?;
+            std::fs::set_permissions(
+                &output,
+                std::fs::Permissions::from_mode(if mode & 0o111 != 0 {
+                    mode & 0o755
+                } else {
+                    mode & 0o644
+                }),
+            )?;
         }
     }
     Ok(())
@@ -1566,7 +1614,14 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> AcpRegistryResult<()> {
         #[cfg(unix)]
         if let Some(mode) = file.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(if mode & 0o111 != 0 { mode & 0o755 } else { mode & 0o644 }))?;
+            std::fs::set_permissions(
+                &output,
+                std::fs::Permissions::from_mode(if mode & 0o111 != 0 {
+                    mode & 0o755
+                } else {
+                    mode & 0o644
+                }),
+            )?;
         }
     }
     Ok(())
@@ -1759,6 +1814,16 @@ mod tests {
             assert!(validate_version_component(version).is_err(), "{version:?}");
         }
         assert!(validate_version_component("1.2.3-rc.1+build").is_ok());
+    }
+
+    #[tokio::test]
+    async fn ipv4_mapped_ipv6_destinations_are_rejected() {
+        for url in ["https://[::ffff:127.0.0.1]/", "https://[::ffff:10.1.2.3]/"] {
+            assert!(
+                validate_url_security(url, false).await.is_err(),
+                "{url} unexpectedly passed"
+            );
+        }
     }
 
     #[test]

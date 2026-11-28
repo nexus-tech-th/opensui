@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use opensui_acp::{
-    AcpCommandSpec, AcpProtocolClient, AcpRegistryManager, AcpRegistrySource, ProviderRegistry,
-    ProviderTurnRequest,
+    AcpCommandSpec, AcpProtocolClient, AcpRegistryAdapter, AcpRegistryManager, AcpRegistrySource,
+    ProviderAdapter, ProviderRegistry, ProviderTurnRequest,
 };
 use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier};
 use serde_json::{json, Value};
@@ -342,7 +342,8 @@ async fn registry_syncs_with_etag_installs_updates_rolls_back_and_honors_overrid
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     let first = manager.sync_registry().await.unwrap();
     assert_eq!(first.source, AcpRegistrySource::Network);
     assert_eq!(first.document.agents.len(), 1);
@@ -434,7 +435,8 @@ async fn assert_malicious_archive_rejected(route: &str, archive: Vec<u8>) {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let err = manager
         .install_or_update_agent("demo-agent")
@@ -468,7 +470,8 @@ async fn offline_sync_falls_back_to_valid_local_cache() {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     assert_eq!(
         manager.sync_registry().await.unwrap().source,
         AcpRegistrySource::Network
@@ -503,7 +506,8 @@ async fn checksum_mismatch_rejects_binary_before_installation() {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let err = manager
         .install_or_update_agent("demo-agent")
@@ -550,7 +554,8 @@ exit 0
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("npx-data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
     assert_eq!(launch.program, "npx");
@@ -568,7 +573,8 @@ exit 0
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("uvx-data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
     assert_eq!(launch.program, "uvx");
@@ -593,7 +599,8 @@ async fn assert_archive_installs(archive_path: &str, archive: Vec<u8>) {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
     assert!(Path::new(&launch.program).is_file());
@@ -642,7 +649,8 @@ async fn provider_registry_registers_acp_agents_with_direct_lookup_and_metadata(
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let registry = ProviderRegistry::with_acp_registry(&manager);
     assert!(registry.get("acp:demo-agent").is_ok());
@@ -800,6 +808,49 @@ for line in sys.stdin:
     path
 }
 
+#[tokio::test]
+async fn tampered_installed_binary_is_refused_on_normal_adapter_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_version, archive, sha) = installable_registry_fixture("1.0.0");
+    let server = MockHttp::start("".into(), "etag-v1");
+    server.set_registry(
+        registry_document(&server.base_url, "1.0.0", "/agent.tar.gz", &sha),
+        "etag-v1",
+    );
+    server.add_route("/agent.tar.gz", archive);
+    let manager = AcpRegistryManager::with_registry_url(
+        tmp.path().join("data"),
+        format!("{}/registry.json", server.base_url),
+    )
+    .allow_insecure_loopback_for_tests();
+    manager.sync_registry().await.unwrap();
+    let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
+
+    let program = PathBuf::from(&launch.program);
+    let mut bytes = std::fs::read(&program).unwrap();
+    bytes[0] ^= 0x5a;
+    std::fs::write(&program, bytes).unwrap();
+
+    let agent = manager
+        .list_agents()
+        .unwrap()
+        .into_iter()
+        .find(|agent| agent.id == "demo-agent")
+        .unwrap();
+    let adapter = AcpRegistryAdapter::new(manager, agent);
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let err = adapter
+        .execute_turn(protocol_request(workspace, AccessPolicy::AutonomousPr))
+        .await
+        .expect_err("tampered binary must not execute");
+    let message = err.to_string();
+    assert!(
+        message.contains("integrity validation") || message.contains("digest mismatch"),
+        "{message}"
+    );
+}
+
 fn protocol_request(workspace: PathBuf, policy: AccessPolicy) -> ProviderTurnRequest {
     ProviderTurnRequest {
         thread_id: "thr".into(),
@@ -912,8 +963,14 @@ async fn fake_acp_stdio_agent_completes_lifecycle_permissions_deltas_and_native_
         initialize["params"]["clientCapabilities"]["fs"]["readTextFile"],
         true
     );
-    assert_eq!(initialize["params"]["clientCapabilities"]["terminal"], false);
-    assert_eq!(initialize["params"]["clientCapabilities"]["fs"]["writeTextFile"], false);
+    assert_eq!(
+        initialize["params"]["clientCapabilities"]["terminal"],
+        false
+    );
+    assert_eq!(
+        initialize["params"]["clientCapabilities"]["fs"]["writeTextFile"],
+        false
+    );
     let new_session = log
         .iter()
         .find_map(|v| {
@@ -1063,12 +1120,33 @@ async fn acp_stdio_agent_runs_interactively_inside_tier1_bwrap_when_available() 
         program: script.to_string_lossy().to_string(),
         args: vec![],
         env: [
-            ("FAKE_ACP_LOG".to_string(), log_path.to_string_lossy().to_string()),
-            ("FAKE_ACP_STATE".to_string(), workspace.join("session-state").to_string_lossy().to_string()),
-            ("FAKE_ACP_WORKSPACE".to_string(), workspace.to_string_lossy().to_string()),
-            ("FAKE_ACP_READ_FILE".to_string(), workspace.join("input.txt").to_string_lossy().to_string()),
-            ("FAKE_ACP_WRITE_FILE".to_string(), workspace.join("written.txt").to_string_lossy().to_string()),
-            ("FAKE_ACP_OUTSIDE_FILE".to_string(), tmp.path().join("outside.txt").to_string_lossy().to_string()),
+            (
+                "FAKE_ACP_LOG".to_string(),
+                log_path.to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_ACP_STATE".to_string(),
+                workspace
+                    .join("session-state")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            (
+                "FAKE_ACP_WORKSPACE".to_string(),
+                workspace.to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_ACP_READ_FILE".to_string(),
+                workspace.join("input.txt").to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_ACP_WRITE_FILE".to_string(),
+                workspace.join("written.txt").to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_ACP_OUTSIDE_FILE".to_string(),
+                tmp.path().join("outside.txt").to_string_lossy().to_string(),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -1111,7 +1189,8 @@ async fn registry_installed_binary_is_immutably_executable_inside_tier1() {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    ).allow_insecure_loopback_for_tests();
+    )
+    .allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
     assert!(launch.install_dir.is_some());
@@ -1122,12 +1201,33 @@ async fn registry_installed_binary_is_immutably_executable_inside_tier1() {
     let log_path = workspace.join("registry-tier1-log.jsonl");
     let mut spec = launch.command_spec();
     spec.env.extend([
-        ("FAKE_ACP_LOG".to_string(), log_path.to_string_lossy().to_string()),
-        ("FAKE_ACP_STATE".to_string(), workspace.join("session-state").to_string_lossy().to_string()),
-        ("FAKE_ACP_WORKSPACE".to_string(), workspace.to_string_lossy().to_string()),
-        ("FAKE_ACP_READ_FILE".to_string(), workspace.join("input.txt").to_string_lossy().to_string()),
-        ("FAKE_ACP_WRITE_FILE".to_string(), workspace.join("written.txt").to_string_lossy().to_string()),
-        ("FAKE_ACP_OUTSIDE_FILE".to_string(), tmp.path().join("outside.txt").to_string_lossy().to_string()),
+        (
+            "FAKE_ACP_LOG".to_string(),
+            log_path.to_string_lossy().to_string(),
+        ),
+        (
+            "FAKE_ACP_STATE".to_string(),
+            workspace
+                .join("session-state")
+                .to_string_lossy()
+                .to_string(),
+        ),
+        (
+            "FAKE_ACP_WORKSPACE".to_string(),
+            workspace.to_string_lossy().to_string(),
+        ),
+        (
+            "FAKE_ACP_READ_FILE".to_string(),
+            workspace.join("input.txt").to_string_lossy().to_string(),
+        ),
+        (
+            "FAKE_ACP_WRITE_FILE".to_string(),
+            workspace.join("written.txt").to_string_lossy().to_string(),
+        ),
+        (
+            "FAKE_ACP_OUTSIDE_FILE".to_string(),
+            tmp.path().join("outside.txt").to_string_lossy().to_string(),
+        ),
     ]);
     let mut req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
     req.sandbox_tier = SandboxTier::Tier1OsSandbox;
