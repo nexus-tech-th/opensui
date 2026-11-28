@@ -7,12 +7,16 @@ use chrono::{DateTime, Utc};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::error::{ConnectError, ConnectResult};
-use crate::identity::{blake2s256_digest, decode_b64u, encode_b64u};
-use crate::noise::PairingPsk;
+use crate::identity::{
+    blake2s256_digest, canonical_key_fingerprint, decode_b64u, encode_b64u, DeviceGrantV1,
+    DeviceIdentityV1, DevicePlatform, IdentityKeypair,
+};
+use crate::noise::{sas_from_transcript_hash, PairingPsk};
+use crate::repo::NewConnectDevice;
 
 pub const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
@@ -30,6 +34,10 @@ pub struct PairingRouteHint {
 pub struct PairingSessionConfig {
     pub environment_id: String,
     pub environment_noise_fingerprint: String,
+    /// Public X25519 Noise key used by remote clients to derive the relay mailbox.
+    /// It is not secret; including it in the QR payload avoids weakening mailbox
+    /// discovery to an unauthenticated directory lookup.
+    pub environment_noise_public_key: Option<String>,
     pub routes: Vec<PairingRouteHint>,
     pub relay_url: Option<String>,
     pub lan_hint: Option<String>,
@@ -46,6 +54,7 @@ impl PairingSessionConfig {
         Self {
             environment_id: environment_id.into(),
             environment_noise_fingerprint: environment_noise_fingerprint.into(),
+            environment_noise_public_key: None,
             routes: Vec::new(),
             relay_url: None,
             lan_hint: None,
@@ -53,6 +62,11 @@ impl PairingSessionConfig {
             requires_approval: true,
             ttl: PAIRING_TTL,
         }
+    }
+
+    pub fn with_environment_noise_public_key(mut self, public_key: impl Into<String>) -> Self {
+        self.environment_noise_public_key = Some(public_key.into());
+        self
     }
 }
 
@@ -94,6 +108,7 @@ impl fmt::Debug for PairingOffer {
 pub struct ScannedPairingOffer {
     pub environment_id: String,
     pub environment_noise_fingerprint: String,
+    pub environment_noise_public_key: Option<String>,
     pub session_id: String,
     pub psk: PairingPsk,
     pub relay_url: Option<String>,
@@ -108,6 +123,52 @@ pub enum PairingSessionStatus {
     Consumed,
     Expired,
     Exhausted,
+}
+
+/// Verified inputs produced by a completed remote Noise_XXpsk3 pairing handshake.
+///
+/// This type deliberately contains real remote public keys and the real transcript SAS.
+/// The host enrollment path must never substitute deterministic placeholder keys for
+/// these values: doing so would make later revocation and static-key authentication
+/// meaningless.
+#[derive(Clone, Debug)]
+pub struct RemoteNoiseEnrollmentInput {
+    pub pairing_session_id: String,
+    pub environment_id: String,
+    pub device: DeviceIdentityV1,
+    pub requested_scopes: Vec<String>,
+    pub parent_scopes: Vec<String>,
+    pub transcript_hash: [u8; 32],
+    pub handshake_sas: String,
+    /// SAS explicitly approved by the local host operator after comparing both sides.
+    pub host_approved_sas: String,
+    pub device_expires_at: Option<DateTime<Utc>>,
+}
+
+/// Real enrollment artifacts derived from the authenticated remote Noise identity.
+#[derive(Clone, Debug)]
+pub struct RemoteNoiseEnrollment {
+    pub new_device: NewConnectDevice,
+    pub grant: DeviceGrantV1,
+    pub sas: String,
+    pub transcript_hash_b64: String,
+}
+
+fn decode_device_public_key_32(value: &str) -> ConnectResult<[u8; 32]> {
+    let bytes = decode_b64u(value)?;
+    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| ConnectError::InvalidKeyMaterial)
+}
+
+fn device_platform_label(platform: &DevicePlatform) -> String {
+    match platform {
+        DevicePlatform::Ios => "ios".to_string(),
+        DevicePlatform::Android => "android".to_string(),
+        DevicePlatform::Macos => "macos".to_string(),
+        DevicePlatform::Linux => "linux".to_string(),
+        DevicePlatform::Windows => "windows".to_string(),
+        DevicePlatform::Web => "web".to_string(),
+        DevicePlatform::Unknown(value) => value.trim().to_ascii_lowercase(),
+    }
 }
 
 struct PairingSessionRecord {
@@ -177,6 +238,17 @@ impl PairingEngine {
             return Err(ConnectError::InvalidInput(
                 "pairing requires environment id and fingerprint".to_string(),
             ));
+        }
+        if let Some(public_key) = &config.environment_noise_public_key {
+            let decoded = decode_b64u(public_key)?;
+            if decoded.len() != 32 {
+                return Err(ConnectError::InvalidKeyMaterial);
+            }
+            if canonical_key_fingerprint("env", &decoded) != config.environment_noise_fingerprint {
+                return Err(ConnectError::InvalidInput(
+                    "environment Noise public key does not match pairing fingerprint".to_string(),
+                ));
+            }
         }
         if config.ttl.is_zero() || config.ttl > Duration::from_secs(15 * 60) {
             return Err(ConnectError::InvalidInput(
@@ -266,6 +338,123 @@ impl PairingEngine {
         Ok(())
     }
 
+    /// Return the in-memory PSK for an active pairing session so the host-side Noise
+    /// responder can use it. This never crosses the relay and is never persisted; the
+    /// redacting wrapper remains the only exposed form of the secret material.
+    pub fn noise_psk_for_session(&self, session_id: &str) -> ConnectResult<PairingPsk> {
+        let guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get(session_id).ok_or(ConnectError::PairingNotFound)?;
+        ensure_attempt_allowed(session, Utc::now())?;
+        Ok(session.psk.clone())
+    }
+
+    /// Count one remote pairing handshake attempt. This cap applies even when the
+    /// remote uses the QR/PSK path rather than typed-code lookup, preventing online
+    /// guessing or session-burning abuse through the relay.
+    pub fn record_remote_attempt(&self, session_id: &str) -> ConnectResult<u32> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        ensure_attempt_allowed(session, Utc::now())?;
+        session.attempt_count += 1;
+        Ok(session.attempt_count)
+    }
+
+    /// Complete enrollment from a real, already-finished Noise_XXpsk3 handshake.
+    ///
+    /// The caller must pass the remote static X25519/Ed25519 keys exactly as verified
+    /// from the handshake payload and transport identity. The method refuses enrollment
+    /// unless the host-approved SAS matches the real transcript SAS, consumes the
+    /// one-time pairing session, issues a non-widening signed device grant, and returns
+    /// real key material suitable for persistence in `connect_devices`.
+    pub fn complete_remote_noise_enrollment(
+        &self,
+        issuer: &IdentityKeypair,
+        input: RemoteNoiseEnrollmentInput,
+    ) -> ConnectResult<RemoteNoiseEnrollment> {
+        if input.pairing_session_id.trim().is_empty()
+            || input.device.device_id.trim().is_empty()
+            || input.device.device_id.len() > 128
+            || input.device.device_id.chars().any(char::is_control)
+            || input.device.label.trim().is_empty()
+            || input.device.label.len() > 120
+            || input.device.app_version.trim().is_empty()
+            || input.device.app_version.len() > 64
+        {
+            return Err(ConnectError::InvalidInput(
+                "remote enrollment session and device metadata are invalid".to_string(),
+            ));
+        }
+        let session_environment = self.environment_id(&input.pairing_session_id)?;
+        if session_environment != input.environment_id {
+            return Err(ConnectError::InvalidInput(
+                "pairing session environment mismatch".to_string(),
+            ));
+        }
+        let transcript_sas = sas_from_transcript_hash(&input.transcript_hash);
+        if input.handshake_sas != transcript_sas
+            || input.host_approved_sas != transcript_sas
+            || input.host_approved_sas.trim().is_empty()
+        {
+            return Err(ConnectError::PairingSasMismatch);
+        }
+        let noise_public_key = decode_device_public_key_32(&input.device.noise_public_key)?;
+        let signing_public_key = decode_device_public_key_32(&input.device.signing_public_key)?;
+        let platform = device_platform_label(&input.device.platform);
+        if platform.is_empty() || platform.len() > 32 || platform.chars().any(char::is_control) {
+            return Err(ConnectError::InvalidInput(
+                "remote device platform is invalid".to_string(),
+            ));
+        }
+        let noise_key_fingerprint = canonical_key_fingerprint("dev", &noise_public_key);
+        let signing_key_fingerprint = canonical_key_fingerprint("sig", &signing_public_key);
+        let grant = DeviceGrantV1::issue(
+            issuer,
+            input.environment_id.clone(),
+            input.device.device_id.clone(),
+            noise_key_fingerprint.clone(),
+            signing_key_fingerprint.clone(),
+            &input.parent_scopes,
+            input.requested_scopes.clone(),
+            input.device_expires_at,
+        )?;
+        // Immediately re-verify the signed artifact against the host's real Ed25519 key
+        // and the parent scope ceiling. Enrollment must never persist a grant that only
+        // appeared valid because construction and verification were skipped separately.
+        grant.verify_strict(
+            &issuer.signing_public_key_b64(),
+            &input.parent_scopes,
+            Utc::now(),
+        )?;
+
+        // `complete_remote_noise_enrollment` is itself the explicit host approval action:
+        // it is called only after the local approval authority has matched the displayed
+        // SAS. Approval and single-use consumption remain separate state transitions so
+        // a scan/lookup can never self-approve.
+        self.approve_on_host(&input.pairing_session_id)?;
+        self.consume(&input.pairing_session_id)?;
+
+        Ok(RemoteNoiseEnrollment {
+            new_device: NewConnectDevice {
+                environment_id: input.environment_id,
+                label: input.device.label,
+                platform,
+                app_version: Some(input.device.app_version),
+                noise_public_key: input.device.noise_public_key,
+                signing_public_key: input.device.signing_public_key,
+                key_fingerprint: noise_key_fingerprint,
+                signing_key_fingerprint,
+                scopes: grant.scopes.clone(),
+                paired_via: "remote-noise-xxpsk3".to_string(),
+                expires_at: input.device_expires_at,
+            },
+            grant,
+            sas: transcript_sas,
+            transcript_hash_b64: encode_b64u(&input.transcript_hash),
+        })
+    }
+
     /// Record explicit host approval after the UI displays device label, scopes,
     /// fingerprint and SAS. This method is intentionally separate from scan/lookup.
     pub fn approve_on_host(&self, session_id: &str) -> ConnectResult<()> {
@@ -331,12 +520,21 @@ fn validate_optional_hint_url(value: Option<&str>, relay: bool) -> ConnectResult
     let Some(value) = value else { return Ok(()) };
     let url = Url::parse(value)
         .map_err(|_| ConnectError::InvalidInput("pairing hint is not a valid URL".to_string()))?;
-    if relay && !matches!(url.scheme(), "wss" | "https") && url.host_str() != Some("localhost") {
+    if relay && !matches!(url.scheme(), "wss" | "https") && !is_loopback_host(&url) {
         return Err(ConnectError::InvalidInput(
             "relay pairing hint must use wss/https".to_string(),
         ));
     }
     Ok(())
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 fn generate_short_code() -> String {
@@ -388,6 +586,9 @@ fn build_pairing_qr_uri(
         query.append_pair("kind", "environment");
         query.append_pair("env", &config.environment_id);
         query.append_pair("fp", &config.environment_noise_fingerprint);
+        if let Some(public_key) = &config.environment_noise_public_key {
+            query.append_pair("npub", public_key);
+        }
         query.append_pair("sid", session_id);
         query.append_pair("psk", &encode_b64u(psk.as_bytes()));
         if let Some(relay) = &config.relay_url {
@@ -439,9 +640,21 @@ pub fn parse_pairing_qr_uri(uri: &str) -> ConnectResult<ScannedPairingOffer> {
             .cloned()
             .ok_or_else(|| ConnectError::InvalidInput(format!("pairing URI missing {key}")))
     };
+    let environment_noise_public_key = values.get("npub").cloned();
+    let environment_id = required("env")?;
+    let environment_noise_fingerprint = required("fp")?;
+    if let Some(public_key) = &environment_noise_public_key {
+        let decoded = decode_b64u(public_key)?;
+        if decoded.len() != 32
+            || canonical_key_fingerprint("env", &decoded) != environment_noise_fingerprint
+        {
+            return Err(ConnectError::InvalidKeyMaterial);
+        }
+    }
     Ok(ScannedPairingOffer {
-        environment_id: required("env")?,
-        environment_noise_fingerprint: required("fp")?,
+        environment_id,
+        environment_noise_fingerprint,
+        environment_noise_public_key,
         session_id: required("sid")?,
         psk: PairingPsk::from_bytes(psk_bytes),
         relay_url: values.get("relay").cloned(),
@@ -535,5 +748,99 @@ mod tests {
         assert!(!hash.contains(&normalized));
         let raw = URL_SAFE_NO_PAD.decode(hash.as_bytes()).unwrap();
         assert_eq!(raw.len(), 32);
+    }
+    fn remote_input(
+        offer: &PairingOffer,
+        device_identity: &IdentityKeypair,
+        transcript_hash: [u8; 32],
+    ) -> RemoteNoiseEnrollmentInput {
+        RemoteNoiseEnrollmentInput {
+            pairing_session_id: offer.session_id.clone(),
+            environment_id: offer.environment_id.clone(),
+            device: DeviceIdentityV1 {
+                device_id: "dev-remote-unit".to_string(),
+                label: "Remote unit-test phone".to_string(),
+                platform: DevicePlatform::Android,
+                app_version: "0.1-test".to_string(),
+                noise_public_key: device_identity.noise_public_key_b64(),
+                signing_public_key: device_identity.signing_public_key_b64(),
+            },
+            requested_scopes: vec!["orchestration:read".to_string()],
+            parent_scopes: vec![
+                "orchestration:read".to_string(),
+                "orchestration:write".to_string(),
+            ],
+            transcript_hash,
+            handshake_sas: sas_from_transcript_hash(&transcript_hash),
+            host_approved_sas: sas_from_transcript_hash(&transcript_hash),
+            device_expires_at: None,
+        }
+    }
+
+    #[test]
+    fn remote_noise_enrollment_issues_real_grant_and_consumes_one_time_session() {
+        let engine = PairingEngine::new();
+        let issuer = IdentityKeypair::generate();
+        let device_identity = IdentityKeypair::generate();
+        let offer = engine.create_session(config()).unwrap();
+        let transcript = [9u8; 32];
+        let enrollment = engine
+            .complete_remote_noise_enrollment(
+                &issuer,
+                remote_input(&offer, &device_identity, transcript),
+            )
+            .unwrap();
+        assert_eq!(enrollment.new_device.paired_via, "remote-noise-xxpsk3");
+        assert_eq!(
+            enrollment.new_device.noise_public_key,
+            device_identity.noise_public_key_b64()
+        );
+        assert_ne!(
+            enrollment.new_device.key_fingerprint,
+            enrollment.new_device.signing_key_fingerprint
+        );
+        enrollment
+            .grant
+            .verify_strict(
+                &issuer.signing_public_key_b64(),
+                &[
+                    "orchestration:read".to_string(),
+                    "orchestration:write".to_string(),
+                ],
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Consumed
+        );
+    }
+
+    #[test]
+    fn remote_noise_enrollment_requires_real_transcript_sas_and_nonwidening_scopes() {
+        let engine = PairingEngine::new();
+        let issuer = IdentityKeypair::generate();
+        let device_identity = IdentityKeypair::generate();
+        let offer = engine.create_session(config()).unwrap();
+        let mut input = remote_input(&offer, &device_identity, [7u8; 32]);
+        input.host_approved_sas = "0000-0000".to_string();
+        assert!(matches!(
+            engine.complete_remote_noise_enrollment(&issuer, input),
+            Err(ConnectError::PairingSasMismatch)
+        ));
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Pending
+        );
+
+        let mut widening = remote_input(&offer, &device_identity, [8u8; 32]);
+        widening.requested_scopes = vec!["admin:all".to_string()];
+        assert!(engine
+            .complete_remote_noise_enrollment(&issuer, widening)
+            .is_err());
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Pending
+        );
     }
 }

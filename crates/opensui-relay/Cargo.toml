@@ -24,6 +24,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+opensui-db.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 snow.workspace = true

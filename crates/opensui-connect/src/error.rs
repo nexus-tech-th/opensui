@@ -30,6 +30,20 @@ pub enum ConnectError {
     PairingApprovalRequired,
     #[error("pairing session not found")]
     PairingNotFound,
+    #[error("host-approved SAS does not match the Noise transcript SAS")]
+    PairingSasMismatch,
+    #[error("remote device key material does not match the authenticated Noise identity")]
+    DeviceKeyMismatch,
+    #[error("remote device is unknown, revoked, expired, or otherwise rejected")]
+    RemoteDeviceRejected,
+    #[error("remote peer closed the relay stream")]
+    RemoteStreamClosed,
+    #[error("websocket transport error: {0}")]
+    WebSocket(String),
+    #[error("relay protocol error: {0}")]
+    RelayProtocol(String),
+    #[error("relay reconnect attempt budget exhausted")]
+    RelayReconnectExhausted,
     #[error("route would silently downgrade transport security")]
     RouteDowngrade,
     #[error("route is not currently usable")]

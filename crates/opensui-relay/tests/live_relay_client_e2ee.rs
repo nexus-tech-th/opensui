@@ -1,0 +1,258 @@
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use opensui_connect::identity::{
+    DeviceIdentityV1, DevicePlatform, IdentityKeypair, RevocationRecord,
+};
+use opensui_connect::pairing::{parse_pairing_qr_uri, PairingEngine, PairingSessionConfig};
+use opensui_connect::relay_client::{
+    BoxedConnectFuture, PairingApprovalHandler, RelayClient, RelayClientConfig, RelayPeerClient,
+    RelayRpcHandler,
+};
+use opensui_connect::repo::ConnectRepository;
+use opensui_connect::ConnectError;
+use opensui_db::Database;
+use opensui_relay::{build_app, RelayState};
+use tokio::net::TcpListener;
+
+async fn start_relay() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let state = RelayState::new("epoch-live-client-e2e");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_app(state);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (addr, server)
+}
+
+fn device_identity(identity: &IdentityKeypair, device_id: &str) -> DeviceIdentityV1 {
+    DeviceIdentityV1 {
+        device_id: device_id.to_string(),
+        label: "Field Test iPhone".to_string(),
+        platform: DevicePlatform::Ios,
+        app_version: "0.1.0-test".to_string(),
+        noise_public_key: identity.noise_public_key_b64(),
+        signing_public_key: identity.signing_public_key_b64(),
+    }
+}
+
+fn assert_not_visible(haystack: &[u8], plaintext: &[u8]) {
+    assert!(
+        !haystack
+            .windows(plaintext.len())
+            .any(|window| window == plaintext),
+        "relay-visible bytes contain application plaintext"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let (addr, relay_server) = start_relay().await;
+    let relay_url = format!("ws://{addr}/ws");
+
+    let database = Database::connect_in_memory().await.unwrap();
+    let repository = ConnectRepository::new(database);
+    let pairing_engine = Arc::new(PairingEngine::new());
+    let host_identity = IdentityKeypair::generate();
+    let environment_id = "env-live-e2e".to_string();
+    let parent_scopes = vec!["rpc:read".to_string(), "rpc:write".to_string()];
+
+    let mut pairing_config = PairingSessionConfig::new(
+        environment_id.clone(),
+        host_identity.noise_fingerprint(true),
+    )
+    .with_environment_noise_public_key(host_identity.noise_public_key_b64());
+    pairing_config.relay_url = Some(relay_url.clone());
+    pairing_config.scopes = parent_scopes.clone();
+    pairing_config.requires_approval = true;
+    let offer = pairing_engine.create_session(pairing_config).unwrap();
+    let scanned_offer = parse_pairing_qr_uri(&offer.qr_uri).unwrap();
+    assert_eq!(
+        scanned_offer.environment_noise_public_key.as_deref(),
+        Some(host_identity.noise_public_key_b64().as_str())
+    );
+
+    let observed_host_sas = Arc::new(Mutex::new(None::<String>));
+    let observed_device_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let approval_sas = Arc::clone(&observed_host_sas);
+    let pairing_approver: PairingApprovalHandler = Arc::new(move |request| {
+        let approval_sas = Arc::clone(&approval_sas);
+        Box::pin(async move {
+            assert_eq!(request.requested_scopes, vec!["rpc:read".to_string()]);
+            assert_eq!(request.sas.replace('-', "").len(), 8);
+            *approval_sas.lock().unwrap() = Some(request.sas.clone());
+            Ok(true)
+        }) as BoxedConnectFuture<bool>
+    });
+    let rpc_devices = Arc::clone(&observed_device_ids);
+    let rpc_handler: RelayRpcHandler = Arc::new(move |device_id, plaintext| {
+        let rpc_devices = Arc::clone(&rpc_devices);
+        Box::pin(async move {
+            rpc_devices.lock().unwrap().push(device_id);
+            let mut response = b"host-secret-response:".to_vec();
+            response.extend_from_slice(&plaintext);
+            Ok(response)
+        }) as BoxedConnectFuture<Vec<u8>>
+    });
+
+    let host_client = RelayClient::new(RelayClientConfig {
+        relay_url: relay_url.clone(),
+        environment_id: environment_id.clone(),
+        environment_label: "Live Test Host".to_string(),
+        identity: host_identity.clone(),
+        pairing_engine: Arc::clone(&pairing_engine),
+        repository: repository.clone(),
+        parent_scopes: parent_scopes.clone(),
+        rpc_handler,
+        pairing_approver,
+        initial_reconnect_delay: Duration::from_millis(10),
+        max_reconnect_delay: Duration::from_millis(50),
+        max_reconnect_attempts: Some(3),
+        max_streams: 8,
+    })
+    .unwrap();
+    let host_connection = host_client.connect().await.unwrap();
+    let host_task = tokio::spawn(host_connection.run());
+
+    let companion_identity = IdentityKeypair::generate();
+    let companion = RelayPeerClient::new(
+        relay_url.clone(),
+        "companion-live-e2e",
+        companion_identity.clone(),
+    )
+    .unwrap();
+    let pairing_exchange = tokio::time::timeout(
+        Duration::from_secs(8),
+        companion.pair_with_offer_observed(
+            &scanned_offer,
+            device_identity(&companion_identity, "dev-live-companion"),
+            vec!["rpc:read".to_string()],
+            vec!["push".to_string()],
+        ),
+    )
+    .await
+    .expect("pairing timed out")
+    .unwrap();
+    for frame_bytes in &pairing_exchange.outbound_handshake_relay_frame_bytes {
+        assert_not_visible(frame_bytes, b"Field Test iPhone");
+        assert_not_visible(frame_bytes, b"dev-live-companion");
+        assert_not_visible(frame_bytes, b"rpc:read");
+    }
+    let mut paired_session = pairing_exchange.session;
+
+    assert_eq!(paired_session.sas().replace('-', "").len(), 8);
+    assert!(paired_session
+        .sas()
+        .replace('-', "")
+        .chars()
+        .all(|c| "0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(c)));
+    let host_sas = observed_host_sas
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("host approval observed transcript SAS");
+    assert_eq!(
+        paired_session.sas(),
+        host_sas,
+        "host and companion derive the same real Noise transcript SAS"
+    );
+    let grant = paired_session
+        .host_hello()
+        .device_grant
+        .clone()
+        .expect("initial pairing returns a signed device grant");
+    assert_eq!(grant.device_id, "dev-live-companion");
+    assert_eq!(grant.scopes, vec!["rpc:read".to_string()]);
+
+    let request_plaintext = b"client-secret-rpc-payload-live".to_vec();
+    let exchange = paired_session
+        .rpc_observed(request_plaintext.clone())
+        .await
+        .unwrap();
+    let expected_response = b"host-secret-response:client-secret-rpc-payload-live".to_vec();
+    assert_eq!(exchange.response, expected_response);
+    assert_not_visible(&exchange.request_ciphertext, &request_plaintext);
+    assert_not_visible(&exchange.request_relay_frame_bytes, &request_plaintext);
+    assert_not_visible(&exchange.response_ciphertext, &expected_response);
+    assert_not_visible(&exchange.request_relay_frame_bytes, b"rpc:read");
+    paired_session.close().await.unwrap();
+
+    // The signed grant plus the device's real static Noise key can reconnect without
+    // consuming another pairing offer. This proves enrollment persisted real key material.
+    let companion_reconnect = RelayPeerClient::new(
+        relay_url.clone(),
+        "companion-live-reconnect",
+        companion_identity.clone(),
+    )
+    .unwrap();
+    let mut resumed = companion_reconnect
+        .connect_paired_device(
+            &environment_id,
+            &host_identity.noise_public_key_b64(),
+            &host_identity.noise_fingerprint(true),
+            grant.clone(),
+            vec!["push".to_string()],
+        )
+        .await
+        .unwrap();
+    let resumed_response = resumed.rpc(b"post-pairing-ping".to_vec()).await.unwrap();
+    assert_eq!(
+        resumed_response,
+        b"host-secret-response:post-pairing-ping".to_vec()
+    );
+
+    // Once the host signs and persists revocation, the already-open Noise session must
+    // not remain an application-authority bypass: its next RPC is rejected and closed.
+    let revocation = RevocationRecord::issue(
+        &host_identity,
+        environment_id.clone(),
+        Some(grant.device_id.clone()),
+        Some(grant.noise_key_fingerprint.clone()),
+        "live test revocation",
+    )
+    .unwrap();
+    repository.revoke_device(&revocation).await.unwrap();
+    let active_after_revocation = resumed.rpc(b"must-not-reach-host".to_vec()).await;
+    match active_after_revocation {
+        Err(ConnectError::RemoteDeviceRejected) => {}
+        Err(err) => panic!("active revoked session failed with wrong error: {err:?}"),
+        Ok(_) => panic!("active revoked session unexpectedly completed an RPC"),
+    }
+    drop(resumed);
+
+    let rejected = companion_reconnect
+        .connect_paired_device(
+            &environment_id,
+            &host_identity.noise_public_key_b64(),
+            &host_identity.noise_fingerprint(true),
+            grant,
+            vec!["push".to_string()],
+        )
+        .await;
+    match rejected {
+        Err(ConnectError::RemoteDeviceRejected) => {}
+        Err(err) => panic!("revoked device reconnect failed with wrong error: {err:?}"),
+        Ok(_) => panic!("revoked device reconnect unexpectedly succeeded"),
+    }
+
+    let device_ids = observed_device_ids.lock().unwrap().clone();
+    assert_eq!(
+        device_ids,
+        vec![
+            "dev-live-companion".to_string(),
+            "dev-live-companion".to_string()
+        ],
+        "only pre-revocation encrypted RPCs reached the application handler"
+    );
+
+    host_task.abort();
+    relay_server.abort();
+}

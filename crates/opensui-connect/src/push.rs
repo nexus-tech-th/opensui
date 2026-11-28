@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -8,9 +8,12 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use chrono::{DateTime, Duration, Utc};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::{ConnectError, ConnectResult};
 use crate::identity::{DeviceId, EnvironmentId};
+use crate::presence::{ExplicitPresenceTracker, PresenceSignal};
+use crate::repo::ConnectRepository;
 
 pub const PUSH_ENVELOPE_VERSION: u8 = 1;
 pub const LIVE_ACTIVITY_PRIORITY_ALERT: u8 = 10;
@@ -308,9 +311,183 @@ impl Default for LiveActivityBudgeter {
     }
 }
 
+/// Push target whose secret notification key has already been resolved from secure
+/// storage by the caller. The coordinator never persists or logs this key; only sealed
+/// ciphertext and nonce enter `push_outbox`.
+#[derive(Clone)]
+pub struct PushNotificationTarget {
+    pub push_device_id: String,
+    pub connect_device_id: String,
+    pub notification_key: [u8; 32],
+}
+
+impl std::fmt::Debug for PushNotificationTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushNotificationTarget")
+            .field("push_device_id", &self.push_device_id)
+            .field("connect_device_id", &self.connect_device_id)
+            .field("notification_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for PushNotificationTarget {
+    fn drop(&mut self) {
+        self.notification_key.zeroize();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushEnqueueStatus {
+    Enqueued,
+    SuppressedByPresence,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushEnqueueOutcome {
+    pub status: PushEnqueueStatus,
+    pub push_outbox_id: Option<String>,
+    pub effective_priority: u8,
+}
+
+/// Host-side privacy-preserving push coordinator. It combines explicit presence,
+/// priority-10 budgeting, payload sealing, durable outbox enqueueing, and cross-device
+/// cancellation for attention items answered elsewhere.
+pub struct PushNotificationCoordinator {
+    presence: ExplicitPresenceTracker,
+    budgeter: LiveActivityBudgeter,
+    repository: ConnectRepository,
+    attention_outbox_ids: HashMap<String, Vec<String>>,
+}
+
+impl PushNotificationCoordinator {
+    pub fn new(repository: ConnectRepository) -> Self {
+        Self {
+            presence: ExplicitPresenceTracker::new(),
+            budgeter: LiveActivityBudgeter::default(),
+            repository,
+            attention_outbox_ids: HashMap::new(),
+        }
+    }
+
+    pub fn with_budgeter(repository: ConnectRepository, budgeter: LiveActivityBudgeter) -> Self {
+        Self {
+            presence: ExplicitPresenceTracker::new(),
+            budgeter,
+            repository,
+            attention_outbox_ids: HashMap::new(),
+        }
+    }
+
+    pub fn record_presence(&mut self, signal: PresenceSignal) {
+        self.presence.record(signal);
+    }
+
+    pub fn presence(&self) -> &ExplicitPresenceTracker {
+        &self.presence
+    }
+
+    /// Seal and enqueue one notification unless explicit cross-device presence proves it
+    /// is already being handled. Plaintext fields never touch SQLite; the repository row
+    /// contains only ciphertext, nonce, kind, priority, and delivery metadata.
+    pub async fn enqueue_notification(
+        &mut self,
+        target: &PushNotificationTarget,
+        payload: SealedNotificationPayload,
+        state_changed: bool,
+        ttl_seconds: u32,
+    ) -> ConnectResult<PushEnqueueOutcome> {
+        if payload.device_id != target.connect_device_id {
+            return Err(ConnectError::InvalidInput(
+                "push target device does not match notification payload".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        if self
+            .presence
+            .should_suppress_push(payload.attention_id.as_deref(), now)
+        {
+            return Ok(PushEnqueueOutcome {
+                status: PushEnqueueStatus::SuppressedByPresence,
+                push_outbox_id: None,
+                effective_priority: 0,
+            });
+        }
+        let budget = self.budgeter.authorize(payload.kind, state_changed, now);
+        // The durable outbox row id doubles as the AEAD associated-data message id. This
+        // lets the delivery worker reconstruct a verifiable envelope from `due_push_outbox`
+        // plus public device metadata without storing plaintext or secret key material.
+        let push_message_id = format!("push_{}", uuid::Uuid::new_v4().simple());
+        let sealed = seal_notification(&payload, &target.notification_key, &push_message_id)?;
+        let outbox_id = self
+            .repository
+            .enqueue_push_outbox_with_id(
+                &push_message_id,
+                &target.push_device_id,
+                payload.kind,
+                &sealed.ciphertext,
+                &sealed.nonce,
+                budget.effective_priority,
+                ttl_seconds,
+            )
+            .await?;
+        if let Some(attention_id) = &payload.attention_id {
+            self.attention_outbox_ids
+                .entry(attention_id.clone())
+                .or_default()
+                .push(outbox_id.clone());
+        }
+        Ok(PushEnqueueOutcome {
+            status: PushEnqueueStatus::Enqueued,
+            push_outbox_id: Some(outbox_id),
+            effective_priority: budget.effective_priority,
+        })
+    }
+
+    /// Record that an attention item was answered on another surface and cancel every
+    /// still-unsent push row this coordinator created for it. Already-sent rows remain
+    /// immutable delivery evidence.
+    pub async fn answer_attention_elsewhere(
+        &mut self,
+        attention_id: &str,
+        at: DateTime<Utc>,
+    ) -> ConnectResult<usize> {
+        self.presence.record(PresenceSignal::UserAnswered {
+            attention_id: attention_id.to_string(),
+            at,
+        });
+        self.cancel_attention_notifications(attention_id).await
+    }
+
+    /// Cancel unsent pushes associated with an attention id without otherwise recording
+    /// user input presence. Returns the number of rows transitioned to `cancelled`.
+    pub async fn cancel_attention_notifications(
+        &mut self,
+        attention_id: &str,
+    ) -> ConnectResult<usize> {
+        let ids = self
+            .attention_outbox_ids
+            .get(attention_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut cancelled = 0usize;
+        for id in &ids {
+            if self.repository.cancel_pending_push_outbox(id).await? {
+                cancelled += 1;
+            }
+        }
+        // Keep the index intact if any database cancellation fails so a caller can retry;
+        // already-cancelled rows are harmless no-ops on that retry.
+        self.attention_outbox_ids.remove(attention_id);
+        Ok(cancelled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presence::PresenceSignal;
+    use crate::repo::ConnectRepository;
 
     fn payload() -> SealedNotificationPayload {
         SealedNotificationPayload {
@@ -375,5 +552,130 @@ mod tests {
         let routine = budgeter.authorize(NotificationKind::RoutineProgress, true, now);
         assert_eq!(routine.effective_priority, 5);
         assert!(routine.allowed);
+    }
+
+    async fn coordinator_fixture() -> (ConnectRepository, PushNotificationTarget) {
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let repo = ConnectRepository::new(db);
+        repo.insert_device_with_id(
+            "dev-1",
+            crate::repo::NewConnectDevice {
+                environment_id: "env-1".to_string(),
+                label: "Test phone".to_string(),
+                platform: "ios".to_string(),
+                app_version: Some("0.1".to_string()),
+                noise_public_key: crate::identity::encode_b64u(&[1u8; 32]),
+                signing_public_key: crate::identity::encode_b64u(&[2u8; 32]),
+                key_fingerprint: "dev:test".to_string(),
+                signing_key_fingerprint: "sig:test".to_string(),
+                scopes: vec!["attention:respond".to_string()],
+                paired_via: "test".to_string(),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let push_device_id = repo
+            .insert_push_device(crate::repo::NewPushDevice {
+                connect_device_id: "dev-1".to_string(),
+                platform: "ios".to_string(),
+                provider: "apns".to_string(),
+                push_token_secret_ref: Some("vault://push-token".to_string()),
+                webpush_endpoint: None,
+                webpush_p256dh: None,
+                webpush_auth_secret_ref: None,
+                notification_key_ref: "vault://notification-key".to_string(),
+                language: Some("en".to_string()),
+                level: "active".to_string(),
+                preview_mode: "when-unlocked".to_string(),
+                sound: Some("default".to_string()),
+            })
+            .await
+            .unwrap();
+        (
+            repo,
+            PushNotificationTarget {
+                push_device_id,
+                connect_device_id: "dev-1".to_string(),
+                notification_key: [7u8; 32],
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn coordinator_seals_enqueues_and_cancels_pending_attention_push() {
+        let (repo, target) = coordinator_fixture().await;
+        let mut coordinator = PushNotificationCoordinator::new(repo.clone());
+        let plaintext_payload = payload();
+        let outcome = coordinator
+            .enqueue_notification(&target, plaintext_payload.clone(), false, 300)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, PushEnqueueStatus::Enqueued);
+        assert_eq!(outcome.effective_priority, 5);
+        let outbox_id = outcome.push_outbox_id.unwrap();
+        let due = repo.due_push_outbox(10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(!due[0].sealed_payload.is_empty());
+        assert!(!due[0]
+            .sealed_payload
+            .windows(b"Sui needs your approval".len())
+            .any(|window| window == b"Sui needs your approval"));
+        let push_device = repo
+            .push_device_by_id(&due[0].push_device_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let connect_device = repo
+            .device_by_id(&push_device.connect_device_id)
+            .await
+            .unwrap();
+        let reconstructed = SealedPushEnvelope {
+            v: PUSH_ENVELOPE_VERSION,
+            environment_id: connect_device.environment_id.clone(),
+            device_id: connect_device.id.clone(),
+            push_message_id: due[0].id.clone(),
+            nonce: due[0].payload_nonce.clone(),
+            ciphertext: due[0].sealed_payload.clone(),
+        };
+        assert_eq!(
+            open_notification(&reconstructed, &target.notification_key).unwrap(),
+            plaintext_payload
+        );
+        let cancelled = coordinator
+            .answer_attention_elsewhere("att-1", Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(cancelled, 1);
+        let status: String = sqlx::query_scalar("SELECT status FROM push_outbox WHERE id = ?")
+            .bind(outbox_id)
+            .fetch_one(repo.database().pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn coordinator_suppresses_only_explicit_recent_visible_presence() {
+        let (repo, target) = coordinator_fixture().await;
+        let mut coordinator = PushNotificationCoordinator::new(repo);
+        let now = Utc::now();
+        coordinator.record_presence(PresenceSignal::ClientVisible {
+            surface: crate::presence::ClientSurface::Desktop,
+            at: now,
+        });
+        let visible_only = coordinator
+            .enqueue_notification(&target, payload(), false, 300)
+            .await
+            .unwrap();
+        assert_eq!(visible_only.status, PushEnqueueStatus::Enqueued);
+
+        coordinator.record_presence(PresenceSignal::UserTyped { at: now });
+        let suppressed = coordinator
+            .enqueue_notification(&target, payload(), false, 300)
+            .await
+            .unwrap();
+        assert_eq!(suppressed.status, PushEnqueueStatus::SuppressedByPresence);
+        assert!(suppressed.push_outbox_id.is_none());
     }
 }
