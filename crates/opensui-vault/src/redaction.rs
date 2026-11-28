@@ -134,6 +134,15 @@ pub struct StreamingRedactor {
     /// each incoming chunk are discarded (they are conceptually inside the redacted
     /// token) until a whitespace terminator arrives.
     swallowing_secret_token: bool,
+    /// P0 R3h: after an unclosed PEM block hits the size cap, every subsequent byte is
+    /// conceptually inside the redacted key block and must be swallowed until a complete
+    /// `-----END ...-----` marker arrives. Without this, continuation base64 lines after
+    /// the cap leaked raw as plaintext.
+    swallowing_pem: bool,
+    /// Bounded (<=128 UTF-8-safe bytes) tail of the discarded PEM text, kept ONLY so a
+    /// `-----END ` marker split across the cap/chunk boundary is still detected. Never
+    /// emitted, never logged.
+    pem_end_tail: String,
 }
 
 impl StreamingRedactor {
@@ -142,6 +151,8 @@ impl StreamingRedactor {
             registry,
             pending: String::new(),
             swallowing_secret_token: false,
+            swallowing_pem: false,
+            pem_end_tail: String::new(),
         }
     }
 
@@ -160,10 +171,33 @@ impl StreamingRedactor {
         if chunk.is_empty() {
             return String::new();
         }
+        // P0 R3h PEM swallow state machine: while a redacted key block is open, every
+        // byte is swallowed until the COMPLETE end marker arrives. The bounded tail
+        // carries at most 128 bytes forward so a marker split across chunk boundaries
+        // (or right at the 64 KiB cap) is always detected.
+        let mut pem_remainder: Option<String> = None;
+        if self.swallowing_pem {
+            let combined = format!("{}{chunk}", self.pem_end_tail);
+            match pem_end_marker_end(&combined) {
+                Some(marker_end) => {
+                    self.swallowing_pem = false;
+                    self.pem_end_tail.clear();
+                    let rest = &combined[marker_end..];
+                    if rest.is_empty() {
+                        return String::new();
+                    }
+                    pem_remainder = Some(rest.to_string());
+                }
+                None => {
+                    self.pem_end_tail = utf8_safe_tail(&combined, 128);
+                    return String::new();
+                }
+            }
+        }
         // P0 R3g swallow state machine: after a suspect overflow drain, the token's
         // continuation bytes are conceptually inside the redaction marker. Discard
         // leading non-whitespace until the whitespace terminator proves the token ended.
-        let mut chunk = chunk;
+        let mut chunk = pem_remainder.as_deref().unwrap_or(chunk);
         if self.swallowing_secret_token {
             let skip: usize = chunk
                 .chars()
@@ -182,8 +216,10 @@ impl StreamingRedactor {
             }
         }
         self.pending.push_str(chunk);
-        self.contain_unclosed_pem();
         let mut out = String::new();
+        if let Some(pem_emission) = self.contain_unclosed_pem() {
+            out.push_str(&pem_emission);
+        }
         let emit_end = self.emit_end();
         if emit_end > 0 {
             let prefix: String = self.pending.drain(..emit_end).collect();
@@ -249,6 +285,19 @@ impl StreamingRedactor {
                     }
                 }
             }
+        }
+
+        // Unclosed PEM inside an overlarge buffer truncates exactly like the cap path:
+        // redacted before-block text + one marker, zero raw bytes retained, and the PEM
+        // swallowing state machine takes over until the end marker arrives.
+        if let Some(begin) = self.unclosed_pem_clamp() {
+            let before: String = self.pending.drain(..begin).collect();
+            let discarded = std::mem::take(&mut self.pending);
+            self.pem_end_tail = utf8_safe_tail(&discarded, 128);
+            self.swallowing_pem = true;
+            let mut emission = self.registry.redact_text(&before);
+            emission.push_str("[REDACTED_SECRET]");
+            return emission;
         }
 
         // Suspect detection mirrors the holdback analysis: unclosed PEM, introducer at
@@ -358,21 +407,32 @@ impl StreamingRedactor {
     /// buffered is by definition the tail of the stream: it cannot grow further, so a
     /// single whole-buffer redaction pass is exactly correct here.
     pub fn finish(&mut self) -> String {
+        // P0 R3h: end-of-stream resets both swallowing states. The discarded PEM tail is
+        // detection-only context — it is NEVER emitted, even here.
+        self.swallowing_pem = false;
+        self.swallowing_secret_token = false;
+        self.pem_end_tail.clear();
         let rest = std::mem::take(&mut self.pending);
         self.registry.redact_text(&rest)
     }
 
-    /// If an unclosed PEM block grows beyond the safety cap, redact the whole suspect
-    /// block in place so a malformed stream can neither leak key material nor grow memory
-    /// without bound.
-    fn contain_unclosed_pem(&mut self) {
+    /// If an unclosed PEM block grows beyond the safety cap, truncate it fail-safe:
+    /// emit the redacted text strictly BEFORE the block plus one marker, clear the
+    /// buffer, and enter the PEM swallowing state so continuation body lines can never
+    /// leak raw. Returns the emission when truncation fired.
+    fn contain_unclosed_pem(&mut self) -> Option<String> {
         const PEM_CAP: usize = 64 * 1024;
-        if let Some(begin) = self.unclosed_pem_clamp() {
-            if self.pending.len() - begin > PEM_CAP {
-                let redacted = "[REDACTED_SECRET]".to_string();
-                self.pending.replace_range(begin.., &redacted);
-            }
+        let begin = self.unclosed_pem_clamp()?;
+        if self.pending.len() - begin <= PEM_CAP {
+            return None;
         }
+        let before: String = self.pending.drain(..begin).collect();
+        let discarded = std::mem::take(&mut self.pending);
+        self.pem_end_tail = utf8_safe_tail(&discarded, 128);
+        self.swallowing_pem = true;
+        let mut emission = self.registry.redact_text(&before);
+        emission.push_str("[REDACTED_SECRET]");
+        Some(emission)
     }
 
     /// Byte index of an unclosed `-----BEGIN ` marker: a BEGIN with no subsequent END.
@@ -498,6 +558,29 @@ fn ends_with_ci(buf: &[u8], pat: &[u8]) -> bool {
             .iter()
             .zip(pat.iter())
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// End byte index of the first COMPLETE PEM end marker (`-----END [A-Z0-9 ]+-----`) in
+/// `haystack` — the same closing shape the PEM block regex requires. Returns None when
+/// the marker is absent or still incomplete.
+fn pem_end_marker_end(haystack: &str) -> Option<usize> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"-----END [A-Z0-9 ]+-----").expect("pem end regex"));
+    re.find(haystack).map(|m| m.end())
+}
+
+/// The last at-most-`max` bytes of `s`, floored UP to a UTF-8 char boundary so the
+/// result is always valid UTF-8. Used exclusively for the bounded PEM end-detection
+/// tail — never for emission.
+fn utf8_safe_tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut start = s.len() - max;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
 }
 
 /// Credential introducer stems (without their trailing separator). The separator —
@@ -736,6 +819,98 @@ mod tests {
         assert!(out.is_empty() || !out.contains("trailingtoken"));
         out.push_str(&redactor.finish());
         assert_eq!(out, "trailingtoken");
+    }
+
+    /// P0 R3h: an unclosed PEM hitting the 64 KiB cap must enter the swallowing state —
+    /// continuation base64 lines (and any canary) are discarded until the COMPLETE end
+    /// marker arrives, even when the marker itself is split across chunk boundaries.
+    #[test]
+    fn pem_cap_swallows_continuation_until_split_end_marker() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let canary = "SECONDBODYCANARY1234567890";
+        let mut all = String::new();
+        let push = |r: &mut StreamingRedactor, c: &str, all: &mut String| {
+            let out = r.push(c);
+            assert!(
+                !out.contains(canary),
+                "canary leaked in chunk emission: {out:?}"
+            );
+            assert!(
+                r.pending_len() <= MAX_PENDING_BYTES,
+                "pending overgrew bound: {}",
+                r.pending_len()
+            );
+            all.push_str(&out);
+        };
+
+        push(&mut redactor, "-----BEGIN PRIVATE KEY-----\n", &mut all);
+        // >70 KiB of base64 body lines: the cap fires mid-body.
+        let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODkwYWJjZGVm\n";
+        let mut streamed = 0usize;
+        while streamed < 70 * 1024 {
+            push(&mut redactor, line, &mut all);
+            streamed += line.len();
+        }
+        // Canary line arrives AFTER the cap: must be swallowed, never emitted.
+        push(&mut redactor, &format!("{canary}\n"), &mut all);
+        // The closing marker split across two pushes must still release the state.
+        push(&mut redactor, "-----END ", &mut all);
+        push(&mut redactor, "PRIVATE KEY-----\n", &mut all);
+        push(&mut redactor, "after_pem_ok\n", &mut all);
+        all.push_str(&redactor.finish());
+
+        assert!(
+            !all.contains(canary),
+            "canary survived in reassembled stream: {:?}",
+            &all[..all.len().min(300)]
+        );
+        assert!(
+            !all.contains("QUJDREVGR0h"),
+            "base64 body lines leaked: {:?}",
+            &all[..all.len().min(300)]
+        );
+        assert!(
+            all.contains("after_pem_ok\n"),
+            "post-PEM content must flow after the marker: {all:?}"
+        );
+        assert!(
+            all.contains("[REDACTED_SECRET]"),
+            "truncated PEM must emit exactly a redaction marker: {all:?}"
+        );
+    }
+
+    /// P0 R3h: a PEM that never closes must leak nothing at finish() — the detection
+    /// tail is context-only and is never emitted.
+    #[test]
+    fn pem_cap_unclosed_until_finish_leaks_zero_bytes() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let canary = "SECONDBODYCANARY1234567890";
+        let mut all = String::new();
+        all.push_str(&redactor.push("-----BEGIN PRIVATE KEY-----\n"));
+        let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODkwYWJjZGVm\n";
+        let mut streamed = 0usize;
+        while streamed < 70 * 1024 {
+            all.push_str(&redactor.push(line));
+            streamed += line.len();
+        }
+        all.push_str(&redactor.push(&format!("{canary}\n")));
+        all.push_str(&redactor.push("moretailwithoutendmarker123456789"));
+        all.push_str(&redactor.finish());
+        assert!(!all.contains(canary), "canary leaked: {all:?}");
+        assert!(
+            !all.contains("moretailwithoutendmarker"),
+            "unclosed tail leaked at finish: {all:?}"
+        );
+        assert!(
+            !all.contains("QUJDREVGR0h"),
+            "base64 body leaked: {all:?}"
+        );
+        assert_eq!(
+            all, "[REDACTED_SECRET]",
+            "unterminated PEM stream must be exactly one marker: {all:?}"
+        );
     }
 
     /// P0 R3g repro 1: `Bearer` + 100k spaces + token in ONE chunk overflows mid-token.
