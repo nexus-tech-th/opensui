@@ -1447,18 +1447,44 @@ fn shell_payload(command: &str, args: &[String]) -> Result<Option<String>, Strin
     ) {
         return Ok(None);
     }
-    for (index, arg) in args.iter().enumerate() {
-        let is_command_flag = arg == "-c"
-            || arg == "--command"
-            || (arg.starts_with('-')
-                && !arg.starts_with("--")
-                && arg.chars().skip(1).any(|ch| ch == 'c'));
-        if is_command_flag {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" || !arg.starts_with('-') {
+            return Err(format!(
+                "shell '{shell}' has a script operand or option terminator before -c"
+            ));
+        }
+        if arg == "-c" || arg == "--command" {
             let Some(payload) = args.get(index + 1) else {
                 return Err("shell -c invocation does not expose a script payload".into());
             };
             return Ok(Some(payload.clone()));
         }
+        if let Some(short) = arg.strip_prefix('-').filter(|_| !arg.starts_with("--")) {
+            if short.is_empty() {
+                return Err("shell '-' operand precedes a machine-checkable -c payload".into());
+            }
+            if short == "o" {
+                if args.get(index + 1).is_none() {
+                    return Err("shell -o option is missing its value".into());
+                }
+                index += 2;
+                continue;
+            }
+            if !short.chars().all(|ch| matches!(ch, 'c' | 'e' | 'u' | 'l')) {
+                return Err(format!("unknown shell short option '-{short}'"));
+            }
+            if short.contains('c') {
+                let Some(payload) = args.get(index + 1) else {
+                    return Err("shell -c invocation does not expose a script payload".into());
+                };
+                return Ok(Some(payload.clone()));
+            }
+            index += 1;
+            continue;
+        }
+        return Err(format!("unknown shell option '{arg}'"));
     }
     Err(format!(
         "shell '{shell}' was invoked without a machine-checkable -c payload"
@@ -1646,18 +1672,8 @@ fn validate_shell_command_segment(words: &[String]) -> Result<(), String> {
     if first == "!" || first.starts_with('!') {
         return Err("shell negation is not machine-checkable".into());
     }
-    if first
-        .split_once('=')
-        .map(|(name, _)| {
-            !name.is_empty()
-                && name
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                && !name.chars().next().unwrap_or('0').is_ascii_digit()
-        })
-        .unwrap_or(false)
-    {
-        return Err("shell assignment prefixes are not allowed in mediated commands".into());
+    if first.contains('=') {
+        return Err("equals-bearing command positions are not allowed in mediated commands".into());
     }
     if first.contains(['*', '?', '[', ']']) {
         return Err("shell glob metacharacters are not allowed in command position".into());
@@ -2123,7 +2139,11 @@ impl ClientRequestHandler {
                 }
             }
             "fetch" => {
-                if locations.is_empty() {
+                if locations.is_empty()
+                    || !locations
+                        .iter()
+                        .any(|location| valid_fetch_location(location))
+                {
                     reason = "fetch request did not expose verifiable locations".into();
                     false
                 } else if self.permission_ceiling >= AccessPolicy::AutonomousPr {
@@ -2638,15 +2658,53 @@ fn extract_tool_locations(tool_call: &Value) -> Vec<String> {
     if let Some(values) = tool_call.get("locations").and_then(Value::as_array) {
         for location in values {
             if let Some(path) = location.get("path").and_then(Value::as_str) {
-                locations.push(path.to_string());
-            } else if let Some(uri) = location.get("uri").and_then(Value::as_str) {
-                if let Some(path) = uri.strip_prefix("file://") {
+                if !path.trim().is_empty() {
                     locations.push(path.to_string());
+                }
+            }
+            if let Some(uri) = location.get("uri").and_then(Value::as_str) {
+                if let Some(path) = uri.strip_prefix("file://") {
+                    if !path.trim().is_empty() {
+                        locations.push(path.to_string());
+                    }
+                } else if !uri.trim().is_empty() {
+                    locations.push(uri.to_string());
                 }
             }
         }
     }
     locations
+}
+
+fn valid_fetch_location(location: &str) -> bool {
+    let location = location.trim();
+    if location.is_empty() || location.chars().any(char::is_control) {
+        return false;
+    }
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return reqwest::Url::parse(location)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .map(|host| !host.is_empty())
+            .unwrap_or(false);
+    }
+    let looks_like_uri = location
+        .find(':')
+        .map(|end| {
+            end > 0
+                && location[..end].chars().enumerate().all(|(index, ch)| {
+                    if index == 0 {
+                        ch.is_ascii_alphabetic()
+                    } else {
+                        ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')
+                    }
+                })
+        })
+        .unwrap_or(false);
+    if looks_like_uri {
+        return false;
+    }
+    Path::new(location).is_absolute()
 }
 
 fn workspace_path_contained(workspace: &Path, path: &Path) -> bool {
@@ -2993,6 +3051,41 @@ fn terminal_id(params: &Value) -> Result<String, (i64, String)> {
         .ok_or_else(|| (-32602, "terminal request requires terminalId".to_string()))
 }
 
+fn is_dangerous_terminal_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("BASH_FUNC_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "IFS"
+                | "CDPATH"
+                | "FPATH"
+                | "GLOBIGNORE"
+                | "PROMPT_COMMAND"
+                | "PS4"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "PATH"
+                | "GCONV_PATH"
+                | "HOSTALIASES"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "JAVA_TOOL_OPTIONS"
+                | "DOCKER_HOST"
+                | "CONTAINER_HOST"
+        )
+}
+
 fn parse_env_variables(value: Option<&Value>) -> Result<BTreeMap<String, String>, (i64, String)> {
     let mut env = BTreeMap::new();
     let Some(value) = value else {
@@ -3009,6 +3102,12 @@ fn parse_env_variables(value: Option<&Value>) -> Result<BTreeMap<String, String>
             return Err((
                 -32602,
                 "terminal env contains an invalid variable name".into(),
+            ));
+        }
+        if is_dangerous_terminal_env_name(name) {
+            return Err((
+                -32001,
+                format!("terminal env variable '{name}' can alter execution or startup behavior"),
             ));
         }
         let value = item
@@ -3124,6 +3223,16 @@ mod tests {
     }
 
     #[test]
+    fn fetch_locations_require_absolute_paths_or_valid_http_urls() {
+        assert!(valid_fetch_location("https://example.com/repository"));
+        assert!(valid_fetch_location("/tmp/source.txt"));
+        assert!(!valid_fetch_location(""));
+        assert!(!valid_fetch_location("relative/source.txt"));
+        assert!(!valid_fetch_location("javascript:alert(1)"));
+        assert!(!valid_fetch_location("https://"));
+    }
+
+    #[test]
     fn permission_evaluation_denies_execute_in_workspace_only() {
         let tmp = tempfile::tempdir().unwrap();
         let handler = ClientRequestHandler::new(
@@ -3149,6 +3258,40 @@ mod tests {
             .unwrap()
             .expect("line present");
         assert_eq!(line, text);
+    }
+
+    #[test]
+    fn terminal_env_rejects_execution_and_startup_hooks() {
+        let dangerous = json!([{ "name": "BASH_ENV", "value": "./startup.sh" }]);
+        assert!(parse_env_variables(Some(&dangerous)).is_err());
+        let lowercase = json!([{ "name": "pythonpath", "value": "/tmp/inject" }]);
+        assert!(parse_env_variables(Some(&lowercase)).is_err());
+        let benign = json!([{ "name": "OPENSUI_TEST", "value": "ok" }]);
+        assert!(parse_env_variables(Some(&benign)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn terminal_create_denies_bash_env_startup_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler = ClientRequestHandler::new(
+            tmp.path().canonicalize().unwrap(),
+            AccessPolicy::AutonomousPr,
+            SandboxTier::Tier0LocalTrusted,
+            None,
+            RedactionRegistry::new(),
+        );
+        let result = handler
+            .terminals
+            .create(
+                &handler,
+                &json!({
+                    "command": "bash",
+                    "args": ["-c", "echo benign"],
+                    "env": [{"name": "BASH_ENV", "value": "./startup.sh"}]
+                }),
+            )
+            .await;
+        assert!(result.is_err());
     }
 
     #[cfg(unix)]
@@ -3305,11 +3448,13 @@ mod tests {
             ("sh", vec!["-c", "! rm -rf ~"]),
             ("sh", vec!["-c", "2>/dev/null rm -rf ~"]),
             ("sh", vec!["-c", "X=1 rm -rf ~"]),
+            ("bash", vec!["-c", "X+=1 rm -rf ~"]),
             ("sh", vec!["-c", "/bin/r[m] -rf ~"]),
             ("sh", vec!["-c", "T=$HOME; rm -rf \"$T\""]),
             ("bash", vec!["-c", "builtin eval \"rm -rf ~\""]),
             ("command", vec!["-p", "rm", "-rf", "/"]),
             ("exec", vec!["-c", "rm", "-rf", "/"]),
+            ("/bin/sh", vec!["--", "./poc.sh", "-c", "echo benign"]),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(
@@ -3328,6 +3473,8 @@ mod tests {
             ("git", vec!["status"]),
             ("ls", vec!["-la"]),
             ("sh", vec!["-c", "echo ok && ls -la"]),
+            ("bash", vec!["-lc", "echo ok"]),
+            ("sh", vec!["-e", "-u", "-c", "echo ok"]),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert_eq!(
@@ -3371,6 +3518,15 @@ mod tests {
             }
         }));
         assert!(!fetch.allowed, "{}", fetch.reason);
+
+        let blank_fetch = handler.evaluate_permission(&json!({
+            "toolCall": {
+                "kind": "fetch",
+                "locations": [{"path": ""}],
+                "rawInput": {"url": "https://example.com"}
+            }
+        }));
+        assert!(!blank_fetch.allowed, "{}", blank_fetch.reason);
     }
 
     #[test]
