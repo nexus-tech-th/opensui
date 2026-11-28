@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use opensui_protocol::{AccessPolicy, RiskLevel, SandboxTier};
 use opensui_sandbox::container::validate_cache_mount_root;
 use opensui_sandbox::{
-    build_bwrap_args, build_container_args, detect_os_roots, probe_binary, probe_container_runtime,
-    BwrapExecPlan, ContainerExecPlan, ContainerRuntimeKind, NetworkPolicy, ResourceLimits,
+    build_bwrap_args, build_container_invocation, detect_os_roots, probe_binary,
+    probe_container_runtime, BwrapExecPlan, ContainerExecPlan, ContainerRuntimeKind, NetworkPolicy,
+    ResourceLimits,
 };
 use opensui_vault::{CommandRiskClassifier, RedactionRegistry};
 use opensui_worktree::SharedToolchainCachePool;
@@ -1233,19 +1234,19 @@ async fn build_tier2_plan(
         resource_limits: ResourceLimits::default(),
         cache_dirs,
     };
-    let mut args = build_container_args(&plan).map_err(|err| err.to_string())?;
     let container_name = format!("opensui-acp-{}", Uuid::new_v4().simple());
+    let invocation =
+        build_container_invocation(&plan, &container_name).map_err(|err| err.to_string())?;
+    let mut args = invocation.args().to_vec();
     if args
         .first()
         .map(|arg| arg == OsStr::new("run"))
         .unwrap_or(false)
     {
         args.insert(1, OsString::from("--interactive"));
-        args.insert(2, OsString::from("--name"));
-        args.insert(3, OsString::from(&container_name));
     }
     if let Some(install_dir) = registry_install_mount(command) {
-        insert_container_read_only_mount(&mut args, &install_dir);
+        insert_container_read_only_mount(&mut args, &install_dir)?;
     }
     let env_file = create_container_env_file(&env)?;
     if let Some(file) = &env_file {
@@ -1338,20 +1339,29 @@ fn insert_bwrap_read_only_mount(args: &mut Vec<OsString>, install_dir: &Path) {
     }
 }
 
-fn insert_container_read_only_mount(args: &mut Vec<OsString>, install_dir: &Path) {
+fn insert_container_read_only_mount(args: &mut Vec<OsString>, install_dir: &Path) -> Result<(), String> {
     if args.len() < 4 {
-        return;
+        return Ok(());
     }
-    // `build_container_args` ends with IMAGE /bin/sh -c COMMAND. Insert the
+    let Some(dir_str) = install_dir.to_str() else {
+        return Err(format!(
+            "container install mount path is not valid UTF-8: {}",
+            install_dir.display()
+        ));
+    };
+    if dir_str.is_empty() || dir_str.contains([',', '\n', '\r', '\0', '"']) {
+        return Err(format!(
+            "container install mount path contains unsupported mount syntax characters: {}",
+            install_dir.display()
+        ));
+    }
+    // `build_container_invocation` ends with IMAGE /bin/sh -c COMMAND. Insert the
     // mount immediately before the image so all runtime flags remain flags.
     let image_index = args.len() - 4;
-    let mount = OsString::from(format!(
-        "{}:{}:ro",
-        install_dir.display(),
-        install_dir.display()
-    ));
-    args.insert(image_index, OsString::from("--volume"));
+    let mount = OsString::from(format!("type=bind,source={dir_str},target={dir_str},readonly"));
+    args.insert(image_index, OsString::from("--mount"));
     args.insert(image_index + 1, mount);
+    Ok(())
 }
 
 fn canonical_workspace(path: &Path) -> Result<PathBuf, String> {
