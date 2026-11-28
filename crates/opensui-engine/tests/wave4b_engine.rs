@@ -108,7 +108,9 @@ async fn execute_turn_injects_cognition_streams_batched_deltas_and_records_usage
     redaction.register_secret(canary);
 
     let captured_instructions = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_turn_deltas = Arc::new(Mutex::new(Vec::<String>::new()));
     let capture = Arc::clone(&captured_instructions);
+    let capture_deltas = Arc::clone(&captured_turn_deltas);
     let canary_for_provider = canary.to_string();
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(MockProviderAdapter::new(
@@ -120,6 +122,13 @@ async fn execute_turn_injects_cognition_streams_batched_deltas_and_records_usage
                 .lock()
                 .unwrap()
                 .push(req.system_instructions.clone());
+            capture_deltas.lock().unwrap().push(
+                req.turn_context_deltas
+                    .iter()
+                    .map(|delta| delta.content.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             if let Some(delta) = &req.on_delta {
                 delta("hello ".into());
                 delta(format!("redacted {canary_for_provider}"));
@@ -150,15 +159,21 @@ async fn execute_turn_injects_cognition_streams_batched_deltas_and_records_usage
 
     let instructions = captured_instructions.lock().unwrap().clone();
     assert_eq!(instructions.len(), 1);
+    let turn_deltas = captured_turn_deltas.lock().unwrap().clone();
+    assert_eq!(turn_deltas.len(), 1);
     assert!(
-        instructions[0].contains("Run the verification gate before review or merge"),
-        "scoped SKILL.md directive missing from system instructions:\n{}",
-        instructions[0]
+        turn_deltas[0].contains("Run the verification gate before review or merge"),
+        "scoped SKILL.md directive missing from bounded turn-context delta:\n{}",
+        turn_deltas[0]
     );
     assert!(
-        instructions[0].contains("## Repository Context Pack"),
-        "token-budgeted context pack missing from system instructions:\n{}",
-        instructions[0]
+        !instructions[0].contains("Run the verification gate before review or merge"),
+        "volatile cognition should not invalidate the cacheable system prompt"
+    );
+    assert!(
+        turn_deltas[0].contains("Repository Context Pack"),
+        "token-budgeted context pack missing from bounded turn-context delta:\n{}",
+        turn_deltas[0]
     );
     let mut saw_delta = false;
     let mut saw_secret = false;

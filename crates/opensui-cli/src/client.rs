@@ -317,6 +317,20 @@ fn normalize_base_url(raw: &str) -> Result<String, DaemonError> {
             "OPENSUI_DAEMON_URL must use http:// or https:// and include a host",
         ));
     }
+    let host = parsed.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if parsed.scheme() == "http" && !loopback {
+        return Err(DaemonError::new(
+            DaemonErrorKind::InvalidConfig,
+            "OPENSUI_DAEMON_URL must use https:// for non-loopback remote daemons; plain http:// would expose the bearer token",
+        ));
+    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(DaemonError::new(
             DaemonErrorKind::InvalidConfig,
@@ -455,5 +469,16 @@ mod tests {
     #[test]
     fn percent_encoding_uses_uppercase_hex() {
         assert_eq!(encode_uri_component("a/b c"), "a%2Fb%20c");
+    }
+
+    #[test]
+    fn daemon_url_allows_loopback_http_and_remote_https_only() {
+        assert!(normalize_base_url("http://127.0.0.1:4310").is_ok());
+        assert!(normalize_base_url("http://localhost:4310").is_ok());
+        assert!(normalize_base_url("http://[::1]:4310").is_ok());
+        assert!(normalize_base_url("https://remote.example").is_ok());
+        let err = normalize_base_url("http://remote.example").unwrap_err();
+        assert_eq!(err.kind(), DaemonErrorKind::InvalidConfig);
+        assert!(err.to_string().contains("https://"));
     }
 }

@@ -305,7 +305,7 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
         }),
         json!({
             "name": "delegate_task",
-            "description": "Spawn a full-session child thread across any provider/model with clean task prompt and optional isolated git worktree.",
+            "description": "Delegate implementation to a child thread. The task brief must be self-contained, ownership-scoped, and contain no secrets. Async completion is reactive: end your turn after spawning; never poll in a loop.",
             "inputSchema": {
                 "type": "object",
                 "required": ["title", "task"],
@@ -328,7 +328,7 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
         }),
         json!({
             "name": "task_status",
-            "description": "Read a delegated task's workState, concise summary, and structured output.",
+            "description": "Read a delegated task's durable state, concise summary, and structured output when a wakeup, user question, or settlement decision requires inspection.",
             "inputSchema": { "type": "object", "required": ["task_id"], "properties": { "task_id": { "type": "string" } } }
         }),
         json!({
@@ -358,7 +358,7 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
         }),
         json!({
             "name": "ask_user",
-            "description": "Surface a structured decision card in the Needs You inbox.",
+            "description": "Surface a structured human-decision card only for genuine approvals, blockers, or decisions that cannot be safely inferred.",
             "inputSchema": { "type": "object", "required": ["title", "summary"], "properties": { "title": { "type": "string" }, "summary": { "type": "string" }, "options": { "type": "array", "items": { "type": "string" } } } }
         }),
         json!({
@@ -368,7 +368,7 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
         }),
         json!({
             "name": "mission_status",
-            "description": "List active missions or inspect one mission with item counts and progress.",
+            "description": "List or inspect mission progress only within the current thread lineage; mission state is durable control-plane truth, not prompt memory.",
             "inputSchema": { "type": "object", "properties": { "mission_id": { "type": "string" } } }
         }),
         json!({
@@ -403,22 +403,22 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
         }),
         json!({
             "name": "mission_dag",
-            "description": "Inspect the real mission DAG: items, dependencies, file pairs, and stuck signals.",
+            "description": "Inspect the lineage-scoped mission DAG: items, dependencies, file ownership pairs, verification state, and stuck signals.",
             "inputSchema": { "type": "object", "required": ["mission_id"], "properties": { "mission_id": { "type": "string" } } }
         }),
         json!({
             "name": "takeover_status",
-            "description": "Inspect human takeover leases for a thread or one takeover.",
+            "description": "Inspect lineage-scoped human takeover leases so work is not resumed or duplicated while a person is editing.",
             "inputSchema": { "type": "object", "properties": { "thread_id": { "type": "string" }, "takeover_id": { "type": "string" } } }
         }),
         json!({
             "name": "wiki_list",
-            "description": "List generated living-wiki pages for an indexed repository.",
+            "description": "List generated living-wiki pages only for the indexed repository or lineage visible to this session.",
             "inputSchema": { "type": "object", "required": ["repo_path"], "properties": { "repo_path": { "type": "string" } } }
         }),
         json!({
             "name": "pull_request_watch",
-            "description": "Inspect durable autonomous pull-request watch state and CI/review transitions.",
+            "description": "Orchestrator-only read access to durable PR watch projections and CI/review transitions. Delegated workers never receive PR-watch or monitoring instructions.",
             "inputSchema": { "type": "object", "properties": { "pr_id": { "type": "string" }, "watch_id": { "type": "string" } } }
         }),
         json!({

@@ -275,6 +275,71 @@ pub struct AcpSyncReport {
     pub total_catalog_agents: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpAutoUpdateMode {
+    Enabled,
+    Disabled,
+    SyncOnly,
+}
+
+impl AcpAutoUpdateMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::SyncOnly => "sync_only",
+        }
+    }
+}
+
+/// Background-update posture. Manual sync/install/update operations remain available in
+/// every mode; `Disabled` only suppresses the daemon's background loop.
+pub fn auto_update_mode_from_env() -> AcpAutoUpdateMode {
+    match std::env::var("OPENSUI_ACP_AUTO_UPDATE")
+        .unwrap_or_else(|_| "true".into())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "false" | "0" | "off" | "no" | "disabled" => AcpAutoUpdateMode::Disabled,
+        "sync_only" | "sync-only" | "synconly" => AcpAutoUpdateMode::SyncOnly,
+        _ => AcpAutoUpdateMode::Enabled,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcpRegistryCatalogAgent {
+    pub id: String,
+    pub provider_id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    pub distribution_kind: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub previous_version: Option<String>,
+    pub checksum_verified: bool,
+    pub update_available: bool,
+    pub disabled: bool,
+    #[serde(default)]
+    pub pinned_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcpRegistryCatalogSnapshot {
+    pub version: String,
+    #[serde(default)]
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub auto_update_enabled: bool,
+    pub auto_update_mode: String,
+    pub agents: Vec<AcpRegistryCatalogAgent>,
+}
+
 #[derive(Debug, Clone)]
 pub struct EffectiveAcpRegistry {
     pub document: AcpRegistryDocument,
@@ -615,6 +680,90 @@ impl AcpRegistryManager {
         Ok(self.read_installed()?.into_values().collect::<Vec<_>>())
     }
 
+    /// Offline-safe catalog projection for the authenticated HTTP control plane. A missing
+    /// or unreadable cache never prevents daemon boot or the status endpoint; it simply
+    /// produces an empty unsynced catalog while manual `sync` can retry upstream.
+    pub fn catalog_snapshot(&self) -> AcpRegistryCatalogSnapshot {
+        let state = self.read_state().unwrap_or_default();
+        let overrides = self.read_overrides().unwrap_or_default().agents;
+        let installed = self.read_installed().unwrap_or_default();
+        let document = self
+            .read_cached_registry()
+            .unwrap_or_else(|_| AcpRegistryDocument {
+                version: "unsynced".into(),
+                agents: Vec::new(),
+                extensions: Vec::new(),
+            });
+        let mode = auto_update_mode_from_env();
+        let mut agents = document
+            .agents
+            .iter()
+            .map(|agent| {
+                let override_entry = overrides.get(&agent.id);
+                let record = installed.get(&agent.id);
+                let active = record.map(|r| &r.active);
+                let distribution_kind = if override_entry
+                    .and_then(|entry| entry.command.as_ref())
+                    .is_some()
+                {
+                    "override".to_string()
+                } else {
+                    let distribution = override_entry
+                        .and_then(|entry| entry.distribution.clone())
+                        .unwrap_or_else(|| agent.distribution.clone());
+                    if distribution
+                        .binary
+                        .as_ref()
+                        .map(|binary| binary.contains_key(host_target_key()))
+                        .unwrap_or(false)
+                    {
+                        "binary"
+                    } else if distribution.npx.is_some() {
+                        "npx"
+                    } else if distribution.uvx.is_some() {
+                        "uvx"
+                    } else {
+                        "unavailable"
+                    }
+                    .to_string()
+                };
+                AcpRegistryCatalogAgent {
+                    id: agent.id.clone(),
+                    provider_id: format!("acp:{}", agent.id),
+                    name: agent.name.clone(),
+                    version: agent.version.clone(),
+                    description: agent.description.clone(),
+                    icon: agent.icon.clone(),
+                    distribution_kind,
+                    installed: active.is_some(),
+                    installed_version: active.map(|launch| launch.version.clone()),
+                    previous_version: record
+                        .and_then(|r| r.previous.as_ref())
+                        .map(|launch| launch.version.clone()),
+                    checksum_verified: active
+                        .map(|launch| launch.checksum_verified)
+                        .unwrap_or(false),
+                    update_available: active
+                        .map(|launch| {
+                            compare_versions(&launch.version, &agent.version) == Ordering::Less
+                        })
+                        .unwrap_or(false),
+                    disabled: override_entry.map(|entry| entry.disabled).unwrap_or(false),
+                    pinned_version: override_entry
+                        .and_then(|entry| entry.pinned_or_version().map(str::to_string)),
+                }
+            })
+            .collect::<Vec<_>>();
+        agents.sort_by(|a, b| a.id.cmp(&b.id));
+        AcpRegistryCatalogSnapshot {
+            version: document.version,
+            last_synced_at: state.fetched_at,
+            auto_update_enabled: mode != AcpAutoUpdateMode::Disabled,
+            auto_update_mode: mode.as_str().to_string(),
+            agents,
+        }
+    }
+
     /// Install or resolve the newest catalog version of an agent. Binary payload
     /// downloads are HTTPS-only (loopback HTTP is allowed for offline tests),
     /// size-capped, checksum-validated when declared, extracted with traversal
@@ -766,6 +915,21 @@ impl AcpRegistryManager {
             ))
         })?;
         Ok(launch)
+    }
+
+    /// Install or update with an explicit one-shot hashless-binary trust decision. The
+    /// default remains fail-closed; setting `allow_unverified_hashless` only affects this
+    /// invocation and the installed launch still pins the observed executable digest.
+    pub async fn install_or_update_agent_with_options(
+        &self,
+        agent_id: &str,
+        allow_unverified_hashless: bool,
+    ) -> AcpRegistryResult<AcpAgentLaunch> {
+        if allow_unverified_hashless && !self.allow_unverified_hashless_binaries {
+            let scoped = self.clone().allow_unverified_hashless_binaries();
+            return scoped.install_or_update_agent(agent_id).await;
+        }
+        self.install_or_update_agent(agent_id).await
     }
 
     /// Return the currently active launch record without installing anything.

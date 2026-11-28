@@ -404,16 +404,14 @@ fn compose_acp_prompt(
     resumed_existing_session: bool,
 ) -> String {
     let mut text = String::new();
-    if !resumed_existing_session {
-        if !supports_system_prompt && !req.system_instructions.trim().is_empty() {
-            text.push_str(req.system_instructions.trim());
-            text.push_str("\n\n");
-        }
-        if let Some(handoff) = &req.portable_handoff {
-            text.push_str(handoff);
-            text.push_str("\n---\n");
-        }
+    if !resumed_existing_session
+        && !supports_system_prompt
+        && !req.system_instructions.trim().is_empty()
+    {
+        text.push_str(req.system_instructions.trim());
+        text.push_str("\n\n");
     }
+    crate::providers::append_turn_context(&mut text, req, !resumed_existing_session);
     text.push_str(&req.prompt);
     text
 }
@@ -1339,7 +1337,10 @@ fn insert_bwrap_read_only_mount(args: &mut Vec<OsString>, install_dir: &Path) {
     }
 }
 
-fn insert_container_read_only_mount(args: &mut Vec<OsString>, install_dir: &Path) -> Result<(), String> {
+fn insert_container_read_only_mount(
+    args: &mut Vec<OsString>,
+    install_dir: &Path,
+) -> Result<(), String> {
     if args.len() < 4 {
         return Ok(());
     }
@@ -1358,7 +1359,9 @@ fn insert_container_read_only_mount(args: &mut Vec<OsString>, install_dir: &Path
     // `build_container_invocation` ends with IMAGE /bin/sh -c COMMAND. Insert the
     // mount immediately before the image so all runtime flags remain flags.
     let image_index = args.len() - 4;
-    let mount = OsString::from(format!("type=bind,source={dir_str},target={dir_str},readonly"));
+    let mount = OsString::from(format!(
+        "type=bind,source={dir_str},target={dir_str},readonly"
+    ));
     args.insert(image_index, OsString::from("--mount"));
     args.insert(image_index + 1, mount);
     Ok(())

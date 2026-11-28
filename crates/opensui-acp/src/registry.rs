@@ -212,6 +212,8 @@ impl ProviderRegistry {
         let Ok(agents) = manager.list_agents() else {
             return;
         };
+        let mut prepared = Vec::new();
+        let mut active_provider_ids = std::collections::HashSet::new();
         for agent in agents {
             let distribution_type = if agent
                 .distribution
@@ -231,6 +233,28 @@ impl ProviderRegistry {
             let adapter = AcpRegistryAdapter::new(manager.clone(), agent);
             let mut metadata = adapter.catalog_metadata();
             metadata.distribution_type = distribution_type.to_string();
+            active_provider_ids.insert(metadata.provider_id.clone());
+            prepared.push((metadata, adapter));
+        }
+
+        // Refresh is authoritative for the dynamic `acp:` namespace: disabled or removed
+        // catalog entries disappear from future lookups while already-running turns keep
+        // their Arc adapters safely until completion. Hand-written non-ACP providers are
+        // never touched.
+        {
+            let mut guard = self.adapters.write().expect("provider registry lock");
+            guard.retain(|provider_id, _| {
+                !provider_id.starts_with("acp:") || active_provider_ids.contains(provider_id)
+            });
+        }
+        {
+            let mut guard = self
+                .acp_metadata
+                .write()
+                .expect("ACP metadata registry lock");
+            guard.retain(|provider_id, _| active_provider_ids.contains(provider_id));
+        }
+        for (metadata, adapter) in prepared {
             let provider_id = metadata.provider_id.clone();
             self.acp_metadata
                 .write()
@@ -304,7 +328,12 @@ impl ProviderRegistry {
             Err(ProviderError::SessionExpired { .. }) => {
                 // Retry fresh on the same provider with deterministic Portable Handoff.
                 req.resume_session_id = None;
-                req.portable_handoff = Some(handoff_builder());
+                let handoff = handoff_builder();
+                crate::instructions::upsert_portable_handoff_delta(
+                    &mut req.turn_context_deltas,
+                    &handoff,
+                );
+                req.portable_handoff = Some(handoff);
                 let resp = primary_adapter.execute_turn(req.clone()).await?;
                 Ok((req.provider, req.model, resp, false))
             }
@@ -335,6 +364,10 @@ impl ProviderRegistry {
                     backup_req.model = backup.model.clone();
                     backup_req.reasoning_effort = backup.reasoning_effort.clone();
                     backup_req.resume_session_id = None;
+                    crate::instructions::upsert_portable_handoff_delta(
+                        &mut backup_req.turn_context_deltas,
+                        &handoff,
+                    );
                     backup_req.portable_handoff = Some(handoff.clone());
                     match adapter.execute_turn(backup_req).await {
                         Ok(resp) => {

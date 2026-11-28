@@ -1,7 +1,9 @@
+pub mod acp_registry_runtime;
 pub mod control_plane;
 pub mod error;
 pub mod mission_runtime;
 pub mod orchestrator;
+pub mod prompts;
 pub mod runtime_services;
 pub mod verifier;
 

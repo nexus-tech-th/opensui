@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::body::to_bytes;
 use axum::http::{Method, StatusCode};
-use opensui_acp::{MockProviderAdapter, ProviderRegistry};
+use opensui_acp::{AcpRegistryManager, MockProviderAdapter, ProviderRegistry};
 use opensui_connect::{ConnectRepository, IdentityKeypair, NewConnectDevice};
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
@@ -47,6 +47,32 @@ fn init_repo(path: &Path) {
     }
 }
 
+fn write_acp_cache(root: &Path, version: &str) {
+    let registry_dir = root.join("acp-registry");
+    std::fs::create_dir_all(&registry_dir).unwrap();
+    std::fs::write(
+        registry_dir.join("registry.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": "1.0.0",
+            "agents": [{
+                "id": "demo-agent",
+                "name": "Demo ACP Agent",
+                "version": version,
+                "description": "Hermetic package-only test agent",
+                "authors": ["OpenSUI Test"],
+                "license": "MIT",
+                "license_url": "https://example.invalid/license",
+                "distribution": {
+                    "npx": {"package": format!("demo-agent@{version}"), "args": ["--acp"]}
+                }
+            }],
+            "extensions": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 async fn fixture() -> (
     tempfile::TempDir,
     Arc<OrchestratorEngine>,
@@ -85,6 +111,12 @@ async fn fixture() -> (
         redaction,
         Some("http://127.0.0.1:4310/mcp".into()),
     );
+    write_acp_cache(tmp.path(), "1.0.0");
+    let acp_manager = Arc::new(
+        AcpRegistryManager::with_registry_url(tmp.path(), "http://127.0.0.1:9/registry.json")
+            .allow_insecure_loopback_for_tests(),
+    );
+    engine.attach_acp_registry(acp_manager);
     let router = build_router(Arc::clone(&engine));
     (tmp, engine, router, canary)
 }
@@ -598,4 +630,81 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
         .to_string();
     assert!(!psk.is_empty());
     assert_sqlite_has_no_canary(engine.db(), &psk).await;
+}
+
+#[tokio::test]
+async fn acp_registry_control_plane_is_authenticated_and_wires_catalog_install_update_rollback() {
+    let (_tmp, _engine, router, _canary) = fixture().await;
+
+    let unauthenticated = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/api/acp/registry")
+        .header("host", "127.0.0.1:4310")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = router.clone().oneshot(unauthenticated).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, _text, catalog) = request(&router, Method::GET, "/api/acp/registry", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["agents"][0]["id"], "demo-agent");
+    assert_eq!(catalog["agents"][0]["provider_id"], "acp:demo-agent");
+    assert_eq!(catalog["agents"][0]["distribution_kind"], "npx");
+    assert_eq!(catalog["agents"][0]["installed"], false);
+
+    let (status, text, sync) = request(&router, Method::POST, "/api/acp/registry/sync", None).await;
+    assert_eq!(status, StatusCode::OK, "sync failed: {text}");
+    assert_eq!(sync["synced"], true);
+    assert_eq!(sync["agent_count"], 1);
+    assert_eq!(sync["used_cache_fallback"], true);
+
+    let (status, text, install) = request(
+        &router,
+        Method::POST,
+        "/api/acp/registry/demo-agent/install",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "install failed: {text}");
+    assert_eq!(install["installed"], true);
+    assert_eq!(install["version"], "1.0.0");
+    assert_eq!(install["distribution_kind"], "npx");
+
+    let (status, _text, catalog) = request(&router, Method::GET, "/api/acp/registry", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["agents"][0]["installed"], true);
+    assert_eq!(catalog["agents"][0]["installed_version"], "1.0.0");
+
+    // Rewrite only the hermetic cached catalog version. The package distribution installer
+    // records launch metadata without downloading or executing the package.
+    write_acp_cache(_tmp.path(), "1.1.0");
+    let (status, text, update) = request(
+        &router,
+        Method::POST,
+        "/api/acp/registry/demo-agent/install",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update failed: {text}");
+    assert_eq!(update["version"], "1.1.0");
+    assert_eq!(update["previous_version"], "1.0.0");
+
+    let (status, text, rollback) = request(
+        &router,
+        Method::POST,
+        "/api/acp/registry/demo-agent/rollback",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rollback failed: {text}");
+    assert_eq!(rollback["rolled_back"], true);
+    assert_eq!(rollback["active_version"], "1.0.0");
+
+    let (status, text, sweep) =
+        request(&router, Method::POST, "/api/acp/registry/auto-update", None).await;
+    assert_eq!(status, StatusCode::OK, "auto-update failed: {text}");
+    assert!(sweep["checked"].as_u64().unwrap() >= 1);
+    assert!(sweep["updated"].is_u64());
+    assert!(sweep["skipped"].is_u64());
+    assert!(sweep["failed"].is_u64());
 }

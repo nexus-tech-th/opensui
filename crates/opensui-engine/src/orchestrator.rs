@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use opensui_acp::{
-    ContextHandoffService, InstructionBuilder, ProviderError, ProviderRegistry, ProviderTurnRequest,
+    AcpRegistryManager, ContextHandoffService, ProviderError, ProviderRegistry, ProviderTurnRequest,
 };
 use opensui_connect::{ConnectRepository, IdentityKeypair, OAuthTunnelManager, PairingEngine};
 use opensui_db::{Database, StreamBatcher};
@@ -14,6 +14,7 @@ use opensui_knowledge::{
     CognitionTurnInjector, CognitionTurnInput, ConsumerRole, KnowledgeRepository, RetrievalContext,
     SkillScanner,
 };
+use opensui_mcp::auth::tools_for_profile;
 use opensui_mcp::server::validate_output_against_schema;
 use opensui_mcp::{ControlPlaneBackend, McpError, McpSessionRegistry, SessionClaims};
 use opensui_missions::MissionRepository;
@@ -26,6 +27,10 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use crate::error::{EngineError, EngineResult};
+use crate::prompts::{
+    prompt_profile_for_execution, McpCallerProfile, PromptCompileInput, PromptCompiler,
+    TurnContextInput,
+};
 
 fn generate_daemon_token() -> String {
     use rand::RngCore;
@@ -103,6 +108,7 @@ pub struct OrchestratorEngine {
     pub(crate) connect_identity: IdentityKeypair,
     pub(crate) environment_id: String,
     pub(crate) cognition_root: PathBuf,
+    pub(crate) acp_registry: std::sync::RwLock<Option<Arc<AcpRegistryManager>>>,
     daemon_token: String,
     pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
     pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -231,6 +237,7 @@ impl OrchestratorEngine {
             connect_identity,
             environment_id,
             cognition_root,
+            acp_registry: std::sync::RwLock::new(None),
             daemon_token: daemon_token
                 .filter(|v| v.len() >= 32)
                 .or_else(|| {
@@ -260,6 +267,24 @@ impl OrchestratorEngine {
 
     pub fn providers(&self) -> &ProviderRegistry {
         &self.providers
+    }
+
+    /// Attach the official ACP registry manager and immediately layer every cached catalog
+    /// agent into the live provider registry. This is deliberately offline-safe: absent or
+    /// corrupt caches simply produce no dynamic providers until a later successful sync.
+    pub fn attach_acp_registry(&self, manager: Arc<AcpRegistryManager>) {
+        self.providers.register_acp_registry_agents(&manager);
+        *self.acp_registry.write().expect("ACP registry lock") = Some(manager);
+    }
+
+    pub fn acp_registry(&self) -> Option<Arc<AcpRegistryManager>> {
+        self.acp_registry.read().expect("ACP registry lock").clone()
+    }
+
+    pub fn refresh_acp_registry_providers(&self) {
+        if let Some(manager) = self.acp_registry() {
+            self.providers.register_acp_registry_agents(&manager);
+        }
     }
 
     pub fn vault(&self) -> &SecretBroker {
@@ -325,11 +350,7 @@ impl OrchestratorEngine {
         let Some(slot) = slot else {
             return false;
         };
-        let sender = slot
-            .cancel
-            .lock()
-            .expect("turn cancel lock")
-            .clone();
+        let sender = slot.cancel.lock().expect("turn cancel lock").clone();
         if let Some(tx) = sender {
             let _ = tx.send(true);
             true
@@ -854,6 +875,41 @@ impl OrchestratorEngine {
             }
         });
 
+        // Official ACP registry synchronization and safe automatic upgrades. The first run is
+        // asynchronous and cache-tolerant; daemon startup never depends on CDN reachability.
+        if self.acp_registry().is_some() {
+            let mode = opensui_acp::auto_update_mode_from_env();
+            if mode != opensui_acp::AcpAutoUpdateMode::Disabled {
+                let acp_engine = Arc::clone(self);
+                tokio::spawn(async move {
+                    let interval_secs = std::env::var("OPENSUI_ACP_SYNC_INTERVAL_SECS")
+                        .ok()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(6 * 60 * 60)
+                        .max(1);
+                    let initial_delay_ms = std::env::var("OPENSUI_ACP_INITIAL_SYNC_DELAY_MS")
+                        .ok()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(2_000);
+                    tokio::time::sleep(std::time::Duration::from_millis(initial_delay_ms)).await;
+                    loop {
+                        let result = if mode == opensui_acp::AcpAutoUpdateMode::SyncOnly {
+                            acp_engine.acp_sync_registry_now().await.map(|_| ())
+                        } else {
+                            acp_engine.acp_auto_update_now().await.map(|_| ())
+                        };
+                        if let Err(err) = result {
+                            tracing::debug!(
+                                error = %acp_engine.redaction().redact_text(&err.to_string()),
+                                "ACP registry background sync/update unavailable"
+                            );
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                    }
+                });
+            }
+        }
+
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -1014,15 +1070,27 @@ impl OrchestratorEngine {
                 let chosen = if let Some(bound) = sticky {
                     pairs.iter().find(|(a, _)| a.id == bound).or_else(|| {
                         pairs.iter().max_by(|(_, sa), (_, sb)| {
-                            let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
-                            let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                            let ra = sa
+                                .worst_window()
+                                .map(|w| w.remaining_percent())
+                                .unwrap_or(0.0);
+                            let rb = sb
+                                .worst_window()
+                                .map(|w| w.remaining_percent())
+                                .unwrap_or(0.0);
                             ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
                         })
                     })
                 } else {
                     pairs.iter().max_by(|(_, sa), (_, sb)| {
-                        let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
-                        let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                        let ra = sa
+                            .worst_window()
+                            .map(|w| w.remaining_percent())
+                            .unwrap_or(0.0);
+                        let rb = sb
+                            .worst_window()
+                            .map(|w| w.remaining_percent())
+                            .unwrap_or(0.0);
                         ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
                     })
                 };
@@ -1078,15 +1146,24 @@ impl OrchestratorEngine {
                                     thread.provider = provider.to_string();
                                     thread.model = model.to_string();
                                     has_headroom = true;
-                                } else if let Some((account, snap)) = backup_pairs.iter().max_by(|(_, sa), (_, sb)| {
-                                    let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
-                                    let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
-                                    ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
-                                }) {
+                                } else if let Some((account, snap)) =
+                                    backup_pairs.iter().max_by(|(_, sa), (_, sb)| {
+                                        let ra = sa
+                                            .worst_window()
+                                            .map(|w| w.remaining_percent())
+                                            .unwrap_or(0.0);
+                                        let rb = sb
+                                            .worst_window()
+                                            .map(|w| w.remaining_percent())
+                                            .unwrap_or(0.0);
+                                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                                    })
+                                {
                                     // P2-1 R3c: same account-configured reserve for the
                                     // backup account — a backup is only viable headroom
                                     // if ITS OWN reserve threshold is satisfied.
-                                    let backup_max_used_pct = 100.0 - account.interactive_reserve_percent;
+                                    let backup_max_used_pct =
+                                        100.0 - account.interactive_reserve_percent;
                                     let backup_headroom = snap
                                         .worst_window()
                                         .map(|w| w.used_percent <= backup_max_used_pct)
@@ -1189,20 +1266,12 @@ impl OrchestratorEngine {
             .db
             .find_delegated_task_by_child_thread(&thread.id)
             .await?;
-        let mut system_instructions = InstructionBuilder::build(
-            thread.runtime_instructions_profile,
-            &agent.standing_instructions,
-            child_task.as_ref().map(|t| t.role),
-            child_task
-                .as_ref()
-                .and_then(|t| t.output_schema.as_ref())
-                .is_some(),
-        );
+        let mut cognition_markdown: Option<String> = None;
+        let mut repository_context: Option<String> = None;
 
-        // Automatic Wave 4B cognition injection. Scoped directives, memory/failure learnings,
-        // and a token-budgeted repository context pack are assembled before the provider sees
-        // the prompt. Failures are intentionally non-fatal for exotic/non-repository paths but
-        // successful injections are durable evidence rather than prompt-only decoration.
+        // Automatic cognition retrieval is a per-turn delta, not part of the cacheable system
+        // prompt. The injector owns the hard token budget; failures are non-fatal so unusual
+        // workspaces cannot block the control-plane turn.
         if let Some(repo_path) = thread
             .repo_path
             .as_deref()
@@ -1240,12 +1309,7 @@ impl OrchestratorEngine {
                 );
                 if let Ok(bundle) = injector.build(CognitionTurnInput::new(retrieval)).await {
                     if !bundle.rendered_markdown.trim().is_empty() {
-                        system_instructions.push_str(
-                            "
-
-",
-                        );
-                        system_instructions.push_str(&bundle.rendered_markdown);
+                        cognition_markdown = Some(bundle.rendered_markdown);
                     }
                 }
                 if let Ok(pack) = self
@@ -1258,19 +1322,79 @@ impl OrchestratorEngine {
                 {
                     if let Some(markdown) = pack.get("summary_markdown").and_then(|v| v.as_str()) {
                         if !markdown.trim().is_empty() {
-                            system_instructions.push_str(
-                                "
-
-## Repository Context Pack
-
-",
-                            );
-                            system_instructions.push_str(markdown);
+                            repository_context = Some(markdown.to_string());
                         }
                     }
                 }
             }
         }
+
+        let prompt_profile = prompt_profile_for_execution(
+            thread.runtime_instructions_profile,
+            child_task.as_ref().map(|task| task.role),
+            child_task.as_ref().map(|task| task.isolation),
+        );
+        let caller_profile =
+            McpCallerProfile::new(tools_for_profile(thread.runtime_instructions_profile));
+        let mission_state = child_task.as_ref().map(|task| {
+            format!(
+                "delegated_task_id: {}\nrole: {}\nisolation: {}\ntarget_paths: {}\nverification: {}",
+                task.id,
+                task.role.as_str(),
+                task.isolation.as_str(),
+                if task.target_paths.is_empty() { "brief-scoped".into() } else { task.target_paths.join(", ") },
+                task.verify_command.as_deref().unwrap_or("brief verification")
+            )
+        });
+        let workspace_summary = format!(
+            "thread: {}\nrepo_path: {}\nworktree_path: {}\nbranch: {}\nprovider: {}\nmodel: {}",
+            thread.title,
+            thread.repo_path.as_deref().unwrap_or("none"),
+            thread.worktree_path.as_deref().unwrap_or("none"),
+            thread.worktree_branch.as_deref().unwrap_or("none"),
+            thread.provider,
+            thread.model
+        );
+        let wakeup_summary = (!matches!(created_by, CreatedBy::User)).then(|| {
+            format!(
+                "This turn was triggered by `{}` provenance, not by a new human user message. Treat the following prompt as control-plane wakeup context.",
+                created_by.as_str()
+            )
+        });
+        let compile_input = PromptCompileInput {
+            profile: prompt_profile,
+            caller: caller_profile,
+            access_policy: thread.permission_ceiling,
+            interaction_mode: InteractionMode::Default,
+            standing_instructions: (!agent.standing_instructions.trim().is_empty())
+                .then(|| agent.standing_instructions.clone()),
+            target_paths: child_task
+                .as_ref()
+                .map(|task| task.target_paths.clone())
+                .unwrap_or_default(),
+            verify_command: child_task
+                .as_ref()
+                .and_then(|task| task.verify_command.clone()),
+            output_schema_required: child_task
+                .as_ref()
+                .and_then(|task| task.output_schema.as_ref())
+                .is_some(),
+            turn_context: TurnContextInput {
+                cognition_markdown,
+                mission_state,
+                workspace_summary: Some(workspace_summary),
+                repository_context,
+                steering_messages: Vec::new(),
+                wakeup_summary,
+                portable_handoff: portable_handoff.clone(),
+                untrusted_webhook_payload: None,
+            },
+        };
+        let compiled_prompt = PromptCompiler::new(self.redaction().clone())
+            .compile(compile_input)
+            .map_err(|err| EngineError::InvalidState(err.to_string()))?;
+        let system_instructions = compiled_prompt.render_system_prompt();
+        let turn_context_deltas = compiled_prompt.turn_deltas.clone();
 
         let working_dir = thread
             .worktree_path
@@ -1393,6 +1517,7 @@ impl OrchestratorEngine {
             profile: thread.runtime_instructions_profile,
             resume_session_id: thread.provider_session_id.clone(),
             portable_handoff,
+            turn_context_deltas,
             prompt: redacted_prompt,
             mcp_endpoint_url: self.mcp_endpoint_url.clone(),
             mcp_session_token: Some(mcp_token.clone()),
@@ -1860,7 +1985,8 @@ impl OrchestratorEngine {
             .client_request_id
             .clone()
             .unwrap_or_else(|| format!("hold_{}", uuid::Uuid::new_v4().simple()));
-        let normalized_lock_paths = opensui_missions::driver::normalize_target_lock_paths(&req.target_paths);
+        let normalized_lock_paths =
+            opensui_missions::driver::normalize_target_lock_paths(&req.target_paths);
         self.path_locks
             .acquire(&repo_key, &lock_holder, &normalized_lock_paths)?;
         // RAII: any `?` below (thread creation, task insertion) releases the temporary
@@ -2116,7 +2242,11 @@ impl OrchestratorEngine {
                     AttentionKind::BuildBlocker,
                     &format!("Delegated task failed: {}", failed.title),
                     &summary,
-                    &["Inspect failure".into(), "Retry task".into(), "Cancel".into()],
+                    &[
+                        "Inspect failure".into(),
+                        "Retry task".into(),
+                        "Cancel".into(),
+                    ],
                 )
                 .await
             {
@@ -2124,12 +2254,8 @@ impl OrchestratorEngine {
                 self.queue_attention_notifications(&att).await;
             }
         }
-        self.reconcile_mission_for_task(
-            task_id,
-            opensui_missions::AttemptStatus::Failed,
-            &summary,
-        )
-        .await?;
+        self.reconcile_mission_for_task(task_id, opensui_missions::AttemptStatus::Failed, &summary)
+            .await?;
         self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
         self.maybe_wake_parent(&task.parent_thread_id).await?;
         Ok(())
@@ -2627,8 +2753,10 @@ Reasons: {}",
         if undelivered.is_empty() {
             return Ok(());
         }
-        let mut wakeup_body = String::from("## Delegated Subagent Completion Wakeup
-");
+        let mut wakeup_body = String::from(
+            "## Delegated Subagent Completion Wakeup
+",
+        );
         for t in &undelivered {
             wakeup_body.push_str(&format!(
                 "
@@ -2744,7 +2872,9 @@ Reasons: {}",
             // Terminal cancellation must always wake the parent so it never waits forever
             // on a child that will never complete. The durable idempotent outbox effect
             // guarantees delivery through the outbox worker even without Arc access here.
-            let wake_result = self.enqueue_parent_wakeup_durable(&task.parent_thread_id).await;
+            let wake_result = self
+                .enqueue_parent_wakeup_durable(&task.parent_thread_id)
+                .await;
             if let Err(err) = &wake_result {
                 tracing::warn!(
                     task_id = %task.id,
@@ -3142,10 +3272,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
         {
             let mut keep = Vec::new();
             for entry in missions.iter() {
-                let id = entry
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
+                let id = entry.get("id").and_then(|v| v.as_str()).map(str::to_string);
                 let visible = match id {
                     Some(id) => self.mcp_authorize_mission(caller, &id).await.is_ok(),
                     None => false,
@@ -3237,7 +3364,10 @@ impl ControlPlaneBackend for OrchestratorEngine {
             for entry in arr.iter() {
                 let pr_id = entry.get("id").and_then(|v| v.as_str()).map(str::to_string);
                 let visible = match pr_id {
-                    Some(id) => self.caller_can_access_pr(caller, &id).await.unwrap_or(false),
+                    Some(id) => self
+                        .caller_can_access_pr(caller, &id)
+                        .await
+                        .unwrap_or(false),
                     None => false,
                 };
                 flags.push(visible);
@@ -3359,9 +3489,9 @@ impl ControlPlaneBackend for EngineMcpBackend {
                 // P2-6 R3b: lock conflict text carries repo paths, target paths, and holder
                 // task ids — redact vault-registered material before it crosses the MCP
                 // trust boundary back into a child model's context.
-                EngineError::LockConflict(c) => McpError::InvalidParams(
-                    self.0.redaction().redact_text(&c.to_string()),
-                ),
+                EngineError::LockConflict(c) => {
+                    McpError::InvalidParams(self.0.redaction().redact_text(&c.to_string()))
+                }
                 other => McpError::Internal(other.to_string()),
             })?;
         Ok(json!({
@@ -3722,7 +3852,8 @@ impl OrchestratorEngine {
                 RuntimeInstructionsProfile::Orchestrator => {}
                 _ => {
                     return Err(McpError::PermissionDenied(
-                        "takeover listing requires an explicit in-scope thread or takeover id".into(),
+                        "takeover listing requires an explicit in-scope thread or takeover id"
+                            .into(),
                     ));
                 }
             }
@@ -3825,13 +3956,18 @@ impl OrchestratorEngine {
     }
 }
 
-
 /// Strip operator account metadata out of quota payloads for non-orchestrator MCP callers,
 /// keeping only the headroom signal a worker legitimately needs to pace itself.
 fn minimize_quota_for_worker(value: &serde_json::Value) -> serde_json::Value {
     fn headroom_of(entry: &serde_json::Value) -> serde_json::Value {
         let mut out = serde_json::Map::new();
-        for key in ["provider", "has_headroom", "remaining_pct", "window_kind", "status"] {
+        for key in [
+            "provider",
+            "has_headroom",
+            "remaining_pct",
+            "window_kind",
+            "status",
+        ] {
             if let Some(v) = entry.get(key) {
                 out.insert(key.to_string(), v.clone());
             }
@@ -3849,7 +3985,10 @@ fn minimize_quota_for_worker(value: &serde_json::Value) -> serde_json::Value {
                     serde_json::Value::Object(a)
                 })
                 .collect();
-            out.insert("accounts".to_string(), serde_json::Value::Array(minimized_accounts));
+            out.insert(
+                "accounts".to_string(),
+                serde_json::Value::Array(minimized_accounts),
+            );
         }
         serde_json::Value::Object(out)
     }

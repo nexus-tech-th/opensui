@@ -863,6 +863,7 @@ fn protocol_request(workspace: PathBuf, policy: AccessPolicy) -> ProviderTurnReq
         profile: RuntimeInstructionsProfile::Worker,
         resume_session_id: None,
         portable_handoff: None,
+        turn_context_deltas: Vec::new(),
         prompt: "first turn".into(),
         mcp_endpoint_url: Some("http://127.0.0.1:9999/mcp".into()),
         mcp_session_token: Some("secret-acp-token-canary".into()),

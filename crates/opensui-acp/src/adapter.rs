@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier};
+use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier, TurnContextDelta};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -66,8 +66,12 @@ pub struct ProviderTurnRequest {
     pub profile: RuntimeInstructionsProfile,
     /// Existing native provider session id if attempting resume.
     pub resume_session_id: Option<String>,
-    /// Budgeted Portable Handoff text injected when starting fresh / switching providers.
+    /// Budgeted Portable Handoff text retained for session-continuity decisions. New
+    /// compiler-generated context is carried in `turn_context_deltas`; legacy callers that
+    /// only set this field still have it rendered by provider adapters.
     pub portable_handoff: Option<String>,
+    /// Dynamic per-turn context separated from cacheable system instructions.
+    pub turn_context_deltas: Vec<TurnContextDelta>,
     pub prompt: String,
     /// Optional scoped MCP connection info injected into the provider CLI.
     pub mcp_endpoint_url: Option<String>,
@@ -95,6 +99,7 @@ impl fmt::Debug for ProviderTurnRequest {
             .field("profile", &self.profile)
             .field("resume_session_id", &self.resume_session_id)
             .field("portable_handoff", &self.portable_handoff)
+            .field("turn_context_deltas", &self.turn_context_deltas)
             .field("prompt", &self.prompt)
             .field("mcp_endpoint_url", &self.mcp_endpoint_url)
             .field(

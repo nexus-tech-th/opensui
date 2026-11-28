@@ -56,4 +56,12 @@ pub enum WsServerEvent {
     NotificationDispatched {
         notification: serde_json::Value,
     },
+    /// Official ACP registry catalog/install state changed. Details are control-plane
+    /// metadata only (versions, checksums, counts); no secret-bearing command output is included.
+    AcpRegistryUpdated {
+        action: String,
+        agent_id: Option<String>,
+        version: Option<String>,
+        details: serde_json::Value,
+    },
 }
