@@ -149,9 +149,10 @@ impl MemoryDrive {
         provenance_source: &str,
         redaction: &RedactionRegistry,
     ) -> KnowledgeResult<MemoryWriteResult> {
-        let (entry, changed) = self.add_entry_inner(note_path, body, provenance_source, redaction)?;
+        let (entry, changed) =
+            self.add_entry_inner(note_path, body, provenance_source, redaction)?;
         let commit_sha = if changed && self.git_commits_enabled {
-            self.commit_pending_write()?
+            self.commit_pending_write_for(note_path)?
         } else {
             None
         };
@@ -264,7 +265,7 @@ impl MemoryDrive {
     pub fn write_note(&self, note_path: &str, content: &str) -> KnowledgeResult<()> {
         let changed = self.write_note_inner(note_path, content)?;
         if changed && self.git_commits_enabled {
-            self.commit_pending_write()?;
+            self.commit_pending_write_for(note_path)?;
         }
         Ok(())
     }
@@ -292,7 +293,7 @@ impl MemoryDrive {
     pub fn remove_lines(&self, note_path: &str, line_numbers: &[usize]) -> KnowledgeResult<usize> {
         let removed = self.remove_lines_inner(note_path, line_numbers)?;
         if removed > 0 && self.git_commits_enabled {
-            self.commit_pending_write()?;
+            self.commit_pending_write_for(note_path)?;
         }
         Ok(removed)
     }
@@ -323,23 +324,103 @@ impl MemoryDrive {
     /// when the index is already clean. The author and committer are deterministic local OpenSUI
     /// bot identities independent of the host user's Git configuration.
     pub fn commit_pending(&self) -> KnowledgeResult<Option<String>> {
-        self.commit_pending_write()
+        self.commit_pending_fixed("memory: update cognition entries", &[])
     }
 
-    pub(crate) fn commit_pending_write(&self) -> KnowledgeResult<Option<String>> {
-        self.commit_pending_fixed("memory: update cognition entries")
+    pub(crate) fn commit_pending_write_for(
+        &self,
+        note_path: &str,
+    ) -> KnowledgeResult<Option<String>> {
+        let path = normalize_note_path(note_path)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        self.commit_pending_fixed("memory: update cognition entries", &[path])
     }
 
-    pub(crate) fn commit_pending_consolidation(&self) -> KnowledgeResult<Option<String>> {
-        self.commit_pending_fixed("memory: consolidate cognition entries")
+    pub(crate) fn commit_pending_consolidation_for(
+        &self,
+        note_paths: &[String],
+    ) -> KnowledgeResult<Option<String>> {
+        self.commit_pending_fixed("memory: consolidate cognition entries", note_paths)
     }
 
-    fn commit_pending_fixed(&self, message: &'static str) -> KnowledgeResult<Option<String>> {
+    fn commit_pending_fixed(
+        &self,
+        message: &'static str,
+        expected_paths: &[String],
+    ) -> KnowledgeResult<Option<String>> {
         self.initialize()?;
-        let add = self.run_git(["add", "-A"])?;
+        let mut expected: Vec<String> = expected_paths.to_vec();
+        expected.sort();
+        expected.dedup();
+        for path in &expected {
+            normalize_note_path(path)?;
+        }
+        for baseline in ["MEMORY.md", "memory/preferences.md"] {
+            if self.root.join(baseline).is_file()
+                && !self
+                    .run_git(["ls-files", "--error-unmatch", baseline])
+                    .map(|output| output.status.success())
+                    .unwrap_or(false)
+                && !expected.iter().any(|path| path == baseline)
+            {
+                expected.push(baseline.to_string());
+            }
+        }
+        expected.sort();
+        expected.dedup();
+
+        let already_staged = self.run_git(["diff", "--cached", "--name-only", "-z"])?;
+        if !already_staged.status.success() {
+            return Err(git_failure("diff", already_staged.status.code()));
+        }
+        let staged_text = String::from_utf8_lossy(&already_staged.stdout);
+        let pre_staged: Vec<&str> = staged_text
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .collect();
+        if pre_staged
+            .iter()
+            .any(|path| !expected.iter().any(|expected| expected == path))
+        {
+            return Err(KnowledgeError::Git(
+                "refusing memory commit because unrelated paths are already staged".to_string(),
+            ));
+        }
+
+        let registry = RedactionRegistry::new();
+        for relative in &expected {
+            let absolute = self.root.join(relative);
+            if absolute.is_file() {
+                ensure_no_secret_material(&std::fs::read_to_string(&absolute)?, &registry)?;
+            }
+        }
+
+        let mut add_args = vec!["add", "--"];
+        add_args.extend(expected.iter().map(String::as_str));
+        let add = self.run_git(add_args)?;
         if !add.status.success() {
             return Err(git_failure("add", add.status.code()));
         }
+
+        let names = self.run_git(["diff", "--cached", "--name-only", "-z"])?;
+        if !names.status.success() {
+            return Err(git_failure("diff", names.status.code()));
+        }
+        let names_text = String::from_utf8_lossy(&names.stdout);
+        let mut staged: Vec<String> = names_text
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect();
+        staged.sort();
+        if staged != expected {
+            return Err(KnowledgeError::Git(format!(
+                "refusing memory commit because staged paths differ from expected memory notes (staged: {})",
+                staged.join(", ")
+            )));
+        }
+
         let diff = self.run_git(["diff", "--cached", "--quiet"])?;
         match diff.status.code() {
             Some(0) => return Ok(None),
@@ -364,7 +445,11 @@ impl MemoryDrive {
         }
     }
 
-    fn run_git<const N: usize>(&self, args: [&str; N]) -> KnowledgeResult<std::process::Output> {
+    fn run_git<I, S>(&self, args: I) -> KnowledgeResult<std::process::Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
         Command::new("git")
             .arg("-C")
             .arg(&self.root)
@@ -551,5 +636,27 @@ mod tests {
             normalize_note_path("repos/example").unwrap(),
             PathBuf::from("memory/repos/example.md")
         );
+    }
+    #[test]
+    fn unrelated_untracked_secret_is_never_staged_or_committed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drive = MemoryDrive::new(tmp.path());
+        drive.initialize().unwrap();
+        std::fs::write(tmp.path().join("unrelated.env"), "TOKEN=must-not-enter-git").unwrap();
+        let registry = RedactionRegistry::new();
+        drive
+            .add_entry("memory/test.md", "safe lesson", "test", &registry)
+            .unwrap();
+        let status = drive.git_status_short().unwrap();
+        assert!(status.contains("?? unrelated.env"));
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(tmp.path())
+            .args(["show", "--name-only", "--format=", "HEAD"])
+            .output()
+            .unwrap();
+        let committed = String::from_utf8_lossy(&head.stdout);
+        assert!(committed.contains("memory/test.md"));
+        assert!(!committed.contains("unrelated.env"));
     }
 }

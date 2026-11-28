@@ -5,8 +5,8 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::error::{QuotaError, QuotaResult};
-use crate::probe::FailureClass;
 use crate::pricing::{ModelPricing, PricingEngine};
+use crate::probe::FailureClass;
 use crate::recovery::{arm_key, recovery_state_at, resume_key, RecoveryState};
 use crate::types::{
     AuthKind, BudgetPolicy, BudgetScopeType, PoolStrategy, ProbeEvidence, ProviderAccount,
@@ -148,12 +148,12 @@ impl QuotaRepository {
         enabled_only: bool,
     ) -> QuotaResult<Vec<ProviderAccount>> {
         let rows = match (provider, enabled_only) {
-            (Some(provider), true) => {
-                sqlx::query("SELECT * FROM provider_accounts WHERE provider = ? AND enabled = 1 ORDER BY id")
-                    .bind(provider)
-                    .fetch_all(self.db.pool())
-                    .await?
-            }
+            (Some(provider), true) => sqlx::query(
+                "SELECT * FROM provider_accounts WHERE provider = ? AND enabled = 1 ORDER BY id",
+            )
+            .bind(provider)
+            .fetch_all(self.db.pool())
+            .await?,
             (Some(provider), false) => {
                 sqlx::query("SELECT * FROM provider_accounts WHERE provider = ? ORDER BY id")
                     .bind(provider)
@@ -161,9 +161,11 @@ impl QuotaRepository {
                     .await?
             }
             (None, true) => {
-                sqlx::query("SELECT * FROM provider_accounts WHERE enabled = 1 ORDER BY provider, id")
-                    .fetch_all(self.db.pool())
-                    .await?
+                sqlx::query(
+                    "SELECT * FROM provider_accounts WHERE enabled = 1 ORDER BY provider, id",
+                )
+                .fetch_all(self.db.pool())
+                .await?
             }
             (None, false) => {
                 sqlx::query("SELECT * FROM provider_accounts ORDER BY provider, id")
@@ -174,7 +176,11 @@ impl QuotaRepository {
         rows.iter().map(row_to_account).collect()
     }
 
-    pub async fn mark_probe_success(&self, account_id: &str, checked_at: DateTime<Utc>) -> QuotaResult<()> {
+    pub async fn mark_probe_success(
+        &self,
+        account_id: &str,
+        checked_at: DateTime<Utc>,
+    ) -> QuotaResult<()> {
         sqlx::query(
             "UPDATE provider_accounts SET health_state = 'OK', health_message = NULL, last_probe_at = ?, updated_at = ? WHERE id = ?",
         )
@@ -291,7 +297,10 @@ impl QuotaRepository {
         Ok(id)
     }
 
-    pub async fn latest_snapshot(&self, account_id: &str) -> QuotaResult<Option<StoredQuotaSnapshot>> {
+    pub async fn latest_snapshot(
+        &self,
+        account_id: &str,
+    ) -> QuotaResult<Option<StoredQuotaSnapshot>> {
         let row = sqlx::query(
             r#"
             SELECT s.id AS snapshot_id, s.*
@@ -422,7 +431,10 @@ impl QuotaRepository {
             WHERE {predicate}
             "#
         );
-        let row = sqlx::query(&sql).bind(value).fetch_one(self.db.pool()).await?;
+        let row = sqlx::query(&sql)
+            .bind(value)
+            .fetch_one(self.db.pool())
+            .await?;
         Ok(CostSummary {
             entry_count: row.try_get("entry_count")?,
             total_cost_usd: row.try_get("total_cost_usd")?,
@@ -667,12 +679,18 @@ impl QuotaRepository {
         row.map(|row| row_to_failure_hold(&row)).transpose()
     }
 
-    pub async fn clear_failure_holds_for_account(&self, provider: &str, account_id: &str) -> QuotaResult<()> {
-        sqlx::query("DELETE FROM provider_failure_holds WHERE provider = ? AND provider_account_id = ?")
-            .bind(provider)
-            .bind(account_id)
-            .execute(self.db.pool())
-            .await?;
+    pub async fn clear_failure_holds_for_account(
+        &self,
+        provider: &str,
+        account_id: &str,
+    ) -> QuotaResult<()> {
+        sqlx::query(
+            "DELETE FROM provider_failure_holds WHERE provider = ? AND provider_account_id = ?",
+        )
+        .bind(provider)
+        .bind(account_id)
+        .execute(self.db.pool())
+        .await?;
         Ok(())
     }
 
@@ -686,7 +704,11 @@ impl QuotaRepository {
         pricing: ModelPricing,
     ) -> QuotaResult<()> {
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let conflict_clause = match provider {
+            Some(provider) if !provider.trim().is_empty() => "ON CONFLICT(provider, model)",
+            _ => "ON CONFLICT(model) WHERE provider IS NULL",
+        };
+        let sql = format!(
             r#"
             INSERT INTO usage_price_overrides (
                 id, provider, model, map_to_model, input_cost_per_million_usd,
@@ -694,7 +716,7 @@ impl QuotaRepository {
                 cache_write_cost_per_million_usd, cache_write_1h_cost_per_million_usd,
                 created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(provider, model) DO UPDATE SET
+            {conflict_clause} DO UPDATE SET
                 map_to_model = excluded.map_to_model,
                 input_cost_per_million_usd = excluded.input_cost_per_million_usd,
                 output_cost_per_million_usd = excluded.output_cost_per_million_usd,
@@ -702,21 +724,22 @@ impl QuotaRepository {
                 cache_write_cost_per_million_usd = excluded.cache_write_cost_per_million_usd,
                 cache_write_1h_cost_per_million_usd = excluded.cache_write_1h_cost_per_million_usd,
                 updated_at = excluded.updated_at
-            "#,
-        )
-        .bind(format!("upo_{}", Uuid::new_v4().simple()))
-        .bind(provider)
-        .bind(model)
-        .bind(map_to_model)
-        .bind(pricing.input_per_million_usd)
-        .bind(pricing.output_per_million_usd)
-        .bind(pricing.cache_read_per_million_usd)
-        .bind(pricing.cache_write_per_million_usd)
-        .bind(pricing.cache_write_1h_per_million_usd)
-        .bind(&now)
-        .bind(&now)
-        .execute(self.db.pool())
-        .await?;
+            "#
+        );
+        sqlx::query(&sql)
+            .bind(format!("upo_{}", Uuid::new_v4().simple()))
+            .bind(provider.filter(|value| !value.trim().is_empty()))
+            .bind(model)
+            .bind(map_to_model)
+            .bind(pricing.input_per_million_usd)
+            .bind(pricing.output_per_million_usd)
+            .bind(pricing.cache_read_per_million_usd)
+            .bind(pricing.cache_write_per_million_usd)
+            .bind(pricing.cache_write_1h_per_million_usd)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.db.pool())
+            .await?;
         Ok(())
     }
 
@@ -728,13 +751,29 @@ impl QuotaRepository {
         for row in rows {
             let model: String = row.try_get("model")?;
             let pricing = ModelPricing {
-                input_per_million_usd: row.try_get::<Option<f64>, _>("input_cost_per_million_usd")?.unwrap_or(0.0),
-                output_per_million_usd: row.try_get::<Option<f64>, _>("output_cost_per_million_usd")?.unwrap_or(0.0),
-                cache_read_per_million_usd: row.try_get::<Option<f64>, _>("cache_read_cost_per_million_usd")?.unwrap_or(0.0),
-                cache_write_per_million_usd: row.try_get::<Option<f64>, _>("cache_write_cost_per_million_usd")?.unwrap_or(0.0),
-                cache_write_1h_per_million_usd: row.try_get::<Option<f64>, _>("cache_write_1h_cost_per_million_usd")?.unwrap_or(0.0),
+                input_per_million_usd: row
+                    .try_get::<Option<f64>, _>("input_cost_per_million_usd")?
+                    .unwrap_or(0.0),
+                output_per_million_usd: row
+                    .try_get::<Option<f64>, _>("output_cost_per_million_usd")?
+                    .unwrap_or(0.0),
+                cache_read_per_million_usd: row
+                    .try_get::<Option<f64>, _>("cache_read_cost_per_million_usd")?
+                    .unwrap_or(0.0),
+                cache_write_per_million_usd: row
+                    .try_get::<Option<f64>, _>("cache_write_cost_per_million_usd")?
+                    .unwrap_or(0.0),
+                cache_write_1h_per_million_usd: row
+                    .try_get::<Option<f64>, _>("cache_write_1h_cost_per_million_usd")?
+                    .unwrap_or(0.0),
             };
-            engine.set_override(model, pricing, row.try_get::<Option<String>, _>("map_to_model")?);
+            let map_to_model = row.try_get::<Option<String>, _>("map_to_model")?;
+            match row.try_get::<Option<String>, _>("provider")? {
+                Some(provider) if !provider.trim().is_empty() => {
+                    engine.set_provider_override(&provider, model, pricing, map_to_model);
+                }
+                _ => engine.set_override(model, pricing, map_to_model),
+            }
         }
         Ok(engine)
     }
@@ -762,10 +801,14 @@ fn row_to_account(row: &sqlx::sqlite::SqliteRow) -> QuotaResult<ProviderAccount>
         auth_kind: AuthKind::from_db_str(row.try_get::<String, _>("auth_kind")?.as_str()),
         credential_ref: row.try_get("credential_ref")?,
         credential_fingerprint: row.try_get("credential_fingerprint")?,
-        pool_strategy: PoolStrategy::from_db_str(row.try_get::<String, _>("pool_strategy")?.as_str()),
+        pool_strategy: PoolStrategy::from_db_str(
+            row.try_get::<String, _>("pool_strategy")?.as_str(),
+        ),
         interactive_reserve_percent: row.try_get("interactive_reserve_percent")?,
         enabled: row.try_get::<i64, _>("enabled")? != 0,
-        health_state: ProviderHealthState::from_db_str(row.try_get::<String, _>("health_state")?.as_str()),
+        health_state: ProviderHealthState::from_db_str(
+            row.try_get::<String, _>("health_state")?.as_str(),
+        ),
         health_message: row.try_get("health_message")?,
         last_probe_at: parse_opt_dt(row.try_get("last_probe_at")?)?,
         created_at: parse_dt(row.try_get::<String, _>("created_at")?.as_str())?,
@@ -816,9 +859,11 @@ fn row_to_budget_policy(row: &sqlx::sqlite::SqliteRow) -> QuotaResult<BudgetPoli
         ticket_cost_cap_usd: row.try_get("ticket_cost_cap_usd")?,
         allow_overage: row.try_get::<i64, _>("allow_overage")? != 0,
         allow_reset_credit_redeem: ResetCreditRedeemPolicy::from_db_str(
-            row.try_get::<String, _>("allow_reset_credit_redeem")?.as_str(),
+            row.try_get::<String, _>("allow_reset_credit_redeem")?
+                .as_str(),
         ),
-        deferrable_batch_reset_margin_seconds: row.try_get("deferrable_batch_reset_margin_seconds")?,
+        deferrable_batch_reset_margin_seconds: row
+            .try_get("deferrable_batch_reset_margin_seconds")?,
         enabled: row.try_get::<i64, _>("enabled")? != 0,
         created_at: parse_dt(row.try_get::<String, _>("created_at")?.as_str())?,
         updated_at: parse_dt(row.try_get::<String, _>("updated_at")?.as_str())?,

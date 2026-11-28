@@ -79,3 +79,34 @@ async fn dirty_worktree_cleanup_can_refuse_without_deleting() {
     assert!(err.to_string().contains("uncommitted changes"));
     assert!(handle.worktree_path.exists());
 }
+
+#[tokio::test]
+async fn checkpoint_cleanup_refuses_dirty_env_but_force_with_approval_removes_it() {
+    let tmp = init_repo();
+    let repo = tmp.path().join("repo");
+    std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-m", "ignore env"]);
+    let manager = WorktreeManager::new(tmp.path().join("worktrees"));
+    let handle = manager
+        .create_worktree(&repo, "secret-cleanup", Some("HEAD"))
+        .await
+        .unwrap();
+    std::fs::write(handle.worktree_path.join(".env"), "SECRET=value").unwrap();
+
+    let err = manager
+        .cleanup_worktree_safely(&handle, WorktreeCleanupMode::CheckpointIfDirty)
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains(".env"));
+    assert!(!text.contains("SECRET=value"));
+    assert!(handle.worktree_path.join(".env").exists());
+
+    let outcome = manager
+        .cleanup_worktree_safely(&handle, WorktreeCleanupMode::ForceWithApproval)
+        .await
+        .unwrap();
+    assert!(outcome.removed_worktree);
+    assert!(!handle.worktree_path.exists());
+}

@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use opensui_db::{Database, DbResult};
+use sqlx::Row;
 
 use crate::redaction::RedactionRegistry;
 
@@ -96,31 +97,72 @@ impl AuditLogger {
         }
     }
 
-    /// Verify the integrity of the local BLAKE3 audit hash chain.
+    /// Verify the integrity of every row in the local BLAKE3 audit hash chain.
+    /// Rows are streamed in bounded pages so a table larger than any fixed cap cannot
+    /// hide tampering beyond the first page.
     pub async fn verify_chain(&self) -> DbResult<bool> {
-        let events = self.db.list_audit_events(100_000).await?;
+        self.verify_chain_with_batch_size(5_000).await
+    }
+
+    async fn verify_chain_with_batch_size(&self, batch_size: i64) -> DbResult<bool> {
         let mut expected_prev: Option<String> = None;
-        for ev in events {
-            if ev.previous_hash != expected_prev {
-                return Ok(false);
+        let mut last_seq = 0_i64;
+        loop {
+            let rows = sqlx::query(
+                r#"
+                SELECT seq, actor_type, actor_id, action, target_type, target_id,
+                       payload_json, previous_hash, event_hash, created_at
+                FROM audit_events
+                WHERE seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                "#,
+            )
+            .bind(last_seq)
+            .bind(batch_size)
+            .fetch_all(self.db.pool())
+            .await?;
+            if rows.is_empty() {
+                return Ok(true);
             }
-            let payload_json = serde_json::to_string(&ev.payload)?;
-            let recomputed = compute_event_hash(
-                ev.previous_hash.as_deref(),
-                &ev.actor_type,
-                &ev.actor_id,
-                &ev.action,
-                ev.target_type.as_deref(),
-                ev.target_id.as_deref(),
-                &payload_json,
-                ev.created_at,
-            );
-            if recomputed != ev.event_hash {
-                return Ok(false);
+            let row_count = rows.len();
+            for row in rows {
+                let seq: i64 = row.try_get("seq")?;
+                let previous_hash: Option<String> = row.try_get("previous_hash")?;
+                if previous_hash != expected_prev {
+                    return Ok(false);
+                }
+                let actor_type: String = row.try_get("actor_type")?;
+                let actor_id: String = row.try_get("actor_id")?;
+                let action: String = row.try_get("action")?;
+                let target_type: Option<String> = row.try_get("target_type")?;
+                let target_id: Option<String> = row.try_get("target_id")?;
+                let payload_json: String = row.try_get("payload_json")?;
+                let event_hash: String = row.try_get("event_hash")?;
+                let created_at_text: String = row.try_get("created_at")?;
+                let created_at = DateTime::parse_from_rfc3339(&created_at_text)
+                    .map_err(|err| sqlx::Error::Decode(Box::new(err)))?
+                    .with_timezone(&Utc);
+                let recomputed = compute_event_hash(
+                    previous_hash.as_deref(),
+                    &actor_type,
+                    &actor_id,
+                    &action,
+                    target_type.as_deref(),
+                    target_id.as_deref(),
+                    &payload_json,
+                    created_at,
+                );
+                if recomputed != event_hash {
+                    return Ok(false);
+                }
+                expected_prev = Some(event_hash);
+                last_seq = seq;
             }
-            expected_prev = Some(ev.event_hash);
+            if row_count < batch_size as usize {
+                return Ok(true);
+            }
         }
-        Ok(true)
     }
 }
 
@@ -199,5 +241,31 @@ mod tests {
             .payload
             .to_string()
             .contains("top-secret-api-key-999"));
+    }
+    #[tokio::test]
+    async fn audit_chain_verification_paginates_and_detects_tampering_after_page_boundary() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let audit = AuditLogger::new(db.clone(), RedactionRegistry::new(), "local");
+        for ix in 0..7 {
+            audit
+                .record(
+                    "system",
+                    "test",
+                    &format!("event.{ix}"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    serde_json::json!({"ix": ix}),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(audit.verify_chain_with_batch_size(3).await.unwrap());
+        sqlx::query("UPDATE audit_events SET payload_json = '{\"tampered\":true}' WHERE seq = 5")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(!audit.verify_chain_with_batch_size(3).await.unwrap());
     }
 }

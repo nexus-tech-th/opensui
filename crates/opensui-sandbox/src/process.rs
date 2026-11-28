@@ -46,8 +46,6 @@ pub(crate) fn safe_inherited_env() -> BTreeMap<String, String> {
         "TMPDIR",
         "SHELL",
         "XDG_RUNTIME_DIR",
-        "DOCKER_HOST",
-        "CONTAINER_HOST",
     ];
 
     let mut env = BTreeMap::new();
@@ -61,6 +59,19 @@ pub(crate) fn safe_inherited_env() -> BTreeMap<String, String> {
             "PATH".to_string(),
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
         );
+    }
+    env
+}
+
+/// Environment for the trusted host-side container runtime launcher only.
+/// `DOCKER_HOST`/`CONTAINER_HOST` may be needed to reach the rootless daemon, but
+/// they are deliberately never part of the scrubbed environment exposed to sandboxed children.
+pub(crate) fn container_launcher_env() -> BTreeMap<String, String> {
+    let mut env = safe_inherited_env();
+    for key in ["DOCKER_HOST", "CONTAINER_HOST"] {
+        if let Ok(value) = std::env::var(key) {
+            env.insert(key.to_string(), value);
+        }
     }
     env
 }
@@ -120,6 +131,8 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
 
     let mut child = command.spawn()?;
     let stdout = child.stdout.take().ok_or_else(|| {
@@ -157,6 +170,14 @@ where
         Ok(Ok(status)) => (status.code(), false),
         Ok(Err(err)) => return Err(err.into()),
         Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                // The child is spawned as a process-group leader. Kill the complete
+                // group so shell grandchildren cannot survive holding stdout/stderr open.
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
             child.start_kill().ok();
             let _ = child.wait().await;
             (None, true)
@@ -266,6 +287,52 @@ mod tests {
 
         assert!(output.timed_out);
         assert_eq!(output.exit_code, None);
+    }
+
+    #[test]
+    fn sandbox_child_environment_excludes_container_host_control_variables() {
+        let env = safe_inherited_env();
+        assert!(!env.contains_key("DOCKER_HOST"));
+        assert!(!env.contains_key("CONTAINER_HOST"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_process_group_including_pipe_holding_grandchild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = "sleep 30 & echo $! > grandchild.pid; wait";
+        let output = run_process(
+            Path::new("/bin/sh"),
+            [OsStr::new("-c"), OsStr::new(script)],
+            tmp.path(),
+            &BTreeMap::new(),
+            Duration::from_millis(100),
+            1024,
+        )
+        .await
+        .unwrap();
+
+        assert!(output.timed_out);
+        assert!(
+            output.duration_ms < 2_000,
+            "grandchild kept output pipes open for {}ms",
+            output.duration_ms
+        );
+        let pid_text = std::fs::read_to_string(tmp.path().join("grandchild.pid")).unwrap();
+        let pid: libc::pid_t = pid_text.trim().parse().unwrap();
+        let mut reaped = false;
+        for _ in 0..20 {
+            let proc_stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+            if proc_stat.is_none() || proc_stat.is_some_and(|stat| stat.contains(") Z")) {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reaped,
+            "grandchild process {pid} survived process-group kill"
+        );
     }
 
     #[tokio::test]

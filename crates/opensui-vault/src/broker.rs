@@ -111,16 +111,58 @@ impl SecretBroker {
                 u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("00"), 16).unwrap_or(0);
         }
         let entries_path = entries_path.as_ref().to_path_buf();
-        let entries: HashMap<String, SealedEntry> = std::fs::read_to_string(&entries_path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        Ok(Self {
+        let entries: HashMap<String, SealedEntry> = match std::fs::read_to_string(&entries_path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("vault entries file is malformed: {err}"),
+                )
+            })?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(err) => return Err(err),
+        };
+        let broker = Self {
             master_key,
             entries: Arc::new(RwLock::new(entries)),
             redaction,
             persistence_path: Some(entries_path),
-        })
+        };
+        broker.rehydrate_file_backed_redactions()?;
+        Ok(broker)
+    }
+
+    fn rehydrate_file_backed_redactions(&self) -> std::io::Result<()> {
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let guard = self.entries.read().expect("vault lock");
+        for entry in guard.values() {
+            if entry.consumed || entry.ciphertext.is_empty() {
+                continue;
+            }
+            let plaintext = cipher
+                .decrypt(Nonce::from_slice(&entry.nonce), entry.ciphertext.as_ref())
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "vault entries file contains an undecryptable secret",
+                    )
+                })?;
+            self.register_decrypted_bytes(plaintext).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "vault entries file contains invalid UTF-8 plaintext",
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn register_decrypted_bytes(&self, mut plaintext: Vec<u8>) -> Result<(), VaultError> {
+        {
+            let plaintext_str = std::str::from_utf8(&plaintext).map_err(|_| VaultError::Crypto)?;
+            self.redaction.register_secret(plaintext_str);
+        }
+        plaintext.fill(0);
+        Ok(())
     }
 
     fn persist_entries(&self) {
@@ -237,10 +279,11 @@ impl SecretBroker {
         &self,
         pool: &sqlx::SqlitePool,
     ) -> Result<usize, VaultError> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT nonce_hex, ciphertext_hex FROM vault_secrets")
-                .fetch_all(pool)
-                .await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT nonce_hex, ciphertext_hex FROM vault_secrets WHERE consumed = 0",
+        )
+        .fetch_all(pool)
+        .await?;
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
         let mut registered = 0usize;
         for (nonce_hex, ciphertext_hex) in rows {
@@ -249,8 +292,7 @@ impl SecretBroker {
             let plaintext = cipher
                 .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
                 .map_err(|_| VaultError::Crypto)?;
-            let plaintext = String::from_utf8(plaintext).map_err(|_| VaultError::Crypto)?;
-            self.redaction.register_secret(&plaintext);
+            self.register_decrypted_bytes(plaintext)?;
             registered += 1;
         }
         Ok(registered)
@@ -369,5 +411,36 @@ mod tests {
         let count = broker.rehydrate_redaction_from_db(db.pool()).await.unwrap();
         assert_eq!(count, 1);
         assert!(reg.redact_text(plaintext).contains("[REDACTED_SECRET]"));
+    }
+    #[test]
+    fn file_backed_restart_rehydrates_redaction_canary() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_path = temp.path().join("vault/master.key");
+        let entries_path = temp.path().join("vault/entries.json");
+        let scope = SecretScope {
+            thread_id: "thr_restart".into(),
+            agent_id: "agt_restart".into(),
+            label: "RESTART_CANARY".into(),
+        };
+        {
+            let registry = RedactionRegistry::new();
+            let broker = SecretBroker::new_file_backed(&key_path, &entries_path, registry).unwrap();
+            broker
+                .store_secret(
+                    scope,
+                    "sk-restart-canary-9999",
+                    Duration::minutes(10),
+                    false,
+                )
+                .unwrap();
+        }
+
+        let fresh_registry = RedactionRegistry::new();
+        let _reopened =
+            SecretBroker::new_file_backed(&key_path, &entries_path, fresh_registry.clone())
+                .unwrap();
+        let redacted = fresh_registry.redact_text("leaked sk-restart-canary-9999");
+        assert!(!redacted.contains("sk-restart-canary-9999"));
+        assert!(redacted.contains("[REDACTED_SECRET]"));
     }
 }

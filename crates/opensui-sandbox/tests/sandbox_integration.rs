@@ -21,11 +21,15 @@ async fn public_tier0_backend_artifact_store_and_sqlite_work_end_to_end() {
     );
     let backend = Arc::new(backend);
     let lease = backend
-        .prepare(SandboxSpec::new(
-            "public-api-integration",
-            &workspace,
-            SandboxTier::Tier0LocalTrusted,
-        ))
+        .prepare({
+            let mut spec = SandboxSpec::new(
+                "public-api-integration",
+                &workspace,
+                SandboxTier::Tier0LocalTrusted,
+            );
+            spec.network_policy = opensui_sandbox::NetworkPolicy::unrestricted();
+            spec
+        })
         .await
         .unwrap();
 
@@ -71,9 +75,8 @@ fn public_trust_policy_fails_closed_when_required_isolation_is_missing() {
     .unwrap_err();
 
     match err {
-        SandboxUnavailable::RequireApprovalOrBlock {
-            required_tier,
-            ..
-        } => assert_eq!(required_tier, SandboxTier::Tier2RootlessContainer),
+        SandboxUnavailable::RequireApprovalOrBlock { required_tier, .. } => {
+            assert_eq!(required_tier, SandboxTier::Tier2RootlessContainer)
+        }
     }
 }

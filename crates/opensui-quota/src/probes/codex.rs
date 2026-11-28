@@ -208,14 +208,27 @@ fn scan_codex_transcripts(
     };
     let mut dedupe_keys = BTreeSet::new();
 
+    let mut total_bytes_scanned = 0u64;
     for file in files {
-        let lines = match file.read_tail_lines(bounds.max_bytes_per_file) {
+        let remaining = bounds.max_total_bytes.saturating_sub(total_bytes_scanned);
+        if remaining == 0 {
+            scan.skipped_files += 1;
+            continue;
+        }
+        let lines = match file.read_tail_lines(remaining.min(bounds.max_bytes_per_file)) {
             Ok(lines) => lines,
             Err(_) => {
                 scan.skipped_files += 1;
                 continue;
             }
         };
+        total_bytes_scanned = total_bytes_scanned.saturating_add(
+            lines
+                .lines
+                .iter()
+                .map(|line| line.len() as u64 + 1)
+                .sum::<u64>(),
+        );
         if lines.truncated_to_tail {
             scan.tail_truncated_files += 1;
         }

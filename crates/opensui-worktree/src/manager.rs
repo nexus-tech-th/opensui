@@ -14,6 +14,8 @@ pub enum WorktreeError {
     Io(#[from] std::io::Error),
     #[error("worktree at '{path}' has uncommitted changes; create a checkpoint or pass force=true before removing")]
     DirtyWorktree { path: String },
+    #[error("worktree at '{path}' contains dirty or untracked excluded secret files that checkpoints cannot preserve: {}", files.join(", "))]
+    DirtySecretFiles { path: String, files: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +42,55 @@ pub struct WorktreeCleanupOutcome {
     pub removed_worktree: bool,
     pub branch_deleted: bool,
     pub branch_retained_reason: Option<String>,
+}
+
+fn is_checkpoint_excluded_secret_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
+}
+
+fn parse_porcelain_z_paths(output: &str) -> Vec<String> {
+    output
+        .split('\0')
+        .filter_map(|record| {
+            if record.len() <= 3 {
+                return None;
+            }
+            let path = record[3..].trim();
+            (!path.is_empty()).then(|| path.to_string())
+        })
+        .collect()
+}
+
+async fn dirty_checkpoint_excluded_secret_files(
+    worktree_path: &Path,
+) -> Result<Vec<String>, WorktreeError> {
+    let output = run_git(
+        worktree_path,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )
+    .await?;
+    let mut files: Vec<String> = parse_porcelain_z_paths(&output)
+        .into_iter()
+        .filter(|path| is_checkpoint_excluded_secret_path(path))
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// Manages isolated `git worktree` checkouts per delegated task with dirty-check cleanup protection.
@@ -113,7 +164,19 @@ impl WorktreeManager {
         handle: &WorktreeHandle,
         mode: WorktreeCleanupMode,
     ) -> Result<WorktreeCleanupOutcome, WorktreeError> {
-        let dirty = handle.worktree_path.exists() && self.is_dirty(&handle.worktree_path).await?;
+        let secret_files = if handle.worktree_path.exists() {
+            dirty_checkpoint_excluded_secret_files(&handle.worktree_path).await?
+        } else {
+            Vec::new()
+        };
+        if !secret_files.is_empty() && mode != WorktreeCleanupMode::ForceWithApproval {
+            return Err(WorktreeError::DirtySecretFiles {
+                path: handle.worktree_path.display().to_string(),
+                files: secret_files,
+            });
+        }
+        let dirty = handle.worktree_path.exists()
+            && (self.is_dirty(&handle.worktree_path).await? || !secret_files.is_empty());
         let mut checkpoint = None;
         if dirty {
             match mode {

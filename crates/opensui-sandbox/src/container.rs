@@ -16,7 +16,7 @@ use crate::backend::{
     SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
 };
 use crate::error::{SandboxError, SandboxResult};
-use crate::process::{run_process, run_process_streaming, safe_inherited_env, SandboxStream};
+use crate::process::{container_launcher_env, run_process, run_process_streaming, SandboxStream};
 use crate::trust::SandboxUnavailable;
 
 pub const CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
@@ -158,15 +158,177 @@ pub struct ContainerExecPlan {
     pub cache_dirs: Vec<PathBuf>,
 }
 
-/// Build hardened rootless-container execution arguments. The host Docker socket
-/// and host `$HOME` are never mounted; only the workspace and explicit cache
-/// subdirectories are writable mounts.
-pub fn build_container_args(plan: &ContainerExecPlan) -> SandboxResult<Vec<OsString>> {
+#[derive(Debug)]
+struct ContainerEnvFile {
+    path: PathBuf,
+    len: u64,
+}
+
+impl ContainerEnvFile {
+    fn create(env: &BTreeMap<String, String>) -> SandboxResult<Option<Self>> {
+        if env.is_empty() {
+            return Ok(None);
+        }
+        let mut contents = String::new();
+        for (key, value) in env {
+            validate_env_entry(key, value)?;
+            contents.push_str(key);
+            contents.push('=');
+            contents.push_str(value);
+            contents.push('\n');
+        }
+
+        let mut last_error = None;
+        for _ in 0..8 {
+            let path = std::env::temp_dir().join(format!(
+                "opensui-container-env-{}.env",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(contents.as_bytes())?;
+                    file.sync_all()?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                    }
+                    return Ok(Some(Self {
+                        path,
+                        len: contents.len() as u64,
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_error = Some(err);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(SandboxError::Io(last_error.unwrap_or_else(|| {
+            std::io::Error::other("failed to allocate a unique container env file")
+        })))
+    }
+
+    fn scrub_and_remove(&self) {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            let zeros = vec![0u8; self.len as usize];
+            if file.write_all(&zeros).is_ok() {
+                let _ = file.sync_all();
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for ContainerEnvFile {
+    fn drop(&mut self) {
+        self.scrub_and_remove();
+    }
+}
+
+/// Prepared container runtime invocation. The env-file guard must remain alive until
+/// the runtime process exits; dropping it scrubs and removes the private `0600` file.
+#[derive(Debug)]
+pub struct ContainerInvocation {
+    args: Vec<OsString>,
+    container_name: String,
+    _env_file: Option<ContainerEnvFile>,
+}
+
+impl ContainerInvocation {
+    pub fn args(&self) -> &[OsString] {
+        &self.args
+    }
+
+    pub fn container_name(&self) -> &str {
+        &self.container_name
+    }
+}
+
+fn validate_env_entry(key: &str, value: &str) -> SandboxResult<()> {
+    let valid_key = !key.is_empty()
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && !key.chars().next().is_some_and(|ch| ch.is_ascii_digit());
+    if !valid_key {
+        return Err(SandboxError::InvalidSpec(
+            "container environment variable key is not a safe shell-independent identifier"
+                .to_string(),
+        ));
+    }
+    if key.contains(['\n', '\r', '\0']) || value.contains(['\n', '\r', '\0']) {
+        return Err(SandboxError::InvalidSpec(
+            "container environment entries must not contain newlines or NUL bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mount_path(path: &Path, label: &str) -> SandboxResult<String> {
+    let Some(text) = path.as_os_str().to_str() else {
+        return Err(SandboxError::InvalidPath(format!(
+            "container {label} mount path is not valid UTF-8: {}",
+            path.display()
+        )));
+    };
+    if text.is_empty() || text.contains([',', '\n', '\r', '\0', '"']) {
+        return Err(SandboxError::InvalidPath(format!(
+            "container {label} mount path contains unsupported mount syntax characters: {}",
+            path.display()
+        )));
+    }
+    Ok(text.to_string())
+}
+
+fn bind_mount_arg(source: &Path, target: &Path, label: &str) -> SandboxResult<OsString> {
+    let source = validate_mount_path(source, label)?;
+    let target = validate_mount_path(target, label)?;
+    Ok(OsString::from(format!(
+        "type=bind,source={source},target={target}"
+    )))
+}
+
+fn validate_container_name(name: &str) -> SandboxResult<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(SandboxError::InvalidSpec(
+            "container name contains unsupported characters".to_string(),
+        ))
+    }
+}
+
+/// Build a hardened rootless-container invocation. Secret-bearing environment values
+/// are written to a private randomized `0600` env file and passed with `--env-file`;
+/// they never appear in the container runtime's world-readable argv.
+pub fn build_container_invocation(
+    plan: &ContainerExecPlan,
+    container_name: impl Into<String>,
+) -> SandboxResult<ContainerInvocation> {
+    let container_name = container_name.into();
+    validate_container_name(&container_name)?;
     let _runtime = plan.runtime;
     let mut args = vec![
         OsString::from("run"),
         OsString::from("--rm"),
         OsString::from("--pull=never"),
+        OsString::from("--name"),
+        OsString::from(&container_name),
         OsString::from("--read-only"),
         OsString::from("--cap-drop=ALL"),
         OsString::from("--security-opt=no-new-privileges"),
@@ -178,18 +340,14 @@ pub fn build_container_args(plan: &ContainerExecPlan) -> SandboxResult<Vec<OsStr
         OsString::from(plan.resource_limits.pids_limit.to_string()),
     ];
 
-    let mut proxied_network = false;
     match plan.network_policy.mode {
         NetworkMode::Disabled => {
             args.push(OsString::from("--network=none"));
         }
         NetworkMode::Allowlist => {
-            if plan.network_policy.egress_proxy.is_some() {
-                proxied_network = true;
-            } else {
-                // Fail closed when no egress proxy exists to enforce the allowlist.
-                args.push(OsString::from("--network=none"));
-            }
+            return Err(SandboxError::InvalidSpec(
+                "network allowlist enforcement is unsupported by this container backend; refusing advisory proxy-environment fallback".to_string(),
+            ));
         }
         NetworkMode::Unrestricted => {}
     }
@@ -197,34 +355,23 @@ pub fn build_container_args(plan: &ContainerExecPlan) -> SandboxResult<Vec<OsStr
     args.extend([
         OsString::from("--tmpfs"),
         OsString::from("/tmp:rw,noexec,nosuid,size=256m"),
-        OsString::from("--volume"),
-        OsString::from(format!(
-            "{}:{CONTAINER_WORKSPACE_ROOT}:rw",
-            plan.workspace_root.display()
-        )),
+        OsString::from("--mount"),
+        bind_mount_arg(
+            &plan.workspace_root,
+            Path::new(CONTAINER_WORKSPACE_ROOT),
+            "workspace",
+        )?,
     ]);
 
     for cache_dir in &plan.cache_dirs {
-        args.push(OsString::from("--volume"));
-        args.push(OsString::from(format!(
-            "{}:{}:rw",
-            cache_dir.display(),
-            cache_dir.display()
-        )));
+        args.push(OsString::from("--mount"));
+        args.push(bind_mount_arg(cache_dir, cache_dir, "cache")?);
     }
 
-    for (key, value) in &plan.env {
-        args.push(OsString::from("--env"));
-        args.push(OsString::from(format!("{key}={value}")));
-    }
-
-    if proxied_network {
-        if let Some(proxy) = &plan.network_policy.egress_proxy {
-            for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-                args.push(OsString::from("--env"));
-                args.push(OsString::from(format!("{key}={proxy}")));
-            }
-        }
+    let env_file = ContainerEnvFile::create(&plan.env)?;
+    if let Some(env_file) = &env_file {
+        args.push(OsString::from("--env-file"));
+        args.push(env_file.path.clone().into_os_string());
     }
 
     let container_cwd = container_cwd(&plan.workspace_root, &plan.cwd)?;
@@ -236,7 +383,11 @@ pub fn build_container_args(plan: &ContainerExecPlan) -> SandboxResult<Vec<OsStr
         OsString::from("-c"),
         OsString::from(&plan.command),
     ]);
-    Ok(args)
+    Ok(ContainerInvocation {
+        args,
+        container_name,
+        _env_file: env_file,
+    })
 }
 
 pub fn container_cwd(host_workspace: &Path, host_cwd: &Path) -> SandboxResult<PathBuf> {
@@ -278,6 +429,30 @@ pub fn validate_cache_mount_root(root: &Path) -> SandboxResult<()> {
         }
     }
     Ok(())
+}
+
+fn new_container_name() -> String {
+    format!("opensui-sbx-{}", uuid::Uuid::new_v4().simple())
+}
+
+async fn remove_timed_out_container(
+    runtime: &Path,
+    container_name: &str,
+    launcher_env: &BTreeMap<String, String>,
+) {
+    let _ = run_process(
+        runtime,
+        [
+            std::ffi::OsStr::new("rm"),
+            std::ffi::OsStr::new("-f"),
+            std::ffi::OsStr::new(container_name),
+        ],
+        Path::new("/"),
+        launcher_env,
+        Duration::from_secs(10),
+        64 * 1024,
+    )
+    .await;
 }
 
 /// Tier 2 rootless container backend for untrusted/semi-trusted verification.
@@ -374,25 +549,29 @@ impl Tier2RootlessContainerBackend {
             resource_limits: lease.resource_limits.clone(),
             cache_dirs,
         };
-        let args = build_container_args(&plan)?;
+        let container_name = new_container_name();
+        let invocation = build_container_invocation(&plan, container_name)?;
         let program = self.runtime_probe.binary.path.clone().ok_or_else(|| {
             SandboxError::CapabilityUnavailable("container runtime path is missing".to_string())
         })?;
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
-        let outer_env = safe_inherited_env();
+        let launcher_env = container_launcher_env();
         let raw = run_process_streaming(
             &program,
-            args.iter().map(OsString::as_os_str),
+            invocation.args().iter().map(OsString::as_os_str),
             &lease.workspace_root,
-            &outer_env,
+            &launcher_env,
             spec.timeout,
             max_output,
             spec.stdin_text.map(String::into_bytes),
             on_output,
         )
         .await?;
+        if raw.timed_out {
+            remove_timed_out_container(&program, invocation.container_name(), &launcher_env).await;
+        }
         Ok(exec_result_from_raw(decision, raw, &self.redaction))
     }
 }
@@ -431,7 +610,7 @@ impl SandboxBackend for Tier2RootlessContainerBackend {
             probes: vec![self.runtime_probe.binary.clone()],
             limitations: vec![
                 "containers share the host kernel; use Tier 3 for hostile multi-tenant workloads".to_string(),
-                "network allowlists require a correctly configured egress proxy in the runtime network path; proxy environment variables alone are advisory".to_string(),
+                "network allowlist enforcement is not implemented by this backend; allowlist requests fail closed rather than using advisory proxy environment variables".to_string(),
                 "Docker socket and host $HOME are never mounted".to_string(),
             ],
         }
@@ -470,11 +649,9 @@ impl SandboxBackend for Tier2RootlessContainerBackend {
                 "Tier 2 execution requires an explicit container image".to_string(),
             ));
         }
-        if spec.network_policy.mode == NetworkMode::Allowlist
-            && spec.network_policy.allowlist.is_empty()
-        {
+        if spec.network_policy.mode == NetworkMode::Allowlist {
             return Err(SandboxError::InvalidSpec(
-                "network allowlist mode requires at least one destination".to_string(),
+                "network allowlist enforcement is unsupported by Tier 2 containers; refusing advisory proxy-environment fallback".to_string(),
             ));
         }
         if let Some(root) = &spec.shared_cache_root {
@@ -528,23 +705,27 @@ impl SandboxBackend for Tier2RootlessContainerBackend {
             resource_limits: lease.resource_limits.clone(),
             cache_dirs,
         };
-        let args = build_container_args(&plan)?;
+        let container_name = new_container_name();
+        let invocation = build_container_invocation(&plan, container_name)?;
         let program = self.runtime_probe.binary.path.clone().ok_or_else(|| {
             SandboxError::CapabilityUnavailable("container runtime path is missing".to_string())
         })?;
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
-        let outer_env = safe_inherited_env();
+        let launcher_env = container_launcher_env();
         let raw = run_process(
             &program,
-            args.iter().map(OsString::as_os_str),
+            invocation.args().iter().map(OsString::as_os_str),
             &lease.workspace_root,
-            &outer_env,
+            &launcher_env,
             spec.timeout,
             max_output,
         )
         .await?;
+        if raw.timed_out {
+            remove_timed_out_container(&program, invocation.container_name(), &launcher_env).await;
+        }
 
         Ok(exec_result_from_raw(decision, raw, &self.redaction))
     }
@@ -596,13 +777,21 @@ mod tests {
             .collect()
     }
 
+    fn invocation_args(plan: &ContainerExecPlan) -> (ContainerInvocation, Vec<String>) {
+        let invocation = build_container_invocation(plan, "opensui-sbx-test").unwrap();
+        let args = strings(invocation.args());
+        (invocation, args)
+    }
+
     #[test]
     fn container_arguments_are_hardened() {
-        let args = strings(&build_container_args(&plan(NetworkPolicy::disabled())).unwrap());
+        let (_invocation, args) = invocation_args(&plan(NetworkPolicy::disabled()));
         for required in [
             "run",
             "--rm",
             "--pull=never",
+            "--name",
+            "opensui-sbx-test",
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
@@ -613,8 +802,9 @@ mod tests {
             "--pids-limit",
             "128",
             "--network=none",
-            "/work/repo:/workspace:rw",
-            "/cache/cargo:/cache/cargo:rw",
+            "type=bind,source=/work/repo,target=/workspace",
+            "type=bind,source=/cache/cargo,target=/cache/cargo",
+            "--env-file",
             "--workdir",
             "/workspace/crates/app",
             "docker.io/library/rust:1.82",
@@ -622,33 +812,90 @@ mod tests {
             assert!(args.iter().any(|arg| arg == required), "missing {required}");
         }
         assert!(!args.iter().any(|arg| arg.contains("docker.sock")));
+        assert!(!args.iter().any(|arg| arg == "--env"));
     }
 
     #[test]
-    fn allowlist_without_proxy_fails_closed_to_network_none() {
-        let args = strings(
-            &build_container_args(&plan(NetworkPolicy::allowlist(
-                vec!["github.com".to_string()],
-                None,
-            )))
-            .unwrap(),
+    fn environment_file_is_private_scrubbed_and_kept_out_of_argv() {
+        let mut plan = plan(NetworkPolicy::disabled());
+        plan.env.insert(
+            "OPENSUI_MCP_TOKEN".to_string(),
+            "secret-token-must-not-be-argv".to_string(),
         );
-        assert!(args.iter().any(|arg| arg == "--network=none"));
+        let invocation = build_container_invocation(&plan, "opensui-sbx-test").unwrap();
+        let args = strings(invocation.args());
+        assert!(args.iter().any(|arg| arg == "--env-file"));
+        assert!(!args
+            .iter()
+            .any(|arg| arg.contains("secret-token-must-not-be-argv")));
+        assert!(!args.iter().any(|arg| arg.contains("OPENSUI_MCP_TOKEN=")));
+        let env_file = invocation._env_file.as_ref().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&env_file.path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let path = env_file.path.clone();
+        assert!(path.exists());
+        drop(invocation);
+        assert!(!path.exists());
     }
 
     #[test]
-    fn allowlist_with_proxy_uses_egress_proxy_env_and_no_direct_none() {
-        let args = strings(
-            &build_container_args(&plan(NetworkPolicy::allowlist(
-                vec!["github.com".to_string()],
-                Some("http://egress-proxy:8080".to_string()),
-            )))
-            .unwrap(),
-        );
-        assert!(!args.iter().any(|arg| arg == "--network=none"));
+    fn invalid_environment_entries_are_rejected() {
+        for (key, value) in [
+            ("BAD-KEY", "value"),
+            ("1BAD", "value"),
+            ("GOOD", "line1\nline2"),
+            ("GOOD", "nul\0byte"),
+        ] {
+            let mut plan = plan(NetworkPolicy::disabled());
+            plan.env.insert(key.to_string(), value.to_string());
+            assert!(
+                build_container_invocation(&plan, "opensui-sbx-test").is_err(),
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_fails_closed_even_when_proxy_is_configured() {
+        for proxy in [None, Some("http://egress-proxy:8080".to_string())] {
+            let err = build_container_invocation(
+                &plan(NetworkPolicy::allowlist(
+                    vec!["github.com".to_string()],
+                    proxy,
+                )),
+                "opensui-sbx-test",
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("allowlist"));
+        }
+    }
+
+    #[test]
+    fn structured_mounts_allow_colons_and_reject_mount_syntax_metacharacters() {
+        let mut colon_plan = plan(NetworkPolicy::disabled());
+        colon_plan.workspace_root = PathBuf::from("/work/repo:with-colon");
+        colon_plan.cwd = colon_plan.workspace_root.clone();
+        colon_plan.cache_dirs = vec![PathBuf::from("/cache/cargo:with-colon")];
+        let (_invocation, args) = invocation_args(&colon_plan);
         assert!(args
             .iter()
-            .any(|arg| arg == "HTTPS_PROXY=http://egress-proxy:8080"));
+            .any(|arg| arg == "type=bind,source=/work/repo:with-colon,target=/workspace"));
+
+        let mut invalid_plan = plan(NetworkPolicy::disabled());
+        invalid_plan.cache_dirs = vec![PathBuf::from("/cache/bad,comma")];
+        assert!(build_container_invocation(&invalid_plan, "opensui-sbx-test").is_err());
+        invalid_plan.cache_dirs = vec![PathBuf::from("/cache/bad\nnewline")];
+        assert!(build_container_invocation(&invalid_plan, "opensui-sbx-test").is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ use super::util;
 pub const DEFAULT_MAX_FILES: usize = 32;
 pub const DEFAULT_MAX_BYTES_PER_FILE: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_FILE_AGE_DAYS: i64 = 14;
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DIRECTORY_ENTRIES: usize = 100_000;
 const MAX_DIRECTORY_DEPTH: usize = 8;
 
 /// Safety bounds for local transcript scans. Transcript directories can be very
@@ -25,6 +28,7 @@ pub struct TranscriptScanBounds {
     pub max_files: usize,
     pub max_bytes_per_file: u64,
     pub max_file_age_days: i64,
+    pub max_total_bytes: u64,
 }
 
 impl Default for TranscriptScanBounds {
@@ -33,6 +37,7 @@ impl Default for TranscriptScanBounds {
             max_files: DEFAULT_MAX_FILES,
             max_bytes_per_file: DEFAULT_MAX_BYTES_PER_FILE,
             max_file_age_days: DEFAULT_MAX_FILE_AGE_DAYS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         }
     }
 }
@@ -105,8 +110,30 @@ pub fn recent_jsonl_files(
     if !root.is_dir() {
         return (Vec::new(), 0);
     }
-    let mut candidates = Vec::new();
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct HeapCandidate {
+        path: PathBuf,
+        modified_at: Option<DateTime<Utc>>,
+    }
+    impl Ord for HeapCandidate {
+        fn cmp(&self, other: &Self) -> Ordering {
+            // Invert ordering so the greatest heap element is the oldest candidate;
+            // pop() therefore discards the oldest while the heap retains the newest max_files.
+            other
+                .modified_at
+                .cmp(&self.modified_at)
+                .then_with(|| other.path.cmp(&self.path))
+        }
+    }
+    impl PartialOrd for HeapCandidate {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut candidates = BinaryHeap::new();
     let mut skipped = 0usize;
+    let mut examined_entries = 0usize;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((directory, depth)) = stack.pop() {
         if depth > MAX_DIRECTORY_DEPTH {
@@ -121,6 +148,11 @@ pub fn recent_jsonl_files(
             }
         };
         for entry in entries {
+            examined_entries += 1;
+            if examined_entries > MAX_DIRECTORY_ENTRIES {
+                skipped += 1;
+                break;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => {
@@ -164,19 +196,26 @@ pub fn recent_jsonl_files(
                     continue;
                 }
             }
-            candidates.push(RecentJsonlFile { path, modified_at });
+            candidates.push(HeapCandidate { path, modified_at });
+            if candidates.len() > bounds.max_files {
+                candidates.pop();
+                skipped += 1;
+            }
         }
     }
+    let mut candidates: Vec<RecentJsonlFile> = candidates
+        .into_iter()
+        .map(|candidate| RecentJsonlFile {
+            path: candidate.path,
+            modified_at: candidate.modified_at,
+        })
+        .collect();
     candidates.sort_by(|left, right| {
         right
             .modified_at
             .cmp(&left.modified_at)
             .then_with(|| left.path.cmp(&right.path))
     });
-    if candidates.len() > bounds.max_files {
-        skipped += candidates.len() - bounds.max_files;
-        candidates.truncate(bounds.max_files);
-    }
     (candidates, skipped)
 }
 
@@ -190,8 +229,9 @@ pub fn read_tail_lines(path: &Path, max_bytes: u64) -> std::io::Result<JsonlFile
     if truncated {
         file.seek(SeekFrom::Start(length - max_bytes))?;
     }
-    let mut bytes = Vec::with_capacity(max_bytes.min(length) as usize);
-    file.read_to_end(&mut bytes)?;
+    let bytes_to_read = max_bytes.min(length);
+    let mut bytes = Vec::with_capacity(bytes_to_read as usize);
+    file.take(bytes_to_read).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     if truncated && !lines.is_empty() {
@@ -281,6 +321,7 @@ pub fn scan_diagnostics(
             "max_files": bounds.max_files,
             "max_bytes_per_file": bounds.max_bytes_per_file,
             "max_file_age_days": bounds.max_file_age_days,
+            "max_total_bytes": bounds.max_total_bytes,
         },
         "details": extra,
     })
@@ -306,4 +347,43 @@ pub fn staleness_seconds(now: DateTime<Utc>, latest_evidence_at: Option<DateTime
 
 pub fn system_time_to_datetime(value: SystemTime) -> DateTime<Utc> {
     DateTime::<Utc>::from(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_tail_read_uses_take_limit_even_as_file_grows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("usage.jsonl");
+        std::fs::write(&path, "1\n2\n3\n4\n").unwrap();
+        let mut file = File::create(&path).unwrap();
+        use std::io::Write;
+        writeln!(file, "grown-after-open").unwrap();
+        let read = read_tail_lines(&path, 4).unwrap();
+        assert!(read.truncated_to_tail);
+        assert!(read.lines.concat().len() <= 4);
+    }
+
+    #[test]
+    fn recent_file_scan_keeps_newest_bounded_heap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for ix in 0..8 {
+            std::fs::write(
+                root.join(format!("f{ix}.jsonl")),
+                "{}
+",
+            )
+            .unwrap();
+        }
+        let bounds = TranscriptScanBounds {
+            max_files: 3,
+            ..TranscriptScanBounds::default()
+        };
+        let (files, skipped) = recent_jsonl_files(root, bounds, Utc::now());
+        assert_eq!(files.len(), 3);
+        assert!(skipped >= 5);
+    }
 }

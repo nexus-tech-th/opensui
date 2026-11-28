@@ -2,6 +2,34 @@ use opensui_quota::{BudgetPolicy, ProbeEvidence, ProviderAccount, QuotaSnapshot,
 
 use crate::types::{GuardDecision, GuardState, PriorityClass};
 
+fn missing_evidence_decision(
+    priority: PriorityClass,
+    reserve_ceiling: f64,
+    evidence: Option<ProbeEvidence>,
+    window_id: Option<String>,
+    used_percent: Option<f64>,
+    reason: &str,
+) -> GuardDecision {
+    let admit = matches!(
+        priority,
+        PriorityClass::InteractiveUser | PriorityClass::MissionCritical
+    );
+    GuardDecision {
+        state: GuardState::MissingEvidence,
+        admit,
+        window_id,
+        used_percent,
+        effective_ceiling_percent: reserve_ceiling,
+        uses_interactive_reserve: false,
+        evidence,
+        reason: if admit {
+            format!("{reason}; interactive/critical work may proceed explicitly")
+        } else {
+            format!("{reason}; non-interactive work is refused so paid quota cannot burn down while telemetry is unknown")
+        },
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BudgetGuardEvaluator;
 
@@ -23,28 +51,34 @@ impl BudgetGuardEvaluator {
         .clamp(0.0, 95.0);
         let reserve_ceiling = (100.0 - reserve).max(0.0);
         let Some(snapshot) = snapshot else {
-            return GuardDecision {
-                state: GuardState::MissingEvidence,
-                admit: true,
-                window_id: None,
-                used_percent: None,
-                effective_ceiling_percent: reserve_ceiling,
-                uses_interactive_reserve: false,
-                evidence: None,
-                reason: "no quota evidence; admit with stale/unknown telemetry warning".into(),
-            };
+            return missing_evidence_decision(
+                priority,
+                reserve_ceiling,
+                None,
+                None,
+                None,
+                "no quota evidence",
+            );
         };
+        if snapshot.staleness_seconds > 300 {
+            return missing_evidence_decision(
+                priority,
+                reserve_ceiling,
+                Some(snapshot.evidence),
+                None,
+                None,
+                "quota telemetry is stale",
+            );
+        }
         let Some(window) = relevant_window(snapshot, model) else {
-            return GuardDecision {
-                state: GuardState::MissingEvidence,
-                admit: true,
-                window_id: None,
-                used_percent: None,
-                effective_ceiling_percent: reserve_ceiling,
-                uses_interactive_reserve: false,
-                evidence: Some(snapshot.evidence),
-                reason: "quota snapshot has no relevant window".into(),
-            };
+            return missing_evidence_decision(
+                priority,
+                reserve_ceiling,
+                Some(snapshot.evidence),
+                None,
+                None,
+                "quota snapshot has no relevant window",
+            );
         };
         self.evaluate_window(
             priority,
@@ -76,7 +110,11 @@ impl BudgetGuardEvaluator {
         // without live/streamed/inferred evidence.
         if static_only {
             return GuardDecision {
-                state: if used >= policy.warn_percent { GuardState::Warn } else { GuardState::Normal },
+                state: if used >= policy.warn_percent {
+                    GuardState::Warn
+                } else {
+                    GuardState::Normal
+                },
                 admit: true,
                 window_id: Some(window.id.clone()),
                 used_percent: Some(used),
@@ -202,9 +240,7 @@ pub fn relevant_window<'a>(snapshot: &'a QuotaSnapshot, model: &str) -> Option<&
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use opensui_quota::{
-        AuthKind, PoolStrategy, ProviderHealthState, QuotaUnit, QuotaWindowKind,
-    };
+    use opensui_quota::{AuthKind, PoolStrategy, ProviderHealthState, QuotaUnit, QuotaWindowKind};
 
     use super::*;
 
@@ -321,5 +357,39 @@ mod tests {
         );
         assert!(static_exhausted.admit);
         assert_ne!(static_exhausted.state, GuardState::Exhausted);
+    }
+    #[test]
+    fn missing_or_stale_telemetry_fails_closed_for_noninteractive_work() {
+        let policy = BudgetPolicy::default();
+        let evaluator = BudgetGuardEvaluator;
+        for priority in [
+            PriorityClass::MissionNormal,
+            PriorityClass::BackgroundRoutine,
+            PriorityClass::DeferrableBulk,
+        ] {
+            let decision = evaluator.evaluate(priority, &policy, &account(), None, "model", true);
+            assert!(!decision.admit, "{priority:?}");
+            assert_eq!(decision.state, GuardState::MissingEvidence);
+        }
+        for priority in [
+            PriorityClass::InteractiveUser,
+            PriorityClass::MissionCritical,
+        ] {
+            let decision = evaluator.evaluate(priority, &policy, &account(), None, "model", true);
+            assert!(decision.admit, "{priority:?}");
+        }
+
+        let mut stale = snapshot(10.0, ProbeEvidence::NativeExact);
+        stale.staleness_seconds = 301;
+        let decision = evaluator.evaluate(
+            PriorityClass::BackgroundRoutine,
+            &policy,
+            &account(),
+            Some(&stale),
+            "model",
+            true,
+        );
+        assert!(!decision.admit);
+        assert_eq!(decision.state, GuardState::MissingEvidence);
     }
 }

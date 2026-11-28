@@ -14,6 +14,13 @@ pub struct CommandRiskClassifier;
 struct ShellWord {
     text: String,
     command_position: bool,
+    segment: usize,
+}
+
+struct ShellLexicon {
+    words: Vec<ShellWord>,
+    unclosed_quote: bool,
+    ambiguous_syntax: bool,
 }
 
 impl CommandRiskClassifier {
@@ -47,7 +54,8 @@ fn analyze_command(
 ) -> (RiskLevel, Vec<String>) {
     let normalized = normalize_command(command);
     let deobfuscated = deobfuscate_command(command);
-    let words = lex_shell_words(command);
+    let lexed = lex_shell(command);
+    let words = lexed.words;
     let token_texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
     let mut reasons = Vec::new();
     let mut level = RiskLevel::Allow;
@@ -70,10 +78,14 @@ fn analyze_command(
     // rm flags may be split/reordered and the command spelling itself may use shell
     // quote/backslash concatenation (`r'm'`, `r\\m`). The lexer concatenates those forms.
     for (ix, word) in words.iter().enumerate() {
-        if word.text != "rm" || !word.command_position {
+        if executable_name(&word.text) != "rm" || !word.command_position {
             continue;
         }
-        let args: Vec<&str> = words[ix + 1..].iter().map(|w| w.text.as_str()).collect();
+        let args: Vec<&str> = words[ix + 1..]
+            .iter()
+            .take_while(|w| w.segment == word.segment)
+            .map(|w| w.text.as_str())
+            .collect();
         let recursive = args.iter().any(|a| {
             a.starts_with('-')
                 && (a.chars().skip(1).any(|c| c == 'r' || c == 'R') || *a == "--recursive")
@@ -82,7 +94,7 @@ fn analyze_command(
             a.starts_with('-') && (a.chars().skip(1).any(|c| c == 'f') || *a == "--force")
         });
         let catastrophic_path = args.iter().any(|a| {
-            matches!(*a, "/" | "/*" | "~" | "~/" | "$HOME" | "${HOME}")
+            matches!(*a, "/" | "/*" | "~" | "~/" | "$home" | "${home}")
                 || a.starts_with("~/")
                 || a.starts_with("$HOME")
                 || a.starts_with("${HOME}")
@@ -140,6 +152,30 @@ fn analyze_command(
                 );
             }
         }
+    }
+
+    if depth < 6 {
+        for (context, payload) in nested_shell_payloads(&words) {
+            let (inner_level, inner_reasons) = analyze_command(&payload, sandbox_tier, depth + 1);
+            if inner_level != RiskLevel::Allow && inner_level != RiskLevel::AllowWithAudit {
+                merge_risk(
+                    &mut level,
+                    inner_level,
+                    &mut reasons,
+                    context,
+                    &inner_reasons,
+                );
+            }
+        }
+    }
+
+    if lexed.unclosed_quote || lexed.ambiguous_syntax {
+        set_risk(
+            &mut level,
+            RiskLevel::RequireApproval,
+            &mut reasons,
+            "unclosed quote or ambiguous shell syntax requires fail-safe review",
+        );
     }
 
     if level != RiskLevel::Deny {
@@ -281,72 +317,82 @@ fn deobfuscate_command(command: &str) -> String {
 }
 
 /// Minimal shell word lexer. Quotes and backslashes concatenate into a single word,
-/// while `;`, `|`, and `&` operators reset command position. This is intentionally
-/// conservative, not a complete shell parser.
-fn lex_shell_words(command: &str) -> Vec<ShellWord> {
+/// shell separators and structural keywords reset command position, and unclosed
+/// syntax is surfaced for fail-safe approval rather than optimistic execution.
+fn lex_shell(command: &str) -> ShellLexicon {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut has_current = false;
-    let mut command_position = true;
+    let mut segment = 0usize;
+    let mut unclosed_quote = false;
+    let mut ambiguous_syntax = false;
     let mut chars = command.chars().peekable();
 
-    fn finish(
+    fn finish_word(
         words: &mut Vec<ShellWord>,
         current: &mut String,
         has_current: &mut bool,
-        command_position: &mut bool,
+        segment: usize,
     ) {
         if *has_current {
             words.push(ShellWord {
                 text: current.trim().to_ascii_lowercase(),
-                command_position: *command_position,
+                command_position: false,
+                segment,
             });
             current.clear();
             *has_current = false;
-            *command_position = false;
         }
     }
 
     while let Some(ch) = chars.next() {
         match ch {
-            c if c.is_whitespace() => finish(
-                &mut words,
-                &mut current,
-                &mut has_current,
-                &mut command_position,
-            ),
-            ';' | '|' | '&' => {
-                finish(
-                    &mut words,
-                    &mut current,
-                    &mut has_current,
-                    &mut command_position,
-                );
-                if matches!(chars.peek(), Some('|' | '&')) && matches!(ch, '|' | '&') {
+            '\n' | '\r' | ';' => {
+                finish_word(&mut words, &mut current, &mut has_current, segment);
+                segment += 1;
+            }
+            '|' | '&' => {
+                finish_word(&mut words, &mut current, &mut has_current, segment);
+                if matches!(chars.peek(), Some('|' | '&')) && chars.peek() == Some(&ch) {
                     chars.next();
                 }
-                command_position = true;
+                segment += 1;
+            }
+            '(' | ')' | '{' | '}' if !has_current => {
+                segment += 1;
+            }
+            c if c.is_whitespace() => {
+                finish_word(&mut words, &mut current, &mut has_current, segment);
             }
             '\'' | '"' => {
                 let quote = ch;
                 has_current = true;
+                let mut closed = false;
                 while let Some(inner) = chars.next() {
                     if inner == quote {
+                        closed = true;
                         break;
                     }
                     if inner == '\\' && quote == '"' {
                         if let Some(next) = chars.next() {
                             current.push(next);
+                        } else {
+                            ambiguous_syntax = true;
                         }
                     } else {
                         current.push(inner);
                     }
+                }
+                if !closed {
+                    unclosed_quote = true;
                 }
             }
             '\\' => {
                 has_current = true;
                 if let Some(next) = chars.next() {
                     current.push(next);
+                } else {
+                    ambiguous_syntax = true;
                 }
             }
             c => {
@@ -355,19 +401,228 @@ fn lex_shell_words(command: &str) -> Vec<ShellWord> {
             }
         }
     }
-    finish(
-        &mut words,
-        &mut current,
-        &mut has_current,
-        &mut command_position,
-    );
-    words
+    finish_word(&mut words, &mut current, &mut has_current, segment);
+    mark_command_positions(&mut words);
+    ShellLexicon {
+        words,
+        unclosed_quote,
+        ambiguous_syntax,
+    }
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn executable_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn is_structural_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then"
+            | "do"
+            | "done"
+            | "else"
+            | "elif"
+            | "fi"
+            | "while"
+            | "until"
+            | "for"
+            | "in"
+            | "!"
+            | "time"
+    )
+}
+
+fn skip_wrapper_options(
+    words: &[ShellWord],
+    mut index: usize,
+    segment: usize,
+    options_with_values: &[&str],
+    skip_assignments: bool,
+) -> Option<usize> {
+    while index < words.len() && words[index].segment == segment {
+        let text = words[index].text.as_str();
+        if text == "--" {
+            return (index + 1 < words.len() && words[index + 1].segment == segment)
+                .then_some(index + 1);
+        }
+        if skip_assignments && is_env_assignment(text) {
+            index += 1;
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            if options_with_values.contains(&text) {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    (index < words.len() && words[index].segment == segment).then_some(index)
+}
+
+fn wrapped_command_index(words: &[ShellWord], index: usize) -> Option<usize> {
+    let segment = words[index].segment;
+    match executable_name(&words[index].text) {
+        "sudo" => skip_wrapper_options(
+            words,
+            index + 1,
+            segment,
+            &[
+                "-u",
+                "-g",
+                "-h",
+                "-p",
+                "-C",
+                "-T",
+                "-D",
+                "-R",
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--login-timeout",
+                "--chdir",
+                "--role",
+                "--type",
+            ],
+            true,
+        ),
+        "env" => skip_wrapper_options(
+            words,
+            index + 1,
+            segment,
+            &["-C", "-S", "--chdir", "--split-string"],
+            true,
+        ),
+        "command" | "builtin" | "exec" | "nohup" => {
+            let next = index + 1;
+            (next < words.len() && words[next].segment == segment).then_some(next)
+        }
+        "nice" => skip_wrapper_options(words, index + 1, segment, &["-n", "--adjustment"], false),
+        "xargs" => skip_wrapper_options(
+            words,
+            index + 1,
+            segment,
+            &[
+                "-I",
+                "-L",
+                "-n",
+                "-P",
+                "-s",
+                "--replace",
+                "--max-lines",
+                "--max-args",
+                "--max-procs",
+                "--eof",
+                "--max-chars",
+            ],
+            false,
+        ),
+        _ => None,
+    }
+}
+
+fn mark_command_positions(words: &mut [ShellWord]) {
+    let max_segment = words.iter().map(|word| word.segment).max().unwrap_or(0);
+    for segment in 0..=max_segment {
+        let indices: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| (word.segment == segment).then_some(index))
+            .collect();
+        if indices.is_empty() {
+            continue;
+        }
+        let mut pos_in_segment = 0usize;
+        while pos_in_segment < indices.len()
+            && (is_structural_keyword(&words[indices[pos_in_segment]].text)
+                || is_env_assignment(&words[indices[pos_in_segment]].text))
+        {
+            pos_in_segment += 1;
+        }
+        if pos_in_segment >= indices.len() {
+            continue;
+        }
+        let mut command_index = indices[pos_in_segment];
+        loop {
+            words[command_index].command_position = true;
+            let name = executable_name(&words[command_index].text);
+            if matches!(name, "sh" | "bash" | "zsh" | "dash") {
+                break;
+            }
+            let Some(next) = wrapped_command_index(words, command_index) else {
+                break;
+            };
+            if next == command_index || words[next].segment != segment {
+                break;
+            }
+            command_index = next;
+        }
+    }
+}
+
+fn nested_shell_payloads(words: &[ShellWord]) -> Vec<(&'static str, String)> {
+    let mut payloads = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if !word.command_position {
+            continue;
+        }
+        let executable = executable_name(&word.text);
+        if matches!(executable, "sh" | "bash" | "zsh" | "dash") {
+            for offset in 1..=4 {
+                let Some(flag) = words.get(index + offset) else {
+                    break;
+                };
+                if flag.segment != word.segment {
+                    break;
+                }
+                if flag.text == "-c" {
+                    if let Some(payload) = words.get(index + offset + 1) {
+                        if payload.segment == word.segment && !payload.text.trim().is_empty() {
+                            payloads.push(("nested shell -c payload", payload.text.clone()));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if executable == "eval" {
+            let payload = words[index + 1..]
+                .iter()
+                .take_while(|candidate| candidate.segment == word.segment)
+                .map(|candidate| candidate.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !payload.trim().is_empty() {
+                payloads.push(("eval payload", payload));
+            }
+        }
+    }
+    payloads
 }
 
 fn command_token(words: &[ShellWord], needle: &str) -> bool {
     words.iter().any(|word| {
+        let executable = executable_name(&word.text);
         word.command_position
-            && (word.text == needle || word.text.starts_with(&format!("{needle}.")))
+            && (executable == needle || executable.starts_with(&format!("{needle}.")))
     })
 }
 
@@ -376,14 +631,15 @@ fn has_inline_interpreter(words: &[ShellWord]) -> bool {
         if !word.command_position {
             continue;
         }
+        let executable = executable_name(&word.text);
         let interpreter = matches!(
-            word.text.as_str(),
+            executable,
             "python" | "python3" | "perl" | "ruby" | "node" | "php"
         ) || word.text.starts_with("python3.");
         if !interpreter {
             continue;
         }
-        let flag = match word.text.as_str() {
+        let flag = match executable {
             "php" => "-r",
             "perl" | "ruby" | "node" => "-e",
             _ => "-c",
@@ -567,5 +823,41 @@ mod tests {
             &reg,
         );
         assert_eq!(d.risk_level, RiskLevel::Allow);
+    }
+    #[test]
+    fn destructive_rm_detection_survives_paths_wrappers_keywords_and_home_expansion() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "/bin/rm -rf /",
+            "/usr/bin/rm -rf /",
+            "./rm -rf /",
+            "rm -rf \"$HOME\"",
+            "rm -rf ${HOME}",
+            "if true; then rm -rf /; fi",
+            "env rm -rf /",
+            "sudo /bin/rm -rf /",
+            "command rm -rf /",
+            "FOO=1 /bin/rm -rf /",
+            "bash -c \"rm -rf /\"",
+            "sh -c \"rm -rf /\"",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+    }
+
+    #[test]
+    fn normal_safe_commands_remain_low_risk_and_ambiguous_shell_fails_safe() {
+        let reg = RedactionRegistry::new();
+        for cmd in ["cargo test", "git status", "ls -la"] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Allow, "{cmd}");
+        }
+        let d = CommandRiskClassifier::classify(
+            "echo \"unterminated",
+            SandboxTier::Tier1OsSandbox,
+            &reg,
+        );
+        assert_eq!(d.risk_level, RiskLevel::RequireApproval);
     }
 }
