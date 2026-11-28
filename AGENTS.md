@@ -41,7 +41,8 @@ Never introduce circular dependencies across workspace layers:
 
 ## 6. Multi-Model Delegation & Routing Policy (Owner Preference)
 When delegating work across agent providers in this repository:
-- **Devin (`acpRegistry_devin`):** Use **ONLY `swe-2-1-medium` with `thought_level: "max"`** (unlimited usage). Never select non-SWE-2.1 models (such as Opus/Sonnet/GPT) under Devin because other models on Devin have limited quota. Use Devin SWE 2.1 Max as the primary workhorse for Rust backend crates, engine/server wiring, migrations, tests, and heavy implementation.
+- **Devin (`acpRegistry_devin`):** Use **ONLY `swe-2-1-medium` with `thought_level: "max"`** (unlimited usage). Never select non-SWE-2.1 models (such as Opus/Sonnet/GPT) under Devin because other models on Devin have limited quota. Use Devin SWE 2.1 Max as the primary workhorse for Rust backend crates, engine/server wiring, migrations, tests, per-component frontend craft, and **mandatory fresh independent peer-audits after every worker finishes**.
+- **Mandatory Maker → Independent Checker Gate:** Every time a worker finishes implementing a feature/component, spawn a fresh, independent `Devin SWE 2.1 Max` reviewer (`role: "review"`, `isolation: "shared"`) to audit that worker's exact diff/commit for bugs, security regressions, edge cases, and contract mismatches before considering it settled.
 - **Claude Code (`claudeAgent`):**
-  - **UX / UI & Frontend (`apps/web-ui`, `apps/desktop`, design polish):** Use **`claude-sonnet-5-5` with `effort: "xhigh"`** — preferred for warm, cute, high-craft UI/UX and frontend polish.
+  - **Core UX / UI Art Direction & Design Systems (`apps/web-ui`, `apps/desktop`):** Use **`claude-sonnet-5-5` with `effort: "xhigh"`** to establish the visual design system and 3D art direction, then scale out per-component polishing using unlimited Devin SWE 2.1 Max craftsmen.
   - **Deep Architecture / Adversarial Security Review / Hardest Decisions:** When Opus is needed, use **`claude-opus-5-5` with `effort: "max"`** directly on `claudeAgent` (never via Devin).
