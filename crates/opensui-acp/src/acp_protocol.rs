@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +29,8 @@ use crate::adapter::{ProviderError, ProviderTurnRequest, ProviderTurnResponse, T
 const DEFAULT_PROTOCOL_TIMEOUT_SECS: u64 = 600;
 const MAX_STDERR_CHARS: usize = 64 * 1024;
 const MAX_FILE_WRITE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FILE_READ_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FILE_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_TERMINAL_OUTPUT_LIMIT: usize = 64 * 1024;
 const MAX_TERMINAL_OUTPUT_LIMIT: usize = 1024 * 1024;
 
@@ -104,15 +110,17 @@ impl AcpProtocolClient {
         }
         let context = SandboxExecutionContext {
             workspace_root: workspace.clone(),
+            execution_cwd: None,
             sandbox_tier: req.sandbox_tier,
             container_image: std::env::var("OPENSUI_PROVIDER_CONTAINER_IMAGE").ok(),
         };
-        let child = spawn_sandboxed_command(command, &context, &redaction)
+        let spawned = spawn_sandboxed_command(command, &context, &redaction)
             .await
             .map_err(|message| ProviderError::ExecutionFailed {
                 provider: provider.into(),
                 message,
             })?;
+        let child = spawned.child;
 
         let handler = Arc::new(ClientRequestHandler::new(
             workspace.clone(),
@@ -121,7 +129,7 @@ impl AcpProtocolClient {
             context.container_image.clone(),
             redaction.clone(),
         ));
-        let mut connection = AcpConnection::spawn(child, Arc::clone(&handler));
+        let mut connection = AcpConnection::spawn(child, Arc::clone(&handler), spawned.env_file);
         let result = self
             .execute_protocol_turn(
                 &mut connection,
@@ -154,8 +162,11 @@ impl AcpProtocolClient {
                 "protocolVersion": 1,
                 "clientCapabilities": {
                     "auth": {"terminal": false},
-                    "fs": {"readTextFile": true, "writeTextFile": true},
-                    "terminal": true
+                    "fs": {
+                        "readTextFile": true,
+                        "writeTextFile": req.permission_ceiling != AccessPolicy::WorkspaceOnly
+                    },
+                    "terminal": req.permission_ceiling != AccessPolicy::WorkspaceOnly
                 },
                 "clientInfo": {
                     "name": "opensui",
@@ -208,9 +219,17 @@ impl AcpProtocolClient {
             })
         });
 
+        if req.resume_session_id.is_some() && !load_session && req.portable_handoff.is_none() {
+            return Err(ProviderError::SessionExpired {
+                provider: provider.into(),
+                session_id: req.resume_session_id.clone().unwrap_or_default(),
+            });
+        }
         let use_native_load = req.resume_session_id.is_some() && load_session;
         let (session_id, resumed_existing_session) = if use_native_load {
             let resume_id = req.resume_session_id.clone().expect("checked above");
+            let resume_id = validate_acp_session_id(&resume_id, redaction)
+                .map_err(|message| provider_error(provider, message))?;
             let mut params = json!({
                 "sessionId": resume_id,
                 "cwd": cwd,
@@ -277,6 +296,8 @@ impl AcpProtocolClient {
                     )
                 })?
                 .to_string();
+            let session_id = validate_acp_session_id(&session_id, redaction)
+                .map_err(|message| provider_error(provider, message))?;
             (session_id, false)
         };
 
@@ -354,6 +375,19 @@ fn provider_error(provider: &str, message: impl Into<String>) -> ProviderError {
         provider: provider.into(),
         message: message.into(),
     }
+}
+
+fn validate_acp_session_id(
+    value: &str,
+    redaction: &RedactionRegistry,
+) -> Result<String, String> {
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err("agent returned an invalid sessionId".into());
+    }
+    if redaction.redact_text(value) != value {
+        return Err("agent returned a sessionId containing a registered secret".into());
+    }
+    Ok(value.to_string())
 }
 
 fn compose_acp_prompt(
@@ -525,7 +559,10 @@ impl TurnEventProcessor {
                 if let Some(text) = extract_content_text(update.get("content")) {
                     let safe = self.redaction.redact_text(&text);
                     if !safe.is_empty() {
-                        self.assistant_text.push_str(&safe);
+                        if self.assistant_text.len() < 1024 * 1024 {
+                    let remaining = 1024 * 1024 - self.assistant_text.len();
+                    self.assistant_text.push_str(&safe.chars().take(remaining).collect::<String>());
+                }
                         if let Some(callback) = &self.on_delta {
                             callback(safe);
                         }
@@ -533,7 +570,7 @@ impl TurnEventProcessor {
                 }
             }
             "tool_call" | "tool_call_update" | "plan" => {
-                if self.prompt_active {
+                if self.prompt_active && self.tool_events.len() < 256 {
                     self.tool_events.push(self.redaction.redact_json(update));
                 }
             }
@@ -596,6 +633,8 @@ type PendingMap = Arc<Mutex<HashMap<String, PendingSender>>>;
 
 struct AcpConnection {
     child: Child,
+    _env_file: Option<EnvFileGuard>,
+    handler: Arc<ClientRequestHandler>,
     next_id: AtomicU64,
     write_tx: mpsc::UnboundedSender<Value>,
     pending: PendingMap,
@@ -607,7 +646,11 @@ struct AcpConnection {
 }
 
 impl AcpConnection {
-    fn spawn(mut child: Child, handler: Arc<ClientRequestHandler>) -> Self {
+    fn spawn(
+        mut child: Child,
+        handler: Arc<ClientRequestHandler>,
+        env_file: Option<EnvFileGuard>,
+    ) -> Self {
         let stdin = child.stdin.take().expect("spawned ACP child stdin pipe");
         let stdout = child.stdout.take().expect("spawned ACP child stdout pipe");
         let stderr = child.stderr.take().expect("spawned ACP child stderr pipe");
@@ -645,6 +688,8 @@ impl AcpConnection {
 
         Self {
             child,
+            _env_file: env_file,
+            handler,
             next_id: AtomicU64::new(1),
             write_tx,
             pending,
@@ -704,6 +749,7 @@ impl AcpConnection {
     }
 
     async fn shutdown(&mut self) {
+        self.handler.terminals.shutdown_all().await;
         self.writer_task.abort();
         // Dropping stdin normally lets well-behaved agents exit. Give them a
         // short grace period, then terminate fail-closed so no provider child
@@ -718,6 +764,35 @@ impl AcpConnection {
     }
 }
 
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut String,
+    max_bytes: usize,
+) -> Result<Option<()>, String> {
+    buffer.clear();
+    loop {
+        let before = buffer.len();
+        let read = reader
+            .read_line(buffer)
+            .await
+            .map_err(|err| format!("framing read failed: {err}"))?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if buffer.len() > max_bytes {
+            return Err(format!("framing line exceeded {max_bytes} bytes"));
+        }
+        if buffer.ends_with('\n') {
+            return Ok(Some(()));
+        }
+        if buffer.len() == before {
+            return Err("framing reader made no progress".into());
+        }
+    }
+}
+
+static AGENT_REQUEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
 async fn read_agent_stdout(
     stdout: tokio::process::ChildStdout,
     pending: PendingMap,
@@ -725,8 +800,13 @@ async fn read_agent_stdout(
     write_tx: mpsc::UnboundedSender<Value>,
     handler: Arc<ClientRequestHandler>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        match read_bounded_line(&mut reader, &mut line, 4 * 1024 * 1024).await {
+            Ok(Some(())) => {}
+            Ok(None) | Err(_) => break,
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -738,9 +818,12 @@ async fn read_agent_stdout(
         if has_method && id.is_some() {
             let handler = Arc::clone(&handler);
             let write_tx = write_tx.clone();
-            tokio::spawn(async move {
-                handler.handle_agent_request(message, write_tx).await;
-            });
+            if let Ok(permit) = AGENT_REQUEST_SLOTS.acquire().await {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handler.handle_agent_request(message, write_tx).await;
+                });
+            }
         } else if has_method {
             let _ = event_tx.send(message);
         } else if let Some(id) = id {
@@ -750,11 +833,12 @@ async fn read_agent_stdout(
                     if let Some(error) = message.get("error") {
                         let _ = sender.send(Err(RpcFailure::Remote {
                             code: error.get("code").and_then(Value::as_i64).unwrap_or(-32000),
-                            message: error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown agent error")
-                                .to_string(),
+                            message: handler.redaction.redact_text(
+                                error
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown agent error"),
+                            ),
                         }));
                     } else {
                         let _ =
@@ -778,8 +862,13 @@ async fn read_agent_stderr(
     output: Arc<Mutex<String>>,
     redaction: RedactionRegistry,
 ) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    loop {
+        match read_bounded_line(&mut reader, &mut line, 64 * 1024).await {
+            Ok(Some(())) => {}
+            Ok(None) | Err(_) => break,
+        }
         let safe = redaction.redact_text(&line);
         let mut guard = output.lock().expect("ACP stderr lock");
         guard.push_str(&safe);
@@ -814,8 +903,26 @@ fn tail_chars(value: &str, max_chars: usize) -> String {
 #[derive(Clone)]
 struct SandboxExecutionContext {
     workspace_root: PathBuf,
+    execution_cwd: Option<PathBuf>,
     sandbox_tier: SandboxTier,
     container_image: Option<String>,
+}
+
+struct EnvFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for EnvFileGuard {
+    fn drop(&mut self) {
+        if let Ok(metadata) = std::fs::metadata(&self.path) {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+                use std::io::Write;
+                let _ = file.write_all(&vec![0u8; metadata.len() as usize]);
+                let _ = file.sync_all();
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 struct SpawnPlan {
@@ -823,13 +930,19 @@ struct SpawnPlan {
     args: Vec<OsString>,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
+    env_file: Option<EnvFileGuard>,
+}
+
+struct SpawnedProcess {
+    child: Child,
+    env_file: Option<EnvFileGuard>,
 }
 
 async fn spawn_sandboxed_command(
     command: &AcpCommandSpec,
     context: &SandboxExecutionContext,
     redaction: &RedactionRegistry,
-) -> Result<Child, String> {
+) -> Result<SpawnedProcess, String> {
     let plan = build_spawn_plan(command, context, redaction).await?;
     let mut process = Command::new(&plan.program);
     process
@@ -841,11 +954,15 @@ async fn spawn_sandboxed_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    process.spawn().map_err(|err| {
+    let child = process.spawn().map_err(|err| {
         format!(
             "failed to spawn sandboxed ACP command '{}': {err}",
             command.program
         )
+    })?;
+    Ok(SpawnedProcess {
+        child,
+        env_file: plan.env_file,
     })
 }
 
@@ -868,6 +985,14 @@ async fn build_spawn_plan(
     {
         return Err("ACP command arguments must not contain NUL or newlines".into());
     }
+    if let Some(reason) =
+        semantic_command_risk_error(&command.program, &command.args, context.sandbox_tier, redaction)
+    {
+        return Err(format!(
+            "ACP command refused by semantic risk policy: {reason}"
+        ));
+    }
+
     for (key, value) in &command.env {
         if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
             return Err(format!(
@@ -878,6 +1003,13 @@ async fn build_spawn_plan(
     }
 
     let workspace = canonical_workspace(&context.workspace_root)?;
+    let execution_cwd = context
+        .execution_cwd
+        .clone()
+        .map(|cwd| canonical_workspace(&cwd))
+        .transpose()?
+        .filter(|cwd| cwd.starts_with(&workspace))
+        .unwrap_or_else(|| workspace.clone());
     let command_line = command_string(&command.program, &command.args);
     let decision = CommandRiskClassifier::classify(&command_line, context.sandbox_tier, redaction);
     match decision.risk_level {
@@ -905,14 +1037,16 @@ async fn build_spawn_plan(
         SandboxTier::Tier0LocalTrusted => Ok(SpawnPlan {
             program: PathBuf::from(&command.program),
             args: command.args.iter().map(OsString::from).collect(),
-            cwd: workspace,
+            cwd: execution_cwd.clone(),
             env: full_env,
+            env_file: None,
         }),
         SandboxTier::Tier1OsSandbox => {
             build_tier1_plan(
                 command,
                 context,
                 workspace,
+                execution_cwd.clone(),
                 command_line,
                 full_env,
                 &cache_pool,
@@ -924,6 +1058,7 @@ async fn build_spawn_plan(
                 command,
                 context,
                 workspace,
+                execution_cwd.clone(),
                 command_line,
                 full_env,
                 &cache_pool,
@@ -936,10 +1071,25 @@ async fn build_spawn_plan(
     }
 }
 
+fn configured_network_policy() -> Result<NetworkPolicy, String> {
+    match std::env::var("OPENSUI_ACP_NETWORK_POLICY")
+        .unwrap_or_else(|_| "disabled".into())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "disabled" | "none" | "deny" => Ok(NetworkPolicy::disabled()),
+        "unrestricted" | "allow" => Ok(NetworkPolicy::unrestricted()),
+        other => Err(format!(
+            "unsupported OPENSUI_ACP_NETWORK_POLICY '{other}'; refusing implicit network access"
+        )),
+    }
+}
+
 async fn build_tier1_plan(
     command: &AcpCommandSpec,
     _context: &SandboxExecutionContext,
     workspace: PathBuf,
+    execution_cwd: PathBuf,
     command_line: String,
     env: BTreeMap<String, String>,
     cache_pool: &SharedToolchainCachePool,
@@ -957,10 +1107,10 @@ async fn build_tier1_plan(
         .collect();
     let plan = BwrapExecPlan {
         workspace_root: workspace.clone(),
-        cwd: workspace.clone(),
+        cwd: execution_cwd.clone(),
         command: command_line,
-        env,
-        network_policy: NetworkPolicy::unrestricted(),
+        env: BTreeMap::new(),
+        network_policy: configured_network_policy()?,
         cache_dirs,
         os_roots: detect_os_roots(),
     };
@@ -973,8 +1123,9 @@ async fn build_tier1_plan(
             .path
             .ok_or_else(|| "bwrap probe did not return an executable path".to_string())?,
         args,
-        cwd: workspace,
-        env: safe_inherited_env(),
+        cwd: execution_cwd.clone(),
+        env,
+        env_file: None,
     })
 }
 
@@ -982,6 +1133,7 @@ async fn build_tier2_plan(
     command: &AcpCommandSpec,
     context: &SandboxExecutionContext,
     workspace: PathBuf,
+    execution_cwd: PathBuf,
     command_line: String,
     env: BTreeMap<String, String>,
     cache_pool: &SharedToolchainCachePool,
@@ -1011,10 +1163,10 @@ async fn build_tier2_plan(
         runtime: runtime.kind,
         image,
         workspace_root: workspace.clone(),
-        cwd: workspace.clone(),
+        cwd: execution_cwd.clone(),
         command: command_line,
-        env,
-        network_policy: NetworkPolicy::unrestricted(),
+        env: BTreeMap::new(),
+        network_policy: configured_network_policy()?,
         resource_limits: ResourceLimits::default(),
         cache_dirs,
     };
@@ -1029,15 +1181,61 @@ async fn build_tier2_plan(
     if let Some(install_dir) = registry_install_mount(command) {
         insert_container_read_only_mount(&mut args, &install_dir);
     }
+    let env_file = create_container_env_file(&env)?;
+    if let Some(file) = &env_file {
+        if args.len() >= 4 {
+            let image_index = args.len() - 4;
+            args.insert(image_index, OsString::from("--env-file"));
+            args.insert(image_index + 1, file.path.clone().into_os_string());
+        }
+    }
     Ok(SpawnPlan {
         program: runtime
             .binary
             .path
             .ok_or_else(|| "container runtime probe did not return a path".to_string())?,
         args,
-        cwd: workspace,
+        cwd: execution_cwd,
         env: safe_inherited_env(),
+        env_file,
     })
+}
+
+fn create_container_env_file(
+    env: &BTreeMap<String, String>,
+) -> Result<Option<EnvFileGuard>, String> {
+    if env.is_empty() {
+        return Ok(None);
+    }
+    for (key, value) in env {
+        if key.contains('\n') || key.contains('\r') || value.contains('\n') || value.contains('\r') {
+            return Err(format!(
+                "container environment entry '{key}' must not contain newlines"
+            ));
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "opensui-acp-env-{}",
+        Uuid::new_v4().simple()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|err| format!("failed to create private container env file: {err}"))?;
+    for (key, value) in env {
+        use std::io::Write;
+        writeln!(file, "{key}={value}")
+            .map_err(|err| format!("failed to write container env file: {err}"))?;
+    }
+    file.sync_all()
+        .map_err(|err| format!("failed to sync container env file: {err}"))?;
+    Ok(Some(EnvFileGuard { path }))
 }
 
 fn registry_install_mount(command: &AcpCommandSpec) -> Option<PathBuf> {
@@ -1151,6 +1349,189 @@ fn shared_cache_mounts(root: &Path) -> Vec<PathBuf> {
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn executable_basename(command: &str) -> String {
+    command
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command)
+        .to_ascii_lowercase()
+}
+
+fn risk_rank(level: RiskLevel) -> u8 {
+    match level {
+        RiskLevel::Allow => 0,
+        RiskLevel::AllowWithAudit => 1,
+        RiskLevel::RequireTierUpgrade => 2,
+        RiskLevel::RequireApproval => 3,
+        RiskLevel::Deny => 4,
+    }
+}
+
+fn shell_payload(command: &str, args: &[String]) -> Result<Option<String>, String> {
+    let shell = executable_basename(command);
+    if !matches!(shell.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish") {
+        return Ok(None);
+    }
+    for (index, arg) in args.iter().enumerate() {
+        let is_command_flag = arg == "-c"
+            || arg == "--command"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.chars().skip(1).any(|ch| ch == 'c'));
+        if is_command_flag {
+            let Some(payload) = args.get(index + 1) else {
+                return Err("shell -c invocation does not expose a script payload".into());
+            };
+            return Ok(Some(payload.clone()));
+        }
+    }
+    Err(format!(
+        "shell '{shell}' was invoked without a machine-checkable -c payload"
+    ))
+}
+
+fn semantic_invocations(
+    command: &str,
+    args: &[String],
+    depth: usize,
+) -> Result<Vec<String>, String> {
+    if depth > 5 {
+        return Err("wrapper command nesting is too deep to analyze".into());
+    }
+    let base = executable_basename(command);
+    let mut out = vec![
+        std::iter::once(command.to_string())
+            .chain(args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" "),
+        std::iter::once(base.clone())
+            .chain(args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" "),
+    ];
+    if let Some(payload) = shell_payload(command, args)? {
+        out.push(payload.clone());
+        // Recurse into simple shell words as well as the full script; the risk
+        // classifier itself understands shell operators but this preserves the
+        // first executable position even when the payload is a single invocation.
+        let mut words = payload.split_whitespace();
+        if let Some(inner_command) = words.next() {
+            let inner_args = words.map(str::to_string).collect::<Vec<_>>();
+            if inner_command != command {
+                out.extend(semantic_invocations(inner_command, &inner_args, depth + 1)?);
+            }
+        }
+    }
+
+    // Unwrap common indirection so wrappers cannot hide the real executable.
+    // The original invocation remains in `out`, so sudo/env themselves are
+    // still classified even when unwrapping is incomplete.
+    if matches!(base.as_str(), "env" | "command" | "nohup" | "exec") {
+        let mut index = 0usize;
+        while index < args.len()
+            && (args[index].starts_with('-') || args[index].contains('='))
+        {
+            index += 1;
+        }
+        if let Some(inner) = args.get(index) {
+            let rest = args[index + 1..].to_vec();
+            out.extend(semantic_invocations(inner, &rest, depth + 1)?);
+        } else {
+            return Err(format!("wrapper '{base}' does not expose an executable"));
+        }
+    } else if matches!(base.as_str(), "nice" | "time" | "sudo") {
+        let mut index = 0usize;
+        while index < args.len() && args[index].starts_with('-') {
+            // Common wrapper options with values. Unknown forms conservatively
+            // stop unwrapping but the original string remains classified.
+            if matches!(args[index].as_str(), "-n" | "--adjustment" | "-u" | "--user" | "-g" | "--group") {
+                index += 2;
+            } else {
+                index += 1;
+            }
+        }
+        if let Some(inner) = args.get(index) {
+            let rest = args[index + 1..].to_vec();
+            out.extend(semantic_invocations(inner, &rest, depth + 1)?);
+        } else if base == "sudo" {
+            return Err("sudo invocation does not expose an executable".into());
+        }
+    } else if base == "xargs" {
+        return Err("xargs command fan-out is not machine-checkable for terminal auto-approval".into());
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn invocation_is_catastrophic_rm(invocation: &str) -> bool {
+    let words = invocation
+        .split_whitespace()
+        .map(|word| word.trim_matches(['\'', '"']).to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let Some(program) = words.first() else {
+        return false;
+    };
+    if executable_basename(program) != "rm" {
+        return false;
+    }
+    let args = &words[1..];
+    let recursive = args.iter().any(|arg| {
+        arg.starts_with('-')
+            && (arg.chars().skip(1).any(|ch| ch == 'r') || arg == "--recursive")
+    });
+    let force = args.iter().any(|arg| {
+        arg.starts_with('-') && (arg.chars().skip(1).any(|ch| ch == 'f') || arg == "--force")
+    });
+    let catastrophic = args.iter().any(|arg| {
+        matches!(arg.as_str(), "/" | "/*" | "~" | "~/")
+            || arg.starts_with("~/")
+            || arg.starts_with("$home")
+            || arg.starts_with("${home}")
+    });
+    recursive && force && catastrophic
+}
+
+fn semantic_command_risk_error(
+    command: &str,
+    args: &[String],
+    sandbox_tier: SandboxTier,
+    redaction: &RedactionRegistry,
+) -> Option<String> {
+    let invocations = match semantic_invocations(command, args, 0) {
+        Ok(invocations) => invocations,
+        Err(reason) => return Some(reason),
+    };
+    let mut highest: Option<(u8, String)> = None;
+    for invocation in invocations {
+        if invocation_is_catastrophic_rm(&invocation) {
+            highest = Some((
+                risk_rank(RiskLevel::Deny),
+                format!(
+                    "deny in '{}': catastrophic recursive forced deletion of root/home",
+                    redaction.redact_text(&invocation)
+                ),
+            ));
+            continue;
+        }
+        let decision = CommandRiskClassifier::classify(&invocation, sandbox_tier, redaction);
+        if matches!(decision.risk_level, RiskLevel::Allow | RiskLevel::AllowWithAudit) {
+            continue;
+        }
+        let rank = risk_rank(decision.risk_level);
+        let reason = format!(
+            "{} in '{}': {}",
+            decision.risk_level.as_str(),
+            redaction.redact_text(&invocation),
+            decision.reasons.join("; ")
+        );
+        if highest.as_ref().map(|(current, _)| rank > *current).unwrap_or(true) {
+            highest = Some((rank, reason));
+        }
+    }
+    highest.map(|(_, reason)| reason)
 }
 
 fn command_string(program: &str, args: &[String]) -> String {
@@ -1391,16 +1772,16 @@ impl ClientRequestHandler {
 
     async fn handle_read_text_file(&self, params: &Value) -> Result<Value, (i64, String)> {
         let path = required_path(params)?;
-        let resolved = resolve_workspace_path(&self.workspace_root, &path, false)?;
-        let content = tokio::fs::read_to_string(&resolved)
-            .await
-            .map_err(|err| (-32000, format!("failed to read file: {err}")))?;
         let start_line = params
             .get("line")
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1) as usize;
         let limit = params.get("limit").and_then(Value::as_u64);
+        let workspace = self.workspace_root.clone();
+        let content = tokio::task::spawn_blocking(move || read_workspace_file_pinned(&workspace, &path))
+            .await
+            .map_err(|err| (-32000, format!("file reader task failed: {err}")))??;
         let selected = if start_line > 1 || limit.is_some() {
             split_lines_inclusive(&content)
                 .into_iter()
@@ -1410,6 +1791,12 @@ impl ClientRequestHandler {
         } else {
             content
         };
+        if selected.len() > MAX_FILE_RESPONSE_BYTES {
+            return Err((
+                -32001,
+                format!("file response exceeds {MAX_FILE_RESPONSE_BYTES} bytes"),
+            ));
+        }
         Ok(json!({"content": self.redaction.redact_text(&selected)}))
     }
 
@@ -1439,15 +1826,23 @@ impl ClientRequestHandler {
                 format!("file write exceeds {MAX_FILE_WRITE_BYTES} bytes"),
             ));
         }
-        let resolved = resolve_workspace_path(&self.workspace_root, &path, true)?;
-        if is_execution_control_path(&self.workspace_root, &resolved) {
+        let normalized = lexical_normalize(&path)
+            .ok_or_else(|| (-32602, "path escapes filesystem root or is malformed".to_string()))?;
+        if !normalized.starts_with(&self.workspace_root) {
+            return Err((
+                -32001,
+                "path is outside the pinned canonical workspace".into(),
+            ));
+        }
+        if is_execution_control_path(&self.workspace_root, &normalized) {
             return Err((
                 -32001,
                 "writes to version-control hooks/configuration are denied fail-closed".into(),
             ));
         }
         let bytes = content.as_bytes().to_vec();
-        tokio::task::spawn_blocking(move || write_file_no_follow(&resolved, &bytes))
+        let workspace = self.workspace_root.clone();
+        tokio::task::spawn_blocking(move || write_workspace_file_pinned(&workspace, &path, &bytes))
             .await
             .map_err(|err| (-32000, format!("file writer task failed: {err}")))??;
         Ok(json!({}))
@@ -1460,6 +1855,287 @@ struct PermissionEvaluation {
     tool_kind: String,
     command: Option<String>,
     locations: Vec<String>,
+}
+
+#[cfg(unix)]
+fn c_path_component(component: &OsStr) -> Result<std::ffi::CString, (i64, String)> {
+    std::ffi::CString::new(component.as_bytes())
+        .map_err(|_| (-32602, "path component contains NUL".to_string()))
+}
+
+#[cfg(unix)]
+fn open_workspace_root(workspace: &Path) -> Result<OwnedFd, (i64, String)> {
+    let root = CString::new(workspace.as_os_str().as_bytes())
+        .map_err(|_| (-32602, "workspace path contains NUL".to_string()))?;
+    let fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err((
+            -32000,
+            format!(
+                "failed to pin workspace directory: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn openat_dir(
+    parent: &OwnedFd,
+    component: &OsStr,
+) -> Result<OwnedFd, (i64, String)> {
+    let name = c_path_component(component)?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err((
+            -32001,
+            format!(
+                "workspace directory component '{}' is missing, not a directory, or a symlink: {}",
+                component.to_string_lossy(),
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn workspace_relative_components(
+    workspace: &Path,
+    input: &Path,
+) -> Result<Vec<OsString>, (i64, String)> {
+    if !input.is_absolute() {
+        return Err((-32602, "filesystem path must be absolute".into()));
+    }
+    let normalized = lexical_normalize(input)
+        .ok_or_else(|| (-32602, "path escapes filesystem root or is malformed".to_string()))?;
+    let relative = normalized.strip_prefix(workspace).map_err(|_| {
+        (
+            -32001,
+            "path is outside the pinned canonical workspace".to_string(),
+        )
+    })?;
+    let mut components = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                if part.as_bytes().contains(&0) {
+                    return Err((-32602, "path component contains NUL".into()));
+                }
+                components.push(part.to_os_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err((-32001, "path escapes pinned workspace".into()));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err((-32602, "path must name a file inside the workspace".into()));
+    }
+    Ok(components)
+}
+
+#[cfg(unix)]
+fn open_workspace_parent_read(
+    workspace: &Path,
+    input: &Path,
+) -> Result<(OwnedFd, OsString), (i64, String)> {
+    let components = workspace_relative_components(workspace, input)?;
+    let (leaf, directories) = components.split_last().expect("non-empty components");
+    let mut fd = open_workspace_root(workspace)?;
+    for component in directories {
+        fd = openat_dir(&fd, component)?;
+    }
+    Ok((fd, leaf.clone()))
+}
+
+#[cfg(unix)]
+fn read_workspace_file_pinned(workspace: &Path, input: &Path) -> Result<String, (i64, String)> {
+    let (parent, leaf) = open_workspace_parent_read(workspace, input)?;
+    let name = c_path_component(&leaf)?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err((
+            -32001,
+            format!(
+                "file leaf is missing or a symlink: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let metadata = file
+        .metadata()
+        .map_err(|err| (-32000, format!("failed to stat opened file: {err}")))?;
+    if !metadata.is_file() {
+        return Err((-32001, "filesystem leaf is not a regular file".into()));
+    }
+    if metadata.len() > MAX_FILE_READ_BYTES as u64 {
+        return Err((
+            -32001,
+            format!("file exceeds the {MAX_FILE_READ_BYTES}-byte read cap"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut limited = std::io::Read::take(&file, MAX_FILE_READ_BYTES as u64 + 1);
+    std::io::Read::read_to_end(&mut limited, &mut bytes)
+        .map_err(|err| (-32000, format!("failed to read pinned file: {err}")))?;
+    if bytes.len() > MAX_FILE_READ_BYTES {
+        return Err((
+            -32001,
+            format!("file exceeds the {MAX_FILE_READ_BYTES}-byte read cap"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| (-32000, "file is not valid UTF-8 text".to_string()))
+}
+
+#[cfg(unix)]
+fn open_or_create_dir(
+    parent: &OwnedFd,
+    component: &OsStr,
+) -> Result<OwnedFd, (i64, String)> {
+    match openat_dir(parent, component) {
+        Ok(fd) => Ok(fd),
+        Err(_) => {
+            let name = c_path_component(component)?;
+            let created = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) };
+            if created < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    return Err((-32000, format!("mkdirat failed: {err}")));
+                }
+            }
+            openat_dir(parent, component)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_workspace_file_pinned(
+    workspace: &Path,
+    input: &Path,
+    bytes: &[u8],
+) -> Result<(), (i64, String)> {
+    let components = workspace_relative_components(workspace, input)?;
+    let (leaf, directories) = components.split_last().expect("non-empty components");
+    let mut parent = open_workspace_root(workspace)?;
+    for component in directories {
+        parent = open_or_create_dir(&parent, component)?;
+    }
+
+    let leaf_name = c_path_component(leaf)?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_result = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            leaf_name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_result == 0 {
+        let mode = stat.st_mode & libc::S_IFMT;
+        if mode == libc::S_IFLNK {
+            return Err((-32001, "refusing to overwrite a symlink".into()));
+        }
+        if mode != libc::S_IFREG {
+            return Err((-32001, "refusing to overwrite a non-regular file".into()));
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return Err((-32000, format!("failed to inspect write leaf: {err}")));
+        }
+    }
+
+    let tmp_name = format!(
+        ".opensui-acp-write-{}.tmp",
+        Uuid::new_v4().simple()
+    );
+    let tmp_c = c_path_component(OsStr::new(&tmp_name))?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            tmp_c.as_ptr(),
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_EXCL
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err((
+            -32000,
+            format!(
+                "failed to create same-directory temporary file: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let cleanup = |parent: &OwnedFd, tmp: &std::ffi::CString| unsafe {
+        libc::unlinkat(parent.as_raw_fd(), tmp.as_ptr(), 0);
+    };
+    if let Err(err) = std::io::Write::write_all(&mut file, bytes)
+        .and_then(|_| std::io::Write::flush(&mut file))
+        .and_then(|_| file.sync_all())
+    {
+        cleanup(&parent, &tmp_c);
+        return Err((-32000, format!("temporary file write failed: {err}")));
+    }
+    let renamed = unsafe {
+        libc::renameat(
+            parent.as_raw_fd(),
+            tmp_c.as_ptr(),
+            parent.as_raw_fd(),
+            leaf_name.as_ptr(),
+        )
+    };
+    if renamed < 0 {
+        let err = std::io::Error::last_os_error();
+        cleanup(&parent, &tmp_c);
+        return Err((-32000, format!("atomic renameat failed: {err}")));
+    }
+    unsafe {
+        libc::fsync(parent.as_raw_fd());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_workspace_file_pinned(_workspace: &Path, _input: &Path) -> Result<String, (i64, String)> {
+    Err((-32001, "descriptor-relative filesystem mediation is unavailable on non-Unix platforms".into()))
+}
+
+#[cfg(not(unix))]
+fn write_workspace_file_pinned(
+    _workspace: &Path,
+    _input: &Path,
+    _bytes: &[u8],
+) -> Result<(), (i64, String)> {
+    Err((-32001, "descriptor-relative filesystem mediation is unavailable on non-Unix platforms".into()))
 }
 
 fn required_path(params: &Value) -> Result<PathBuf, (i64, String)> {
@@ -1661,26 +2337,6 @@ fn is_execution_control_path(workspace: &Path, path: &Path) -> bool {
         )
 }
 
-fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<(), (i64, String)> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| (-32000, format!("mkdir failed: {err}")))?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|err| (-32000, format!("open for write failed: {err}")))?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|err| (-32000, format!("write failed: {err}")))?;
-    Ok(())
-}
 
 #[derive(Clone)]
 struct TerminalManager {
@@ -1708,6 +2364,9 @@ impl TerminalManager {
                 ),
             ));
         }
+        if self.processes.lock().expect("terminal lock").len() >= 8 {
+            return Err((-32001, "active terminal limit of 8 reached".into()));
+        }
         let command = params
             .get("command")
             .and_then(Value::as_str)
@@ -1723,23 +2382,16 @@ impl TerminalManager {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let command_line = command_string(command, &args);
-        let decision = CommandRiskClassifier::classify(
-            &command_line,
+        if let Some(reason) = semantic_command_risk_error(
+            command,
+            &args,
             handler.sandbox_tier,
             &handler.redaction,
-        );
-        match decision.risk_level {
-            RiskLevel::Allow | RiskLevel::AllowWithAudit => {}
-            RiskLevel::RequireApproval | RiskLevel::RequireTierUpgrade | RiskLevel::Deny => {
-                return Err((
-                    -32001,
-                    format!(
-                        "terminal command refused by deterministic risk classifier: {}",
-                        decision.reasons.join("; ")
-                    ),
-                ));
-            }
+        ) {
+            return Err((
+                -32001,
+                format!("terminal command refused by semantic risk policy: {reason}"),
+            ));
         }
         let cwd = params
             .get("cwd")
@@ -1765,12 +2417,14 @@ impl TerminalManager {
         };
         let context = SandboxExecutionContext {
             workspace_root: handler.workspace_root.clone(),
+            execution_cwd: Some(cwd.clone()),
             sandbox_tier: handler.sandbox_tier,
             container_image: handler.container_image.clone(),
         };
-        let mut child = spawn_sandboxed_command(&spec, &context, &handler.redaction)
+        let spawned = spawn_sandboxed_command(&spec, &context, &handler.redaction)
             .await
             .map_err(|message| (-32000, message))?;
+        let mut child = spawned.child;
         let output = Arc::new(Mutex::new(TerminalOutput::new(output_limit)));
         if let Some(stdout) = child.stdout.take() {
             tokio::spawn(read_terminal_stream(stdout, Arc::clone(&output)));
@@ -1783,6 +2437,7 @@ impl TerminalManager {
             terminal_id.clone(),
             TerminalProcess {
                 child,
+                _env_file: spawned.env_file,
                 output,
                 exit_status: None,
                 released: false,
@@ -1856,6 +2511,19 @@ impl TerminalManager {
         }
         Ok(json!({}))
     }
+
+    async fn shutdown_all(&self) {
+        let processes = {
+            let mut guard = self.processes.lock().expect("terminal lock");
+            guard.drain().map(|(_, process)| process).collect::<Vec<_>>()
+        };
+        for mut process in processes {
+            if process.exit_status.is_none() {
+                let _ = process.child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), process.child.wait()).await;
+            }
+        }
+    }
 }
 
 fn terminal_id(params: &Value) -> Result<String, (i64, String)> {
@@ -1898,6 +2566,7 @@ fn parse_env_variables(value: Option<&Value>) -> Result<BTreeMap<String, String>
 
 struct TerminalProcess {
     child: Child,
+    _env_file: Option<EnvFileGuard>,
     output: Arc<Mutex<TerminalOutput>>,
     exit_status: Option<TerminalExitStatus>,
     released: bool,
@@ -2007,6 +2676,100 @@ mod tests {
             "toolCall": {"kind": "execute", "rawInput": {"command": "echo safe"}}
         }));
         assert!(!evaluation.allowed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_workspace_io_rejects_symlink_escapes_and_oversized_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("linked-parent")).unwrap();
+        assert!(read_workspace_file_pinned(
+            &workspace,
+            &workspace.join("linked-parent/secret.txt")
+        )
+        .is_err());
+        assert!(write_workspace_file_pinned(
+            &workspace,
+            &workspace.join("linked-parent/new.txt"),
+            b"bad"
+        )
+        .is_err());
+
+        std::fs::write(workspace.join("real.txt"), "real").unwrap();
+        std::os::unix::fs::symlink(workspace.join("real.txt"), workspace.join("leaf-link")).unwrap();
+        assert!(read_workspace_file_pinned(&workspace, &workspace.join("leaf-link")).is_err());
+        assert!(write_workspace_file_pinned(&workspace, &workspace.join("leaf-link"), b"bad").is_err());
+
+        write_workspace_file_pinned(
+            &workspace,
+            &workspace.join("new/nested/file.txt"),
+            b"nested",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("new/nested/file.txt")).unwrap(),
+            "nested"
+        );
+
+        let oversized = vec![b'x'; MAX_FILE_READ_BYTES + 1];
+        std::fs::write(workspace.join("oversized.txt"), oversized).unwrap();
+        assert!(read_workspace_file_pinned(&workspace, &workspace.join("oversized.txt")).is_err());
+    }
+
+    #[tokio::test]
+    async fn tier1_spawn_plan_never_places_secret_env_values_in_bwrap_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        let redaction = RedactionRegistry::new();
+        let command = AcpCommandSpec {
+            program: "/bin/echo".into(),
+            args: vec!["hello".into()],
+            env: BTreeMap::from([("ACP_SECRET".into(), "super-secret-value".into())]),
+            install_dir: None,
+        };
+        let context = SandboxExecutionContext {
+            workspace_root: workspace,
+            execution_cwd: None,
+            sandbox_tier: SandboxTier::Tier1OsSandbox,
+            container_image: None,
+        };
+        if let Ok(plan) = build_spawn_plan(&command, &context, &redaction).await {
+            let argv_text = plan
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(!argv_text.contains("super-secret-value"), "{argv_text}");
+            assert!(!argv_text.contains("--setenv"), "{argv_text}");
+        }
+    }
+
+    #[test]
+    fn semantic_terminal_classification_denies_shell_and_direct_destruction() {
+        let redaction = RedactionRegistry::new();
+        for (command, args) in [
+            ("sh", vec!["-c", "rm -rf /"]),
+            ("/bin/bash", vec!["-lc", "rm -rf $HOME"]),
+            ("/bin/rm", vec!["-rf", "/"]),
+        ] {
+            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+            assert!(
+                semantic_command_risk_error(
+                    command,
+                    &args,
+                    SandboxTier::Tier0LocalTrusted,
+                    &redaction
+                )
+                .is_some(),
+                "{command} {args:?} unexpectedly passed"
+            );
+        }
     }
 
     #[test]

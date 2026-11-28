@@ -20,6 +20,7 @@ pub const REGISTRY_OVERRIDES_FILE: &str = "overrides.json";
 pub const REGISTRY_INSTALLED_FILE: &str = "installed.json";
 pub const DEFAULT_MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_EXTRACTED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_EXTRACTED_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ARCHIVE_FILES: usize = 4_096;
 const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -234,6 +235,10 @@ pub struct AcpAgentLaunch {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub install_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub checksum_verified: bool,
+    #[serde(default)]
+    pub observed_sha256: Option<String>,
 }
 
 impl AcpAgentLaunch {
@@ -277,12 +282,54 @@ pub struct EffectiveAcpRegistry {
 }
 
 /// Registry cache, secure binary installer, override merger, updater, and rollback manager.
+#[derive(Debug)]
+struct RegistryFileLock {
+    file: std::fs::File,
+}
+
+impl RegistryFileLock {
+    fn acquire(path: &Path) -> AcpRegistryResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for RegistryFileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpRegistryManager {
     data_dir: PathBuf,
     registry_url: String,
     client: reqwest::Client,
     max_archive_bytes: usize,
+    allow_insecure_loopback_for_tests: bool,
+    allow_unverified_hashless_binaries: bool,
 }
 
 impl AcpRegistryManager {
@@ -306,6 +353,7 @@ impl AcpRegistryManager {
         let client = reqwest::Client::builder()
             .user_agent(concat!("opensui-acp/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("ACP registry HTTP client");
         Self {
@@ -313,7 +361,24 @@ impl AcpRegistryManager {
             registry_url: registry_url.into(),
             client,
             max_archive_bytes,
+            allow_insecure_loopback_for_tests: false,
+            allow_unverified_hashless_binaries: false,
         }
+    }
+
+    /// Explicitly permit plaintext loopback HTTP solely for hermetic offline
+    /// tests. Production constructors leave this disabled.
+    pub fn allow_insecure_loopback_for_tests(mut self) -> Self {
+        self.allow_insecure_loopback_for_tests = true;
+        self
+    }
+
+    /// Explicitly trust upstream binary entries that omit sha256. Installed
+    /// records still pin the observed digest and subsequent verification can
+    /// detect corruption or replacement.
+    pub fn allow_unverified_hashless_binaries(mut self) -> Self {
+        self.allow_unverified_hashless_binaries = true;
+        self
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -359,7 +424,7 @@ impl AcpRegistryManager {
             request = request.header(IF_NONE_MATCH, etag);
         }
 
-        let response = match request.send().await {
+        let response = match send_validated_request(request, self.allow_insecure_loopback_for_tests).await {
             Ok(response) => response,
             Err(err) => {
                 if let Ok(document) = self.read_cached_registry() {
@@ -557,6 +622,7 @@ impl AcpRegistryManager {
         &self,
         agent_id: &str,
     ) -> AcpRegistryResult<AcpAgentLaunch> {
+        let _registry_lock = self.lock_registry()?;
         let effective = self.effective_registry()?;
         let agent = effective
             .document
@@ -568,6 +634,34 @@ impl AcpRegistryManager {
         let override_entry = effective.overrides.get(agent_id);
         if override_entry.map(|entry| entry.disabled).unwrap_or(false) {
             return Err(AcpRegistryError::AgentDisabled(agent_id.to_string()));
+        }
+        if let Some(entry) = override_entry {
+            if let Some(pinned) = entry.pinned_or_version() {
+                if entry.distribution.is_none() {
+                    let upstream_version = self
+                        .read_cached_registry()?
+                        .agents
+                        .iter()
+                        .find(|candidate| candidate.id == agent_id)
+                        .map(|candidate| candidate.version.clone())
+                        .unwrap_or_else(|| agent.version.clone());
+                    if pinned != upstream_version {
+                        let already_installed = self
+                            .read_installed()?
+                            .get(agent_id)
+                            .map(|record| {
+                                record.active.version == pinned
+                                    && launch_is_usable(&record.active)
+                            })
+                            .unwrap_or(false);
+                        if !already_installed {
+                            return Err(AcpRegistryError::InvalidRegistry(format!(
+                                "pinned_version '{pinned}' has no matching registry distribution or local installation for '{agent_id}'; refusing to relabel upstream '{upstream_version}'"
+                            )));
+                        }
+                    }
+                }
+            }
         }
 
         let mut installed = self.read_installed()?;
@@ -600,6 +694,8 @@ impl AcpRegistryManager {
                     .and_then(|entry| entry.env.clone())
                     .unwrap_or_default(),
                 install_dir: None,
+                checksum_verified: false,
+                observed_sha256: None,
             }
         } else {
             let distribution = override_entry
@@ -622,6 +718,8 @@ impl AcpRegistryManager {
                         override_entry.and_then(|entry| entry.env.clone()),
                     ),
                     install_dir: None,
+                    checksum_verified: false,
+                    observed_sha256: None,
                 },
                 SelectedDistribution::Uvx(package) => AcpAgentLaunch {
                     version: agent.version.clone(),
@@ -635,6 +733,8 @@ impl AcpRegistryManager {
                         override_entry.and_then(|entry| entry.env.clone()),
                     ),
                     install_dir: None,
+                    checksum_verified: false,
+                    observed_sha256: None,
                 },
             }
         };
@@ -675,6 +775,7 @@ impl AcpRegistryManager {
     /// The just-replaced active launch becomes the new rollback target, so a
     /// mistaken rollback itself is reversible.
     pub fn rollback_agent(&self, agent_id: &str) -> AcpRegistryResult<AcpAgentLaunch> {
+        let _registry_lock = self.lock_registry()?;
         let mut installed = self.read_installed()?;
         let record = installed
             .get_mut(agent_id)
@@ -683,6 +784,11 @@ impl AcpRegistryManager {
             .previous
             .take()
             .ok_or_else(|| AcpRegistryError::RollbackUnavailable(agent_id.to_string()))?;
+        verify_launch_integrity(&previous).map_err(|reason| {
+            AcpRegistryError::UnsafeArchive(format!(
+                "rollback target for '{agent_id}' failed integrity validation: {reason}"
+            ))
+        })?;
         let current = std::mem::replace(&mut record.active, previous);
         record.previous = Some(current);
         record.updated_at = Utc::now();
@@ -748,8 +854,15 @@ impl AcpRegistryManager {
         target: &AcpBinaryTarget,
     ) -> AcpRegistryResult<AcpAgentLaunch> {
         validate_agent_id(agent_id)?;
-        validate_archive_url(&target.archive)?;
-        let bytes = download_capped(&self.client, &target.archive, self.max_archive_bytes).await?;
+        validate_version_component(version)?;
+        validate_url_shape(&target.archive, self.allow_insecure_loopback_for_tests)?;
+        let bytes = download_capped(
+            &self.client,
+            &target.archive,
+            self.max_archive_bytes,
+            self.allow_insecure_loopback_for_tests,
+        )
+        .await?;
         if let Some(expected) = &target.sha256 {
             let actual = sha256_hex(&bytes);
             if !actual.eq_ignore_ascii_case(expected) {
@@ -758,9 +871,9 @@ impl AcpRegistryManager {
                     actual,
                 });
             }
-        } else if strict_binary_checksums_enabled() {
+        } else if !self.allow_unverified_hashless_binaries {
             return Err(AcpRegistryError::UnsafeArchive(format!(
-                "binary artifact '{}' does not declare sha256 and OPENSUI_ACP_REQUIRE_BINARY_SHA256 is enabled",
+                "binary artifact '{}' does not declare sha256; set allow_unverified_hashless_binaries explicitly to trust it",
                 target.archive
             )));
         }
@@ -801,29 +914,31 @@ impl AcpRegistryManager {
                 target.cmd
             )));
         }
+        let executable_bytes = std::fs::read(&command_path)?;
+        let executable_sha256 = sha256_hex(&executable_bytes);
         mark_executable(&command_path)?;
 
         if let Some(parent) = version_dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let replaced_dir =
-            version_dir.with_extension(format!("replaced-{}", uuid::Uuid::new_v4().simple()));
-        let had_existing = version_dir.exists();
-        if had_existing {
-            if let Err(err) = std::fs::rename(&version_dir, &replaced_dir) {
+        if version_dir.exists() {
+            // Version directories are immutable. Never move an active version
+            // aside to create a replacement window. A same-version install is
+            // accepted only when the executable content is byte-identical;
+            // otherwise the upstream artifact mutated under one version tag and
+            // is rejected fail-closed.
+            let existing = version_dir.join(&relative_cmd);
+            let existing_bytes = std::fs::read(&existing).map_err(AcpRegistryError::Io)?;
+            if sha256_hex(&existing_bytes) != executable_sha256 {
                 let _ = std::fs::remove_dir_all(&staging);
-                return Err(err.into());
-            }
-        }
-        if let Err(err) = std::fs::rename(&staging, &version_dir) {
-            if had_existing {
-                let _ = std::fs::rename(&replaced_dir, &version_dir);
+                return Err(AcpRegistryError::UnsafeArchive(format!(
+                    "version '{version}' is already installed with different executable content"
+                )));
             }
             let _ = std::fs::remove_dir_all(&staging);
+        } else if let Err(err) = std::fs::rename(&staging, &version_dir) {
+            let _ = std::fs::remove_dir_all(&staging);
             return Err(err.into());
-        }
-        if had_existing {
-            let _ = std::fs::remove_dir_all(&replaced_dir);
         }
 
         Ok(AcpAgentLaunch {
@@ -833,7 +948,13 @@ impl AcpRegistryManager {
             args: target.args.clone(),
             env: target.env.clone(),
             install_dir: Some(version_dir),
+            checksum_verified: target.sha256.is_some(),
+            observed_sha256: Some(executable_sha256),
         })
+    }
+
+    fn lock_registry(&self) -> AcpRegistryResult<RegistryFileLock> {
+        RegistryFileLock::acquire(&self.registry_dir().join("registry.lock"))
     }
 
     fn read_state(&self) -> AcpRegistryResult<AcpRegistryState> {
@@ -888,11 +1009,13 @@ fn select_distribution<'a>(
         }
     }
     if let Some(npx) = &distribution.npx {
+        validate_package_spec(&npx.package)?;
         if executable_in_path("npx") {
             return Ok(SelectedDistribution::Npx(npx));
         }
     }
     if let Some(uvx) = &distribution.uvx {
+        validate_package_spec(&uvx.package)?;
         if executable_in_path("uvx") {
             return Ok(SelectedDistribution::Uvx(uvx));
         }
@@ -933,6 +1056,21 @@ pub fn host_target_key() -> &'static str {
     }
 }
 
+fn validate_package_spec(spec: &str) -> AcpRegistryResult<()> {
+    if spec.is_empty()
+        || spec.len() > 256
+        || spec.starts_with('-')
+        || spec.chars().any(|ch| {
+            ch.is_control() || matches!(ch, ';' | '&' | '|' | '`' | '$' | '<' | '>' | '\\' | '\'' | '"' | ' ' | '\t')
+        })
+    {
+        return Err(AcpRegistryError::InvalidRegistry(format!(
+            "unsafe package spec '{spec}'"
+        )));
+    }
+    Ok(())
+}
+
 fn executable_in_path(program: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
@@ -955,6 +1093,35 @@ fn is_executable(path: &Path) -> bool {
     {
         path.is_file()
     }
+}
+
+fn verify_launch_integrity(launch: &AcpAgentLaunch) -> Result<(), String> {
+    if launch.distribution_kind != AcpDistributionKind::Binary {
+        return Ok(());
+    }
+    let install_dir = launch
+        .install_dir
+        .as_ref()
+        .ok_or_else(|| "binary launch has no install directory".to_string())?;
+    let program = PathBuf::from(&launch.program);
+    if !program.is_absolute() || !program.starts_with(install_dir) {
+        return Err("binary executable escapes its immutable install directory".into());
+    }
+    if !program.is_file() {
+        return Err("binary executable is missing".into());
+    }
+    let observed = launch
+        .observed_sha256
+        .as_ref()
+        .ok_or_else(|| "binary launch has no pinned observed_sha256".to_string())?;
+    let bytes = std::fs::read(&program).map_err(|err| format!("failed to read binary: {err}"))?;
+    let actual = sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(observed) {
+        return Err(format!(
+            "binary digest mismatch: expected {observed}, got {actual}"
+        ));
+    }
+    Ok(())
 }
 
 fn launch_is_usable(launch: &AcpAgentLaunch) -> bool {
@@ -1025,6 +1192,21 @@ fn validate_agent_id(agent_id: &str) -> AcpRegistryResult<()> {
     Ok(())
 }
 
+fn validate_version_component(version: &str) -> AcpRegistryResult<()> {
+    if version.is_empty()
+        || version.len() > 128
+        || matches!(version, "." | "..")
+        || !version
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-'))
+    {
+        return Err(AcpRegistryError::InvalidRegistry(format!(
+            "unsafe version path component '{version}'"
+        )));
+    }
+    Ok(())
+}
+
 fn sanitize_path_component(value: &str) -> String {
     value
         .chars()
@@ -1038,16 +1220,143 @@ fn sanitize_path_component(value: &str) -> String {
         .collect()
 }
 
-fn validate_archive_url(value: &str) -> AcpRegistryResult<()> {
-    let url =
-        reqwest::Url::parse(value).map_err(|_| AcpRegistryError::InsecureUrl(value.to_string()))?;
-    if url.scheme() == "https" {
-        return Ok(());
+
+fn validate_url_shape(value: &str, allow_loopback_http: bool) -> AcpRegistryResult<reqwest::Url> {
+    let url = reqwest::Url::parse(value)
+        .map_err(|_| AcpRegistryError::InsecureUrl(value.to_string()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AcpRegistryError::InsecureUrl(format!(
+            "URL userinfo is forbidden: {value}"
+        )));
     }
-    if url.scheme() == "http" && url.host_str().map(is_loopback_host).unwrap_or(false) {
-        return Ok(());
+    let host = url
+        .host_str()
+        .ok_or_else(|| AcpRegistryError::InsecureUrl(value.to_string()))?;
+    if url.scheme() == "https" {
+        return Ok(url);
+    }
+    if allow_loopback_http && url.scheme() == "http" && is_loopback_host(host) {
+        return Ok(url);
     }
     Err(AcpRegistryError::InsecureUrl(value.to_string()))
+}
+
+fn ip_is_forbidden(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let o = ip.octets();
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || matches!(o, [100, b, _, _] if (64..=127).contains(&b))
+                || matches!(o, [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _])
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xff1f) == 0x2001 && ip.segments()[1] == 0x0db8
+        }
+    }
+}
+
+async fn validate_network_destination(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+) -> AcpRegistryResult<()> {
+    let Some(host) = url.host_str() else {
+        return Err(AcpRegistryError::InsecureUrl(url.to_string()));
+    };
+    if allow_loopback && is_loopback_host(host) {
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip_is_forbidden(ip) {
+            return Err(AcpRegistryError::InsecureUrl(format!(
+                "private or non-public IP destination is forbidden: {url}"
+            )));
+        }
+        return Ok(());
+    }
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|err| AcpRegistryError::InvalidRegistry(format!("DNS resolution failed for {host}: {err}")))?;
+    let mut any = false;
+    for address in addresses {
+        any = true;
+        if ip_is_forbidden(address.ip()) {
+            return Err(AcpRegistryError::InsecureUrl(format!(
+                "host '{host}' resolves to private or non-public IP {}",
+                address.ip()
+            )));
+        }
+    }
+    if !any {
+        return Err(AcpRegistryError::InvalidRegistry(format!(
+            "host '{host}' resolved to no addresses"
+        )));
+    }
+    Ok(())
+}
+
+async fn validate_url_security(
+    value: &str,
+    allow_loopback: bool,
+) -> AcpRegistryResult<reqwest::Url> {
+    let url = validate_url_shape(value, allow_loopback)?;
+    validate_network_destination(&url, allow_loopback).await?;
+    Ok(url)
+}
+
+async fn send_validated_request(
+    request: reqwest::RequestBuilder,
+    allow_loopback: bool,
+) -> AcpRegistryResult<reqwest::Response> {
+    let original = request
+        .try_clone()
+        .ok_or_else(|| AcpRegistryError::InvalidRegistry("request body cannot be cloned".into()))?
+        .build()?;
+    let mut current = original.url().to_string();
+    let mut headers = original.headers().clone();
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("opensui-acp/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    for _hop in 0..=5 {
+        let url = validate_url_security(&current, allow_loopback).await?;
+        let response = client
+            .get(url.clone())
+            .headers(headers.clone())
+            .send()
+            .await?;
+        if response.status().is_redirection() && response.status() != reqwest::StatusCode::NOT_MODIFIED {
+            let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+                return Err(AcpRegistryError::InsecureUrl(format!(
+                    "redirect without Location from {url}"
+                )));
+            };
+            let location = location
+                .to_str()
+                .map_err(|_| AcpRegistryError::InsecureUrl("non-UTF8 redirect location".into()))?;
+            current = url.join(location).map_err(|_| {
+                AcpRegistryError::InsecureUrl(format!("invalid redirect location '{location}'"))
+            })?.to_string();
+            headers.remove(reqwest::header::AUTHORIZATION);
+            continue;
+        }
+        validate_network_destination(response.url(), allow_loopback).await?;
+        return Ok(response);
+    }
+    Err(AcpRegistryError::InsecureUrl(
+        "too many HTTP redirect hops".into(),
+    ))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1063,9 +1372,11 @@ async fn download_capped(
     client: &reqwest::Client,
     url: &str,
     max_bytes: usize,
+    allow_loopback: bool,
 ) -> AcpRegistryResult<Vec<u8>> {
-    let response = client.get(url).send().await?;
-    validate_archive_url(response.url().as_str())?;
+    validate_url_shape(url, allow_loopback)?;
+    let response = send_validated_request(client.get(url), allow_loopback).await?;
+    validate_network_destination(response.url(), allow_loopback).await?;
     read_response_capped(response, max_bytes).await
 }
 
@@ -1096,11 +1407,6 @@ async fn read_response_capped(
     Ok(bytes)
 }
 
-fn strict_binary_checksums_enabled() -> bool {
-    std::env::var("OPENSUI_ACP_REQUIRE_BINARY_SHA256")
-        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false)
-}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -1145,6 +1451,12 @@ fn extract_tar_reader<R: Read>(reader: R, destination: &Path) -> AcpRegistryResu
         let mut entry = entry
             .map_err(|err| AcpRegistryError::InvalidArchive(format!("invalid tar entry: {err}")))?;
         let entry_type = entry.header().entry_type();
+        file_count += 1;
+        if file_count > MAX_ARCHIVE_FILES {
+            return Err(AcpRegistryError::UnsafeArchive(format!(
+                "archive contains more than {MAX_ARCHIVE_FILES} entries"
+            )));
+        }
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             return Err(AcpRegistryError::UnsafeArchive(
                 "tar links are rejected fail-closed".into(),
@@ -1164,16 +1476,15 @@ fn extract_tar_reader<R: Read>(reader: R, destination: &Path) -> AcpRegistryResu
         if !(entry_type.is_file() || entry_type.is_contiguous()) {
             continue;
         }
-        file_count += 1;
-        if file_count > MAX_ARCHIVE_FILES {
-            return Err(AcpRegistryError::UnsafeArchive(format!(
-                "archive contains more than {MAX_ARCHIVE_FILES} files"
-            )));
-        }
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let size = entry.header().size().unwrap_or(0) as usize;
+        if size > MAX_EXTRACTED_FILE_BYTES {
+            return Err(AcpRegistryError::UnsafeArchive(format!(
+                "archive file exceeds {MAX_EXTRACTED_FILE_BYTES} bytes"
+            )));
+        }
         total_bytes = total_bytes.saturating_add(size);
         if total_bytes > MAX_EXTRACTED_BYTES {
             return Err(AcpRegistryError::UnsafeArchive(format!(
@@ -1195,7 +1506,7 @@ fn extract_tar_reader<R: Read>(reader: R, destination: &Path) -> AcpRegistryResu
         #[cfg(unix)]
         if let Ok(mode) = entry.header().mode() {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(mode & 0o777))?;
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(if mode & 0o111 != 0 { mode & 0o755 } else { mode & 0o644 }))?;
         }
     }
     Ok(())
@@ -1233,6 +1544,11 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> AcpRegistryResult<()> {
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if file.size() as usize > MAX_EXTRACTED_FILE_BYTES {
+            return Err(AcpRegistryError::UnsafeArchive(format!(
+                "archive file exceeds {MAX_EXTRACTED_FILE_BYTES} bytes"
+            )));
+        }
         total_bytes = total_bytes.saturating_add(file.size() as usize);
         if total_bytes > MAX_EXTRACTED_BYTES {
             return Err(AcpRegistryError::UnsafeArchive(format!(
@@ -1250,7 +1566,7 @@ fn extract_zip(bytes: &[u8], destination: &Path) -> AcpRegistryResult<()> {
         #[cfg(unix)]
         if let Some(mode) = file.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(mode & 0o777))?;
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(if mode & 0o111 != 0 { mode & 0o755 } else { mode & 0o644 }))?;
         }
     }
     Ok(())
@@ -1435,6 +1751,14 @@ mod tests {
         assert!(safe_archive_path("a/../../evil").is_err());
         assert!(safe_archive_path("/tmp/evil").is_err());
         assert!(safe_archive_path("C:/evil").is_err());
+    }
+
+    #[test]
+    fn unsafe_version_components_are_rejected() {
+        for version in ["", ".", "..", "a/b", "a\\b", "bad\0version"] {
+            assert!(validate_version_component(version).is_err(), "{version:?}");
+        }
+        assert!(validate_version_component("1.2.3-rc.1+build").is_ok());
     }
 
     #[test]

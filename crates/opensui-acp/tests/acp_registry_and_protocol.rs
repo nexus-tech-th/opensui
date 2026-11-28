@@ -342,7 +342,7 @@ async fn registry_syncs_with_etag_installs_updates_rolls_back_and_honors_overrid
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     let first = manager.sync_registry().await.unwrap();
     assert_eq!(first.source, AcpRegistrySource::Network);
     assert_eq!(first.document.agents.len(), 1);
@@ -434,7 +434,7 @@ async fn assert_malicious_archive_rejected(route: &str, archive: Vec<u8>) {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let err = manager
         .install_or_update_agent("demo-agent")
@@ -468,7 +468,7 @@ async fn offline_sync_falls_back_to_valid_local_cache() {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     assert_eq!(
         manager.sync_registry().await.unwrap().source,
         AcpRegistrySource::Network
@@ -503,7 +503,7 @@ async fn checksum_mismatch_rejects_binary_before_installation() {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let err = manager
         .install_or_update_agent("demo-agent")
@@ -550,7 +550,7 @@ exit 0
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("npx-data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
     assert_eq!(launch.program, "npx");
@@ -568,7 +568,7 @@ exit 0
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("uvx-data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
     assert_eq!(launch.program, "uvx");
@@ -593,7 +593,7 @@ async fn assert_archive_installs(archive_path: &str, archive: Vec<u8>) {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
     assert!(Path::new(&launch.program).is_file());
@@ -642,7 +642,7 @@ async fn provider_registry_registers_acp_agents_with_direct_lookup_and_metadata(
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let registry = ProviderRegistry::with_acp_registry(&manager);
     assert!(registry.get("acp:demo-agent").is_ok());
@@ -912,7 +912,8 @@ async fn fake_acp_stdio_agent_completes_lifecycle_permissions_deltas_and_native_
         initialize["params"]["clientCapabilities"]["fs"]["readTextFile"],
         true
     );
-    assert_eq!(initialize["params"]["clientCapabilities"]["terminal"], true);
+    assert_eq!(initialize["params"]["clientCapabilities"]["terminal"], false);
+    assert_eq!(initialize["params"]["clientCapabilities"]["fs"]["writeTextFile"], false);
     let new_session = log
         .iter()
         .find_map(|v| {
@@ -980,10 +981,8 @@ async fn fs_write_is_workspace_contained_and_policy_enforced() {
         .iter()
         .find_map(|v| v.get("outsideWriteResponse"))
         .unwrap();
-    assert!(outside["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("workspace"));
+    let outside_message = outside["error"]["message"].as_str().unwrap_or("<missing>");
+    assert!(outside_message.contains("workspace"), "{outside_message}");
 }
 
 #[tokio::test]
@@ -1112,7 +1111,7 @@ async fn registry_installed_binary_is_immutably_executable_inside_tier1() {
     let manager = AcpRegistryManager::with_registry_url(
         tmp.path().join("data"),
         format!("{}/registry.json", server.base_url),
-    );
+    ).allow_insecure_loopback_for_tests();
     manager.sync_registry().await.unwrap();
     let launch = manager.install_or_update_agent("demo-agent").await.unwrap();
     assert!(launch.install_dir.is_some());

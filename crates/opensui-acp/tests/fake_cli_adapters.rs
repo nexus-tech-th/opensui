@@ -114,6 +114,7 @@ printf '%s\n' '{{"type":"result","session_id":"claude-session-1","result":"Hello
     let argv = read(&ws.join("argv.txt"));
     assert!(argv.contains("stream-json"));
     assert!(argv.contains("--verbose"));
+    assert!(argv.contains("--strict-mcp-config"));
     assert!(argv.contains("plan"));
     assert!(!argv.contains("workspace-only"));
     assert_eq!(read(&ws.join("mcp-mode.txt")).trim(), "600");
@@ -157,6 +158,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":13,"cached_input
     assert!(read(&ws.join("stdin.txt")).contains("test prompt"));
     let argv = read(&ws.join("argv.txt"));
     assert!(argv.contains("--json"));
+    assert!(argv.contains("--ignore-user-config"));
+    assert!(argv.contains("--ignore-rules"));
     assert!(argv.contains("workspace-write"));
 }
 
