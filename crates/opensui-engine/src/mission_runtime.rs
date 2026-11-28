@@ -272,69 +272,81 @@ impl OrchestratorEngine {
         .fetch_optional(self.db().pool())
         .await?
         .flatten();
-        let row = if let Some(request_id) = task_request_id.as_deref() {
-            sqlx::query(
-                "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? OR (delegated_task_id IS NULL AND json_extract(output_json, '$.link_request_id') = ?) ORDER BY started_at DESC LIMIT 1",
-            )
-            .bind(delegated_task_id)
-            .bind(request_id)
-            .fetch_optional(self.db().pool())
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? ORDER BY started_at DESC LIMIT 1",
-            )
-            .bind(delegated_task_id)
-            .fetch_optional(self.db().pool())
-            .await?
-        };
-        let Some(row) = row else {
-            return Ok(());
-        };
-        use sqlx::Row;
-        let attempt_id: String = row.get("id");
-        let item_id: String = row.get("mission_item_id");
-        let prior_status: String = row.get("status");
-        let already_terminal = matches!(prior_status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED");
         let now = Utc::now();
         let now_s = now.to_rfc3339();
         let safe_summary = self.redaction().redact_text(summary);
-
-        let item = self.mission_repo.get_mission_item(&item_id).await?;
-        let item_status = match outcome {
-            opensui_missions::AttemptStatus::Completed => MissionItemStatus::Done,
-            opensui_missions::AttemptStatus::Cancelled => MissionItemStatus::Cancelled,
-            _ => {
-                // Retryable failure: return the item to READY with an incremented retry
-                // counter while budget remains; otherwise fail it terminally.
-                let max_retries = item
-                    .input
-                    .get("max_retries")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(3);
-                if (item.retry_count as u64) < max_retries {
-                    MissionItemStatus::Ready
-                } else {
-                    MissionItemStatus::Failed
-                }
-            }
-        };
 
         // P1-2: attempt finalization, item transition, durable lock release, and the
         // terminal event ALL commit in one BEGIN IMMEDIATE transaction. A crash between
         // them can no longer strand items in Delegated with locks held forever. On
         // re-entry with an already-terminal attempt, we idempotently repair item state
         // and release any lingering ACTIVE locks instead of returning early.
+        // P1-1 R3c: the attempt status read (and the retry-decision item read) happen
+        // INSIDE the transaction on the same connection. BEGIN IMMEDIATE serializes
+        // concurrent terminal racers on the SQLite write lock, so the second racer
+        // always observes the first racer's committed terminal status and runs
+        // idempotent cleanup only — never a duplicate transition, retry increment, or
+        // terminal event.
         let attempt_output_json = serde_json::to_string(&json!({"summary": safe_summary}))?;
-        let terminal_event_json = serde_json::to_string(&json!({
-            "attempt_id": attempt_id,
-            "delegated_task_id": delegated_task_id,
-            "outcome": outcome.as_str(),
-            "item_status": item_status.as_str(),
-        }))?;
         let mut conn = self.db().pool().acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        let tx_result: Result<(), sqlx::Error> = async {
+        let tx_result: Result<Option<(String, String)>, sqlx::Error> = async {
+            use sqlx::Row;
+            let row = if let Some(request_id) = task_request_id.as_deref() {
+                sqlx::query(
+                    "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? OR (delegated_task_id IS NULL AND json_extract(output_json, '$.link_request_id') = ?) ORDER BY started_at DESC LIMIT 1",
+                )
+                .bind(delegated_task_id)
+                .bind(request_id)
+                .fetch_optional(&mut *conn)
+                .await?
+            } else {
+                sqlx::query(
+                    "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? ORDER BY started_at DESC LIMIT 1",
+                )
+                .bind(delegated_task_id)
+                .fetch_optional(&mut *conn)
+                .await?
+            };
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let attempt_id: String = row.get("id");
+            let item_id: String = row.get("mission_item_id");
+            let prior_status: String = row.get("status");
+            let already_terminal =
+                matches!(prior_status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED");
+
+            // Retry decision reads the item's retry counter and max_retries inside the
+            // transaction so concurrent racers can never double-increment.
+            let item_row = sqlx::query(
+                "SELECT mission_id, retry_count, json_extract(input_json, '$.max_retries') AS max_retries FROM mission_items WHERE id = ?",
+            )
+            .bind(&item_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            let mission_id: String = item_row.get("mission_id");
+            let retry_count: i64 = item_row.get("retry_count");
+            let max_retries: Option<i64> = item_row.get("max_retries");
+            let item_status = match outcome {
+                opensui_missions::AttemptStatus::Completed => MissionItemStatus::Done,
+                opensui_missions::AttemptStatus::Cancelled => MissionItemStatus::Cancelled,
+                _ => {
+                    if (retry_count as u64) < max_retries.unwrap_or(3) as u64 {
+                        MissionItemStatus::Ready
+                    } else {
+                        MissionItemStatus::Failed
+                    }
+                }
+            };
+            let terminal_event_json = serde_json::to_string(&json!({
+                "attempt_id": attempt_id,
+                "delegated_task_id": delegated_task_id,
+                "outcome": outcome.as_str(),
+                "item_status": item_status.as_str(),
+            }))
+            .map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+
             if !already_terminal {
                 sqlx::query(
                     "UPDATE mission_attempts SET status = ?, output_json = ?, finished_at = ? WHERE id = ?",
@@ -356,7 +368,7 @@ impl OrchestratorEngine {
                 sqlx::query(
                     "INSERT INTO mission_events (mission_id, mission_item_id, event_type, inbox_entry_id, payload_json, created_by, created_at) VALUES (?, ?, ?, NULL, ?, 'system', ?)",
                 )
-                .bind(&item.mission_id)
+                .bind(&mission_id)
                 .bind(&item_id)
                 .bind("mission.attempt_terminal")
 .bind(&terminal_event_json)
@@ -379,19 +391,25 @@ impl OrchestratorEngine {
             .bind(&attempt_id)
             .execute(&mut *conn)
             .await?;
-            Ok(())
+            Ok(Some((mission_id, item_id)))
         }
         .await;
-        match tx_result {
-            Ok(()) => {
+        let committed = match tx_result {
+            Ok(ids) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
+                ids
             }
             Err(err) => {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
                 return Err(err.into());
             }
-        }
-        if let Ok(mission) = self.mission_repo.get_mission(&item.mission_id).await {
+        };
+        let Some((mission_id, _item_id)) = committed else {
+            // No attempt row is linked to this task (e.g. non-mission delegation): nothing
+            // to reconcile, nothing to broadcast.
+            return Ok(());
+        };
+        if let Ok(mission) = self.mission_repo.get_mission(&mission_id).await {
             self.broadcast_ws(WsServerEvent::MissionUpdated {
                 mission: serde_json::to_value(&mission)?,
             });
@@ -682,10 +700,14 @@ impl OrchestratorEngine {
                         dispatch_errors.push(json!({"item_key": item.item_key, "error": safe}));
                         continue;
                     }
+                    // P1-3 R3c: a fast child may have ALREADY reconciled this item to a
+                    // terminal state before the post-spawn bookkeeping lands. The guarded
+                    // transition can never overwrite DONE/FAILED/CANCELLED back to
+                    // DELEGATED; the same guard covers the assigned-thread backfill.
                     self.mission_repo
-                        .update_mission_item_status(&item.id, MissionItemStatus::Delegated, now)
+                        .update_mission_item_status_if_not_terminal(&item.id, MissionItemStatus::Delegated, now)
                         .await?;
-                    sqlx::query("UPDATE mission_items SET assigned_thread_id = ?, updated_at = ? WHERE id = ?")
+                    sqlx::query("UPDATE mission_items SET assigned_thread_id = ?, updated_at = ? WHERE id = ? AND status NOT IN ('DONE', 'FAILED', 'CANCELLED', 'BLOCKED_NEEDS_HUMAN')")
                         .bind(&task.child_thread_id)
                         .bind(now.to_rfc3339())
                         .bind(&item.id)

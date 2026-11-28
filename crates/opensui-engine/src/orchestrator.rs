@@ -1029,9 +1029,13 @@ impl OrchestratorEngine {
                 let mut has_headroom = true;
                 if let Some((account, snap)) = chosen {
                     bound_account_id = Some(account.id.clone());
+                    // P2-1 R3c: the deferral threshold derives from the account's OWN
+                    // configured interactive reserve (100% - reserve), never a hardcoded
+                    // constant — an operator-tightened 30% reserve must actually bite.
+                    let max_used_pct = 100.0 - account.interactive_reserve_percent;
                     has_headroom = snap
                         .worst_window()
-                        .map(|w| w.used_percent <= 80.0)
+                        .map(|w| w.used_percent <= max_used_pct)
                         .unwrap_or(true);
                 }
                 // Interactive user turns are the very workload the reserve protects: they are
@@ -1079,9 +1083,13 @@ impl OrchestratorEngine {
                                     let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
                                     ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
                                 }) {
+                                    // P2-1 R3c: same account-configured reserve for the
+                                    // backup account — a backup is only viable headroom
+                                    // if ITS OWN reserve threshold is satisfied.
+                                    let backup_max_used_pct = 100.0 - account.interactive_reserve_percent;
                                     let backup_headroom = snap
                                         .worst_window()
-                                        .map(|w| w.used_percent <= 80.0)
+                                        .map(|w| w.used_percent <= backup_max_used_pct)
                                         .unwrap_or(true);
                                     if backup_headroom || matches!(created_by, CreatedBy::User) {
                                         bound_account_id = Some(account.id.clone());
@@ -1549,43 +1557,41 @@ impl OrchestratorEngine {
                 } else {
                     UsageScope::MainAgent
                 };
-                // Attribute the concrete execution account when it matches the provider
-                // that actually served the turn (failover to another provider invalidates
-                // the original binding).
-                if used_provider == thread.provider {
-                    // P1-13 R3b: the bound account only applies when execution actually
-                    // ran on the provider it was bound to. Runtime failover to a backup
-                    // provider re-resolves THAT provider's best-headroom account for
-                    // attribution (or records none for local/unmetered providers).
-                    usage_entry.provider_account_id = if used_provider == thread.provider {
-                        bound_account_id.clone()
-                    } else {
-                        let mut failover_account: Option<String> = None;
-                        if let Ok(accounts) = self
-                            .quota_repo
-                            .list_provider_accounts(Some(&used_provider), true)
-                            .await
-                        {
-                            let mut best: Option<(String, f64)> = None;
-                            for account in &accounts {
-                                if let Ok(Some(stored)) =
-                                    self.quota_repo.latest_snapshot(&account.id).await
-                                {
-                                    let remaining = stored
-                                        .snapshot
-                                        .worst_window()
-                                        .map(|w| w.remaining_percent())
-                                        .unwrap_or(0.0);
-                                    if best.as_ref().map(|(_, r)| remaining > *r).unwrap_or(true) {
-                                        best = Some((account.id.clone(), remaining));
-                                    }
+                // P1-13 R3b: the bound account only applies when execution actually
+                // ran on the provider it was bound to. Runtime failover to a backup
+                // provider re-resolves THAT provider's best-headroom account for
+                // attribution (or records none for local/unmetered providers).
+                // P1-5 R3c: the duplicate outer `used_provider == thread.provider` gate
+                // that made this else branch unreachable is removed — failover
+                // attribution genuinely executes when the router/provider fails over.
+                usage_entry.provider_account_id = if used_provider == thread.provider {
+                    bound_account_id.clone()
+                } else {
+                    let mut failover_account: Option<String> = None;
+                    if let Ok(accounts) = self
+                        .quota_repo
+                        .list_provider_accounts(Some(&used_provider), true)
+                        .await
+                    {
+                        let mut best: Option<(String, f64)> = None;
+                        for account in &accounts {
+                            if let Ok(Some(stored)) =
+                                self.quota_repo.latest_snapshot(&account.id).await
+                            {
+                                let remaining = stored
+                                    .snapshot
+                                    .worst_window()
+                                    .map(|w| w.remaining_percent())
+                                    .unwrap_or(0.0);
+                                if best.as_ref().map(|(_, r)| remaining > *r).unwrap_or(true) {
+                                    best = Some((account.id.clone(), remaining));
                                 }
                             }
-                            failover_account = best.map(|(id, _)| id);
                         }
-                        failover_account
-                    };
-                }
+                        failover_account = best.map(|(id, _)| id);
+                    }
+                    failover_account
+                };
                 usage_entry.dedupe_key =
                     Some(format!("engine-turn:{}:{}", thread.id, assistant_msg.seq));
                 usage_entry.metadata = self.vault.redaction().redact_json(&json!({
@@ -1949,6 +1955,16 @@ impl OrchestratorEngine {
         hold_guard.disarm();
         self.path_locks
             .acquire(&repo_key, &task.id, &normalized_lock_paths)?;
+        // P1-4 R3c: the re-keyed lock is itself guarded until the running child takes
+        // ownership. Without this second guard, a failure in the thread/agent/event/audit
+        // persistence below would return early with the lock held under a task id whose
+        // child was never spawned — no finalizer would ever release it.
+        let task_lock_guard = PathLockGuard {
+            registry: self.path_locks.clone(),
+            repo_key: repo_key.clone(),
+            holder: task.id.clone(),
+            armed: true,
+        };
 
         self.db
             .update_thread_state(&parent.id, WorkState::WaitingForChildren)
@@ -2004,9 +2020,15 @@ impl OrchestratorEngine {
                         tracing::error!(task_id = %task_id, error = %e, "delegated child failed");
                     }
                 });
+                // The spawned child now owns the lock lifecycle: its terminal finalizer
+                // is responsible for release, so the guard must stand down.
+                task_lock_guard.disarm();
                 Ok(task)
             }
             DelegationMode::Wait => {
+                // Same ownership handoff for the inline driver: the closed loop's
+                // finalizer releases the lock, so the guard disarms before it starts.
+                task_lock_guard.disarm();
                 self.run_delegated_child_closed_loop(&task.id, &repo_key)
                     .await?;
                 Ok(self.db.get_delegated_task(&task.id).await?)
@@ -2502,7 +2524,12 @@ Reasons: {}",
             if let Some(out) = &t.output_json {
                 wakeup_body.push_str(&format!("- Structured Output: `{}`\n", out));
             }
-            self.db.mark_delegated_task_delivered(&t.id).await?;
+        }
+        // P1-2 R3c: children are marked delivered ONLY AFTER the durable wakeup effect is
+        // enqueued. The previous order (delivered first, enqueue second) could strand
+        // children as delivered-with-no-wakeup if the enqueue failed, because the
+        // undelivered-scan filter keys off delivered_at and would never pick them again.
+        for t in &undelivered {
             self.db
                 .record_work_step(
                     parent_thread_id,
@@ -2543,6 +2570,11 @@ Reasons: {}",
                 &idempotency_key,
             )
             .await?;
+        // The durable effect exists now: even a crash before these marks land is safe —
+        // the redriven scan will simply re-enqueue the same idempotency key.
+        for t in &undelivered {
+            self.db.mark_delegated_task_delivered(&t.id).await?;
+        }
 
         // Wake the parent orchestrator with CreatedBy::SubagentWakeup (NEVER touching
         // last_user_activity_at). The durable effect is written first; if this process crashes
@@ -2605,7 +2637,6 @@ Reasons: {}",
                 t.child_thread_id,
                 t.summary.as_deref().unwrap_or("(no summary)")
             ));
-            self.db.mark_delegated_task_delivered(&t.id).await?;
         }
         let delivered_ids: Vec<String> = undelivered.iter().map(|t| t.id.clone()).collect();
         let idempotency_key = format!(
@@ -2626,6 +2657,11 @@ Reasons: {}",
                 &idempotency_key,
             )
             .await?;
+        // P1-2 R3c: delivered marks land only after the durable effect exists — an
+        // enqueue failure can never strand children as delivered with no wakeup pending.
+        for t in &undelivered {
+            self.db.mark_delegated_task_delivered(&t.id).await?;
+        }
 
         Ok(())
     }
@@ -2680,19 +2716,39 @@ Reasons: {}",
             self.db
                 .update_thread_state(&task.child_thread_id, WorkState::Cancelled)
                 .await?;
-            let _ = self
+            // P1-2 R3c: reconciliation and wakeup failures must never silently vanish.
+            // Both are attempted and the first error is propagated to the caller after
+            // the cancellation itself has landed, so a stranded mission item or a missing
+            // parent wakeup is always visible upstream instead of being dropped.
+            let reconcile_result = self
                 .reconcile_mission_for_task(
                     &task.id,
                     opensui_missions::AttemptStatus::Cancelled,
                     &msg,
                 )
                 .await;
+            if let Err(err) = &reconcile_result {
+                tracing::warn!(
+                    task_id = %task.id,
+                    error = %self.vault.redaction().redact_text(&err.to_string()),
+                    "mission reconciliation failed during cascade cancellation"
+                );
+            }
             self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
             // Terminal cancellation must always wake the parent so it never waits forever
             // on a child that will never complete. The durable idempotent outbox effect
             // guarantees delivery through the outbox worker even without Arc access here.
-            let _ = self.enqueue_parent_wakeup_durable(&task.parent_thread_id).await;
+            let wake_result = self.enqueue_parent_wakeup_durable(&task.parent_thread_id).await;
+            if let Err(err) = &wake_result {
+                tracing::warn!(
+                    task_id = %task.id,
+                    error = %self.vault.redaction().redact_text(&err.to_string()),
+                    "durable parent wakeup enqueue failed during cascade cancellation"
+                );
+            }
             cancelled_ids.push(task.id);
+            reconcile_result?;
+            wake_result?;
             Ok(cancelled_ids)
         })
     }

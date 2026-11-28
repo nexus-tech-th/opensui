@@ -173,9 +173,26 @@ impl StreamingRedactor {
         // A trailing fragment of a PEM BEGIN marker ("---", "-----BEGIN PRIVA...") can
         // still grow into a key block header, so hold back any proper-prefix suffix of it.
         hold = hold.max(proper_prefix_suffix_len(buf, b"-----BEGIN "));
-        // Trailing credential introducers can precede a built-in bearer/psk match.
-        for introducer in [b"Bearer ".as_slice(), b"bearer ".as_slice(), b"psk=".as_slice()] {
-            hold = hold.max(proper_prefix_suffix_len(buf, introducer));
+        // Trailing credential introducers can precede a built-in bearer/psk match. The
+        // introducer is held back even at FULL length (`1..=len`, not just proper
+        // prefixes): emitting `"Bearer "` before the token chunk arrives would strip the
+        // very context the redaction regex needs, so the token would then leak raw.
+        for introducer in CREDENTIAL_INTRODUCERS {
+            hold = hold.max(prefix_suffix_suffix_len_ci(buf, introducer));
+        }
+        // `<introducer><trailing_secret_alphabet_run>`: when the buffer ends with secret
+        // alphabet characters immediately preceded by a credential introducer, the
+        // introducer itself must be inside the holdback window too — otherwise the
+        // alphabet run is held but the introducer is emitted, and when the rest of the
+        // token arrives the regex can no longer match the introducer-less fragment.
+        let alpha_run = trailing_secret_alphabet_run(buf);
+        if alpha_run > 0 && alpha_run < buf.len() {
+            let before = &buf[..buf.len() - alpha_run];
+            for introducer in CREDENTIAL_INTRODUCERS {
+                if ends_with_ci(before, introducer) {
+                    hold = hold.max(alpha_run + introducer.len());
+                }
+            }
         }
 
         // Registered secrets may contain characters outside the token alphabet
@@ -206,6 +223,50 @@ fn trailing_secret_alphabet_run(buf: &[u8]) -> usize {
         }
     }
     n
+}
+
+/// Built-in credential introducers whose presence immediately before token material is
+/// what the credential regexes key on. Matched case-insensitively.
+const CREDENTIAL_INTRODUCERS: &[&[u8]] = &[
+    b"bearer ",
+    b"token=",
+    b"api_key=",
+    b"apikey=",
+    b"secret=",
+    b"password=",
+    b"authorization: ",
+    b"psk=",
+];
+
+/// Case-insensitive suffix check for ASCII introducers.
+fn ends_with_ci(buf: &[u8], pat: &[u8]) -> bool {
+    buf.len() >= pat.len()
+        && buf[buf.len() - pat.len()..]
+            .iter()
+            .zip(pat.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Length of the longest suffix of `buf` that is a prefix of `pat` — INCLUDING the
+/// full pattern length — matched case-insensitively. Unlike `proper_prefix_suffix_len`
+/// this holds back an exact trailing introducer (`"Bearer "`) so it is never emitted
+/// ahead of the token it introduces.
+fn prefix_suffix_suffix_len_ci(buf: &[u8], pat: &[u8]) -> usize {
+    if pat.len() < 2 {
+        return 0;
+    }
+    let max_k = pat.len().min(buf.len());
+    for k in (1..=max_k).rev() {
+        if buf.len() >= k
+            && buf[buf.len() - k..]
+                .iter()
+                .zip(pat[..k].iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return k;
+        }
+    }
+    0
 }
 
 /// Length of the longest suffix of `buf` that is a proper prefix of `pat`. Byte-exact,
@@ -374,6 +435,70 @@ mod tests {
         assert!(out.is_empty() || !out.contains("trailingtoken"));
         out.push_str(&redactor.finish());
         assert_eq!(out, "trailingtoken");
+    }
+
+    /// P0-1 R3c: an exact trailing credential introducer must be held back whole, so the
+    /// exact sequence push("Bearer ") -> push("abcdef1234567890") -> push(" ") leaks ZERO
+    /// raw characters of the token. Before the fix, "B" (or the whole introducer) was
+    /// emitted first, stripping the regex context so the token escaped raw.
+    #[test]
+    fn streaming_redactor_exact_trailing_bearer_introducer_never_leaks_token() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let token = "abcdef1234567890";
+
+        let e1 = redactor.push("Bearer ");
+        assert!(
+            !token.chars().any(|c| e1.contains(c)) || e1.is_empty() || !e1.contains(token),
+            "first push leaked token material: {e1:?}"
+        );
+        assert!(
+            !e1.contains("Bearer"),
+            "introducer must be held back whole, not emitted ahead of its token: {e1:?}"
+        );
+        let e2 = redactor.push(token);
+        let e3 = redactor.push(" ");
+        let e4 = redactor.finish();
+        let mut all = String::new();
+        for chunk in [&e1, &e2, &e3, &e4] {
+            assert!(
+                !chunk.contains(token),
+                "raw token characters leaked in emitted chunk: {chunk:?}"
+            );
+            all.push_str(chunk);
+        }
+        assert!(
+            !all.contains(token),
+            "reassembled stream contains raw token: {all:?}"
+        );
+        assert!(
+            all.contains("[REDACTED_SECRET]"),
+            "bearer token was not redacted at all: {all:?}"
+        );
+    }
+
+    /// P0-1 R3c: `<introducer><partial token>` split mid-token must keep the introducer
+    /// inside the holdback window too, so completion redacts instead of leaking.
+    #[test]
+    fn streaming_redactor_introducer_plus_partial_token_holds_both() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let token = "abcdef1234567890";
+        let mut all = String::new();
+        // Split inside the token: "Bearer abcdef123" then "4567890 ".
+        all.push_str(&redactor.push("Bearer abcdef123"));
+        assert!(
+            !all.contains("Bearer"),
+            "introducer emitted ahead of partial token: {all:?}"
+        );
+        all.push_str(&redactor.push("4567890"));
+        all.push_str(&redactor.push(" "));
+        all.push_str(&redactor.finish());
+        assert!(!all.contains(token), "raw token leaked: {all:?}");
+        assert!(
+            all.contains("[REDACTED_SECRET]"),
+            "split bearer token was not redacted: {all:?}"
+        );
     }
 
     /// P0-1 R3b: punctuation-bearing secrets must never leak — single push, and split at

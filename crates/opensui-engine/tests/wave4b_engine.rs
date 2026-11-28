@@ -1419,3 +1419,163 @@ async fn mcp_cross_agent_negative_matrix_denies_takeover_quota_and_wiki_confusio
         "in-scope orchestrator must retain takeover visibility: {allowed:?}"
     );
 }
+
+/// P1-5/P2-1 R3c: runtime failover usage attribution must genuinely execute when the
+/// primary provider fails over to a backup, attributing the BACKUP provider's concrete
+/// best-headroom account — never the original provider's binding. Also proves the
+/// account-configured interactive reserve (not a hardcoded 80%) drives deferral.
+#[tokio::test]
+async fn failover_usage_attributes_backup_account_and_configured_reserve_defers() {
+    use opensui_acp::ProviderError;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    let providers = ProviderRegistry::new();
+    // Primary always hits a usage limit so failover to the backup chain triggers.
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |_req| {
+            Err(ProviderError::UsageLimitExceeded {
+                provider: "mock".into(),
+                resets_at: None,
+                message: "primary exhausted".into(),
+            })
+        }),
+    )));
+    providers.register(Arc::new(MockProviderAdapter::echo("mock-backup")));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+
+    // Agent with a backup chain targeting the second provider.
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: "Failover Test".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: repo_path.clone(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_model: "mock-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![ModelTarget {
+                provider: "mock-backup".into(),
+                model: "mock-model".into(),
+                reasoning_effort: "high".into(),
+            }],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_root_thread(&agent.id, "failover thread", Some(&repo_path))
+        .await
+        .unwrap();
+
+    // The backup provider has one metered account with fresh headroom.
+    let snap = |provider: &str, account: &str, used: f64| json!({"provider": provider, "snapshot": {
+        "provider_account_id": account,
+        "checked_at": chrono::Utc::now(),
+        "windows": [{
+            "id": "session", "kind": "session", "label": "session",
+            "used_percent": used,
+            "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
+            "window_duration_mins": 300,
+            "model_ids": ["mock-model"], "provider_ids": null,
+            "unit": "percent_only", "used_amount": null, "limit_amount": null
+        }],
+        "reset_credits": null, "zero_spend_cap": false,
+        "evidence": "native_exact", "staleness_seconds": 0,
+        "unavailable": null, "raw_hash": null
+    }});
+    engine
+        .ingest_quota_snapshot(snap("mock-backup", "backup-acct", 20.0))
+        .await
+        .unwrap();
+
+    // User turn: primary usage-limits, failover executes on mock-backup.
+    engine
+        .execute_turn(&thread.id, "fail over please", CreatedBy::User, false)
+        .await
+        .expect("failover to backup provider must succeed");
+
+    let (used_provider, attributed_account): (String, Option<String>) = sqlx::query_as(
+        "SELECT provider, provider_account_id FROM usage_ledger WHERE thread_id = ? ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(used_provider, "mock-backup", "usage row must record the executing backup provider");
+    assert_eq!(
+        attributed_account.as_deref(),
+        Some("backup-acct"),
+        "P1-5: failover usage must attribute the backup provider's concrete account, got {attributed_account:?}"
+    );
+
+    // P2-1: tighten the backup account's interactive reserve to 30% (threshold: 70%
+    // used). A snapshot at 75% used is beyond the configured reserve but below the old
+    // hardcoded 80% — a background turn MUST defer if the configured value drives the
+    // gate. Note: the primary binding path is what matters here, so test on a fresh
+    // single-provider thread bound to the tightened account.
+    sqlx::query("UPDATE provider_accounts SET interactive_reserve_percent = 30.0 WHERE id = 'backup-acct'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    engine
+        .ingest_quota_snapshot(snap("mock-backup", "backup-acct", 75.0))
+        .await
+        .unwrap();
+
+    let agent2 = engine
+        .create_agent(CreateAgentRequest {
+            name: "Reserve Test".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: repo_path.clone(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock-backup".into(),
+            primary_model: "mock-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let thread2 = engine
+        .create_root_thread(&agent2.id, "reserve thread", Some(&repo_path))
+        .await
+        .unwrap();
+    // Bind the account first with a cheap user turn (user turns are never deferred).
+    engine
+        .execute_turn(&thread2.id, "bind", CreatedBy::User, false)
+        .await
+        .unwrap();
+    let deferred = engine
+        .execute_turn(&thread2.id, "background work", CreatedBy::System, false)
+        .await;
+    assert!(
+        deferred.is_err(),
+        "75% used with a 30% configured reserve (70% threshold) must defer — the hardcoded 80% gate would have let it through"
+    );
+}
