@@ -294,7 +294,7 @@ impl OrchestratorEngine {
             use sqlx::Row;
             let row = if let Some(request_id) = task_request_id.as_deref() {
                 sqlx::query(
-                    "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? OR (delegated_task_id IS NULL AND json_extract(output_json, '$.link_request_id') = ?) ORDER BY started_at DESC LIMIT 1",
+                    "SELECT id, mission_item_id, status, started_at FROM mission_attempts WHERE delegated_task_id = ? OR (delegated_task_id IS NULL AND json_extract(output_json, '$.link_request_id') = ?) ORDER BY started_at DESC LIMIT 1",
                 )
                 .bind(delegated_task_id)
                 .bind(request_id)
@@ -302,7 +302,7 @@ impl OrchestratorEngine {
                 .await?
             } else {
                 sqlx::query(
-                    "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? ORDER BY started_at DESC LIMIT 1",
+                    "SELECT id, mission_item_id, status, started_at FROM mission_attempts WHERE delegated_task_id = ? ORDER BY started_at DESC LIMIT 1",
                 )
                 .bind(delegated_task_id)
                 .fetch_optional(&mut *conn)
@@ -314,6 +314,7 @@ impl OrchestratorEngine {
             let attempt_id: String = row.get("id");
             let item_id: String = row.get("mission_item_id");
             let prior_status: String = row.get("status");
+            let attempt_started_at: String = row.get("started_at");
             let already_terminal =
                 matches!(prior_status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED");
 
@@ -385,12 +386,27 @@ impl OrchestratorEngine {
             // would wrongly overwrite READY back to FAILED. The duplicate only repairs an
             // item still genuinely stuck in DELEGATED.
             if already_terminal {
-                sqlx::query("UPDATE mission_items SET status = ?, updated_at = ? WHERE id = ? AND status = 'DELEGATED'")
-                    .bind(item_status.as_str())
-                    .bind(&now_s)
-                    .bind(&item_id)
-                    .execute(&mut *conn)
-                    .await?;
+                // P1 R3e generation check: a late duplicate reconcile for attempt #1 must
+                // NEVER overwrite the DELEGATED state of a NEWER retry attempt #2 that
+                // has already claimed the item. Repair only when no newer attempt exists
+                // for this item; lingering locks owned by THIS attempt are still always
+                // released below regardless.
+                let newer_attempt_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM mission_attempts WHERE mission_item_id = ? AND id != ? AND started_at >= ?)",
+                )
+                .bind(&item_id)
+                .bind(&attempt_id)
+                .bind(&attempt_started_at)
+                .fetch_one(&mut *conn)
+                .await?;
+                if !newer_attempt_exists {
+                    sqlx::query("UPDATE mission_items SET status = ?, updated_at = ? WHERE id = ? AND status = 'DELEGATED'")
+                        .bind(item_status.as_str())
+                        .bind(&now_s)
+                        .bind(&item_id)
+                        .execute(&mut *conn)
+                        .await?;
+                }
             } else {
                 sqlx::query("UPDATE mission_items SET status = ?, updated_at = ? WHERE id = ? AND status IN ('DELEGATED','RUNNING','READY','PENDING')")
                     .bind(item_status.as_str())
@@ -1519,5 +1535,213 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(events, 1, "duplicate racer emitted a second terminal event");
+    }
+
+    /// P1 R3e regression: a late duplicate reconcile for attempt #1 must NEVER overwrite
+    /// the DELEGATED state of a newer retry attempt #2 that already claimed the item —
+    /// and attempt #2's durable lock must stay ACTIVE while attempt #1's lingering lock
+    /// is still released.
+    #[tokio::test]
+    async fn duplicate_reconcile_never_overwrites_newer_attempts_delegated_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init"],
+            vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let repo_path = repo.to_string_lossy().to_string();
+
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+        let db = Database::connect_in_memory().await.unwrap();
+        let engine = OrchestratorEngine::new(
+            db.clone(),
+            providers,
+            tmp.path().join("worktrees"),
+            RedactionRegistry::new(),
+            None,
+        );
+        let agent = engine
+            .create_agent(CreateAgentRequest {
+                name: "generation-test".into(),
+                role_title: "Orchestrator".into(),
+                execution_role: ExecutionRole::Orchestrator,
+                workspace_path: repo_path.clone(),
+                standing_instructions: String::new(),
+                droplet_config: SuiDropletConfig::default(),
+                primary_provider: "mock".into(),
+                primary_model: "mock-model".into(),
+                reasoning_effort: "high".into(),
+                backup_models: vec![],
+                delegation_policy: Default::default(),
+                access_policy: AccessPolicy::AskFirst,
+                busy_message_mode: BusyMessageMode::Queue,
+                handoff_token_cap: 8000,
+                auto_compact_threshold_pct: 75,
+            })
+            .await
+            .unwrap();
+        let parent = engine
+            .create_root_thread(&agent.id, "parent", Some(&repo_path))
+            .await
+            .unwrap();
+        let make_task = |request_id: &'static str, title: &'static str| {
+            let engine = &engine;
+            let parent = &parent;
+            let agent = &agent;
+            let repo_path = repo_path.clone();
+            async move {
+                let child = engine
+                    .db()
+                    .create_thread(
+                        &agent.id,
+                        Some(&parent.id),
+                        RelationshipToParent::Subagent,
+                        title,
+                        RuntimeInstructionsProfile::Worker,
+                        AccessPolicy::AskFirst,
+                        "mock",
+                        "mock-model",
+                        "high",
+                        Some(&repo_path),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                engine
+                    .db()
+                    .create_delegated_task(
+                        Some(request_id),
+                        &parent.id,
+                        &child.id,
+                        opensui_protocol::DelegationRole::Implementation,
+                        title,
+                        "task prompt",
+                        IsolationMode::Shared,
+                        &["src/**".to_string()],
+                        None,
+                        3,
+                        None,
+                        "mock",
+                        "mock-model",
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let task1 = make_task("gen-test-1", "attempt one").await;
+        let task2 = make_task("gen-test-2", "attempt two").await;
+
+        let t0 = "2026-01-01T00:00:00Z";
+        let t1 = "2026-01-01T00:01:00Z";
+        let t2 = "2026-01-01T00:02:00Z";
+        sqlx::query(
+            "INSERT INTO missions (id, kind, name, goal_prompt, owner_agent_id, orchestrator_thread_id, status, config_json, policy_json, target_repos_json, created_at, updated_at) VALUES ('msn_gen', 'GREENFIELD_BUILD', 'gen', 'goal', ?, ?, 'ACTIVE', '{}', '{}', '[]', ?, ?)",
+        )
+        .bind(&agent.id)
+        .bind(&parent.id)
+        .bind(t0)
+        .bind(t0)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mission_items (id, mission_id, item_key, kind, title, status, priority, layer_rank, depends_on_json, input_json, source_paths_json, target_paths_json, acceptance_criteria_json, retry_count, created_at, updated_at) VALUES ('itm_gen', 'msn_gen', 'k1', 'FEATURE', 'item', 'DELEGATED', 0, 0, '[]', ?, '[]', '[]', '[]', 2, ?, ?)",
+        )
+        .bind(r#"{"max_retries":3}"#)
+        .bind(t0)
+        .bind(t0)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        // Attempt #1 (WORKING, linked to task1) plus its lingering durable lock.
+        sqlx::query(
+            "INSERT INTO mission_attempts (id, mission_item_id, delegated_task_id, provider, model, role, status, started_at) VALUES ('att_one', 'itm_gen', ?, 'mock', 'mock-model', 'implementation', 'WORKING', ?)",
+        )
+        .bind(&task1.id)
+        .bind(t1)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO target_path_locks (id, repo_url, path_glob, owner_mission_item_id, owner_attempt_id, mode, status, acquired_at) VALUES ('lck_one', ?, 'src/**', 'itm_gen', 'att_one', 'EXCLUSIVE', 'ACTIVE', ?)",
+        )
+        .bind(&repo_path)
+        .bind(t1)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        // Attempt #1 fails terminally: item returns to READY (retry budget 2 < 3).
+        engine
+            .reconcile_mission_for_task(&task1.id, opensui_missions::AttemptStatus::Failed, "attempt one failed")
+            .await
+            .unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM mission_items WHERE id = 'itm_gen'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "READY", "first failure must retry to READY, got {status}");
+
+        // The retry redispatches: attempt #2 claims the item into DELEGATED with its own
+        // durable lock, started strictly after attempt #1.
+        sqlx::query("UPDATE mission_items SET status = 'DELEGATED', updated_at = ? WHERE id = 'itm_gen'")
+            .bind(t2)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO mission_attempts (id, mission_item_id, delegated_task_id, provider, model, role, status, started_at) VALUES ('att_two', 'itm_gen', ?, 'mock', 'mock-model', 'implementation', 'WORKING', ?)",
+        )
+        .bind(&task2.id)
+        .bind(t2)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO target_path_locks (id, repo_url, path_glob, owner_mission_item_id, owner_attempt_id, mode, status, acquired_at) VALUES ('lck_two', ?, 'src/**', 'itm_gen', 'att_two', 'EXCLUSIVE', 'ACTIVE', ?)",
+        )
+        .bind(&repo_path)
+        .bind(t2)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        // The LATE duplicate reconcile for attempt #1 arrives (e.g. cascade cancellation
+        // racing the original finalizer). It must not overwrite attempt #2's claim.
+        engine
+            .reconcile_mission_for_task(&task1.id, opensui_missions::AttemptStatus::Failed, "late duplicate failure")
+            .await
+            .unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM mission_items WHERE id = 'itm_gen'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            status, "DELEGATED",
+            "late duplicate reconcile overwrote the newer attempt's DELEGATED state: {status}"
+        );
+        let lock_two: String = sqlx::query_scalar("SELECT status FROM target_path_locks WHERE id = 'lck_two'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(lock_two, "ACTIVE", "attempt #2's durable lock was disturbed: {lock_two}");
+        let lock_one: String = sqlx::query_scalar("SELECT status FROM target_path_locks WHERE id = 'lck_one'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            lock_one, "RELEASED",
+            "attempt #1's lingering lock must still be released idempotently: {lock_one}"
+        );
     }
 }
