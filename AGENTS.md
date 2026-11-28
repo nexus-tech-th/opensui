@@ -13,7 +13,7 @@ Never introduce circular dependencies across workspace layers:
 - **Layer 0:** `opensui-protocol` (types + `ts-rs`), `opensui-db` (SQLite WAL + migrations + stream batcher)
 - **Layer 1:** `opensui-vault` (secret broker + redaction + risk classifier + audit), `opensui-worktree` (git worktrees + locks + hidden checkpoints), `opensui-sandbox`
 - **Layer 2:** `opensui-knowledge`, `opensui-index`, `opensui-acp` (provider adapters + portable handoff), `opensui-quota`, `opensui-router`
-- **Layer 3:** `opensui-forge`, `opensui-github`, `opensui-verify`, `opensui-mcp` (built-in control-plane MCP server)
+- **Layer 3:** `opensui-missions`, `opensui-forge`, `opensui-github`, `opensui-verify`, `opensui-mcp` (built-in control-plane MCP server)
 - **Layer 4:** `opensui-engine` (pure command→event→outbox core), `opensui-connect`, `opensui-notify`, `opensui-server`, `opensui-relay`, `opensui-cli`
 
 ## 3. Non-Negotiable Engineering Invariants
@@ -38,3 +38,10 @@ Never introduce circular dependencies across workspace layers:
 ## 5. Verification Before Completing Work
 - Always run `cargo test --workspace` and `cargo clippy --workspace --all-targets` before finishing Rust changes.
 - Write focused unit tests and real end-to-end integration tests (using temp Git repos and in-memory/temp SQLite WAL databases) for every state machine transition and security invariant.
+
+## 6. Multi-Model Delegation & Routing Policy (Owner Preference)
+When delegating work across agent providers in this repository:
+- **Devin (`acpRegistry_devin`):** Use **ONLY `swe-2-1-medium` with `thought_level: "max"`** (unlimited usage). Never select non-SWE-2.1 models (such as Opus/Sonnet/GPT) under Devin because other models on Devin have limited quota. Use Devin SWE 2.1 Max as the primary workhorse for Rust backend crates, engine/server wiring, migrations, tests, and heavy implementation.
+- **Claude Code (`claudeAgent`):**
+  - **UX / UI & Frontend (`apps/web-ui`, `apps/desktop`, design polish):** Use **`claude-sonnet-5-5` with `effort: "xhigh"`** — preferred for warm, cute, high-craft UI/UX and frontend polish.
+  - **Deep Architecture / Adversarial Security Review / Hardest Decisions:** When Opus is needed, use **`claude-opus-5-5` with `effort: "max"`** directly on `claudeAgent` (never via Devin).
