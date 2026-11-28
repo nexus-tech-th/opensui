@@ -1,19 +1,203 @@
 # OpenSUI (水)
 
-> **The open, secure control plane for persistent autonomous software organizations.**  
-> Devin 24/7 Active Autonomy + T3 Code Full-Session Cross-Provider Orchestration + OpenBot Cute 3D Persistent Teammates — **100% MIT Core**.
+> **The open, secure control plane for persistent autonomous software organizations.**
+> Devin-class 24/7 autonomy, full-session cross-provider orchestration, and warm 3D Sui Droplet teammates — with an MIT-licensed core.
 
-## Vision
-OpenSUI is designed as **the best home for every AI coding agent** (Claude Code, Codex, Gemini, Devin, OpenCode, Local LLMs) so that **the human caretaker's life becomes effortless, calm, and joyful**.
+OpenSUI is a Rust control plane for running durable AI coding agents with SQLite-backed memory, authenticated local daemon APIs, isolated Git worktrees, sandbox tiers, quota awareness, missions, pull-request review guides, and zero-knowledge Connect pairing. The web UI is a mobile-first React/PWA experience; the desktop app is a thin Tauri shell with a floating Sui Droplet desk pet.
 
-- **Full-Session Cross-Provider Orchestration:** One Primary Orchestrator delegates to real full-session child threads across different providers in isolated `git worktree`s via a built-in Control-Plane MCP server (`opensui-mcp`), with zero-polling reactive wakeups.
-- **6-Layer Session Continuity:** App-owned durable threads, context hygiene via delegation, deterministic budgeted Portable Handoff (`16k` default cap), live context metering & compaction, `fork`/`merge_back`, and hidden per-turn Git checkpoints (`refs/opensui/checkpoints/...`).
-- **Devin-Class 24/7 Active Engine:** Unified Mission Framework (`CROSS_PLATFORM_PARITY_SYNC`, `GREENFIELD_BUILD`, `BACKLOG_DRAIN`, `CONTINUOUS_MAINTENANCE`, `INCIDENT_TRIAGE`, `COGNITION_MAINTENANCE`), Git-backed `MEMORY.md` + `SKILL.md` Directives, Deep Repo Indexing, Control-Plane Verification Independence, and Stuck Detection.
-- **Sandbox-First & Zero Secret Leakage:** Tier 0–3 execution sandboxing, encrypted `opensui-vault` broker, `RedactionRegistry`, and hash-chained audit logs.
-- **Cute 3D "Sui Droplet" (น้องหยดน้ำ) Companions:** Expressive WebGL2/Three.js 3D droplets (`aqua_glass`, `jelly_slime`, `plush_felt`, `cyber_mercury`) with orbital child droplets and a warm, mobile-first PWA.
+The long-form product and architecture blueprint lives in [docs/SPEC.md](docs/SPEC.md). The implementation is active alpha software: the control-plane foundations are real and tested, while several advanced roadmap surfaces are still being completed. Treat the specification as the destination and this README as the current zero-to-working path.
+
+## Prerequisites
+
+Required for the headless daemon and CLI:
+
+- Rust stable (workspace `rust-version` is **1.82** or newer)
+- Git
+- Node.js **20+** and `pnpm` (only required to build or develop the web UI)
+
+Optional but recommended:
+
+- `just` for repository shortcuts
+- `bubblewrap` for Linux Sandbox Tier 1
+- `podman` or `docker` for Sandbox Tier 2
+- One or more AI coding CLIs: `claude`, `codex`, `opencode`, `gemini`, or `ollama`
+- Tauri's Linux system dependencies (including WebKitGTK 4.1 development files) for the desktop app
+
+## Quick start: fresh clone to working PWA
+
+Run every command below from the repository root:
+
+```bash
+git clone https://github.com/nexus-tech-th/opensui.git
+cd opensui
+
+# Creates ~/.opensui with owner-only permissions, initializes SQLite migrations,
+# creates the daemon token, installs web dependencies, and builds the PWA.
+cargo run -p opensui-cli -- init --build-ui
+
+# Starts the authenticated daemon and serves the built PWA.
+# Keep this process running in terminal 1.
+cargo run -p opensui-cli -- serve --bind 127.0.0.1:4310
+```
+
+Then open:
+
+```text
+http://127.0.0.1:4310/
+```
+
+The loopback web app is served by the daemon. The daemon also issues a same-site HttpOnly session cookie for browser use; API/WS access is still authenticated.
+
+Check the machine at any time with:
+
+```bash
+cargo run -p opensui-cli -- doctor
+```
+
+## Desktop app
+
+Keep the daemon running, then open a second terminal in the repository root:
+
+```bash
+pnpm --dir apps/desktop install
+pnpm --dir apps/desktop dev
+```
+
+`pnpm dev` validates the Tauri configuration, starts the Vite development server, and opens the native shell. The desktop host expects the daemon at `http://127.0.0.1:4310` by default.
+
+If the `opensui` binary is installed on `PATH`, the desktop shell can alternatively supervise the daemon itself:
+
+```bash
+cargo install --path crates/opensui-cli --locked
+OPENSUI_AUTOSTART_DAEMON=true pnpm --dir apps/desktop dev
+```
+
+Manual `cargo run -p opensui-cli -- serve ...` remains the simplest development mode because it does not depend on install PATH setup.
+
+## Daemon token and data directory
+
+By default OpenSUI stores local state in:
+
+```text
+~/.opensui/
+```
+
+Important files include:
+
+```text
+~/.opensui/state.sqlite       # WAL-mode control-plane database
+~/.opensui/daemon.token       # local daemon bearer token; owner-only file
+~/.opensui/connect-identity.json
+~/.opensui/vault.key
+```
+
+The data directory is created with mode `0700`; the token and SQLite database are owner-only (`0600` on Unix). Override the location for tests or separate installations with:
+
+```bash
+export OPENSUI_DATA_DIR=/path/to/opensui-data
+```
+
+The CLI reads `<data-dir>/daemon.token` automatically and sends it as a bearer token to daemon API requests. It does not print the token. Do not commit, paste, or share this file. For a daemon on another loopback-compatible endpoint, set:
+
+```bash
+export OPENSUI_DAEMON_URL=http://127.0.0.1:4310
+```
+
+## CLI tour
+
+Start the daemon first. Operational commands are live daemon client operations rather than throwaway local engines:
+
+```bash
+opensui status
+opensui agent list
+opensui agent create --name Mizu
+opensui thread list
+opensui thread create --agent <agent-id> --title "First mission thread"
+opensui chat <thread-id> "Hello Mizu" --mode steer
+opensui mission list
+opensui mission create --title "Build OpenSUI" --goal "Ship the first useful slice"
+opensui mission dag <mission-id>
+opensui quota status
+opensui quota probe
+opensui index scan /path/to/repo
+opensui index pack /path/to/repo "authentication flow" --budget 8000
+opensui wiki list /path/to/repo
+opensui wiki refresh /path/to/repo
+opensui pr list
+opensui pr guide <pr-id>
+opensui pr review <pr-id> --decision approve --comment "Looks good"
+```
+
+When developing from a checkout without installing the binary, prefix these as `cargo run -p opensui-cli -- ...`. If a command reports that an endpoint is missing, restart the daemon from the same commit as the CLI; the client intentionally fails closed instead of emulating control-plane writes offline.
+
+The only direct-SQLite inspection escape hatch is:
+
+```bash
+opensui agent list --offline
+```
+
+It is intended for diagnostics when the daemon is stopped. Pairing, chat, missions, quota, indexing, wiki, connect, status, and pull-request operations default to the live daemon.
+
+## Pairing and Connect devices
+
+Create a one-time pairing offer on the daemon host:
+
+```bash
+opensui pair start --device-name "My Phone"
+```
+
+The CLI prints only the session ID, short code, expiry, and SAS verification reminder. It deliberately does **not** print the QR URI because that URI contains the one-time pairing pre-shared key. The graphical client is responsible for rendering the QR matrix without turning the secret into terminal scrollback.
+
+Useful device commands:
+
+```bash
+opensui connect devices
+opensui connect complete <session-id> --code <short-code> --device-name "My Phone"
+opensui connect revoke <device-id>
+```
+
+To use a relay, run or use a zero-knowledge relay and pass its WebSocket URL when starting the daemon:
+
+```bash
+opensui relay --bind 127.0.0.1:4320
+opensui serve --bind 127.0.0.1:4310 --relay-url ws://127.0.0.1:4320/ws
+```
+
+Use `wss://` for a production relay. Never expose the daemon on a non-loopback interface unless you understand the threat model and pass `--allow-remote` deliberately.
+
+## Repository shortcuts with `just`
+
+The root [justfile](justfile) provides the common workflows:
+
+```bash
+just setup         # fetch Rust deps, install UI deps, initialize OpenSUI
+just build-ui      # install and build apps/web-ui
+just serve         # run the daemon on 127.0.0.1:4310
+just dev-desktop   # run the Tauri desktop development shell
+just doctor        # environment and daemon readiness report
+just test          # cargo test --workspace
+just test-all      # Rust workspace, desktop host, and web UI tests
+just clippy        # strict workspace clippy
+just fmt           # format Rust workspace and desktop host
+just check         # fmt check + strict clippy + workspace tests
+```
+
+## Verification
+
+Core verification commands are:
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p opensui-cli -- doctor
+```
+
+Desktop-host verification is documented in [apps/desktop/README.md](apps/desktop/README.md). Web UI verification uses `pnpm --dir apps/web-ui test` and `pnpm --dir apps/web-ui typecheck`.
 
 ## Documentation
+
 - [Master Product, Architecture & 3-Year Startup Specification (v3.0)](docs/SPEC.md)
+- [UI/UX and 3D Sui Droplet Addendum](docs/UI_ADDENDUM.md)
 - [T3 Code Orchestrator V2 Research Notes](docs/RESEARCH_T3CODE.md)
 - Deep-dive design tracks in `docs/research/`:
   - [01 — OpenSUI Connect, E2EE Relay & Mobile Sync](docs/research/01-connectivity-relay-mobile.md)
@@ -22,12 +206,6 @@ OpenSUI is designed as **the best home for every AI coding agent** (Claude Code,
   - [04 — AI Quota Telemetry, Cost Governance & Smart Routing](docs/research/04-quota-cost-routing.md)
   - [05 — OpenBot UX, Tiered Sandboxing, Ecosystem & 3-Year Roadmap](docs/research/05-openbot-ux-security-roadmap.md)
 
-## Quick Start (Phase 1 Core)
-```bash
-cargo test --workspace
-cargo run -p opensui-cli -- doctor
-cargo run -p opensui-cli -- serve
-```
-
 ## License
-MIT License — see [LICENSE](LICENSE).
+
+MIT License — see [LICENSE](LICENSE). The OpenSUI core covenant is 100% MIT with no artificial feature limits.

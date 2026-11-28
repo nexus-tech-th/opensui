@@ -2,8 +2,18 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use opensui_acp::ProviderRegistry;
+use opensui_cli::bootstrap::{
+    ai_cli_probes, git_available, initialize_data_dir, inspect_migration_count,
+    load_or_create_daemon_token, resolve_data_dir, web_dist_dir,
+};
+use opensui_cli::client::{
+    encode_uri_component, probe_health, redact_secret_text, DaemonClient, DEFAULT_DAEMON_URL,
+};
+use opensui_cli::render::{
+    array_field, bool_field, f64_field, inline_text, render_pairing_offer, str_field, u64_field,
+};
 use opensui_connect::IdentityKeypair;
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
@@ -13,6 +23,7 @@ use opensui_protocol::{
 };
 use opensui_relay::{run_relay_server, RelayServerConfig};
 use opensui_vault::RedactionRegistry;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Parser)]
@@ -22,7 +33,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 )]
 struct Cli {
     /// Local data directory (defaults to ~/.opensui)
-    #[arg(long, env = "OPENSUI_DATA_DIR")]
+    #[arg(long, env = "OPENSUI_DATA_DIR", global = true)]
     data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -31,35 +42,81 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Initialize the local data directory, SQLite database, daemon token, and first-run checks
+    Init {
+        /// Install and build the web UI PWA before printing next steps
+        #[arg(long, default_value_t = false)]
+        build_ui: bool,
+    },
     /// Start the headless OpenSUI Rust daemon (HTTP + WebSocket + Control-Plane MCP)
     Serve {
         #[arg(long, default_value = "127.0.0.1:4310")]
         bind: SocketAddr,
-        /// Explicitly opt into exposing the authenticated control plane off-loopback.
+        /// Explicitly opt into exposing the authenticated control plane off-loopback
         #[arg(long, default_value_t = false)]
         allow_remote: bool,
+        /// Zero-knowledge relay WebSocket URL used by the daemon's outbound relay client
+        #[arg(long)]
+        relay_url: Option<String>,
     },
-    /// Inspect local toolchains, Git, and available AI coding providers
+    /// Inspect daemon reachability, local toolchains, sandbox tiers, migrations, and AI CLIs
     Doctor,
-    /// Manage persistent Sui Droplet agents in local SQLite
+    /// Print a concise live daemon control-plane dashboard
+    Status,
+    /// Manage persistent Sui Droplet agents through the live daemon
     Agent {
         #[command(subcommand)]
         action: AgentAction,
     },
-    /// List or create mission control planes
+    /// List or create durable conversation threads through the live daemon
+    Thread {
+        #[command(subcommand)]
+        action: ThreadAction,
+    },
+    /// Send a message to a durable thread through the live daemon
+    Chat {
+        thread_id: String,
+        message: String,
+        #[arg(long, value_enum, default_value_t = ChatMode::Steer)]
+        mode: ChatMode,
+        /// Restart the provider with a fresh portable handoff context
+        #[arg(long, default_value_t = false)]
+        fresh: bool,
+    },
+    /// Manage long-running mission control planes through the live daemon
     Mission {
         #[command(subcommand)]
         action: MissionAction,
     },
-    /// Inspect exact LLM usage costs, quota windows, and the 20% interactive human reserve
+    /// Inspect or refresh exact LLM quota telemetry through the live daemon
     Quota {
         #[command(subcommand)]
         action: QuotaAction,
+    },
+    /// Scan repositories and build immutable context packs through the live daemon
+    Index {
+        #[command(subcommand)]
+        action: IndexAction,
+    },
+    /// List or refresh deterministic living repository wiki pages through the live daemon
+    Wiki {
+        #[command(subcommand)]
+        action: WikiAction,
+    },
+    /// Inspect and review tracked pull requests through the live daemon
+    Pr {
+        #[command(subcommand)]
+        action: PrAction,
     },
     /// Pair a trusted mobile/device surface using accountless Noise E2EE
     Pair {
         #[command(subcommand)]
         action: PairAction,
+    },
+    /// Manage paired OpenSUI Connect devices through the live daemon
+    Connect {
+        #[command(subcommand)]
+        action: ConnectAction,
     },
     /// Start the zero-knowledge OpenSUI relay (opaque ciphertext only)
     Relay {
@@ -81,7 +138,11 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum AgentAction {
-    List,
+    /// List agents from the live daemon; use --offline only for direct SQLite inspection
+    List {
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+    },
     Create {
         #[arg(long)]
         name: String,
@@ -97,6 +158,36 @@ enum AgentAction {
 }
 
 #[derive(Subcommand)]
+enum ThreadAction {
+    List,
+    Create {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ChatMode {
+    Queue,
+    Steer,
+    Restart,
+}
+
+impl ChatMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum MissionAction {
     List,
     Create {
@@ -109,11 +200,71 @@ enum MissionAction {
         #[arg(long)]
         goal: Option<String>,
     },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Dag {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum QuotaAction {
     Status,
+    /// Ask the daemon to run zero-burn provider quota probes and persist fresh snapshots
+    Probe,
+}
+
+#[derive(Subcommand)]
+enum IndexAction {
+    Scan {
+        repo_path: PathBuf,
+    },
+    Pack {
+        repo_path: PathBuf,
+        query: String,
+        #[arg(long, default_value_t = 8_000)]
+        budget: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum WikiAction {
+    List { repo_path: PathBuf },
+    Refresh { repo_path: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum PrAction {
+    List,
+    Guide {
+        id: String,
+    },
+    Review {
+        id: String,
+        #[arg(long, value_enum)]
+        decision: ReviewDecision,
+        #[arg(long)]
+        comment: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ReviewDecision {
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::RequestChanges => "request_changes",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -126,8 +277,25 @@ enum PairAction {
     },
 }
 
+#[derive(Subcommand)]
+enum ConnectAction {
+    Devices,
+    Revoke {
+        device_id: String,
+    },
+    Complete {
+        session_id: String,
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        device_name: String,
+        #[arg(long)]
+        platform: Option<String>,
+    },
+}
+
 async fn build_engine(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     mcp_url: Option<String>,
 ) -> Result<std::sync::Arc<OrchestratorEngine>> {
     tokio::fs::create_dir_all(data_dir).await?;
@@ -149,35 +317,8 @@ async fn build_engine(
         Some(identity.0),
         Some(identity.1),
         Some(vault),
-        Some(daemon_token),
+        Some(daemon_token.token().to_string()),
     ))
-}
-
-fn load_or_create_daemon_token(data_dir: &Path) -> Result<String> {
-    use rand::RngCore;
-    std::fs::create_dir_all(data_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let path = data_dir.join("daemon.token");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let trimmed = existing.trim();
-        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(trimmed.to_string());
-        }
-    }
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    std::fs::write(&path, format!("{token}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(token)
 }
 
 fn load_or_create_connect_identity(data_dir: &Path) -> Result<(IdentityKeypair, String)> {
@@ -186,14 +327,6 @@ fn load_or_create_connect_identity(data_dir: &Path) -> Result<(IdentityKeypair, 
     let body = fp.split(':').nth(1).unwrap_or("local");
     let env = format!("env-{}", &body[..body.len().min(16)]);
     Ok((identity, env))
-}
-
-fn resolve_data_dir(override_dir: Option<PathBuf>) -> PathBuf {
-    if let Some(d) = override_dir {
-        return d;
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".opensui")
 }
 
 #[tokio::main]
@@ -210,243 +343,112 @@ async fn main() -> Result<()> {
     let db_path = data_dir.join("state.sqlite");
 
     match cli.command {
-        Commands::Doctor => {
-            println!("OpenSUI (水) Doctor — Environment Readiness");
-            println!("  Data Dir: {}", data_dir.display());
-            let registry = ProviderRegistry::with_default_local_providers();
-            for cap in registry.list_capabilities() {
-                let status = if cap.binary_available {
-                    "READY"
+        Commands::Init { build_ui } => cmd_init(&data_dir, build_ui).await?,
+        Commands::Doctor => cmd_doctor(&data_dir).await?,
+        Commands::Serve {
+            bind,
+            allow_remote,
+            relay_url,
+        } => cmd_serve(&data_dir, bind, allow_remote, relay_url).await?,
+        Commands::Status => cmd_status(&daemon_client(&data_dir)?).await?,
+        Commands::Agent { action } => match action {
+            AgentAction::List { offline } => {
+                if offline {
+                    cmd_agent_list_offline(&db_path).await?;
                 } else {
-                    "MISSING"
-                };
-                println!(
-                    "  Provider {:<12} [{}]  models={:?}",
-                    cap.provider_id, status, cap.models
-                );
-            }
-            let git_ok = std::process::Command::new("git")
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            println!(
-                "  Git CLI              [{}]",
-                if git_ok { "READY" } else { "MISSING" }
-            );
-            let probes = opensui_sandbox::probe_host_capabilities().await;
-            println!("  Sandbox Tier 0       [READY] trusted local process");
-            println!(
-                "  Sandbox Tier 1       [{}] Linux bubblewrap",
-                if probes.bwrap.available {
-                    "READY"
-                } else {
-                    "MISSING"
+                    let value = daemon_client(&data_dir)?.get("/api/agents").await?;
+                    print_agents_json(&value);
                 }
-            );
-            let runtime = if probes.podman.available {
-                Some("podman")
-            } else if probes.docker.available {
-                Some("docker")
-            } else {
-                None
-            };
-            println!(
-                "  Sandbox Tier 2       [{}]{}",
-                if runtime.is_some() {
-                    "READY"
-                } else {
-                    "MISSING"
-                },
-                runtime.map(|r| format!(" ({r})")).unwrap_or_default()
-            );
-            let dist = std::env::var("OPENSUI_WEB_DIST")
-                .ok()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("./apps/web-ui/dist"));
-            println!(
-                "  Web UI PWA dist      [{}] {}",
-                if dist.join("index.html").is_file() {
-                    "READY"
-                } else {
-                    "NOT BUILT"
-                },
-                dist.display()
-            );
-        }
-        Commands::Serve { bind, allow_remote } => {
-            if !bind.ip().is_loopback() && !allow_remote {
-                anyhow::bail!(
-                    "refusing non-loopback bind {bind}; pass --allow-remote only if you understand the exposure risk"
-                );
             }
-            if !bind.ip().is_loopback() {
-                eprintln!(
-                    "SECURITY WARNING: exposing OpenSUI on {bind}; all API/WS access still requires the daemon bearer token"
-                );
+            AgentAction::Create {
+                name,
+                role,
+                provider,
+                model,
+                workspace,
+            } => {
+                cmd_agent_create(&data_dir, name, role, provider, model, workspace).await?;
             }
-            let mcp_url = format!("http://{bind}/mcp");
-            let engine = build_engine(&data_dir, Some(mcp_url)).await?;
-            engine.start_background_workers();
-            println!(
-                "Daemon authentication enabled; token file: {}",
-                data_dir.join("daemon.token").display()
-            );
-            opensui_server::serve(bind, engine).await?;
-        }
-        Commands::Agent { action } => {
-            let db = Database::connect_file(&db_path).await?;
+        },
+        Commands::Thread { action } => {
+            let client = daemon_client(&data_dir)?;
             match action {
-                AgentAction::List => {
-                    let agents = db.list_agents().await?;
-                    if agents.is_empty() {
-                        println!(
-                            "No droplets yet. Create one with `opensui agent create --name Mizu`."
-                        );
-                    } else {
-                        for a in agents {
-                            println!(
-                                "{}  {:<14} [{:<20}]  {}/{}",
-                                a.id,
-                                a.name,
-                                a.status.as_str(),
-                                a.primary_provider,
-                                a.primary_model
-                            );
-                        }
-                    }
+                ThreadAction::List => {
+                    let value = client.get("/api/threads").await?;
+                    print_threads_json(&value);
                 }
-                AgentAction::Create {
-                    name,
-                    role,
-                    provider,
-                    model,
-                    workspace,
-                } => {
-                    let ws = workspace
-                        .unwrap_or_else(|| data_dir.join("agents").join(name.to_lowercase()));
-                    tokio::fs::create_dir_all(&ws).await?;
-                    let agent = db
-                        .create_agent(CreateAgentRequest {
-                            name,
-                            role_title: role,
-                            execution_role: ExecutionRole::Orchestrator,
-                            workspace_path: ws.to_string_lossy().to_string(),
-                            standing_instructions: String::new(),
-                            droplet_config: SuiDropletConfig::default(),
-                            primary_provider: provider,
-                            primary_model: model,
-                            reasoning_effort: "high".into(),
-                            backup_models: vec![],
-                            delegation_policy: DelegationPolicy::default(),
-                            access_policy: AccessPolicy::AskFirst,
-                            busy_message_mode: BusyMessageMode::Queue,
-                            handoff_token_cap: 16_000,
-                            auto_compact_threshold_pct: 75,
-                        })
-                        .await?;
+                ThreadAction::Create { agent, title, repo } => {
+                    let body = json!({
+                        "agent_id": agent,
+                        "title": title,
+                        "repo_path": repo.map(|p| p.to_string_lossy().to_string()),
+                    });
+                    let thread = client.post("/api/threads", &body).await?;
                     println!(
-                        "Summoned droplet {} ({}) using {}/{}",
-                        agent.name, agent.id, agent.primary_provider, agent.primary_model
+                        "Created thread {} — {} [{}]",
+                        str_field(&thread, "id", "unknown"),
+                        str_field(&thread, "title", "untitled"),
+                        str_field(&thread, "work_state", "idle")
                     );
                 }
             }
         }
-        Commands::Mission { action } => {
-            let engine = build_engine(&data_dir, None).await?;
-            match action {
-                MissionAction::List => {
-                    let missions = engine.list_mission_summaries().await?;
-                    if missions.is_empty() {
-                        println!("No missions yet. Create one with `opensui mission create --title ...`.");
-                    } else {
-                        for m in missions {
-                            println!(
-                                "{}  {:<28} {:<22} {:<10} {:>3}%  active={} done={} blocked={}",
-                                m.id,
-                                m.title,
-                                m.mode,
-                                m.status,
-                                m.progress_pct,
-                                m.active_items,
-                                m.completed_items,
-                                m.blocked_items
-                            );
-                        }
-                    }
-                }
-                MissionAction::Create {
-                    title,
-                    mode,
-                    repo_path,
-                    goal,
-                } => {
-                    let repo = repo_path.map(|p| p.to_string_lossy().to_string());
-                    let mission = engine
-                        .create_mission(&title, &mode, repo.as_deref(), goal.as_deref())
-                        .await?;
-                    println!(
-                        "Created mission {} [{}] progress={}%",
-                        mission.id, mission.status, mission.progress_pct
-                    );
-                }
-            }
+        Commands::Chat {
+            thread_id,
+            message,
+            mode,
+            fresh,
+        } => {
+            let client = daemon_client(&data_dir)?;
+            let path = format!("/api/threads/{}/messages", encode_uri_component(&thread_id));
+            let reply = client
+                .post(
+                    &path,
+                    &json!({
+                        "content": message,
+                        "mode": mode.as_str(),
+                        "fresh_context": fresh || matches!(mode, ChatMode::Restart),
+                    }),
+                )
+                .await?;
+            print_chat_reply(&reply);
         }
+        Commands::Mission { action } => cmd_mission(&data_dir, action).await?,
         Commands::Quota { action } => {
-            let engine = build_engine(&data_dir, None).await?;
+            let client = daemon_client(&data_dir)?;
             match action {
                 QuotaAction::Status => {
-                    let status = engine.quota_limits().await?;
-                    let providers = status
-                        .get("providers")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    println!(
-                        "OpenSUI Quota — global interactive human reserve {}%",
-                        status
-                            .get("global_human_reserve_pct")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(20.0)
-                    );
-                    if providers.is_empty() {
-                        println!("  No provider quota telemetry yet.");
-                    }
-                    for p in providers {
-                        println!(
-                            "  {:<14} {:<10} used={:>5.1}% remaining={:>5.1}% reserve={:>4.1}% burn={:>5.2}%/h model={}",
-                            p.get("provider_id").and_then(|v| v.as_str()).unwrap_or("unknown"),
-                            p.get("status").and_then(|v| v.as_str()).unwrap_or("unknown"),
-                            p.get("used_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                            p.get("remaining_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                            p.get("human_reserve_pct").and_then(|v| v.as_f64()).unwrap_or(20.0),
-                            p.get("burn_rate_pct_per_hour").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                            p.get("active_model").and_then(|v| v.as_str()).unwrap_or("unknown"),
-                        );
-                    }
+                    let value = client.get("/api/quota/limits").await?;
+                    print_quota_status(&value);
+                }
+                QuotaAction::Probe => {
+                    let value = client.post_empty("/api/quota/probe").await?;
+                    print_quota_probe(&value);
                 }
             }
         }
-        Commands::Pair { action } => {
-            let engine = build_engine(&data_dir, None).await?;
-            match action {
-                PairAction::Start {
-                    device_name,
-                    relay_url,
-                } => {
-                    let pair = engine
-                        .start_connect_pairing(device_name.as_deref(), relay_url.as_deref())
-                        .await?;
-                    println!("OpenSUI Connect Pairing — scan or transfer this one-time offer immediately");
-                    println!("  Session ID:      {}", pair.session_id);
-                    println!("  QR URI:          {}", pair.qr_uri);
-                    println!("  Pairing code:    {}", pair.short_code);
-                    println!("  SAS fingerprint: {}", pair.sas_fingerprint);
-                    println!("  Expires:         {}", pair.expires_at.to_rfc3339());
-                    println!("Security note: the pairing code is a one-time secret. SQLite stores only hashes/metadata, never the raw PSK.");
-                }
+        Commands::Index { action } => cmd_index(&data_dir, action).await?,
+        Commands::Wiki { action } => cmd_wiki(&data_dir, action).await?,
+        Commands::Pr { action } => cmd_pr(&data_dir, action).await?,
+        Commands::Pair { action } => match action {
+            PairAction::Start {
+                device_name,
+                relay_url,
+            } => {
+                let client = daemon_client(&data_dir)?;
+                let pair = client
+                    .post(
+                        "/api/connect/pair",
+                        &json!({
+                            "device_name": device_name,
+                            "relay_url": relay_url,
+                        }),
+                    )
+                    .await?;
+                println!("{}", render_pairing_offer(&pair));
             }
-        }
+        },
+        Commands::Connect { action } => cmd_connect(&data_dir, action).await?,
         Commands::Relay { bind } => {
             println!("Starting zero-knowledge OpenSUI relay on {bind}");
             run_relay_server(RelayServerConfig {
@@ -464,10 +466,10 @@ async fn main() -> Result<()> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let body: serde_json::Value = match serde_json::from_str(&line) {
+                let body: Value = match serde_json::from_str(&line) {
                     Ok(v) => v,
                     Err(err) => {
-                        let err_body = serde_json::json!({
+                        let err_body = json!({
                             "jsonrpc":"2.0",
                             "id":null,
                             "error":{"code":-32700,"message":format!("parse error: {err}")}
@@ -486,7 +488,8 @@ async fn main() -> Result<()> {
                     .await?
                     .text()
                     .await?;
-                stdout.write_all(resp.as_bytes()).await?;
+                let safe = redact_secret_text(&resp, &[token.as_str()]);
+                stdout.write_all(safe.as_bytes()).await?;
                 stdout.write_all(b"\n").await?;
                 stdout.flush().await?;
             }
@@ -494,4 +497,956 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn daemon_client(data_dir: &Path) -> Result<DaemonClient> {
+    Ok(DaemonClient::from_env(data_dir)?)
+}
+
+async fn cmd_init(data_dir: &Path, build_ui: bool) -> Result<()> {
+    if build_ui {
+        println!("Building OpenSUI web UI with pnpm...");
+    }
+    let report = initialize_data_dir(data_dir, build_ui).await?;
+    println!("OpenSUI (水) init complete");
+    println!("  Data Dir:            {}", report.data_dir.display());
+    println!(
+        "  SQLite WAL:          [READY] {} ({} migrations)",
+        report.db_path.display(),
+        report.migration_count
+    );
+    println!(
+        "  Daemon token file:   [READY] {}{}",
+        report.token_path.display(),
+        if report.token_repaired {
+            " (created/repaired)"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "  Web UI PWA dist:     [{}] {}",
+        if report.web_ui_ready {
+            "READY"
+        } else {
+            "NOT BUILT"
+        },
+        report.web_ui_dist.display()
+    );
+    if !report.web_ui_ready {
+        println!(
+            "  Build web UI:        pnpm --dir apps/web-ui install && pnpm --dir apps/web-ui build"
+        );
+    }
+    print_environment_readiness().await;
+    println!();
+    println!("Next steps — copy and paste:");
+    println!("  cargo install --path crates/opensui-cli");
+    println!("  opensui serve --bind 127.0.0.1:4310");
+    println!("  pnpm --dir apps/desktop install && pnpm --dir apps/desktop dev");
+    println!("  opensui pair start --device-name \"My Phone\"");
+    println!();
+    println!("Headless mode: skip the desktop command and open http://127.0.0.1:4310/ after `opensui serve` starts.");
+    Ok(())
+}
+
+async fn print_environment_readiness() {
+    println!(
+        "  Git CLI:             [{}]",
+        if git_available() { "READY" } else { "MISSING" }
+    );
+    let probes = opensui_sandbox::probe_host_capabilities().await;
+    println!("  Sandbox Tier 0:      [READY] trusted local process");
+    println!(
+        "  Sandbox Tier 1:      [{}] Linux bubblewrap",
+        if probes.bwrap.available {
+            "READY"
+        } else {
+            "MISSING"
+        }
+    );
+    let runtime = if probes.podman.available {
+        Some("podman")
+    } else if probes.docker.available {
+        Some("docker")
+    } else {
+        None
+    };
+    println!(
+        "  Sandbox Tier 2:      [{}]{}",
+        if runtime.is_some() {
+            "READY"
+        } else {
+            "MISSING"
+        },
+        runtime.map(|r| format!(" ({r})")).unwrap_or_default()
+    );
+    for (name, available) in ai_cli_probes() {
+        println!(
+            "  AI CLI {:<11}: [{}]",
+            name,
+            if available { "READY" } else { "MISSING" }
+        );
+    }
+}
+
+async fn cmd_doctor(data_dir: &Path) -> Result<()> {
+    println!("OpenSUI (水) Doctor — Environment Readiness");
+    println!("───────────────────────────────────────────");
+    let data_ready = data_dir.is_dir();
+    println!(
+        "  Data Dir:            [{}] {}",
+        if data_ready { "READY" } else { "MISSING" },
+        data_dir.display()
+    );
+    let token_path = data_dir.join("daemon.token");
+    println!(
+        "  Daemon token file:   [{}] {}",
+        if token_path.is_file() {
+            "READY"
+        } else {
+            "MISSING"
+        },
+        token_path.display()
+    );
+
+    let base_url = std::env::var("OPENSUI_DAEMON_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_DAEMON_URL.to_string());
+    match probe_health(&base_url).await {
+        Ok(health) if str_field(&health, "status", "") == "ok" => {
+            println!(
+                "  Daemon Reachability: [RUNNING] {} v{}",
+                base_url,
+                str_field(&health, "version", "unknown")
+            );
+        }
+        Ok(_) => {
+            println!("  Daemon Reachability: [STOPPED] unexpected health response at {base_url}")
+        }
+        Err(err) => println!(
+            "  Daemon Reachability: [STOPPED] {}",
+            inline_text(&err.to_string(), 120)
+        ),
+    }
+
+    let db_path = data_dir.join("state.sqlite");
+    match inspect_migration_count(&db_path).await {
+        Ok(Some(count)) => println!(
+            "  SQLite migrations:   [READY] {} applied ({})",
+            count,
+            db_path.display()
+        ),
+        Ok(None) => println!("  SQLite migrations:   [NOT INITIALIZED] run `opensui init`"),
+        Err(err) => println!(
+            "  SQLite migrations:   [ERROR] {}",
+            inline_text(&err.to_string(), 120)
+        ),
+    }
+
+    print_environment_readiness().await;
+    let dist = web_dist_dir();
+    println!(
+        "  Web UI PWA dist:     [{}] {}",
+        if dist.join("index.html").is_file() {
+            "READY"
+        } else {
+            "NOT BUILT"
+        },
+        dist.display()
+    );
+    if !dist.join("index.html").is_file() {
+        println!(
+            "  Web UI build:        pnpm --dir apps/web-ui install && pnpm --dir apps/web-ui build"
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_serve(
+    data_dir: &Path,
+    bind: SocketAddr,
+    allow_remote: bool,
+    relay_url: Option<String>,
+) -> Result<()> {
+    if !bind.ip().is_loopback() && !allow_remote {
+        anyhow::bail!(
+            "refusing non-loopback bind {bind}; pass --allow-remote only if you understand the exposure risk"
+        );
+    }
+    if !bind.ip().is_loopback() {
+        eprintln!(
+            "SECURITY WARNING: exposing OpenSUI on {bind}; all API/WS access still requires the daemon bearer token"
+        );
+    }
+    if let Some(relay) = relay_url {
+        let parsed = reqwest::Url::parse(&relay)
+            .map_err(|_| anyhow::anyhow!("--relay-url must be a valid ws:// or wss:// URL"))?;
+        if !matches!(parsed.scheme(), "ws" | "wss") {
+            anyhow::bail!("--relay-url must use ws:// or wss://");
+        }
+        std::env::set_var("OPENSUI_RELAY_URL", &relay);
+        println!("Relay client: OPENSUI_RELAY_URL is configured for this daemon process");
+    }
+
+    let dist = web_dist_dir();
+    if dist.join("index.html").is_file() {
+        println!("Web UI PWA: serving {} at http://{bind}/", dist.display());
+    } else {
+        println!("Web UI PWA: dist not found; daemon will serve API/WebSocket only");
+        println!("Build it with: pnpm --dir apps/web-ui install && pnpm --dir apps/web-ui build");
+    }
+
+    let mcp_url = format!("http://{bind}/mcp");
+    let engine = build_engine(data_dir, Some(mcp_url)).await?;
+    engine.start_background_workers();
+    println!(
+        "Daemon authentication enabled; token file: {}",
+        data_dir.join("daemon.token").display()
+    );
+    opensui_server::serve(bind, engine).await?;
+    Ok(())
+}
+
+async fn cmd_status(client: &DaemonClient) -> Result<()> {
+    let (health, agents, missions, attention, sandbox, quota) = tokio::try_join!(
+        client.get("/health"),
+        client.get("/api/agents"),
+        client.get("/api/missions"),
+        client.get("/api/attention"),
+        client.get("/api/sandbox/capabilities"),
+        client.get("/api/quota/limits"),
+    )?;
+
+    let agent_items = agents.as_array().cloned().unwrap_or_default();
+    let active_agents = agent_items
+        .iter()
+        .filter(|agent| {
+            !matches!(
+                str_field(agent, "status", "IDLE"),
+                "IDLE" | "PAUSED" | "idle" | "paused"
+            )
+        })
+        .count();
+    let mission_items = missions.as_array().cloned().unwrap_or_default();
+    let active_missions = mission_items
+        .iter()
+        .filter(|mission| str_field(mission, "status", "").eq_ignore_ascii_case("active"))
+        .count();
+    let attention_count = attention.as_array().map(|items| items.len()).unwrap_or(0);
+
+    println!("OpenSUI (水) — Live Daemon Dashboard");
+    println!("────────────────────────────────────");
+    println!(
+        "  Daemon      RUNNING  v{}  {}",
+        str_field(&health, "version", "unknown"),
+        client.base_url()
+    );
+    println!(
+        "  Agents      {} total · {} active",
+        agent_items.len(),
+        active_agents
+    );
+    println!(
+        "  Missions    {} total · {} active",
+        mission_items.len(),
+        active_missions
+    );
+    println!(
+        "  Needs You   {} open attention item{}",
+        attention_count,
+        if attention_count == 1 { "" } else { "s" }
+    );
+    println!(
+        "  Sandbox     active={} · tier1={} · tier2={}",
+        str_field(&sandbox, "active_tier", "unknown"),
+        if bool_field(&sandbox, "bwrap_available").unwrap_or(false) {
+            "ready"
+        } else {
+            "missing"
+        },
+        sandbox
+            .get("container_runtime")
+            .and_then(Value::as_str)
+            .unwrap_or("missing")
+    );
+    println!(
+        "  Quota       {:.0}% interactive human reserve",
+        f64_field(&quota, "global_human_reserve_pct").unwrap_or(20.0)
+    );
+    let providers = array_field(&quota, "providers");
+    if providers.is_empty() {
+        println!("  Providers   no quota telemetry yet — run `opensui quota probe`");
+    } else {
+        println!("  Providers");
+        for provider in providers {
+            println!(
+                "    {:<13} {:<10} used {:>5.1}% · left {:>5.1}% · reset {}",
+                str_field(provider, "provider_id", "unknown"),
+                str_field(provider, "status", "unknown"),
+                f64_field(provider, "used_pct").unwrap_or(0.0),
+                f64_field(provider, "remaining_pct").unwrap_or(0.0),
+                str_field(provider, "reset_at", "unknown")
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_agent_list_offline(db_path: &Path) -> Result<()> {
+    if !db_path.exists() {
+        println!("No local SQLite database yet. Run `opensui init`, or omit --offline to query the live daemon.");
+        return Ok(());
+    }
+    let db = Database::connect_file(db_path).await?;
+    let agents = db.list_agents().await?;
+    if agents.is_empty() {
+        println!("No droplets yet. Create one with `opensui agent create --name Mizu`.");
+    } else {
+        println!("Offline SQLite inspection (daemon not queried):");
+        for agent in agents {
+            println!(
+                "{}  {:<18} [{:<20}]  {}/{}",
+                agent.id,
+                inline_text(&agent.name, 18),
+                agent.status.as_str(),
+                agent.primary_provider,
+                agent.primary_model
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_agent_create(
+    data_dir: &Path,
+    name: String,
+    role: String,
+    provider: String,
+    model: String,
+    workspace: Option<PathBuf>,
+) -> Result<()> {
+    let ws = workspace.unwrap_or_else(|| data_dir.join("agents").join(name.to_lowercase()));
+    tokio::fs::create_dir_all(&ws).await?;
+    let request = CreateAgentRequest {
+        name,
+        role_title: role,
+        execution_role: ExecutionRole::Orchestrator,
+        workspace_path: ws.to_string_lossy().to_string(),
+        standing_instructions: String::new(),
+        droplet_config: SuiDropletConfig::default(),
+        primary_provider: provider,
+        primary_model: model,
+        reasoning_effort: "high".into(),
+        backup_models: vec![],
+        delegation_policy: DelegationPolicy::default(),
+        access_policy: AccessPolicy::AskFirst,
+        busy_message_mode: BusyMessageMode::Queue,
+        handoff_token_cap: 16_000,
+        auto_compact_threshold_pct: 75,
+    };
+    let agent = daemon_client(data_dir)?
+        .post("/api/agents", &serde_json::to_value(request)?)
+        .await?;
+    println!(
+        "Summoned droplet {} ({}) using {}/{}",
+        str_field(&agent, "name", "unknown"),
+        str_field(&agent, "id", "unknown"),
+        str_field(&agent, "primary_provider", "unknown"),
+        str_field(&agent, "primary_model", "unknown")
+    );
+    Ok(())
+}
+
+fn print_agents_json(value: &Value) {
+    let agents = value.as_array().cloned().unwrap_or_default();
+    if agents.is_empty() {
+        println!("No droplets yet. Create one with `opensui agent create --name Mizu`.");
+        return;
+    }
+    for agent in agents {
+        println!(
+            "{}  {:<18} [{:<20}]  {}/{}",
+            str_field(&agent, "id", "unknown"),
+            inline_text(str_field(&agent, "name", "unknown"), 18),
+            str_field(&agent, "status", "UNKNOWN"),
+            str_field(&agent, "primary_provider", "unknown"),
+            str_field(&agent, "primary_model", "unknown")
+        );
+    }
+}
+
+fn print_threads_json(value: &Value) {
+    let threads = value.as_array().cloned().unwrap_or_default();
+    if threads.is_empty() {
+        println!(
+            "No threads yet. Create one with `opensui thread create --agent <id> --title <title>`."
+        );
+        return;
+    }
+    for thread in threads {
+        println!(
+            "{}  {:<28} [{:<20}]  agent={}  {}/{}",
+            str_field(&thread, "id", "unknown"),
+            inline_text(str_field(&thread, "title", "untitled"), 28),
+            str_field(&thread, "work_state", "unknown"),
+            inline_text(str_field(&thread, "agent_id", "unknown"), 12),
+            str_field(&thread, "provider", "unknown"),
+            str_field(&thread, "model", "unknown")
+        );
+    }
+}
+
+fn print_chat_reply(reply: &Value) {
+    if bool_field(reply, "queued").unwrap_or(false) {
+        println!(
+            "Queued message (mailbox {}) — the daemon will start it when the thread is ready.",
+            str_field(reply, "mailbox_id", "unknown")
+        );
+        return;
+    }
+    let content = str_field(reply, "content", "");
+    if content.is_empty() {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(reply).unwrap_or_default()
+        );
+    } else {
+        println!("{content}");
+    }
+}
+
+async fn cmd_mission(data_dir: &Path, action: MissionAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        MissionAction::List => {
+            let missions = client.get("/api/missions").await?;
+            print_mission_list(&missions);
+        }
+        MissionAction::Create {
+            title,
+            mode,
+            repo_path,
+            goal,
+        } => {
+            let mission = client
+                .post(
+                    "/api/missions",
+                    &json!({
+                        "title": title,
+                        "mode": mode,
+                        "repo_path": repo_path.map(|p| p.to_string_lossy().to_string()),
+                        "goal": goal,
+                    }),
+                )
+                .await?;
+            print_mission_summary(&mission, "Created mission");
+        }
+        MissionAction::Pause { id } => {
+            let path = format!("/api/missions/{}/pause", encode_uri_component(&id));
+            print_mission_summary(&client.post_empty(&path).await?, "Paused mission");
+        }
+        MissionAction::Resume { id } => {
+            let path = format!("/api/missions/{}/resume", encode_uri_component(&id));
+            print_mission_summary(&client.post_empty(&path).await?, "Resumed mission");
+        }
+        MissionAction::Dag { id } => {
+            let encoded = encode_uri_component(&id);
+            let dag_path = format!("/api/missions/{encoded}/dag");
+            let value = match client.get(&dag_path).await {
+                Ok(value) => value,
+                Err(err) if err.is_not_found() => {
+                    client.get(&format!("/api/missions/{encoded}")).await?
+                }
+                Err(err) => return Err(err.into()),
+            };
+            print_mission_dag(&value);
+        }
+    }
+    Ok(())
+}
+
+fn print_mission_list(value: &Value) {
+    let missions = value.as_array().cloned().unwrap_or_default();
+    if missions.is_empty() {
+        println!("No missions yet. Create one with `opensui mission create --title ...`.");
+        return;
+    }
+    for mission in missions {
+        println!(
+            "{}  {:<28} {:<20} {:<10} {:>3}%  active={} done={} blocked={}",
+            str_field(&mission, "id", "unknown"),
+            inline_text(str_field(&mission, "title", "untitled"), 28),
+            str_field(&mission, "mode", "unknown"),
+            str_field(&mission, "status", "unknown"),
+            u64_field(&mission, "progress_pct").unwrap_or(0),
+            u64_field(&mission, "active_items").unwrap_or(0),
+            u64_field(&mission, "completed_items").unwrap_or(0),
+            u64_field(&mission, "blocked_items").unwrap_or(0)
+        );
+    }
+}
+
+fn print_mission_summary(mission: &Value, verb: &str) {
+    println!(
+        "{} {} [{}] progress={}% active={} done={} blocked={}",
+        verb,
+        str_field(mission, "id", "unknown"),
+        str_field(mission, "status", "unknown"),
+        u64_field(mission, "progress_pct").unwrap_or(0),
+        u64_field(mission, "active_items").unwrap_or(0),
+        u64_field(mission, "completed_items").unwrap_or(0),
+        u64_field(mission, "blocked_items").unwrap_or(0)
+    );
+}
+
+fn print_mission_dag(value: &Value) {
+    let mission = value.get("mission").unwrap_or(value);
+    if mission.get("id").is_some() {
+        print_mission_summary(mission, "Mission");
+    }
+    let items = value
+        .get("items")
+        .or_else(|| value.get("nodes"))
+        .or_else(|| value.get("dag").and_then(|dag| dag.get("nodes")))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if items.is_empty() {
+        println!("No mission DAG items are exposed by this daemon yet.");
+        return;
+    }
+    println!(
+        "Mission DAG ({} item{}):",
+        items.len(),
+        if items.len() == 1 { "" } else { "s" }
+    );
+    for item in items {
+        let depends = item
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "  {:<18} [{:<18}] layer={:<2} deps={}  {}",
+            inline_text(
+                str_field(&item, "item_key", str_field(&item, "id", "item")),
+                18
+            ),
+            str_field(&item, "status", "unknown"),
+            u64_field(&item, "layer_rank").unwrap_or(0),
+            depends,
+            inline_text(str_field(&item, "title", "untitled"), 64)
+        );
+    }
+}
+
+fn print_quota_status(value: &Value) {
+    println!(
+        "OpenSUI Quota — global interactive human reserve {:.0}%",
+        f64_field(value, "global_human_reserve_pct").unwrap_or(20.0)
+    );
+    let providers = array_field(value, "providers");
+    if providers.is_empty() {
+        println!("  No provider quota telemetry yet. Run `opensui quota probe` after providers are configured.");
+        return;
+    }
+    for provider in providers {
+        println!(
+            "  {:<14} {:<10} used={:>5.1}% remaining={:>5.1}% reserve={:>4.1}% burn={:>5.2}%/h model={}",
+            str_field(provider, "provider_id", "unknown"),
+            str_field(provider, "status", "unknown"),
+            f64_field(provider, "used_pct").unwrap_or(0.0),
+            f64_field(provider, "remaining_pct").unwrap_or(0.0),
+            f64_field(provider, "human_reserve_pct").unwrap_or(20.0),
+            f64_field(provider, "burn_rate_pct_per_hour").unwrap_or(0.0),
+            str_field(provider, "active_model", "unknown")
+        );
+    }
+}
+
+fn print_quota_probe(value: &Value) {
+    let outcomes = value
+        .get("outcomes")
+        .or_else(|| value.get("accounts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| value.as_array().cloned())
+        .unwrap_or_default();
+    if outcomes.is_empty() {
+        println!("Quota probe completed; the daemon did not report per-account outcomes.");
+        return;
+    }
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    println!("Quota probe results:");
+    for outcome in outcomes {
+        let error = outcome.get("error").and_then(Value::as_str).or_else(|| {
+            outcome
+                .get("output")
+                .and_then(|o| o.get("snapshot"))
+                .and_then(|s| s.get("unavailable"))
+                .and_then(|u| u.get("message"))
+                .and_then(Value::as_str)
+        });
+        if error.is_some() {
+            failed += 1;
+        } else {
+            ok += 1;
+        }
+        let account = outcome.get("account").unwrap_or(&outcome);
+        println!(
+            "  {:<14} {:<24} {}",
+            str_field(
+                account,
+                "provider",
+                str_field(&outcome, "provider_id", "unknown")
+            ),
+            inline_text(
+                str_field(account, "id", str_field(&outcome, "account_id", "account")),
+                24
+            ),
+            error.unwrap_or("OK")
+        );
+    }
+    println!("  summary: {ok} succeeded · {failed} unavailable/failed");
+}
+
+async fn cmd_index(data_dir: &Path, action: IndexAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        IndexAction::Scan { repo_path } => {
+            let value = client
+                .post(
+                    "/api/index/scan",
+                    &json!({ "repo_path": repo_path.to_string_lossy().to_string() }),
+                )
+                .await?;
+            print_index_scan(&value);
+        }
+        IndexAction::Pack {
+            repo_path,
+            query,
+            budget,
+        } => {
+            let value = client
+                .post(
+                    "/api/index/context-pack",
+                    &json!({
+                        "repo_path": repo_path.to_string_lossy().to_string(),
+                        "query": query,
+                        "token_budget": budget,
+                    }),
+                )
+                .await?;
+            print_context_pack(&value);
+        }
+    }
+    Ok(())
+}
+
+fn print_index_scan(value: &Value) {
+    println!(
+        "Repository index {} · files={} symbols={} edges={} chunks={} recipes={} cache_hit={}",
+        str_field(value, "repo_index_id", "unknown"),
+        u64_field(value, "file_count").unwrap_or(0),
+        u64_field(value, "symbol_count").unwrap_or(0),
+        u64_field(value, "edge_count").unwrap_or(0),
+        u64_field(value, "chunk_count").unwrap_or(0),
+        u64_field(value, "recipe_count").unwrap_or(0),
+        bool_field(value, "cache_hit").unwrap_or(false)
+    );
+    println!(
+        "  head={} indexing_version={}",
+        inline_text(str_field(value, "head_sha", "unknown"), 16),
+        u64_field(value, "indexing_version").unwrap_or(0)
+    );
+    let errors = array_field(value, "errors");
+    if !errors.is_empty() {
+        println!("  warnings/errors:");
+        for error in errors.iter().take(5) {
+            println!(
+                "    - {}",
+                inline_text(error.as_str().unwrap_or("unknown"), 100)
+            );
+        }
+    }
+}
+
+fn print_context_pack(value: &Value) {
+    println!(
+        "Context pack built · {} estimated tokens · {} citations",
+        u64_field(value, "total_tokens").unwrap_or(0),
+        array_field(value, "citations").len()
+    );
+    for citation in array_field(value, "citations").into_iter().take(10) {
+        println!(
+            "  {:<56} {} ({:.2})",
+            inline_text(str_field(citation, "path", "unknown"), 56),
+            str_field(citation, "symbol", ""),
+            f64_field(citation, "score").unwrap_or(0.0)
+        );
+    }
+    let markdown = str_field(value, "summary_markdown", "");
+    if !markdown.trim().is_empty() {
+        println!();
+        println!("{markdown}");
+    }
+}
+
+async fn cmd_wiki(data_dir: &Path, action: WikiAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        WikiAction::List { repo_path } => {
+            let encoded = encode_uri_component(&repo_path.to_string_lossy());
+            let primary = format!("/api/index/wiki?repo_path={encoded}");
+            let value = match client.get(&primary).await {
+                Ok(value) => value,
+                Err(err) if err.is_not_found() => {
+                    client
+                        .get(&format!("/api/wiki?repo_path={encoded}"))
+                        .await?
+                }
+                Err(err) => return Err(err.into()),
+            };
+            print_wiki_list(&value);
+        }
+        WikiAction::Refresh { repo_path } => {
+            let body = json!({ "repo_path": repo_path.to_string_lossy().to_string() });
+            let value = match client.post("/api/index/wiki/refresh", &body).await {
+                Ok(value) => value,
+                Err(err) if err.is_not_found() => client.post("/api/wiki/refresh", &body).await?,
+                Err(err) => return Err(err.into()),
+            };
+            print_wiki_refresh(&value);
+        }
+    }
+    Ok(())
+}
+
+fn wiki_pages_array(value: &Value) -> Vec<Value> {
+    value
+        .get("pages")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| value.as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn print_wiki_list(value: &Value) {
+    let pages = wiki_pages_array(value);
+    if pages.is_empty() {
+        println!("No wiki pages yet. Run `opensui wiki refresh <repo_path>` after indexing the repository.");
+        return;
+    }
+    for page in pages {
+        println!(
+            "{:<32} [{:<6}] {:<44} head={}",
+            str_field(&page, "page_key", "unknown"),
+            if bool_field(&page, "stale").unwrap_or(false) {
+                "stale"
+            } else {
+                "fresh"
+            },
+            inline_text(str_field(&page, "title", "untitled"), 44),
+            inline_text(str_field(&page, "source_head_sha", "unknown"), 12)
+        );
+    }
+}
+
+fn print_wiki_refresh(value: &Value) {
+    println!(
+        "Wiki refresh complete · {} page{} generated/refreshed",
+        u64_field(value, "page_count").unwrap_or_else(|| wiki_pages_array(value).len() as u64),
+        if u64_field(value, "page_count").unwrap_or(1) == 1 {
+            ""
+        } else {
+            "s"
+        }
+    );
+    for page in wiki_pages_array(value).iter().take(12) {
+        println!(
+            "  {:<32} {} sources",
+            str_field(page, "page_key", "unknown"),
+            u64_field(page, "source_count").unwrap_or(0)
+        );
+    }
+}
+
+async fn cmd_pr(data_dir: &Path, action: PrAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        PrAction::List => {
+            let prs = client.get("/api/forge/prs").await?;
+            print_pr_list(&prs);
+        }
+        PrAction::Guide { id } => {
+            let guide = client
+                .get(&format!(
+                    "/api/forge/prs/{}/guide",
+                    encode_uri_component(&id)
+                ))
+                .await?;
+            print_pr_guide(&guide);
+        }
+        PrAction::Review {
+            id,
+            decision,
+            comment,
+        } => {
+            let value = client
+                .post(
+                    &format!("/api/forge/prs/{}/review", encode_uri_component(&id)),
+                    &json!({ "decision": decision.as_str(), "comment": comment }),
+                )
+                .await?;
+            println!(
+                "Review recorded for {}: {} [{}]",
+                str_field(&value, "pr_id", &id),
+                str_field(&value, "decision", decision.as_str()),
+                str_field(&value, "status", "recorded")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_pr_list(value: &Value) {
+    let prs = value.as_array().cloned().unwrap_or_default();
+    if prs.is_empty() {
+        println!("No pull requests are tracked by this daemon yet.");
+        return;
+    }
+    for pr in prs {
+        println!(
+            "{}  #{:<5} {:<24} {:<22} {:<10} checks={:<8} risk={} review~{}s",
+            str_field(&pr, "id", "unknown"),
+            u64_field(&pr, "number").unwrap_or(0),
+            inline_text(str_field(&pr, "repo", "unknown"), 24),
+            inline_text(str_field(&pr, "title", "untitled"), 22),
+            str_field(&pr, "status", "unknown"),
+            str_field(&pr, "checks_state", "unknown"),
+            str_field(&pr, "risk_level", "unknown"),
+            u64_field(&pr, "estimated_review_seconds").unwrap_or(60)
+        );
+    }
+}
+
+fn print_pr_guide(value: &Value) {
+    println!(
+        "PR review guide {} · risk={} · about {}s",
+        str_field(value, "pr_id", "unknown"),
+        str_field(value, "risk_level", "unknown"),
+        u64_field(value, "estimated_review_seconds").unwrap_or(60)
+    );
+    println!(
+        "  {}",
+        str_field(value, "summary", "Review the pull request carefully.")
+    );
+    for step in array_field(value, "walkthrough_steps") {
+        println!(
+            "  {}. {} — {}",
+            u64_field(step, "order").unwrap_or(0),
+            str_field(step, "title", "Review step"),
+            inline_text(str_field(step, "explanation", ""), 96)
+        );
+        let file = str_field(step, "file_path", "");
+        if !file.is_empty() {
+            println!("     file: {file}");
+        }
+        let risk = str_field(step, "risk_note", "");
+        if !risk.is_empty() {
+            println!("     risk: {risk}");
+        }
+    }
+}
+
+async fn cmd_connect(data_dir: &Path, action: ConnectAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        ConnectAction::Devices => {
+            let devices = client.get("/api/connect/devices").await?;
+            print_connect_devices(&devices);
+        }
+        ConnectAction::Revoke { device_id } => {
+            let value = client
+                .post_empty(&format!(
+                    "/api/connect/devices/{}/revoke",
+                    encode_uri_component(&device_id)
+                ))
+                .await?;
+            println!(
+                "Revoked device {} [{}]",
+                str_field(&value, "device_id", &device_id),
+                if bool_field(&value, "revoked").unwrap_or(false) {
+                    "revoked"
+                } else {
+                    "updated"
+                }
+            );
+        }
+        ConnectAction::Complete {
+            session_id,
+            code,
+            device_name,
+            platform,
+        } => {
+            let value = client
+                .post(
+                    "/api/connect/pair/complete",
+                    &json!({
+                        "session_id": session_id,
+                        "short_code": code,
+                        "device_name": device_name,
+                        "platform": platform,
+                    }),
+                )
+                .await?;
+            let device = value.get("device").cloned().unwrap_or_else(|| json!({}));
+            println!(
+                "Paired device {} ({}) · platform={} access={}",
+                str_field(&device, "name", "unknown"),
+                str_field(&device, "device_id", str_field(&device, "id", "unknown")),
+                str_field(&device, "platform", "unknown"),
+                str_field(&device, "access_level", "unknown")
+            );
+            println!(
+                "Verified SAS fingerprint: {}",
+                str_field(&value, "sas_fingerprint", "unavailable")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_connect_devices(value: &Value) {
+    let devices = value.as_array().cloned().unwrap_or_default();
+    if devices.is_empty() {
+        println!("No paired devices yet. Run `opensui pair start --device-name \"My Phone\"`.");
+        return;
+    }
+    for device in devices {
+        println!(
+            "{}  {:<20} {:<12} {:<18} {:<8} fingerprint={} last_seen={}",
+            str_field(&device, "device_id", "unknown"),
+            inline_text(str_field(&device, "name", "unknown"), 20),
+            str_field(&device, "platform", "unknown"),
+            str_field(&device, "access_level", "unknown"),
+            if bool_field(&device, "revoked").unwrap_or(false) {
+                "revoked"
+            } else {
+                "active"
+            },
+            inline_text(str_field(&device, "fingerprint", "unknown"), 20),
+            str_field(&device, "last_seen_at", "never")
+        );
+    }
 }

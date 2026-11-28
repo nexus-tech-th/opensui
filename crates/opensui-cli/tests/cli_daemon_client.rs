@@ -1,0 +1,352 @@
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use axum::body::{to_bytes, Body};
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::{Json, Router};
+use opensui_cli::bootstrap::initialize_data_dir;
+use opensui_cli::client::DaemonClient;
+use serde_json::json;
+use tokio::process::Command;
+use tokio::task::JoinHandle;
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: String,
+}
+
+#[derive(Clone)]
+struct MockState {
+    token: &'static str,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+}
+
+struct MockDaemon {
+    url: String,
+    state: MockState,
+    join: JoinHandle<()>,
+}
+
+impl MockDaemon {
+    async fn spawn() -> Self {
+        let state = MockState {
+            token: TOKEN,
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .fallback(any(mock_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind mock daemon");
+        let addr = listener.local_addr().expect("mock daemon addr");
+        let join = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve mock daemon");
+        });
+        Self {
+            url: format!("http://{addr}"),
+            state,
+            join,
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.state.requests.lock().expect("requests lock").clone()
+    }
+}
+
+impl Drop for MockDaemon {
+    fn drop(&mut self) {
+        self.join.abort();
+    }
+}
+
+async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let authorization = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let bytes = to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    state
+        .requests
+        .lock()
+        .expect("requests lock")
+        .push(RecordedRequest {
+            method: method.clone(),
+            path: path.clone(),
+            authorization,
+            body,
+        });
+
+    let path_only = path.split('?').next().unwrap_or(path.as_str());
+    match (method.as_str(), path_only) {
+        ("GET", "/health") => json_response(
+            StatusCode::OK,
+            json!({"status":"ok","service":"opensui-server","version":"0.1.0","auth_required":true}),
+        ),
+        ("GET", "/api/agents") => json_response(
+            StatusCode::OK,
+            json!([{"id":"agent-1","name":"Mizu","status":"IDLE","primary_provider":"claude-code","primary_model":"claude-opus-5-5"}]),
+        ),
+        ("GET", "/api/missions") => json_response(
+            StatusCode::OK,
+            json!([{"id":"mis-1","title":"Ship OpenSUI","mode":"greenfield_build","status":"active","progress_pct":42,"active_items":2,"completed_items":3,"blocked_items":0,"updated_at":"2026-01-01T00:00:00Z"}]),
+        ),
+        ("GET", "/api/attention") => json_response(StatusCode::OK, json!([])),
+        ("GET", "/api/sandbox/capabilities") => json_response(
+            StatusCode::OK,
+            json!({"active_tier":"tier1","bwrap_available":true,"container_runtime":null,"tiers":[]}),
+        ),
+        ("GET", "/api/quota/limits") => json_response(
+            StatusCode::OK,
+            json!({"providers":[{"provider_id":"claude-code","status":"healthy","used_pct":41.0,"remaining_pct":59.0,"human_reserve_pct":20.0,"burn_rate_pct_per_hour":1.2,"active_model":"claude-opus-5-5","reset_at":"2026-01-01T05:00:00Z"}],"global_human_reserve_pct":20.0}),
+        ),
+        ("POST", "/api/quota/probe") => json_response(
+            StatusCode::OK,
+            json!({"outcomes":[{"account":{"id":"acct-1","provider":"claude-code"},"error":null}]}),
+        ),
+        ("POST", "/api/connect/pair") => json_response(
+            StatusCode::CREATED,
+            json!({
+                "session_id":"pair-session-1",
+                "qr_uri":"opensui://pair?session=pair-session-1&psk=pairingsecret123",
+                "short_code":"ABCD-1234-EFGH",
+                "sas_fingerprint":"pre-handshake",
+                "sas_verified":false,
+                "expires_at":"2026-01-01T00:10:00Z"
+            }),
+        ),
+        ("GET", "/api/leak") => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "failure token={} psk=pairingsecret123 {{\"secret\":\"topsecret\"}}",
+                state.token
+            ),
+        )
+            .into_response(),
+        _ => json_response(StatusCode::NOT_FOUND, json!({"error":"not_found"})),
+    }
+}
+
+fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
+    (status, Json(value)).into_response()
+}
+
+fn write_daemon_token(data_dir: &Path) {
+    std::fs::create_dir_all(data_dir).expect("create data dir");
+    std::fs::write(data_dir.join("daemon.token"), format!("{TOKEN}\n")).expect("write token");
+}
+
+async fn run_cli(data_dir: &Path, daemon_url: &str, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_opensui"))
+        .env("OPENSUI_DATA_DIR", data_dir)
+        .env("OPENSUI_DAEMON_URL", daemon_url)
+        .args(args)
+        .output()
+        .await
+        .expect("run opensui cli")
+}
+
+fn assert_success(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "CLI failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        stdout,
+        stderr
+    );
+    stdout
+}
+
+#[tokio::test]
+async fn daemon_client_injects_bearer_auth_on_every_api_request() {
+    let server = MockDaemon::spawn().await;
+    let client = DaemonClient::new(&server.url, TOKEN).expect("client");
+
+    client
+        .get("/api/missions")
+        .await
+        .expect("missions response");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/api/missions");
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn daemon_client_redacts_token_psk_and_secret_shapes_from_errors() {
+    let server = MockDaemon::spawn().await;
+    let client = DaemonClient::new(&server.url, TOKEN).expect("client");
+
+    let err = client
+        .get("/api/leak")
+        .await
+        .expect_err("leak endpoint fails");
+    let message = err.to_string();
+    assert!(
+        !message.contains(TOKEN),
+        "error leaked daemon token: {message}"
+    );
+    assert!(
+        !message.contains("pairingsecret123"),
+        "error leaked pairing secret: {message}"
+    );
+    assert!(
+        !message.contains("topsecret"),
+        "error leaked JSON secret: {message}"
+    );
+    assert!(message.contains("[redacted]"));
+}
+
+#[tokio::test]
+async fn pair_start_uses_live_daemon_and_prints_no_psk_or_qr_uri() {
+    let server = MockDaemon::spawn().await;
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_daemon_token(temp.path());
+
+    let output = run_cli(
+        temp.path(),
+        &server.url,
+        &["pair", "start", "--device-name", "Test Phone"],
+    )
+    .await;
+    let stdout = assert_success(&output);
+    assert!(stdout.contains("pair-session-1"));
+    assert!(stdout.contains("ABCD-1234-EFGH"));
+    assert!(stdout.contains("SAS reminder:"));
+    assert!(!stdout.contains("psk="), "stdout leaked psk: {stdout}");
+    assert!(
+        !stdout.contains("pairingsecret123"),
+        "stdout leaked pairing secret: {stdout}"
+    );
+    assert!(
+        !stdout.contains("opensui://pair"),
+        "stdout printed QR URI: {stdout}"
+    );
+    assert_eq!(stdout.lines().count(), 4, "pair output must stay minimal");
+
+    let requests = server.requests();
+    let pair_request = requests
+        .iter()
+        .find(|request| request.path == "/api/connect/pair")
+        .expect("pair endpoint called");
+    assert_eq!(pair_request.method, "POST");
+    assert_eq!(
+        pair_request.authorization.as_deref(),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    assert!(pair_request.body.contains("Test Phone"));
+}
+
+#[tokio::test]
+async fn status_mission_and_quota_commands_use_live_daemon_api() {
+    let server = MockDaemon::spawn().await;
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_daemon_token(temp.path());
+
+    let status = run_cli(temp.path(), &server.url, &["status"]).await;
+    let status_out = assert_success(&status);
+    assert!(status_out.contains("Live Daemon Dashboard"));
+    assert!(status_out.contains("RUNNING"));
+    assert!(status_out.contains("claude-code"));
+
+    let mission = run_cli(temp.path(), &server.url, &["mission", "list"]).await;
+    let mission_out = assert_success(&mission);
+    assert!(mission_out.contains("mis-1"));
+    assert!(mission_out.contains("Ship OpenSUI"));
+
+    let quota = run_cli(temp.path(), &server.url, &["quota", "status"]).await;
+    let quota_out = assert_success(&quota);
+    assert!(quota_out.contains("global interactive human reserve"));
+    assert!(quota_out.contains("claude-code"));
+
+    let probe = run_cli(temp.path(), &server.url, &["quota", "probe"]).await;
+    let probe_out = assert_success(&probe);
+    assert!(probe_out.contains("Quota probe results"));
+
+    let requests = server.requests();
+    for path in [
+        "/health",
+        "/api/agents",
+        "/api/missions",
+        "/api/attention",
+        "/api/sandbox/capabilities",
+        "/api/quota/limits",
+        "/api/quota/probe",
+    ] {
+        assert!(
+            requests.iter().any(|request| request.path == path),
+            "missing daemon request {path}; got {:?}",
+            requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.authorization.as_deref()
+                == Some(format!("Bearer {TOKEN}").as_str())),
+        "every operational request must carry bearer auth"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn init_creates_owner_only_data_dir_database_and_token_with_migrations() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("opensui-data");
+    let report = initialize_data_dir(&data_dir, false)
+        .await
+        .expect("initialize data dir");
+
+    assert!(report.migration_count >= 11);
+    assert!(report.db_path.is_file());
+    assert!(report.token_path.is_file());
+    assert_eq!(
+        std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&report.db_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&report.token_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
