@@ -20,11 +20,26 @@ impl FileInventory {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoFreshness {
+    pub indexed_branch: String,
+    /// Git HEAD when the repository has one. Non-git directories and unborn Git branches
+    /// use the tree signature as their freshness identity instead.
+    pub head_sha: Option<String>,
+    /// Bounded signature of dirty/untracked path metadata (or of a bounded non-git walk).
+    /// It is a fingerprint only and never contains file names or repository contents.
+    pub tree_signature: String,
+    pub is_git: bool,
+    pub complete: bool,
+    pub signature_entries: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct RepoScan {
     pub root: PathBuf,
     pub indexed_branch: String,
     pub head_sha: String,
+    pub freshness: RepoFreshness,
     pub files: Vec<FileInventory>,
     pub errors: Vec<String>,
 }
@@ -64,6 +79,25 @@ impl SymbolKind {
             Self::TypeAlias => "TYPE_ALIAS",
             Self::Extension => "EXTENSION",
         }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.to_ascii_uppercase().as_str() {
+            "FUNCTION" => Self::Function,
+            "CLASS" => Self::Class,
+            "STRUCT" => Self::Struct,
+            "TRAIT" => Self::Trait,
+            "INTERFACE" => Self::Interface,
+            "MODULE" => Self::Module,
+            "CONSTANT" => Self::Constant,
+            "TEST" => Self::Test,
+            "COMPONENT" => Self::Component,
+            "ENUM" => Self::Enum,
+            "OBJECT" => Self::Object,
+            "TYPE_ALIAS" => Self::TypeAlias,
+            "EXTENSION" => Self::Extension,
+            _ => return None,
+        })
     }
 }
 
@@ -197,6 +231,24 @@ impl RecipeKind {
             Self::Maintenance => "MAINTENANCE",
             Self::Knowledge => "KNOWLEDGE",
         }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.to_ascii_uppercase().as_str() {
+            "BUILD" => Self::Build,
+            "TEST" => Self::Test,
+            "LINT" => Self::Lint,
+            "TYPECHECK" => Self::Typecheck,
+            "RUN_DEV" => Self::RunDev,
+            "E2E" => Self::E2e,
+            "ANDROID" => Self::Android,
+            "IOS" => Self::Ios,
+            "MIGRATION" => Self::Migration,
+            "INITIALIZE" => Self::Initialize,
+            "MAINTENANCE" => Self::Maintenance,
+            "KNOWLEDGE" => Self::Knowledge,
+            _ => return None,
+        })
     }
 }
 

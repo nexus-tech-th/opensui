@@ -1,15 +1,19 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use opensui_vault::RedactionRegistry;
+
 use crate::error::IndexResult;
 use crate::graph::{compute_invalidation, rank_symbols, ModuleGraphBuilder};
 use crate::recipes::RecipeDetector;
 use crate::scanner::RepoScanner;
-use crate::store::{IndexRepository, SnapshotPersistInput};
+use crate::store::{
+    IndexRepository, PersistedIndexSnapshot, SnapshotPersistInput, StoredRepoIndex,
+};
 use crate::symbols::SymbolExtractor;
 use crate::types::{
     symbol_key, FileInventory, ImportRef, InvalidationReport, ModuleEdge, Recipe, RepoChunk,
-    RepoScan, Symbol, SymbolKind,
+    RepoFreshness, RepoScan, Symbol, SymbolKind,
 };
 
 #[derive(Debug, Clone)]
@@ -35,11 +39,22 @@ pub struct IndexRunReport {
     pub recipe_count: usize,
     pub invalidation: InvalidationReport,
     pub errors: Vec<String>,
+    /// True when the persisted SQLite snapshot was reused without walking/parsing the tree.
+    pub cache_hit: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedRepositorySnapshot {
+    pub report: IndexRunReport,
+    pub snapshot: IndexSnapshot,
 }
 
 /// High-level zero-LLM L0-L2 indexing pipeline. No embeddings, external API keys, or model calls
-/// are required: scan files -> extract structural symbols/imports -> resolve graph -> rank ->
-/// chunk -> detect recipes -> persist/index invalidation transactionally.
+/// are required: scan files -> redact content -> extract structural symbols/imports -> resolve
+/// graph -> rank -> chunk -> detect recipes -> persist/index invalidation transactionally.
+///
+/// Fresh repositories are not re-walked: a bounded Git status/mtime probe is compared with the
+/// persisted readiness metadata first, and cache hits are rehydrated exclusively from SQLite.
 #[derive(Debug, Clone)]
 pub struct RepoIndexer {
     scanner: RepoScanner,
@@ -64,9 +79,44 @@ impl RepoIndexer {
         }
     }
 
+    /// Scan and redact with the registry's built-in credential detectors. Callers that have
+    /// vault-registered secrets should use `scan_snapshot_redacted` so those literals are also
+    /// removed before extraction, chunking, persistence, or prompt assembly.
     pub fn scan_snapshot(&self, root: impl AsRef<Path>) -> IndexResult<IndexSnapshot> {
-        let scan = self.scanner.scan(root)?;
-        let mut errors = scan.errors.clone();
+        self.scan_snapshot_redacted(root, &RedactionRegistry::new())
+    }
+
+    pub fn scan_snapshot_redacted(
+        &self,
+        root: impl AsRef<Path>,
+        redaction: &RedactionRegistry,
+    ) -> IndexResult<IndexSnapshot> {
+        let mut scan = self.scanner.scan(root)?;
+        let mut errors: Vec<String> = scan
+            .errors
+            .iter()
+            .map(|error| redaction.redact_text(error))
+            .collect();
+
+        // A secret literal in a path cannot be faithfully represented after redaction because the
+        // redacted path would no longer resolve on disk. Skip such paths entirely and record only
+        // a count; never persist or echo the sensitive pathname.
+        let before_path_filter = scan.files.len();
+        scan.files.retain(|file| {
+            redaction.redact_text(&file.path) == file.path
+                && file
+                    .package_path
+                    .as_ref()
+                    .map(|path| redaction.redact_text(path) == *path)
+                    .unwrap_or(true)
+        });
+        let skipped_secret_paths = before_path_filter - scan.files.len();
+        if skipped_secret_paths > 0 {
+            errors.push(format!(
+                "skipped {skipped_secret_paths} paths containing secret-shaped material"
+            ));
+        }
+
         let mut imports: Vec<ImportRef> = Vec::new();
         let mut raw_symbols = Vec::new();
         let mut file_texts: HashMap<String, String> = HashMap::new();
@@ -78,12 +128,19 @@ impl RepoIndexer {
             let absolute = scan.root.join(&file.path);
             match std::fs::read_to_string(&absolute) {
                 Ok(text) => {
+                    // Pre-persistence redaction boundary: every downstream symbol, import edge,
+                    // chunk, FTS row, wiki citation, and context pack derives from this redacted
+                    // text rather than the raw file contents.
+                    let text = redaction.redact_text(&text);
                     let extracted = self.extractor.extract(&file.path, language, &text);
                     imports.extend(extracted.imports);
                     raw_symbols.extend(extracted.symbols);
                     file_texts.insert(file.path.clone(), text);
                 }
-                Err(err) => errors.push(format!("{}: read utf-8 error: {err}", file.path)),
+                Err(err) => errors.push(redaction.redact_text(&format!(
+                    "{}: read utf-8 error: {err}",
+                    file.path
+                ))),
             }
         }
 
@@ -92,8 +149,16 @@ impl RepoIndexer {
         let ranked = rank_symbols(&raw_symbols, &file_paths, &edges, false);
         let symbols: Vec<Symbol> = ranked.into_iter().map(|ranked| ranked.symbol).collect();
         let chunks = build_symbol_chunks(&symbols, &file_texts);
-        let recipes = self.recipe_detector.detect(&scan.root)?;
-        let coverage_json = coverage_json(&scan.files, &symbols, &edges, &recipes);
+        let (recipes, skipped_secret_recipes) =
+            redact_recipes(self.recipe_detector.detect(&scan.root)?, redaction);
+        if skipped_secret_recipes > 0 {
+            errors.push(format!(
+                "skipped {skipped_secret_recipes} recipes with secret-shaped paths"
+            ));
+        }
+        let mut coverage_json = coverage_json(&scan.files, &symbols, &edges, &recipes);
+        coverage_json["freshness"] = serde_json::to_value(&scan.freshness)?;
+        coverage_json["pre_persistence_redaction"] = serde_json::Value::Bool(true);
 
         Ok(IndexSnapshot {
             scan,
@@ -106,13 +171,91 @@ impl RepoIndexer {
         })
     }
 
+    /// Backwards-compatible indexing entrypoint used by existing engine callers. Built-in secret
+    /// shapes are still redacted before persistence; callers with vault-registered secrets should
+    /// prefer `index_repository_redacted` / `index_repo_redacted`.
     pub async fn index_repository(
         &self,
         repository: &IndexRepository,
         root: impl AsRef<Path>,
         repo_url: Option<&str>,
     ) -> IndexResult<IndexRunReport> {
-        let snapshot = self.scan_snapshot(root)?;
+        self.index_repository_redacted(
+            repository,
+            root,
+            repo_url,
+            &RedactionRegistry::new(),
+        )
+        .await
+    }
+
+    pub async fn index_repository_redacted(
+        &self,
+        repository: &IndexRepository,
+        root: impl AsRef<Path>,
+        repo_url: Option<&str>,
+        redaction: &RedactionRegistry,
+    ) -> IndexResult<IndexRunReport> {
+        Ok(self
+            .ensure_repository_index_redacted(repository, root, repo_url, redaction)
+            .await?
+            .report)
+    }
+
+    /// Requirement-facing alias for redacted indexing. Returns only the run report; use
+    /// `ensure_repository_index_redacted` when the caller also needs symbols/chunks/recipes.
+    pub async fn index_repo_redacted(
+        &self,
+        repository: &IndexRepository,
+        root: impl AsRef<Path>,
+        repo_url: Option<&str>,
+        redaction: &RedactionRegistry,
+    ) -> IndexResult<IndexRunReport> {
+        self.index_repository_redacted(repository, root, repo_url, redaction)
+            .await
+    }
+
+    /// Ensure a fresh redacted index exists and return the snapshot the caller should consume.
+    /// Fresh cache hits are loaded from SQLite and never re-walk or re-read repository files.
+    pub async fn ensure_repository_index_redacted(
+        &self,
+        repository: &IndexRepository,
+        root: impl AsRef<Path>,
+        repo_url: Option<&str>,
+        redaction: &RedactionRegistry,
+    ) -> IndexResult<IndexedRepositorySnapshot> {
+        let root = root.as_ref().canonicalize()?;
+        let probe = self.scanner.freshness_probe(&root)?;
+        let local_path = root.to_string_lossy().to_string();
+
+        if probe.complete {
+            if let Some(stored) = repository
+                .find_repo_index(&local_path, &probe.indexed_branch)
+                .await?
+            {
+                if stored.status == "READY" && freshness_matches(&probe, &stored) {
+                    let counts = repository.snapshot_counts(&stored.id).await?;
+                    let persisted = repository.load_persisted_snapshot(&stored.id).await?;
+                    let snapshot = snapshot_from_persisted(persisted);
+                    let report = IndexRunReport {
+                        repo_index_id: stored.id,
+                        indexing_version: stored.indexing_version,
+                        head_sha: stored.head_sha,
+                        file_count: counts.file_count,
+                        symbol_count: counts.symbol_count,
+                        edge_count: counts.edge_count,
+                        chunk_count: counts.chunk_count,
+                        recipe_count: counts.recipe_count,
+                        invalidation: InvalidationReport::default(),
+                        errors: Vec::new(),
+                        cache_hit: true,
+                    };
+                    return Ok(IndexedRepositorySnapshot { report, snapshot });
+                }
+            }
+        }
+
+        let snapshot = self.scan_snapshot_redacted(&root, redaction)?;
         let local_path = snapshot.scan.root.to_string_lossy().to_string();
         let handle = repository
             .upsert_repo_index(
@@ -157,19 +300,78 @@ impl RepoIndexer {
             )
             .await?;
 
-        Ok(IndexRunReport {
+        let report = IndexRunReport {
             repo_index_id: handle.id,
             indexing_version: handle.indexing_version,
-            head_sha: snapshot.scan.head_sha,
+            head_sha: snapshot.scan.head_sha.clone(),
             file_count: snapshot.scan.files.len(),
             symbol_count: snapshot.symbols.len(),
             edge_count: snapshot.edges.len(),
             chunk_count: snapshot.chunks.len(),
             recipe_count: snapshot.recipes.len(),
             invalidation,
-            errors: snapshot.errors,
-        })
+            errors: snapshot.errors.clone(),
+            cache_hit: false,
+        };
+        Ok(IndexedRepositorySnapshot { report, snapshot })
     }
+}
+
+fn freshness_matches(probe: &RepoFreshness, stored: &StoredRepoIndex) -> bool {
+    let Some(persisted) = stored.freshness() else {
+        return false;
+    };
+    if !probe.complete || !persisted.complete {
+        return false;
+    }
+    if probe.is_git != persisted.is_git || probe.tree_signature != persisted.tree_signature {
+        return false;
+    }
+    match (&probe.head_sha, &persisted.head_sha) {
+        (Some(probe_head), Some(persisted_head)) => probe_head == persisted_head,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn snapshot_from_persisted(persisted: PersistedIndexSnapshot) -> IndexSnapshot {
+    let scan = RepoScan {
+        root: persisted.scan_root,
+        indexed_branch: persisted.indexed_branch,
+        head_sha: persisted.head_sha,
+        freshness: persisted.freshness,
+        files: persisted.files,
+        errors: Vec::new(),
+    };
+    IndexSnapshot {
+        scan,
+        symbols: persisted.symbols,
+        edges: persisted.edges,
+        chunks: persisted.chunks,
+        recipes: persisted.recipes,
+        coverage_json: persisted.coverage_json,
+        errors: Vec::new(),
+    }
+}
+
+fn redact_recipes(
+    recipes: Vec<Recipe>,
+    redaction: &RedactionRegistry,
+) -> (Vec<Recipe>, usize) {
+    let mut skipped = 0usize;
+    let mut out = Vec::with_capacity(recipes.len());
+    for mut recipe in recipes {
+        if redaction.redact_text(&recipe.source_file) != recipe.source_file
+            || redaction.redact_text(&recipe.working_dir) != recipe.working_dir
+        {
+            skipped += 1;
+            continue;
+        }
+        recipe.label = redaction.redact_text(&recipe.label);
+        recipe.command = redaction.redact_text(&recipe.command);
+        out.push(recipe);
+    }
+    (out, skipped)
 }
 
 fn build_symbol_chunks(symbols: &[Symbol], file_texts: &HashMap<String, String>) -> Vec<RepoChunk> {
@@ -263,5 +465,31 @@ mod tests {
             .iter()
             .any(|r| r.command.contains("cargo test")));
         assert!(snapshot.coverage_json["symbol_count"].as_u64().unwrap() >= 2);
+    }
+
+    #[test]
+    fn redacts_registered_secret_text_before_symbols_and_chunks_are_built() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn helper() {\n    let token = \"canary-secret-value\";\n}\n",
+        )
+        .unwrap();
+        let redaction = RedactionRegistry::new();
+        redaction.register_secret("canary-secret-value");
+
+        let snapshot = RepoIndexer::new()
+            .scan_snapshot_redacted(root, &redaction)
+            .unwrap();
+        assert!(snapshot
+            .chunks
+            .iter()
+            .all(|chunk| !chunk.text.contains("canary-secret-value")));
+        assert!(snapshot
+            .chunks
+            .iter()
+            .any(|chunk| chunk.text.contains("[REDACTED_SECRET]")));
     }
 }

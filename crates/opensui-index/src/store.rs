@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use chrono::Utc;
 use opensui_db::Database;
@@ -6,7 +7,10 @@ use sqlx::Row;
 
 use crate::context_pack::ContextPack;
 use crate::error::{IndexError, IndexResult};
-use crate::types::{FileInventory, InvalidationReport, ModuleEdge, Recipe, RepoChunk, Symbol};
+use crate::types::{
+    FileInventory, InvalidationReport, ModuleEdge, Recipe, RecipeKind, RepoChunk, RepoFreshness,
+    Symbol, SymbolKind,
+};
 
 #[derive(Debug, Clone)]
 pub struct SnapshotPersistInput<'a> {
@@ -25,10 +29,92 @@ pub struct IndexRepository {
     db: Database,
 }
 
+/// SPEC-facing name for the repository index store. Kept as an alias so existing callers
+/// using `IndexRepository` remain fully compatible.
+pub type IndexStore = IndexRepository;
+
 #[derive(Debug, Clone)]
 pub struct RepoIndexHandle {
     pub id: String,
     pub indexing_version: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredRepoIndex {
+    pub id: String,
+    pub repo_url: Option<String>,
+    pub local_path: String,
+    pub default_branch: String,
+    pub indexed_branch: String,
+    pub head_sha: String,
+    pub status: String,
+    pub effort_level: String,
+    pub indexing_version: i64,
+    pub coverage_json: serde_json::Value,
+}
+
+impl StoredRepoIndex {
+    pub fn freshness(&self) -> Option<RepoFreshness> {
+        self.coverage_json
+            .get("freshness")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IndexSnapshotCounts {
+    pub file_count: usize,
+    pub symbol_count: usize,
+    pub edge_count: usize,
+    pub chunk_count: usize,
+    pub recipe_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PersistedIndexSnapshot {
+    pub repo_index_id: String,
+    pub scan_root: PathBuf,
+    pub indexed_branch: String,
+    pub head_sha: String,
+    pub freshness: RepoFreshness,
+    pub files: Vec<FileInventory>,
+    pub symbols: Vec<Symbol>,
+    pub edges: Vec<ModuleEdge>,
+    pub chunks: Vec<RepoChunk>,
+    pub recipes: Vec<Recipe>,
+    pub coverage_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct WikiPageSummary {
+    pub id: String,
+    pub repo_index_id: String,
+    pub page_key: String,
+    pub title: String,
+    pub purpose: String,
+    pub parent_page_key: Option<String>,
+    pub generated_by: String,
+    pub source_head_sha: String,
+    pub stale: bool,
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredWikiSource {
+    pub file_path: String,
+    pub symbol_id: Option<String>,
+    pub start_line: usize,
+    pub end_line: Option<usize>,
+    pub citation_note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredWikiPage {
+    pub summary: WikiPageSummary,
+    pub body_md: String,
+    pub diagram_mermaid: Option<String>,
+    pub sources: Vec<StoredWikiSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +232,363 @@ impl IndexRepository {
         Ok(RepoIndexHandle {
             id,
             indexing_version: 1,
+        })
+    }
+
+    pub async fn find_repo_index(
+        &self,
+        local_path: &str,
+        indexed_branch: &str,
+    ) -> IndexResult<Option<StoredRepoIndex>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, repo_url, local_path, default_branch, indexed_branch, head_sha,
+                   status, effort_level, indexing_version, coverage_json
+            FROM repo_indexes
+            WHERE local_path = ? AND indexed_branch = ?
+            "#,
+        )
+        .bind(local_path)
+        .bind(indexed_branch)
+        .fetch_optional(self.db.pool())
+        .await?;
+        row.map(row_to_stored_repo_index).transpose()
+    }
+
+    pub async fn get_repo_index(&self, repo_index_id: &str) -> IndexResult<StoredRepoIndex> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, repo_url, local_path, default_branch, indexed_branch, head_sha,
+                   status, effort_level, indexing_version, coverage_json
+            FROM repo_indexes
+            WHERE id = ?
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or_else(|| IndexError::NotFound(format!("repo index {repo_index_id}")))?;
+        row_to_stored_repo_index(row)
+    }
+
+    pub async fn snapshot_counts(&self, repo_index_id: &str) -> IndexResult<IndexSnapshotCounts> {
+        let file_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM repo_files WHERE repo_index_id = ?")
+                .bind(repo_index_id)
+                .fetch_one(self.db.pool())
+                .await?;
+        let symbol_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM repo_symbols WHERE repo_index_id = ?")
+                .bind(repo_index_id)
+                .fetch_one(self.db.pool())
+                .await?;
+        let edge_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM repo_edges WHERE repo_index_id = ?")
+                .bind(repo_index_id)
+                .fetch_one(self.db.pool())
+                .await?;
+        let chunk_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM repo_chunks WHERE repo_index_id = ?")
+                .bind(repo_index_id)
+                .fetch_one(self.db.pool())
+                .await?;
+        let recipe_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM repo_recipes WHERE repo_index_id = ?")
+                .bind(repo_index_id)
+                .fetch_one(self.db.pool())
+                .await?;
+        Ok(IndexSnapshotCounts {
+            file_count: file_count as usize,
+            symbol_count: symbol_count as usize,
+            edge_count: edge_count as usize,
+            chunk_count: chunk_count as usize,
+            recipe_count: recipe_count as usize,
+        })
+    }
+
+    /// Rehydrate the persisted L0-L2 snapshot for cache-hit callers. This method reads only
+    /// redacted rows from SQLite; it never scans or opens repository files.
+    pub async fn load_persisted_snapshot(
+        &self,
+        repo_index_id: &str,
+    ) -> IndexResult<PersistedIndexSnapshot> {
+        let index = self.get_repo_index(repo_index_id).await?;
+        let scan_root = PathBuf::from(&index.local_path);
+
+        let file_rows = sqlx::query(
+            r#"
+            SELECT path, language, size_bytes, content_hash, is_generated, is_vendored,
+                   package_path
+            FROM repo_files
+            WHERE repo_index_id = ?
+            ORDER BY path ASC
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut files = Vec::with_capacity(file_rows.len());
+        for row in file_rows {
+            files.push(FileInventory {
+                path: row.try_get("path")?,
+                language: row.try_get("language")?,
+                size_bytes: row.try_get::<i64, _>("size_bytes")? as u64,
+                content_hash: row.try_get("content_hash")?,
+                is_generated: row.try_get::<i64, _>("is_generated")? != 0,
+                is_vendored: row.try_get::<i64, _>("is_vendored")? != 0,
+                is_binary: false,
+                package_path: row.try_get("package_path")?,
+            });
+        }
+
+        let symbol_rows = sqlx::query(
+            r#"
+            SELECT id, file_path, symbol_kind, name, qualified_name, start_line, end_line,
+                   signature, docstring, exported, ref_count, importance_score, def_hash
+            FROM repo_symbols
+            WHERE repo_index_id = ?
+            ORDER BY file_path ASC, start_line ASC, name ASC
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut symbols = Vec::with_capacity(symbol_rows.len());
+        let mut symbol_keys: HashMap<String, String> = HashMap::new();
+        for row in symbol_rows {
+            let id: String = row.try_get("id")?;
+            let symbol_kind = SymbolKind::parse(row.try_get::<String, _>("symbol_kind")?.as_str())
+                .unwrap_or(SymbolKind::Module);
+            let symbol = Symbol {
+                file_path: row.try_get("file_path")?,
+                symbol_kind,
+                name: row.try_get("name")?,
+                qualified_name: row
+                    .try_get::<Option<String>, _>("qualified_name")?
+                    .unwrap_or_default(),
+                start_line: row.try_get::<i64, _>("start_line")? as usize,
+                end_line: row.try_get::<i64, _>("end_line")? as usize,
+                signature: row
+                    .try_get::<Option<String>, _>("signature")?
+                    .unwrap_or_default(),
+                docstring: row.try_get("docstring")?,
+                exported: row.try_get::<i64, _>("exported")? != 0,
+                ref_count: row.try_get::<i64, _>("ref_count")? as usize,
+                importance_score: row.try_get("importance_score")?,
+                def_hash: row.try_get("def_hash")?,
+            };
+            symbol_keys.insert(
+                id,
+                crate::types::symbol_key(&symbol.file_path, &symbol.name, symbol.start_line),
+            );
+            symbols.push(symbol);
+        }
+
+        let edge_rows = sqlx::query(
+            r#"
+            SELECT edge_kind, src_file_path, dst_file_path, dst_name, confidence, evidence_json
+            FROM repo_edges
+            WHERE repo_index_id = ?
+            ORDER BY src_file_path ASC, dst_file_path ASC, dst_name ASC
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut edges = Vec::with_capacity(edge_rows.len());
+        for row in edge_rows {
+            let evidence_json: String = row.try_get("evidence_json")?;
+            edges.push(ModuleEdge {
+                edge_kind: row.try_get("edge_kind")?,
+                src_file_path: row.try_get("src_file_path")?,
+                dst_file_path: row.try_get("dst_file_path")?,
+                dst_name: row
+                    .try_get::<Option<String>, _>("dst_name")?
+                    .unwrap_or_default(),
+                confidence: row.try_get("confidence")?,
+                evidence_json: serde_json::from_str(&evidence_json)
+                    .unwrap_or_else(|_| serde_json::json!({})),
+            });
+        }
+
+        let chunk_rows = sqlx::query(
+            r#"
+            SELECT file_path, symbol_id, chunk_kind, start_line, end_line, token_count,
+                   content_hash, text
+            FROM repo_chunks
+            WHERE repo_index_id = ?
+            ORDER BY file_path ASC, start_line ASC
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut chunks = Vec::with_capacity(chunk_rows.len());
+        for row in chunk_rows {
+            let file_path: String = row.try_get("file_path")?;
+            let symbol_id: Option<String> = row.try_get("symbol_id")?;
+            let symbol_key = symbol_id.as_ref().and_then(|id| symbol_keys.get(id)).cloned();
+            let text: String = row.try_get("text")?;
+            chunks.push(RepoChunk {
+                file_path,
+                symbol_key,
+                chunk_kind: row.try_get("chunk_kind")?,
+                start_line: row.try_get::<i64, _>("start_line")? as usize,
+                end_line: row.try_get::<i64, _>("end_line")? as usize,
+                token_count: row.try_get::<i64, _>("token_count")? as usize,
+                content_hash: row.try_get("content_hash")?,
+                text,
+                symbol_names: String::new(),
+            });
+        }
+
+        let recipe_rows = sqlx::query(
+            r#"
+            SELECT kind, label, command, working_dir, source_file, confidence, required
+            FROM repo_recipes
+            WHERE repo_index_id = ?
+            ORDER BY confidence DESC, label ASC
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut recipes = Vec::with_capacity(recipe_rows.len());
+        for row in recipe_rows {
+            recipes.push(Recipe {
+                kind: RecipeKind::parse(row.try_get::<String, _>("kind")?.as_str())
+                    .unwrap_or(RecipeKind::Build),
+                label: row.try_get("label")?,
+                command: row.try_get("command")?,
+                working_dir: row.try_get("working_dir")?,
+                source_file: row.try_get("source_file")?,
+                confidence: row.try_get("confidence")?,
+                required: row.try_get::<i64, _>("required")? != 0,
+            });
+        }
+
+        let freshness = index.freshness().unwrap_or_else(|| RepoFreshness {
+            indexed_branch: index.indexed_branch.clone(),
+            head_sha: Some(index.head_sha.clone()),
+            tree_signature: String::new(),
+            is_git: !index.head_sha.starts_with("nogit_"),
+            complete: false,
+            signature_entries: 0,
+        });
+        Ok(PersistedIndexSnapshot {
+            repo_index_id: repo_index_id.to_string(),
+            scan_root,
+            indexed_branch: index.indexed_branch,
+            head_sha: index.head_sha,
+            freshness,
+            files,
+            symbols,
+            edges,
+            chunks,
+            recipes,
+            coverage_json: index.coverage_json,
+        })
+    }
+
+    pub async fn list_wiki_pages(
+        &self,
+        repo_index_id: &str,
+    ) -> IndexResult<Vec<WikiPageSummary>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
+                   parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
+                   p.stale, p.generated_at
+            FROM wiki_pages p
+            LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
+            WHERE p.repo_index_id = ?
+            ORDER BY p.page_key ASC
+            "#,
+        )
+        .bind(repo_index_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        rows.into_iter()
+            .map(|row| row_to_wiki_summary(&row))
+            .collect()
+    }
+
+    pub async fn get_wiki_page(
+        &self,
+        repo_index_id: &str,
+        page_key: &str,
+    ) -> IndexResult<StoredWikiPage> {
+        let row = sqlx::query(
+            r#"
+            SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
+                   parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
+                   p.stale, p.generated_at, p.body_md, p.diagram_mermaid
+            FROM wiki_pages p
+            LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
+            WHERE p.repo_index_id = ? AND p.page_key = ?
+            "#,
+        )
+        .bind(repo_index_id)
+        .bind(page_key)
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or_else(|| IndexError::NotFound(format!("wiki page {page_key}")))?;
+        self.wiki_page_from_row(row).await
+    }
+
+    pub async fn get_wiki_page_by_id(&self, wiki_page_id: &str) -> IndexResult<StoredWikiPage> {
+        let row = sqlx::query(
+            r#"
+            SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
+                   parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
+                   p.stale, p.generated_at, p.body_md, p.diagram_mermaid
+            FROM wiki_pages p
+            LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
+            WHERE p.id = ?
+            "#,
+        )
+        .bind(wiki_page_id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or_else(|| IndexError::NotFound(format!("wiki page {wiki_page_id}")))?;
+        self.wiki_page_from_row(row).await
+    }
+
+    async fn wiki_page_from_row(
+        &self,
+        row: sqlx::sqlite::SqliteRow,
+    ) -> IndexResult<StoredWikiPage> {
+        let summary = row_to_wiki_summary(&row)?;
+        let body_md: String = row.try_get("body_md")?;
+        let diagram_mermaid: Option<String> = row.try_get("diagram_mermaid")?;
+        let source_rows = sqlx::query(
+            r#"
+            SELECT file_path, symbol_id, start_line, end_line, citation_note
+            FROM wiki_page_sources
+            WHERE wiki_page_id = ?
+            ORDER BY file_path ASC, start_line ASC
+            "#,
+        )
+        .bind(&summary.id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut sources = Vec::with_capacity(source_rows.len());
+        for source in source_rows {
+            sources.push(StoredWikiSource {
+                file_path: source.try_get("file_path")?,
+                symbol_id: source.try_get("symbol_id")?,
+                start_line: source.try_get::<i64, _>("start_line")? as usize,
+                end_line: source
+                    .try_get::<Option<i64>, _>("end_line")?
+                    .map(|line| line as usize),
+                citation_note: source.try_get("citation_note")?,
+            });
+        }
+        Ok(StoredWikiPage {
+            summary,
+            body_md,
+            diagram_mermaid,
+            sources,
         })
     }
 
@@ -495,6 +938,29 @@ impl IndexRepository {
         Ok(result.rows_affected() as usize)
     }
 
+    /// Clear stale bits only for pages that were regenerated in the current wiki run.
+    pub async fn clear_wiki_stale_flags(
+        &self,
+        repo_index_id: &str,
+        page_keys: &[String],
+    ) -> IndexResult<usize> {
+        if page_keys.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = std::iter::repeat_n("?", page_keys.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "UPDATE wiki_pages SET stale = 0 WHERE repo_index_id = ? AND page_key IN ({placeholders})"
+        );
+        let mut query = sqlx::query(&sql).bind(repo_index_id);
+        for key in page_keys {
+            query = query.bind(key);
+        }
+        let result = query.execute(self.db.pool()).await?;
+        Ok(result.rows_affected() as usize)
+    }
+
     pub async fn mark_recipes_unverified_for_sources(
         &self,
         repo_index_id: &str,
@@ -686,4 +1152,35 @@ impl IndexRepository {
         }
         Ok(out)
     }
+}
+
+fn row_to_stored_repo_index(row: sqlx::sqlite::SqliteRow) -> IndexResult<StoredRepoIndex> {
+    let coverage_text: String = row.try_get("coverage_json")?;
+    Ok(StoredRepoIndex {
+        id: row.try_get("id")?,
+        repo_url: row.try_get("repo_url")?,
+        local_path: row.try_get("local_path")?,
+        default_branch: row.try_get("default_branch")?,
+        indexed_branch: row.try_get("indexed_branch")?,
+        head_sha: row.try_get("head_sha")?,
+        status: row.try_get("status")?,
+        effort_level: row.try_get("effort_level")?,
+        indexing_version: row.try_get("indexing_version")?,
+        coverage_json: serde_json::from_str(&coverage_text).unwrap_or_else(|_| serde_json::json!({})),
+    })
+}
+
+fn row_to_wiki_summary(row: &sqlx::sqlite::SqliteRow) -> IndexResult<WikiPageSummary> {
+    Ok(WikiPageSummary {
+        id: row.try_get("id")?,
+        repo_index_id: row.try_get("repo_index_id")?,
+        page_key: row.try_get("page_key")?,
+        title: row.try_get("title")?,
+        purpose: row.try_get("purpose")?,
+        parent_page_key: row.try_get("parent_page_key")?,
+        generated_by: row.try_get("generated_by")?,
+        source_head_sha: row.try_get("source_head_sha")?,
+        stale: row.try_get::<i64, _>("stale")? != 0,
+        generated_at: row.try_get("generated_at")?,
+    })
 }

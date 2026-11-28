@@ -2,23 +2,29 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
-use walkdir::WalkDir;
+use ignore::WalkBuilder;
 
 use crate::error::{IndexError, IndexResult};
-use crate::types::{FileInventory, RepoScan};
+use crate::types::{FileInventory, RepoFreshness, RepoScan};
 
-/// L0 zero-LLM repository scanner: git-aware inventory, BLAKE3 content hashes,
-/// language classification, and generated/vendor detection without any external API.
+const DEFAULT_MAX_SIGNATURE_ENTRIES: usize = 512;
+
+/// L0 zero-LLM repository scanner: ignore-aware inventory, BLAKE3 content hashes,
+/// language classification, generated/vendor detection, and bounded freshness probes
+/// without any external API.
 #[derive(Debug, Clone)]
 pub struct RepoScanner {
     max_hash_file_bytes: u64,
+    max_signature_entries: usize,
 }
 
 impl Default for RepoScanner {
     fn default() -> Self {
         Self {
             max_hash_file_bytes: 64 * 1024 * 1024,
+            max_signature_entries: DEFAULT_MAX_SIGNATURE_ENTRIES,
         }
     }
 }
@@ -27,16 +33,19 @@ impl RepoScanner {
     pub fn new(max_hash_file_bytes: u64) -> Self {
         Self {
             max_hash_file_bytes,
+            ..Self::default()
         }
+    }
+
+    pub fn with_max_signature_entries(mut self, max_signature_entries: usize) -> Self {
+        self.max_signature_entries = max_signature_entries.max(1);
+        self
     }
 
     pub fn scan(&self, root: impl AsRef<Path>) -> IndexResult<RepoScan> {
         let root = root.as_ref().canonicalize()?;
         let mut errors = Vec::new();
-        let mut relative_files = self.git_ls_files(&root).unwrap_or_default();
-        if relative_files.is_empty() {
-            relative_files = self.walk_files(&root, &mut errors);
-        }
+        let mut relative_files = self.walk_files(&root, &mut errors);
         relative_files.sort();
         relative_files.dedup();
 
@@ -46,9 +55,6 @@ impl RepoScanner {
                 continue;
             }
             let absolute = root.join(&relative);
-            if !absolute.is_file() {
-                continue;
-            }
             match self.inventory_file(&root, &absolute, &relative) {
                 Ok(Some(file)) => files.push(file),
                 Ok(None) => {}
@@ -56,10 +62,27 @@ impl RepoScanner {
             }
         }
 
-        let branch = git_stdout(&root, ["branch", "--show-current"])
-            .filter(|branch| !branch.is_empty())
-            .unwrap_or_else(|| "worktree".to_string());
-        let head_sha = git_stdout(&root, ["rev-parse", "HEAD"]).unwrap_or_else(|| {
+        let freshness = match self.freshness_probe(&root) {
+            Ok(freshness) => freshness,
+            Err(_) => {
+                errors.push(
+                    "freshness probe failed; persisted index reuse is disabled for this scan"
+                        .to_string(),
+                );
+                RepoFreshness {
+                    indexed_branch: "worktree".to_string(),
+                    head_sha: None,
+                    tree_signature: blake3::hash(b"opensui-index-incomplete-freshness")
+                        .to_hex()
+                        .to_string(),
+                    is_git: false,
+                    complete: false,
+                    signature_entries: 0,
+                }
+            }
+        };
+        let branch = freshness.indexed_branch.clone();
+        let head_sha = freshness.head_sha.clone().unwrap_or_else(|| {
             let mut hasher = blake3::Hasher::new();
             for file in &files {
                 hasher.update(file.path.as_bytes());
@@ -72,41 +95,119 @@ impl RepoScanner {
             root,
             indexed_branch: branch,
             head_sha,
+            freshness,
             files,
             errors,
         })
     }
 
-    fn git_ls_files(&self, root: &Path) -> IndexResult<Vec<PathBuf>> {
+    /// Compute the persisted-index freshness identity without parsing or chunking the tree.
+    ///
+    /// Git repositories use HEAD plus a bounded signature of status entries and path metadata.
+    /// Non-git directories use a bounded metadata walk. Oversized/incomplete signatures are
+    /// deliberately marked incomplete and must not be reused as proof of freshness.
+    pub fn freshness_probe(&self, root: impl AsRef<Path>) -> IndexResult<RepoFreshness> {
+        let root = root.as_ref().canonicalize()?;
+        if is_git_worktree(&root) {
+            self.git_freshness_probe(&root)
+        } else {
+            self.mtime_freshness_probe(&root)
+        }
+    }
+
+    fn git_freshness_probe(&self, root: &Path) -> IndexResult<RepoFreshness> {
+        let indexed_branch = git_stdout(root, &["branch", "--show-current"])
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or_else(|| "worktree".to_string());
+        let head_sha = git_stdout(root, &["rev-parse", "HEAD"]).filter(|sha| !sha.is_empty());
         let output = Command::new("git")
             .arg("-C")
             .arg(root)
             .args([
-                "ls-files",
+                "status",
+                "--porcelain=v1",
                 "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
+                "--untracked-files=all",
+                "--",
+                ".",
             ])
             .output()
-            .map_err(|err| IndexError::Git(format!("failed to execute git ls-files: {err}")))?;
+            .map_err(|err| IndexError::Git(format!("failed to execute git status: {err}")))?;
         if !output.status.success() {
             return Err(IndexError::Git(
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
-        Ok(output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|part| !part.is_empty())
-            .filter_map(|part| std::str::from_utf8(part).ok())
-            .map(PathBuf::from)
-            .collect())
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"opensui-index-freshness-git-v1\0");
+        hasher.update(&output.stdout);
+        let paths = parse_porcelain_z_paths(&output.stdout);
+        let complete = paths.len() <= self.max_signature_entries;
+        for relative in paths.iter().take(self.max_signature_entries) {
+            add_metadata_signature(&mut hasher, root, relative);
+        }
+        Ok(RepoFreshness {
+            indexed_branch,
+            head_sha,
+            tree_signature: hasher.finalize().to_hex().to_string(),
+            is_git: true,
+            complete,
+            signature_entries: paths.len(),
+        })
+    }
+
+    fn mtime_freshness_probe(&self, root: &Path) -> IndexResult<RepoFreshness> {
+        let mut walk_errors = Vec::new();
+        let mut paths = self
+            .walk_files(root, &mut walk_errors)
+            .into_iter()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"opensui-index-freshness-mtime-v1\0");
+        let complete = walk_errors.is_empty() && paths.len() <= self.max_signature_entries;
+        for relative in paths.iter().take(self.max_signature_entries) {
+            add_metadata_signature(&mut hasher, root, relative);
+        }
+        Ok(RepoFreshness {
+            indexed_branch: "worktree".to_string(),
+            head_sha: None,
+            tree_signature: hasher.finalize().to_hex().to_string(),
+            is_git: false,
+            complete,
+            signature_entries: paths.len(),
+        })
     }
 
     fn walk_files(&self, root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        for entry in WalkDir::new(root).follow_links(false) {
+        let root_for_filter = root.to_path_buf();
+        let mut builder = WalkBuilder::new(root);
+        builder
+            .hidden(false)
+            .ignore(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .parents(true)
+            .require_git(false)
+            .follow_links(false);
+        builder.filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let relative = entry
+                .path()
+                .strip_prefix(&root_for_filter)
+                .unwrap_or_else(|_| entry.path());
+            !is_ignored_path(relative)
+        });
+
+        for entry in builder.build() {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
@@ -114,7 +215,10 @@ impl RepoScanner {
                     continue;
                 }
             };
-            if !entry.file_type().is_file() {
+            let Some(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_file() {
                 continue;
             }
             let Ok(relative) = entry.path().strip_prefix(root) else {
@@ -133,7 +237,10 @@ impl RepoScanner {
         absolute: &Path,
         relative: &Path,
     ) -> IndexResult<Option<FileInventory>> {
-        let metadata = std::fs::metadata(absolute)?;
+        let metadata = std::fs::symlink_metadata(absolute)?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Ok(None);
+        }
         if metadata.len() > self.max_hash_file_bytes {
             return Ok(None);
         }
@@ -160,7 +267,11 @@ impl RepoScanner {
     }
 }
 
-fn git_stdout(root: &Path, args: [&str; 2]) -> Option<String> {
+fn is_git_worktree(root: &Path) -> bool {
+    git_stdout(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
+}
+
+fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -172,6 +283,52 @@ fn git_stdout(root: &Path, args: [&str; 2]) -> Option<String> {
     } else {
         None
     }
+}
+
+fn parse_porcelain_z_paths(bytes: &[u8]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut expect_rename_partner = false;
+    for part in bytes.split(|byte| *byte == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        if expect_rename_partner {
+            paths.push(String::from_utf8_lossy(part).to_string());
+            expect_rename_partner = false;
+            continue;
+        }
+        if part.len() >= 3 && part[2] == b' ' {
+            let status = &part[..2];
+            paths.push(String::from_utf8_lossy(&part[3..]).to_string());
+            expect_rename_partner = status.contains(&b'R') || status.contains(&b'C');
+        } else {
+            paths.push(String::from_utf8_lossy(part).to_string());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn add_metadata_signature(hasher: &mut blake3::Hasher, root: &Path, relative: &str) {
+    let path = root.join(relative);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        hasher.update(b"missing\0");
+        hasher.update(relative.as_bytes());
+        hasher.update(b"\0");
+        return;
+    };
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    hasher.update(relative.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&metadata.len().to_le_bytes());
+    hasher.update(&modified_nanos.to_le_bytes());
+    hasher.update(&[u8::from(metadata.file_type().is_symlink())]);
 }
 
 fn hash_file_streaming(path: &Path) -> IndexResult<String> {
@@ -315,6 +472,46 @@ mod tests {
         assert_eq!(scan.files[0].language.as_deref(), Some("rust"));
         assert_eq!(scan.files[0].content_hash.len(), 64);
         assert!(scan.head_sha.starts_with("nogit_"));
+    }
+
+    #[test]
+    fn respects_root_and_nested_gitignore_files_without_git_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("src/nested/deeper")).unwrap();
+        fs::write(root.join(".gitignore"), "root-ignored.rs\n").unwrap();
+        fs::write(root.join("src/.gitignore"), "nested/\n").unwrap();
+        fs::write(root.join("root-ignored.rs"), "pub fn ignored() {}\n").unwrap();
+        fs::write(root.join("src/nested/ignored.rs"), "pub fn ignored() {}\n").unwrap();
+        fs::write(root.join("src/nested/deeper/also_ignored.rs"), "pub fn ignored() {}\n").unwrap();
+        fs::write(root.join("src/kept.rs"), "pub fn kept() {}\n").unwrap();
+
+        let scan = RepoScanner::default().scan(root).unwrap();
+        let paths = scan.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>();
+        assert!(paths.contains(&"src/kept.rs"));
+        assert!(!paths.contains(&"root-ignored.rs"));
+        assert!(!paths.contains(&"src/nested/ignored.rs"));
+        assert!(!paths.contains(&"src/nested/deeper/also_ignored.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_includes_symlinked_files_or_directories() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/kept.rs"), "pub fn kept() {}\n").unwrap();
+        fs::write(root.join("outside.rs"), "pub fn outside() {}\n").unwrap();
+        symlink(root.join("real/kept.rs"), root.join("linked.rs")).unwrap();
+        symlink(root.join("real"), root.join("linked-dir")).unwrap();
+
+        let scan = RepoScanner::default().scan(root).unwrap();
+        let paths = scan.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>();
+        assert!(paths.contains(&"real/kept.rs"));
+        assert!(!paths.contains(&"linked.rs"));
+        assert!(!paths.iter().any(|path| path.starts_with("linked-dir/")));
     }
 
     #[test]

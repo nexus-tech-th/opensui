@@ -29,16 +29,38 @@ impl MemoryEntry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryWriteResult {
+    pub entry: MemoryEntry,
+    /// Present when the write changed the drive and the drive's Git commit policy is enabled.
+    pub commit_sha: Option<String>,
+}
+
 /// Git-backed Markdown memory drive compatible with the Agent Memory Repo layout.
 /// `MEMORY.md` is the short entrypoint; detailed provenance-tagged bullets live under memory/**.
+/// Accepted writes are committed with a deterministic local OpenSUI bot identity by default;
+/// callers can opt out with `with_git_commits(false)` for purely local scratch drives.
 #[derive(Debug, Clone)]
 pub struct MemoryDrive {
     root: PathBuf,
+    git_commits_enabled: bool,
 }
 
 impl MemoryDrive {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            git_commits_enabled: true,
+        }
+    }
+
+    pub fn with_git_commits(mut self, enabled: bool) -> Self {
+        self.git_commits_enabled = enabled;
+        self
+    }
+
+    pub fn git_commits_enabled(&self) -> bool {
+        self.git_commits_enabled
     }
 
     pub fn default_root() -> PathBuf {
@@ -102,6 +124,8 @@ impl MemoryDrive {
     }
 
     /// Append one short provenance-tagged bullet to a memory note. Secrets are rejected before write.
+    /// This compatibility wrapper preserves the original return type; use `add_entry_result`
+    /// when the caller needs the Git commit SHA created by the write.
     pub fn add_entry(
         &self,
         note_path: &str,
@@ -109,6 +133,38 @@ impl MemoryDrive {
         provenance_source: &str,
         redaction: &RedactionRegistry,
     ) -> KnowledgeResult<MemoryEntry> {
+        Ok(self
+            .add_entry_result(note_path, body, provenance_source, redaction)?
+            .entry)
+    }
+
+    /// Append an accepted memory write and commit it when this drive's Git commit policy is enabled.
+    /// Duplicate entries are idempotent and return `commit_sha: None` because no new Git object
+    /// is needed. Commit messages are fixed OpenSUI strings and never contain memory content,
+    /// paths, provenance ids, or secret material.
+    pub fn add_entry_result(
+        &self,
+        note_path: &str,
+        body: &str,
+        provenance_source: &str,
+        redaction: &RedactionRegistry,
+    ) -> KnowledgeResult<MemoryWriteResult> {
+        let (entry, changed) = self.add_entry_inner(note_path, body, provenance_source, redaction)?;
+        let commit_sha = if changed && self.git_commits_enabled {
+            self.commit_pending_write()?
+        } else {
+            None
+        };
+        Ok(MemoryWriteResult { entry, commit_sha })
+    }
+
+    fn add_entry_inner(
+        &self,
+        note_path: &str,
+        body: &str,
+        provenance_source: &str,
+        redaction: &RedactionRegistry,
+    ) -> KnowledgeResult<(MemoryEntry, bool)> {
         self.initialize()?;
         ensure_no_secret_material(body, redaction)?;
         ensure_no_secret_material(provenance_source, redaction)?;
@@ -137,7 +193,7 @@ impl MemoryDrive {
         let normalized = normalize_memory_body(&clean_body);
         for entry in parse_memory_markdown(&relative.to_string_lossy(), &existing) {
             if entry.normalized_body() == normalized {
-                return Ok(entry);
+                return Ok((entry, false));
             }
         }
 
@@ -162,7 +218,7 @@ impl MemoryDrive {
                 KnowledgeError::Validation("failed to parse inserted memory entry".into())
             })?;
         parsed.raw_line = line.trim_end().to_string();
-        Ok(parsed)
+        Ok((parsed, true))
     }
 
     pub fn load_entries(&self) -> KnowledgeResult<Vec<MemoryEntry>> {
@@ -206,17 +262,46 @@ impl MemoryDrive {
     }
 
     pub fn write_note(&self, note_path: &str, content: &str) -> KnowledgeResult<()> {
+        let changed = self.write_note_inner(note_path, content)?;
+        if changed && self.git_commits_enabled {
+            self.commit_pending_write()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_note_inner(&self, note_path: &str, content: &str) -> KnowledgeResult<bool> {
         let relative = normalize_note_path(note_path)?;
         let absolute = self.root.join(&relative);
         if let Some(parent) = absolute.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let unchanged = absolute
+            .is_file()
+            .then(|| std::fs::read_to_string(&absolute).ok())
+            .flatten()
+            .map(|existing| existing == content)
+            .unwrap_or(false);
+        if unchanged {
+            return Ok(false);
+        }
         std::fs::write(absolute, content)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Remove exact line numbers from a note while preserving all surrounding prose and ordering.
     pub fn remove_lines(&self, note_path: &str, line_numbers: &[usize]) -> KnowledgeResult<usize> {
+        let removed = self.remove_lines_inner(note_path, line_numbers)?;
+        if removed > 0 && self.git_commits_enabled {
+            self.commit_pending_write()?;
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn remove_lines_inner(
+        &self,
+        note_path: &str,
+        line_numbers: &[usize],
+    ) -> KnowledgeResult<usize> {
         let relative = normalize_note_path(note_path)?;
         let absolute = self.root.join(&relative);
         let text = std::fs::read_to_string(&absolute)?;
@@ -232,6 +317,64 @@ impl MemoryDrive {
         }
         std::fs::write(&absolute, out)?;
         Ok(removed)
+    }
+
+    /// Commit any pending memory-drive changes with a fixed secret-free message. Returns `None`
+    /// when the index is already clean. The author and committer are deterministic local OpenSUI
+    /// bot identities independent of the host user's Git configuration.
+    pub fn commit_pending(&self) -> KnowledgeResult<Option<String>> {
+        self.commit_pending_write()
+    }
+
+    pub(crate) fn commit_pending_write(&self) -> KnowledgeResult<Option<String>> {
+        self.commit_pending_fixed("memory: update cognition entries")
+    }
+
+    pub(crate) fn commit_pending_consolidation(&self) -> KnowledgeResult<Option<String>> {
+        self.commit_pending_fixed("memory: consolidate cognition entries")
+    }
+
+    fn commit_pending_fixed(&self, message: &'static str) -> KnowledgeResult<Option<String>> {
+        self.initialize()?;
+        let add = self.run_git(["add", "-A"])?;
+        if !add.status.success() {
+            return Err(git_failure("add", add.status.code()));
+        }
+        let diff = self.run_git(["diff", "--cached", "--quiet"])?;
+        match diff.status.code() {
+            Some(0) => return Ok(None),
+            Some(1) => {}
+            code => return Err(git_failure("diff", code)),
+        }
+        let commit = self.run_git(["commit", "--no-gpg-sign", "-m", message])?;
+        if !commit.status.success() {
+            return Err(git_failure("commit", commit.status.code()));
+        }
+        let rev = self.run_git(["rev-parse", "HEAD"])?;
+        if !rev.status.success() {
+            return Err(git_failure("rev-parse", rev.status.code()));
+        }
+        let sha = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+        if sha.is_empty() {
+            Err(KnowledgeError::Git(
+                "git rev-parse returned an empty commit sha".to_string(),
+            ))
+        } else {
+            Ok(Some(sha))
+        }
+    }
+
+    fn run_git<const N: usize>(&self, args: [&str; N]) -> KnowledgeResult<std::process::Output> {
+        Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "OpenSUI Cognition Bot")
+            .env("GIT_AUTHOR_EMAIL", "opensui-cognition@localhost")
+            .env("GIT_COMMITTER_NAME", "OpenSUI Cognition Bot")
+            .env("GIT_COMMITTER_EMAIL", "opensui-cognition@localhost")
+            .output()
+            .map_err(|err| KnowledgeError::Git(format!("failed to execute git: {err}")))
     }
 
     pub fn git_status_short(&self) -> KnowledgeResult<String> {
@@ -250,6 +393,14 @@ impl MemoryDrive {
             ))
         }
     }
+}
+
+fn git_failure(action: &str, code: Option<i32>) -> KnowledgeError {
+    KnowledgeError::Git(format!(
+        "git {action} failed with exit status {}",
+        code.map(|code| code.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    ))
 }
 
 pub fn parse_memory_markdown(path: &str, text: &str) -> Vec<MemoryEntry> {
