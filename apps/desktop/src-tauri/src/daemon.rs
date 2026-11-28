@@ -17,6 +17,7 @@ pub const DEFAULT_ADOPTION_PROOF_PATH: &str = "/api/auth/adoption-proof";
 pub const MAX_HEALTH_ATTEMPTS: u8 = 20;
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ADOPTION_PROOF_MESSAGE_PREFIX: &str = "opensui-adoption-v1:";
+const ADOPTION_PROOF_MAX_RESPONSE_BYTES: u64 = 16 * 1024;
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,8 +603,19 @@ pub fn probe_existing_daemon(url: &Url, timeout: Duration) -> DaemonProbeOutcome
     match crate::loopback_http::get(url, timeout) {
         Ok(response) if is_opensui_health_response(&response) => DaemonProbeOutcome::HealthyOpenSui,
         Ok(_) => DaemonProbeOutcome::UnrecognizedService,
-        Err(_) => DaemonProbeOutcome::Unreachable,
+        Err(error) if is_spawn_eligible_connect_error(&error) => DaemonProbeOutcome::Unreachable,
+        Err(_) => DaemonProbeOutcome::UnrecognizedService,
     }
+}
+
+fn is_spawn_eligible_connect_error(error: &crate::loopback_http::LoopbackHttpError) -> bool {
+    let crate::loopback_http::LoopbackHttpError::Connect(source) = error else {
+        return false;
+    };
+    matches!(
+        source.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable
+    )
 }
 
 fn is_opensui_health_response(response: &crate::loopback_http::LoopbackHttpResponse) -> bool {
@@ -654,11 +666,17 @@ fn verify_daemon_ownership(
     let nonce = generate_adoption_nonce()?;
     let body = serde_json::to_vec(&serde_json::json!({ "nonce": nonce }))
         .expect("serializing a fixed hexadecimal nonce as JSON cannot fail");
-    let response =
-        crate::loopback_http::request("POST", adoption_proof_url, None, Some(&body), timeout)
-            .map_err(|error| DaemonOwnershipProofError::ProofRequestFailed {
-                reason: error.to_string(),
-            })?;
+    let response = crate::loopback_http::request_with_response_limit(
+        "POST",
+        adoption_proof_url,
+        None,
+        Some(&body),
+        timeout,
+        ADOPTION_PROOF_MAX_RESPONSE_BYTES,
+    )
+    .map_err(|error| DaemonOwnershipProofError::ProofRequestFailed {
+        reason: error.to_string(),
+    })?;
     validate_adoption_proof_response(&response, &token, &nonce)
 }
 
@@ -705,22 +723,33 @@ fn validate_adoption_proof_response(
     let Some(proof) = body.get("proof").and_then(|value| value.as_str()) else {
         return Err(DaemonOwnershipProofError::InvalidProofResponse);
     };
-    if !is_lowercase_hex_sha256(proof) {
+    let Some(proof_bytes) = decode_hex_sha256(proof) else {
         return Err(DaemonOwnershipProofError::InvalidProofResponse);
-    }
-    let expected = adoption_proof_hex(daemon_token, sent_nonce);
-    if constant_time_eq(proof.as_bytes(), expected.as_bytes()) {
+    };
+    if adoption_proof_mac(daemon_token, sent_nonce)
+        .verify_slice(&proof_bytes)
+        .is_ok()
+    {
         Ok(())
     } else {
         Err(DaemonOwnershipProofError::ProofMismatch)
     }
 }
 
-fn adoption_proof_hex(daemon_token: &str, nonce: &str) -> String {
+fn adoption_proof_mac(daemon_token: &str, nonce: &str) -> HmacSha256 {
     let mut mac = HmacSha256::new_from_slice(daemon_token.as_bytes())
         .expect("HMAC-SHA256 accepts keys of any length");
     mac.update(format!("{ADOPTION_PROOF_MESSAGE_PREFIX}{nonce}").as_bytes());
-    hex_encode(&mac.finalize().into_bytes())
+    mac
+}
+
+#[cfg(test)]
+fn adoption_proof_hex(daemon_token: &str, nonce: &str) -> String {
+    hex_encode(
+        &adoption_proof_mac(daemon_token, nonce)
+            .finalize()
+            .into_bytes(),
+    )
 }
 
 fn is_lowercase_hex_sha256(value: &str) -> bool {
@@ -728,6 +757,28 @@ fn is_lowercase_hex_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn decode_hex_sha256(value: &str) -> Option<[u8; 32]> {
+    if !is_lowercase_hex_sha256(value) {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = [0_u8; 32];
+    for index in 0..32 {
+        let high = hex_nibble(bytes[index * 2])?;
+        let low = hex_nibble(bytes[index * 2 + 1])?;
+        decoded[index] = (high << 4) | low;
+    }
+    Some(decoded)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -738,16 +789,6 @@ fn hex_encode(bytes: &[u8]) -> String {
         encoded.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     encoded
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
-        == 0
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1386,8 +1427,10 @@ mod tests {
         let data_dir = unique_test_dir(label);
         std::fs::create_dir_all(&data_dir).expect("test data directory is created");
         if let Some(contents) = token_contents {
-            std::fs::write(crate::config::daemon_token_path(&data_dir), contents)
-                .expect("test daemon token is written");
+            crate::config::write_test_daemon_token(
+                &crate::config::daemon_token_path(&data_dir),
+                contents,
+            );
         }
         data_dir
     }
@@ -1402,6 +1445,7 @@ mod tests {
         WrongProof,
         NotFound,
         ValidProofForDifferentNonce,
+        OversizedProof,
     }
 
     #[cfg(unix)]
@@ -1614,16 +1658,16 @@ mod tests {
         if matches!(proof_mode, TestAdoptionProofMode::WrongProof) {
             proof = flip_first_hex_char(&proof);
         }
-        (
-            200,
-            serde_json::json!({
-                "service": "opensui-server",
-                "version": "test-daemon",
-                "nonce": response_nonce,
-                "proof": proof,
-            })
-            .to_string(),
-        )
+        let mut response = serde_json::json!({
+            "service": "opensui-server",
+            "version": "test-daemon",
+            "nonce": response_nonce,
+            "proof": proof,
+        });
+        if matches!(proof_mode, TestAdoptionProofMode::OversizedProof) {
+            response["padding"] = serde_json::Value::String("x".repeat(17 * 1024));
+        }
+        (200, response.to_string())
     }
 
     #[cfg(unix)]
@@ -1642,6 +1686,26 @@ mod tests {
         };
         let flipped = if first == '0' { '1' } else { '0' };
         format!("{flipped}{}", chars.as_str())
+    }
+
+    #[cfg(unix)]
+    fn spawn_raw_listener(response: Option<&'static [u8]>) -> (u16, JoinHandle<()>) {
+        let listener =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("raw test listener binds");
+        let port = listener
+            .local_addr()
+            .expect("raw listener address is available")
+            .port();
+        let handle = thread::spawn(move || {
+            use std::io::Write as _;
+
+            if let Ok((mut stream, _)) = listener.accept() {
+                if let Some(response) = response {
+                    let _ = stream.write_all(response);
+                }
+            }
+        });
+        (port, handle)
     }
 
     #[cfg(unix)]
@@ -1805,6 +1869,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn oversized_adoption_proof_response_is_rejected_before_body_completion() {
+        let token_contents = format!("{TEST_DAEMON_TOKEN}\n");
+        let data_dir = test_data_dir("adopt-oversized-proof", Some(&token_contents));
+        let server =
+            spawn_mock_daemon_server(TEST_DAEMON_TOKEN, TestAdoptionProofMode::OversizedProof);
+        let supervisor = DaemonProcessSupervisor::new(sleep_process_plan_with_data_dir(
+            server.port,
+            Duration::from_millis(100),
+            &data_dir,
+        ))
+        .expect("process supervisor accepts loopback plan");
+
+        let error = supervisor
+            .launch_or_adopt()
+            .expect_err("oversized adoption-proof response must fail closed");
+        assert!(matches!(
+            error,
+            DaemonProcessError::OwnershipVerificationFailed(
+                DaemonOwnershipProofError::ProofRequestFailed { .. }
+            )
+        ));
+        let error_message = error.to_string();
+        assert!(error_message.contains("rogue process"));
+        assert!(error_message.contains("16384"));
+        assert!(matches!(
+            supervisor.lifecycle(),
+            DaemonLifecycleState::Failed { ref reason } if reason.contains("rogue process")
+        ));
+        let requests = server.captured_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /health HTTP/1.1"));
+        assert!(requests[1].starts_with("POST /api/auth/adoption-proof HTTP/1.1"));
+        assert_unauthenticated_proof_request(&requests[1], TEST_DAEMON_TOKEN);
+        assert_no_request_contains_token(&requests, TEST_DAEMON_TOKEN);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn adoption_proof_for_a_different_nonce_is_rejected_as_replay() {
         let token_contents = format!("{TEST_DAEMON_TOKEN}\n");
         let data_dir = test_data_dir("adopt-nonce-replay", Some(&token_contents));
@@ -1866,6 +1969,111 @@ mod tests {
             assert_no_request_contains_token(&requests, TEST_DAEMON_TOKEN);
             let _ = std::fs::remove_dir_all(data_dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_or_adopt_spawns_only_when_connecting_to_a_free_port() {
+        let port = unused_loopback_port();
+        let data_dir = test_data_dir("adopt-free-port", None);
+        let supervisor = DaemonProcessSupervisor::new(sleep_process_plan_with_data_dir(
+            port,
+            Duration::from_millis(200),
+            &data_dir,
+        ))
+        .expect("process supervisor accepts loopback plan");
+
+        let outcome = supervisor
+            .launch_or_adopt()
+            .expect("connection refused means the port is free to spawn on");
+        assert!(matches!(outcome, DaemonAttachOutcome::Spawned(_)));
+        supervisor.shutdown().expect("spawned child shuts down");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_or_adopt_fails_closed_when_listener_resets_or_speaks_garbage() {
+        let cases: [(&str, Option<&'static [u8]>); 2] = [
+            ("reset-after-accept", None),
+            ("garbage-http", Some(b"NOT HTTP\r\n\r\n")),
+        ];
+        for (label, response) in cases {
+            let (port, listener_handle) = spawn_raw_listener(response);
+            let token_contents = format!("{TEST_DAEMON_TOKEN}\n");
+            let data_dir = test_data_dir(label, Some(&token_contents));
+            let supervisor = DaemonProcessSupervisor::new(sleep_process_plan_with_data_dir(
+                port,
+                Duration::from_millis(100),
+                &data_dir,
+            ))
+            .expect("process supervisor accepts loopback plan");
+
+            let error = supervisor
+                .launch_or_adopt()
+                .expect_err("post-connect malformed listeners must fail closed");
+            assert!(matches!(
+                error,
+                DaemonProcessError::EndpointOccupiedByUnrecognizedService
+            ));
+            assert!(matches!(
+                supervisor.lifecycle(),
+                DaemonLifecycleState::Failed { ref reason }
+                    if reason.contains("unrecognized service")
+            ));
+            listener_handle.join().expect("raw listener exits");
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_child_rereads_token_created_after_first_poll() {
+        use std::sync::mpsc;
+
+        let data_dir = test_data_dir("first-run-token-at-t0", None);
+        let server = spawn_mock_daemon_server(TEST_DAEMON_TOKEN, TestAdoptionProofMode::Valid);
+        let supervisor = DaemonProcessSupervisor::new(sleep_process_plan_with_data_dir(
+            server.port,
+            Duration::from_millis(200),
+            &data_dir,
+        ))
+        .expect("process supervisor accepts loopback plan");
+        let pid = supervisor.launch().expect("real child process spawns");
+
+        let first = supervisor.poll_once();
+        assert_eq!(
+            first,
+            DaemonLifecycleState::Starting {
+                pid,
+                health_attempts: 1
+            }
+        );
+        assert!(server.captured_requests().is_empty());
+
+        let token_path = crate::config::daemon_token_path(&data_dir);
+        let (written_tx, written_rx) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            crate::config::write_test_daemon_token(&token_path, &format!("{TEST_DAEMON_TOKEN}\n"));
+            written_tx
+                .send(())
+                .expect("token write completion is reported");
+        });
+        written_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("background token write completes");
+        writer.join().expect("background token writer exits");
+
+        let second = supervisor.poll_once();
+        assert_eq!(second, DaemonLifecycleState::Healthy { pid });
+        let requests = server.captured_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("POST /api/auth/adoption-proof HTTP/1.1"));
+        assert!(requests[1].starts_with("GET /health HTTP/1.1"));
+        assert_unauthenticated_proof_request(&requests[0], TEST_DAEMON_TOKEN);
+
+        supervisor.shutdown().expect("child shuts down gracefully");
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[cfg(unix)]

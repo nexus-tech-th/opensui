@@ -196,13 +196,81 @@ pub fn daemon_token_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn read_daemon_token(data_dir: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(daemon_token_path(data_dir)) {
-        Ok(contents) => {
-            let token = contents.trim();
-            Ok((!token.is_empty()).then(|| token.to_owned()))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    let Some(mut file) = open_daemon_token_file(&daemon_token_path(data_dir))? else {
+        return Ok(None);
+    };
+    let mut contents = String::new();
+    use std::io::Read as _;
+    file.read_to_string(&mut contents)?;
+    let token = contents.trim();
+    Ok((!token.is_empty()).then(|| token.to_owned()))
+}
+
+#[cfg(unix)]
+fn open_daemon_token_file(path: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let symlink_metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if symlink_metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "daemon token must be a regular file, not a symlink",
+        ));
+    }
+
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "daemon token must be a regular file",
+        ));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon token permissions must not allow group or other access",
+        ));
+    }
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn open_daemon_token_file(path: &Path) -> io::Result<Option<fs::File>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "daemon token must be a regular file, not a symlink or special file",
+        ));
+    }
+    fs::File::open(path).map(Some)
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_daemon_token(path: &Path, contents: &str) {
+    fs::write(path, contents).expect("test daemon token is written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("test daemon token permissions are secured");
     }
 }
 
@@ -666,7 +734,7 @@ mod tests {
             read_daemon_token(&data_dir).expect("missing token is optional"),
             None
         );
-        fs::write(daemon_token_path(&data_dir), " \n\t").expect("empty token file is written");
+        write_test_daemon_token(&daemon_token_path(&data_dir), " \n\t");
         assert_eq!(
             read_daemon_token(&data_dir).expect("empty token is optional"),
             None
@@ -678,8 +746,7 @@ mod tests {
     fn daemon_connection_contains_urls_and_trimmed_token_while_debug_redacts_it() {
         let data_dir = temp_data_dir("token");
         let secret = "daemon-token-for-unit-test";
-        fs::write(daemon_token_path(&data_dir), format!("  {secret}\n\n"))
-            .expect("token file is written");
+        write_test_daemon_token(&daemon_token_path(&data_dir), &format!("  {secret}\n\n"));
 
         let config = DesktopConfig {
             data_dir: data_dir.clone(),
@@ -705,6 +772,43 @@ mod tests {
         assert!(!debug.contains(secret));
         assert!(debug.contains("<redacted>"));
 
+        fs::remove_dir_all(data_dir).expect("temporary data directory is removed");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn daemon_token_symlink_is_rejected_on_unix() {
+        let data_dir = temp_data_dir("token-symlink");
+        let target = data_dir.join("real-daemon-token");
+        write_test_daemon_token(&target, "target-token");
+        std::os::unix::fs::symlink(&target, daemon_token_path(&data_dir))
+            .expect("test token symlink is created");
+
+        let error = read_daemon_token(&data_dir).expect_err("token symlink must be rejected");
+        assert!(error.to_string().contains("symlink"));
+        fs::remove_dir_all(data_dir).expect("temporary data directory is removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_token_group_or_other_permissions_are_rejected_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = temp_data_dir("token-permissions");
+        let token_path = daemon_token_path(&data_dir);
+        write_test_daemon_token(&token_path, "permission-test-token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o640))
+            .expect("test token permissions are weakened");
+
+        let error =
+            read_daemon_token(&data_dir).expect_err("group-readable daemon token must be rejected");
+        assert!(error.to_string().contains("permissions"));
+
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600))
+            .expect("test token permissions are restored");
+        assert_eq!(
+            read_daemon_token(&data_dir).expect("owner-only token is accepted"),
+            Some("permission-test-token".to_owned())
+        );
         fs::remove_dir_all(data_dir).expect("temporary data directory is removed");
     }
 }
