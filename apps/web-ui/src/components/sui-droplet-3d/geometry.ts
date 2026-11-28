@@ -68,8 +68,71 @@ export function createDropletGeometry(shape: DropletShape, segments = 48): THREE
   return geometry;
 }
 
-export function createMiniDropGeometry(): THREE.BufferGeometry {
-  const geometry = createDropletGeometry('classic_tear', 20);
-  geometry.scale(0.16, 0.16, 0.16);
+export type DropletDetail = 'lite' | 'full';
+
+const SEGMENTS: Record<DropletDetail, number> = { lite: 32, full: 64 };
+const bodyCache = new Map<string, THREE.BufferGeometry>();
+let miniDrop: THREE.BufferGeometry | null = null;
+
+/** Droplets of the same shape share one geometry for the lifetime of the page. */
+export function getDropletGeometry(shape: DropletShape, detail: DropletDetail): THREE.BufferGeometry {
+  const key = `${shape}:${detail}`;
+  let geometry = bodyCache.get(key);
+  if (!geometry) {
+    geometry = createDropletGeometry(shape, SEGMENTS[detail]);
+    bodyCache.set(key, geometry);
+  }
   return geometry;
+}
+
+const surfaceCache = new Map<string, number>();
+const probeMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+
+/**
+ * How far forward the body reaches at (x, y). Faces and eyewear sit on this: a fixed depth
+ * buried them inside most shapes, so opaque droplets showed no face at all.
+ */
+export function frontSurfaceZ(shape: DropletShape, x: number, y: number): number {
+  const key = `${shape}:${x}:${y}`;
+  let depth = surfaceCache.get(key);
+  if (depth === undefined) {
+    const probe = new THREE.Mesh(getDropletGeometry(shape, 'lite'), probeMaterial);
+    const ray = new THREE.Raycaster(new THREE.Vector3(x, y, 5), new THREE.Vector3(0, 0, -1));
+    depth = ray.intersectObject(probe)[0]?.point.z ?? 0.9;
+    surfaceCache.set(key, depth);
+  }
+  return depth;
+}
+
+/** The dragon's muzzle sticks out in front of the body, so its mouth rides on the muzzle. */
+export const DRAGON_MUZZLE = { y: -0.03, halfDepth: 0.15 } as const;
+
+export function dragonMuzzleZ(): number {
+  return frontSurfaceZ('sui_dragon_chibi', 0, DRAGON_MUZZLE.y) - 0.07;
+}
+
+/** Face-group origin height; every facial feature is positioned relative to it. */
+export const FACE_Y = 0.1;
+
+/** Depth of each facial feature so it rests just proud of this shape's surface. */
+export function faceDepths(shape: DropletShape) {
+  const on = (x: number, y: number, lift: number) => frontSurfaceZ(shape, x, FACE_Y + y) + lift;
+  const mouthOnBody = on(0, -0.16, 0.025);
+  return {
+    eye: on(0.28, 0.13, 0.012),
+    brow: on(0.27, 0.32, 0.024),
+    blush: on(0.43, -0.04, 0.012),
+    mouth:
+      shape === 'sui_dragon_chibi'
+        ? Math.max(mouthOnBody, dragonMuzzleZ() + DRAGON_MUZZLE.halfDepth + 0.012)
+        : mouthOnBody,
+  };
+}
+
+export function getMiniDropGeometry(): THREE.BufferGeometry {
+  if (!miniDrop) {
+    miniDrop = createDropletGeometry('classic_tear', 20);
+    miniDrop.scale(0.16, 0.16, 0.16);
+  }
+  return miniDrop;
 }

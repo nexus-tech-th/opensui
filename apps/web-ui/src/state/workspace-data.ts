@@ -1,5 +1,6 @@
-import { api } from '../lib/api';
+import { api, isUnauthorizedError } from '../lib/api';
 import { createDemoWorkspace } from '../lib/demo-data';
+import { normalizeConnectDevice, normalizeMissionSummary, normalizeProviders } from '../lib/wire';
 import type {
   Agent,
   AttentionItem,
@@ -36,88 +37,251 @@ export interface WorkspaceSnapshot {
 
 export type WorkspaceApiClient = typeof api;
 
-async function orDefault<T>(promise: Promise<T>, fallback: T): Promise<T> {
-  try {
-    return await promise;
-  } catch {
-    return fallback;
+export type PanelKey =
+  | 'agents'
+  | 'threads'
+  | 'attention'
+  | 'providers'
+  | 'missions'
+  | 'playbooks'
+  | 'quotaLimits'
+  | 'quotaCosts'
+  | 'knowledge'
+  | 'forge'
+  | 'sandbox'
+  | 'devices';
+
+export type PanelErrors = Partial<Record<PanelKey, string>>;
+
+export const PANEL_LABELS: Record<PanelKey, string> = {
+  agents: 'your droplets',
+  threads: 'chat threads',
+  attention: 'the Needs You inbox',
+  providers: 'provider status',
+  missions: 'missions',
+  playbooks: 'playbooks',
+  quotaLimits: 'quota limits',
+  quotaCosts: 'cost totals',
+  knowledge: 'knowledge directives',
+  forge: 'pull requests',
+  sandbox: 'sandbox capabilities',
+  devices: 'paired devices',
+};
+
+function list<T>(value: unknown, what: string): T[] {
+  if (!Array.isArray(value)) throw new Error(`The daemon returned an unexpected shape for ${what}`);
+  return value as T[];
+}
+
+function record<T extends object>(value: unknown, what: string): T {
+  if (typeof value !== 'object' || value === null) throw new Error(`The daemon returned an unexpected shape for ${what}`);
+  return value as T;
+}
+
+export const PANEL_LOADERS: Record<PanelKey, (client: WorkspaceApiClient) => Promise<Partial<WorkspaceSnapshot>>> = {
+  agents: async (client) => ({ agents: list<Agent>(await client.listAgents(), 'agents') }),
+  threads: async (client) => ({ threads: list<Thread>(await client.listThreads(), 'threads') }),
+  attention: async (client) => ({ attention: list<AttentionItem>(await client.listAttention(), 'attention') }),
+  providers: async (client) => ({
+    providers: normalizeProviders(list<unknown>(await client.listProviders(), 'providers')),
+  }),
+  missions: async (client) => ({
+    missions: list<unknown>(await client.listMissions(), 'missions').map((mission) => normalizeMissionSummary(mission)),
+  }),
+  playbooks: async (client) => ({ playbooks: list<PlaybookSummaryDto>(await client.listPlaybooks(), 'playbooks') }),
+  quotaLimits: async (client) => {
+    const reply = record<QuotaLimitsResponse>(await client.getQuotaLimits(), 'quota limits');
+    return { quotaLimits: { ...reply, providers: list(reply.providers, 'quota limits') } };
+  },
+  quotaCosts: async (client) => {
+    const reply = record<QuotaCostsResponse>(await client.getQuotaCosts(), 'quota costs');
+    return { quotaCosts: { ...reply, by_provider: list(reply.by_provider, 'quota costs') } };
+  },
+  knowledge: async (client) => ({
+    knowledgeDirectives: list<KnowledgeDirectiveDto>(await client.listKnowledgeDirectives(), 'knowledge directives'),
+  }),
+  forge: async (client) => ({ forgePrs: list<ForgePrSummaryDto>(await client.listForgePrs(), 'pull requests') }),
+  sandbox: async (client) => {
+    const reply = record<SandboxCapabilitiesDto>(await client.getSandboxCapabilities(), 'sandbox capabilities');
+    return { sandboxCapabilities: { ...reply, tiers: list(reply.tiers, 'sandbox capabilities') } };
+  },
+  devices: async (client) => ({
+    connectDevices: list<unknown>(await client.listConnectDevices(), 'devices')
+      .map(normalizeConnectDevice)
+      .filter((device): device is ConnectDeviceDto => device !== null),
+  }),
+};
+
+const PANEL_KEYS = Object.keys(PANEL_LOADERS) as PanelKey[];
+const CORE_PANELS: PanelKey[] = ['agents', 'threads', 'attention'];
+
+export function createEmptySnapshot(): WorkspaceSnapshot {
+  return {
+    providers: [],
+    agents: [],
+    threads: [],
+    messagesByThread: {},
+    delegationsByThread: {},
+    attention: [],
+    missions: [],
+    playbooks: [],
+    quotaLimits: null,
+    quotaCosts: null,
+    knowledgeDirectives: [],
+    forgePrs: [],
+    sandboxCapabilities: null,
+    connectDevices: [],
+  };
+}
+
+export function pickRootThread(threads: Thread[], agentId: string | null): string | null {
+  if (!agentId) return null;
+  const mine = threads
+    .filter((thread) => thread.agent_id === agentId)
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  return (mine.find((thread) => thread.relationship_to_parent === 'root') ?? mine[0])?.id ?? null;
+}
+
+export function pickSelection(
+  snapshot: Pick<WorkspaceSnapshot, 'agents' | 'threads'>,
+  agentId: string | null | undefined,
+  threadId: string | null | undefined,
+): { agentId: string | null; threadId: string | null } {
+  const fallback = snapshot.agents.find((agent) => !agent.hidden_at)?.id ?? snapshot.agents[0]?.id ?? null;
+  const selectedAgent = snapshot.agents.some((agent) => agent.id === agentId) ? (agentId as string) : fallback;
+  const keepThread = snapshot.threads.some((thread) => thread.id === threadId && thread.agent_id === selectedAgent);
+  return { agentId: selectedAgent, threadId: keepThread ? (threadId as string) : pickRootThread(snapshot.threads, selectedAgent) };
+}
+
+export function describeError(error: unknown, fallback = 'Request failed'): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+export interface ThreadData {
+  messages: ThreadMessage[];
+  delegations: DelegatedTask[] | null;
+}
+
+/** Messages are required; a failed delegation list leaves the previous cards in place. */
+export async function loadThreadData(client: WorkspaceApiClient, threadId: string): Promise<ThreadData> {
+  const [messages, delegations] = await Promise.allSettled([
+    client.listMessages(threadId),
+    client.listDelegations(threadId),
+  ]);
+  if (messages.status === 'rejected') throw messages.reason;
+  return {
+    messages: list<ThreadMessage>(messages.value, 'messages'),
+    delegations:
+      delegations.status === 'fulfilled' && Array.isArray(delegations.value) ? delegations.value : null,
+  };
+}
+
+export class DaemonOfflineError extends Error {
+  constructor() {
+    super('The OpenSUI daemon is not reachable');
+    this.name = 'DaemonOfflineError';
   }
 }
 
-export async function fetchLiveWorkspaceSnapshot(client: WorkspaceApiClient = api): Promise<WorkspaceSnapshot> {
-  const [agents, threads, attention, providers] = await Promise.all([
-    client.listAgents(),
-    client.listThreads(),
-    client.listAttention(),
-    orDefault(client.listProviders(), [] as ProviderCapability[]),
-  ]);
+export async function isDaemonHealthy(client: WorkspaceApiClient): Promise<boolean> {
+  try {
+    const health = await client.health();
+    return typeof health?.status === 'string';
+  } catch {
+    return false;
+  }
+}
 
-  const messagePairs = await Promise.all(
-    threads.map(async (thread) => [thread.id, await orDefault(client.listMessages(thread.id), [] as ThreadMessage[])] as const),
-  );
-  const delegationPairs = await Promise.all(
-    threads.map(async (thread) => [thread.id, await orDefault(client.listDelegations(thread.id), [] as DelegatedTask[])] as const),
-  );
+export interface LoadOptions {
+  /** Last known live data. A panel that fails to reload keeps showing it. */
+  previous?: WorkspaceSnapshot;
+  focusAgentId?: string | null;
+  focusThreadId?: string | null;
+}
 
-  const [
-    missions,
-    playbooks,
-    quotaLimits,
-    quotaCosts,
-    knowledgeDirectives,
-    forgePrs,
-    sandboxCapabilities,
-    connectDevices,
-  ] = await Promise.all([
-    orDefault(client.listMissions(), [] as MissionSummaryDto[]),
-    orDefault(client.listPlaybooks(), [] as PlaybookSummaryDto[]),
-    orDefault<QuotaLimitsResponse | null>(client.getQuotaLimits(), null),
-    orDefault<QuotaCostsResponse | null>(client.getQuotaCosts(), null),
-    orDefault(client.listKnowledgeDirectives(), [] as KnowledgeDirectiveDto[]),
-    orDefault(client.listForgePrs(), [] as ForgePrSummaryDto[]),
-    orDefault<SandboxCapabilitiesDto | null>(client.getSandboxCapabilities(), null),
-    orDefault(client.listConnectDevices(), [] as ConnectDeviceDto[]),
-  ]);
+export interface LiveSnapshotResult {
+  snapshot: WorkspaceSnapshot;
+  panelErrors: PanelErrors;
+  loadedThreadIds: string[];
+  threadErrors: Record<string, string>;
+}
 
-  return {
-    providers,
-    agents,
-    threads,
-    messagesByThread: Object.fromEntries(messagePairs),
-    delegationsByThread: Object.fromEntries(delegationPairs),
-    attention,
-    missions,
-    playbooks,
-    quotaLimits,
-    quotaCosts,
-    knowledgeDirectives,
-    forgePrs,
-    sandboxCapabilities,
-    connectDevices,
-  };
+/**
+ * One failing endpoint only degrades its own panel. This throws for exactly two conditions that
+ * affect everything: the daemon rejected our credentials, or it cannot be reached at all.
+ */
+export async function fetchLiveWorkspaceSnapshot(
+  client: WorkspaceApiClient = api,
+  options: LoadOptions = {},
+): Promise<LiveSnapshotResult> {
+  const results = await Promise.allSettled(PANEL_KEYS.map((key) => PANEL_LOADERS[key](client)));
+
+  const unauthorized = results.find((result) => result.status === 'rejected' && isUnauthorizedError(result.reason));
+  if (unauthorized?.status === 'rejected') throw unauthorized.reason;
+
+  const coreFailed = CORE_PANELS.some((key) => results[PANEL_KEYS.indexOf(key)].status === 'rejected');
+  if (coreFailed && !(await isDaemonHealthy(client))) throw new DaemonOfflineError();
+
+  const snapshot: WorkspaceSnapshot = { ...(options.previous ?? createEmptySnapshot()) };
+  const panelErrors: PanelErrors = {};
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') Object.assign(snapshot, result.value);
+    else panelErrors[PANEL_KEYS[index]] = describeError(result.reason);
+  });
+
+  const loadedThreadIds: string[] = [];
+  const threadErrors: Record<string, string> = {};
+  const focus = pickSelection(snapshot, options.focusAgentId, options.focusThreadId).threadId;
+  if (focus) {
+    try {
+      const data = await loadThreadData(client, focus);
+      snapshot.messagesByThread = { ...snapshot.messagesByThread, [focus]: data.messages };
+      if (data.delegations) {
+        snapshot.delegationsByThread = { ...snapshot.delegationsByThread, [focus]: data.delegations };
+      }
+      loadedThreadIds.push(focus);
+    } catch (error) {
+      threadErrors[focus] = describeError(error);
+    }
+  }
+
+  return { snapshot, panelErrors, loadedThreadIds, threadErrors };
 }
 
 export function createDemoWorkspaceSnapshot(): WorkspaceSnapshot {
   return createDemoWorkspace();
 }
 
-export interface WorkspaceHydrationResult {
-  mode: 'live' | 'demo';
-  snapshot: WorkspaceSnapshot;
+export interface WorkspaceHydrationResult extends LiveSnapshotResult {
+  /** `locked` = the daemon is up but rejected our credentials. Demo data is never shown for it. */
+  mode: 'live' | 'demo' | 'locked';
   note: string;
 }
 
-export async function loadWorkspaceSnapshotWithFallback(client: WorkspaceApiClient = api): Promise<WorkspaceHydrationResult> {
+export async function loadWorkspaceSnapshotWithFallback(
+  client: WorkspaceApiClient = api,
+  options: LoadOptions = {},
+): Promise<WorkspaceHydrationResult> {
   try {
-    return {
-      mode: 'live',
-      snapshot: await fetchLiveWorkspaceSnapshot(client),
-      note: 'Connected to opensui-server',
-    };
-  } catch {
+    return { mode: 'live', ...(await fetchLiveWorkspaceSnapshot(client, options)), note: 'Connected to opensui-server' };
+  } catch (error) {
+    if (isUnauthorizedError(error)) {
+      return {
+        mode: 'locked',
+        snapshot: createEmptySnapshot(),
+        panelErrors: {},
+        loadedThreadIds: [],
+        threadErrors: {},
+        note: 'The daemon needs its access token',
+      };
+    }
+    const snapshot = createDemoWorkspaceSnapshot();
     return {
       mode: 'demo',
-      snapshot: createDemoWorkspaceSnapshot(),
+      snapshot,
+      panelErrors: {},
+      loadedThreadIds: snapshot.threads.map((thread) => thread.id),
+      threadErrors: {},
       note: 'Daemon offline — interactive demo workspace seeded locally',
     };
   }

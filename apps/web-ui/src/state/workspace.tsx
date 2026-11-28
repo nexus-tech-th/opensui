@@ -8,23 +8,36 @@ import {
   useRef,
   type ReactNode,
 } from 'react';
-import { api, websocketUrl } from '../lib/api';
+import { api, ApiError, isUnauthorizedError, websocketUrl } from '../lib/api';
+import { ensureRuntimeConfig, setSessionToken } from '../lib/runtime-config';
+import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, useTauriEvent } from '../lib/tauri';
 import {
   createDemoContextPack,
   createDemoForgePrGuide,
   createDemoKnowledgeScanResult,
+  createDemoPairingCompletion,
   createDemoPairingSession,
   createDemoRouteDecision,
   createOfflineAgent,
   createOfflineMission,
   createOfflinePlaybook,
+  demoPinnedAgentIds,
 } from '../lib/demo-data';
-import { isoNow, uid } from '../lib/utils';
+import { writePref } from '../lib/prefs';
+import { isoNow, slugify, uid } from '../lib/utils';
+import {
+  firstAvailableProvider,
+  groupPairingCode,
+  isAbsoluteWorkspacePath,
+  isQueuedReply,
+  isThreadMessage,
+  normalizeConnectDevice,
+  normalizeMissionSummary,
+} from '../lib/wire';
 import type {
+  AccessPolicy,
   Agent,
-  AgentStatus,
   AttentionItem,
-  ConnectDeviceDto,
   ConnectPairingSessionDto,
   ConnectPairRequest,
   ContextPackRequest,
@@ -33,358 +46,59 @@ import type {
   CreateMissionRequest,
   CreatePlaybookRequest,
   DelegatedTask,
+  DelegateTaskRequest,
+  ExecutionRole,
   ForgePrGuideDto,
+  ForgeReviewDecision,
   KnowledgeScanResultDto,
+  MessageMode,
   MissionStatus,
   MissionSummaryDto,
+  ModelTarget,
   PlaybookSummaryDto,
-  ProviderCapability,
-  QueueMode,
   RouterDecisionDto,
   RouterRouteRequest,
   SuiDropletConfig,
   Thread,
   ThreadMessage,
+  UpdateAgentRequest,
   WsServerEvent,
 } from '../types/protocol';
-import { loadWorkspaceSnapshotWithFallback, type WorkspaceSnapshot } from './workspace-data';
+import {
+  describeError,
+  isDaemonHealthy,
+  loadThreadData,
+  loadWorkspaceSnapshotWithFallback,
+  PANEL_LOADERS,
+  type PanelKey,
+} from './workspace-data';
+import {
+  BACKDROP_PREF_KEY,
+  createInitialWorkspaceState,
+  PINNED_PREF_KEY,
+  snapshotFromState,
+  THEME_PREF_KEY,
+  workspaceReducer,
+  type BackdropKey,
+  type NoticeTone,
+  type PendingSend,
+  type ThemeKey,
+  type ViewKey,
+  type WorkspaceState,
+} from './workspace-reducer';
 
-export type ViewKey = 'home' | 'attention' | 'missions' | 'playbooks' | 'quota' | 'connect' | 'settings';
-export type ThemeKey = 'day' | 'onsen' | 'clean';
-export type BackdropKey = 'caustics' | 'onsen' | 'clean';
-export type ConnectionMode = 'connecting' | 'live' | 'demo';
-
-export interface WorkspaceState {
-  connectionMode: ConnectionMode;
-  connectionNote: string | null;
-  refreshing: boolean;
-  lastRefreshAt: string | null;
-  providers: ProviderCapability[];
-  agents: Agent[];
-  threads: Thread[];
-  messagesByThread: Record<string, ThreadMessage[]>;
-  delegationsByThread: Record<string, DelegatedTask[]>;
-  attention: AttentionItem[];
-  missions: MissionSummaryDto[];
-  playbooks: PlaybookSummaryDto[];
-  quotaLimits: WorkspaceSnapshot['quotaLimits'];
-  quotaCosts: WorkspaceSnapshot['quotaCosts'];
-  knowledgeDirectives: WorkspaceSnapshot['knowledgeDirectives'];
-  forgePrs: WorkspaceSnapshot['forgePrs'];
-  prGuidesById: Record<string, ForgePrGuideDto>;
-  sandboxCapabilities: WorkspaceSnapshot['sandboxCapabilities'];
-  connectDevices: ConnectDeviceDto[];
-  activePairing: ConnectPairingSessionDto | null;
-  selectedAgentId: string | null;
-  selectedThreadId: string | null;
-  activeView: ViewKey;
-  theme: ThemeKey;
-  backdrop: BackdropKey;
-  sidebarOpen: boolean;
-  studioOpen: boolean;
-  studioAgentId: string | null;
-  sending: boolean;
-  notice: string | null;
-}
-
-type Action =
-  | { type: 'hydrate'; mode: Exclude<ConnectionMode, 'connecting'>; snapshot: WorkspaceSnapshot; note?: string | null }
-  | { type: 'set-refreshing'; refreshing: boolean }
-  | { type: 'set-view'; view: ViewKey }
-  | { type: 'select-agent'; agentId: string }
-  | { type: 'select-thread'; threadId: string }
-  | { type: 'set-theme'; theme: ThemeKey }
-  | { type: 'set-backdrop'; backdrop: BackdropKey }
-  | { type: 'set-sidebar-open'; open: boolean }
-  | { type: 'open-studio'; agentId?: string | null }
-  | { type: 'close-studio' }
-  | { type: 'set-sending'; sending: boolean }
-  | { type: 'notice'; notice: string | null }
-  | { type: 'upsert-agent'; agent: Agent }
-  | { type: 'upsert-thread'; thread: Thread }
-  | { type: 'upsert-message'; message: ThreadMessage }
-  | { type: 'append-token-delta'; threadId: string; messageId: string; delta: string }
-  | { type: 'set-delegations'; threadId: string; tasks: DelegatedTask[] }
-  | { type: 'upsert-delegation'; task: DelegatedTask }
-  | { type: 'set-attention'; attention: AttentionItem[] }
-  | { type: 'upsert-attention'; item: AttentionItem }
-  | { type: 'remove-attention'; attentionId: string }
-  | { type: 'update-agent-status'; agentId: string; status: AgentStatus }
-  | { type: 'update-droplet-config'; agentId: string; config: SuiDropletConfig }
-  | { type: 'update-thread-context'; threadId: string; used: number; limit: number }
-  | { type: 'upsert-mission'; mission: MissionSummaryDto }
-  | { type: 'update-mission-status'; missionId: string; status: MissionStatus }
-  | { type: 'upsert-playbook'; playbook: PlaybookSummaryDto }
-  | { type: 'set-active-pairing'; pairing: ConnectPairingSessionDto | null }
-  | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
-  | { type: 'mark-device-revoked'; deviceId: string }
-  | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
-  | { type: 'update-pr-status'; prId: string; status: string }
-  | { type: 'set-knowledge-directives'; directives: WorkspaceSnapshot['knowledgeDirectives'] }
-  | { type: 'ws-event'; event: WsServerEvent };
-
-function pickRootThread(threads: Thread[], agentId: string | null): string | null {
-  if (!agentId) return null;
-  return threads.find((thread) => thread.agent_id === agentId && thread.relationship_to_parent === 'root')?.id ??
-    threads.find((thread) => thread.agent_id === agentId)?.id ??
-    null;
-}
-
-function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
-  return items.some((existing) => existing.id === item.id)
-    ? items.map((existing) => (existing.id === item.id ? item : existing))
-    : [...items, item];
-}
-
-export function createInitialWorkspaceState(): WorkspaceState {
-  return {
-    connectionMode: 'connecting',
-    connectionNote: 'Looking for the OpenSUI daemon…',
-    refreshing: false,
-    lastRefreshAt: null,
-    providers: [],
-    agents: [],
-    threads: [],
-    messagesByThread: {},
-    delegationsByThread: {},
-    attention: [],
-    missions: [],
-    playbooks: [],
-    quotaLimits: null,
-    quotaCosts: null,
-    knowledgeDirectives: [],
-    forgePrs: [],
-    prGuidesById: {},
-    sandboxCapabilities: null,
-    connectDevices: [],
-    activePairing: null,
-    selectedAgentId: null,
-    selectedThreadId: null,
-    activeView: 'home',
-    theme: 'day',
-    backdrop: 'caustics',
-    sidebarOpen: false,
-    studioOpen: false,
-    studioAgentId: null,
-    sending: false,
-    notice: null,
-  };
-}
-
-export function workspaceReducer(state: WorkspaceState, action: Action): WorkspaceState {
-  switch (action.type) {
-    case 'hydrate': {
-      const firstAgent = action.snapshot.agents.find((agent) => !agent.hidden_at)?.id ?? action.snapshot.agents[0]?.id ?? null;
-      const selectedAgentId = action.snapshot.agents.some((agent) => agent.id === state.selectedAgentId) ? state.selectedAgentId : firstAgent;
-      const selectedThreadId =
-        state.selectedThreadId && action.snapshot.threads.some((thread) => thread.id === state.selectedThreadId && thread.agent_id === selectedAgentId)
-          ? state.selectedThreadId
-          : pickRootThread(action.snapshot.threads, selectedAgentId);
-      return {
-        ...state,
-        connectionMode: action.mode,
-        connectionNote: action.note ?? (action.mode === 'live' ? 'Connected to opensui-server' : 'Demo workspace — daemon offline'),
-        refreshing: false,
-        lastRefreshAt: isoNow(),
-        providers: action.snapshot.providers,
-        agents: action.snapshot.agents,
-        threads: action.snapshot.threads,
-        messagesByThread: action.snapshot.messagesByThread,
-        delegationsByThread: action.snapshot.delegationsByThread,
-        attention: action.snapshot.attention,
-        missions: action.snapshot.missions,
-        playbooks: action.snapshot.playbooks,
-        quotaLimits: action.snapshot.quotaLimits,
-        quotaCosts: action.snapshot.quotaCosts,
-        knowledgeDirectives: action.snapshot.knowledgeDirectives,
-        forgePrs: action.snapshot.forgePrs,
-        sandboxCapabilities: action.snapshot.sandboxCapabilities,
-        connectDevices: action.snapshot.connectDevices,
-        selectedAgentId,
-        selectedThreadId,
-      };
-    }
-    case 'set-refreshing':
-      return { ...state, refreshing: action.refreshing };
-    case 'set-view':
-      return { ...state, activeView: action.view, sidebarOpen: false };
-    case 'select-agent': {
-      const threadId = pickRootThread(state.threads, action.agentId);
-      return { ...state, selectedAgentId: action.agentId, selectedThreadId: threadId, activeView: 'home', sidebarOpen: false };
-    }
-    case 'select-thread': {
-      const thread = state.threads.find((item) => item.id === action.threadId);
-      return {
-        ...state,
-        selectedThreadId: action.threadId,
-        selectedAgentId: thread?.agent_id ?? state.selectedAgentId,
-        activeView: 'home',
-        sidebarOpen: false,
-      };
-    }
-    case 'set-theme':
-      return { ...state, theme: action.theme };
-    case 'set-backdrop':
-      return { ...state, backdrop: action.backdrop };
-    case 'set-sidebar-open':
-      return { ...state, sidebarOpen: action.open };
-    case 'open-studio':
-      return { ...state, studioOpen: true, studioAgentId: action.agentId ?? state.selectedAgentId };
-    case 'close-studio':
-      return { ...state, studioOpen: false };
-    case 'set-sending':
-      return { ...state, sending: action.sending };
-    case 'notice':
-      return { ...state, notice: action.notice };
-    case 'upsert-agent':
-      return {
-        ...state,
-        agents: upsertById(state.agents, action.agent),
-        selectedAgentId: state.selectedAgentId ?? action.agent.id,
-      };
-    case 'upsert-thread':
-      return { ...state, threads: upsertById(state.threads, action.thread) };
-    case 'upsert-message': {
-      const existing = state.messagesByThread[action.message.thread_id] ?? [];
-      const found = existing.some((message) => message.id === action.message.id);
-      const next = found
-        ? existing.map((message) => (message.id === action.message.id ? action.message : message))
-        : [...existing, action.message];
-      next.sort((a, b) => a.seq - b.seq || a.created_at.localeCompare(b.created_at));
-      return { ...state, messagesByThread: { ...state.messagesByThread, [action.message.thread_id]: next } };
-    }
-    case 'append-token-delta': {
-      const existing = state.messagesByThread[action.threadId] ?? [];
-      return {
-        ...state,
-        messagesByThread: {
-          ...state.messagesByThread,
-          [action.threadId]: existing.map((message) =>
-            message.id === action.messageId ? { ...message, content: message.content + action.delta } : message,
-          ),
-        },
-      };
-    }
-    case 'set-delegations':
-      return { ...state, delegationsByThread: { ...state.delegationsByThread, [action.threadId]: action.tasks } };
-    case 'upsert-delegation': {
-      const existing = state.delegationsByThread[action.task.parent_thread_id] ?? [];
-      const found = existing.some((task) => task.id === action.task.id);
-      return {
-        ...state,
-        delegationsByThread: {
-          ...state.delegationsByThread,
-          [action.task.parent_thread_id]: found
-            ? existing.map((task) => (task.id === action.task.id ? action.task : task))
-            : [...existing, action.task],
-        },
-      };
-    }
-    case 'set-attention':
-      return { ...state, attention: action.attention };
-    case 'upsert-attention':
-      return { ...state, attention: upsertById(state.attention, action.item) };
-    case 'remove-attention':
-      return { ...state, attention: state.attention.filter((item) => item.id !== action.attentionId) };
-    case 'update-agent-status':
-      return {
-        ...state,
-        agents: state.agents.map((agent) => (agent.id === action.agentId ? { ...agent, status: action.status, updated_at: isoNow() } : agent)),
-      };
-    case 'update-droplet-config':
-      return {
-        ...state,
-        agents: state.agents.map((agent) =>
-          agent.id === action.agentId ? { ...agent, droplet_config: action.config, updated_at: isoNow() } : agent,
-        ),
-      };
-    case 'update-thread-context':
-      return {
-        ...state,
-        threads: state.threads.map((thread) =>
-          thread.id === action.threadId
-            ? { ...thread, context_tokens_used: action.used, context_tokens_limit: action.limit, updated_at: isoNow() }
-            : thread,
-        ),
-      };
-    case 'upsert-mission':
-      return { ...state, missions: upsertById(state.missions, action.mission) };
-    case 'update-mission-status':
-      return {
-        ...state,
-        missions: state.missions.map((mission) =>
-          mission.id === action.missionId ? { ...mission, status: action.status, updated_at: isoNow() } : mission,
-        ),
-      };
-    case 'upsert-playbook':
-      return { ...state, playbooks: upsertById(state.playbooks, action.playbook) };
-    case 'set-active-pairing':
-      return { ...state, activePairing: action.pairing };
-    case 'upsert-connect-device':
-      return {
-        ...state,
-        connectDevices: state.connectDevices.some((device) => device.device_id === action.device.device_id)
-          ? state.connectDevices.map((device) => (device.device_id === action.device.device_id ? action.device : device))
-          : [...state.connectDevices, action.device],
-      };
-    case 'mark-device-revoked':
-      return {
-        ...state,
-        connectDevices: state.connectDevices.map((device) =>
-          device.device_id === action.deviceId ? { ...device, revoked: true } : device,
-        ),
-      };
-    case 'set-pr-guide':
-      return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
-    case 'update-pr-status':
-      return {
-        ...state,
-        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId ? { ...pr, status: action.status } : pr)),
-      };
-    case 'set-knowledge-directives':
-      return { ...state, knowledgeDirectives: action.directives };
-    case 'ws-event':
-      return reduceWsEvent(state, action.event);
-    default:
-      return state;
-  }
-}
-
-function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceState {
-  switch (event.type) {
-    case 'agent_status_changed':
-      return workspaceReducer(state, { type: 'update-agent-status', agentId: event.agent_id, status: event.status });
-    case 'thread_state_changed':
-      return {
-        ...state,
-        threads: state.threads.map((thread) =>
-          thread.id === event.thread_id
-            ? {
-                ...thread,
-                work_state: event.work_state,
-                context_tokens_used: event.context.tokens_used,
-                context_tokens_limit: event.context.tokens_limit,
-                updated_at: isoNow(),
-              }
-            : thread,
-        ),
-      };
-    case 'token_delta':
-      return workspaceReducer(state, { type: 'append-token-delta', threadId: event.thread_id, messageId: event.message_id, delta: event.delta });
-    case 'message_appended':
-      return workspaceReducer(state, { type: 'upsert-message', message: event.message });
-    case 'delegation_updated':
-      return workspaceReducer(state, { type: 'upsert-delegation', task: event.task });
-    case 'attention_raised':
-      return workspaceReducer(state, { type: 'upsert-attention', item: event.item });
-    case 'attention_resolved':
-      return workspaceReducer(state, { type: 'remove-attention', attentionId: event.attention_id });
-    case 'checkpoint_recorded':
-      return state;
-    default:
-      return state;
-  }
-}
+export { createInitialWorkspaceState, workspaceReducer } from './workspace-reducer';
+export type {
+  BackdropKey,
+  ConnectionMode,
+  Notice,
+  NoticeTone,
+  PendingSend,
+  ThemeKey,
+  ViewKey,
+  WorkspaceState,
+} from './workspace-reducer';
+export type { PanelKey } from './workspace-data';
 
 export interface SummonInput {
   name: string;
@@ -393,6 +107,15 @@ export interface SummonInput {
   config: SuiDropletConfig;
   provider: string;
   model: string;
+  executionRole: ExecutionRole;
+  workspacePath: string;
+  accessPolicy: AccessPolicy;
+}
+
+export interface PairingCompletionInput {
+  shortCode: string;
+  deviceName: string;
+  platform: string;
 }
 
 interface WorkspaceContextValue {
@@ -403,35 +126,52 @@ interface WorkspaceContextValue {
   setTheme: (theme: ThemeKey) => void;
   setBackdrop: (backdrop: BackdropKey) => void;
   setSidebarOpen: (open: boolean) => void;
-  openStudio: (agentId?: string | null) => void;
+  /** `null` summons a new droplet; an id edits that droplet. */
+  openStudio: (agentId: string | null) => void;
   closeStudio: () => void;
+  togglePin: (agentId: string) => void;
+  seedComposer: (text: string) => void;
+  notify: (message: string, tone?: NoticeTone) => void;
+  dismissNotice: (id: number) => void;
   refreshWorkspace: () => Promise<void>;
-  sendMessage: (content: string, mode: QueueMode) => Promise<void>;
+  unlockDaemon: (token: string, remember: boolean) => Promise<boolean>;
+  retryPanel: (panel: PanelKey) => Promise<boolean>;
+  retryThread: (threadId: string) => Promise<void>;
+  sendMessage: (content: string, mode: MessageMode) => Promise<boolean>;
+  retryPendingSend: (id: string) => Promise<boolean>;
+  dismissPendingSend: (id: string) => void;
   createSideThread: (title?: string) => Promise<Thread | null>;
-  compactThread: () => Promise<void>;
-  summonDroplet: (input: SummonInput) => Promise<void>;
-  updateDropletConfig: (agentId: string, config: SuiDropletConfig) => void;
-  updateAgentStatus: (agentId: string, status: AgentStatus) => void;
-  resolveAttention: (item: AttentionItem, choice: string, secretValue?: string) => Promise<void>;
-  controlDelegation: (task: DelegatedTask, action: 'cancel' | 'steer', note?: string) => void;
-  delegateReviewer: () => Promise<void>;
+  compactThread: () => Promise<boolean>;
+  summonDroplet: (input: SummonInput) => Promise<boolean>;
+  updateAgent: (agentId: string, patch: UpdateAgentRequest) => Promise<boolean>;
+  pauseAllAgents: () => Promise<boolean>;
+  resolveAttention: (item: AttentionItem, choice: string) => Promise<boolean>;
+  /** Sends a raw secret to the vault. The value is never put in state, storage, or messages. */
+  provideSecret: (item: AttentionItem, value: string) => Promise<boolean>;
+  /** Finishes resolving a request whose secret is already stored. */
+  retrySecretResolve: (item: AttentionItem) => Promise<boolean>;
+  cancelDelegation: (task: DelegatedTask, reason?: string) => Promise<boolean>;
+  steerDelegation: (task: DelegatedTask, note: string) => Promise<boolean>;
+  delegateReviewer: () => Promise<boolean>;
   createMission: (input: CreateMissionRequest) => Promise<MissionSummaryDto | null>;
-  pauseMission: (missionId: string) => Promise<void>;
-  resumeMission: (missionId: string) => Promise<void>;
+  pauseMission: (missionId: string) => Promise<boolean>;
+  resumeMission: (missionId: string) => Promise<boolean>;
   createPlaybook: (input: CreatePlaybookRequest) => Promise<PlaybookSummaryDto | null>;
   pairDevice: (input?: ConnectPairRequest) => Promise<ConnectPairingSessionDto | null>;
-  revokeDevice: (deviceId: string) => Promise<void>;
+  completePairing: (input: PairingCompletionInput) => Promise<boolean>;
+  clearPairing: () => void;
+  clearPairingResult: () => void;
+  revokeDevice: (deviceId: string) => Promise<boolean>;
   loadPrGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
-  reviewPullRequest: (prId: string, decision: 'approve' | 'request_changes') => Promise<void>;
+  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string) => Promise<boolean>;
   previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
   scanKnowledge: (repoPath: string) => Promise<KnowledgeScanResultDto | null>;
   createContextPack: (input: ContextPackRequest) => Promise<ContextPackResultDto | null>;
-  dismissNotice: () => void;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
-function makeDemoThread(agent: Agent, title: string, parentThreadId: string | null = null): Thread {
+function makeDemoThread(agent: Agent, title: string, parentThreadId: string | null): Thread {
   const now = isoNow();
   return {
     id: uid('thr'),
@@ -450,7 +190,7 @@ function makeDemoThread(agent: Agent, title: string, parentThreadId: string | nu
     session_epoch: 1,
     repo_path: agent.workspace_path,
     worktree_path: agent.workspace_path,
-    worktree_branch: parentThreadId ? `side/${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` : null,
+    worktree_branch: parentThreadId ? `side/${slugify(title, 'thread')}` : null,
     context_tokens_used: 1_200,
     context_tokens_limit: 200_000,
     last_user_activity_at: now,
@@ -477,458 +217,945 @@ function demoMessage(threadId: string, seq: number, role: ThreadMessage['role'],
   };
 }
 
-function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error ? error.message : fallback;
+function isThread(value: unknown): value is Thread {
+  const thread = value as Partial<Thread> | null;
+  return Boolean(thread && typeof thread.id === 'string' && typeof thread.agent_id === 'string');
 }
 
-function prMatchesAttention(prTitle: string, item: AttentionItem): boolean {
-  if (item.kind !== 'DIFF_APPROVAL' || item.resolved_at) return false;
-  const haystack = `${item.title} ${item.summary}`.toLowerCase();
-  return prTitle
-    .toLowerCase()
-    .split(/[^a-z0-9.]+/)
-    .filter((token) => token.length >= 5)
-    .some((token) => haystack.includes(token));
+function isAgent(value: unknown): value is Agent {
+  const agent = value as Partial<Agent> | null;
+  return Boolean(agent && typeof agent.id === 'string' && typeof agent.name === 'string' && agent.droplet_config);
+}
+
+function reconnectDelayMs(attempt: number): number {
+  return Math.min(15_000, 1_000 * 2 ** Math.max(0, attempt - 1));
+}
+
+export function effectivePinnedIds(state: Pick<WorkspaceState, 'pinnedAgentIds' | 'connectionMode'>): string[] {
+  return state.pinnedAgentIds ?? (state.connectionMode === 'demo' ? demoPinnedAgentIds : []);
 }
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(workspaceReducer, undefined, createInitialWorkspaceState);
   const stateRef = useRef(state);
   const mountedRef = useRef(true);
+  const hydrateRunRef = useRef(0);
+  const noticeIdRef = useRef(0);
+  const busyRef = useRef(new Set<string>());
+  /** Opaque vault references awaiting a successful resolve. Deliberately outside React state. */
+  const vaultRefsRef = useRef(new Map<string, unknown>());
+  const demoTimersRef = useRef(new Set<number>());
   stateRef.current = state;
 
   useEffect(() => {
     mountedRef.current = true;
+    const demoTimers = demoTimersRef.current;
     return () => {
       mountedRef.current = false;
+      demoTimers.forEach((timer) => window.clearTimeout(timer));
+      demoTimers.clear();
     };
   }, []);
 
+  const notify = useCallback((message: string, tone: NoticeTone = 'info') => {
+    noticeIdRef.current += 1;
+    dispatch({ type: 'push-notice', notice: { id: noticeIdRef.current, tone, message } });
+  }, []);
+
+  const fail = useCallback(
+    (what: string, error: unknown) => {
+      const hint = isUnauthorizedError(error) ? ' — the daemon token may have changed. Refresh to unlock.' : '';
+      notify(`${what}: ${describeError(error)}${hint}`, 'error');
+    },
+    [notify],
+  );
+
+  /** One in-flight run per key, so double taps cannot submit a mutation twice. */
+  const runExclusive = useCallback(async (key: string, task: () => Promise<boolean>): Promise<boolean> => {
+    if (busyRef.current.has(key)) return false;
+    busyRef.current.add(key);
+    dispatch({ type: 'set-busy', key, busy: true });
+    try {
+      return await task();
+    } finally {
+      busyRef.current.delete(key);
+      dispatch({ type: 'set-busy', key, busy: false });
+    }
+  }, []);
+
+  const isLive = () => stateRef.current.connectionMode === 'live';
+
   const hydrateWorkspace = useCallback(async () => {
+    hydrateRunRef.current += 1;
+    const run = hydrateRunRef.current;
     dispatch({ type: 'set-refreshing', refreshing: true });
-    const result = await loadWorkspaceSnapshotWithFallback(api);
-    if (!mountedRef.current) return;
-    dispatch({ type: 'hydrate', mode: result.mode, snapshot: result.snapshot, note: result.note });
+    await ensureRuntimeConfig(true);
+    const before = stateRef.current;
+    const result = await loadWorkspaceSnapshotWithFallback(api, {
+      previous: before.connectionMode === 'live' ? snapshotFromState(before) : undefined,
+      focusAgentId: before.selectedAgentId,
+      focusThreadId: before.selectedThreadId,
+    });
+    if (!mountedRef.current || run !== hydrateRunRef.current) return;
+    if (result.mode === 'demo' && stateRef.current.everLive) {
+      dispatch({ type: 'daemon-unreachable' });
+      return;
+    }
+    if (result.mode === 'demo' && stateRef.current.connectionMode === 'demo') {
+      // Still offline: keep whatever the viewer has been playing with.
+      dispatch({ type: 'set-refreshing', refreshing: false });
+      return;
+    }
+    dispatch({ type: 'hydrate', result });
   }, []);
 
   useEffect(() => {
     void hydrateWorkspace();
   }, [hydrateWorkspace]);
 
+  const loadThread = useCallback(async (threadId: string) => {
+    dispatch({ type: 'thread-loading', threadId });
+    try {
+      const data = await loadThreadData(api, threadId);
+      if (mountedRef.current) dispatch({ type: 'thread-loaded', threadId, ...data });
+    } catch (error) {
+      if (mountedRef.current) dispatch({ type: 'thread-failed', threadId, error: describeError(error) });
+    }
+  }, []);
+
+  const selectedThreadStatus = state.selectedThreadId ? state.threadStatus[state.selectedThreadId] : undefined;
   useEffect(() => {
-    if (state.connectionMode !== 'live') return;
+    if (state.connectionMode !== 'live' || !state.selectedThreadId || selectedThreadStatus) return;
+    void loadThread(state.selectedThreadId);
+  }, [state.connectionMode, state.selectedThreadId, selectedThreadStatus, loadThread]);
+
+  useEffect(() => {
+    if (state.connectionMode !== 'live') {
+      dispatch({ type: 'live-socket', status: 'off' });
+      return;
+    }
     let closed = false;
     let socket: WebSocket | null = null;
     let retry: number | undefined;
-    const connect = () => {
+    let attempt = 0;
+    let missedEvents = false;
+
+    const connect = async () => {
+      const config = await ensureRuntimeConfig(attempt > 0);
       if (closed) return;
-      socket = new WebSocket(websocketUrl());
-      socket.onmessage = (message) => {
-        try {
-          const event = JSON.parse(message.data as string) as WsServerEvent;
-          dispatch({ type: 'ws-event', event });
-        } catch {
+      dispatch({ type: 'live-socket', status: attempt > 0 ? 'reconnecting' : 'connecting' });
+      socket = new WebSocket(websocketUrl(config));
+      socket.onopen = () => {
+        attempt = 0;
+        dispatch({ type: 'live-socket', status: 'open' });
+        if (missedEvents) {
+          // Anything broadcast while we were away is gone, so reload the durable state.
+          missedEvents = false;
+          void hydrateWorkspace();
         }
       };
+      socket.onmessage = (message) => {
+        let event: WsServerEvent;
+        try {
+          event = JSON.parse(message.data as string) as WsServerEvent;
+        } catch {
+          return;
+        }
+        dispatch({ type: 'ws-event', event });
+      };
       socket.onclose = () => {
-        if (!closed) retry = window.setTimeout(connect, 5_000);
+        if (closed) return;
+        missedEvents = true;
+        attempt += 1;
+        dispatch({ type: 'live-socket', status: 'reconnecting' });
+        retry = window.setTimeout(() => void connect(), reconnectDelayMs(attempt));
       };
     };
-    connect();
+
+    void connect();
     return () => {
       closed = true;
       if (retry) window.clearTimeout(retry);
       socket?.close();
     };
-  }, [state.connectionMode]);
+  }, [state.connectionMode, hydrateWorkspace]);
+
+  // The desktop app may still be starting its daemon, so keep looking for it from demo mode.
+  useEffect(() => {
+    if (state.connectionMode !== 'demo' || !isTauriRuntime()) return;
+    const timer = window.setInterval(() => {
+      void ensureRuntimeConfig(true)
+        .then(() => isDaemonHealthy(api))
+        .then((healthy) => {
+          if (healthy && mountedRef.current) void hydrateWorkspace();
+        });
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [state.connectionMode, hydrateWorkspace]);
 
   const setActiveView = useCallback((view: ViewKey) => dispatch({ type: 'set-view', view }), []);
   const selectAgent = useCallback((agentId: string) => dispatch({ type: 'select-agent', agentId }), []);
   const selectThread = useCallback((threadId: string) => dispatch({ type: 'select-thread', threadId }), []);
-  const setTheme = useCallback((theme: ThemeKey) => dispatch({ type: 'set-theme', theme }), []);
-  const setBackdrop = useCallback((backdrop: BackdropKey) => dispatch({ type: 'set-backdrop', backdrop }), []);
-  const setSidebarOpen = useCallback((open: boolean) => dispatch({ type: 'set-sidebar-open', open }), []);
-  const openStudio = useCallback((agentId?: string | null) => dispatch({ type: 'open-studio', agentId }), []);
-  const closeStudio = useCallback(() => dispatch({ type: 'close-studio' }), []);
-  const dismissNotice = useCallback(() => dispatch({ type: 'notice', notice: null }), []);
-  const refreshWorkspace = useCallback(async () => hydrateWorkspace(), [hydrateWorkspace]);
-
-  const createThreadForAgent = useCallback(async (agent: Agent, title: string, parentThreadId: string | null): Promise<Thread> => {
-    if (stateRef.current.connectionMode === 'live') {
-      const thread = await api.createThread({ agent_id: agent.id, title, repo_path: agent.workspace_path });
-      dispatch({ type: 'upsert-thread', thread });
-      return thread;
-    }
-    const thread = makeDemoThread(agent, title, parentThreadId);
-    dispatch({ type: 'upsert-thread', thread });
-    return thread;
+  const setTheme = useCallback((theme: ThemeKey) => {
+    writePref(THEME_PREF_KEY, theme);
+    dispatch({ type: 'set-theme', theme });
   }, []);
+  const setBackdrop = useCallback((backdrop: BackdropKey) => {
+    writePref(BACKDROP_PREF_KEY, backdrop);
+    dispatch({ type: 'set-backdrop', backdrop });
+  }, []);
+  const setSidebarOpen = useCallback((open: boolean) => dispatch({ type: 'set-sidebar-open', open }), []);
+  const openStudio = useCallback((agentId: string | null) => dispatch({ type: 'open-studio', agentId }), []);
+  const closeStudio = useCallback(() => dispatch({ type: 'close-studio' }), []);
+  const dismissNotice = useCallback((id: number) => dispatch({ type: 'dismiss-notice', id }), []);
+  const seedComposer = useCallback((text: string) => dispatch({ type: 'seed-composer', text, nonce: Date.now() }), []);
+
+  const togglePin = useCallback((agentId: string) => {
+    const current = effectivePinnedIds(stateRef.current);
+    const next = current.includes(agentId) ? current.filter((id) => id !== agentId) : [...current, agentId];
+    writePref(PINNED_PREF_KEY, JSON.stringify(next));
+    dispatch({ type: 'set-pinned', agentIds: next });
+  }, []);
+
+  const unlockDaemon = useCallback(
+    async (token: string, remember: boolean) => {
+      setSessionToken(token, remember);
+      const result = await loadWorkspaceSnapshotWithFallback(api);
+      if (!mountedRef.current) return false;
+      if (result.mode !== 'live') {
+        setSessionToken(null);
+        notify(
+          result.mode === 'locked' ? 'The daemon rejected that token.' : 'The daemon is not reachable right now.',
+          'error',
+        );
+        return false;
+      }
+      dispatch({ type: 'hydrate', result });
+      notify('Unlocked — connected to your daemon.', 'success');
+      return true;
+    },
+    [notify],
+  );
+
+  const retryPanel = useCallback(
+    async (panel: PanelKey) => {
+      dispatch({ type: 'panel-retrying', panel, retrying: true });
+      try {
+        const data = await PANEL_LOADERS[panel](api);
+        dispatch({ type: 'panel-loaded', panel, data });
+        return true;
+      } catch (error) {
+        dispatch({ type: 'panel-failed', panel, error: describeError(error) });
+        if (isUnauthorizedError(error)) void hydrateWorkspace();
+        return false;
+      } finally {
+        dispatch({ type: 'panel-retrying', panel, retrying: false });
+      }
+    },
+    [hydrateWorkspace],
+  );
+
+  /** Quiet refresh after a mutation. The mutation already succeeded, so failures only mark the panel. */
+  const refreshThreadMessages = useCallback(async (threadId: string): Promise<ThreadMessage[] | null> => {
+    try {
+      const data = await loadThreadData(api, threadId);
+      dispatch({ type: 'thread-loaded', threadId, ...data });
+      return data.messages;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const deliverLive = useCallback(
+    async (send: PendingSend): Promise<boolean> => {
+      const before = new Set((stateRef.current.messagesByThread[send.threadId] ?? []).map((message) => message.id));
+      try {
+        const reply: unknown = await api.sendMessage(send.threadId, send.content, send.mode);
+        if (isQueuedReply(reply)) {
+          // Not in the history yet: the bubble stays until the message appears there.
+          dispatch({ type: 'pending-send-queued', id: send.id });
+        } else {
+          if (isThreadMessage(reply)) dispatch({ type: 'upsert-message', message: reply });
+          dispatch({ type: 'pending-send-removed', id: send.id });
+        }
+        await refreshThreadMessages(send.threadId);
+        return true;
+      } catch (error) {
+        // The daemon may have saved the message before the agent turn failed. Retrying would duplicate it.
+        const history = await refreshThreadMessages(send.threadId);
+        const saved = history?.some(
+          (message) => message.role === 'user' && message.content === send.content && !before.has(message.id),
+        );
+        if (saved) {
+          dispatch({ type: 'pending-send-removed', id: send.id });
+          fail('Your message was saved, but the agent turn failed', error);
+          return false;
+        }
+        const uncertain = history === null || (error instanceof ApiError && error.status === 0);
+        dispatch({
+          type: 'pending-send-failed',
+          id: send.id,
+          error: uncertain
+            ? 'Lost contact with the daemon, so delivery is unconfirmed. Check the thread before retrying.'
+            : describeError(error),
+        });
+        fail('Message not delivered', error);
+        return false;
+      }
+    },
+    [fail, refreshThreadMessages],
+  );
+
+  const sendDemo = useCallback((thread: Thread, content: string, mode: MessageMode) => {
+    const existing = stateRef.current.messagesByThread[thread.id] ?? [];
+    dispatch({
+      type: 'upsert-message',
+      message: demoMessage(thread.id, existing.length + 1, 'user', content, { queue_mode: mode }),
+    });
+    dispatch({ type: 'update-agent-status', agentId: thread.agent_id, status: 'CODING' });
+    const timer = window.setTimeout(() => {
+      demoTimersRef.current.delete(timer);
+      const latest = stateRef.current.messagesByThread[thread.id] ?? [];
+      const opening =
+        mode === 'steer'
+          ? 'Demo reply: I would steer the active turn now.'
+          : mode === 'restart'
+            ? 'Demo reply: I would restart this turn with a fresh context.'
+            : 'Demo reply: I would queue this behind the current turn.';
+      dispatch({
+        type: 'upsert-message',
+        message: demoMessage(thread.id, latest.length + 1, 'assistant', `${opening} Nothing ran — this is the offline demo. 💧`, {
+          queue_mode: mode,
+          demo: true,
+        }),
+      });
+      dispatch({ type: 'update-agent-status', agentId: thread.agent_id, status: 'WAITING_FOR_CHILDREN' });
+    }, 650);
+    demoTimersRef.current.add(timer);
+  }, []);
+
+  const sendMessage = useCallback(
+    async (content: string, mode: MessageMode) => {
+      const trimmed = content.trim();
+      if (!trimmed) return false;
+      const current = stateRef.current;
+      const thread = current.threads.find((item) => item.id === current.selectedThreadId);
+      if (!thread) {
+        notify('Open a chat thread first.', 'error');
+        return false;
+      }
+      dispatch({ type: 'viewer-sent' });
+      if (current.connectionMode !== 'live') {
+        sendDemo(thread, trimmed, mode);
+        return true;
+      }
+      // No global "sending" lock: queueing or steering during a running turn is the whole point.
+      const send: PendingSend = { id: uid('send'), threadId: thread.id, content: trimmed, mode, status: 'sending' };
+      dispatch({ type: 'pending-send', send });
+      return deliverLive(send);
+    },
+    [deliverLive, notify, sendDemo],
+  );
+
+  const retryPendingSend = useCallback(
+    async (id: string) => {
+      const send = stateRef.current.pendingSends.find((item) => item.id === id);
+      if (!send || send.status !== 'failed') return false;
+      const retry: PendingSend = { ...send, status: 'sending', error: undefined };
+      dispatch({ type: 'pending-send', send: retry });
+      return deliverLive(retry);
+    },
+    [deliverLive],
+  );
+
+  const dismissPendingSend = useCallback((id: string) => dispatch({ type: 'pending-send-removed', id }), []);
 
   const createSideThread = useCallback(
     async (title?: string): Promise<Thread | null> => {
       const current = stateRef.current;
       const agent = current.agents.find((item) => item.id === current.selectedAgentId);
       if (!agent) return null;
+      const base = current.threads.find((item) => item.id === current.selectedThreadId && item.agent_id === agent.id);
       const count = current.threads.filter((thread) => thread.agent_id === agent.id && thread.parent_thread_id).length + 1;
-      const thread = await createThreadForAgent(agent, title ?? `🧵 Side Thread #${count}`, current.selectedThreadId);
-      dispatch({ type: 'select-thread', threadId: thread.id });
-      return thread;
-    },
-    [createThreadForAgent],
-  );
-
-  const sendMessage = useCallback(
-    async (content: string, mode: QueueMode) => {
-      const trimmed = content.trim();
-      if (!trimmed) return;
-      const current = stateRef.current;
-      const thread = current.threads.find((item) => item.id === current.selectedThreadId);
-      const agent = current.agents.find((item) => item.id === current.selectedAgentId);
-      if (!thread || !agent) return;
-      dispatch({ type: 'set-sending', sending: true });
-      try {
-        let targetThread = thread;
-        if (mode === 'RESTART') {
-          targetThread = (await createSideThread()) ?? thread;
+      const threadTitle = title ?? `🧵 Side thread #${count}`;
+      let created: Thread | null = null;
+      await runExclusive('fork', async () => {
+        try {
+          if (current.connectionMode !== 'live') {
+            created = makeDemoThread(agent, threadTitle, base?.id ?? null);
+          } else if (base) {
+            const reply: unknown = await api.forkThread(base.id, { title: threadTitle });
+            if (!isThread(reply)) throw new Error('The daemon did not return the forked thread');
+            created = reply;
+          } else {
+            created = await api.createThread({ agent_id: agent.id, title: 'Main Chat', repo_path: agent.workspace_path });
+          }
+          dispatch({ type: 'upsert-thread', thread: created });
+          dispatch({ type: 'select-thread', threadId: created.id });
+          return true;
+        } catch (error) {
+          fail('Could not branch a side thread', error);
+          return false;
         }
-        if (current.connectionMode === 'live') {
-          const reply = await api.sendMessage(targetThread.id, trimmed, mode === 'RESTART');
-          dispatch({ type: 'upsert-message', message: reply });
-          const canonical = await api.listMessages(targetThread.id).catch(() => [] as ThreadMessage[]);
-          canonical.forEach((message) => dispatch({ type: 'upsert-message', message }));
-        } else {
-          const existing = stateRef.current.messagesByThread[targetThread.id] ?? [];
-          const userMessage = demoMessage(targetThread.id, existing.length + 1, 'user', trimmed, { queue_mode: mode });
-          dispatch({ type: 'upsert-message', message: userMessage });
-          dispatch({ type: 'update-agent-status', agentId: agent.id, status: 'CODING' });
-          window.setTimeout(() => {
-            const latest = stateRef.current.messagesByThread[targetThread.id] ?? [];
-            const modeText = mode === 'STEER' ? 'I am steering the active turn immediately' : mode === 'RESTART' ? 'I branched this into a clean side thread' : 'I queued this safely behind the current turn';
-            const reply = demoMessage(
-              targetThread.id,
-              latest.length + 1,
-              'assistant',
-              `${modeText}. I will verify the result in an isolated worktree before asking you to review — no raw secrets or unverified claims in chat. 💧`,
-              { queue_mode: mode, demo: true },
-            );
-            dispatch({ type: 'upsert-message', message: reply });
-            dispatch({ type: 'update-agent-status', agentId: agent.id, status: 'WAITING_FOR_CHILDREN' });
-          }, 650);
-        }
-      } catch (error) {
-        dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to send message') });
-      } finally {
-        dispatch({ type: 'set-sending', sending: false });
-      }
+      });
+      return created;
     },
-    [createSideThread],
+    [fail, runExclusive],
   );
 
   const compactThread = useCallback(async () => {
     const current = stateRef.current;
     const thread = current.threads.find((item) => item.id === current.selectedThreadId);
-    if (!thread) return;
-    if (current.connectionMode === 'live') {
+    if (!thread) return false;
+    return runExclusive('compact', async () => {
+      if (current.connectionMode !== 'live') {
+        dispatch({
+          type: 'update-thread-context',
+          threadId: thread.id,
+          used: Math.max(1_000, Math.floor(thread.context_tokens_used * 0.28)),
+          limit: thread.context_tokens_limit,
+        });
+        notify('Demo compaction complete — the original chat stays visible.', 'success');
+        return true;
+      }
       try {
         await api.compactThread(thread.id);
-        const refreshed = await api.listThreads().catch(() => null);
-        refreshed?.forEach((item) => dispatch({ type: 'upsert-thread', thread: item }));
-        dispatch({ type: 'notice', notice: 'Portable handoff compacted. Full human-visible history remains intact.' });
       } catch (error) {
-        dispatch({ type: 'notice', notice: errorMessage(error, 'Compaction failed') });
+        fail('Compaction failed', error);
+        return false;
       }
-      return;
-    }
-    dispatch({
-      type: 'update-thread-context',
-      threadId: thread.id,
-      used: Math.max(1_000, Math.floor(thread.context_tokens_used * 0.28)),
-      limit: thread.context_tokens_limit,
+      notify('Compacted the provider handoff. Your visible history is unchanged.', 'success');
+      await retryPanel('threads');
+      return true;
     });
-    dispatch({ type: 'notice', notice: 'Demo compaction complete — original chat remains visible.' });
-  }, []);
+  }, [fail, notify, retryPanel, runExclusive]);
 
-  const summonDroplet = useCallback(async (input: SummonInput) => {
-    const current = stateRef.current;
-    const request: CreateAgentRequest = {
-      name: input.name,
-      role_title: input.roleTitle,
-      execution_role: /lead|orchestrat|own/i.test(input.prompt) ? 'ORCHESTRATOR' : 'SPECIALIST',
-      workspace_path: `/workspace/opensui/${input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-      standing_instructions: input.prompt,
-      droplet_config: input.config,
-      primary_provider: input.provider,
-      primary_model: input.model,
-      reasoning_effort: 'high',
-      backup_models: [],
-      delegation_policy: {
-        max_concurrent_children: 4,
-        allowed_providers: ['claude-code', 'codex', 'gemini', 'opencode', 'mock'],
-        permission_ceiling: 'ASK_FIRST',
-        enforce_cross_provider_review: true,
-      },
-      access_policy: 'ASK_FIRST',
-      busy_message_mode: 'QUEUE',
-      handoff_token_cap: 16_000,
-      auto_compact_threshold_pct: 75,
-    };
-    try {
-      let agent: Agent;
-      if (current.connectionMode === 'live') {
-        agent = await api.createAgent(request);
-      } else {
-        agent = createOfflineAgent(input.name, input.roleTitle, input.config, input.prompt);
+  const summonDroplet = useCallback(
+    async (input: SummonInput) => {
+      const current = stateRef.current;
+      const workspacePath = input.workspacePath.trim();
+      if (!isAbsoluteWorkspacePath(workspacePath)) {
+        notify('Enter the absolute path of a real workspace folder on the daemon host.', 'error');
+        return false;
       }
-      dispatch({ type: 'upsert-agent', agent });
-      const thread = await createThreadForAgent(agent, 'Main Chat', null);
-      dispatch({ type: 'select-agent', agentId: agent.id });
-      dispatch({ type: 'select-thread', threadId: thread.id });
-      dispatch({ type: 'close-studio' });
-      dispatch({ type: 'notice', notice: `${input.name} splashed into the workspace!` });
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to summon droplet') });
-    }
-  }, [createThreadForAgent]);
+      const available = current.providers.filter((provider) => provider.binary_available).map((provider) => provider.provider_id);
+      const request: CreateAgentRequest = {
+        name: input.name,
+        role_title: input.roleTitle,
+        execution_role: input.executionRole,
+        workspace_path: workspacePath,
+        standing_instructions: input.prompt,
+        droplet_config: input.config,
+        primary_provider: input.provider,
+        primary_model: input.model,
+        reasoning_effort: 'high',
+        backup_models: [],
+        delegation_policy: {
+          max_concurrent_children: 4,
+          allowed_providers: Array.from(new Set([input.provider, ...available])),
+          // Children can never exceed their parent, so the ceiling starts at the parent's own policy.
+          permission_ceiling: input.accessPolicy,
+          enforce_cross_provider_review: true,
+        },
+        access_policy: input.accessPolicy,
+        busy_message_mode: 'QUEUE',
+        handoff_token_cap: 16_000,
+        auto_compact_threshold_pct: 75,
+      };
+      return runExclusive('summon', async () => {
+        let agent: Agent;
+        try {
+          agent = current.connectionMode === 'live' ? await api.createAgent(request) : createOfflineAgent(request);
+        } catch (error) {
+          fail('Unable to summon droplet', error);
+          return false;
+        }
+        dispatch({ type: 'upsert-agent', agent });
+        try {
+          const thread =
+            current.connectionMode === 'live'
+              ? await api.createThread({ agent_id: agent.id, title: 'Main Chat', repo_path: agent.workspace_path })
+              : makeDemoThread(agent, 'Main Chat', null);
+          dispatch({ type: 'upsert-thread', thread });
+          dispatch({ type: 'select-agent', agentId: agent.id });
+          notify(`${agent.name} splashed into the workspace!`, 'success');
+        } catch (error) {
+          dispatch({ type: 'select-agent', agentId: agent.id });
+          fail(`${agent.name} was summoned, but its Main Chat could not be created`, error);
+        }
+        dispatch({ type: 'close-studio' });
+        return true;
+      });
+    },
+    [fail, notify, runExclusive],
+  );
 
-  const updateDropletConfig = useCallback((agentId: string, config: SuiDropletConfig) => {
-    dispatch({ type: 'update-droplet-config', agentId, config });
-  }, []);
+  const updateAgent = useCallback(
+    async (agentId: string, patch: UpdateAgentRequest) => {
+      const agent = stateRef.current.agents.find((item) => item.id === agentId);
+      if (!agent) return false;
+      return runExclusive(`agent:${agentId}`, async () => {
+        if (!isLive()) {
+          dispatch({ type: 'upsert-agent', agent: { ...agent, ...patch, updated_at: isoNow() } });
+          notify(`Demo: updated ${patch.name ?? agent.name} locally.`, 'success');
+          return true;
+        }
+        try {
+          const reply: unknown = await api.updateAgent(agentId, patch);
+          if (isAgent(reply)) dispatch({ type: 'upsert-agent', agent: reply });
+          else await retryPanel('agents');
+          notify(`Saved ${patch.name ?? agent.name} to the daemon.`, 'success');
+          return true;
+        } catch (error) {
+          fail(`Could not save ${agent.name}`, error);
+          return false;
+        }
+      });
+    },
+    [fail, notify, retryPanel, runExclusive],
+  );
 
-  const updateAgentStatus = useCallback((agentId: string, status: AgentStatus) => {
-    dispatch({ type: 'update-agent-status', agentId, status });
-  }, []);
+  const pauseAllAgents = useCallback(
+    async () =>
+      runExclusive('pause-all', async () => {
+        if (!isLive()) {
+          stateRef.current.agents.forEach((agent) =>
+            dispatch({ type: 'update-agent-status', agentId: agent.id, status: 'PAUSED' }),
+          );
+          notify('Demo: every droplet is napping.', 'success');
+          return true;
+        }
+        let count: number | undefined;
+        try {
+          count = (await api.pauseAllAgents())?.paused_count;
+        } catch (error) {
+          fail('Could not pause the agents', error);
+          return false;
+        }
+        notify(
+          typeof count === 'number' ? `Paused ${count} droplet${count === 1 ? '' : 's'}.` : 'Pause request accepted.',
+          'success',
+        );
+        await retryPanel('agents');
+        return true;
+      }),
+    [fail, notify, retryPanel, runExclusive],
+  );
 
-  const resolveAttention = useCallback(async (item: AttentionItem, choice: string, secretValue?: string) => {
-    const payload: Record<string, unknown> = { choice };
-    if (secretValue) {
-      payload.secret_reference = `vault://local/${item.id}`;
-      payload.secret_handling = 'brokered-never-persisted-in-transcript';
-    }
-    if (stateRef.current.connectionMode === 'live') {
+  /** Sends the decision; the card only leaves once the daemon confirms. */
+  const submitResolution = useCallback(
+    async (item: AttentionItem, payload: Record<string, unknown>, successMessage: string): Promise<boolean> => {
+      if (!isLive()) {
+        dispatch({ type: 'remove-attention', attentionId: item.id });
+        notify(successMessage, 'success');
+        return true;
+      }
       try {
-        await api.resolveAttention(item.id, payload);
-      } catch {
-        dispatch({ type: 'notice', notice: 'Could not reach daemon; resolving locally for this view only.' });
+        const reply = await api.resolveAttention(item.id, payload);
+        if (reply?.resolved === false) throw new Error('The daemon did not mark this request resolved');
+      } catch (error) {
+        if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
+          notify(`“${item.title}” was already resolved or no longer exists. Reloading the inbox.`, 'error');
+          await retryPanel('attention');
+        } else {
+          fail(`Could not resolve “${item.title}” — the card is still open`, error);
+        }
+        return false;
       }
-    }
-    dispatch({ type: 'remove-attention', attentionId: item.id });
-    dispatch({ type: 'notice', notice: secretValue ? 'Secret handed to the brokered vault path — never stored in chat.' : `Resolved: ${choice}` });
-  }, []);
+      vaultRefsRef.current.delete(item.id);
+      dispatch({ type: 'remove-attention', attentionId: item.id });
+      notify(successMessage, 'success');
+      return true;
+    },
+    [fail, notify, retryPanel],
+  );
 
-  const controlDelegation = useCallback((task: DelegatedTask, action: 'cancel' | 'steer', note?: string) => {
-    const next: DelegatedTask = {
-      ...task,
-      work_state: action === 'cancel' ? 'cancelled' : 'working',
-      summary: action === 'cancel' ? 'Cancelled by human from interactive subagent card.' : `${task.summary ?? ''}\nSteer note: ${note ?? 'Please adjust course.'}`.trim(),
-      updated_at: isoNow(),
-    };
-    dispatch({ type: 'upsert-delegation', task: next });
-    dispatch({
-      type: 'notice',
-      notice:
-        stateRef.current.connectionMode === 'live'
-          ? 'Control intent recorded locally. A dedicated REST cancel/steer endpoint is still needed in opensui-server.'
-          : action === 'cancel'
-            ? 'Demo subagent cancelled.'
-            : 'Demo steer note sent to subagent.',
-    });
-  }, []);
+  const resolveAttention = useCallback(
+    async (item: AttentionItem, choice: string) =>
+      runExclusive(`attention:${item.id}`, () => submitResolution(item, { choice }, `Resolved: ${choice}`)),
+    [runExclusive, submitResolution],
+  );
+
+  const resolveWithVaultRef = useCallback(
+    (item: AttentionItem, name: string) =>
+      submitResolution(
+        item,
+        { choice: 'Provide once', secret_ref: vaultRefsRef.current.get(item.id) },
+        `Stored in the daemon vault as “${name}”. Only its reference was sent back to the agent.`,
+      ),
+    [submitResolution],
+  );
+
+  const provideSecret = useCallback(
+    async (item: AttentionItem, value: string) => {
+      if (!value) return false;
+      return runExclusive(`attention:${item.id}`, async () => {
+        if (!isLive()) {
+          dispatch({ type: 'remove-attention', attentionId: item.id });
+          notify('Demo only — nothing was stored or sent anywhere.', 'info');
+          return true;
+        }
+        const name = `${slugify(item.title, 'secret').slice(0, 40)}-${slugify(item.id).slice(-8)}`;
+        let storedName: string;
+        try {
+          const reply = await api.createSecret({ name, value, scope_thread_id: item.thread_id ?? undefined });
+          vaultRefsRef.current.set(item.id, reply.secret_ref);
+          storedName = reply.name || name;
+        } catch (error) {
+          // `api.createSecret` has already scrubbed the value out of the message.
+          fail('The secret was not stored. Paste it again to retry', error);
+          return false;
+        }
+        dispatch({ type: 'vault-receipt', attentionId: item.id, name: storedName });
+        return resolveWithVaultRef(item, storedName);
+      });
+    },
+    [fail, notify, resolveWithVaultRef, runExclusive],
+  );
+
+  const retrySecretResolve = useCallback(
+    async (item: AttentionItem) => {
+      const name = stateRef.current.vaultReceipts[item.id];
+      if (!name || !vaultRefsRef.current.has(item.id)) return false;
+      return runExclusive(`attention:${item.id}`, () => resolveWithVaultRef(item, name));
+    },
+    [resolveWithVaultRef, runExclusive],
+  );
+
+  const cancelDelegation = useCallback(
+    async (task: DelegatedTask, reason?: string) =>
+      runExclusive(`delegation:${task.id}`, async () => {
+        if (isLive()) {
+          try {
+            await api.cancelDelegation(task.id, reason?.trim() || undefined);
+          } catch (error) {
+            fail(`Could not cancel “${task.title}” — it may still be running`, error);
+            return false;
+          }
+        }
+        dispatch({
+          type: 'upsert-delegation',
+          task: { ...task, work_state: 'cancelled', updated_at: isoNow() },
+        });
+        notify(isLive() ? `Cancelled “${task.title}”.` : 'Demo subagent cancelled.', 'success');
+        if (isLive()) await refreshThreadMessages(task.parent_thread_id);
+        return true;
+      }),
+    [fail, notify, refreshThreadMessages, runExclusive],
+  );
+
+  const steerDelegation = useCallback(
+    async (task: DelegatedTask, note: string) => {
+      const trimmed = note.trim();
+      if (!trimmed) return false;
+      return runExclusive(`delegation:${task.id}`, async () => {
+        if (!isLive()) {
+          notify('Demo: steer note noted. Nothing is actually running.', 'success');
+          return true;
+        }
+        try {
+          // A subagent is a thread, so steering it is a steer-mode message to that thread.
+          await api.sendMessage(task.child_thread_id, trimmed, 'steer');
+        } catch (error) {
+          fail(`Could not steer “${task.title}”`, error);
+          return false;
+        }
+        notify(`Steer note delivered to “${task.title}”.`, 'success');
+        return true;
+      });
+    },
+    [fail, notify, runExclusive],
+  );
 
   const delegateReviewer = useCallback(async () => {
     const current = stateRef.current;
     const thread = current.threads.find((item) => item.id === current.selectedThreadId);
-    if (!thread) return;
-    const request = {
+    if (!thread) return false;
+    // Prefer a different installed provider so the review is genuinely independent.
+    const reviewer = current.providers.find(
+      (provider) => provider.binary_available && provider.provider_id !== thread.provider && provider.models.length > 0,
+    );
+    const target: ModelTarget | null = reviewer
+      ? { provider: reviewer.provider_id, model: reviewer.models[0], reasoning_effort: 'high' }
+      : null;
+    const request: DelegateTaskRequest = {
       client_request_id: uid('review_req'),
       title: 'Fresh cross-provider review',
       task: 'Review the current diff adversarially. Report findings by severity, verification gaps, and exact file references.',
-      role: 'review' as const,
-      target: { provider: 'codex', model: 'gpt-5-codex', reasoning_effort: 'high' },
-      isolation: 'worktree' as const,
+      role: 'review',
+      target,
+      isolation: 'worktree',
       base_ref: null,
       target_paths: [],
       verify_command: null,
       max_retries: 2,
       requested_access_policy: null,
       output_schema: null,
-      mode: 'async' as const,
+      mode: 'async',
     };
-    if (current.connectionMode === 'live') {
+    return runExclusive('delegate', async () => {
+      if (current.connectionMode === 'live') {
+        try {
+          const task = await api.delegateTask(thread.id, request);
+          dispatch({ type: 'upsert-delegation', task });
+          notify('Review delegated.', 'success');
+          return true;
+        } catch (error) {
+          fail('Delegation failed', error);
+          return false;
+        }
+      }
+      dispatch({
+        type: 'upsert-delegation',
+        task: {
+          id: uid('task'),
+          client_request_id: request.client_request_id,
+          parent_thread_id: thread.id,
+          child_thread_id: uid('thr_child'),
+          role: request.role,
+          title: request.title,
+          task_prompt: request.task,
+          isolation: request.isolation,
+          target_paths: [],
+          verify_command: null,
+          max_retries: request.max_retries,
+          retry_count: 0,
+          output_schema: null,
+          provider: target?.provider ?? firstAvailableProvider(current.providers)?.provider_id ?? 'codex',
+          model: target?.model ?? null,
+          work_state: 'working',
+          summary: null,
+          output_json: null,
+          delivered_at: null,
+          created_at: isoNow(),
+          updated_at: isoNow(),
+        },
+      });
+      dispatch({ type: 'update-agent-status', agentId: thread.agent_id, status: 'WAITING_FOR_CHILDREN' });
+      return true;
+    });
+  }, [fail, notify, runExclusive]);
+
+  const createMission = useCallback(
+    async (input: CreateMissionRequest): Promise<MissionSummaryDto | null> => {
       try {
-        const task = await api.delegateTask(thread.id, request);
-        dispatch({ type: 'upsert-delegation', task });
-        return;
+        const mission = isLive()
+          ? normalizeMissionSummary(await api.createMission(input))
+          : createOfflineMission(input);
+        if (mission.id) dispatch({ type: 'upsert-mission', mission });
+        else await retryPanel('missions');
+        notify(`Mission “${mission.title}” created.`, 'success');
+        return mission;
       } catch (error) {
-        dispatch({ type: 'notice', notice: errorMessage(error, 'Delegation failed') });
-        return;
-      }
-    }
-    const task: DelegatedTask = {
-      id: uid('task'),
-      ...request,
-      parent_thread_id: thread.id,
-      child_thread_id: uid('thr_child'),
-      task_prompt: request.task,
-      work_state: 'working',
-      retry_count: 0,
-      summary: null,
-      output_json: null,
-      delivered_at: null,
-      created_at: isoNow(),
-      updated_at: isoNow(),
-    };
-    dispatch({ type: 'upsert-delegation', task });
-    dispatch({ type: 'update-agent-status', agentId: thread.agent_id, status: 'WAITING_FOR_CHILDREN' });
-  }, []);
-
-  const createMission = useCallback(async (input: CreateMissionRequest): Promise<MissionSummaryDto | null> => {
-    try {
-      const mission = stateRef.current.connectionMode === 'live' ? await api.createMission(input) : createOfflineMission(input);
-      dispatch({ type: 'upsert-mission', mission });
-      dispatch({ type: 'notice', notice: `Mission “${mission.title}” created.` });
-      return mission;
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to create mission') });
-      return null;
-    }
-  }, []);
-
-  const pauseMission = useCallback(async (missionId: string) => {
-    try {
-      if (stateRef.current.connectionMode === 'live') {
-        const mission = await api.pauseMission(missionId);
-        dispatch({ type: 'upsert-mission', mission });
-      } else {
-        dispatch({ type: 'update-mission-status', missionId, status: 'PAUSED' });
-      }
-      dispatch({ type: 'notice', notice: 'Mission paused gently — workers will stop at the next safe checkpoint.' });
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to pause mission') });
-    }
-  }, []);
-
-  const resumeMission = useCallback(async (missionId: string) => {
-    try {
-      if (stateRef.current.connectionMode === 'live') {
-        const mission = await api.resumeMission(missionId);
-        dispatch({ type: 'upsert-mission', mission });
-      } else {
-        dispatch({ type: 'update-mission-status', missionId, status: 'EXECUTING' });
-      }
-      dispatch({ type: 'notice', notice: 'Mission resumed with quota-aware scheduling.' });
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to resume mission') });
-    }
-  }, []);
-
-  const createPlaybook = useCallback(async (input: CreatePlaybookRequest): Promise<PlaybookSummaryDto | null> => {
-    try {
-      const playbook = stateRef.current.connectionMode === 'live' ? await api.createPlaybook(input) : createOfflinePlaybook(input);
-      dispatch({ type: 'upsert-playbook', playbook });
-      dispatch({ type: 'notice', notice: `Playbook “${playbook.title}” saved.` });
-      return playbook;
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to create playbook') });
-      return null;
-    }
-  }, []);
-
-  const pairDevice = useCallback(async (input: ConnectPairRequest = {}): Promise<ConnectPairingSessionDto | null> => {
-    try {
-      const pairing =
-        stateRef.current.connectionMode === 'live'
-          ? await api.pairConnectDevice(input)
-          : createDemoPairingSession(input.device_name ?? 'Companion device');
-      dispatch({ type: 'set-active-pairing', pairing });
-      dispatch({ type: 'notice', notice: 'Pairing session ready — verify the SAS fingerprint on both screens.' });
-      return pairing;
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to create pairing session') });
-      return null;
-    }
-  }, []);
-
-  const revokeDevice = useCallback(async (deviceId: string) => {
-    try {
-      if (stateRef.current.connectionMode === 'live') {
-        await api.revokeConnectDevice(deviceId);
-      }
-      dispatch({ type: 'mark-device-revoked', deviceId });
-      dispatch({ type: 'notice', notice: 'Device revoked instantly. Existing tokens are no longer trusted.' });
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to revoke device') });
-    }
-  }, []);
-
-  const loadPrGuide = useCallback(async (prId: string): Promise<ForgePrGuideDto | null> => {
-    const cached = stateRef.current.prGuidesById[prId];
-    if (cached) return cached;
-    try {
-      const guide = stateRef.current.connectionMode === 'live' ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
-      dispatch({ type: 'set-pr-guide', guide });
-      return guide;
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to load review guide') });
-      return null;
-    }
-  }, []);
-
-  const reviewPullRequest = useCallback(
-    async (prId: string, decision: 'approve' | 'request_changes') => {
-      const current = stateRef.current;
-      const pr = current.forgePrs.find((item) => item.id === prId);
-      if (!pr) return;
-      const choice = decision === 'approve' ? 'Approve & Open PR' : 'Request Changes';
-      const attention = current.attention.find((item) => prMatchesAttention(pr.title, item));
-      if (attention) {
-        await resolveAttention(attention, choice);
-      } else {
-        dispatch({ type: 'update-pr-status', prId, status: decision === 'approve' ? 'approved' : 'changes_requested' });
-        dispatch({
-          type: 'notice',
-          notice:
-            decision === 'approve'
-              ? 'PR approval recorded in the review tray. The Wave 2 contract exposes guides but not a forge mutation endpoint yet.'
-              : 'Change request recorded in the review tray. The Wave 2 contract exposes guides but not a forge mutation endpoint yet.',
-        });
+        fail('Unable to create mission', error);
+        return null;
       }
     },
-    [resolveAttention],
+    [fail, notify, retryPanel],
   );
 
-  const previewRoute = useCallback(async (input: RouterRouteRequest): Promise<RouterDecisionDto | null> => {
-    try {
-      return stateRef.current.connectionMode === 'live' ? await api.routeTask(input) : createDemoRouteDecision(input);
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to preview smart route') });
-      return null;
-    }
-  }, []);
+  const setMissionPaused = useCallback(
+    async (missionId: string, paused: boolean) => {
+      const previous = stateRef.current.missions.find((mission) => mission.id === missionId);
+      if (!previous) return false;
+      return runExclusive(`mission:${missionId}`, async () => {
+        const demoStatus: MissionStatus = paused ? 'PAUSED' : 'ACTIVE';
+        let mission: MissionSummaryDto;
+        try {
+          if (isLive()) {
+            const reply = paused ? await api.pauseMission(missionId) : await api.resumeMission(missionId);
+            // Merged over the card we already have, so a partial reply can never blank it.
+            mission = normalizeMissionSummary(reply, previous);
+          } else {
+            mission = { ...previous, status: demoStatus, updated_at: isoNow() };
+          }
+        } catch (error) {
+          fail(`Unable to ${paused ? 'pause' : 'resume'} “${previous.title}”`, error);
+          return false;
+        }
+        dispatch({ type: 'upsert-mission', mission: { ...mission, id: missionId } });
+        notify(paused ? `Paused “${mission.title}”.` : `Resumed “${mission.title}”.`, 'success');
+        return true;
+      });
+    },
+    [fail, notify, runExclusive],
+  );
+  const pauseMission = useCallback((missionId: string) => setMissionPaused(missionId, true), [setMissionPaused]);
+  const resumeMission = useCallback((missionId: string) => setMissionPaused(missionId, false), [setMissionPaused]);
 
-  const scanKnowledge = useCallback(async (repoPath: string): Promise<KnowledgeScanResultDto | null> => {
-    try {
-      const result =
-        stateRef.current.connectionMode === 'live' ? await api.scanKnowledge({ repo_path: repoPath }) : createDemoKnowledgeScanResult(repoPath);
-      dispatch({ type: 'notice', notice: `Knowledge scan complete: ${result.directives} directives, ${result.conflicts} conflicts.` });
-      return result;
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to scan knowledge directives') });
-      return null;
-    }
-  }, []);
+  const createPlaybook = useCallback(
+    async (input: CreatePlaybookRequest): Promise<PlaybookSummaryDto | null> => {
+      try {
+        const playbook = isLive() ? await api.createPlaybook(input) : createOfflinePlaybook(input);
+        dispatch({ type: 'upsert-playbook', playbook });
+        if (playbook.is_valid) notify(`Playbook “${playbook.title}” saved and valid.`, 'success');
+        else notify(`Saved “${playbook.title}”, but it needs repair: no valid PIR block was found.`, 'error');
+        return playbook;
+      } catch (error) {
+        fail('Unable to create playbook', error);
+        return null;
+      }
+    },
+    [fail, notify],
+  );
 
-  const createContextPack = useCallback(async (input: ContextPackRequest): Promise<ContextPackResultDto | null> => {
-    try {
-      return stateRef.current.connectionMode === 'live' ? await api.createContextPack(input) : createDemoContextPack(input);
-    } catch (error) {
-      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to build context pack') });
-      return null;
-    }
-  }, []);
+  const pairDevice = useCallback(
+    async (input: ConnectPairRequest = {}): Promise<ConnectPairingSessionDto | null> => {
+      try {
+        const pairing = isLive()
+          ? await api.pairConnectDevice(input)
+          : createDemoPairingSession(input.device_name ?? 'Companion device');
+        dispatch({ type: 'set-active-pairing', pairing });
+        return pairing;
+      } catch (error) {
+        fail('Unable to create a pairing session', error);
+        return null;
+      }
+    },
+    [fail],
+  );
 
-  const value = useMemo<WorkspaceContextValue>(
+  const completePairing = useCallback(
+    async (input: PairingCompletionInput) => {
+      const pairing = stateRef.current.activePairing;
+      if (!pairing) return false;
+      return runExclusive('pairing', async () => {
+        const request = {
+          session_id: pairing.session_id,
+          short_code: groupPairingCode(input.shortCode),
+          device_name: input.deviceName.trim() || undefined,
+          platform: input.platform,
+        };
+        try {
+          if (!isLive() && request.short_code !== groupPairingCode(pairing.short_code)) {
+            throw new Error('That code does not match this pairing session');
+          }
+          const reply = isLive() ? await api.completePairing(request) : createDemoPairingCompletion(request);
+          const device = normalizeConnectDevice(reply?.device);
+          if (reply?.verified !== true || !device) throw new Error('The daemon did not verify the handshake');
+          dispatch({ type: 'pairing-completed', result: { ...reply, device } });
+          dispatch({ type: 'upsert-connect-device', device });
+          notify('Handshake complete. Now compare the SAS on both screens.', 'info');
+          return true;
+        } catch (error) {
+          fail('Pairing was not completed', error);
+          return false;
+        }
+      });
+    },
+    [fail, notify, runExclusive],
+  );
+
+  const clearPairing = useCallback(() => dispatch({ type: 'set-active-pairing', pairing: null }), []);
+  const clearPairingResult = useCallback(() => dispatch({ type: 'clear-pairing-result' }), []);
+
+  const revokeDevice = useCallback(
+    async (deviceId: string) =>
+      runExclusive(`device:${deviceId}`, async () => {
+        try {
+          if (isLive()) await api.revokeConnectDevice(deviceId);
+        } catch (error) {
+          fail('Unable to revoke the device — it is still paired', error);
+          return false;
+        }
+        dispatch({ type: 'mark-device-revoked', deviceId });
+        notify('Device revoked.', 'success');
+        return true;
+      }),
+    [fail, notify, runExclusive],
+  );
+
+  const loadPrGuide = useCallback(
+    async (prId: string): Promise<ForgePrGuideDto | null> => {
+      const cached = stateRef.current.prGuidesById[prId];
+      if (cached) return cached;
+      try {
+        const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
+        dispatch({ type: 'set-pr-guide', guide });
+        return guide;
+      } catch (error) {
+        fail('Unable to load the review guide', error);
+        return null;
+      }
+    },
+    [fail],
+  );
+
+  const reviewPullRequest = useCallback(
+    async (prId: string, decision: ForgeReviewDecision, comment?: string) => {
+      const pr = stateRef.current.forgePrs.find((item) => item.id === prId);
+      if (!pr) {
+        notify('That pull request is no longer tracked.', 'error');
+        return false;
+      }
+      return runExclusive(`pr:${prId}`, async () => {
+        let status = decision === 'approve' ? 'approved' : 'changes_requested';
+        if (isLive()) {
+          try {
+            const reply = await api.reviewForgePr(prId, { decision, comment: comment?.trim() || undefined });
+            status = reply?.status || status;
+          } catch (error) {
+            fail(`Review of #${pr.number} was not recorded`, error);
+            return false;
+          }
+        }
+        dispatch({ type: 'update-pr-status', prId, status });
+        const verb = decision === 'approve' ? 'Approved' : 'Requested changes on';
+        notify(`${isLive() ? '' : 'Demo: '}${verb} #${pr.number} · ${pr.title}`, 'success');
+        return true;
+      });
+    },
+    [fail, notify, runExclusive],
+  );
+
+  const previewRoute = useCallback(
+    async (input: RouterRouteRequest): Promise<RouterDecisionDto | null> => {
+      try {
+        return isLive() ? await api.routeTask(input) : createDemoRouteDecision(input);
+      } catch (error) {
+        fail('Unable to preview the route', error);
+        return null;
+      }
+    },
+    [fail],
+  );
+
+  const scanKnowledge = useCallback(
+    async (repoPath: string): Promise<KnowledgeScanResultDto | null> => {
+      try {
+        const result = isLive() ? await api.scanKnowledge({ repo_path: repoPath }) : createDemoKnowledgeScanResult(repoPath);
+        notify(`Knowledge scan complete: ${result.directives} directives, ${result.conflicts} conflicts.`, 'success');
+        return result;
+      } catch (error) {
+        fail('Unable to scan knowledge directives', error);
+        return null;
+      }
+    },
+    [fail, notify],
+  );
+
+  const createContextPack = useCallback(
+    async (input: ContextPackRequest): Promise<ContextPackResultDto | null> => {
+      try {
+        return isLive() ? await api.createContextPack(input) : createDemoContextPack(input);
+      } catch (error) {
+        fail('Unable to build the context pack', error);
+        return null;
+      }
+    },
+    [fail],
+  );
+
+  useTauriEvent(TAURI_EVENT_OPEN_NEEDS_YOU, () => setActiveView('attention'));
+  useTauriEvent(TAURI_EVENT_AGENTS_PAUSED, () => {
+    // The tray already called the daemon; we only trust what the daemon now reports.
+    if (!isLive()) return;
+    notify('The tray asked to pause all agents. Showing the statuses the daemon reports.', 'info');
+    void retryPanel('agents');
+  });
+
+  const actions = useMemo(
     () => ({
-      state,
       setActiveView,
       selectAgent,
       selectThread,
@@ -937,31 +1164,44 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSidebarOpen,
       openStudio,
       closeStudio,
-      refreshWorkspace,
+      togglePin,
+      seedComposer,
+      notify,
+      dismissNotice,
+      refreshWorkspace: hydrateWorkspace,
+      unlockDaemon,
+      retryPanel,
+      retryThread: loadThread,
       sendMessage,
+      retryPendingSend,
+      dismissPendingSend,
       createSideThread,
       compactThread,
       summonDroplet,
-      updateDropletConfig,
-      updateAgentStatus,
+      updateAgent,
+      pauseAllAgents,
       resolveAttention,
-      controlDelegation,
+      provideSecret,
+      retrySecretResolve,
+      cancelDelegation,
+      steerDelegation,
       delegateReviewer,
       createMission,
       pauseMission,
       resumeMission,
       createPlaybook,
       pairDevice,
+      completePairing,
+      clearPairing,
+      clearPairingResult,
       revokeDevice,
       loadPrGuide,
       reviewPullRequest,
       previewRoute,
       scanKnowledge,
       createContextPack,
-      dismissNotice,
     }),
     [
-      state,
       setActiveView,
       selectAgent,
       selectThread,
@@ -970,30 +1210,46 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSidebarOpen,
       openStudio,
       closeStudio,
-      refreshWorkspace,
+      togglePin,
+      seedComposer,
+      notify,
+      dismissNotice,
+      hydrateWorkspace,
+      unlockDaemon,
+      retryPanel,
+      loadThread,
       sendMessage,
+      retryPendingSend,
+      dismissPendingSend,
       createSideThread,
       compactThread,
       summonDroplet,
-      updateDropletConfig,
-      updateAgentStatus,
+      updateAgent,
+      pauseAllAgents,
       resolveAttention,
-      controlDelegation,
+      provideSecret,
+      retrySecretResolve,
+      cancelDelegation,
+      steerDelegation,
       delegateReviewer,
       createMission,
       pauseMission,
       resumeMission,
       createPlaybook,
       pairDevice,
+      completePairing,
+      clearPairing,
+      clearPairingResult,
       revokeDevice,
       loadPrGuide,
       reviewPullRequest,
       previewRoute,
       scanKnowledge,
       createContextPack,
-      dismissNotice,
     ],
   );
+
+  const value = useMemo<WorkspaceContextValue>(() => ({ state, ...actions }), [state, actions]);
 
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
 }

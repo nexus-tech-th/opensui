@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
-import type { AgentStatus, RestingExpression } from '../../types/protocol';
+import type { AgentStatus, DropletShape, RestingExpression } from '../../types/protocol';
+import { FACE_Y, faceDepths } from './geometry';
+import { useDropletMotion } from './motion';
+import type { Gaze } from './pointer';
 
 function mouthPoints(expression: RestingExpression): THREE.Vector3[] {
   switch (expression) {
@@ -24,52 +27,67 @@ function mouthPoints(expression: RestingExpression): THREE.Vector3[] {
   }
 }
 
-function createMouthGeometry(expression: RestingExpression): THREE.TubeGeometry {
-  const curve = new THREE.CatmullRomCurve3(mouthPoints(expression));
-  return new THREE.TubeGeometry(curve, 20, expression === 'shy' ? 0.014 : 0.019, 8, false);
+const mouthCache = new Map<RestingExpression, THREE.TubeGeometry>();
+
+function getMouthGeometry(expression: RestingExpression): THREE.TubeGeometry {
+  let geometry = mouthCache.get(expression);
+  if (!geometry) {
+    const curve = new THREE.CatmullRomCurve3(mouthPoints(expression));
+    geometry = new THREE.TubeGeometry(curve, 20, expression === 'shy' ? 0.014 : 0.019, 8, false);
+    mouthCache.set(expression, geometry);
+  }
+  return geometry;
 }
 
 interface DropletFaceProps {
+  shape: DropletShape;
   expression: RestingExpression;
   status: AgentStatus;
   accentColor: string;
+  /** Mutable gaze shared with the DOM side; read every frame. */
+  gaze: { gaze: Gaze };
+  hovered?: boolean;
+  celebrating?: boolean;
 }
 
-export function DropletFace({ expression, status, accentColor }: DropletFaceProps) {
+export function DropletFace({ shape, expression, status, accentColor, gaze, hovered = false, celebrating = false }: DropletFaceProps) {
+  const { reduced } = useDropletMotion();
+  const depth = faceDepths(shape);
   const leftEye = useRef<THREE.Group>(null);
   const rightEye = useRef<THREE.Group>(null);
   const leftPupil = useRef<THREE.Mesh>(null);
   const rightPupil = useRef<THREE.Mesh>(null);
   const blinkScale = useRef(1);
   const offset = useMemo(() => Math.random() * 4, []);
-  const mouthGeometry = useMemo(() => createMouthGeometry(expression), [expression]);
+  const mouthGeometry = getMouthGeometry(expression);
+  const pupilTarget = useRef({ x: 0, y: 0 });
 
-  useEffect(() => () => mouthGeometry.dispose(), [mouthGeometry]);
-
-  const restingClosed = expression === 'calm_zen' || status === 'PAUSED';
-  const excited = expression === 'excited' || status === 'NEEDS_REVIEW';
+  const restingClosed = !celebrating && (expression === 'calm_zen' || status === 'PAUSED');
+  const excited = celebrating || expression === 'excited' || status === 'NEEDS_REVIEW';
   const eyeWhite = status === 'PAUSED' ? '#233047' : '#ffffff';
 
   useFrame((state, delta) => {
     const time = state.clock.elapsedTime + offset;
-    const blinkPhase = time % 4.1;
-    const target = restingClosed || blinkPhase < 0.11 ? 0.09 : 1;
-    blinkScale.current += (target - blinkScale.current) * Math.min(1, delta * 18);
+    const blinking = !reduced && time % 4.1 < 0.11;
+    const target = restingClosed || blinking ? 0.09 : 1;
+    blinkScale.current += (target - blinkScale.current) * (reduced ? 1 : Math.min(1, delta * 18));
     for (const eye of [leftEye.current, rightEye.current]) {
       if (eye) eye.scale.y = blinkScale.current;
     }
-    const pointerX = status === 'PAUSED' ? 0 : state.pointer.x;
-    const pointerY = status === 'PAUSED' ? 0 : state.pointer.y;
+    const following = !reduced && status !== 'PAUSED';
+    const ease = Math.min(1, delta * 12);
+    pupilTarget.current.x += ((following ? gaze.gaze.x * 0.032 : 0) - pupilTarget.current.x) * ease;
+    pupilTarget.current.y += ((following ? gaze.gaze.y * 0.024 : 0) - pupilTarget.current.y) * ease;
     for (const pupil of [leftPupil.current, rightPupil.current]) {
       if (!pupil) continue;
-      pupil.position.x = pointerX * 0.025;
-      pupil.position.y = pointerY * 0.018;
+      pupil.position.x = pupilTarget.current.x;
+      pupil.position.y = pupilTarget.current.y;
     }
   });
 
   return (
-    <group position={[0, 0.1, 0.77]}>
-      <group ref={leftEye} position={[-0.28, 0.13, 0]}>
+    <group position={[0, FACE_Y, 0]}>
+      <group ref={leftEye} position={[-0.28, 0.13, depth.eye]}>
         <mesh scale={[0.13, 0.16, 0.045]}>
           <sphereGeometry args={[1, 20, 12]} />
           <meshStandardMaterial color={eyeWhite} roughness={0.28} />
@@ -83,7 +101,7 @@ export function DropletFace({ expression, status, accentColor }: DropletFaceProp
           <meshBasicMaterial color="#ffffff" />
         </mesh>
       </group>
-      <group ref={rightEye} position={[0.28, 0.13, 0]}>
+      <group ref={rightEye} position={[0.28, 0.13, depth.eye]}>
         <mesh scale={[0.13, 0.16, 0.045]}>
           <sphereGeometry args={[1, 20, 12]} />
           <meshStandardMaterial color={eyeWhite} roughness={0.28} />
@@ -99,7 +117,7 @@ export function DropletFace({ expression, status, accentColor }: DropletFaceProp
       </group>
 
       {(expression === 'curious' || expression === 'proud' || expression === 'cool') && (
-        <group position={[0, 0.32, 0.01]}>
+        <group position={[0, 0.32, depth.brow]}>
           <mesh position={[-0.27, expression === 'curious' ? 0.045 : 0, 0]} rotation={[0, 0, expression === 'cool' ? -0.06 : 0.14]}>
             <boxGeometry args={[0.18, 0.024, 0.018]} />
             <meshStandardMaterial color="#18304d" />
@@ -112,22 +130,22 @@ export function DropletFace({ expression, status, accentColor }: DropletFaceProp
       )}
 
       {excited ? (
-        <mesh position={[0, -0.18, 0.018]} scale={[0.105, 0.14, 0.035]}>
+        <mesh position={[0, -0.18, depth.mouth]} scale={[0.105, 0.14, 0.035]}>
           <sphereGeometry args={[1, 20, 12]} />
           <meshStandardMaterial color="#43233f" roughness={0.35} />
         </mesh>
       ) : (
-        <mesh geometry={mouthGeometry} position={[0, -0.15, 0.02]}>
+        <mesh geometry={mouthGeometry} position={[0, -0.15, depth.mouth]} dispose={null}>
           <meshStandardMaterial color="#18304d" roughness={0.38} />
         </mesh>
       )}
 
-      {(expression === 'shy' || expression === 'cheerful' || expression === 'excited') && (
-        <group position={[0, -0.04, -0.005]}>
+      {(hovered || celebrating || expression === 'shy' || expression === 'cheerful' || expression === 'excited') && (
+        <group position={[0, -0.04, depth.blush]}>
           {[-0.43, 0.43].map((x) => (
             <mesh key={x} position={[x, 0, 0]} scale={[0.095, 0.047, 0.018]}>
               <sphereGeometry args={[1, 14, 8]} />
-              <meshBasicMaterial color={accentColor} transparent opacity={expression === 'shy' ? 0.58 : 0.32} />
+              <meshBasicMaterial color={accentColor} transparent opacity={expression === 'shy' || hovered ? 0.58 : 0.32} />
             </mesh>
           ))}
         </group>

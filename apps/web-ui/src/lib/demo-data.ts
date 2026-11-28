@@ -3,6 +3,9 @@ import type {
   Agent,
   AttentionItem,
   ConnectDeviceDto,
+  CreateAgentRequest,
+  ConnectPairCompleteRequest,
+  ConnectPairCompleteResponse,
   ConnectPairingSessionDto,
   ContextPackRequest,
   ContextPackResultDto,
@@ -26,6 +29,7 @@ import type {
   ThreadMessage,
 } from '../types/protocol';
 import { crockfordBase32Code, isoNow, uid } from './utils';
+import { groupPairingCode, PAIRING_CODE_LENGTH } from './wire';
 
 function minutesAgo(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
@@ -172,7 +176,7 @@ export function createDemoMissions(): MissionSummaryDto[] {
     {
       id: 'mission_parity',
       title: 'iOS ➔ Android Parity Matrix',
-      mode: 'CROSS_PLATFORM_PARITY_SYNC',
+      mode: 'PARITY_SYNC',
       status: 'EXECUTING',
       progress_pct: 58,
       active_items: 12,
@@ -183,7 +187,7 @@ export function createDemoMissions(): MissionSummaryDto[] {
     {
       id: 'mission_openSUI_wave2',
       title: 'OpenSUI Wave 2 Control Plane',
-      mode: 'AUTONOMOUS_SDLC',
+      mode: 'GREENFIELD_BUILD',
       status: 'VERIFYING',
       progress_pct: 74,
       active_items: 5,
@@ -194,7 +198,7 @@ export function createDemoMissions(): MissionSummaryDto[] {
     {
       id: 'mission_quiet_watch',
       title: 'Quiet Repository Watchtower',
-      mode: 'ZERO_TOKEN_WATCH',
+      mode: 'PR_WATCH',
       status: 'WATCHING',
       progress_pct: 91,
       active_items: 2,
@@ -210,7 +214,7 @@ export function createOfflineMission(input: CreateMissionRequest): MissionSummar
     id: uid('mission'),
     title: input.title,
     mode: input.mode,
-    status: 'DRAFT',
+    status: 'ACTIVE',
     progress_pct: 0,
     active_items: 0,
     completed_items: 0,
@@ -257,8 +261,9 @@ export function createOfflinePlaybook(input: CreatePlaybookRequest): PlaybookSum
     slug: input.slug,
     title: input.title,
     description: input.markdown.split('\n').find((line) => line.trim().length > 0)?.replace(/^#+\s*/, '').slice(0, 140) ?? 'Custom OpenSUI playbook',
-    node_count: Math.max(1, (input.markdown.match(/^##?\s+/gm) ?? []).length),
-    is_valid: input.markdown.trim().length > 0,
+    node_count: Math.max(1, (input.markdown.match(/"kind"\s*:/g) ?? input.markdown.match(/^##?\s+/gm) ?? []).length),
+    // The demo only checks that a PIR block exists; the daemon runs the real validator.
+    is_valid: /```(json opensui-pir|opensui-pir|json)\s*\n/.test(input.markdown),
     updated_at: isoNow(),
   };
 }
@@ -269,8 +274,9 @@ export function createDemoQuotaLimits(): QuotaLimitsResponse {
     providers: [
       {
         provider_id: 'claude-code',
+        account_id: 'claude-code:demo',
         label: 'Claude',
-        account_email: 'thanakrit@example.com',
+        account_email: 'you@example.com',
         used_pct: 64,
         remaining_pct: 36,
         human_reserve_pct: 20,
@@ -281,6 +287,7 @@ export function createDemoQuotaLimits(): QuotaLimitsResponse {
       },
       {
         provider_id: 'codex',
+        account_id: 'codex:demo',
         label: 'Codex',
         account_email: 'workspace-pool@example.com',
         used_pct: 48,
@@ -293,6 +300,7 @@ export function createDemoQuotaLimits(): QuotaLimitsResponse {
       },
       {
         provider_id: 'gemini',
+        account_id: 'gemini:demo',
         label: 'Gemini',
         account_email: null,
         used_pct: 37,
@@ -305,6 +313,7 @@ export function createDemoQuotaLimits(): QuotaLimitsResponse {
       },
       {
         provider_id: 'opencode',
+        account_id: 'opencode:demo',
         label: 'OpenCode',
         account_email: 'byo-subscription@example.com',
         used_pct: 73,
@@ -317,6 +326,7 @@ export function createDemoQuotaLimits(): QuotaLimitsResponse {
       },
       {
         provider_id: 'local-gpu',
+        account_id: 'local-gpu:demo',
         label: 'Local GPU',
         account_email: null,
         used_pct: 22,
@@ -395,7 +405,20 @@ export function createDemoContextPack(input: ContextPackRequest): ContextPackRes
       { path: 'apps/web-ui/src/state/workspace.tsx', symbol: 'WorkspaceProvider', score: 0.91 },
       { path: 'apps/web-ui/src/lib/api.ts', symbol: 'api', score: 0.89 },
     ],
-    summary_markdown: `Context pack for **${input.query}** in \`${input.repo_path}\`: prioritized the OpenSUI mission contract, exact frontend wire DTOs, offline demo fallback, and shared-canvas performance invariant.`,
+    summary_markdown: [
+      '## Demo context pack',
+      '',
+      `Query: **${input.query}** in \`${input.repo_path}\`.`,
+      '',
+      '### Read these first',
+      '- `docs/SPEC.md` — mission state machine',
+      '- `apps/web-ui/src/state/workspace.tsx` — live and demo wiring',
+      '',
+      '### Verify with',
+      '```bash',
+      'pnpm exec tsc --noEmit && pnpm test',
+      '```',
+    ].join('\n'),
   };
 }
 
@@ -469,14 +492,13 @@ export function createDemoForgePrGuide(prId: string): ForgePrGuideDto {
 
 export function createDemoSandboxCapabilities(): SandboxCapabilitiesDto {
   return {
-    active_tier: 'Tier1OsSandbox',
+    active_tier: 'tier1',
     bwrap_available: true,
-    container_runtime: 'podman',
+    container_runtime: null,
     tiers: [
-      { tier: 'Tier0LocalTrusted', available: true, label: 'Tier 0 Local' },
-      { tier: 'Tier1OsSandbox', available: true, label: 'Tier 1 Bubblewrap' },
-      { tier: 'Tier2RootlessContainer', available: true, label: 'Tier 2 Rootless Container' },
-      { tier: 'Tier3MicroVm', available: false, label: 'Tier 3 MicroVM' },
+      { tier: 'tier0', available: true, label: 'Tier 0 · trusted local process' },
+      { tier: 'tier1', available: true, label: 'Tier 1 · Linux bubblewrap OS sandbox' },
+      { tier: 'tier2', available: false, label: 'Tier 2 · rootless container' },
     ],
   };
 }
@@ -485,7 +507,7 @@ export function createDemoConnectDevices(): ConnectDeviceDto[] {
   return [
     {
       device_id: 'device_iphone_sui',
-      name: 'Thanakrit’s iPhone',
+      name: 'My Companion Phone',
       platform: 'ios',
       access_level: 'approve-and-review',
       fingerprint: 'SAS 7F4A-9C2E-31D8',
@@ -515,26 +537,89 @@ export function createDemoConnectDevices(): ConnectDeviceDto[] {
 
 export function createDemoPairingSession(deviceName = 'Companion device'): ConnectPairingSessionDto {
   const sessionId = uid('pair');
-  const shortCode = crockfordBase32Code(8);
-  const sas = `${crockfordBase32Code(4)}-${crockfordBase32Code(4)}-${crockfordBase32Code(4)}`;
+  const raw = crockfordBase32Code(PAIRING_CODE_LENGTH);
   return {
     session_id: sessionId,
-    qr_uri: `opensui://connect/pair?session=${encodeURIComponent(sessionId)}&code=${shortCode}&name=${encodeURIComponent(deviceName)}`,
-    short_code: shortCode,
-    sas_fingerprint: sas,
+    // A demo offer carries no key material; real offers do, which is why this is never shown as text.
+    qr_uri: `opensui://pair?demo=1&session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(deviceName)}`,
+    short_code: groupPairingCode(raw),
+    sas_fingerprint: '',
+    sas_verified: false,
     expires_at: minutesFromNow(5),
   };
 }
 
+export function createDemoPairingCompletion(request: ConnectPairCompleteRequest): ConnectPairCompleteResponse {
+  const sas = groupPairingCode(crockfordBase32Code(PAIRING_CODE_LENGTH));
+  return {
+    device: {
+      device_id: uid('device'),
+      name: request.device_name?.trim() || 'My Companion Phone',
+      platform: request.platform ?? 'ios',
+      access_level: 'task-delegate',
+      fingerprint: `DEMO ${sas}`,
+      last_seen_at: isoNow(),
+      revoked: false,
+    },
+    sas_fingerprint: sas,
+    verified: true,
+  };
+}
+
 export function createDemoProviderCapabilities(): ProviderCapability[] {
+  const provider = (provider_id: string, display_name: string, models: string[], binary_available = true): ProviderCapability => ({
+    provider_id,
+    display_name,
+    binary_available,
+    models,
+    supports_mcp: provider_id !== 'local',
+    supports_resume: provider_id === 'claude-code',
+  });
   return [
-    { id: 'claude-code', provider: 'claude-code', display_name: 'Claude Code', models: ['Claude Sonnet 4.5', 'Claude Opus 4.1'], available: true },
-    { id: 'codex', provider: 'codex', display_name: 'Codex', models: ['GPT-5 Codex'], available: true },
-    { id: 'gemini', provider: 'gemini', display_name: 'Gemini', models: ['Gemini 2.5 Pro'], available: true },
-    { id: 'opencode', provider: 'opencode', display_name: 'OpenCode', models: ['OpenCode Sonnet'], available: true },
-    { id: 'local-gpu', provider: 'local', display_name: 'Local GPU', models: ['Qwen3 Coder 32B'], available: true },
+    provider('claude-code', 'Claude Code', ['claude-sonnet-5-5', 'claude-opus-5-5']),
+    provider('codex', 'Codex', ['gpt-5-codex']),
+    provider('gemini', 'Gemini CLI', ['gemini-2.5-pro']),
+    provider('opencode', 'OpenCode', ['opencode-default']),
+    provider('local', 'Local (OpenAI-compatible)', ['qwen3-coder-32b'], false),
   ];
 }
+
+export interface DemoFolder {
+  id: string;
+  name: string;
+  agentIds: string[];
+  children: DemoFolder[];
+}
+
+/** Sample folder layout for the demo workspace only. Live mode derives folders from real paths. */
+export const demoFolderTree: DemoFolder[] = [
+  {
+    id: 'mobile-team',
+    name: 'Mobile Parity Team',
+    agentIds: [],
+    children: [
+      {
+        id: 'ios-android-sync',
+        name: '# ios-android-sync',
+        agentIds: ['agent_kori'],
+        children: [
+          { id: 'device-evidence', name: '# device-evidence', agentIds: ['agent_mizu'], children: [] },
+          { id: 'ios-watchtower', name: '# ios-watchtower', agentIds: ['agent_aqua'], children: [] },
+        ],
+      },
+    ],
+  },
+  {
+    id: 'backend-team',
+    name: 'Backend Team',
+    agentIds: [],
+    children: [
+      { id: 'control-plane', name: '# control-plane', agentIds: ['agent_sora'], children: [] },
+    ],
+  },
+];
+
+export const demoPinnedAgentIds = ['agent_kori', 'agent_sora'];
 
 export interface DemoWorkspace {
   providers: ProviderCapability[];
@@ -734,11 +819,13 @@ export function createDemoWorkspace(): DemoWorkspace {
         content: '✨ LoginScreen.kt port is ready for a 60-second human review. Diff: +210/-12 across 4 files, with hidden checkpoint `refs/opensui/checkpoints/thr_kori_main/18`.',
         metadata: {
           ui_card: 'review_guide',
+          pr_id: 'pr_login_parity',
           title: 'พอร์ตหน้า LoginScreen.kt เสร็จแล้ว',
           additions: 210,
           deletions: 12,
           files: 4,
           verdict: 'Verified by Mizu + fresh Sora review',
+          evidence: ['Demo fixture: Gradle testDebugUnitTest 42/42', 'Demo fixture: hidden checkpoint recorded'],
         },
         createdAt: minutesAgo(2),
       }),
@@ -803,6 +890,8 @@ export function createDemoWorkspace(): DemoWorkspace {
     thr_kori_main: [
       {
         id: 'task_codex_review',
+        provider: 'codex',
+        model: 'gpt-5-codex',
         client_request_id: 'req_auth_review',
         parent_thread_id: 'thr_kori_main',
         child_thread_id: 'thr_child_codex_review',
@@ -824,6 +913,8 @@ export function createDemoWorkspace(): DemoWorkspace {
       },
       {
         id: 'task_gemini_research',
+        provider: 'gemini',
+        model: 'gemini-2.5-pro',
         client_request_id: 'req_biometric_research',
         parent_thread_id: 'thr_kori_main',
         child_thread_id: 'thr_child_gemini_research',
@@ -845,6 +936,8 @@ export function createDemoWorkspace(): DemoWorkspace {
       },
       {
         id: 'task_claude_impl',
+        provider: 'claude-code',
+        model: 'claude-sonnet-5-5',
         client_request_id: 'req_login_impl',
         parent_thread_id: 'thr_kori_main',
         child_thread_id: 'thr_child_claude_impl',
@@ -940,15 +1033,14 @@ export function createDemoWorkspace(): DemoWorkspace {
   };
 }
 
-export function createOfflineAgent(name: string, role: string, config: SuiDropletConfig, prompt: string): Agent {
-  return makeAgent({
+export function createOfflineAgent(request: CreateAgentRequest): Agent {
+  const now = isoNow();
+  return {
+    ...request,
     id: uid('agent'),
-    name,
-    role,
     status: 'IDLE',
-    provider: 'mock',
-    model: 'Demo Droplet',
-    instructions: prompt,
-    config,
-  });
+    hidden_at: null,
+    created_at: now,
+    updated_at: now,
+  };
 }

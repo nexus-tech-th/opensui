@@ -1,0 +1,591 @@
+import { readChoice, readStringList } from '../lib/prefs';
+import { isoNow } from '../lib/utils';
+import type {
+  Agent,
+  AgentStatus,
+  AttentionItem,
+  ConnectDeviceDto,
+  ConnectPairCompleteResponse,
+  ConnectPairingSessionDto,
+  DelegatedTask,
+  ForgePrGuideDto,
+  MessageMode,
+  MissionSummaryDto,
+  PlaybookSummaryDto,
+  Thread,
+  ThreadMessage,
+  WsServerEvent,
+} from '../types/protocol';
+import {
+  pickRootThread,
+  pickSelection,
+  type PanelErrors,
+  type PanelKey,
+  type WorkspaceHydrationResult,
+  type WorkspaceSnapshot,
+} from './workspace-data';
+
+export type ViewKey = 'home' | 'attention' | 'missions' | 'playbooks' | 'quota' | 'connect' | 'settings';
+export const THEMES = ['day', 'onsen', 'clean'] as const;
+export type ThemeKey = (typeof THEMES)[number];
+export const BACKDROPS = ['caustics', 'onsen', 'clean'] as const;
+export type BackdropKey = (typeof BACKDROPS)[number];
+export type ConnectionMode = 'connecting' | 'live' | 'demo' | 'locked';
+export type LiveSocketState = 'off' | 'connecting' | 'open' | 'reconnecting';
+export type ThreadLoadState = 'loading' | 'loaded' | 'error';
+export type NoticeTone = 'success' | 'info' | 'error';
+
+export const THEME_PREF_KEY = 'opensui.theme';
+export const BACKDROP_PREF_KEY = 'opensui.backdrop';
+export const PINNED_PREF_KEY = 'opensui.pinnedAgents';
+const MAX_NOTICES = 4;
+
+export interface Notice {
+  id: number;
+  tone: NoticeTone;
+  message: string;
+}
+
+/** A message that has left the composer but is not yet confirmed by the daemon. */
+export interface PendingSend {
+  id: string;
+  threadId: string;
+  content: string;
+  mode: MessageMode;
+  /** `queued`: the daemon holds it in the mailbox until the agent is free. */
+  status: 'sending' | 'queued' | 'failed';
+  error?: string;
+}
+
+export interface WorkspaceState {
+  connectionMode: ConnectionMode;
+  connectionNote: string | null;
+  /** Once live, a later outage must never swap real data for demo data. */
+  everLive: boolean;
+  daemonReachable: boolean;
+  liveSocket: LiveSocketState;
+  refreshing: boolean;
+  lastRefreshAt: string | null;
+  providers: WorkspaceSnapshot['providers'];
+  agents: Agent[];
+  threads: Thread[];
+  messagesByThread: Record<string, ThreadMessage[]>;
+  delegationsByThread: Record<string, DelegatedTask[]>;
+  attention: AttentionItem[];
+  missions: MissionSummaryDto[];
+  playbooks: PlaybookSummaryDto[];
+  quotaLimits: WorkspaceSnapshot['quotaLimits'];
+  quotaCosts: WorkspaceSnapshot['quotaCosts'];
+  knowledgeDirectives: WorkspaceSnapshot['knowledgeDirectives'];
+  forgePrs: WorkspaceSnapshot['forgePrs'];
+  prGuidesById: Record<string, ForgePrGuideDto>;
+  sandboxCapabilities: WorkspaceSnapshot['sandboxCapabilities'];
+  connectDevices: ConnectDeviceDto[];
+  panelErrors: PanelErrors;
+  retryingPanels: Partial<Record<PanelKey, boolean>>;
+  threadStatus: Record<string, ThreadLoadState>;
+  threadErrors: Record<string, string>;
+  activePairing: ConnectPairingSessionDto | null;
+  pairingResult: ConnectPairCompleteResponse | null;
+  pendingSends: PendingSend[];
+  /** In-flight mutation keys, used to disable controls and prevent double submits. */
+  busy: Record<string, true>;
+  /** Attention id → vault item name. Names only: secrets and references never enter state. */
+  vaultReceipts: Record<string, string>;
+  composerSeed: { text: string; nonce: number } | null;
+  /** Rises each time the viewer presses Send, so the chat knows to bring them to their message. */
+  viewerSendCount: number;
+  selectedAgentId: string | null;
+  selectedThreadId: string | null;
+  activeView: ViewKey;
+  theme: ThemeKey;
+  backdrop: BackdropKey;
+  /** `null` means the viewer has not chosen yet. */
+  pinnedAgentIds: string[] | null;
+  sidebarOpen: boolean;
+  studioOpen: boolean;
+  /** Agent being edited, or `null` when summoning a new droplet. */
+  studioAgentId: string | null;
+  notices: Notice[];
+}
+
+export type Action =
+  | { type: 'hydrate'; result: WorkspaceHydrationResult }
+  | { type: 'daemon-unreachable' }
+  | { type: 'set-refreshing'; refreshing: boolean }
+  | { type: 'live-socket'; status: LiveSocketState }
+  | { type: 'panel-retrying'; panel: PanelKey; retrying: boolean }
+  | { type: 'panel-loaded'; panel: PanelKey; data: Partial<WorkspaceSnapshot> }
+  | { type: 'panel-failed'; panel: PanelKey; error: string }
+  | { type: 'thread-loading'; threadId: string }
+  | { type: 'thread-loaded'; threadId: string; messages: ThreadMessage[]; delegations: DelegatedTask[] | null }
+  | { type: 'thread-failed'; threadId: string; error: string }
+  | { type: 'set-view'; view: ViewKey }
+  | { type: 'select-agent'; agentId: string }
+  | { type: 'select-thread'; threadId: string }
+  | { type: 'set-theme'; theme: ThemeKey }
+  | { type: 'set-backdrop'; backdrop: BackdropKey }
+  | { type: 'set-pinned'; agentIds: string[] }
+  | { type: 'set-sidebar-open'; open: boolean }
+  | { type: 'open-studio'; agentId: string | null }
+  | { type: 'close-studio' }
+  | { type: 'push-notice'; notice: Notice }
+  | { type: 'dismiss-notice'; id: number }
+  | { type: 'set-busy'; key: string; busy: boolean }
+  | { type: 'seed-composer'; text: string; nonce: number }
+  | { type: 'upsert-agent'; agent: Agent }
+  | { type: 'upsert-thread'; thread: Thread }
+  | { type: 'upsert-message'; message: ThreadMessage }
+  | { type: 'viewer-sent' }
+  | { type: 'pending-send'; send: PendingSend }
+  | { type: 'pending-send-queued'; id: string }
+  | { type: 'pending-send-failed'; id: string; error: string }
+  | { type: 'pending-send-removed'; id: string }
+  | { type: 'upsert-delegation'; task: DelegatedTask }
+  | { type: 'upsert-attention'; item: AttentionItem }
+  | { type: 'remove-attention'; attentionId: string }
+  | { type: 'vault-receipt'; attentionId: string; name: string }
+  | { type: 'update-agent-status'; agentId: string; status: AgentStatus }
+  | { type: 'update-thread-context'; threadId: string; used: number; limit: number }
+  | { type: 'upsert-mission'; mission: MissionSummaryDto }
+  | { type: 'upsert-playbook'; playbook: PlaybookSummaryDto }
+  | { type: 'set-active-pairing'; pairing: ConnectPairingSessionDto | null }
+  | { type: 'pairing-completed'; result: ConnectPairCompleteResponse }
+  | { type: 'clear-pairing-result' }
+  | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
+  | { type: 'mark-device-revoked'; deviceId: string }
+  | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
+  | { type: 'update-pr-status'; prId: string; status: string }
+  | { type: 'ws-event'; event: WsServerEvent };
+
+export function createInitialWorkspaceState(): WorkspaceState {
+  return {
+    connectionMode: 'connecting',
+    connectionNote: 'Looking for the OpenSUI daemon…',
+    everLive: false,
+    daemonReachable: true,
+    liveSocket: 'off',
+    refreshing: false,
+    lastRefreshAt: null,
+    providers: [],
+    agents: [],
+    threads: [],
+    messagesByThread: {},
+    delegationsByThread: {},
+    attention: [],
+    missions: [],
+    playbooks: [],
+    quotaLimits: null,
+    quotaCosts: null,
+    knowledgeDirectives: [],
+    forgePrs: [],
+    prGuidesById: {},
+    sandboxCapabilities: null,
+    connectDevices: [],
+    panelErrors: {},
+    retryingPanels: {},
+    threadStatus: {},
+    threadErrors: {},
+    activePairing: null,
+    pairingResult: null,
+    pendingSends: [],
+    busy: {},
+    vaultReceipts: {},
+    composerSeed: null,
+    viewerSendCount: 0,
+    selectedAgentId: null,
+    selectedThreadId: null,
+    activeView: 'home',
+    theme: readChoice(THEME_PREF_KEY, THEMES, 'day'),
+    backdrop: readChoice(BACKDROP_PREF_KEY, BACKDROPS, 'caustics'),
+    pinnedAgentIds: readStringList(PINNED_PREF_KEY),
+    sidebarOpen: false,
+    studioOpen: false,
+    studioAgentId: null,
+    notices: [],
+  };
+}
+
+export function snapshotFromState(state: WorkspaceState): WorkspaceSnapshot {
+  return {
+    providers: state.providers,
+    agents: state.agents,
+    threads: state.threads,
+    messagesByThread: state.messagesByThread,
+    delegationsByThread: state.delegationsByThread,
+    attention: state.attention,
+    missions: state.missions,
+    playbooks: state.playbooks,
+    quotaLimits: state.quotaLimits,
+    quotaCosts: state.quotaCosts,
+    knowledgeDirectives: state.knowledgeDirectives,
+    forgePrs: state.forgePrs,
+    sandboxCapabilities: state.sandboxCapabilities,
+    connectDevices: state.connectDevices,
+  };
+}
+
+function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
+  return items.some((existing) => existing.id === item.id)
+    ? items.map((existing) => (existing.id === item.id ? item : existing))
+    : [...items, item];
+}
+
+function bySequence(a: ThreadMessage, b: ThreadMessage): number {
+  return a.seq - b.seq || a.created_at.localeCompare(b.created_at);
+}
+
+function isStreaming(message: ThreadMessage): boolean {
+  return typeof message.metadata === 'object' && message.metadata !== null && 'streaming' in message.metadata;
+}
+
+const authoredByViewer = (message: ThreadMessage) => message.role === 'user' && message.created_by === 'user';
+
+/**
+ * A message that was waiting has now appeared in history, so its placeholder bubble retires.
+ * Each new history entry settles at most one placeholder, so repeated texts stay accounted for.
+ */
+function settleSends(pending: PendingSend[], arrived: ThreadMessage[]): PendingSend[] {
+  let remaining = pending;
+  for (const message of arrived) {
+    if (!authoredByViewer(message)) continue;
+    const match = remaining.find(
+      (send) => send.status !== 'failed' && send.threadId === message.thread_id && send.content === message.content,
+    );
+    if (match) remaining = remaining.filter((send) => send !== match);
+  }
+  return remaining;
+}
+
+function unseen(existing: ThreadMessage[], incoming: ThreadMessage[]): ThreadMessage[] {
+  const known = new Set(existing.map((message) => message.id));
+  return incoming.filter((message) => !known.has(message.id));
+}
+
+/** The server list wins; only messages that arrived after it was produced are kept alongside. */
+function mergeCanonical(existing: ThreadMessage[], canonical: ThreadMessage[]): ThreadMessage[] {
+  const known = new Set(canonical.map((message) => message.id));
+  const newest = canonical.reduce((max, message) => Math.max(max, message.seq), 0);
+  const late = existing.filter((message) => !known.has(message.id) && message.seq > newest && !isStreaming(message));
+  return [...canonical, ...late].sort(bySequence);
+}
+
+function appendTokenDelta(state: WorkspaceState, threadId: string, messageId: string, delta: string): WorkspaceState {
+  const existing = state.messagesByThread[threadId] ?? [];
+  const found = existing.some((message) => message.id === messageId);
+  const next = found
+    ? existing.map((message) => (message.id === messageId ? { ...message, content: message.content + delta } : message))
+    : [
+        ...existing,
+        {
+          id: messageId,
+          thread_id: threadId,
+          seq: existing.reduce((max, message) => Math.max(max, message.seq), 0) + 1,
+          session_epoch: 0,
+          role: 'assistant' as const,
+          created_by: 'agent' as const,
+          content: delta,
+          metadata: { streaming: true },
+          created_at: isoNow(),
+        },
+      ];
+  return { ...state, messagesByThread: { ...state.messagesByThread, [threadId]: next } };
+}
+
+function upsertDelegation(state: WorkspaceState, task: DelegatedTask): WorkspaceState {
+  return {
+    ...state,
+    delegationsByThread: {
+      ...state.delegationsByThread,
+      [task.parent_thread_id]: upsertById(state.delegationsByThread[task.parent_thread_id] ?? [], task),
+    },
+  };
+}
+
+function removeAttention(state: WorkspaceState, attentionId: string): WorkspaceState {
+  const { [attentionId]: _gone, ...vaultReceipts } = state.vaultReceipts;
+  return { ...state, vaultReceipts, attention: state.attention.filter((item) => item.id !== attentionId) };
+}
+
+function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): WorkspaceState {
+  const { snapshot, mode } = result;
+  const selection = pickSelection(snapshot, state.selectedAgentId, state.selectedThreadId);
+  const sameWorld = state.connectionMode === mode;
+  const threadStatus: Record<string, ThreadLoadState> = {};
+  const messagesByThread = { ...snapshot.messagesByThread };
+  let pendingSends = sameWorld ? state.pendingSends : [];
+  for (const id of result.loadedThreadIds) {
+    threadStatus[id] = 'loaded';
+    if (!sameWorld) continue;
+    const existing = state.messagesByThread[id] ?? [];
+    // Keep anything the socket delivered while this reload was in flight.
+    messagesByThread[id] = mergeCanonical(existing, messagesByThread[id] ?? []);
+    pendingSends = settleSends(pendingSends, unseen(existing, messagesByThread[id]));
+  }
+  for (const id of Object.keys(result.threadErrors)) threadStatus[id] = 'error';
+  return {
+    ...state,
+    ...snapshot,
+    messagesByThread,
+    // Demo artefacts must not survive a switch to the live daemon, and vice versa.
+    prGuidesById: sameWorld ? state.prGuidesById : {},
+    activePairing: sameWorld ? state.activePairing : null,
+    pairingResult: sameWorld ? state.pairingResult : null,
+    pendingSends,
+    vaultReceipts: sameWorld ? state.vaultReceipts : {},
+    connectionMode: mode,
+    connectionNote: result.note,
+    everLive: state.everLive || mode === 'live',
+    daemonReachable: true,
+    refreshing: false,
+    lastRefreshAt: isoNow(),
+    panelErrors: result.panelErrors,
+    retryingPanels: {},
+    threadStatus,
+    threadErrors: result.threadErrors,
+    selectedAgentId: selection.agentId,
+    selectedThreadId: selection.threadId,
+    studioOpen: sameWorld ? state.studioOpen : false,
+  };
+}
+
+export function workspaceReducer(state: WorkspaceState, action: Action): WorkspaceState {
+  switch (action.type) {
+    case 'hydrate':
+      return hydrate(state, action.result);
+    case 'daemon-unreachable':
+      return {
+        ...state,
+        daemonReachable: false,
+        refreshing: false,
+        connectionNote: 'Daemon unreachable — showing the last data it sent',
+      };
+    case 'set-refreshing':
+      return { ...state, refreshing: action.refreshing };
+    case 'live-socket':
+      return state.liveSocket === action.status ? state : { ...state, liveSocket: action.status };
+    case 'panel-retrying':
+      return { ...state, retryingPanels: { ...state.retryingPanels, [action.panel]: action.retrying } };
+    case 'panel-loaded': {
+      const { [action.panel]: _cleared, ...panelErrors } = state.panelErrors;
+      const next = { ...state, ...action.data, panelErrors };
+      if (action.panel !== 'agents' && action.panel !== 'threads') return next;
+      const selection = pickSelection(next, next.selectedAgentId, next.selectedThreadId);
+      return { ...next, selectedAgentId: selection.agentId, selectedThreadId: selection.threadId };
+    }
+    case 'panel-failed':
+      return { ...state, panelErrors: { ...state.panelErrors, [action.panel]: action.error } };
+    case 'thread-loading':
+      return { ...state, threadStatus: { ...state.threadStatus, [action.threadId]: 'loading' } };
+    case 'thread-loaded': {
+      const existing = state.messagesByThread[action.threadId] ?? [];
+      const messages = mergeCanonical(existing, action.messages);
+      const { [action.threadId]: _cleared, ...threadErrors } = state.threadErrors;
+      // Only waiting messages settle here; one still in flight is settled by its own reply.
+      const waiting = state.pendingSends.filter((send) => send.status === 'queued');
+      const stillWaiting = settleSends(waiting, unseen(existing, messages));
+      return {
+        ...state,
+        pendingSends: state.pendingSends.filter((send) => send.status !== 'queued' || stillWaiting.includes(send)),
+        threadErrors,
+        threadStatus: { ...state.threadStatus, [action.threadId]: 'loaded' },
+        messagesByThread: { ...state.messagesByThread, [action.threadId]: messages },
+        delegationsByThread: action.delegations
+          ? { ...state.delegationsByThread, [action.threadId]: action.delegations }
+          : state.delegationsByThread,
+      };
+    }
+    case 'thread-failed':
+      return {
+        ...state,
+        threadStatus: { ...state.threadStatus, [action.threadId]: 'error' },
+        threadErrors: { ...state.threadErrors, [action.threadId]: action.error },
+      };
+    case 'set-view':
+      return { ...state, activeView: action.view, sidebarOpen: false };
+    case 'select-agent':
+      return {
+        ...state,
+        selectedAgentId: action.agentId,
+        selectedThreadId: pickRootThread(state.threads, action.agentId),
+        activeView: 'home',
+        sidebarOpen: false,
+      };
+    case 'select-thread': {
+      const thread = state.threads.find((item) => item.id === action.threadId);
+      return {
+        ...state,
+        selectedThreadId: action.threadId,
+        selectedAgentId: thread?.agent_id ?? state.selectedAgentId,
+        activeView: 'home',
+        sidebarOpen: false,
+      };
+    }
+    case 'set-theme':
+      return { ...state, theme: action.theme };
+    case 'set-backdrop':
+      return { ...state, backdrop: action.backdrop };
+    case 'set-pinned':
+      return { ...state, pinnedAgentIds: action.agentIds };
+    case 'set-sidebar-open':
+      return { ...state, sidebarOpen: action.open };
+    case 'open-studio':
+      return { ...state, studioOpen: true, studioAgentId: action.agentId, sidebarOpen: false };
+    case 'close-studio':
+      return { ...state, studioOpen: false };
+    case 'push-notice': {
+      const others = state.notices.filter(
+        (notice) => notice.message !== action.notice.message || notice.tone !== action.notice.tone,
+      );
+      const notices = [...others, action.notice];
+      while (notices.length > MAX_NOTICES) {
+        // Drop the oldest non-error first so a failure is never pushed out by a success.
+        const index = notices.findIndex((notice) => notice.tone !== 'error');
+        notices.splice(index >= 0 && index < notices.length - 1 ? index : 0, 1);
+      }
+      return { ...state, notices };
+    }
+    case 'dismiss-notice':
+      return { ...state, notices: state.notices.filter((notice) => notice.id !== action.id) };
+    case 'set-busy': {
+      if (action.busy) return { ...state, busy: { ...state.busy, [action.key]: true } };
+      const { [action.key]: _done, ...busy } = state.busy;
+      return { ...state, busy };
+    }
+    case 'seed-composer':
+      return { ...state, composerSeed: { text: action.text, nonce: action.nonce } };
+    case 'upsert-agent':
+      return {
+        ...state,
+        agents: upsertById(state.agents, action.agent),
+        selectedAgentId: state.selectedAgentId ?? action.agent.id,
+      };
+    case 'upsert-thread':
+      return { ...state, threads: upsertById(state.threads, action.thread) };
+    case 'upsert-message': {
+      const { message } = action;
+      const existing = state.messagesByThread[message.thread_id] ?? [];
+      const next = upsertById(existing, message).slice().sort(bySequence);
+      return {
+        ...state,
+        pendingSends: settleSends(state.pendingSends, unseen(existing, [message])),
+        messagesByThread: { ...state.messagesByThread, [message.thread_id]: next },
+      };
+    }
+    case 'viewer-sent':
+      return { ...state, viewerSendCount: state.viewerSendCount + 1 };
+    case 'pending-send':
+      return { ...state, pendingSends: upsertById(state.pendingSends, action.send) };
+    case 'pending-send-queued':
+      return {
+        ...state,
+        pendingSends: state.pendingSends.map((send) => (send.id === action.id ? { ...send, status: 'queued' } : send)),
+      };
+    case 'pending-send-failed':
+      return {
+        ...state,
+        pendingSends: state.pendingSends.map((send) =>
+          send.id === action.id ? { ...send, status: 'failed', error: action.error } : send,
+        ),
+      };
+    case 'pending-send-removed':
+      return { ...state, pendingSends: state.pendingSends.filter((send) => send.id !== action.id) };
+    case 'upsert-delegation':
+      return upsertDelegation(state, action.task);
+    case 'upsert-attention':
+      return action.item.resolved_at
+        ? removeAttention(state, action.item.id)
+        : { ...state, attention: upsertById(state.attention, action.item) };
+    case 'remove-attention':
+      return removeAttention(state, action.attentionId);
+    case 'vault-receipt':
+      return { ...state, vaultReceipts: { ...state.vaultReceipts, [action.attentionId]: action.name } };
+    case 'update-agent-status':
+      return {
+        ...state,
+        agents: state.agents.map((agent) =>
+          agent.id === action.agentId ? { ...agent, status: action.status, updated_at: isoNow() } : agent,
+        ),
+      };
+    case 'update-thread-context':
+      return {
+        ...state,
+        threads: state.threads.map((thread) =>
+          thread.id === action.threadId
+            ? { ...thread, context_tokens_used: action.used, context_tokens_limit: action.limit, updated_at: isoNow() }
+            : thread,
+        ),
+      };
+    case 'upsert-mission':
+      return { ...state, missions: upsertById(state.missions, action.mission) };
+    case 'upsert-playbook':
+      return { ...state, playbooks: upsertById(state.playbooks, action.playbook) };
+    case 'set-active-pairing':
+      return { ...state, activePairing: action.pairing, pairingResult: null };
+    case 'pairing-completed':
+      // The offer is single-use: dropping it also drops the QR payload and its pre-shared key.
+      return { ...state, activePairing: null, pairingResult: action.result };
+    case 'clear-pairing-result':
+      return { ...state, pairingResult: null };
+    case 'upsert-connect-device':
+      return {
+        ...state,
+        connectDevices: state.connectDevices.some((device) => device.device_id === action.device.device_id)
+          ? state.connectDevices.map((device) => (device.device_id === action.device.device_id ? action.device : device))
+          : [...state.connectDevices, action.device],
+      };
+    case 'mark-device-revoked':
+      return {
+        ...state,
+        pairingResult: state.pairingResult?.device.device_id === action.deviceId ? null : state.pairingResult,
+        connectDevices: state.connectDevices.map((device) =>
+          device.device_id === action.deviceId ? { ...device, revoked: true } : device,
+        ),
+      };
+    case 'set-pr-guide':
+      return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
+    case 'update-pr-status':
+      return {
+        ...state,
+        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId ? { ...pr, status: action.status } : pr)),
+      };
+    case 'ws-event':
+      return reduceWsEvent(state, action.event);
+    default:
+      return state;
+  }
+}
+
+function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceState {
+  switch (event.type) {
+    case 'agent_status_changed':
+      return workspaceReducer(state, { type: 'update-agent-status', agentId: event.agent_id, status: event.status });
+    case 'thread_state_changed':
+      return {
+        ...state,
+        threads: state.threads.map((thread) =>
+          thread.id === event.thread_id
+            ? {
+                ...thread,
+                work_state: event.work_state,
+                context_tokens_used: event.context.tokens_used,
+                context_tokens_limit: event.context.tokens_limit,
+                updated_at: isoNow(),
+              }
+            : thread,
+        ),
+      };
+    case 'token_delta':
+      return appendTokenDelta(state, event.thread_id, event.message_id, event.delta);
+    case 'message_appended':
+      return workspaceReducer(state, { type: 'upsert-message', message: event.message });
+    case 'delegation_updated':
+      return upsertDelegation(state, event.task);
+    case 'attention_raised':
+      return workspaceReducer(state, { type: 'upsert-attention', item: event.item });
+    case 'attention_resolved':
+      return removeAttention(state, event.attention_id);
+    default:
+      return state;
+  }
+}

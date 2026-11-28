@@ -30,15 +30,14 @@ body {
   text-rendering: optimizeLegibility;
 }
 
-button,
-input,
-textarea,
-select {
-  font: inherit;
-}
-
-button {
-  cursor: pointer;
+/*
+ * Anything a utility class must be able to override belongs in a layer: unlayered rules beat
+ * every Tailwind utility. (Preflight already makes form controls inherit their font.)
+ */
+@layer base {
+  button {
+    cursor: pointer;
+  }
 }
 
 button:disabled {
@@ -148,49 +147,55 @@ button:disabled {
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
 }
 
-.cute-button {
-  border: 0;
-  border-radius: 999px;
-  color: white;
-  background: linear-gradient(135deg, #38bdf8, #4f8dff);
-  box-shadow: 0 8px 20px rgba(56, 189, 248, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
-  transition: transform 160ms ease, box-shadow 160ms ease, filter 160ms ease;
-}
+/*
+ * Button skins live in the components layer so utilities such as `md:hidden`, `rounded-2xl`,
+ * or an active-state background actually apply to them.
+ */
+@layer components {
+  .cute-button {
+    border: 0;
+    border-radius: 999px;
+    color: white;
+    background: linear-gradient(135deg, #38bdf8, #4f8dff);
+    box-shadow: 0 8px 20px rgba(56, 189, 248, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    transition: transform 160ms ease, box-shadow 160ms ease, filter 160ms ease;
+  }
 
-.cute-button:hover {
-  transform: translateY(-1px) scale(1.02);
-  filter: brightness(1.04);
-  box-shadow: 0 12px 26px rgba(56, 189, 248, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.42);
-}
+  .cute-button:hover {
+    transform: translateY(-1px) scale(1.02);
+    filter: brightness(1.04);
+    box-shadow: 0 12px 26px rgba(56, 189, 248, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.42);
+  }
 
-.cute-button:active {
-  transform: translateY(0) scale(0.98);
-}
+  .cute-button:active {
+    transform: translateY(0) scale(0.98);
+  }
 
-.icon-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid rgba(94, 177, 220, 0.22);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.55);
-  color: #32779f;
-  transition: transform 150ms ease, background 150ms ease, color 150ms ease;
-}
+  .icon-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid rgba(94, 177, 220, 0.22);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.55);
+    color: #32779f;
+    transition: transform 150ms ease, background 150ms ease, color 150ms ease;
+  }
 
-.app-shell[data-theme="onsen"] .icon-button {
-  border-color: rgba(202, 234, 255, 0.34);
-  background: rgba(238, 249, 255, 0.66);
-  color: #5c9dc5;
-}
+  .app-shell[data-theme="onsen"] .icon-button {
+    border-color: rgba(202, 234, 255, 0.34);
+    background: rgba(238, 249, 255, 0.66);
+    color: #5c9dc5;
+  }
 
-.icon-button:hover {
-  transform: translateY(-1px);
-  background: rgba(255, 255, 255, 0.82);
-}
+  .icon-button:hover {
+    transform: translateY(-1px);
+    background: rgba(255, 255, 255, 0.82);
+  }
 
-.app-shell[data-theme="onsen"] .icon-button:hover {
-  background: rgba(255, 255, 255, 0.86);
+  .app-shell[data-theme="onsen"] .icon-button:hover {
+    background: rgba(255, 255, 255, 0.86);
+  }
 }
 
 .chat-scroll,
@@ -248,8 +253,477 @@ button:disabled {
   animation: pulse-soft 2.6s ease-in-out infinite;
 }
 
+/*
+ * The positioning default lives in the components layer on purpose. With a `relative` utility on
+ * the element, a caller's `absolute inset-0` lost the cascade and every avatar slot was 0px tall.
+ */
+@layer components {
+  .sui-droplet-view {
+    position: relative;
+  }
+}
+
 .sui-droplet-view {
   pointer-events: auto;
+}
+
+.sui-droplet-glow {
+  position: absolute;
+  inset: 18%;
+  border-radius: 999px;
+  opacity: 0.32;
+  filter: blur(9px);
+  pointer-events: none;
+}
+
+/* Flat droplet: shown while 3D loads, without WebGL2, or while a popover covers the 3D one. */
+.css-droplet {
+  position: absolute;
+  inset: 9%;
+  width: 82%;
+  height: 82%;
+  overflow: visible;
+  filter: drop-shadow(0 4px 6px rgba(30, 120, 180, 0.22));
+  pointer-events: none;
+}
+
+.css-droplet-body {
+  fill: var(--droplet-body);
+  stroke: var(--droplet-glow);
+  stroke-width: 2.4;
+}
+
+.css-droplet-shine {
+  fill: #ffffff;
+  opacity: 0.6;
+}
+
+.css-droplet-eye {
+  fill: #13243a;
+}
+
+.css-droplet-line {
+  fill: none;
+  stroke: #13243a;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+}
+
+.css-droplet[data-status="PAUSED"] {
+  filter: saturate(0.7);
+}
+
+/* Popovers sit over busy content, so they are nearly opaque. */
+.popover-panel {
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  background: rgba(250, 253, 255, 0.97);
+  box-shadow: 0 18px 45px rgba(30, 110, 170, 0.24);
+  color: #17324a;
+  backdrop-filter: blur(18px);
+}
+
+.toast {
+  border: 1px solid rgba(186, 230, 253, 0.9);
+  background: rgba(255, 255, 255, 0.97);
+  animation: toast-in 220ms ease-out;
+}
+
+.toast[data-tone="success"] {
+  border-color: #a7f3d0;
+}
+
+.toast[data-tone="error"] {
+  border-color: #fda4af;
+  background: rgba(255, 241, 242, 0.98);
+}
+
+.panel-error {
+  border: 1px solid #fcd34d;
+  background: rgba(255, 251, 235, 0.95);
+}
+
+.studio-dialog {
+  animation: dialog-in 220ms ease-out;
+}
+
+.new-messages-pill {
+  z-index: 10;
+  translate: -50% 0;
+  white-space: nowrap;
+}
+
+.typing-dots {
+  display: inline-flex;
+  gap: 3px;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.typing-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.35;
+  animation: typing 1.2s ease-in-out infinite;
+}
+
+.typing-dots i:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.typing-dots i:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+/* Rendered Markdown (context packs). */
+.md-body {
+  font-size: 0.78rem;
+  line-height: 1.65;
+  color: #334e68;
+  overflow-wrap: anywhere;
+}
+
+.md-body > * + * {
+  margin-top: 0.55rem;
+}
+
+.md-body h3,
+.md-body h4,
+.md-body h5 {
+  margin: 0.85rem 0 0;
+  font-weight: 900;
+  color: #102a43;
+}
+
+.md-body h3 {
+  font-size: 0.95rem;
+}
+
+.md-body h4 {
+  font-size: 0.85rem;
+}
+
+.md-body p,
+.md-body figure {
+  margin-bottom: 0;
+  margin-inline: 0;
+}
+
+.md-body ul {
+  padding-left: 1.1rem;
+  list-style: disc;
+}
+
+.md-body ol {
+  padding-left: 1.25rem;
+  list-style: decimal;
+}
+
+.md-body blockquote {
+  margin-inline: 0;
+  padding-left: 0.7rem;
+  border-left: 3px solid #bae6fd;
+}
+
+.md-body figcaption {
+  font: 800 0.62rem/1.6 ui-monospace, monospace;
+  text-transform: uppercase;
+  color: #829ab1;
+}
+
+.md-body pre {
+  margin: 0;
+  overflow-x: auto;
+  border-radius: 0.9rem;
+  background: #0f2a43;
+  padding: 0.65rem 0.8rem;
+  color: #d9f2ff;
+  font: 600 0.7rem/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.md-inline-code {
+  border-radius: 0.4rem;
+  background: rgba(56, 189, 248, 0.14);
+  padding: 0.05rem 0.3rem;
+  font: 700 0.92em ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #0b5d8a;
+}
+
+.md-link {
+  color: #0369a1;
+  font-weight: 800;
+  text-decoration: underline;
+}
+
+.citation-badge {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid #bae6fd;
+  border-radius: 999px;
+  background: #e8f7ff;
+  padding: 0 8px;
+  color: #075985;
+  font: 700 0.66rem/1.8 ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-align: left;
+  word-break: break-all;
+  vertical-align: baseline;
+}
+
+.citation-badge:hover {
+  background: #cdedff;
+}
+
+/* Soft aqua focus ring. Unlayered, so it wins over utility classes that remove outlines. */
+:is(button, a, input, textarea, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid #0ea5e9;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px rgba(56, 189, 248, 0.28);
+}
+
+.role-option:focus-within {
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.55);
+}
+
+[tabindex="-1"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Floating desk pet (?mode=desk-pet): a 180×180 transparent window.
+ * The WebGL overlay sits at z-index 60, so badges that must stay readable use 61.
+ * ------------------------------------------------------------------------------------------- */
+html.desk-pet-mode {
+  color-scheme: normal;
+}
+
+html.desk-pet-mode,
+html.desk-pet-mode body,
+html.desk-pet-mode #root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent !important;
+}
+
+.desk-pet {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.desk-pet > .desk-pet-glow,
+.desk-pet > .desk-pet-body {
+  grid-area: 1 / 1;
+}
+
+.desk-pet-glow {
+  width: 128px;
+  height: 128px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(125, 220, 255, 0.5), transparent 68%);
+  pointer-events: none;
+}
+
+.desk-pet[data-mood="working"] .desk-pet-glow {
+  animation: pulse-soft 2s ease-in-out infinite;
+}
+
+.desk-pet[data-mood="needs_you"] .desk-pet-glow {
+  background: radial-gradient(circle, rgba(255, 170, 60, 0.85), transparent 68%);
+  animation: desk-pet-beckon 1.1s cubic-bezier(0.34, 1.56, 0.64, 1) infinite;
+}
+
+.desk-pet[data-mood="celebrating"] .desk-pet-glow {
+  background: radial-gradient(circle, rgba(255, 214, 102, 0.75), rgba(110, 231, 183, 0.3) 45%, transparent 70%);
+}
+
+.desk-pet:is([data-mood="paused"], [data-mood="offline"], [data-mood="locked"]) .desk-pet-glow {
+  background: radial-gradient(circle, rgba(135, 140, 230, 0.4), transparent 68%);
+  opacity: 0.6;
+}
+
+.desk-pet-body {
+  position: relative;
+  width: min(100vw, 180px);
+  height: min(100vh, 180px);
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  padding: 0;
+  cursor: grab;
+  touch-action: none;
+}
+
+.desk-pet-body[data-grabbing="true"] {
+  cursor: grabbing;
+}
+
+.desk-pet-body:focus-visible {
+  outline-offset: -6px;
+  box-shadow: none;
+}
+
+.desk-pet-droplet {
+  position: absolute;
+  inset: 8px;
+}
+
+.desk-pet-pill {
+  position: fixed;
+  top: 18px;
+  right: 22px;
+  z-index: 61;
+  min-width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: #e11d48;
+  padding: 0 7px;
+  color: #ffffff;
+  font: 900 12px/24px var(--font-sans);
+  text-align: center;
+  box-shadow: 0 0 0 2px #ffffff, 0 5px 14px rgba(225, 29, 72, 0.45);
+  pointer-events: none;
+  animation: desk-pet-pop 1.1s cubic-bezier(0.34, 1.56, 0.64, 1) infinite;
+}
+
+/* The little handle that says "you can drag me". */
+.desk-pet-grip {
+  position: fixed;
+  bottom: 5px;
+  left: 50%;
+  z-index: 61;
+  width: 36px;
+  height: 5px;
+  translate: -50% 0;
+  border-radius: 999px;
+  background: rgba(23, 90, 135, 0.45);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.75);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms ease;
+}
+
+.desk-pet:is(:hover, :focus-within) .desk-pet-grip {
+  opacity: 1;
+}
+
+.desk-pet-peek {
+  position: fixed;
+  right: 8px;
+  bottom: 14px;
+  left: 8px;
+  z-index: 61;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  padding: 5px 10px;
+  color: #17324a;
+  font: 800 11px/1.35 var(--font-sans);
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(20, 80, 130, 0.28);
+  pointer-events: none;
+}
+
+.desk-pet-sparkles i {
+  position: fixed;
+  z-index: 61;
+  color: #f59e0b;
+  font-size: 18px;
+  font-style: normal;
+  text-shadow: 0 0 8px rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+  animation: desk-pet-sparkle 1.3s ease-out infinite;
+}
+
+.desk-pet-sparkles i:nth-child(1) {
+  top: 30px;
+  left: 28px;
+}
+
+.desk-pet-sparkles i:nth-child(2) {
+  top: 22px;
+  right: 40px;
+  animation-delay: 350ms;
+}
+
+.desk-pet-sparkles i:nth-child(3) {
+  right: 22px;
+  bottom: 48px;
+  animation-delay: 700ms;
+}
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes dialog-in {
+  from { opacity: 0; transform: translateY(12px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes typing {
+  0%, 100% { opacity: 0.3; transform: translateY(0); }
+  50% { opacity: 1; transform: translateY(-3px); }
+}
+
+@keyframes desk-pet-beckon {
+  0%, 100% { transform: scale(0.9); opacity: 0.7; }
+  50% { transform: scale(1.14); opacity: 1; }
+}
+
+@keyframes desk-pet-pop {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-4px) scale(1.08); }
+}
+
+@keyframes desk-pet-sparkle {
+  0% { opacity: 0; transform: translateY(6px) scale(0.5) rotate(0deg); }
+  40% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-12px) scale(1.15) rotate(45deg); }
+}
+
+/* Honour the viewer's motion preference everywhere. The 3D side is handled in useReducedMotion. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .water-backdrop::before,
+  .water-backdrop::after {
+    animation: none !important;
+  }
+
+  .cute-button:hover,
+  .cute-button:active,
+  .icon-button:hover {
+    transform: none;
+  }
+
+  [class*="hover:-translate-y"]:hover,
+  [class*="hover:scale"]:hover {
+    translate: none !important;
+    scale: none !important;
+  }
 }
 
 @media (max-width: 767px) {
