@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,9 +7,12 @@ use opensui_acp::{
     ContextHandoffService, InstructionBuilder, ProviderError, ProviderRegistry, ProviderTurnRequest,
 };
 use opensui_connect::{ConnectRepository, IdentityKeypair, OAuthTunnelManager, PairingEngine};
-use opensui_db::Database;
+use opensui_db::{Database, StreamBatcher};
 use opensui_index::IndexRepository;
-use opensui_knowledge::KnowledgeRepository;
+use opensui_knowledge::{
+    CognitionTurnInjector, CognitionTurnInput, ConsumerRole, KnowledgeRepository, RetrievalContext,
+    SkillScanner,
+};
 use opensui_mcp::server::validate_output_against_schema;
 use opensui_mcp::{ControlPlaneBackend, McpError, McpSessionRegistry, SessionClaims};
 use opensui_missions::MissionRepository;
@@ -53,10 +56,13 @@ pub struct OrchestratorEngine {
     pub(crate) knowledge_repo: KnowledgeRepository,
     pub(crate) index_repo: IndexRepository,
     pub(crate) connect_repo: ConnectRepository,
-    pub(crate) pairing_engine: PairingEngine,
+    pub(crate) pairing_engine: Arc<PairingEngine>,
+    pub(crate) push_notifications:
+        Arc<tokio::sync::Mutex<opensui_connect::PushNotificationCoordinator>>,
     pub(crate) oauth_tunnels: OAuthTunnelManager,
     pub(crate) connect_identity: IdentityKeypair,
     pub(crate) environment_id: String,
+    pub(crate) cognition_root: PathBuf,
     daemon_token: String,
 }
 
@@ -123,9 +129,18 @@ impl OrchestratorEngine {
         daemon_token: Option<String>,
     ) -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel(512);
+        let worktrees_dir = worktrees_dir.into();
+        let cognition_root = worktrees_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("cognition");
         let vault = vault.unwrap_or_else(|| SecretBroker::new(redaction.clone()));
         let audit = AuditLogger::new(db.clone(), redaction.clone(), "local");
         let handoff = ContextHandoffService::from_env(redaction);
+        let connect_repo = ConnectRepository::new(db.clone());
+        let push_notifications = Arc::new(tokio::sync::Mutex::new(
+            opensui_connect::PushNotificationCoordinator::new(connect_repo.clone()),
+        ));
         let connect_identity = connect_identity.unwrap_or_else(IdentityKeypair::generate);
         let environment_id = environment_id.unwrap_or_else(|| {
             let fp = connect_identity.noise_fingerprint(true);
@@ -138,11 +153,13 @@ impl OrchestratorEngine {
             router_repo: RouterRepository::new(db.clone()),
             knowledge_repo: KnowledgeRepository::new(db.clone()),
             index_repo: IndexRepository::new(db.clone()),
-            connect_repo: ConnectRepository::new(db.clone()),
-            pairing_engine: PairingEngine::new(),
+            connect_repo,
+            pairing_engine: Arc::new(PairingEngine::new()),
+            push_notifications,
             oauth_tunnels: OAuthTunnelManager::new(),
             connect_identity,
             environment_id,
+            cognition_root,
             daemon_token: daemon_token
                 .filter(|v| v.len() >= 32)
                 .or_else(|| {
@@ -203,6 +220,10 @@ impl OrchestratorEngine {
         &self.mcp_sessions
     }
 
+    pub fn worktree_manager(&self) -> &WorktreeManager {
+        &self.worktrees
+    }
+
     pub fn subscribe_ws(&self) -> broadcast::Receiver<WsServerEvent> {
         self.ws_tx.subscribe()
     }
@@ -220,6 +241,78 @@ impl OrchestratorEngine {
     /// Start durable runtime hygiene workers for the real daemon. Tests can simply not call
     /// this; production `opensui serve` invokes it exactly once after constructing the engine.
     pub fn start_background_workers(self: &Arc<Self>) {
+        // Rehydrate persisted vault secret ciphertext metadata into the central redaction
+        // registry before any worker can log, persist, or broadcast text derived from it.
+        let rehydrate_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            match rehydrate_engine
+                .vault
+                .rehydrate_redaction_from_db(rehydrate_engine.db.pool())
+                .await
+            {
+                Ok(count) if count > 0 => {
+                    tracing::info!(count, "vault redaction registry rehydrated")
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %rehydrate_engine.redaction().redact_text(&err.to_string()), "vault redaction rehydration failed")
+                }
+            }
+        });
+
+        // Live mission scheduler: deterministic ticks, zero-LLM git watching, DAG dispatch,
+        // target-path locking, stuck detection, and MissionUpdated websocket projection.
+        let mission_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+            loop {
+                interval.tick().await;
+                if let Ok(missions) = mission_engine.mission_repo.list_missions().await {
+                    for mission in missions {
+                        if matches!(mission.status, opensui_missions::MissionStatus::Active) {
+                            if let Err(err) = mission_engine.mission_tick(&mission.id).await {
+                                tracing::warn!(mission_id = %mission.id, error = %mission_engine.redaction().redact_text(&err.to_string()), "mission scheduler tick failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Startup + periodic live quota collection. Snapshots are normalized in opensui-quota;
+        // every successful collection emits the QuotaUpdated control-plane projection.
+        let quota_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut first = true;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            loop {
+                if !first {
+                    interval.tick().await;
+                }
+                first = false;
+                let collector = opensui_quota::QuotaCollector::new(
+                    crate::runtime_services::default_probe_registry(),
+                    quota_engine.db.clone(),
+                );
+                match collector
+                    .collect_discovered_accounts(opensui_quota::ProbeReason::Periodic, true)
+                    .await
+                {
+                    Ok(outcomes) => {
+                        let payload = serde_json::json!({
+                            "probed_at": chrono::Utc::now(),
+                            "account_count": outcomes.len(),
+                            "ok_count": outcomes.iter().filter(|o| o.error.is_none()).count(),
+                        });
+                        quota_engine.emit_ws(WsServerEvent::QuotaUpdated { quota: payload });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %quota_engine.redaction().redact_text(&err.to_string()), "periodic quota collection failed")
+                    }
+                }
+            }
+        });
+
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
@@ -262,7 +355,21 @@ impl OrchestratorEngine {
                                 if let Some(thread_id) =
                                     effect.payload.get("thread_id").and_then(|v| v.as_str())
                                 {
-                                    engine.maybe_wake_parent(thread_id).await
+                                    if let Some(prompt) =
+                                        effect.payload.get("prompt").and_then(|v| v.as_str())
+                                    {
+                                        engine
+                                            .execute_turn(
+                                                thread_id,
+                                                prompt,
+                                                CreatedBy::SubagentWakeup,
+                                                false,
+                                            )
+                                            .await
+                                            .map(|_| ())
+                                    } else {
+                                        engine.maybe_wake_parent(thread_id).await
+                                    }
                                 } else {
                                     Ok(())
                                 }
@@ -312,6 +419,302 @@ impl OrchestratorEngine {
                                 tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "mailbox pop failed")
                             }
                         }
+                    }
+                }
+            }
+        });
+
+        // Optional real outbound Connect relay client. OPENSUI_RELAY_URL is the sole opt-in;
+        // every stream still performs a fresh Noise_XXpsk3 handshake and unapproved pairing
+        // requests become explicit Needs You items rather than implicit trust.
+        if let Ok(relay_url) = std::env::var("OPENSUI_RELAY_URL") {
+            if !relay_url.trim().is_empty() {
+                let relay_engine = Arc::clone(self);
+                tokio::spawn(async move {
+                    let approval_engine = Arc::clone(&relay_engine);
+                    let pairing_approver: opensui_connect::PairingApprovalHandler = Arc::new(
+                        move |request| {
+                            let engine = Arc::clone(&approval_engine);
+                            Box::pin(async move {
+                                let agent_id: Option<String> = sqlx::query_scalar(
+                                "SELECT id FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC LIMIT 1",
+                            )
+                            .fetch_optional(engine.db.pool())
+                            .await
+                            .ok()
+                            .flatten();
+                                let Some(agent_id) = agent_id else {
+                                    return Ok(false);
+                                };
+                                let summary = format!(
+                                "Remote device `{}` ({}) requests scopes {}. Compare SAS `{}` on both devices before approving.",
+                                request.device.label,
+                                request.device.device_id,
+                                request.requested_scopes.join(", "),
+                                request.sas
+                            );
+                                let item = engine
+                                    .db
+                                    .create_attention_item(
+                                        &agent_id,
+                                        None,
+                                        None,
+                                        AttentionKind::SecretRequest,
+                                        "Approve remote device pairing",
+                                        &engine.redaction().redact_text(&summary),
+                                        &["Approve pairing".into(), "Reject pairing".into()],
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        opensui_connect::ConnectError::InvalidInput(e.to_string())
+                                    })?;
+                                engine
+                                    .emit_ws(WsServerEvent::AttentionRaised { item: item.clone() });
+                                for _ in 0..180 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                    let current =
+                                        engine.db.get_attention_item(&item.id).await.map_err(
+                                            |e| {
+                                                opensui_connect::ConnectError::InvalidInput(
+                                                    e.to_string(),
+                                                )
+                                            },
+                                        )?;
+                                    if current.resolved_at.is_some() {
+                                        let approved = current
+                                            .resolution_payload
+                                            .as_ref()
+                                            .map(|payload| {
+                                                payload.get("approved").and_then(|v| v.as_bool())
+                                                    == Some(true)
+                                                    || payload
+                                                        .get("choice")
+                                                        .and_then(|v| v.as_str())
+                                                        == Some("Approve pairing")
+                                                    || payload
+                                                        .get("option")
+                                                        .and_then(|v| v.as_str())
+                                                        == Some("Approve pairing")
+                                            })
+                                            .unwrap_or(false);
+                                        return Ok(approved);
+                                    }
+                                }
+                                Ok(false)
+                            })
+                        },
+                    );
+                    let rpc_handler: opensui_connect::RelayRpcHandler = Arc::new(
+                        |device_id, bytes| {
+                            Box::pin(async move {
+                                let request: serde_json::Value = serde_json::from_slice(&bytes)
+                                    .map_err(|_| {
+                                        opensui_connect::ConnectError::InvalidInput(
+                                            "relay RPC body must be JSON".into(),
+                                        )
+                                    })?;
+                                let method =
+                                    request.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let result = match method {
+                                "ping" => json!({"pong": true}),
+                                "daemon.status" => json!({"status": "ok", "service": "opensui-engine"}),
+                                _ => return Err(opensui_connect::ConnectError::InvalidInput(
+                                    format!("relay RPC method `{method}` is not allowed for device {device_id}")
+                                )),
+                            };
+                                serde_json::to_vec(&json!({"ok": true, "result": result})).map_err(
+                                    |e| opensui_connect::ConnectError::InvalidInput(e.to_string()),
+                                )
+                            })
+                        },
+                    );
+                    let config = opensui_connect::RelayClientConfig {
+                        relay_url,
+                        environment_id: relay_engine.environment_id.clone(),
+                        environment_label: "OpenSUI Host".into(),
+                        identity: relay_engine.connect_identity.clone(),
+                        pairing_engine: Arc::clone(&relay_engine.pairing_engine),
+                        repository: relay_engine.connect_repo.clone(),
+                        parent_scopes: vec![
+                            "full-access".into(),
+                            "task-delegate".into(),
+                            "read-only".into(),
+                            "approval-required".into(),
+                        ],
+                        rpc_handler,
+                        pairing_approver,
+                        initial_reconnect_delay: std::time::Duration::from_secs(1),
+                        max_reconnect_delay: std::time::Duration::from_secs(30),
+                        max_reconnect_attempts: None,
+                        max_streams: 16,
+                    };
+                    match opensui_connect::RelayClient::new(config) {
+                        Ok(client) => {
+                            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                            // The daemon never drops this supervisor sender; relay service lifetime is process lifetime.
+                            std::mem::forget(shutdown_tx);
+                            if let Err(err) = client.run_with_reconnect(shutdown_rx).await {
+                                tracing::warn!(error = %relay_engine.redaction().redact_text(&err.to_string()), "connect relay client exited");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %relay_engine.redaction().redact_text(&err.to_string()), "connect relay client configuration invalid")
+                        }
+                    }
+                });
+            }
+        }
+
+        // Live autonomous PR watch coordination when GitHub credentials are available.
+        // The coordinator owns canonical reads, durable fingerprints, stale invalidation, and
+        // anti-runaway action intents; this loop only persists/wakes control-plane work.
+        let forge_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                let Ok(adapter) = opensui_github::GitHubForgeAdapter::from_env_or_gh_cli().await
+                else {
+                    continue;
+                };
+                let repository = opensui_forge::ForgeRepository::new(&forge_engine.db);
+                let coordinator = opensui_forge::ForgeWatchCoordinator::new(adapter, repository)
+                    .with_redaction(forge_engine.redaction().clone());
+                match coordinator.tick(Utc::now()).await {
+                    Ok(report) => {
+                        for wake in report.wake_intents {
+                            let text = format!(
+                                "Pull request watch `{}` for {}#{} changed: {:?}",
+                                wake.watch_id, wake.repository, wake.pr_number, wake.intent
+                            );
+                            let _ = forge_engine.db.enqueue_mailbox(
+                                &wake.thread_id,
+                                Some(&format!("forge-watch:{}", wake.watch_id)),
+                                QueueMode::Queue,
+                                false,
+                                CreatedBy::System,
+                                &text,
+                                json!({"pull_request_id": wake.pull_request_id, "watch_id": wake.watch_id}),
+                            ).await;
+                        }
+                        for action in report.action_intents {
+                            match action {
+                                opensui_forge::ForgeActionIntent::RegenerateReviewGuide {
+                                    pull_request_id,
+                                    ..
+                                } => {
+                                    let _ =
+                                        forge_engine.regenerate_pr_guide(&pull_request_id).await;
+                                }
+                                opensui_forge::ForgeActionIntent::EscalateNeedsYou {
+                                    thread_id,
+                                    reason,
+                                    check_name,
+                                    ..
+                                } => {
+                                    let agent = forge_engine
+                                        .db
+                                        .get_thread(&thread_id)
+                                        .await
+                                        .map(|t| t.agent_id)
+                                        .unwrap_or_else(|_| "system".into());
+                                    if let Ok(item) = forge_engine
+                                        .db
+                                        .create_attention_item(
+                                            &agent,
+                                            Some(&thread_id),
+                                            None,
+                                            AttentionKind::BuildBlocker,
+                                            "Pull request requires attention",
+                                            &format!(
+                                                "{}{}",
+                                                check_name
+                                                    .map(|n| format!("{n}: "))
+                                                    .unwrap_or_default(),
+                                                reason
+                                            ),
+                                            &["Open review guide".into(), "Take over".into()],
+                                        )
+                                        .await
+                                    {
+                                        forge_engine.emit_ws(WsServerEvent::AttentionRaised {
+                                            item: item.clone(),
+                                        });
+                                        forge_engine.queue_attention_notifications(&item).await;
+                                    }
+                                }
+                                other => {
+                                    let _ = forge_engine
+                                        .db
+                                        .append_event(
+                                            None,
+                                            "forge.action_intent",
+                                            json!({"intent": format!("{:?}", other)}),
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %forge_engine.redaction().redact_text(&err.to_string()), "forge watch tick unavailable")
+                    }
+                }
+            }
+        });
+
+        // Idle cognition-maintenance loop. It consolidates the Git-backed memory drive only when
+        // no thread is actively working, keeping dreaming I/O out of interactive turn latency.
+        let dream_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
+            loop {
+                interval.tick().await;
+                let busy = dream_engine
+                    .db
+                    .list_threads(None)
+                    .await
+                    .map(|threads| {
+                        threads.iter().any(|t| {
+                            matches!(t.work_state, WorkState::Working | WorkState::Compacting)
+                        })
+                    })
+                    .unwrap_or(true);
+                if busy {
+                    continue;
+                }
+                let drive = opensui_knowledge::MemoryDrive::new(&dream_engine.cognition_root);
+                match drive.initialize().map(|_| drive) {
+                    Ok(drive) => {
+                        match opensui_knowledge::DreamingConsolidator::default()
+                            .consolidate_drive(&drive, dream_engine.redaction())
+                        {
+                            Ok(report)
+                                if report.removed_duplicate_count > 0
+                                    || !report.stale_entries.is_empty() =>
+                            {
+                                let _ = dream_engine
+                                    .db
+                                    .append_event(
+                                        None,
+                                        "cognition.dreaming",
+                                        json!({
+                                            "total_entries": report.total_entries,
+                                            "removed_duplicates": report.removed_duplicate_count,
+                                            "stale_entries": report.stale_entries.len(),
+                                            "git_commit_sha": report.git_commit_sha,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::debug!(error = %dream_engine.redaction().redact_text(&err.to_string()), "dreaming consolidation failed")
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %dream_engine.redaction().redact_text(&err.to_string()), "memory drive unavailable for dreaming")
                     }
                 }
             }
@@ -402,7 +805,89 @@ impl OrchestratorEngine {
         let mut thread = self.db.get_thread(thread_id).await?;
         let agent = self.db.get_agent(&thread.agent_id).await?;
 
+        // Human takeover is a hard Rust-enforced write lock. While the lease is in
+        // HUMAN_CONTROL neither user-triggered nor system-triggered agent turns may write.
+        let active_takeover: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM human_takeovers WHERE thread_id = ? AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_PENDING') LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some(takeover_id) = active_takeover {
+            return Err(EngineError::PermissionDenied(format!(
+                "thread is write-locked by human takeover {takeover_id}"
+            )));
+        }
+
         let redacted_prompt = self.vault.redaction().redact_text(prompt);
+
+        // Autonomous/background work must preserve at least the configured 20% human
+        // interactive reserve. If every enabled account for this provider is already inside
+        // that reserve, do not execute the turn: enqueue an idempotent crash-safe retry for
+        // the reset-aware recovery worker instead.
+        if !matches!(created_by, CreatedBy::User) {
+            let accounts = self
+                .quota_repo
+                .list_provider_accounts(Some(&thread.provider), true)
+                .await?;
+            let mut snapshots = Vec::new();
+            for account in &accounts {
+                if let Some(stored) = self.quota_repo.latest_snapshot(&account.id).await? {
+                    snapshots.push(stored.snapshot);
+                }
+            }
+            if !snapshots.is_empty() {
+                let mut has_headroom = false;
+                for snap in &snapshots {
+                    if snap
+                        .worst_window()
+                        .map(|w| w.used_percent <= 80.0)
+                        .unwrap_or(true)
+                    {
+                        has_headroom = true;
+                    }
+                }
+                if !has_headroom {
+                    // Ask the real SmartModelRouter for a reserve-aware backup before deferring.
+                    // route_task is the shared control-plane adapter that builds candidates from
+                    // live quota snapshots and persists an explainable routing decision.
+                    if let Ok(route) = self
+                        .route_task(&json!({"task_kind": "implementation", "prompt_tokens": 2_000}))
+                        .await
+                    {
+                        let routed_provider = route.get("provider_id").and_then(|v| v.as_str());
+                        let routed_model = route.get("model_id").and_then(|v| v.as_str());
+                        if let (Some(provider), Some(model)) = (routed_provider, routed_model) {
+                            if provider != thread.provider {
+                                thread.provider = provider.to_string();
+                                thread.model = model.to_string();
+                                has_headroom = true;
+                            }
+                        }
+                    }
+                }
+                if !has_headroom {
+                    let retry_key = format!(
+                        "quota-reserve:{}:{}",
+                        thread.id,
+                        blake3::hash(redacted_prompt.as_bytes()).to_hex()
+                    );
+                    let _ = self
+                        .db
+                        .enqueue_outbox_idempotent(
+                            OutboxKind::RetryRateLimit,
+                            json!({"thread_id": thread.id, "prompt": redacted_prompt, "created_by": created_by.as_str()}),
+                            Some(Utc::now() + Duration::seconds(60)),
+                            &retry_key,
+                        )
+                        .await?;
+                    return Err(EngineError::InvalidState(
+                        "background turn deferred to preserve the 20% human quota reserve".into(),
+                    ));
+                }
+            }
+        }
+
         let role = match created_by {
             CreatedBy::SubagentWakeup => MessageRole::SubagentResult,
             CreatedBy::System | CreatedBy::Routine => MessageRole::System,
@@ -468,7 +953,7 @@ impl OrchestratorEngine {
             .db
             .find_delegated_task_by_child_thread(&thread.id)
             .await?;
-        let system_instructions = InstructionBuilder::build(
+        let mut system_instructions = InstructionBuilder::build(
             thread.runtime_instructions_profile,
             &agent.standing_instructions,
             child_task.as_ref().map(|t| t.role),
@@ -477,6 +962,79 @@ impl OrchestratorEngine {
                 .and_then(|t| t.output_schema.as_ref())
                 .is_some(),
         );
+
+        // Automatic Wave 4B cognition injection. Scoped directives, memory/failure learnings,
+        // and a token-budgeted repository context pack are assembled before the provider sees
+        // the prompt. Failures are intentionally non-fatal for exotic/non-repository paths but
+        // successful injections are durable evidence rather than prompt-only decoration.
+        if let Some(repo_path) = thread
+            .repo_path
+            .as_deref()
+            .or(thread.worktree_path.as_deref())
+        {
+            let root = PathBuf::from(repo_path);
+            if root.is_dir() {
+                if let Ok(report) = SkillScanner::new().scan(&root) {
+                    let _ = self
+                        .knowledge_repo
+                        .sync_scan_report(&report, repo_path, Some(repo_path))
+                        .await;
+                }
+                let consumer_role = match thread.runtime_instructions_profile {
+                    RuntimeInstructionsProfile::Orchestrator => ConsumerRole::Orchestrator,
+                    RuntimeInstructionsProfile::Routine => ConsumerRole::Routine,
+                    RuntimeInstructionsProfile::Worker => ConsumerRole::Worker,
+                };
+                let mut retrieval = RetrievalContext::for_repo(repo_path, consumer_role);
+                retrieval.query = redacted_prompt.clone();
+                retrieval.target_paths = child_task
+                    .as_ref()
+                    .map(|task| task.target_paths.clone())
+                    .unwrap_or_default();
+                retrieval.visible_scope_ids =
+                    vec![repo_path.to_string(), "global".into(), "personal".into()];
+                retrieval.is_local_backend =
+                    thread.provider.contains("local") || thread.provider.contains("ollama");
+                let memory_drive = opensui_knowledge::MemoryDrive::new(&self.cognition_root);
+                let memory_drive = memory_drive.initialize().ok().map(|_| memory_drive);
+                let injector = CognitionTurnInjector::new(
+                    self.knowledge_repo.clone(),
+                    memory_drive,
+                    self.redaction().clone(),
+                );
+                if let Ok(bundle) = injector.build(CognitionTurnInput::new(retrieval)).await {
+                    if !bundle.rendered_markdown.trim().is_empty() {
+                        system_instructions.push_str(
+                            "
+
+",
+                        );
+                        system_instructions.push_str(&bundle.rendered_markdown);
+                    }
+                }
+                if let Ok(pack) = self
+                    .build_context_pack(
+                        repo_path,
+                        &redacted_prompt,
+                        Some(consumer_role.token_budget().min(2_000)),
+                    )
+                    .await
+                {
+                    if let Some(markdown) = pack.get("summary_markdown").and_then(|v| v.as_str()) {
+                        if !markdown.trim().is_empty() {
+                            system_instructions.push_str(
+                                "
+
+## Repository Context Pack
+
+",
+                            );
+                            system_instructions.push_str(markdown);
+                        }
+                    }
+                }
+            }
+        }
 
         let working_dir = thread
             .worktree_path
@@ -492,6 +1050,70 @@ impl OrchestratorEngine {
             thread.runtime_instructions_profile,
             thread.permission_ceiling,
         );
+
+        let stream_message_id = format!("stm_{}", uuid::Uuid::new_v4().simple());
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let batcher = StreamBatcher::new(std::time::Duration::from_millis(250), 16 * 1024);
+        let collector_db = self.db.clone();
+        let collector_redaction = self.redaction().clone();
+        let collector_thread = thread.id.clone();
+        let collector_message = stream_message_id.clone();
+        let collector_batcher = batcher.clone();
+        let stream_collector = tokio::spawn(async move {
+            let mut chunks = 0usize;
+            while let Some(delta) = delta_rx.recv().await {
+                if let Some(chunk) = collector_batcher
+                    .push(&collector_thread, &collector_message, &delta)
+                    .await
+                {
+                    let safe = collector_redaction.redact_text(&chunk.content);
+                    let _ = collector_db
+                        .append_event(
+                            Some(&collector_thread),
+                            "stream.chunk",
+                            json!({
+                                "message_id": collector_message,
+                                "content": safe,
+                                "coalesced_deltas": chunk.coalesced_deltas,
+                            }),
+                        )
+                        .await;
+                    chunks += 1;
+                }
+            }
+            if let Some(chunk) = collector_batcher
+                .flush_message(&collector_thread, &collector_message)
+                .await
+            {
+                let safe = collector_redaction.redact_text(&chunk.content);
+                let _ = collector_db
+                    .append_event(
+                        Some(&collector_thread),
+                        "stream.chunk",
+                        json!({
+                            "message_id": collector_message,
+                            "content": safe,
+                            "coalesced_deltas": chunk.coalesced_deltas,
+                        }),
+                    )
+                    .await;
+                chunks += 1;
+            }
+            chunks
+        });
+        let ws_tx = self.ws_tx.clone();
+        let ws_thread = thread.id.clone();
+        let ws_message = stream_message_id.clone();
+        let delta_redaction = self.redaction().clone();
+        let on_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |delta| {
+            let safe_delta = delta_redaction.redact_text(&delta);
+            let _ = ws_tx.send(WsServerEvent::TokenDelta {
+                thread_id: ws_thread.clone(),
+                message_id: ws_message.clone(),
+                delta: safe_delta.clone(),
+            });
+            let _ = delta_tx.send(safe_delta);
+        });
 
         let req = ProviderTurnRequest {
             thread_id: thread.id.clone(),
@@ -509,7 +1131,7 @@ impl OrchestratorEngine {
             mcp_session_token: Some(mcp_token.clone()),
             permission_ceiling: thread.permission_ceiling,
             sandbox_tier: thread.sandbox_tier,
-            on_delta: None,
+            on_delta: Some(on_delta),
         };
 
         let result = self
@@ -522,6 +1144,17 @@ impl OrchestratorEngine {
             .await;
 
         self.mcp_sessions.revoke(&mcp_token);
+        let streamed_chunks = stream_collector.await.unwrap_or(0);
+        if streamed_chunks > 0 {
+            let _ = self
+                .db
+                .append_event(
+                    Some(&thread.id),
+                    "stream.completed",
+                    json!({"stream_message_id": stream_message_id, "batched_chunks": streamed_chunks}),
+                )
+                .await;
+        }
 
         match result {
             Ok((used_provider, used_model, resp, failed_over)) => {
@@ -578,7 +1211,7 @@ impl OrchestratorEngine {
                 // adapters supply it; otherwise public/model pricing is applied only as an explicit
                 // model-priced estimate. Token counts are exact adapter-reported usage either way.
                 let mut usage_entry =
-                    UsageLedgerEntry::new(&agent.id, &thread.id, &used_provider, &thread.model);
+                    UsageLedgerEntry::new(&agent.id, &thread.id, &used_provider, &used_model);
                 usage_entry.turn_seq = Some(assistant_msg.seq);
                 usage_entry.delegated_task_id = child_task.as_ref().map(|task| task.id.clone());
                 usage_entry.provider_session_id = Some(resp.provider_session_id.clone());
@@ -1116,7 +1749,8 @@ Reasons: {}",
                             ],
                         )
                         .await?;
-                    self.emit_ws(WsServerEvent::AttentionRaised { item: att });
+                    self.emit_ws(WsServerEvent::AttentionRaised { item: att.clone() });
+                    self.queue_attention_notifications(&att).await;
                     self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
                         .await?;
                     return Ok(());
@@ -1129,6 +1763,14 @@ Reasons: {}",
                     4000,
                 )
                 .await?;
+                if let Some(evidence) = &outcome.evidence {
+                    ClosedLoopVerifier::persist_evidence(
+                        self.db.pool(),
+                        evidence,
+                        Some(&child_thread.id),
+                    )
+                    .await?;
+                }
 
                 self.db
                     .record_work_step(
@@ -1221,7 +1863,8 @@ Reasons: {}",
                             ],
                         )
                         .await?;
-                    self.emit_ws(WsServerEvent::AttentionRaised { item: att });
+                    self.emit_ws(WsServerEvent::AttentionRaised { item: att.clone() });
+                    self.queue_attention_notifications(&att).await;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
                         .await?;
@@ -1373,26 +2016,42 @@ Reasons: {}",
                 .await?;
         }
 
-        self.db
-            .enqueue_outbox(
+        let delivered_ids: Vec<String> = undelivered.iter().map(|t| t.id.clone()).collect();
+        let idempotency_key = format!(
+            "wake-parent:{}:{}",
+            parent_thread_id,
+            blake3::hash(delivered_ids.join(",").as_bytes()).to_hex()
+        );
+        let effect = self
+            .db
+            .enqueue_outbox_idempotent(
                 OutboxKind::WakeParent,
                 json!({
+                    "thread_id": parent_thread_id,
                     "parent_thread_id": parent_thread_id,
-                    "delivered_tasks": undelivered.iter().map(|t| &t.id).collect::<Vec<_>>(),
+                    "prompt": wakeup_body,
+                    "delivered_tasks": delivered_ids,
                 }),
                 None,
+                &idempotency_key,
             )
             .await?;
 
-        // Wake the parent orchestrator with CreatedBy::SubagentWakeup (NEVER touching last_user_activity_at).
-        let _ = self
+        // Wake the parent orchestrator with CreatedBy::SubagentWakeup (NEVER touching
+        // last_user_activity_at). The durable effect is written first; if this process crashes
+        // before completion, the outbox worker redelivers it using the same idempotency key.
+        let wake_result = self
             .execute_turn(
                 parent_thread_id,
                 &wakeup_body,
                 CreatedBy::SubagentWakeup,
                 false,
             )
-            .await?;
+            .await;
+        if wake_result.is_ok() {
+            self.db.complete_outbox(&effect.id).await?;
+        }
+        wake_result?;
 
         Ok(())
     }
@@ -1791,6 +2450,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
         self.emit_ws(WsServerEvent::AttentionRaised { item: item.clone() });
+        self.queue_attention_notifications(&item).await;
         Ok(json!({ "attention_id": item.id, "status": "waiting_for_human" }))
     }
 
@@ -1895,6 +2555,51 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
         Ok(self.redaction().redact_json(&value))
+    }
+    async fn mission_dag(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_mission_dag_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn takeover_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_takeover_status_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn wiki_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_list_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn pull_request_watch(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_pull_request_watch_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn quota_probe(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_quota_probe_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
     }
 }
 
@@ -2069,5 +2774,168 @@ impl ControlPlaneBackend for EngineMcpBackend {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         ControlPlaneBackend::sandbox_capabilities(self.0.as_ref(), caller, args).await
+    }
+
+    async fn mission_dag(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::mission_dag(self.0.as_ref(), caller, args).await
+    }
+    async fn takeover_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::takeover_status(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_list(self.0.as_ref(), caller, args).await
+    }
+    async fn pull_request_watch(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::pull_request_watch(self.0.as_ref(), caller, args).await
+    }
+    async fn quota_probe(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::quota_probe(self.0.as_ref(), caller, args).await
+    }
+}
+
+impl OrchestratorEngine {
+    async fn mcp_authorize_mission(
+        &self,
+        caller: &SessionClaims,
+        mission_id: &str,
+    ) -> Result<(), McpError> {
+        let mission = self
+            .mission_repo
+            .get_mission(mission_id)
+            .await
+            .map_err(|_| McpError::PermissionDenied("mission is outside caller scope".into()))?;
+        if let Some(thread_id) = mission.orchestrator_thread_id.as_deref() {
+            self.authorize_thread_access(caller, thread_id).await?;
+        } else if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "mission object access denied".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn mcp_mission_dag_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let mission_id = args
+            .get("mission_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("mission_id is required".into()))?;
+        self.mcp_authorize_mission(caller, mission_id).await?;
+        self.mission_dag(mission_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_takeover_status_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let thread_id = args.get("thread_id").and_then(|v| v.as_str());
+        let takeover_id = args.get("takeover_id").and_then(|v| v.as_str());
+        if let Some(thread_id) = thread_id {
+            self.authorize_thread_access(caller, thread_id).await?;
+        } else if takeover_id.is_none()
+            && caller.profile != RuntimeInstructionsProfile::Orchestrator
+        {
+            return Err(McpError::PermissionDenied(
+                "global takeover listing denied".into(),
+            ));
+        }
+        self.takeover_status(thread_id, takeover_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_wiki_list_impl(
+        &self,
+        _caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let repo_path = args
+            .get("repo_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("repo_path is required".into()))?;
+        self.list_wiki(repo_path)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_pull_request_watch_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "pull request watch is orchestrator-scoped".into(),
+            ));
+        }
+        let mut sql = "SELECT * FROM pr_watches WHERE state = 'watching'".to_string();
+        let mut binds = Vec::new();
+        if let Some(pr_id) = args.get("pr_id").and_then(|v| v.as_str()) {
+            sql.push_str(" AND pull_request_id = ?");
+            binds.push(pr_id.to_string());
+        }
+        if let Some(watch_id) = args.get("watch_id").and_then(|v| v.as_str()) {
+            sql.push_str(" AND id = ?");
+            binds.push(watch_id.to_string());
+        }
+        sql.push_str(" ORDER BY started_at DESC LIMIT 50");
+        let mut query = sqlx::query(&sql);
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        let rows = query
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        use sqlx::Row;
+        Ok(json!({"watches": rows.iter().map(|row| json!({
+            "id": row.get::<String,_>("id"),
+            "thread_id": row.get::<String,_>("thread_id"),
+            "pull_request_id": row.get::<String,_>("pull_request_id"),
+            "state": row.get::<String,_>("state"),
+            "until": row.get::<String,_>("until"),
+            "started_at": row.get::<String,_>("started_at"),
+        })).collect::<Vec<_>>() }))
+    }
+
+    async fn mcp_quota_probe_impl(
+        &self,
+        caller: &SessionClaims,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "quota probing is orchestrator-scoped".into(),
+            ));
+        }
+        self.probe_quota_now()
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))
     }
 }

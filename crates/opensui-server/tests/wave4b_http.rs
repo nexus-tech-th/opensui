@@ -1,0 +1,509 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::to_bytes;
+use axum::http::{Method, StatusCode};
+use opensui_acp::ProviderRegistry;
+use opensui_db::Database;
+use opensui_engine::OrchestratorEngine;
+use opensui_protocol::{
+    AccessPolicy, BusyMessageMode, CreateAgentRequest, ExecutionRole, SuiDropletConfig,
+};
+use opensui_server::build_router_with_web_dist;
+use opensui_vault::RedactionRegistry;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+struct Fixture {
+    engine: Arc<OrchestratorEngine>,
+    router: axum::Router,
+    _tmp: tempfile::TempDir,
+    repo_path: String,
+    agent_id: String,
+}
+
+fn init_repo(path: &Path) {
+    std::fs::create_dir_all(path.join("src/core")).unwrap();
+    std::fs::write(
+        path.join("src/lib.rs"),
+        "pub mod core;\npub fn entrypoint() -> bool { core::answer() == 42 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        path.join("src/core/mod.rs"),
+        "pub fn answer() -> usize { 42 }\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "OpenSUI Test"],
+        vec!["config", "user.email", "test@opensui.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init"],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+async fn fixture() -> Fixture {
+    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let db = Database::connect_in_memory().await.unwrap();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(opensui_acp::MockProviderAdapter::echo("mock")));
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: "Wave4B Test".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: repo_path.clone(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_model: "mock-mock-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(
+        dist.join("index.html"),
+        "<!doctype html><div id=root></div>",
+    )
+    .unwrap();
+    let router = build_router_with_web_dist(Arc::clone(&engine), Some(dist));
+    Fixture {
+        engine,
+        router,
+        _tmp: tmp,
+        repo_path,
+        agent_id: agent.id,
+    }
+}
+
+fn bearer() -> [(&'static str, String); 2] {
+    [
+        ("host", "127.0.0.1:4310".into()),
+        ("authorization", format!("Bearer {TOKEN}")),
+    ]
+}
+
+async fn request(
+    router: &axum::Router,
+    method: Method,
+    path: &str,
+    headers: &[(&str, String)],
+    body: Option<Value>,
+) -> (StatusCode, String, axum::http::HeaderMap) {
+    let mut builder = axum::http::Request::builder().method(method).uri(path);
+    for (key, value) in headers {
+        builder = builder.header(*key, value);
+    }
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let bytes = body
+        .map(|value| serde_json::to_vec(&value).unwrap())
+        .unwrap_or_default();
+    let response = router
+        .clone()
+        .oneshot(builder.body(axum::body::Body::from(bytes)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    (status, text, headers)
+}
+
+fn cookie_header(set_cookie: &str) -> String {
+    set_cookie.split(';').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn browser_sessions_are_revocable_csrf_bound_and_never_leak_daemon_token() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+    let host = [("host", "127.0.0.1:4310".to_string())];
+
+    let (status, body, headers) = request(&router, Method::GET, "/", &host, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains(TOKEN));
+    assert!(headers.get("set-cookie").is_none());
+
+    let (status, body, _) = request(&router, Method::GET, "/api/auth/status", &host, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status_json["authenticated"], false);
+    assert_eq!(status_json["mode"], "none");
+
+    let (status, body, headers) =
+        request(&router, Method::POST, "/api/auth/session", &bearer(), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session: Value = serde_json::from_str(&body).unwrap();
+    assert!(!body.contains(TOKEN));
+    let set_cookie = headers
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("opensui_browser_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(!set_cookie.contains(TOKEN));
+    let cookie = cookie_header(&set_cookie);
+    let csrf = session["csrf_token"].as_str().unwrap().to_string();
+
+    let cookie_headers = [
+        ("host", "127.0.0.1:4310".to_string()),
+        ("cookie", cookie.clone()),
+    ];
+    let (status, body, _) = request(
+        &router,
+        Method::GET,
+        "/api/auth/status",
+        &cookie_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status_json["authenticated"], true);
+    assert_eq!(status_json["mode"], "session");
+
+    // A browser cookie alone must not be able to mint more sessions; the direct daemon
+    // bearer token remains the bootstrap credential.
+    let cookie_csrf_headers = [
+        ("host", "127.0.0.1:4310".to_string()),
+        ("cookie", cookie.clone()),
+        ("x-opensui-csrf", csrf.clone()),
+    ];
+    let (status, _, _) = request(
+        &router,
+        Method::POST,
+        "/api/auth/session",
+        &cookie_csrf_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body, _) = request(
+        &router,
+        Method::POST,
+        "/api/auth/logout",
+        &cookie_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("csrf"));
+
+    let (status, _, _) = request(
+        &router,
+        Method::POST,
+        "/api/auth/logout",
+        &cookie_csrf_headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(&router, Method::GET, "/api/agents", &cookie_headers, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn ics_feed_uses_only_opaque_revocable_tokens() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+    sqlx::query("INSERT INTO routines (id, agent_id, name, trigger_kind, trigger_config_json, prompt_template, enabled, created_at) VALUES ('routine-wave4b', ?, 'Nightly verification', 'cron', '{\"duration_minutes\":30}', 'redacted prompt', 1, '2026-01-01T00:00:00.000Z')")
+        .bind(&fixture.agent_id)
+        .execute(fixture.engine.db().pool())
+        .await
+        .unwrap();
+
+    let (status, body, _) = request(
+        &router,
+        Method::POST,
+        "/api/routines/tokens",
+        &bearer(),
+        Some(json!({"agent_id": fixture.agent_id, "label": "calendar"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let minted: Value = serde_json::from_str(&body).unwrap();
+    let token = minted["token"].as_str().unwrap().to_string();
+    assert_ne!(token, TOKEN);
+
+    let host = [("host", "127.0.0.1:4310".to_string())];
+    let (status, ics, _) = request(
+        &router,
+        Method::GET,
+        &format!("/routines/{token}.ics"),
+        &host,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ics}");
+    assert!(ics.contains("BEGIN:VCALENDAR"));
+    assert!(ics.contains("Nightly verification"));
+
+    let (status, _, _) = request(
+        &router,
+        Method::GET,
+        "/routines/not-a-real-token.ics",
+        &host,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+    ));
+
+    let (status, body, _) = request(
+        &router,
+        Method::DELETE,
+        &format!("/api/routines/tokens/{token}"),
+        &bearer(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = request(
+        &router,
+        Method::GET,
+        &format!("/routines/{token}.ics"),
+        &host,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+    ));
+}
+
+#[tokio::test]
+async fn mission_http_flow_builds_links_ticks_and_exposes_real_dag() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+    let mission_body = json!({
+        "title": "Build the first vertical slice",
+        "mode": "greenfield_build",
+        "repo_path": fixture.repo_path,
+        "goal": "Implement a small vertical slice",
+        "config": {
+            "greenfield": {"milestones": [{
+                "key": "foundation",
+                "title": "Foundation",
+                "target_paths": ["src/**"],
+                "acceptance_criteria": ["foundation exists"],
+                "slices": [{
+                    "key": "core",
+                    "title": "Core slice",
+                    "target_paths": ["src/core/**"],
+                    "acceptance_criteria": ["core behavior verified"]
+                }]
+            }]}
+        }
+    });
+    let (status, body, _) = request(
+        &router,
+        Method::POST,
+        "/api/missions",
+        &bearer(),
+        Some(mission_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mission: Value = serde_json::from_str(&body).unwrap();
+    let mission_id = mission["id"].as_str().unwrap().to_string();
+    assert!(mission["active_items"].as_u64().unwrap() >= 2);
+
+    let orchestrator_thread_id: Option<String> =
+        sqlx::query_scalar("SELECT orchestrator_thread_id FROM missions WHERE id = ?")
+            .bind(&mission_id)
+            .fetch_one(fixture.engine.db().pool())
+            .await
+            .unwrap();
+    assert!(
+        orchestrator_thread_id.is_some(),
+        "mission did not link a dedicated orchestrator thread"
+    );
+
+    let (status, body, _) = request(
+        &router,
+        Method::POST,
+        &format!("/api/missions/{mission_id}/tick"),
+        &bearer(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tick: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tick["mission_id"], mission_id);
+    assert!(!tick["watcher"]["burns_zero_tokens"].as_bool().unwrap());
+    let (status, body, _) = request(
+        &router,
+        Method::POST,
+        &format!("/api/missions/{mission_id}/tick"),
+        &bearer(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second_tick: Value = serde_json::from_str(&body).unwrap();
+    assert!(second_tick["watcher"]["burns_zero_tokens"]
+        .as_bool()
+        .unwrap());
+
+    let (status, body, _) = request(
+        &router,
+        Method::GET,
+        &format!("/api/missions/{mission_id}/dag"),
+        &bearer(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dag: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(dag["mission"]["id"], mission_id);
+    assert!(dag["items"].as_array().unwrap().len() >= 2);
+    assert!(!dag["dependencies"].as_array().unwrap().is_empty());
+    assert!(dag["stuck_signals"].as_array().unwrap().is_empty());
+    assert!(dag["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["title"] == "Core slice"));
+}
+
+#[tokio::test]
+async fn living_wiki_generates_cited_markdown_and_mermaid() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+    let (status, body, _) = request(
+        &router,
+        Method::POST,
+        "/api/index/wiki/regenerate",
+        &bearer(),
+        Some(json!({"repo_path": fixture.repo_path})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert!(report["page_count"].as_u64().unwrap() >= 1);
+
+    let (status, body, _) = request(
+        &router,
+        Method::GET,
+        &format!("/api/index/wiki?repo_path={}", fixture.repo_path),
+        &bearer(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pages: Value = serde_json::from_str(&body).unwrap();
+    let first = pages["pages"].as_array().unwrap().first().unwrap().clone();
+    let page_id = first["id"].as_str().unwrap().to_string();
+
+    let (status, body, _) = request(
+        &router,
+        Method::GET,
+        &format!("/api/index/wiki/{page_id}"),
+        &bearer(),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page: Value = serde_json::from_str(&body).unwrap();
+    let markdown = page["markdown"].as_str().unwrap();
+    assert!(
+        markdown.contains("```mermaid"),
+        "markdown missing mermaid: {markdown}"
+    );
+    assert!(markdown.contains("src/lib.rs") || markdown.contains("src/core/mod.rs"));
+    assert!(!page["sources"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn forge_webhook_rejects_missing_delivery_id_and_stale_timestamp() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+    let secret = "wave4b-webhook-secret";
+    let secret_ref = fixture.engine.store_webhook_signing_secret(secret).unwrap();
+    let trigger_id = fixture
+        .engine
+        .create_forge_webhook_trigger("github-test", secret_ref)
+        .await
+        .unwrap();
+    let body = br#"{"action":"opened","number":7}"#;
+
+    let (status, text, _) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/webhooks/{trigger_id}"),
+        &[
+            ("host", "127.0.0.1:4310".into()),
+            ("content-type", "application/json".into()),
+        ],
+        None,
+    )
+    .await;
+    let _ = body;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("delivery") || text.contains("missing"));
+
+    let sig = opensui_forge::github_signature_hex(secret.as_bytes(), body).unwrap();
+    let stale = (chrono::Utc::now() - chrono::Duration::seconds(400))
+        .timestamp()
+        .to_string();
+    let builder = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/forge/webhooks/{trigger_id}"))
+        .header("host", "127.0.0.1:4310")
+        .header("x-github-delivery", "delivery-stale")
+        .header("x-hub-signature-256", sig)
+        .header("x-github-timestamp", stale);
+    let response = router
+        .clone()
+        .oneshot(builder.body(axum::body::Body::from(body.to_vec())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

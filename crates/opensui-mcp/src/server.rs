@@ -247,6 +247,11 @@ impl McpServer {
             "forge_pr_status" => self.backend.forge_pr_status(caller, args).await,
             "forge_read_pr_guide" => self.backend.forge_read_pr_guide(caller, args).await,
             "sandbox_capabilities" => self.backend.sandbox_capabilities(caller, args).await,
+            "mission_dag" => self.backend.mission_dag(caller, args).await,
+            "takeover_status" => self.backend.takeover_status(caller, args).await,
+            "wiki_list" => self.backend.wiki_list(caller, args).await,
+            "pull_request_watch" => self.backend.pull_request_watch(caller, args).await,
+            "quota_probe" => self.backend.quota_probe(caller, args).await,
             other => Err(McpError::ToolNotAllowed {
                 tool: other.to_string(),
             }),
@@ -394,6 +399,31 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
         json!({
             "name": "sandbox_capabilities",
             "description": "Report honest Tier 0/1/2 sandbox availability probed on the host.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "mission_dag",
+            "description": "Inspect the real mission DAG: items, dependencies, file pairs, and stuck signals.",
+            "inputSchema": { "type": "object", "required": ["mission_id"], "properties": { "mission_id": { "type": "string" } } }
+        }),
+        json!({
+            "name": "takeover_status",
+            "description": "Inspect human takeover leases for a thread or one takeover.",
+            "inputSchema": { "type": "object", "properties": { "thread_id": { "type": "string" }, "takeover_id": { "type": "string" } } }
+        }),
+        json!({
+            "name": "wiki_list",
+            "description": "List generated living-wiki pages for an indexed repository.",
+            "inputSchema": { "type": "object", "required": ["repo_path"], "properties": { "repo_path": { "type": "string" } } }
+        }),
+        json!({
+            "name": "pull_request_watch",
+            "description": "Inspect durable autonomous pull-request watch state and CI/review transitions.",
+            "inputSchema": { "type": "object", "properties": { "pr_id": { "type": "string" }, "watch_id": { "type": "string" } } }
+        }),
+        json!({
+            "name": "quota_probe",
+            "description": "Trigger immediate provider quota telemetry collection and return per-account outcomes.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
     ]

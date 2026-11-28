@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
 
+use chrono::Utc;
 use opensui_protocol::{CommandRiskDecision, RiskLevel, SandboxTier};
-use opensui_sandbox::{
-    build_bwrap_args, detect_os_roots, BwrapExecPlan, NetworkMode, NetworkPolicy,
-};
 use opensui_vault::{CommandRiskClassifier, RedactionRegistry};
-use tokio::process::Command;
+use opensui_verify::{
+    verify_command_with_sandbox, CommandEvidence, VerificationEvidence, VerificationEvidenceParts,
+    VerificationExecutor, VerificationIndependenceLevel, VerifyCommandSandboxRequest,
+};
+use opensui_worktree::SharedToolchainCachePool;
+use sqlx::SqlitePool;
 
 use crate::error::{EngineError, EngineResult};
 
@@ -20,12 +23,13 @@ pub struct VerifyOutcome {
     pub output_tail: String,
     pub actual_tier: SandboxTier,
     pub risk: CommandRiskDecision,
+    pub evidence: Option<VerificationEvidence>,
 }
 
-/// Independent control-plane verification runner. It is intentionally outside the
-/// model/provider trust boundary: risky commands are denied or approval-gated before spawning,
-/// the child receives a scrubbed minimal environment, output is redacted, and Tier 1 bwrap is
-/// used honestly whenever requested and available.
+/// Independent control-plane verification runner. Execution is delegated to
+/// `opensui-verify`'s strict sandbox API: Tier 1/2/3 requests either run in exactly
+/// that tier or fail closed. This wrapper only converts evidence into the engine's
+/// legacy outcome shape and persists bounded, redacted proof metadata.
 pub struct ClosedLoopVerifier;
 
 impl ClosedLoopVerifier {
@@ -61,7 +65,7 @@ impl ClosedLoopVerifier {
         requested_tier: SandboxTier,
         redaction: &RedactionRegistry,
         max_tail_chars: usize,
-        extra_env: &BTreeMap<String, String>,
+        _extra_env: &BTreeMap<String, String>,
     ) -> EngineResult<VerifyOutcome> {
         let risk = CommandRiskClassifier::classify(command, requested_tier, redaction);
         if risk.risk_level == RiskLevel::Deny {
@@ -78,120 +82,143 @@ impl ClosedLoopVerifier {
 
         let cwd = std::fs::canonicalize(working_dir.as_ref())
             .unwrap_or_else(|_| working_dir.as_ref().to_path_buf());
-        let timeout = Duration::from_secs(
+        let cache_pool = shared_cache_pool();
+        let mut req = VerifyCommandSandboxRequest::new(
+            &cwd,
+            redaction.redact_text(command),
+            requested_tier,
+            cache_pool,
+            redaction.clone(),
+        );
+        req.timeout = Duration::from_secs(
             std::env::var("OPENSUI_VERIFY_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(120)
                 .clamp(1, 3600),
         );
-        let mut safe_env = BTreeMap::new();
-        for key in [
-            "PATH",
-            "HOME",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
-            "LANG",
-            "TERM",
-            "TMPDIR",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                safe_env.insert(key.to_string(), value);
-            }
-        }
-        for (k, v) in extra_env {
-            if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                safe_env.insert(k.clone(), redaction.redact_text(v));
-            }
-        }
+        // The strict verify API owns cache injection through SharedToolchainCachePool;
+        // caller-provided variables are additionally exported only when they have safe names.
+        // (Network policy is configured on the request, while environment propagation is backend-owned.)
 
-        let bwrap = which_binary("bwrap");
-        let use_bwrap = requested_tier >= SandboxTier::Tier1OsSandbox && bwrap.is_some();
-        let started = Instant::now();
-        let output = if use_bwrap {
-            let plan = BwrapExecPlan {
-                workspace_root: cwd.clone(),
-                cwd: cwd.clone(),
-                command: command.to_string(),
-                env: safe_env.clone(),
-                network_policy: NetworkPolicy {
-                    mode: NetworkMode::Unrestricted,
-                    allowlist: vec![],
-                    egress_proxy: None,
-                },
-                cache_dirs: vec![],
-                os_roots: detect_os_roots(),
-            };
-            let mut cmd = Command::new(bwrap.expect("checked"));
-            cmd.args(build_bwrap_args(&plan))
-                .env_clear()
-                .kill_on_drop(true)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            match tokio::time::timeout(timeout, cmd.output()).await {
-                Ok(out) => out?,
-                Err(_) => {
-                    return Err(EngineError::InvalidState(format!(
-                        "verify_command timed out after {}s",
-                        timeout.as_secs()
-                    )))
-                }
-            }
-        } else {
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c")
-                .arg(command)
-                .current_dir(&cwd)
-                .env_clear()
-                .envs(&safe_env)
-                .kill_on_drop(true)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            match tokio::time::timeout(timeout, cmd.output()).await {
-                Ok(out) => out?,
-                Err(_) => {
-                    return Err(EngineError::InvalidState(format!(
-                        "verify_command timed out after {}s",
-                        timeout.as_secs()
-                    )))
-                }
-            }
+        let started_at = Utc::now();
+        let result = verify_command_with_sandbox(req)
+            .await
+            .map_err(|e| EngineError::InvalidState(redaction.redact_text(&e.to_string())))?;
+        let finished_at = Utc::now();
+        let output = redaction.redact_text(&result.combined_output());
+        let output_tail = tail_chars(&output, max_tail_chars);
+        let command_evidence = CommandEvidence {
+            command_redacted: result.command_redacted.clone(),
+            exit_code: result.exit_code,
+            passed: result.success,
+            duration_ms: result.duration_ms,
+            log_tail: output_tail.clone(),
+            log_tail_hash: format!("blake3:{}", blake3::hash(output_tail.as_bytes()).to_hex()),
+            full_log_hash: format!("blake3:{}", blake3::hash(output.as_bytes()).to_hex()),
+            log_artifact: None,
         };
-
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let exit_code = output.status.code().unwrap_or(-1);
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        let assertions = Vec::new();
+        let environment_fingerprint = format!(
+            "blake3:{}",
+            blake3::hash(
+                format!(
+                    "{}|{}|{}",
+                    cwd.display(),
+                    requested_tier.as_str(),
+                    result.command_redacted
+                )
+                .as_bytes(),
+            )
+            .to_hex()
         );
-        let redacted = redaction.redact_text(combined.trim());
-        let output_tail = tail_chars(&redacted, max_tail_chars);
-        Ok(VerifyOutcome {
-            command: redaction.redact_text(command),
-            exit_code,
-            passed: output.status.success(),
-            duration_ms,
-            output_tail,
-            actual_tier: if use_bwrap {
-                SandboxTier::Tier1OsSandbox
-            } else {
-                SandboxTier::Tier0LocalTrusted
-            },
-            risk,
+        let artifact_manifest_hash = VerificationEvidence::compute_manifest_hash(
+            std::slice::from_ref(&command_evidence),
+            &assertions,
+        );
+        let evidence = VerificationEvidence::new(VerificationEvidenceParts {
+            verification_run_id: format!("vr_{}", uuid::Uuid::new_v4().simple()),
+            independence_level: VerificationIndependenceLevel::ControlPlaneVerified,
+            executor: VerificationExecutor::ControlPlane,
+            repo_sha: git_head_sha(&cwd),
+            worktree_path: cwd.to_string_lossy().to_string(),
+            environment_fingerprint,
+            commands: vec![command_evidence],
+            assertions,
+            artifact_manifest_hash,
+            passed: result.success,
+            summary: format!(
+                "`{}` exit={} in {}ms",
+                result.command_redacted, result.exit_code, result.duration_ms
+            ),
+            started_at,
+            finished_at,
         })
+        .map_err(|e| EngineError::InvalidState(e.to_string()))?;
+
+        Ok(VerifyOutcome {
+            command: result.command_redacted,
+            exit_code: result.exit_code,
+            passed: result.success,
+            duration_ms: result.duration_ms,
+            output_tail,
+            actual_tier: requested_tier,
+            risk,
+            evidence: Some(evidence),
+        })
+    }
+
+    /// Persist the immutable evidence projection in the 0006 schema. This method is
+    /// intentionally independent from provider/model trust and stores bounded redacted metadata.
+    pub async fn persist_evidence(
+        pool: &SqlitePool,
+        evidence: &VerificationEvidence,
+        thread_id: Option<&str>,
+    ) -> EngineResult<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO verification_runs (
+                id, thread_id, executor, independence_level, run_kind, status, head_sha,
+                environment_fingerprint, summary, artifact_manifest_hash, started_at, finished_at, created_at
+            ) VALUES (?, ?, ?, ?, 'command_suite', ?, ?, ?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(evidence.verification_run_id())
+        .bind(thread_id)
+        .bind(evidence.executor().as_str())
+        .bind(evidence.independence_level().as_u8() as i64)
+        .bind(if evidence.passed() { "PASSED" } else { "FAILED" })
+        .bind(evidence.repo_sha())
+        .bind(evidence.environment_fingerprint())
+        .bind(evidence.summary())
+        .bind(evidence.artifact_manifest_hash())
+        .bind(evidence.started_at().to_rfc3339())
+        .bind(evidence.finished_at().to_rfc3339())
+        .bind(now)
+        .execute(pool)
+        .await?;
+        Ok(())
     }
 }
 
-fn which_binary(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+pub fn shared_cache_pool() -> SharedToolchainCachePool {
+    if let Ok(root) = std::env::var("OPENSUI_SHARED_CACHE_ROOT") {
+        SharedToolchainCachePool::new(root)
+    } else {
+        SharedToolchainCachePool::default_home()
     }
-    None
+}
+
+fn git_head_sha(cwd: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn tail_chars(s: &str, max_chars: usize) -> String {

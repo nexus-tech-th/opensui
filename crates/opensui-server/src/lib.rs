@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, patch, post};
+use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use opensui_engine::orchestrator::EngineMcpBackend;
@@ -54,6 +54,9 @@ pub fn build_router_with_web_dist(
 
     let mut router = Router::new()
         .route("/health", get(health))
+        .route("/api/auth/session", post(create_auth_session))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/status", get(auth_status))
         .route("/api/providers", get(list_providers))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/pause-all", post(pause_all_agents))
@@ -74,6 +77,19 @@ pub fn build_router_with_web_dist(
             "/api/threads/{thread_id}/checkpoints",
             get(list_checkpoints),
         )
+        .route(
+            "/api/threads/{thread_id}/checkpoints/{checkpoint_id}/restore",
+            post(restore_thread_checkpoint),
+        )
+        .route(
+            "/api/threads/{thread_id}/takeovers",
+            post(create_thread_takeover),
+        )
+        .route(
+            "/api/takeovers/{takeover_id}/resume",
+            post(resume_thread_takeover),
+        )
+        .route("/api/worktrees/cleanup", post(cleanup_worktree))
         .route("/api/attention", get(list_attention))
         .route(
             "/api/attention/{attention_id}/resolve",
@@ -83,17 +99,28 @@ pub fn build_router_with_web_dist(
         .route("/api/missions/{mission_id}", get(get_mission))
         .route("/api/missions/{mission_id}/pause", post(pause_mission))
         .route("/api/missions/{mission_id}/resume", post(resume_mission))
+        .route("/api/missions/{mission_id}/dag", get(get_mission_dag))
+        .route("/api/missions/{mission_id}/tick", post(tick_mission))
         .route("/api/playbooks", get(list_playbooks).post(create_playbook))
+        .route("/api/playbooks/{playbook_id}/run", post(run_playbook))
         .route("/api/quota/limits", get(quota_limits))
         .route("/api/quota/snapshots", post(ingest_quota_snapshot))
         .route("/api/quota/costs", get(quota_costs))
+        .route("/api/quota/probe", post(probe_quota))
         .route("/api/router/route", post(route_task))
         .route("/api/knowledge/directives", get(list_knowledge_directives))
         .route("/api/knowledge/scan", post(scan_knowledge_directives))
         .route("/api/index/context-pack", post(build_context_pack))
+        .route("/api/index/wiki", get(list_wiki))
+        .route("/api/index/wiki/regenerate", post(regenerate_wiki))
+        .route("/api/index/wiki/{page_id}", get(get_wiki_page))
         .route("/api/forge/prs", get(list_forge_prs).post(track_forge_pr))
         .route("/api/forge/prs/{pr_id}/guide", get(read_pr_guide))
         .route("/api/forge/prs/{pr_id}/review", post(review_forge_pr))
+        .route(
+            "/api/forge/prs/{pr_id}/guide/regenerate",
+            post(regenerate_pr_guide),
+        )
         .route("/api/delegations/{task_id}/cancel", post(cancel_delegation))
         .route(
             "/api/forge/webhooks/{trigger_id}",
@@ -110,6 +137,16 @@ pub fn build_router_with_web_dist(
         )
         .route("/api/oauth-tunnel/start", post(start_oauth_tunnel))
         .route("/api/oauth-tunnel/callback", post(oauth_tunnel_callback))
+        .route(
+            "/api/notifications/webhooks",
+            get(list_notification_webhooks).post(create_notification_webhook),
+        )
+        .route(
+            "/api/notifications/webhooks/{webhook_id}",
+            delete(delete_notification_webhook),
+        )
+        .route("/api/routines/tokens", post(create_routine_token))
+        .route("/api/routines/tokens/{token}", delete(revoke_routine_token))
         .route("/api/{*rest}", any(api_not_found))
         .route("/routines/{filename}", get(routine_ics_feed))
         .route("/mcp", post(handle_mcp))
@@ -126,7 +163,15 @@ pub fn build_router_with_web_dist(
             state.clone(),
             loopback_security_middleware,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request<axum::body::Body>| {
+                tracing::info_span!(
+                    "http_request",
+                    method = %request.method(),
+                    path = %request.uri().path()
+                )
+            }),
+        )
         .with_state(state)
 }
 
@@ -177,14 +222,33 @@ async fn loopback_security_middleware(
         }
     }
 
-    let auth_required =
-        path.starts_with("/api/") || path == "/ws" || path.starts_with("/routines/");
-    if auth_required && !has_valid_daemon_auth(&headers, &query, state.engine.daemon_token()) {
-        let mut resp = json_error(StatusCode::UNAUTHORIZED, "unauthorized");
-        if let Some(orig) = tauri_origin {
-            attach_tauri_cors_headers(&mut resp, orig);
+    let auth = authenticate_request(&state, &headers, &query).await;
+    let status_or_logout_public = path == "/api/auth/status";
+    let ics_public_feed = method == Method::GET && path.starts_with("/routines/");
+    let forge_hmac_webhook = method == Method::POST && path.starts_with("/api/forge/webhooks/");
+    let auth_required = (path.starts_with("/api/") || path == "/ws")
+        && !status_or_logout_public
+        && !ics_public_feed
+        && !forge_hmac_webhook;
+    if auth_required {
+        let Some(auth_mode) = auth else {
+            let mut resp = json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+            if let Some(orig) = tauri_origin {
+                attach_tauri_cors_headers(&mut resp, orig);
+            }
+            return resp;
+        };
+        if matches!(method, Method::POST | Method::PATCH | Method::DELETE) {
+            if let AuthMode::Session(session) = auth_mode {
+                let csrf = headers
+                    .get("x-opensui-csrf")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !constant_time_eq(csrf.as_bytes(), session.csrf_token.as_bytes()) {
+                    return json_error(StatusCode::FORBIDDEN, "csrf_required");
+                }
+            }
         }
-        return resp;
     }
 
     let mut response = next.run(req).await;
@@ -199,24 +263,60 @@ async fn loopback_security_middleware(
             attach_tauri_cors_headers(&mut response, orig);
         }
     }
-
-    // The same-origin loopback PWA receives an HttpOnly SameSite cookie. This keeps browser UX
-    // seamless without putting the bearer token in JavaScript-readable storage or letting a
-    // foreign origin use ambient authority.
-    if method == Method::GET
-        && path == "/"
-        && response.status().is_success()
-        && !headers.contains_key(header::ORIGIN)
-    {
-        let cookie = format!(
-            "opensui_session={}; HttpOnly; SameSite=Strict; Path=/",
-            state.engine.daemon_token()
-        );
-        if let Ok(value) = cookie.parse() {
-            response.headers_mut().insert(header::SET_COOKIE, value);
-        }
-    }
     response
+}
+
+#[derive(Clone)]
+enum AuthMode {
+    Bearer,
+    Session(opensui_protocol::BrowserSession),
+}
+
+async fn authenticate_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &str,
+) -> Option<AuthMode> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let x_token = headers.get("x-opensui-token").and_then(|v| v.to_str().ok());
+    let query_token = query.split('&').find_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        (k == "token").then_some(v)
+    });
+    if [bearer, x_token, query_token]
+        .into_iter()
+        .flatten()
+        .any(|candidate| {
+            constant_time_eq(candidate.as_bytes(), state.engine.daemon_token().as_bytes())
+        })
+    {
+        return Some(AuthMode::Bearer);
+    }
+    let session_id = cookie_value(headers, "opensui_browser_session")?;
+    state
+        .engine
+        .db()
+        .validate_browser_session(&session_id)
+        .await
+        .ok()
+        .flatten()
+        .map(AuthMode::Session)
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|cookies| {
+            cookies
+                .split(';')
+                .map(str::trim)
+                .find_map(|part| part.strip_prefix(&prefix).map(str::to_string))
+        })
 }
 
 fn json_error(status: StatusCode, code: &'static str) -> Response {
@@ -285,31 +385,6 @@ fn valid_loopback_origin(origin: &str) -> bool {
     };
     let hostport = rest.split('/').next().unwrap_or("");
     valid_loopback_host(Some(hostport))
-}
-
-fn has_valid_daemon_auth(headers: &HeaderMap, query: &str, token: &str) -> bool {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    let x_token = headers.get("x-opensui-token").and_then(|v| v.to_str().ok());
-    let cookie_token = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookies| {
-            cookies
-                .split(';')
-                .map(str::trim)
-                .find_map(|part| part.strip_prefix("opensui_session="))
-        });
-    let query_token = query.split('&').find_map(|part| {
-        let (k, v) = part.split_once('=')?;
-        (k == "token").then_some(v)
-    });
-    [bearer, x_token, cookie_token, query_token]
-        .into_iter()
-        .flatten()
-        .any(|candidate| constant_time_eq(candidate.as_bytes(), token.as_bytes()))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -782,6 +857,10 @@ async fn resolve_attention(
     state.engine.broadcast_ws(WsServerEvent::AttentionResolved {
         attention_id: attention_id.clone(),
     });
+    state
+        .engine
+        .attention_answered_elsewhere(&attention_id)
+        .await;
     if let Some(thread_id) = &item.thread_id {
         if let Ok(thread) = state.engine.db().get_thread(thread_id).await {
             if matches!(
@@ -802,6 +881,280 @@ async fn resolve_attention(
 }
 
 type ApiResult<T> = Result<T, (StatusCode, String)>;
+
+async fn create_auth_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let x_token = headers.get("x-opensui-token").and_then(|v| v.to_str().ok());
+    if bearer != Some(state.engine.daemon_token()) && x_token != Some(state.engine.daemon_token()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "browser sessions can only be minted with the direct daemon bearer token".into(),
+        ));
+    }
+    let session = state
+        .engine
+        .db()
+        .create_browser_session(chrono::Utc::now() + chrono::Duration::hours(12))
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    let mut response = Json(json!({
+        "session_id": session.session_id,
+        "csrf_token": session.csrf_token,
+        "expires_at": session.expires_at,
+    }))
+    .into_response();
+    let cookie = format!(
+        "opensui_browser_session={}; HttpOnly; SameSite=Strict; Path=/",
+        session.session_id
+    );
+    if let Ok(value) = cookie.parse() {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    Ok(response)
+}
+
+async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    if let Some(session_id) = cookie_value(&headers, "opensui_browser_session") {
+        let _ = state.engine.db().revoke_browser_session(&session_id).await;
+    }
+    let mut response = Json(json!({"logged_out": true})).into_response();
+    if let Ok(value) =
+        "opensui_browser_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".parse()
+    {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    Ok(response)
+}
+
+async fn auth_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> ApiResult<impl IntoResponse> {
+    let query_string = query
+        .get("token")
+        .map(|t| format!("token={t}"))
+        .unwrap_or_default();
+    let mode = match authenticate_request(&state, &headers, &query_string).await {
+        Some(AuthMode::Bearer) => "bearer",
+        Some(AuthMode::Session(_)) => "session",
+        None => "none",
+    };
+    Ok(Json(json!({"authenticated": mode != "none", "mode": mode})))
+}
+
+async fn get_mission_dag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .mission_dag(&id)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn tick_mission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .mission_tick(&id)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn run_playbook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .run_playbook(&id, &body)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn create_thread_takeover(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let v = state
+        .engine
+        .create_thread_takeover(&id, &body)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(v)))
+}
+
+async fn resume_thread_takeover(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .resume_thread_takeover(&id, &body)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn restore_thread_checkpoint(
+    State(state): State<AppState>,
+    Path((thread_id, checkpoint_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .restore_thread_checkpoint(&thread_id, &checkpoint_id)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn cleanup_worktree(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .cleanup_worktree_api(&body)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn probe_quota(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .probe_quota_now()
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+#[derive(Deserialize)]
+struct WikiQuery {
+    repo_path: String,
+}
+
+async fn list_wiki(
+    State(state): State<AppState>,
+    Query(query): Query<WikiQuery>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .list_wiki(&query.repo_path)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn regenerate_wiki(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let repo_path = body.get("repo_path").and_then(Value::as_str).unwrap_or("");
+    state
+        .engine
+        .regenerate_wiki(repo_path)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn get_wiki_page(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .get_wiki_page(&id)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn regenerate_pr_guide(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .regenerate_pr_guide(&id)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn list_notification_webhooks(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .list_notification_webhooks()
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn create_notification_webhook(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let v = state
+        .engine
+        .upsert_notification_webhook(&body)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(v)))
+}
+
+async fn delete_notification_webhook(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .delete_notification_webhook(&id)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn create_routine_token(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let v = state
+        .engine
+        .mint_ics_token(&body)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(v)))
+}
+
+async fn revoke_routine_token(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .revoke_ics_token(&token)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
 
 fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String) {
     let redacted = state.engine.redaction().redact_text(&err.to_string());
@@ -870,7 +1223,7 @@ async fn create_mission(
     let goal = body.get("goal").and_then(Value::as_str);
     let dto = state
         .engine
-        .create_mission(title, mode, repo_path, goal)
+        .create_mission_with_config(title, mode, repo_path, goal, body.get("config"))
         .await
         .map_err(|e| api_err(&state, e))?;
     Ok((StatusCode::CREATED, Json(dto)))
@@ -1052,8 +1405,12 @@ async fn ingest_forge_webhook(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
-    let delivery_id = header_str(&["x-github-delivery", "x-delivery-id"])
-        .unwrap_or_else(|| format!("delivery-{}", uuid::Uuid::new_v4().simple()));
+    let Some(delivery_id) = header_str(&["x-github-delivery", "x-delivery-id"]) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "missing webhook delivery id".into(),
+        ));
+    };
     let signature = header_str(&["x-hub-signature-256", "x-hub-signature"]);
     let timestamp = header_str(&["x-github-timestamp", "x-timestamp"]);
     state

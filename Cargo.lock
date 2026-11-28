@@ -1725,12 +1725,14 @@ name = "opensui-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "blake3",
  "chrono",
  "opensui-acp",
  "opensui-connect",
  "opensui-db",
  "opensui-forge",
+ "opensui-github",
  "opensui-index",
  "opensui-knowledge",
  "opensui-mcp",
