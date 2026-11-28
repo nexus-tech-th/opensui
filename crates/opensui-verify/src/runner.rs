@@ -524,11 +524,12 @@ mod tests {
             redaction.clone(),
         ));
         let lease = backend
-            .prepare(SandboxSpec::new(
-                "verify-test",
-                &workspace,
-                SandboxTier::Tier0LocalTrusted,
-            ))
+            .prepare({
+                let mut spec =
+                    SandboxSpec::new("verify-test", &workspace, SandboxTier::Tier0LocalTrusted);
+                spec.network_policy = opensui_sandbox::NetworkPolicy::unrestricted();
+                spec
+            })
             .await
             .unwrap();
         let artifact_store = ArtifactStore::new(tmp.path().join("artifacts"), redaction.clone());

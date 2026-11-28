@@ -14,6 +14,8 @@ pub enum WorktreeError {
     Io(#[from] std::io::Error),
     #[error("worktree at '{path}' has uncommitted changes; create a checkpoint or pass force=true before removing")]
     DirtyWorktree { path: String },
+    #[error("worktree at '{path}' contains dirty or untracked excluded secret files that checkpoints cannot preserve: {}", files.join(", "))]
+    DirtySecretFiles { path: String, files: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +42,67 @@ pub struct WorktreeCleanupOutcome {
     pub removed_worktree: bool,
     pub branch_deleted: bool,
     pub branch_retained_reason: Option<String>,
+}
+
+fn is_checkpoint_excluded_secret_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
+}
+
+fn parse_porcelain_z_paths(output: &str) -> Vec<String> {
+    let records: Vec<&str> = output.split('\0').collect();
+    let mut paths = Vec::new();
+    let mut index = 0usize;
+    while index < records.len() {
+        let record = records[index];
+        index += 1;
+        if record.len() <= 3 {
+            continue;
+        }
+        let status = &record[..2];
+        let path = &record[3..];
+        if !path.is_empty() {
+            paths.push(path.to_string());
+        }
+        // Porcelain v1 `-z` emits rename/copy entries as two NUL-terminated records:
+        // `XY destination\0source\0`. The source record has no status prefix and must
+        // not be reinterpreted as another path entry.
+        if status.contains('R') || status.contains('C') {
+            index += 1;
+        }
+    }
+    paths
+}
+
+async fn dirty_checkpoint_excluded_secret_files(
+    worktree_path: &Path,
+) -> Result<Vec<String>, WorktreeError> {
+    let output = run_git(
+        worktree_path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=traditional",
+        ],
+    )
+    .await?;
+    let mut files: Vec<String> = parse_porcelain_z_paths(&output)
+        .into_iter()
+        .filter(|path| is_checkpoint_excluded_secret_path(path))
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// Manages isolated `git worktree` checkouts per delegated task with dirty-check cleanup protection.
@@ -113,7 +176,19 @@ impl WorktreeManager {
         handle: &WorktreeHandle,
         mode: WorktreeCleanupMode,
     ) -> Result<WorktreeCleanupOutcome, WorktreeError> {
-        let dirty = handle.worktree_path.exists() && self.is_dirty(&handle.worktree_path).await?;
+        let secret_files = if handle.worktree_path.exists() {
+            dirty_checkpoint_excluded_secret_files(&handle.worktree_path).await?
+        } else {
+            Vec::new()
+        };
+        if !secret_files.is_empty() && mode != WorktreeCleanupMode::ForceWithApproval {
+            return Err(WorktreeError::DirtySecretFiles {
+                path: handle.worktree_path.display().to_string(),
+                files: secret_files,
+            });
+        }
+        let dirty = handle.worktree_path.exists()
+            && (self.is_dirty(&handle.worktree_path).await? || !secret_files.is_empty());
         let mut checkpoint = None;
         if dirty {
             match mode {
@@ -181,6 +256,17 @@ impl WorktreeManager {
         handle: &WorktreeHandle,
         force: bool,
     ) -> Result<(), WorktreeError> {
+        let secret_files = if handle.worktree_path.exists() {
+            dirty_checkpoint_excluded_secret_files(&handle.worktree_path).await?
+        } else {
+            Vec::new()
+        };
+        if !secret_files.is_empty() && !force {
+            return Err(WorktreeError::DirtySecretFiles {
+                path: handle.worktree_path.display().to_string(),
+                files: secret_files,
+            });
+        }
         if !force && handle.worktree_path.exists() && self.is_dirty(&handle.worktree_path).await? {
             return Err(WorktreeError::DirtyWorktree {
                 path: handle.worktree_path.display().to_string(),
@@ -240,4 +326,15 @@ pub(crate) async fn run_git_with_env(
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_rename_source_record_is_not_reparsed() {
+        let parsed = parse_porcelain_z_paths("R  .env\0a.txt\0?? secrets/.env\0");
+        assert_eq!(parsed, vec![".env", "secrets/.env"]);
+    }
 }

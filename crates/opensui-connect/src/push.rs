@@ -8,7 +8,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use chrono::{DateTime, Duration, Utc};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{ConnectError, ConnectResult};
 use crate::identity::{DeviceId, EnvironmentId};
@@ -128,22 +128,28 @@ pub fn derive_notification_key(
     ikm: &[u8],
     environment_id: &str,
     device_id: &str,
-) -> ConnectResult<[u8; 32]> {
-    let salt = format!("{environment_id}{device_id}");
-    let prk = hmac_blake2s256(salt.as_bytes(), ikm);
+) -> ConnectResult<Zeroizing<[u8; 32]>> {
+    let mut salt = Vec::new();
+    for part in [environment_id, device_id] {
+        salt.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        salt.extend_from_slice(part.as_bytes());
+    }
+    let salt = Zeroizing::new(salt);
+    let prk = Zeroizing::new(hmac_blake2s256(&salt, ikm));
     let info = b"opensui-notification-v1";
-    let mut t1_input = Vec::with_capacity(info.len() + 1);
+    let mut t1_input = Zeroizing::new(Vec::with_capacity(info.len() + 1));
     t1_input.extend_from_slice(info);
     t1_input.push(1);
-    Ok(hmac_blake2s256(&prk, &t1_input))
+    Ok(Zeroizing::new(hmac_blake2s256(&prk[..], &t1_input)))
 }
 
 fn hmac_blake2s256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
+    let mut key_block = Zeroizing::new([0u8; BLOCK_SIZE]);
     if key.len() > BLOCK_SIZE {
-        let hashed = Blake2s256::digest(key);
-        key_block[..hashed.len()].copy_from_slice(&hashed);
+        let hashed_array: [u8; 32] = Blake2s256::digest(key).into();
+        let hashed = Zeroizing::new(hashed_array);
+        key_block[..hashed.len()].copy_from_slice(&hashed[..]);
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }
@@ -182,7 +188,7 @@ pub fn seal_notification(
             "unsupported notification payload version".to_string(),
         ));
     }
-    let plaintext = serde_json::to_vec(payload)?;
+    let plaintext = Zeroizing::new(serde_json::to_vec(payload)?);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
     let ad = associated_data(&payload.environment_id, &payload.device_id, push_message_id);
@@ -218,15 +224,17 @@ pub fn open_notification(
         &envelope.device_id,
         &envelope.push_message_id,
     );
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&envelope.nonce),
-            Payload {
-                msg: &envelope.ciphertext,
-                aad: &ad,
-            },
-        )
-        .map_err(|_| ConnectError::PushDecryptionFailed)?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&envelope.nonce),
+                Payload {
+                    msg: &envelope.ciphertext,
+                    aad: &ad,
+                },
+            )
+            .map_err(|_| ConnectError::PushDecryptionFailed)?,
+    );
     let payload: SealedNotificationPayload = serde_json::from_slice(&plaintext)?;
     if payload.environment_id != envelope.environment_id || payload.device_id != envelope.device_id
     {
@@ -510,7 +518,7 @@ mod tests {
             derive_notification_key(b"test pairing secret material", "env-1", "device-1").unwrap();
         assert_eq!(
             URL_SAFE_NO_PAD.encode(key),
-            "GyIMwbCIrqYjaCvlCbd85wZOImAOfJ6MrBZ4VJaAQGA"
+            "gbToFZV-aK-0xlK7d4Am-S4f-1f4uZKmwHSe58DnCi4"
         );
     }
 
@@ -677,5 +685,14 @@ mod tests {
             .unwrap();
         assert_eq!(suppressed.status, PushEnqueueStatus::SuppressedByPresence);
         assert!(suppressed.push_outbox_id.is_none());
+    }
+    #[test]
+    fn length_prefixed_salt_provides_unambiguous_domain_separation() {
+        let concatenation_collision_left = derive_notification_key(b"ikm", "ab", "c").unwrap();
+        let concatenation_collision_right = derive_notification_key(b"ikm", "a", "bc").unwrap();
+        assert_ne!(
+            &concatenation_collision_left[..],
+            &concatenation_collision_right[..]
+        );
     }
 }

@@ -142,7 +142,8 @@ async fn ledger_dedupes_transcript_replays_and_cost_helpers_attribute_without_mi
         }
     });
     let transcript = opensui_quota::parse_claude_transcript_record(&claude_record).unwrap();
-    let mut first = UsageLedgerEntry::new(&agent_id, &thread_id, "claude-code", "claude-sonnet-4-5");
+    let mut first =
+        UsageLedgerEntry::new(&agent_id, &thread_id, "claude-code", "claude-sonnet-4-5");
     first.provider_account_id = Some("acct-usage".into());
     first.dedupe_key = Some(transcript.dedupe_key.clone());
     first.uncached_input_tokens = transcript.usage.uncached_input_tokens;
@@ -164,7 +165,10 @@ async fn ledger_dedupes_transcript_replays_and_cost_helpers_attribute_without_mi
     assert!(!repo.insert_usage_ledger_entry(&replay).await.unwrap());
     assert_eq!(repo.usage_ledger_count().await.unwrap(), 1);
 
-    let mission = repo.cost_per_mission("mission-foreign-keyless").await.unwrap();
+    let mission = repo
+        .cost_per_mission("mission-foreign-keyless")
+        .await
+        .unwrap();
     assert_eq!(mission.entry_count, 1);
     assert_eq!(mission.output_tokens, 30);
     let pr = repo
@@ -219,11 +223,20 @@ async fn recovery_keys_survive_repository_recreation_and_resume_once() {
     // Simulates a server restart: a fresh repository over the same durable SQLite pool
     // sees the same deterministic arm/resume keys and cannot emit the resume twice.
     let restarted_repo = QuotaRepository::new(db.clone());
-    let due = restarted_repo.due_usage_limit_recoveries(now()).await.unwrap();
+    let due = restarted_repo
+        .due_usage_limit_recoveries(now())
+        .await
+        .unwrap();
     assert_eq!(due.len(), 1);
     let key = due[0].resume_key.clone().unwrap();
-    assert!(restarted_repo.mark_recovery_resumed_once(&key).await.unwrap());
-    assert!(!restarted_repo.mark_recovery_resumed_once(&key).await.unwrap());
+    assert!(restarted_repo
+        .mark_recovery_resumed_once(&key)
+        .await
+        .unwrap());
+    assert!(!restarted_repo
+        .mark_recovery_resumed_once(&key)
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
@@ -250,4 +263,51 @@ async fn pricing_overrides_round_trip_into_engine() {
         )
         .unwrap();
     assert_eq!(cost.total_cost_usd, 10.0);
+}
+
+#[tokio::test]
+async fn pricing_global_migration_normalizes_blank_providers_and_deduplicates() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE usage_price_overrides (id TEXT PRIMARY KEY, provider TEXT, model TEXT NOT NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (id, provider) in [
+        ("null-old", None),
+        ("empty-middle", Some("")),
+        ("spaces-middle", Some("   ")),
+        ("ascii-whitespace-newest", Some("\t\n ")),
+    ] {
+        sqlx::query(
+            "INSERT INTO usage_price_overrides (id, provider, model) VALUES (?, ?, 'model-x')",
+        )
+        .bind(id)
+        .bind(provider)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let migration =
+        include_str!("../../opensui-db/migrations/0012_pricing_override_global_unique.sql");
+    sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, provider FROM usage_price_overrides WHERE model = 'model-x'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "ascii-whitespace-newest");
+    assert_eq!(rows[0].1, None);
+
+    // The partial unique index now treats normalized global rows as one conflict target.
+    sqlx::query("INSERT INTO usage_price_overrides (id, provider, model) VALUES ('duplicate', NULL, 'model-x')")
+        .execute(&pool)
+        .await
+        .unwrap_err();
 }

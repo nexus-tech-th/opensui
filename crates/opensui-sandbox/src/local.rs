@@ -113,6 +113,11 @@ impl SandboxBackend for Tier0LocalBackend {
                 spec.requested_tier
             )));
         }
+        if spec.network_policy.mode != crate::backend::NetworkMode::Unrestricted {
+            return Err(SandboxError::InvalidSpec(
+                "Tier 0 local processes cannot enforce network isolation; network policy must be explicitly unrestricted".to_string(),
+            ));
+        }
         if !spec.workspace_root.is_dir() {
             return Err(SandboxError::InvalidPath(format!(
                 "workspace {} is not a directory",
@@ -183,6 +188,12 @@ mod tests {
         )
     }
 
+    fn unrestricted_spec(workspace: &Path) -> SandboxSpec {
+        let mut spec = SandboxSpec::new("test", workspace, SandboxTier::Tier0LocalTrusted);
+        spec.network_policy = crate::backend::NetworkPolicy::unrestricted();
+        spec
+    }
+
     #[tokio::test]
     async fn executes_command_and_injects_shared_cache_environment() {
         let tmp = tempfile::tempdir().unwrap();
@@ -190,11 +201,7 @@ mod tests {
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let backend = backend(tmp.path());
         let lease = backend
-            .prepare(SandboxSpec::new(
-                "test",
-                &workspace,
-                SandboxTier::Tier0LocalTrusted,
-            ))
+            .prepare(unrestricted_spec(&workspace))
             .await
             .unwrap();
 
@@ -222,11 +229,7 @@ mod tests {
             redaction,
         );
         let lease = backend
-            .prepare(SandboxSpec::new(
-                "test",
-                &workspace,
-                SandboxTier::Tier0LocalTrusted,
-            ))
+            .prepare(unrestricted_spec(&workspace))
             .await
             .unwrap();
 
@@ -246,11 +249,7 @@ mod tests {
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let backend = backend(tmp.path());
         let lease = backend
-            .prepare(SandboxSpec::new(
-                "test",
-                &workspace,
-                SandboxTier::Tier0LocalTrusted,
-            ))
+            .prepare(unrestricted_spec(&workspace))
             .await
             .unwrap();
 
@@ -271,11 +270,7 @@ mod tests {
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let backend = backend(tmp.path());
         let lease = backend
-            .prepare(SandboxSpec::new(
-                "test",
-                &workspace,
-                SandboxTier::Tier0LocalTrusted,
-            ))
+            .prepare(unrestricted_spec(&workspace))
             .await
             .unwrap();
 
@@ -293,11 +288,7 @@ mod tests {
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let backend = backend(tmp.path());
         let lease = backend
-            .prepare(SandboxSpec::new(
-                "test",
-                &workspace,
-                SandboxTier::Tier0LocalTrusted,
-            ))
+            .prepare(unrestricted_spec(&workspace))
             .await
             .unwrap();
         let mut spec = ExecSpec::new("sleep 3");
@@ -311,17 +302,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tier0_rejects_network_isolation_policies_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let backend = backend(tmp.path());
+        for policy in [
+            crate::backend::NetworkPolicy::disabled(),
+            crate::backend::NetworkPolicy::allowlist(vec!["example.com".into()], None),
+        ] {
+            let mut spec = unrestricted_spec(&workspace);
+            spec.network_policy = policy;
+            let err = backend.prepare(spec).await.unwrap_err();
+            assert!(err.to_string().contains("cannot enforce network isolation"));
+        }
+    }
+
+    #[tokio::test]
     async fn workspace_file_io_reads_writes_and_rejects_escape() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let backend = backend(tmp.path());
         let lease = backend
-            .prepare(SandboxSpec::new(
-                "test",
-                &workspace,
-                SandboxTier::Tier0LocalTrusted,
-            ))
+            .prepare(unrestricted_spec(&workspace))
             .await
             .unwrap();
 

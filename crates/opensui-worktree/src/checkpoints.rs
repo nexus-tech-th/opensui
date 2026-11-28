@@ -2,6 +2,25 @@ use std::path::Path;
 
 use crate::manager::{run_git, run_git_with_env, WorktreeError};
 
+pub(crate) const CHECKPOINT_EXCLUDED_PATHSPECS: &[&str] = &[
+    ":(exclude).env",
+    ":(exclude)**/.env",
+    ":(exclude).env.*",
+    ":(exclude)**/.env.*",
+    ":(exclude)*.pem",
+    ":(exclude)**/*.pem",
+    ":(exclude)*.key",
+    ":(exclude)**/*.key",
+    ":(exclude)*.p12",
+    ":(exclude)**/*.p12",
+    ":(exclude)*.pfx",
+    ":(exclude)**/*.pfx",
+    ":(exclude)id_rsa",
+    ":(exclude)**/id_rsa",
+    ":(exclude)id_ed25519",
+    ":(exclude)**/id_ed25519",
+];
+
 #[derive(Debug, Clone)]
 pub struct CheckpointResult {
     pub git_ref: String,
@@ -37,19 +56,9 @@ impl CheckpointManager {
             &[("GIT_INDEX_FILE", &tmp_index_s)],
         )
         .await?;
-        run_git_with_env(
-            cwd,
-            &[
-                "add",
-                "-A",
-                "--",
-                ".",
-                ":(exclude).env",
-                ":(exclude)**/.env",
-            ],
-            &[("GIT_INDEX_FILE", &tmp_index_s)],
-        )
-        .await?;
+        let mut add_args = vec!["add", "-A", "--", "."];
+        add_args.extend(CHECKPOINT_EXCLUDED_PATHSPECS.iter().copied());
+        run_git_with_env(cwd, &add_args, &[("GIT_INDEX_FILE", &tmp_index_s)]).await?;
         let tree_sha = run_git_with_env(cwd, &["write-tree"], &[("GIT_INDEX_FILE", &tmp_index_s)])
             .await?
             .trim()

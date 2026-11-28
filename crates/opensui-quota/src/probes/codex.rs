@@ -32,6 +32,7 @@ struct CodexTranscriptScan {
     weekly_usage: TokenUsage,
     rate_windows: BTreeMap<String, (QuotaWindow, DateTime<Utc>)>,
     scanned_files: usize,
+    bytes_scanned: u64,
     skipped_files: usize,
     malformed_records: usize,
     usage_records: usize,
@@ -113,6 +114,7 @@ impl CodexTranscriptScan {
                 "rate_limit_window_count": self.rate_windows.len(),
                 "expired_rate_limit_windows": self.expired_rate_limit_windows,
                 "tail_truncated_files": self.tail_truncated_files,
+                "bytes_scanned": self.bytes_scanned,
                 "cumulative_counter_events": self.cumulative_counter_events,
                 "rewound_counter_events": self.rewound_counter_events,
                 "session_tokens": self.session_usage.total_billable_tokens(),
@@ -208,14 +210,22 @@ fn scan_codex_transcripts(
     };
     let mut dedupe_keys = BTreeSet::new();
 
+    let mut total_bytes_scanned = 0u64;
     for file in files {
-        let lines = match file.read_tail_lines(bounds.max_bytes_per_file) {
+        let remaining = bounds.max_total_bytes.saturating_sub(total_bytes_scanned);
+        if remaining == 0 {
+            scan.skipped_files += 1;
+            continue;
+        }
+        let lines = match file.read_tail_lines(remaining.min(bounds.max_bytes_per_file)) {
             Ok(lines) => lines,
             Err(_) => {
                 scan.skipped_files += 1;
                 continue;
             }
         };
+        total_bytes_scanned = total_bytes_scanned.saturating_add(lines.bytes_read as u64);
+        scan.bytes_scanned = total_bytes_scanned;
         if lines.truncated_to_tail {
             scan.tail_truncated_files += 1;
         }

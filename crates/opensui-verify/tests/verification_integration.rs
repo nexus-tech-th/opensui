@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use opensui_protocol::SandboxTier;
-use opensui_sandbox::{
-    ArtifactStore, SandboxBackend, SandboxSpec, Tier0LocalBackend,
-};
+use opensui_sandbox::{ArtifactStore, SandboxBackend, SandboxSpec, Tier0LocalBackend};
 use opensui_vault::RedactionRegistry;
 use opensui_verify::{
     AssertionExecutionInput, CommandSuiteRequest, ReviewFinding, ReviewFindingStatus, ReviewGate,
@@ -23,11 +21,15 @@ async fn control_plane_verification_end_to_end_with_real_process_sqlite_and_arti
         redaction.clone(),
     ));
     let lease = backend
-        .prepare(SandboxSpec::new(
-            "verify-public-integration",
-            &workspace,
-            SandboxTier::Tier0LocalTrusted,
-        ))
+        .prepare({
+            let mut spec = SandboxSpec::new(
+                "verify-public-integration",
+                &workspace,
+                SandboxTier::Tier0LocalTrusted,
+            );
+            spec.network_policy = opensui_sandbox::NetworkPolicy::unrestricted();
+            spec
+        })
         .await
         .unwrap();
     let db = opensui_db::Database::connect_in_memory().await.unwrap();
@@ -35,10 +37,7 @@ async fn control_plane_verification_end_to_end_with_real_process_sqlite_and_arti
     let dyn_backend: Arc<dyn SandboxBackend> = backend;
     let runner = VerificationRunner::new(dyn_backend, artifact_store, db.pool().clone());
 
-    let mut request = CommandSuiteRequest::new(
-        lease,
-        vec!["printf 'integration-ok'".to_string()],
-    );
+    let mut request = CommandSuiteRequest::new(lease, vec!["printf 'integration-ok'".to_string()]);
     request.environment_fingerprint = Some(format!("blake3:{}", "f".repeat(64)));
     request.mission_id = Some("mis_integration".to_string());
     request.mission_item_id = Some("mi_integration".to_string());
@@ -123,5 +122,12 @@ async fn review_gate_findings_persist_with_indexed_mission_text_lineage() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(row, ("HIGH".to_string(), "OPEN".to_string(), "mi_review".to_string()));
+    assert_eq!(
+        row,
+        (
+            "HIGH".to_string(),
+            "OPEN".to_string(),
+            "mi_review".to_string()
+        )
+    );
 }

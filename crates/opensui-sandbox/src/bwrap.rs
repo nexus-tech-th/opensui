@@ -14,7 +14,7 @@ use crate::backend::{
     SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
 };
 use crate::error::{SandboxError, SandboxResult};
-use crate::process::{run_process, run_process_streaming, safe_inherited_env, SandboxStream};
+use crate::process::{run_process, run_process_streaming, SandboxStream};
 use crate::trust::SandboxUnavailable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,12 +94,9 @@ pub fn build_bwrap_args(plan: &BwrapExecPlan) -> Vec<OsString> {
         args.push(cache_dir.clone().into_os_string());
     }
 
-    for (key, value) in &plan.env {
-        args.push(OsString::from("--setenv"));
-        args.push(OsString::from(key));
-        args.push(OsString::from(value));
-    }
-
+    // Environment is intentionally NOT represented in argv. `--setenv` values are
+    // world-readable through /proc/<pid>/cmdline; the backend instead launches bwrap
+    // with a scrubbed process environment, which bwrap inherits without `--clearenv`.
     if plan.network_policy.mode == NetworkMode::Unrestricted {
         args.push(OsString::from("--share-net"));
     }
@@ -233,12 +230,12 @@ impl Tier1LinuxBwrapBackend {
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
-        let outer_env = safe_inherited_env();
+        let process_env = plan.env.clone();
         let raw = run_process_streaming(
             &program,
             args.iter().map(OsString::as_os_str),
             &lease.workspace_root,
-            &outer_env,
+            &process_env,
             spec.timeout,
             max_output,
             spec.stdin_text.map(String::into_bytes),
@@ -348,12 +345,12 @@ impl SandboxBackend for Tier1LinuxBwrapBackend {
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
-        let outer_env = safe_inherited_env();
+        let process_env = plan.env.clone();
         let raw = run_process(
             &program,
             args.iter().map(OsString::as_os_str),
             &lease.workspace_root,
-            &outer_env,
+            &process_env,
             spec.timeout,
             max_output,
         )
@@ -417,8 +414,6 @@ mod tests {
             "/tmp",
             "--bind",
             "/work/repo",
-            "--setenv",
-            "CARGO_HOME",
             "--chdir",
             "/work/repo/crates/app",
         ] {
@@ -426,6 +421,21 @@ mod tests {
         }
         assert!(!args.iter().any(|arg| arg == "--share-net"));
         assert_eq!(args.last().map(String::as_str), Some("cargo test"));
+    }
+
+    #[test]
+    fn environment_values_never_appear_in_bwrap_argv() {
+        let mut plan = plan(NetworkPolicy::disabled());
+        plan.env.insert(
+            "OPENSUI_MCP_TOKEN".to_string(),
+            "secret-token-must-not-be-argv".to_string(),
+        );
+        let args = strings(&build_bwrap_args(&plan));
+        assert!(!args.iter().any(|arg| arg == "--setenv"));
+        assert!(!args
+            .iter()
+            .any(|arg| arg.contains("secret-token-must-not-be-argv")));
+        assert!(!args.iter().any(|arg| arg.contains("OPENSUI_MCP_TOKEN")));
     }
 
     #[test]
@@ -486,12 +496,22 @@ mod tests {
             ))
             .await
             .unwrap();
-        let result = backend
-            .exec(&lease, ExecSpec::new("printf bwrap-ok"))
-            .await
-            .unwrap();
+        std::env::set_var("OPENSUI_UNALLOWED_HOST_MARKER", "must-not-enter-sandbox");
+        let mut env_spec = ExecSpec::new(
+            "printf '%s|%s|%s' \"${OPENSUI_TEST_TOKEN:-missing}\" \"${OPENSUI_UNALLOWED_HOST_MARKER:-}\" \"${DOCKER_HOST:-}\"",
+        );
+        env_spec.env.insert(
+            "OPENSUI_TEST_TOKEN".to_string(),
+            "injected-through-process-environment".to_string(),
+        );
+        env_spec.env.insert(
+            "DOCKER_HOST".to_string(),
+            "unix:///host-control-must-not-enter".to_string(),
+        );
+        let result = backend.exec(&lease, env_spec).await.unwrap();
+        std::env::remove_var("OPENSUI_UNALLOWED_HOST_MARKER");
         assert!(result.success, "stderr: {}", result.stderr);
-        assert_eq!(result.stdout, "bwrap-ok");
+        assert_eq!(result.stdout, "injected-through-process-environment||");
 
         tokio::fs::write(tmp.path().join("outside.txt"), b"outside-secret-content")
             .await

@@ -89,16 +89,7 @@ impl SecretBroker {
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let key_hex = match std::fs::read_to_string(master_key_path) {
-            Ok(v) if v.trim().len() == 64 => v.trim().to_string(),
-            _ => {
-                let mut key = [0u8; 32];
-                rand::thread_rng().fill_bytes(&mut key);
-                let encoded = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                std::fs::write(master_key_path, &encoded)?;
-                encoded
-            }
-        };
+        let key_hex = read_or_create_master_key(master_key_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -107,20 +98,72 @@ impl SecretBroker {
         }
         let mut master_key = [0u8; 32];
         for (ix, chunk) in key_hex.as_bytes().chunks(2).take(32).enumerate() {
-            master_key[ix] =
-                u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("00"), 16).unwrap_or(0);
+            let hex = std::str::from_utf8(chunk).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "vault master key is not valid hex",
+                )
+            })?;
+            master_key[ix] = u8::from_str_radix(hex, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "vault master key is not valid hex",
+                )
+            })?;
         }
         let entries_path = entries_path.as_ref().to_path_buf();
-        let entries: HashMap<String, SealedEntry> = std::fs::read_to_string(&entries_path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        Ok(Self {
+        let entries: HashMap<String, SealedEntry> = match std::fs::read_to_string(&entries_path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("vault entries file is malformed: {err}"),
+                )
+            })?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(err) => return Err(err),
+        };
+        let broker = Self {
             master_key,
             entries: Arc::new(RwLock::new(entries)),
             redaction,
             persistence_path: Some(entries_path),
-        })
+        };
+        broker.rehydrate_file_backed_redactions()?;
+        Ok(broker)
+    }
+
+    fn rehydrate_file_backed_redactions(&self) -> std::io::Result<()> {
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let guard = self.entries.read().expect("vault lock");
+        for entry in guard.values() {
+            if entry.consumed || entry.ciphertext.is_empty() || Utc::now() >= entry.expires_at {
+                continue;
+            }
+            let plaintext = cipher
+                .decrypt(Nonce::from_slice(&entry.nonce), entry.ciphertext.as_ref())
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "vault entries file contains an undecryptable secret",
+                    )
+                })?;
+            self.register_decrypted_bytes(plaintext).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "vault entries file contains invalid UTF-8 plaintext",
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn register_decrypted_bytes(&self, mut plaintext: Vec<u8>) -> Result<(), VaultError> {
+        {
+            let plaintext_str = std::str::from_utf8(&plaintext).map_err(|_| VaultError::Crypto)?;
+            self.redaction.register_secret(plaintext_str);
+        }
+        secure_zero_bytes(&mut plaintext);
+        Ok(())
     }
 
     fn persist_entries(&self) {
@@ -203,7 +246,7 @@ impl SecretBroker {
         if entry.consumed {
             return Err(VaultError::NotFoundOrConsumed);
         }
-        if Utc::now() > entry.expires_at {
+        if Utc::now() >= entry.expires_at {
             return Err(VaultError::Expired);
         }
         if &entry.scope != caller_scope {
@@ -237,20 +280,23 @@ impl SecretBroker {
         &self,
         pool: &sqlx::SqlitePool,
     ) -> Result<usize, VaultError> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT nonce_hex, ciphertext_hex FROM vault_secrets")
-                .fetch_all(pool)
-                .await?;
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT nonce_hex, ciphertext_hex, expires_at FROM vault_secrets WHERE consumed = 0",
+        )
+        .fetch_all(pool)
+        .await?;
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
         let mut registered = 0usize;
-        for (nonce_hex, ciphertext_hex) in rows {
+        for (nonce_hex, ciphertext_hex, expires_at) in rows {
+            if vault_expiry_is_expired(&expires_at) {
+                continue;
+            }
             let nonce = decode_hex_exact::<12>(&nonce_hex).ok_or(VaultError::Crypto)?;
             let ciphertext = decode_hex(&ciphertext_hex).ok_or(VaultError::Crypto)?;
             let plaintext = cipher
                 .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
                 .map_err(|_| VaultError::Crypto)?;
-            let plaintext = String::from_utf8(plaintext).map_err(|_| VaultError::Crypto)?;
-            self.redaction.register_secret(&plaintext);
+            self.register_decrypted_bytes(plaintext)?;
             registered += 1;
         }
         Ok(registered)
@@ -269,6 +315,71 @@ impl SecretBroker {
         hasher.update(expires_at.to_rfc3339().as_bytes());
         hasher.finalize().to_hex().to_string()
     }
+}
+
+fn read_or_create_master_key(master_key_path: &std::path::Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(master_key_path) {
+        Ok(existing) => validate_master_key_hex(&existing),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut key = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut key);
+            let encoded = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            secure_zero_bytes(&mut key);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(master_key_path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(encoded.as_bytes())?;
+                    file.sync_all()?;
+                    Ok(encoded)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = std::fs::read_to_string(master_key_path)?;
+                    validate_master_key_hex(&existing)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn validate_master_key_hex(existing: &str) -> std::io::Result<String> {
+    let trimmed = existing.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(trimmed.to_string())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "vault master key is corrupt; refusing to overwrite or replace it",
+        ))
+    }
+}
+
+fn secure_zero_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn vault_expiry_is_expired(expires_at: &str) -> bool {
+    let expires_at = DateTime::parse_from_rfc3339(expires_at)
+        .map(|value| value.with_timezone(&Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(expires_at, "%Y-%m-%d %H:%M:%S%.f")
+                .map(|value| value.and_utc())
+        })
+        .unwrap_or_else(|_| Utc::now() - Duration::seconds(1));
+    expires_at <= Utc::now()
 }
 
 fn decode_hex(input: &str) -> Option<Vec<u8>> {
@@ -369,5 +480,98 @@ mod tests {
         let count = broker.rehydrate_redaction_from_db(db.pool()).await.unwrap();
         assert_eq!(count, 1);
         assert!(reg.redact_text(plaintext).contains("[REDACTED_SECRET]"));
+    }
+    #[test]
+    fn file_backed_restart_rehydrates_redaction_canary() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_path = temp.path().join("vault/master.key");
+        let entries_path = temp.path().join("vault/entries.json");
+        let scope = SecretScope {
+            thread_id: "thr_restart".into(),
+            agent_id: "agt_restart".into(),
+            label: "RESTART_CANARY".into(),
+        };
+        {
+            let registry = RedactionRegistry::new();
+            let broker = SecretBroker::new_file_backed(&key_path, &entries_path, registry).unwrap();
+            broker
+                .store_secret(
+                    scope,
+                    "sk-restart-canary-9999",
+                    Duration::minutes(10),
+                    false,
+                )
+                .unwrap();
+        }
+
+        let fresh_registry = RedactionRegistry::new();
+        let _reopened =
+            SecretBroker::new_file_backed(&key_path, &entries_path, fresh_registry.clone())
+                .unwrap();
+        let redacted = fresh_registry.redact_text("leaked sk-restart-canary-9999");
+        assert!(!redacted.contains("sk-restart-canary-9999"));
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+    }
+    #[test]
+    fn corrupt_master_key_fails_closed_without_overwriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_path = temp.path().join("vault/master.key");
+        let entries_path = temp.path().join("vault/entries.json");
+        std::fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        std::fs::write(&key_path, "corrupted-not-64-hex").unwrap();
+        let before = std::fs::read_to_string(&key_path).unwrap();
+        let err =
+            match SecretBroker::new_file_backed(&key_path, &entries_path, RedactionRegistry::new())
+            {
+                Ok(_) => panic!("corrupt master key must fail closed"),
+                Err(err) => err,
+            };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn expired_file_and_db_entries_are_not_rehydrated() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_path = temp.path().join("vault/master.key");
+        let entries_path = temp.path().join("vault/entries.json");
+        let scope = SecretScope {
+            thread_id: "thr_expired".into(),
+            agent_id: "agt_expired".into(),
+            label: "EXPIRED".into(),
+        };
+        let plaintext = "restart-only-secret-canary";
+        {
+            let registry = RedactionRegistry::new();
+            let broker = SecretBroker::new_file_backed(&key_path, &entries_path, registry).unwrap();
+            broker
+                .store_secret(scope, plaintext, Duration::minutes(-1), false)
+                .unwrap();
+        }
+        let fresh = RedactionRegistry::new();
+        let _ = SecretBroker::new_file_backed(&key_path, &entries_path, fresh.clone()).unwrap();
+        assert_eq!(fresh.redact_text(plaintext), plaintext);
+
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let broker = SecretBroker::new(fresh.clone());
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&broker.master_key));
+        let nonce = [8u8; 12];
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+            .unwrap();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        sqlx::query(
+            "INSERT INTO vault_secrets (id, scope_thread_id, scope_agent_id, scope_label, nonce_hex, ciphertext_hex, expires_at, one_use, consumed, created_at, updated_at) VALUES ('sec_expired','thr','agt','LABEL',?,?,datetime('now','-1 minute'),0,0,datetime('now'),datetime('now'))",
+        )
+        .bind(hex(&nonce))
+        .bind(hex(&ciphertext))
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            broker.rehydrate_redaction_from_db(db.pool()).await.unwrap(),
+            0
+        );
+        assert_eq!(fresh.redact_text(plaintext), plaintext);
     }
 }

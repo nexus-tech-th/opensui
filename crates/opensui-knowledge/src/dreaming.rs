@@ -116,12 +116,14 @@ impl DreamingConsolidator {
             }
         }
         let mut actually_removed = 0usize;
+        let mut mutated_paths = Vec::new();
         for (path, lines) in removals {
             actually_removed += drive.remove_lines_inner(&path, &lines)?;
+            mutated_paths.push(path);
         }
         report.removed_duplicate_count = actually_removed;
         if actually_removed > 0 && drive.git_commits_enabled() {
-            report.git_commit_sha = drive.commit_pending_consolidation()?;
+            report.git_commit_sha = drive.commit_pending_consolidation_for(&mutated_paths)?;
         }
         Ok(report)
     }
@@ -217,7 +219,10 @@ fn normalized_comparison_body(entry: &MemoryEntry) -> String {
     while end > 0 && !normalized.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = normalized[..end].chars().take(MAX_NORMALIZED_BODY_CHARS).collect::<String>();
+    let mut out = normalized[..end]
+        .chars()
+        .take(MAX_NORMALIZED_BODY_CHARS)
+        .collect::<String>();
     out.make_ascii_lowercase();
     out
 }

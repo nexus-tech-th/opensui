@@ -14,6 +14,13 @@ pub struct CommandRiskClassifier;
 struct ShellWord {
     text: String,
     command_position: bool,
+    segment: usize,
+}
+
+struct ShellLexicon {
+    words: Vec<ShellWord>,
+    unclosed_quote: bool,
+    ambiguous_syntax: bool,
 }
 
 impl CommandRiskClassifier {
@@ -47,7 +54,8 @@ fn analyze_command(
 ) -> (RiskLevel, Vec<String>) {
     let normalized = normalize_command(command);
     let deobfuscated = deobfuscate_command(command);
-    let words = lex_shell_words(command);
+    let lexed = lex_shell(command);
+    let words = lexed.words;
     let token_texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
     let mut reasons = Vec::new();
     let mut level = RiskLevel::Allow;
@@ -70,10 +78,14 @@ fn analyze_command(
     // rm flags may be split/reordered and the command spelling itself may use shell
     // quote/backslash concatenation (`r'm'`, `r\\m`). The lexer concatenates those forms.
     for (ix, word) in words.iter().enumerate() {
-        if word.text != "rm" || !word.command_position {
+        if executable_name(&word.text) != "rm" || !word.command_position {
             continue;
         }
-        let args: Vec<&str> = words[ix + 1..].iter().map(|w| w.text.as_str()).collect();
+        let args: Vec<&str> = words[ix + 1..]
+            .iter()
+            .take_while(|w| w.segment == word.segment)
+            .map(|w| w.text.as_str())
+            .collect();
         let recursive = args.iter().any(|a| {
             a.starts_with('-')
                 && (a.chars().skip(1).any(|c| c == 'r' || c == 'R') || *a == "--recursive")
@@ -81,18 +93,90 @@ fn analyze_command(
         let force = args.iter().any(|a| {
             a.starts_with('-') && (a.chars().skip(1).any(|c| c == 'f') || *a == "--force")
         });
-        let catastrophic_path = args.iter().any(|a| {
-            matches!(*a, "/" | "/*" | "~" | "~/" | "$HOME" | "${HOME}")
-                || a.starts_with("~/")
-                || a.starts_with("$HOME")
-                || a.starts_with("${HOME}")
-        });
+        let catastrophic_path = args.iter().any(|arg| is_catastrophic_target(arg));
         if recursive && force && catastrophic_path {
             set_risk(
                 &mut level,
                 RiskLevel::Deny,
                 &mut reasons,
                 "catastrophic recursive forced deletion of root/home",
+            );
+        }
+    }
+
+    // Dynamic command construction cannot be resolved deterministically. A substituted
+    // or variable command is therefore never merely "safe"; when the same command carries
+    // deletion flags or root/home targets it is treated as a catastrophic rm bypass.
+    for (ix, word) in words.iter().enumerate() {
+        if !word.command_position || !is_dynamic_command_word(&word.text) {
+            continue;
+        }
+        let args: Vec<&str> = words[ix + 1..]
+            .iter()
+            .take_while(|candidate| candidate.segment == word.segment)
+            .map(|candidate| candidate.text.as_str())
+            .collect();
+        let deletion_flags = args.iter().any(|arg| {
+            *arg == "--recursive"
+                || *arg == "--force"
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.chars().skip(1).any(|flag| matches!(flag, 'r' | 'f')))
+        });
+        let catastrophic_target = args.iter().any(|arg| is_catastrophic_target(arg));
+        if deletion_flags || catastrophic_target {
+            set_risk(
+                &mut level,
+                RiskLevel::Deny,
+                &mut reasons,
+                "dynamic command construction with deletion flags or catastrophic target",
+            );
+        } else {
+            set_risk(
+                &mut level,
+                RiskLevel::RequireApproval,
+                &mut reasons,
+                "dynamic command construction in command position",
+            );
+        }
+    }
+
+    // Unknown env options are ambiguous because they may or may not consume the
+    // following word. Never silently treat them as zero-width wrappers; scan the
+    // remainder fail-safely for a destructive rm shape.
+    for (index, word) in words.iter().enumerate() {
+        if !word.command_position || executable_name(&word.text) != "env" {
+            continue;
+        }
+        let parsed = parse_env_wrapper(&words, index);
+        if parsed.uses_split_string {
+            set_risk(
+                &mut level,
+                RiskLevel::RequireApproval,
+                &mut reasons,
+                "env split-string reparsing requires fail-safe review",
+            );
+        }
+        if parsed.unknown_options.is_empty() {
+            continue;
+        }
+        let remainder: Vec<&ShellWord> = words[index + 1..]
+            .iter()
+            .take_while(|candidate| candidate.segment == word.segment)
+            .collect();
+        if destructive_deletion_shape_in_words(&remainder) {
+            set_risk(
+                &mut level,
+                RiskLevel::Deny,
+                &mut reasons,
+                "unknown env option may conceal destructive rm command",
+            );
+        } else {
+            set_risk(
+                &mut level,
+                RiskLevel::RequireApproval,
+                &mut reasons,
+                "unknown env option makes command parsing uncertain",
             );
         }
     }
@@ -140,6 +224,30 @@ fn analyze_command(
                 );
             }
         }
+    }
+
+    if depth < 6 {
+        for (context, payload) in nested_shell_payloads(&words) {
+            let (inner_level, inner_reasons) = analyze_command(&payload, sandbox_tier, depth + 1);
+            if inner_level != RiskLevel::Allow && inner_level != RiskLevel::AllowWithAudit {
+                merge_risk(
+                    &mut level,
+                    inner_level,
+                    &mut reasons,
+                    context,
+                    &inner_reasons,
+                );
+            }
+        }
+    }
+
+    if lexed.unclosed_quote || lexed.ambiguous_syntax {
+        set_risk(
+            &mut level,
+            RiskLevel::RequireApproval,
+            &mut reasons,
+            "unclosed quote or ambiguous shell syntax requires fail-safe review",
+        );
     }
 
     if level != RiskLevel::Deny {
@@ -281,72 +389,82 @@ fn deobfuscate_command(command: &str) -> String {
 }
 
 /// Minimal shell word lexer. Quotes and backslashes concatenate into a single word,
-/// while `;`, `|`, and `&` operators reset command position. This is intentionally
-/// conservative, not a complete shell parser.
-fn lex_shell_words(command: &str) -> Vec<ShellWord> {
+/// shell separators and structural keywords reset command position, and unclosed
+/// syntax is surfaced for fail-safe approval rather than optimistic execution.
+fn lex_shell(command: &str) -> ShellLexicon {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut has_current = false;
-    let mut command_position = true;
+    let mut segment = 0usize;
+    let mut unclosed_quote = false;
+    let mut ambiguous_syntax = false;
     let mut chars = command.chars().peekable();
 
-    fn finish(
+    fn finish_word(
         words: &mut Vec<ShellWord>,
         current: &mut String,
         has_current: &mut bool,
-        command_position: &mut bool,
+        segment: usize,
     ) {
         if *has_current {
             words.push(ShellWord {
                 text: current.trim().to_ascii_lowercase(),
-                command_position: *command_position,
+                command_position: false,
+                segment,
             });
             current.clear();
             *has_current = false;
-            *command_position = false;
         }
     }
 
     while let Some(ch) = chars.next() {
         match ch {
-            c if c.is_whitespace() => finish(
-                &mut words,
-                &mut current,
-                &mut has_current,
-                &mut command_position,
-            ),
-            ';' | '|' | '&' => {
-                finish(
-                    &mut words,
-                    &mut current,
-                    &mut has_current,
-                    &mut command_position,
-                );
-                if matches!(chars.peek(), Some('|' | '&')) && matches!(ch, '|' | '&') {
+            '\n' | '\r' | ';' => {
+                finish_word(&mut words, &mut current, &mut has_current, segment);
+                segment += 1;
+            }
+            '|' | '&' => {
+                finish_word(&mut words, &mut current, &mut has_current, segment);
+                if matches!(chars.peek(), Some('|' | '&')) && chars.peek() == Some(&ch) {
                     chars.next();
                 }
-                command_position = true;
+                segment += 1;
+            }
+            '(' | ')' | '{' | '}' if !has_current => {
+                segment += 1;
+            }
+            c if c.is_whitespace() => {
+                finish_word(&mut words, &mut current, &mut has_current, segment);
             }
             '\'' | '"' => {
                 let quote = ch;
                 has_current = true;
+                let mut closed = false;
                 while let Some(inner) = chars.next() {
                     if inner == quote {
+                        closed = true;
                         break;
                     }
                     if inner == '\\' && quote == '"' {
                         if let Some(next) = chars.next() {
                             current.push(next);
+                        } else {
+                            ambiguous_syntax = true;
                         }
                     } else {
                         current.push(inner);
                     }
+                }
+                if !closed {
+                    unclosed_quote = true;
                 }
             }
             '\\' => {
                 has_current = true;
                 if let Some(next) = chars.next() {
                     current.push(next);
+                } else {
+                    ambiguous_syntax = true;
                 }
             }
             c => {
@@ -355,19 +473,419 @@ fn lex_shell_words(command: &str) -> Vec<ShellWord> {
             }
         }
     }
-    finish(
-        &mut words,
-        &mut current,
-        &mut has_current,
-        &mut command_position,
-    );
-    words
+    finish_word(&mut words, &mut current, &mut has_current, segment);
+    mark_command_positions(&mut words);
+    ShellLexicon {
+        words,
+        unclosed_quote,
+        ambiguous_syntax,
+    }
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn executable_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn is_structural_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then"
+            | "do"
+            | "done"
+            | "else"
+            | "elif"
+            | "fi"
+            | "while"
+            | "until"
+            | "for"
+            | "in"
+            | "!"
+            | "time"
+    )
+}
+
+fn skip_wrapper_options(
+    words: &[ShellWord],
+    mut index: usize,
+    segment: usize,
+    options_with_values: &[&str],
+    skip_assignments: bool,
+) -> Option<usize> {
+    while index < words.len() && words[index].segment == segment {
+        let text = words[index].text.as_str();
+        if text == "--" {
+            return (index + 1 < words.len() && words[index + 1].segment == segment)
+                .then_some(index + 1);
+        }
+        if skip_assignments && is_env_assignment(text) {
+            index += 1;
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            if options_with_values.contains(&text) {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    (index < words.len() && words[index].segment == segment).then_some(index)
+}
+
+struct EnvWrapperParse {
+    command_index: Option<usize>,
+    unknown_options: Vec<String>,
+    split_payloads: Vec<String>,
+    split_compositions: Vec<String>,
+    uses_split_string: bool,
+}
+
+fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
+    let segment = words[env_index].segment;
+    let mut index = env_index + 1;
+    let mut unknown_options = Vec::new();
+    let mut split_payloads = Vec::new();
+    let mut split_trailing_start = None;
+
+    while index < words.len() && words[index].segment == segment {
+        let text = words[index].text.as_str();
+        if text == "--" {
+            index += 1;
+            break;
+        }
+        // A lone dash is established env syntax equivalent to -i, not a command.
+        if text == "-" {
+            index += 1;
+            continue;
+        }
+        if is_env_assignment(text) {
+            index += 1;
+            continue;
+        }
+        if !(text.starts_with('-') && text.len() > 1) {
+            break;
+        }
+
+        if matches!(text, "-s" | "--split-string") {
+            let payload = words
+                .get(index + 1)
+                .filter(|word| word.segment == segment)
+                .map(|word| word.text.clone())
+                .unwrap_or_default();
+            split_payloads.push(payload);
+            index += 2;
+            // GNU env reparses the split payload together with every trailing
+            // operand as a fresh env invocation, so option parsing starts over.
+            split_trailing_start = Some(index);
+            break;
+        }
+        if let Some(payload) = text.strip_prefix("--split-string=") {
+            split_payloads.push(payload.to_string());
+            index += 1;
+            split_trailing_start = Some(index);
+            break;
+        }
+        if text.starts_with("-s") && !text.starts_with("--") && text.len() > 2 {
+            split_payloads.push(text[2..].to_string());
+            index += 1;
+            split_trailing_start = Some(index);
+            break;
+        }
+
+        if matches!(text, "-a" | "--argv0" | "-c" | "--chdir" | "-u" | "--unset") {
+            index += 2;
+            continue;
+        }
+        if env_attached_value_option(text) {
+            index += 1;
+            continue;
+        }
+        if matches!(
+            text,
+            "--block-signal"
+                | "--ignore-signal"
+                | "--default-signal"
+                | "-i"
+                | "--ignore-environment"
+                | "-0"
+                | "--null"
+                | "-v"
+                | "--debug"
+                | "--list-signal-handling"
+        ) {
+            index += 1;
+            continue;
+        }
+
+        unknown_options.push(text.to_string());
+        index += 1;
+    }
+
+    let trailing_operands: Vec<String> = split_trailing_start
+        .and_then(|start| words.get(start..))
+        .map(|tail| {
+            tail.iter()
+                .take_while(|word| word.segment == segment)
+                .map(|word| word.text.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let uses_split_string = split_trailing_start.is_some();
+    let split_compositions = if uses_split_string {
+        let trailing = trailing_operands.join(" ");
+        split_payloads
+            .iter()
+            .map(|payload| {
+                let body = if payload.trim().is_empty() {
+                    trailing.clone()
+                } else if trailing.is_empty() {
+                    payload.clone()
+                } else {
+                    format!("{payload} {trailing}")
+                };
+                if body.is_empty() {
+                    "env".to_string()
+                } else {
+                    format!("env {body}")
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let command_index = if unknown_options.is_empty()
+        && split_trailing_start.is_none()
+        && index < words.len()
+        && words[index].segment == segment
+    {
+        Some(index)
+    } else {
+        None
+    };
+    EnvWrapperParse {
+        command_index,
+        unknown_options,
+        split_payloads,
+        split_compositions,
+        uses_split_string,
+    }
+}
+
+fn env_attached_value_option(text: &str) -> bool {
+    const LONG_PREFIXES: &[&str] = &[
+        "--argv0=",
+        "--chdir=",
+        "--unset=",
+        "--block-signal=",
+        "--ignore-signal=",
+        "--default-signal=",
+    ];
+    if LONG_PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
+        return true;
+    }
+    !text.starts_with("--")
+        && text.len() > 2
+        && (text.starts_with("-a") || text.starts_with("-c") || text.starts_with("-u"))
+}
+
+fn is_catastrophic_target(arg: &str) -> bool {
+    matches!(arg, "/" | "/*" | "~" | "~/" | "$home" | "${home}")
+        || arg.starts_with("~/")
+        || arg.starts_with("$home")
+        || arg.starts_with("${home}")
+}
+
+fn destructive_deletion_shape_in_words(words: &[&ShellWord]) -> bool {
+    let deletion_flags = words.iter().any(|word| {
+        word.text == "--recursive"
+            || word.text == "--force"
+            || (word.text.starts_with('-')
+                && !word.text.starts_with("--")
+                && word
+                    .text
+                    .chars()
+                    .skip(1)
+                    .any(|flag| matches!(flag, 'r' | 'f')))
+    });
+    let catastrophic_target = words.iter().any(|word| is_catastrophic_target(&word.text));
+    deletion_flags && catastrophic_target
+}
+
+fn wrapped_command_index(words: &[ShellWord], index: usize) -> Option<usize> {
+    let segment = words[index].segment;
+    match executable_name(&words[index].text) {
+        "sudo" => skip_wrapper_options(
+            words,
+            index + 1,
+            segment,
+            &[
+                "-u",
+                "-g",
+                "-h",
+                "-p",
+                "-C",
+                "-T",
+                "-D",
+                "-R",
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--login-timeout",
+                "--chdir",
+                "--role",
+                "--type",
+            ],
+            true,
+        ),
+        "env" => parse_env_wrapper(words, index).command_index,
+        "command" | "builtin" | "exec" | "nohup" => {
+            let next = index + 1;
+            (next < words.len() && words[next].segment == segment).then_some(next)
+        }
+        "nice" => skip_wrapper_options(words, index + 1, segment, &["-n", "--adjustment"], false),
+        "xargs" => skip_wrapper_options(
+            words,
+            index + 1,
+            segment,
+            &[
+                "-I",
+                "-L",
+                "-n",
+                "-P",
+                "-s",
+                "--replace",
+                "--max-lines",
+                "--max-args",
+                "--max-procs",
+                "--eof",
+                "--max-chars",
+            ],
+            false,
+        ),
+        _ => None,
+    }
+}
+
+fn mark_command_positions(words: &mut [ShellWord]) {
+    let max_segment = words.iter().map(|word| word.segment).max().unwrap_or(0);
+    for segment in 0..=max_segment {
+        let indices: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| (word.segment == segment).then_some(index))
+            .collect();
+        if indices.is_empty() {
+            continue;
+        }
+        let mut pos_in_segment = 0usize;
+        while pos_in_segment < indices.len()
+            && (is_structural_keyword(&words[indices[pos_in_segment]].text)
+                || is_env_assignment(&words[indices[pos_in_segment]].text))
+        {
+            pos_in_segment += 1;
+        }
+        if pos_in_segment >= indices.len() {
+            continue;
+        }
+        let mut command_index = indices[pos_in_segment];
+        loop {
+            words[command_index].command_position = true;
+            let name = executable_name(&words[command_index].text);
+            if matches!(name, "sh" | "bash" | "zsh" | "dash") {
+                break;
+            }
+            let Some(next) = wrapped_command_index(words, command_index) else {
+                break;
+            };
+            if next == command_index || words[next].segment != segment {
+                break;
+            }
+            command_index = next;
+        }
+    }
+}
+
+fn nested_shell_payloads(words: &[ShellWord]) -> Vec<(&'static str, String)> {
+    let mut payloads = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if !word.command_position {
+            continue;
+        }
+        let executable = executable_name(&word.text);
+        if matches!(executable, "sh" | "bash" | "zsh" | "dash") {
+            for offset in 1..=4 {
+                let Some(flag) = words.get(index + offset) else {
+                    break;
+                };
+                if flag.segment != word.segment {
+                    break;
+                }
+                if flag.text == "-c" {
+                    if let Some(payload) = words.get(index + offset + 1) {
+                        if payload.segment == word.segment && !payload.text.trim().is_empty() {
+                            payloads.push(("nested shell -c payload", payload.text.clone()));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if executable == "env" {
+            let parsed = parse_env_wrapper(words, index);
+            for payload in parsed.split_payloads {
+                if !payload.trim().is_empty() {
+                    payloads.push(("env split-string payload", payload));
+                }
+            }
+            for composed in parsed.split_compositions {
+                payloads.push(("env split-string composed command", composed));
+            }
+        }
+        if executable == "eval" {
+            let payload = words[index + 1..]
+                .iter()
+                .take_while(|candidate| candidate.segment == word.segment)
+                .map(|candidate| candidate.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !payload.trim().is_empty() {
+                payloads.push(("eval payload", payload));
+            }
+        }
+    }
+    payloads
+}
+
+fn is_dynamic_command_word(word: &str) -> bool {
+    // Shell parameter expansion cannot be resolved by a deterministic static
+    // classifier. Treat positional/special parameters as dynamic too, not only
+    // alphabetic variable names.
+    word.contains('$') || word.contains('`')
 }
 
 fn command_token(words: &[ShellWord], needle: &str) -> bool {
     words.iter().any(|word| {
+        let executable = executable_name(&word.text);
         word.command_position
-            && (word.text == needle || word.text.starts_with(&format!("{needle}.")))
+            && (executable == needle || executable.starts_with(&format!("{needle}.")))
     })
 }
 
@@ -376,14 +894,15 @@ fn has_inline_interpreter(words: &[ShellWord]) -> bool {
         if !word.command_position {
             continue;
         }
+        let executable = executable_name(&word.text);
         let interpreter = matches!(
-            word.text.as_str(),
+            executable,
             "python" | "python3" | "perl" | "ruby" | "node" | "php"
         ) || word.text.starts_with("python3.");
         if !interpreter {
             continue;
         }
-        let flag = match word.text.as_str() {
+        let flag = match executable {
             "php" => "-r",
             "perl" | "ruby" | "node" => "-e",
             _ => "-c",
@@ -567,5 +1086,143 @@ mod tests {
             &reg,
         );
         assert_eq!(d.risk_level, RiskLevel::Allow);
+    }
+    #[test]
+    fn destructive_rm_detection_survives_paths_wrappers_keywords_and_home_expansion() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "/bin/rm -rf /",
+            "/usr/bin/rm -rf /",
+            "./rm -rf /",
+            "rm -rf \"$HOME\"",
+            "rm -rf ${HOME}",
+            "if true; then rm -rf /; fi",
+            "env rm -rf /",
+            "sudo /bin/rm -rf /",
+            "command rm -rf /",
+            "FOO=1 /bin/rm -rf /",
+            "bash -c \"rm -rf /\"",
+            "sh -c \"rm -rf /\"",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+    }
+
+    #[test]
+    fn normal_safe_commands_remain_low_risk_and_ambiguous_shell_fails_safe() {
+        let reg = RedactionRegistry::new();
+        for cmd in ["cargo test", "git status", "ls -la"] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Allow, "{cmd}");
+        }
+        let d = CommandRiskClassifier::classify(
+            "echo \"unterminated",
+            SandboxTier::Tier1OsSandbox,
+            &reg,
+        );
+        assert_eq!(d.risk_level, RiskLevel::RequireApproval);
+    }
+    #[test]
+    fn dynamic_command_construction_in_command_position_fails_safe() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "$(printf 'rm') -rf \"$HOME\"",
+            "x=rm; $x -rf \"$HOME\"",
+            "x=rm; $x -rf ${HOME}",
+            "x=rm; $1 -rf /",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+        let dynamic = CommandRiskClassifier::classify(
+            "name=cargo; $name test",
+            SandboxTier::Tier1OsSandbox,
+            &reg,
+        );
+        assert_eq!(dynamic.risk_level, RiskLevel::RequireApproval);
+        for cmd in ["cargo test", "git status", "echo \"$HOME\""] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Allow, "{cmd}: {:?}", d.reasons);
+        }
+    }
+
+    #[test]
+    fn env_uppercase_and_split_string_wrappers_cannot_hide_rm() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "env -C / rm -rf \"$HOME\"",
+            "env -S 'rm -rf /'",
+            "env --split-string='rm -rf /'",
+            "env -s'rm -rf /'",
+            "env --argv0 ignored rm -rf /",
+            "env --argv0=ignored rm -rf /",
+            "env -a ignored rm -rf /",
+            "env --chdir=/ --unset=path rm -rf /",
+            "env --ignore-signal rm -rf /",
+            "env --block-signal=sigterm rm -rf /",
+            "env - rm -rf /",
+            "env --unknown-flag foo rm -rf /",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+        let unknown = CommandRiskClassifier::classify(
+            "env --unknown-flag foo echo hello",
+            SandboxTier::Tier1OsSandbox,
+            &reg,
+        );
+        assert_eq!(unknown.risk_level, RiskLevel::RequireApproval);
+    }
+
+    #[test]
+    fn env_split_string_trailing_operands_compose_into_recursive_analysis() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "env -S 'rm -rf' /",
+            "env --split-string='rm -rf' /",
+            "env -s'rm -rf' /",
+            "env -S 'rm -rf' ~/",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+    }
+
+    #[test]
+    fn env_split_string_reparse_consumes_env_options_before_command() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "env -S '' rm -rf /",
+            "env -S '   ' rm -rf /",
+            "env --split-string= rm -rf /",
+            "env -S '-i rm -rf ${HOME}'",
+            "env -S '-- rm -rf ${HOME}'",
+            "env -S '-u PATH rm -rf ${HOME}'",
+            "env -S '-i' rm -rf /",
+            "env -S '--' rm -rf /",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+        let split = CommandRiskClassifier::classify(
+            "env -S 'echo hello'",
+            SandboxTier::Tier1OsSandbox,
+            &reg,
+        );
+        assert_eq!(split.risk_level, RiskLevel::RequireApproval);
+        for cmd in ["cargo test", "git status", "env FOO=1 cargo test"] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Allow, "{cmd}: {:?}", d.reasons);
+        }
+    }
+
+    #[test]
+    fn concatenated_home_paths_are_catastrophic_rm_targets() {
+        let reg = RedactionRegistry::new();
+        for cmd in ["rm -rf \"$HOME\"/", "rm -rf ${HOME}/", "rm -rf \"$HOME\"/*"] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
     }
 }

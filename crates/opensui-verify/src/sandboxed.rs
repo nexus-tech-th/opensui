@@ -39,7 +39,7 @@ impl VerifyCommandSandboxRequest {
             workspace_root: workspace_root.into(),
             command: command.into(),
             requested_tier,
-            network_policy: NetworkPolicy::unrestricted(),
+            network_policy: NetworkPolicy::disabled(),
             container_image: None,
             cache_pool,
             redaction,
@@ -128,5 +128,24 @@ async fn prepare_exact_tier_lease(
             backend.prepare(spec).await.map_err(VerifyError::from)
         }
         SandboxTier::Tier3MicroVm => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opensui_sandbox::NetworkMode;
+
+    #[test]
+    fn verification_request_defaults_to_network_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let request = VerifyCommandSandboxRequest::new(
+            tmp.path(),
+            "true",
+            SandboxTier::Tier1OsSandbox,
+            SharedToolchainCachePool::new(tmp.path().join("caches")),
+            RedactionRegistry::new(),
+        );
+        assert_eq!(request.network_policy.mode, NetworkMode::Disabled);
     }
 }
