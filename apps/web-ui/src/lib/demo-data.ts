@@ -2,12 +2,30 @@ import type {
   AccessPolicy,
   Agent,
   AttentionItem,
+  ConnectDeviceDto,
+  ConnectPairingSessionDto,
+  ContextPackRequest,
+  ContextPackResultDto,
+  CreateMissionRequest,
+  CreatePlaybookRequest,
   DelegatedTask,
+  ForgePrGuideDto,
+  ForgePrSummaryDto,
+  KnowledgeDirectiveDto,
+  KnowledgeScanResultDto,
+  MissionSummaryDto,
+  PlaybookSummaryDto,
+  ProviderCapability,
+  QuotaCostsResponse,
+  QuotaLimitsResponse,
+  RouterDecisionDto,
+  RouterRouteRequest,
+  SandboxCapabilitiesDto,
   SuiDropletConfig,
   Thread,
   ThreadMessage,
 } from '../types/protocol';
-import { isoNow, uid } from './utils';
+import { crockfordBase32Code, isoNow, uid } from './utils';
 
 function minutesAgo(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
@@ -15,6 +33,10 @@ function minutesAgo(minutes: number): string {
 
 function secondsAgo(seconds: number): string {
   return new Date(Date.now() - seconds * 1000).toISOString();
+}
+
+function minutesFromNow(minutes: number): string {
+  return new Date(Date.now() + minutes * 60_000).toISOString();
 }
 
 export const defaultDroplet: SuiDropletConfig = {
@@ -145,12 +167,390 @@ function msg(input: {
   };
 }
 
+export function createDemoMissions(): MissionSummaryDto[] {
+  return [
+    {
+      id: 'mission_parity',
+      title: 'iOS ➔ Android Parity Matrix',
+      mode: 'CROSS_PLATFORM_PARITY_SYNC',
+      status: 'EXECUTING',
+      progress_pct: 58,
+      active_items: 12,
+      completed_items: 27,
+      blocked_items: 1,
+      updated_at: minutesAgo(2),
+    },
+    {
+      id: 'mission_openSUI_wave2',
+      title: 'OpenSUI Wave 2 Control Plane',
+      mode: 'AUTONOMOUS_SDLC',
+      status: 'VERIFYING',
+      progress_pct: 74,
+      active_items: 5,
+      completed_items: 18,
+      blocked_items: 0,
+      updated_at: minutesAgo(6),
+    },
+    {
+      id: 'mission_quiet_watch',
+      title: 'Quiet Repository Watchtower',
+      mode: 'ZERO_TOKEN_WATCH',
+      status: 'WATCHING',
+      progress_pct: 91,
+      active_items: 2,
+      completed_items: 44,
+      blocked_items: 0,
+      updated_at: minutesAgo(11),
+    },
+  ];
+}
+
+export function createOfflineMission(input: CreateMissionRequest): MissionSummaryDto {
+  return {
+    id: uid('mission'),
+    title: input.title,
+    mode: input.mode,
+    status: 'DRAFT',
+    progress_pct: 0,
+    active_items: 0,
+    completed_items: 0,
+    blocked_items: 0,
+    updated_at: isoNow(),
+  };
+}
+
+export function createDemoPlaybooks(): PlaybookSummaryDto[] {
+  return [
+    {
+      id: 'playbook_parity_sync',
+      slug: 'cross-platform-parity-sync',
+      title: 'Cross-Platform Parity Sync',
+      description: 'Bottom-up layer ordering, file-pair ledger, parallel worktree fan-out, verification evidence, and human approval gate.',
+      node_count: 6,
+      is_valid: true,
+      updated_at: minutesAgo(18),
+    },
+    {
+      id: 'playbook_ci_healer',
+      slug: 'ci-auto-healer',
+      title: 'CI Auto-Healer',
+      description: 'Watch checks, reproduce failures in a sandbox, bound retries, and escalate with evidence instead of looping forever.',
+      node_count: 5,
+      is_valid: true,
+      updated_at: minutesAgo(31),
+    },
+    {
+      id: 'playbook_dreaming',
+      slug: 'memory-dreaming',
+      title: 'Memory Dreaming & Dedupe',
+      description: 'Nightly cognition maintenance that consolidates lessons into reviewable Git-backed memory commits.',
+      node_count: 4,
+      is_valid: false,
+      updated_at: minutesAgo(52),
+    },
+  ];
+}
+
+export function createOfflinePlaybook(input: CreatePlaybookRequest): PlaybookSummaryDto {
+  return {
+    id: uid('playbook'),
+    slug: input.slug,
+    title: input.title,
+    description: input.markdown.split('\n').find((line) => line.trim().length > 0)?.replace(/^#+\s*/, '').slice(0, 140) ?? 'Custom OpenSUI playbook',
+    node_count: Math.max(1, (input.markdown.match(/^##?\s+/gm) ?? []).length),
+    is_valid: input.markdown.trim().length > 0,
+    updated_at: isoNow(),
+  };
+}
+
+export function createDemoQuotaLimits(): QuotaLimitsResponse {
+  return {
+    global_human_reserve_pct: 20,
+    providers: [
+      {
+        provider_id: 'claude-code',
+        label: 'Claude',
+        account_email: 'thanakrit@example.com',
+        used_pct: 64,
+        remaining_pct: 36,
+        human_reserve_pct: 20,
+        burn_rate_pct_per_hour: 6.5,
+        reset_at: minutesFromNow(118),
+        status: 'on pace',
+        active_model: 'Claude Sonnet 4.5',
+      },
+      {
+        provider_id: 'codex',
+        label: 'Codex',
+        account_email: 'workspace-pool@example.com',
+        used_pct: 48,
+        remaining_pct: 52,
+        human_reserve_pct: 20,
+        burn_rate_pct_per_hour: 3.2,
+        reset_at: minutesFromNow(264),
+        status: 'comfortable',
+        active_model: 'GPT-5 Codex',
+      },
+      {
+        provider_id: 'gemini',
+        label: 'Gemini',
+        account_email: null,
+        used_pct: 37,
+        remaining_pct: 63,
+        human_reserve_pct: 20,
+        burn_rate_pct_per_hour: 1.4,
+        reset_at: minutesFromNow(421),
+        status: 'comfortable',
+        active_model: 'Gemini 2.5 Pro',
+      },
+      {
+        provider_id: 'opencode',
+        label: 'OpenCode',
+        account_email: 'byo-subscription@example.com',
+        used_pct: 73,
+        remaining_pct: 27,
+        human_reserve_pct: 20,
+        burn_rate_pct_per_hour: 8.8,
+        reset_at: minutesFromNow(88),
+        status: 'near autonomous ceiling',
+        active_model: 'OpenCode Sonnet',
+      },
+      {
+        provider_id: 'local-gpu',
+        label: 'Local GPU',
+        account_email: null,
+        used_pct: 22,
+        remaining_pct: 78,
+        human_reserve_pct: 20,
+        burn_rate_pct_per_hour: 0.7,
+        reset_at: null,
+        status: 'always on',
+        active_model: 'Qwen3 Coder 32B',
+      },
+    ],
+  };
+}
+
+export function createDemoQuotaCosts(): QuotaCostsResponse {
+  return {
+    total_usd_today: 3.13,
+    total_usd_month: 42.87,
+    by_provider: [
+      { provider_id: 'claude-code', input_tokens: 212_400, output_tokens: 41_800, cached_tokens: 96_200, cost_usd: 1.84 },
+      { provider_id: 'codex', input_tokens: 98_500, output_tokens: 18_900, cached_tokens: 37_100, cost_usd: 0.37 },
+      { provider_id: 'gemini', input_tokens: 142_000, output_tokens: 27_400, cached_tokens: 22_600, cost_usd: 0.92 },
+      { provider_id: 'local-gpu', input_tokens: 88_000, output_tokens: 19_500, cached_tokens: 0, cost_usd: 0 },
+    ],
+  };
+}
+
+export function createDemoRouteDecision(input: RouterRouteRequest): RouterDecisionDto {
+  const reasoning = Boolean(input.require_reasoning) || /review|architecture|reason/i.test(input.task_kind);
+  const large = (input.prompt_tokens ?? 0) > 80_000;
+  const provider = reasoning ? 'claude-code' : large ? 'gemini' : /verify|test|implement|code/i.test(input.task_kind) ? 'codex' : 'local-gpu';
+  const model =
+    provider === 'claude-code'
+      ? 'Claude Sonnet 4.5'
+      : provider === 'gemini'
+        ? 'Gemini 2.5 Pro'
+        : provider === 'codex'
+          ? 'GPT-5 Codex'
+          : 'Qwen3 Coder 32B';
+  return {
+    provider_id: provider,
+    model_id: model,
+    reason: reasoning
+      ? 'Reasoning-sensitive work stays on the strongest interactive model while preserving the human reserve.'
+      : large
+        ? 'Large context fits Gemini best right now; cheaper local and Codex fallbacks remain available.'
+        : 'Implementation and verification fit the current Codex quota window at the lowest expected cost.',
+    fallback_chain: provider === 'codex' ? ['claude-code', 'gemini', 'local-gpu'] : ['codex', 'gemini', 'local-gpu'],
+    reserved_human_headroom_pct: 20,
+  };
+}
+
+export function createDemoKnowledgeDirectives(): KnowledgeDirectiveDto[] {
+  return [
+    { id: 'directive_agents', name: 'AGENTS.md Covenant', scope: 'repo', path: 'AGENTS.md', token_estimate: 2_800, status: 'active' },
+    { id: 'directive_spec', name: 'Master Spec v3.0', scope: 'repo', path: 'docs/SPEC.md', token_estimate: 18_400, status: 'indexed' },
+    { id: 'directive_ui', name: 'UI Addendum', scope: 'repo', path: 'docs/UI_ADDENDUM.md', token_estimate: 5_900, status: 'indexed' },
+    { id: 'directive_memory', name: 'Personal Memory Drive', scope: 'user', path: '~/.opensui/cognition/MEMORY.md', token_estimate: 1_700, status: 'fresh' },
+  ];
+}
+
+export function createDemoKnowledgeScanResult(repoPath: string): KnowledgeScanResultDto {
+  return {
+    scanned: repoPath.includes('opensui') ? 148 : 32,
+    directives: 4,
+    conflicts: repoPath.includes('conflict') ? 1 : 0,
+  };
+}
+
+export function createDemoContextPack(input: ContextPackRequest): ContextPackResultDto {
+  const budget = input.token_budget ?? 8_000;
+  return {
+    total_tokens: Math.min(budget, 4_860),
+    citations: [
+      { path: 'docs/SPEC.md', symbol: 'Mission State Machine', score: 0.94 },
+      { path: 'apps/web-ui/src/state/workspace.tsx', symbol: 'WorkspaceProvider', score: 0.91 },
+      { path: 'apps/web-ui/src/lib/api.ts', symbol: 'api', score: 0.89 },
+    ],
+    summary_markdown: `Context pack for **${input.query}** in \`${input.repo_path}\`: prioritized the OpenSUI mission contract, exact frontend wire DTOs, offline demo fallback, and shared-canvas performance invariant.`,
+  };
+}
+
+export function createDemoForgePrs(): ForgePrSummaryDto[] {
+  return [
+    {
+      id: 'pr_login_parity',
+      number: 42,
+      repo: 'opensui/mobile-parity',
+      title: 'Port LoginScreen.kt parity slice',
+      branch: 'parity/auth-login',
+      status: 'open',
+      checks_state: 'passing',
+      risk_level: 'low',
+      estimated_review_seconds: 45,
+      url: 'https://github.com/opensui/mobile-parity/pull/42',
+    },
+    {
+      id: 'pr_ci_healer',
+      number: 43,
+      repo: 'opensui/mobile-parity',
+      title: 'Stabilize Android CI Gradle wrapper',
+      branch: 'fix/android-ci',
+      status: 'open',
+      checks_state: 'failing',
+      risk_level: 'medium',
+      estimated_review_seconds: 60,
+      url: 'https://github.com/opensui/mobile-parity/pull/43',
+    },
+  ];
+}
+
+export function createDemoForgePrGuide(prId: string): ForgePrGuideDto {
+  const risky = prId.includes('ci');
+  return {
+    pr_id: prId,
+    summary: risky
+      ? 'CI wrapper stabilization with one meaningful supply-chain checkpoint to verify before approval.'
+      : 'Login parity slice is small, evidence-backed, and shaped for a fast mobile review.',
+    risk_level: risky ? 'medium' : 'low',
+    estimated_review_seconds: risky ? 60 : 45,
+    walkthrough_steps: [
+      {
+        order: 1,
+        title: risky ? 'Confirm wrapper provenance' : 'Scan the auth state reducer',
+        file_path: risky ? 'gradle/wrapper/gradle-wrapper.properties' : 'feature/auth/LoginViewModel.kt',
+        explanation: risky
+          ? 'Check the distribution URL and checksum first; this is the only supply-chain-sensitive line in the diff.'
+          : 'Verify loading, error, biometric-success, and fallback states mirror the iOS source instead of dropping edge cases.',
+        risk_note: risky ? 'Never approve a wrapper checksum change without provenance evidence.' : null,
+      },
+      {
+        order: 2,
+        title: 'Read the behavioral diff hotspot',
+        file_path: risky ? '.github/workflows/android-ci.yml' : 'feature/auth/LoginScreen.kt',
+        explanation: risky
+          ? 'Confirm the CI change only pins the toolchain and does not widen secret or write permissions.'
+          : 'The UI wiring should preserve error recovery and accessibility labels; most visual lines are mechanical parity mapping.',
+      },
+      {
+        order: 3,
+        title: 'Check evidence, then decide',
+        file_path: risky ? 'artifacts/ci/verification.md' : 'artifacts/auth/login-parity.md',
+        explanation: risky
+          ? 'A clean-sandbox reproduction and bounded retry receipt are attached; no infinite self-healing loop ran.'
+          : '42/42 unit tests, lint, screen recording, and hidden rollback checkpoint are attached. Approve if the hotspot looks right.',
+      },
+    ],
+  };
+}
+
+export function createDemoSandboxCapabilities(): SandboxCapabilitiesDto {
+  return {
+    active_tier: 'Tier1OsSandbox',
+    bwrap_available: true,
+    container_runtime: 'podman',
+    tiers: [
+      { tier: 'Tier0LocalTrusted', available: true, label: 'Tier 0 Local' },
+      { tier: 'Tier1OsSandbox', available: true, label: 'Tier 1 Bubblewrap' },
+      { tier: 'Tier2RootlessContainer', available: true, label: 'Tier 2 Rootless Container' },
+      { tier: 'Tier3MicroVm', available: false, label: 'Tier 3 MicroVM' },
+    ],
+  };
+}
+
+export function createDemoConnectDevices(): ConnectDeviceDto[] {
+  return [
+    {
+      device_id: 'device_iphone_sui',
+      name: 'Thanakrit’s iPhone',
+      platform: 'ios',
+      access_level: 'approve-and-review',
+      fingerprint: 'SAS 7F4A-9C2E-31D8',
+      last_seen_at: minutesAgo(1),
+      revoked: false,
+    },
+    {
+      device_id: 'device_macbook_air',
+      name: 'MacBook Air',
+      platform: 'macos',
+      access_level: 'full-control-plane',
+      fingerprint: 'SAS B91E-04AF-D776',
+      last_seen_at: minutesAgo(18),
+      revoked: false,
+    },
+    {
+      device_id: 'device_old_ipad',
+      name: 'Old iPad',
+      platform: 'ipados',
+      access_level: 'read-only',
+      fingerprint: 'SAS 44C0-AA19-0E62',
+      last_seen_at: minutesAgo(4320),
+      revoked: true,
+    },
+  ];
+}
+
+export function createDemoPairingSession(deviceName = 'Companion device'): ConnectPairingSessionDto {
+  const sessionId = uid('pair');
+  const shortCode = crockfordBase32Code(8);
+  const sas = `${crockfordBase32Code(4)}-${crockfordBase32Code(4)}-${crockfordBase32Code(4)}`;
+  return {
+    session_id: sessionId,
+    qr_uri: `opensui://connect/pair?session=${encodeURIComponent(sessionId)}&code=${shortCode}&name=${encodeURIComponent(deviceName)}`,
+    short_code: shortCode,
+    sas_fingerprint: sas,
+    expires_at: minutesFromNow(5),
+  };
+}
+
+export function createDemoProviderCapabilities(): ProviderCapability[] {
+  return [
+    { id: 'claude-code', provider: 'claude-code', display_name: 'Claude Code', models: ['Claude Sonnet 4.5', 'Claude Opus 4.1'], available: true },
+    { id: 'codex', provider: 'codex', display_name: 'Codex', models: ['GPT-5 Codex'], available: true },
+    { id: 'gemini', provider: 'gemini', display_name: 'Gemini', models: ['Gemini 2.5 Pro'], available: true },
+    { id: 'opencode', provider: 'opencode', display_name: 'OpenCode', models: ['OpenCode Sonnet'], available: true },
+    { id: 'local-gpu', provider: 'local', display_name: 'Local GPU', models: ['Qwen3 Coder 32B'], available: true },
+  ];
+}
+
 export interface DemoWorkspace {
+  providers: ProviderCapability[];
   agents: Agent[];
   threads: Thread[];
   messagesByThread: Record<string, ThreadMessage[]>;
   delegationsByThread: Record<string, DelegatedTask[]>;
   attention: AttentionItem[];
+  missions: MissionSummaryDto[];
+  playbooks: PlaybookSummaryDto[];
+  quotaLimits: QuotaLimitsResponse;
+  quotaCosts: QuotaCostsResponse;
+  knowledgeDirectives: KnowledgeDirectiveDto[];
+  forgePrs: ForgePrSummaryDto[];
+  sandboxCapabilities: SandboxCapabilitiesDto;
+  connectDevices: ConnectDeviceDto[];
 }
 
 export function createDemoWorkspace(): DemoWorkspace {
@@ -522,7 +922,22 @@ export function createDemoWorkspace(): DemoWorkspace {
     },
   ];
 
-  return { agents, threads, messagesByThread, delegationsByThread, attention };
+  return {
+    providers: createDemoProviderCapabilities(),
+    agents,
+    threads,
+    messagesByThread,
+    delegationsByThread,
+    attention,
+    missions: createDemoMissions(),
+    playbooks: createDemoPlaybooks(),
+    quotaLimits: createDemoQuotaLimits(),
+    quotaCosts: createDemoQuotaCosts(),
+    knowledgeDirectives: createDemoKnowledgeDirectives(),
+    forgePrs: createDemoForgePrs(),
+    sandboxCapabilities: createDemoSandboxCapabilities(),
+    connectDevices: createDemoConnectDevices(),
+  };
 }
 
 export function createOfflineAgent(name: string, role: string, config: SuiDropletConfig, prompt: string): Agent {

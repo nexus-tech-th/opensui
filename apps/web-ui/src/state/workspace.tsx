@@ -8,37 +8,73 @@ import {
   useRef,
   type ReactNode,
 } from 'react';
-import { api } from '../lib/api';
-import { createDemoWorkspace, createOfflineAgent } from '../lib/demo-data';
+import { api, websocketUrl } from '../lib/api';
+import {
+  createDemoContextPack,
+  createDemoForgePrGuide,
+  createDemoKnowledgeScanResult,
+  createDemoPairingSession,
+  createDemoRouteDecision,
+  createOfflineAgent,
+  createOfflineMission,
+  createOfflinePlaybook,
+} from '../lib/demo-data';
 import { isoNow, uid } from '../lib/utils';
 import type {
   Agent,
   AgentStatus,
   AttentionItem,
+  ConnectDeviceDto,
+  ConnectPairingSessionDto,
+  ConnectPairRequest,
+  ContextPackRequest,
+  ContextPackResultDto,
   CreateAgentRequest,
+  CreateMissionRequest,
+  CreatePlaybookRequest,
   DelegatedTask,
+  ForgePrGuideDto,
+  KnowledgeScanResultDto,
+  MissionStatus,
+  MissionSummaryDto,
+  PlaybookSummaryDto,
   ProviderCapability,
   QueueMode,
+  RouterDecisionDto,
+  RouterRouteRequest,
   SuiDropletConfig,
   Thread,
   ThreadMessage,
   WsServerEvent,
 } from '../types/protocol';
+import { loadWorkspaceSnapshotWithFallback, type WorkspaceSnapshot } from './workspace-data';
 
-export type ViewKey = 'home' | 'attention' | 'missions' | 'playbooks' | 'quota' | 'settings';
+export type ViewKey = 'home' | 'attention' | 'missions' | 'playbooks' | 'quota' | 'connect' | 'settings';
 export type ThemeKey = 'day' | 'onsen' | 'clean';
 export type BackdropKey = 'caustics' | 'onsen' | 'clean';
 export type ConnectionMode = 'connecting' | 'live' | 'demo';
 
-interface WorkspaceState {
+export interface WorkspaceState {
   connectionMode: ConnectionMode;
   connectionNote: string | null;
+  refreshing: boolean;
+  lastRefreshAt: string | null;
   providers: ProviderCapability[];
   agents: Agent[];
   threads: Thread[];
   messagesByThread: Record<string, ThreadMessage[]>;
   delegationsByThread: Record<string, DelegatedTask[]>;
   attention: AttentionItem[];
+  missions: MissionSummaryDto[];
+  playbooks: PlaybookSummaryDto[];
+  quotaLimits: WorkspaceSnapshot['quotaLimits'];
+  quotaCosts: WorkspaceSnapshot['quotaCosts'];
+  knowledgeDirectives: WorkspaceSnapshot['knowledgeDirectives'];
+  forgePrs: WorkspaceSnapshot['forgePrs'];
+  prGuidesById: Record<string, ForgePrGuideDto>;
+  sandboxCapabilities: WorkspaceSnapshot['sandboxCapabilities'];
+  connectDevices: ConnectDeviceDto[];
+  activePairing: ConnectPairingSessionDto | null;
   selectedAgentId: string | null;
   selectedThreadId: string | null;
   activeView: ViewKey;
@@ -52,7 +88,8 @@ interface WorkspaceState {
 }
 
 type Action =
-  | { type: 'hydrate'; mode: Exclude<ConnectionMode, 'connecting'>; agents: Agent[]; threads: Thread[]; messagesByThread: Record<string, ThreadMessage[]>; delegationsByThread: Record<string, DelegatedTask[]>; attention: AttentionItem[]; providers: ProviderCapability[]; note?: string | null }
+  | { type: 'hydrate'; mode: Exclude<ConnectionMode, 'connecting'>; snapshot: WorkspaceSnapshot; note?: string | null }
+  | { type: 'set-refreshing'; refreshing: boolean }
   | { type: 'set-view'; view: ViewKey }
   | { type: 'select-agent'; agentId: string }
   | { type: 'select-thread'; threadId: string }
@@ -75,6 +112,15 @@ type Action =
   | { type: 'update-agent-status'; agentId: string; status: AgentStatus }
   | { type: 'update-droplet-config'; agentId: string; config: SuiDropletConfig }
   | { type: 'update-thread-context'; threadId: string; used: number; limit: number }
+  | { type: 'upsert-mission'; mission: MissionSummaryDto }
+  | { type: 'update-mission-status'; missionId: string; status: MissionStatus }
+  | { type: 'upsert-playbook'; playbook: PlaybookSummaryDto }
+  | { type: 'set-active-pairing'; pairing: ConnectPairingSessionDto | null }
+  | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
+  | { type: 'mark-device-revoked'; deviceId: string }
+  | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
+  | { type: 'update-pr-status'; prId: string; status: string }
+  | { type: 'set-knowledge-directives'; directives: WorkspaceSnapshot['knowledgeDirectives'] }
   | { type: 'ws-event'; event: WsServerEvent };
 
 function pickRootThread(threads: Thread[], agentId: string | null): string | null {
@@ -84,45 +130,82 @@ function pickRootThread(threads: Thread[], agentId: string | null): string | nul
     null;
 }
 
-const initialState: WorkspaceState = {
-  connectionMode: 'connecting',
-  connectionNote: 'Looking for the OpenSUI daemon…',
-  providers: [],
-  agents: [],
-  threads: [],
-  messagesByThread: {},
-  delegationsByThread: {},
-  attention: [],
-  selectedAgentId: null,
-  selectedThreadId: null,
-  activeView: 'home',
-  theme: 'day',
-  backdrop: 'caustics',
-  sidebarOpen: false,
-  studioOpen: false,
-  studioAgentId: null,
-  sending: false,
-  notice: null,
-};
+function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
+  return items.some((existing) => existing.id === item.id)
+    ? items.map((existing) => (existing.id === item.id ? item : existing))
+    : [...items, item];
+}
 
-function reducer(state: WorkspaceState, action: Action): WorkspaceState {
+export function createInitialWorkspaceState(): WorkspaceState {
+  return {
+    connectionMode: 'connecting',
+    connectionNote: 'Looking for the OpenSUI daemon…',
+    refreshing: false,
+    lastRefreshAt: null,
+    providers: [],
+    agents: [],
+    threads: [],
+    messagesByThread: {},
+    delegationsByThread: {},
+    attention: [],
+    missions: [],
+    playbooks: [],
+    quotaLimits: null,
+    quotaCosts: null,
+    knowledgeDirectives: [],
+    forgePrs: [],
+    prGuidesById: {},
+    sandboxCapabilities: null,
+    connectDevices: [],
+    activePairing: null,
+    selectedAgentId: null,
+    selectedThreadId: null,
+    activeView: 'home',
+    theme: 'day',
+    backdrop: 'caustics',
+    sidebarOpen: false,
+    studioOpen: false,
+    studioAgentId: null,
+    sending: false,
+    notice: null,
+  };
+}
+
+export function workspaceReducer(state: WorkspaceState, action: Action): WorkspaceState {
   switch (action.type) {
     case 'hydrate': {
-      const firstAgent = action.agents.find((agent) => !agent.hidden_at)?.id ?? action.agents[0]?.id ?? null;
+      const firstAgent = action.snapshot.agents.find((agent) => !agent.hidden_at)?.id ?? action.snapshot.agents[0]?.id ?? null;
+      const selectedAgentId = action.snapshot.agents.some((agent) => agent.id === state.selectedAgentId) ? state.selectedAgentId : firstAgent;
+      const selectedThreadId =
+        state.selectedThreadId && action.snapshot.threads.some((thread) => thread.id === state.selectedThreadId && thread.agent_id === selectedAgentId)
+          ? state.selectedThreadId
+          : pickRootThread(action.snapshot.threads, selectedAgentId);
       return {
         ...state,
         connectionMode: action.mode,
         connectionNote: action.note ?? (action.mode === 'live' ? 'Connected to opensui-server' : 'Demo workspace — daemon offline'),
-        providers: action.providers,
-        agents: action.agents,
-        threads: action.threads,
-        messagesByThread: action.messagesByThread,
-        delegationsByThread: action.delegationsByThread,
-        attention: action.attention,
-        selectedAgentId: firstAgent,
-        selectedThreadId: pickRootThread(action.threads, firstAgent),
+        refreshing: false,
+        lastRefreshAt: isoNow(),
+        providers: action.snapshot.providers,
+        agents: action.snapshot.agents,
+        threads: action.snapshot.threads,
+        messagesByThread: action.snapshot.messagesByThread,
+        delegationsByThread: action.snapshot.delegationsByThread,
+        attention: action.snapshot.attention,
+        missions: action.snapshot.missions,
+        playbooks: action.snapshot.playbooks,
+        quotaLimits: action.snapshot.quotaLimits,
+        quotaCosts: action.snapshot.quotaCosts,
+        knowledgeDirectives: action.snapshot.knowledgeDirectives,
+        forgePrs: action.snapshot.forgePrs,
+        sandboxCapabilities: action.snapshot.sandboxCapabilities,
+        connectDevices: action.snapshot.connectDevices,
+        selectedAgentId,
+        selectedThreadId,
       };
     }
+    case 'set-refreshing':
+      return { ...state, refreshing: action.refreshing };
     case 'set-view':
       return { ...state, activeView: action.view, sidebarOpen: false };
     case 'select-agent': {
@@ -153,21 +236,14 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       return { ...state, sending: action.sending };
     case 'notice':
       return { ...state, notice: action.notice };
-    case 'upsert-agent': {
-      const exists = state.agents.some((agent) => agent.id === action.agent.id);
+    case 'upsert-agent':
       return {
         ...state,
-        agents: exists ? state.agents.map((agent) => (agent.id === action.agent.id ? action.agent : agent)) : [...state.agents, action.agent],
+        agents: upsertById(state.agents, action.agent),
         selectedAgentId: state.selectedAgentId ?? action.agent.id,
       };
-    }
-    case 'upsert-thread': {
-      const exists = state.threads.some((thread) => thread.id === action.thread.id);
-      return {
-        ...state,
-        threads: exists ? state.threads.map((thread) => (thread.id === action.thread.id ? action.thread : thread)) : [...state.threads, action.thread],
-      };
-    }
+    case 'upsert-thread':
+      return { ...state, threads: upsertById(state.threads, action.thread) };
     case 'upsert-message': {
       const existing = state.messagesByThread[action.message.thread_id] ?? [];
       const found = existing.some((message) => message.id === action.message.id);
@@ -206,13 +282,8 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
     }
     case 'set-attention':
       return { ...state, attention: action.attention };
-    case 'upsert-attention': {
-      const exists = state.attention.some((item) => item.id === action.item.id);
-      return {
-        ...state,
-        attention: exists ? state.attention.map((item) => (item.id === action.item.id ? action.item : item)) : [...state.attention, action.item],
-      };
-    }
+    case 'upsert-attention':
+      return { ...state, attention: upsertById(state.attention, action.item) };
     case 'remove-attention':
       return { ...state, attention: state.attention.filter((item) => item.id !== action.attentionId) };
     case 'update-agent-status':
@@ -236,6 +307,42 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
             : thread,
         ),
       };
+    case 'upsert-mission':
+      return { ...state, missions: upsertById(state.missions, action.mission) };
+    case 'update-mission-status':
+      return {
+        ...state,
+        missions: state.missions.map((mission) =>
+          mission.id === action.missionId ? { ...mission, status: action.status, updated_at: isoNow() } : mission,
+        ),
+      };
+    case 'upsert-playbook':
+      return { ...state, playbooks: upsertById(state.playbooks, action.playbook) };
+    case 'set-active-pairing':
+      return { ...state, activePairing: action.pairing };
+    case 'upsert-connect-device':
+      return {
+        ...state,
+        connectDevices: state.connectDevices.some((device) => device.device_id === action.device.device_id)
+          ? state.connectDevices.map((device) => (device.device_id === action.device.device_id ? action.device : device))
+          : [...state.connectDevices, action.device],
+      };
+    case 'mark-device-revoked':
+      return {
+        ...state,
+        connectDevices: state.connectDevices.map((device) =>
+          device.device_id === action.deviceId ? { ...device, revoked: true } : device,
+        ),
+      };
+    case 'set-pr-guide':
+      return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
+    case 'update-pr-status':
+      return {
+        ...state,
+        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId ? { ...pr, status: action.status } : pr)),
+      };
+    case 'set-knowledge-directives':
+      return { ...state, knowledgeDirectives: action.directives };
     case 'ws-event':
       return reduceWsEvent(state, action.event);
     default:
@@ -246,7 +353,7 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
 function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceState {
   switch (event.type) {
     case 'agent_status_changed':
-      return reducer(state, { type: 'update-agent-status', agentId: event.agent_id, status: event.status });
+      return workspaceReducer(state, { type: 'update-agent-status', agentId: event.agent_id, status: event.status });
     case 'thread_state_changed':
       return {
         ...state,
@@ -263,15 +370,15 @@ function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceSt
         ),
       };
     case 'token_delta':
-      return reducer(state, { type: 'append-token-delta', threadId: event.thread_id, messageId: event.message_id, delta: event.delta });
+      return workspaceReducer(state, { type: 'append-token-delta', threadId: event.thread_id, messageId: event.message_id, delta: event.delta });
     case 'message_appended':
-      return reducer(state, { type: 'upsert-message', message: event.message });
+      return workspaceReducer(state, { type: 'upsert-message', message: event.message });
     case 'delegation_updated':
-      return reducer(state, { type: 'upsert-delegation', task: event.task });
+      return workspaceReducer(state, { type: 'upsert-delegation', task: event.task });
     case 'attention_raised':
-      return reducer(state, { type: 'upsert-attention', item: event.item });
+      return workspaceReducer(state, { type: 'upsert-attention', item: event.item });
     case 'attention_resolved':
-      return reducer(state, { type: 'remove-attention', attentionId: event.attention_id });
+      return workspaceReducer(state, { type: 'remove-attention', attentionId: event.attention_id });
     case 'checkpoint_recorded':
       return state;
     default:
@@ -298,6 +405,7 @@ interface WorkspaceContextValue {
   setSidebarOpen: (open: boolean) => void;
   openStudio: (agentId?: string | null) => void;
   closeStudio: () => void;
+  refreshWorkspace: () => Promise<void>;
   sendMessage: (content: string, mode: QueueMode) => Promise<void>;
   createSideThread: (title?: string) => Promise<Thread | null>;
   compactThread: () => Promise<void>;
@@ -307,6 +415,17 @@ interface WorkspaceContextValue {
   resolveAttention: (item: AttentionItem, choice: string, secretValue?: string) => Promise<void>;
   controlDelegation: (task: DelegatedTask, action: 'cancel' | 'steer', note?: string) => void;
   delegateReviewer: () => Promise<void>;
+  createMission: (input: CreateMissionRequest) => Promise<MissionSummaryDto | null>;
+  pauseMission: (missionId: string) => Promise<void>;
+  resumeMission: (missionId: string) => Promise<void>;
+  createPlaybook: (input: CreatePlaybookRequest) => Promise<PlaybookSummaryDto | null>;
+  pairDevice: (input?: ConnectPairRequest) => Promise<ConnectPairingSessionDto | null>;
+  revokeDevice: (deviceId: string) => Promise<void>;
+  loadPrGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
+  reviewPullRequest: (prId: string, decision: 'approve' | 'request_changes') => Promise<void>;
+  previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
+  scanKnowledge: (repoPath: string) => Promise<KnowledgeScanResultDto | null>;
+  createContextPack: (input: ContextPackRequest) => Promise<ContextPackResultDto | null>;
   dismissNotice: () => void;
 }
 
@@ -358,68 +477,52 @@ function demoMessage(threadId: string, seq: number, role: ThreadMessage['role'],
   };
 }
 
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
+function prMatchesAttention(prTitle: string, item: AttentionItem): boolean {
+  if (item.kind !== 'DIFF_APPROVAL' || item.resolved_at) return false;
+  const haystack = `${item.title} ${item.summary}`.toLowerCase();
+  return prTitle
+    .toLowerCase()
+    .split(/[^a-z0-9.]+/)
+    .filter((token) => token.length >= 5)
+    .some((token) => haystack.includes(token));
+}
+
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, initialState);
+  const [state, dispatch] = useReducer(workspaceReducer, undefined, createInitialWorkspaceState);
   const stateRef = useRef(state);
+  const mountedRef = useRef(true);
   stateRef.current = state;
 
   useEffect(() => {
-    let cancelled = false;
-    async function hydrate() {
-      try {
-        const [agents, threads, attention, providers] = await Promise.all([
-          api.listAgents(),
-          api.listThreads(),
-          api.listAttention(),
-          api.listProviders().catch(() => [] as ProviderCapability[]),
-        ]);
-        const messagePairs = await Promise.all(
-          threads.map(async (thread) => [thread.id, await api.listMessages(thread.id).catch(() => [])] as const),
-        );
-        const delegationPairs = await Promise.all(
-          threads.map(async (thread) => [thread.id, await api.listDelegations(thread.id).catch(() => [])] as const),
-        );
-        if (cancelled) return;
-        dispatch({
-          type: 'hydrate',
-          mode: 'live',
-          agents,
-          threads,
-          messagesByThread: Object.fromEntries(messagePairs),
-          delegationsByThread: Object.fromEntries(delegationPairs),
-          attention,
-          providers,
-        });
-      } catch {
-        if (cancelled) return;
-        const demo = createDemoWorkspace();
-        dispatch({
-          type: 'hydrate',
-          mode: 'demo',
-          agents: demo.agents,
-          threads: demo.threads,
-          messagesByThread: demo.messagesByThread,
-          delegationsByThread: demo.delegationsByThread,
-          attention: demo.attention,
-          providers: [],
-          note: 'Daemon offline — interactive demo workspace seeded locally',
-        });
-      }
-    }
-    void hydrate();
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
     };
   }, []);
 
+  const hydrateWorkspace = useCallback(async () => {
+    dispatch({ type: 'set-refreshing', refreshing: true });
+    const result = await loadWorkspaceSnapshotWithFallback(api);
+    if (!mountedRef.current) return;
+    dispatch({ type: 'hydrate', mode: result.mode, snapshot: result.snapshot, note: result.note });
+  }, []);
+
   useEffect(() => {
+    void hydrateWorkspace();
+  }, [hydrateWorkspace]);
+
+  useEffect(() => {
+    if (state.connectionMode !== 'live') return;
     let closed = false;
     let socket: WebSocket | null = null;
     let retry: number | undefined;
     const connect = () => {
       if (closed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      socket = new WebSocket(websocketUrl());
       socket.onmessage = (message) => {
         try {
           const event = JSON.parse(message.data as string) as WsServerEvent;
@@ -437,7 +540,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (retry) window.clearTimeout(retry);
       socket?.close();
     };
-  }, []);
+  }, [state.connectionMode]);
 
   const setActiveView = useCallback((view: ViewKey) => dispatch({ type: 'set-view', view }), []);
   const selectAgent = useCallback((agentId: string) => dispatch({ type: 'select-agent', agentId }), []);
@@ -448,6 +551,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const openStudio = useCallback((agentId?: string | null) => dispatch({ type: 'open-studio', agentId }), []);
   const closeStudio = useCallback(() => dispatch({ type: 'close-studio' }), []);
   const dismissNotice = useCallback(() => dispatch({ type: 'notice', notice: null }), []);
+  const refreshWorkspace = useCallback(async () => hydrateWorkspace(), [hydrateWorkspace]);
 
   const createThreadForAgent = useCallback(async (agent: Agent, title: string, parentThreadId: string | null): Promise<Thread> => {
     if (stateRef.current.connectionMode === 'live') {
@@ -512,7 +616,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           }, 650);
         }
       } catch (error) {
-        dispatch({ type: 'notice', notice: error instanceof Error ? error.message : 'Unable to send message' });
+        dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to send message') });
       } finally {
         dispatch({ type: 'set-sending', sending: false });
       }
@@ -531,7 +635,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         refreshed?.forEach((item) => dispatch({ type: 'upsert-thread', thread: item }));
         dispatch({ type: 'notice', notice: 'Portable handoff compacted. Full human-visible history remains intact.' });
       } catch (error) {
-        dispatch({ type: 'notice', notice: error instanceof Error ? error.message : 'Compaction failed' });
+        dispatch({ type: 'notice', notice: errorMessage(error, 'Compaction failed') });
       }
       return;
     }
@@ -582,7 +686,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'close-studio' });
       dispatch({ type: 'notice', notice: `${input.name} splashed into the workspace!` });
     } catch (error) {
-      dispatch({ type: 'notice', notice: error instanceof Error ? error.message : 'Unable to summon droplet' });
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to summon droplet') });
     }
   }, [createThreadForAgent]);
 
@@ -655,7 +759,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         dispatch({ type: 'upsert-delegation', task });
         return;
       } catch (error) {
-        dispatch({ type: 'notice', notice: error instanceof Error ? error.message : 'Delegation failed' });
+        dispatch({ type: 'notice', notice: errorMessage(error, 'Delegation failed') });
         return;
       }
     }
@@ -677,6 +781,151 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'update-agent-status', agentId: thread.agent_id, status: 'WAITING_FOR_CHILDREN' });
   }, []);
 
+  const createMission = useCallback(async (input: CreateMissionRequest): Promise<MissionSummaryDto | null> => {
+    try {
+      const mission = stateRef.current.connectionMode === 'live' ? await api.createMission(input) : createOfflineMission(input);
+      dispatch({ type: 'upsert-mission', mission });
+      dispatch({ type: 'notice', notice: `Mission “${mission.title}” created.` });
+      return mission;
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to create mission') });
+      return null;
+    }
+  }, []);
+
+  const pauseMission = useCallback(async (missionId: string) => {
+    try {
+      if (stateRef.current.connectionMode === 'live') {
+        const mission = await api.pauseMission(missionId);
+        dispatch({ type: 'upsert-mission', mission });
+      } else {
+        dispatch({ type: 'update-mission-status', missionId, status: 'PAUSED' });
+      }
+      dispatch({ type: 'notice', notice: 'Mission paused gently — workers will stop at the next safe checkpoint.' });
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to pause mission') });
+    }
+  }, []);
+
+  const resumeMission = useCallback(async (missionId: string) => {
+    try {
+      if (stateRef.current.connectionMode === 'live') {
+        const mission = await api.resumeMission(missionId);
+        dispatch({ type: 'upsert-mission', mission });
+      } else {
+        dispatch({ type: 'update-mission-status', missionId, status: 'EXECUTING' });
+      }
+      dispatch({ type: 'notice', notice: 'Mission resumed with quota-aware scheduling.' });
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to resume mission') });
+    }
+  }, []);
+
+  const createPlaybook = useCallback(async (input: CreatePlaybookRequest): Promise<PlaybookSummaryDto | null> => {
+    try {
+      const playbook = stateRef.current.connectionMode === 'live' ? await api.createPlaybook(input) : createOfflinePlaybook(input);
+      dispatch({ type: 'upsert-playbook', playbook });
+      dispatch({ type: 'notice', notice: `Playbook “${playbook.title}” saved.` });
+      return playbook;
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to create playbook') });
+      return null;
+    }
+  }, []);
+
+  const pairDevice = useCallback(async (input: ConnectPairRequest = {}): Promise<ConnectPairingSessionDto | null> => {
+    try {
+      const pairing =
+        stateRef.current.connectionMode === 'live'
+          ? await api.pairConnectDevice(input)
+          : createDemoPairingSession(input.device_name ?? 'Companion device');
+      dispatch({ type: 'set-active-pairing', pairing });
+      dispatch({ type: 'notice', notice: 'Pairing session ready — verify the SAS fingerprint on both screens.' });
+      return pairing;
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to create pairing session') });
+      return null;
+    }
+  }, []);
+
+  const revokeDevice = useCallback(async (deviceId: string) => {
+    try {
+      if (stateRef.current.connectionMode === 'live') {
+        await api.revokeConnectDevice(deviceId);
+      }
+      dispatch({ type: 'mark-device-revoked', deviceId });
+      dispatch({ type: 'notice', notice: 'Device revoked instantly. Existing tokens are no longer trusted.' });
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to revoke device') });
+    }
+  }, []);
+
+  const loadPrGuide = useCallback(async (prId: string): Promise<ForgePrGuideDto | null> => {
+    const cached = stateRef.current.prGuidesById[prId];
+    if (cached) return cached;
+    try {
+      const guide = stateRef.current.connectionMode === 'live' ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
+      dispatch({ type: 'set-pr-guide', guide });
+      return guide;
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to load review guide') });
+      return null;
+    }
+  }, []);
+
+  const reviewPullRequest = useCallback(
+    async (prId: string, decision: 'approve' | 'request_changes') => {
+      const current = stateRef.current;
+      const pr = current.forgePrs.find((item) => item.id === prId);
+      if (!pr) return;
+      const choice = decision === 'approve' ? 'Approve & Open PR' : 'Request Changes';
+      const attention = current.attention.find((item) => prMatchesAttention(pr.title, item));
+      if (attention) {
+        await resolveAttention(attention, choice);
+      } else {
+        dispatch({ type: 'update-pr-status', prId, status: decision === 'approve' ? 'approved' : 'changes_requested' });
+        dispatch({
+          type: 'notice',
+          notice:
+            decision === 'approve'
+              ? 'PR approval recorded in the review tray. The Wave 2 contract exposes guides but not a forge mutation endpoint yet.'
+              : 'Change request recorded in the review tray. The Wave 2 contract exposes guides but not a forge mutation endpoint yet.',
+        });
+      }
+    },
+    [resolveAttention],
+  );
+
+  const previewRoute = useCallback(async (input: RouterRouteRequest): Promise<RouterDecisionDto | null> => {
+    try {
+      return stateRef.current.connectionMode === 'live' ? await api.routeTask(input) : createDemoRouteDecision(input);
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to preview smart route') });
+      return null;
+    }
+  }, []);
+
+  const scanKnowledge = useCallback(async (repoPath: string): Promise<KnowledgeScanResultDto | null> => {
+    try {
+      const result =
+        stateRef.current.connectionMode === 'live' ? await api.scanKnowledge({ repo_path: repoPath }) : createDemoKnowledgeScanResult(repoPath);
+      dispatch({ type: 'notice', notice: `Knowledge scan complete: ${result.directives} directives, ${result.conflicts} conflicts.` });
+      return result;
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to scan knowledge directives') });
+      return null;
+    }
+  }, []);
+
+  const createContextPack = useCallback(async (input: ContextPackRequest): Promise<ContextPackResultDto | null> => {
+    try {
+      return stateRef.current.connectionMode === 'live' ? await api.createContextPack(input) : createDemoContextPack(input);
+    } catch (error) {
+      dispatch({ type: 'notice', notice: errorMessage(error, 'Unable to build context pack') });
+      return null;
+    }
+  }, []);
+
   const value = useMemo<WorkspaceContextValue>(
     () => ({
       state,
@@ -688,6 +937,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSidebarOpen,
       openStudio,
       closeStudio,
+      refreshWorkspace,
       sendMessage,
       createSideThread,
       compactThread,
@@ -697,6 +947,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       resolveAttention,
       controlDelegation,
       delegateReviewer,
+      createMission,
+      pauseMission,
+      resumeMission,
+      createPlaybook,
+      pairDevice,
+      revokeDevice,
+      loadPrGuide,
+      reviewPullRequest,
+      previewRoute,
+      scanKnowledge,
+      createContextPack,
       dismissNotice,
     }),
     [
@@ -709,6 +970,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSidebarOpen,
       openStudio,
       closeStudio,
+      refreshWorkspace,
       sendMessage,
       createSideThread,
       compactThread,
@@ -718,6 +980,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       resolveAttention,
       controlDelegation,
       delegateReviewer,
+      createMission,
+      pauseMission,
+      resumeMission,
+      createPlaybook,
+      pairDevice,
+      revokeDevice,
+      loadPrGuide,
+      reviewPullRequest,
+      previewRoute,
+      scanKnowledge,
+      createContextPack,
       dismissNotice,
     ],
   );

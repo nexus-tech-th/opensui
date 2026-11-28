@@ -3,15 +3,16 @@ import { Check, Palette, Plus, RotateCcw, Save, Sparkles, Wand2, X } from 'lucid
 import { defaultDroplet } from '../../lib/demo-data';
 import { cx, statusLabel } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
-import type {
-  AgentStatus,
-  DropletEyewear,
-  DropletHeadgear,
-  DropletMaterial,
-  DropletParticles,
-  DropletShape,
-  RestingExpression,
-  SuiDropletConfig,
+import {
+  AGENT_STATUSES,
+  RESTING_EXPRESSIONS,
+  type AgentStatus,
+  type DropletEyewear,
+  type DropletHeadgear,
+  type DropletMaterial,
+  type DropletParticles,
+  type DropletShape,
+  type SuiDropletConfig,
 } from '../../types/protocol';
 import { DropletView } from '../../components/sui-droplet-3d';
 
@@ -30,27 +31,11 @@ const materials: Array<{ key: DropletMaterial; label: string; hint: string }> = 
   { key: 'cyber_mercury', label: 'Cyber Mercury', hint: 'chrome neon reflective' },
 ];
 
-const expressions: RestingExpression[] = ['cheerful', 'attentive', 'curious', 'proud', 'calm_zen', 'excited', 'shy', 'cool'];
+const expressions = RESTING_EXPRESSIONS;
 const headgear: DropletHeadgear[] = ['none', 'lotus_leaf', 'dev_headphones', 'builder_helmet', 'ice_crown', 'bot_antenna'];
 const eyewear: DropletEyewear[] = ['none', 'nerd_glasses', 'pixel_shades', 'cyber_visor'];
 const particles: DropletParticles[] = ['none', 'bubbles', 'sparkles', 'orbit_drops'];
-const statuses: AgentStatus[] = [
-  'IDLE',
-  'ROUTINE_CHECKING',
-  'PLANNING',
-  'CODING',
-  'WAITING_FOR_CHILDREN',
-  'VERIFYING',
-  'SELF_HEALING',
-  'COMPACTING',
-  'HUMAN_TAKEOVER',
-  'FAILOVER_SWITCHING',
-  'RATE_LIMIT_WAITING',
-  'WAITING_TEAMMATE',
-  'NEEDS_REVIEW',
-  'NEEDS_YOU',
-  'PAUSED',
-];
+const statuses = AGENT_STATUSES;
 
 function label(value: string): string {
   return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
