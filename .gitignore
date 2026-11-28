@@ -18,7 +18,7 @@ dist/
 build/
 .vite/
 apps/web-ui/src/generated/ts-rs/
-crates/opensui-protocol/bindings/
+crates/*/bindings/
 
 # Secrets & Environment
 .env
