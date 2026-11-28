@@ -93,12 +93,7 @@ fn analyze_command(
         let force = args.iter().any(|a| {
             a.starts_with('-') && (a.chars().skip(1).any(|c| c == 'f') || *a == "--force")
         });
-        let catastrophic_path = args.iter().any(|a| {
-            matches!(*a, "/" | "/*" | "~" | "~/" | "$home" | "${home}")
-                || a.starts_with("~/")
-                || a.starts_with("$HOME")
-                || a.starts_with("${HOME}")
-        });
+        let catastrophic_path = args.iter().any(|arg| is_catastrophic_target(arg));
         if recursive && force && catastrophic_path {
             set_risk(
                 &mut level,
@@ -128,9 +123,7 @@ fn analyze_command(
                     && !arg.starts_with("--")
                     && arg.chars().skip(1).any(|flag| matches!(flag, 'r' | 'f')))
         });
-        let catastrophic_target = args.iter().any(|arg| {
-            matches!(*arg, "/" | "/*" | "~" | "~/" | "$home" | "${home}") || arg.starts_with("~/")
-        });
+        let catastrophic_target = args.iter().any(|arg| is_catastrophic_target(arg));
         if deletion_flags || catastrophic_target {
             set_risk(
                 &mut level,
@@ -144,6 +137,38 @@ fn analyze_command(
                 RiskLevel::RequireApproval,
                 &mut reasons,
                 "dynamic command construction in command position",
+            );
+        }
+    }
+
+    // Unknown env options are ambiguous because they may or may not consume the
+    // following word. Never silently treat them as zero-width wrappers; scan the
+    // remainder fail-safely for a destructive rm shape.
+    for (index, word) in words.iter().enumerate() {
+        if !word.command_position || executable_name(&word.text) != "env" {
+            continue;
+        }
+        let parsed = parse_env_wrapper(&words, index);
+        if parsed.unknown_options.is_empty() {
+            continue;
+        }
+        let remainder: Vec<&ShellWord> = words[index + 1..]
+            .iter()
+            .take_while(|candidate| candidate.segment == word.segment)
+            .collect();
+        if destructive_deletion_shape_in_words(&remainder) {
+            set_risk(
+                &mut level,
+                RiskLevel::Deny,
+                &mut reasons,
+                "unknown env option may conceal destructive rm command",
+            );
+        } else {
+            set_risk(
+                &mut level,
+                RiskLevel::RequireApproval,
+                &mut reasons,
+                "unknown env option makes command parsing uncertain",
             );
         }
     }
@@ -515,6 +540,144 @@ fn skip_wrapper_options(
     (index < words.len() && words[index].segment == segment).then_some(index)
 }
 
+struct EnvWrapperParse {
+    command_index: Option<usize>,
+    unknown_options: Vec<String>,
+    split_payloads: Vec<String>,
+}
+
+fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
+    let segment = words[env_index].segment;
+    let mut index = env_index + 1;
+    let mut unknown_options = Vec::new();
+    let mut split_payloads = Vec::new();
+
+    while index < words.len() && words[index].segment == segment {
+        let text = words[index].text.as_str();
+        if text == "--" {
+            index += 1;
+            break;
+        }
+        // A lone dash is established env syntax equivalent to -i, not a command.
+        if text == "-" {
+            index += 1;
+            continue;
+        }
+        if is_env_assignment(text) {
+            index += 1;
+            continue;
+        }
+        if !(text.starts_with('-') && text.len() > 1) {
+            break;
+        }
+
+        if matches!(text, "-s" | "--split-string") {
+            if let Some(payload) = words.get(index + 1) {
+                if payload.segment == segment && !payload.text.trim().is_empty() {
+                    split_payloads.push(payload.text.clone());
+                }
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(payload) = text.strip_prefix("--split-string=") {
+            if !payload.trim().is_empty() {
+                split_payloads.push(payload.to_string());
+            }
+            index += 1;
+            continue;
+        }
+        if text.starts_with("-s") && !text.starts_with("--") && text.len() > 2 {
+            let payload = &text[2..];
+            if !payload.trim().is_empty() {
+                split_payloads.push(payload.to_string());
+            }
+            index += 1;
+            continue;
+        }
+
+        if matches!(text, "-a" | "--argv0" | "-c" | "--chdir" | "-u" | "--unset") {
+            index += 2;
+            continue;
+        }
+        if env_attached_value_option(text) {
+            index += 1;
+            continue;
+        }
+        if matches!(
+            text,
+            "--block-signal"
+                | "--ignore-signal"
+                | "--default-signal"
+                | "-i"
+                | "--ignore-environment"
+                | "-0"
+                | "--null"
+                | "-v"
+                | "--debug"
+                | "--list-signal-handling"
+        ) {
+            index += 1;
+            continue;
+        }
+
+        unknown_options.push(text.to_string());
+        index += 1;
+    }
+
+    let command_index =
+        if unknown_options.is_empty() && index < words.len() && words[index].segment == segment {
+            Some(index)
+        } else {
+            None
+        };
+    EnvWrapperParse {
+        command_index,
+        unknown_options,
+        split_payloads,
+    }
+}
+
+fn env_attached_value_option(text: &str) -> bool {
+    const LONG_PREFIXES: &[&str] = &[
+        "--argv0=",
+        "--chdir=",
+        "--unset=",
+        "--block-signal=",
+        "--ignore-signal=",
+        "--default-signal=",
+    ];
+    if LONG_PREFIXES.iter().any(|prefix| text.starts_with(prefix)) {
+        return true;
+    }
+    !text.starts_with("--")
+        && text.len() > 2
+        && (text.starts_with("-a") || text.starts_with("-c") || text.starts_with("-u"))
+}
+
+fn is_catastrophic_target(arg: &str) -> bool {
+    matches!(arg, "/" | "/*" | "~" | "~/" | "$home" | "${home}")
+        || arg.starts_with("~/")
+        || arg.starts_with("$home")
+        || arg.starts_with("${home}")
+}
+
+fn destructive_deletion_shape_in_words(words: &[&ShellWord]) -> bool {
+    let deletion_flags = words.iter().any(|word| {
+        word.text == "--recursive"
+            || word.text == "--force"
+            || (word.text.starts_with('-')
+                && !word.text.starts_with("--")
+                && word
+                    .text
+                    .chars()
+                    .skip(1)
+                    .any(|flag| matches!(flag, 'r' | 'f')))
+    });
+    let catastrophic_target = words.iter().any(|word| is_catastrophic_target(&word.text));
+    deletion_flags && catastrophic_target
+}
+
 fn wrapped_command_index(words: &[ShellWord], index: usize) -> Option<usize> {
     let segment = words[index].segment;
     match executable_name(&words[index].text) {
@@ -543,23 +706,7 @@ fn wrapped_command_index(words: &[ShellWord], index: usize) -> Option<usize> {
             ],
             true,
         ),
-        "env" => skip_wrapper_options(
-            words,
-            index + 1,
-            segment,
-            &[
-                "-c",
-                "-s",
-                "-u",
-                "-C",
-                "-S",
-                "-U",
-                "--chdir",
-                "--unset",
-                "--split-string",
-            ],
-            true,
-        ),
+        "env" => parse_env_wrapper(words, index).command_index,
         "command" | "builtin" | "exec" | "nohup" => {
             let next = index + 1;
             (next < words.len() && words[next].segment == segment).then_some(next)
@@ -653,21 +800,8 @@ fn nested_shell_payloads(words: &[ShellWord]) -> Vec<(&'static str, String)> {
             }
         }
         if executable == "env" {
-            for offset in 1..=4 {
-                let Some(flag) = words.get(index + offset) else {
-                    break;
-                };
-                if flag.segment != word.segment {
-                    break;
-                }
-                if matches!(flag.text.as_str(), "-s" | "--split-string") {
-                    if let Some(payload) = words.get(index + offset + 1) {
-                        if payload.segment == word.segment && !payload.text.trim().is_empty() {
-                            payloads.push(("env split-string payload", payload.text.clone()));
-                        }
-                    }
-                    break;
-                }
+            for payload in parse_env_wrapper(words, index).split_payloads {
+                payloads.push(("env split-string payload", payload));
             }
         }
         if executable == "eval" {
@@ -961,7 +1095,35 @@ mod tests {
     #[test]
     fn env_uppercase_and_split_string_wrappers_cannot_hide_rm() {
         let reg = RedactionRegistry::new();
-        for cmd in ["env -C / rm -rf \"$HOME\"", "env -S 'rm -rf /'"] {
+        for cmd in [
+            "env -C / rm -rf \"$HOME\"",
+            "env -S 'rm -rf /'",
+            "env --split-string='rm -rf /'",
+            "env -s'rm -rf /'",
+            "env --argv0 ignored rm -rf /",
+            "env --argv0=ignored rm -rf /",
+            "env -a ignored rm -rf /",
+            "env --chdir=/ --unset=path rm -rf /",
+            "env --ignore-signal rm -rf /",
+            "env --block-signal=sigterm rm -rf /",
+            "env - rm -rf /",
+            "env --unknown-flag foo rm -rf /",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+        let unknown = CommandRiskClassifier::classify(
+            "env --unknown-flag foo echo hello",
+            SandboxTier::Tier1OsSandbox,
+            &reg,
+        );
+        assert_eq!(unknown.risk_level, RiskLevel::RequireApproval);
+    }
+
+    #[test]
+    fn concatenated_home_paths_are_catastrophic_rm_targets() {
+        let reg = RedactionRegistry::new();
+        for cmd in ["rm -rf \"$HOME\"/", "rm -rf ${HOME}/", "rm -rf \"$HOME\"/*"] {
             let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
             assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
         }

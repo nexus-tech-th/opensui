@@ -280,7 +280,8 @@ async fn pricing_global_migration_normalizes_blank_providers_and_deduplicates() 
     for (id, provider) in [
         ("null-old", None),
         ("empty-middle", Some("")),
-        ("spaces-newest", Some("   ")),
+        ("spaces-middle", Some("   ")),
+        ("ascii-whitespace-newest", Some("\t\n ")),
     ] {
         sqlx::query(
             "INSERT INTO usage_price_overrides (id, provider, model) VALUES (?, ?, 'model-x')",
@@ -301,7 +302,7 @@ async fn pricing_global_migration_normalizes_blank_providers_and_deduplicates() 
             .await
             .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, "spaces-newest");
+    assert_eq!(rows[0].0, "ascii-whitespace-newest");
     assert_eq!(rows[0].1, None);
 
     // The partial unique index now treats normalized global rows as one conflict target.

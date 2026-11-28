@@ -6,7 +6,7 @@
 UPDATE usage_price_overrides
 SET provider = NULL
 WHERE provider IS NOT NULL
-  AND TRIM(provider) = '';
+  AND TRIM(provider, ' ' || char(9) || char(10) || char(13)) = '';
 
 DELETE FROM usage_price_overrides
 WHERE provider IS NULL
