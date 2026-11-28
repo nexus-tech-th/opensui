@@ -1,4 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use url::{Host, Url};
 
@@ -98,6 +103,25 @@ impl DaemonEndpoint {
         url.set_fragment(None);
         url
     }
+
+    pub fn port_or_known_default(&self) -> Option<u16> {
+        self.0.port_or_known_default()
+    }
+
+    pub fn loopback_socket_addr(&self) -> Option<SocketAddr> {
+        if !self.is_loopback() {
+            return None;
+        }
+        let port = self.port_or_known_default()?;
+        match self.0.host()? {
+            Host::Ipv4(address) => Some(SocketAddr::new(address.into(), port)),
+            Host::Ipv6(address) => Some(SocketAddr::new(address.into(), port)),
+            Host::Domain(domain) if domain.eq_ignore_ascii_case("localhost") => {
+                Some(SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port))
+            }
+            Host::Domain(_) => None,
+        }
+    }
 }
 
 impl FromStr for DaemonEndpoint {
@@ -113,6 +137,72 @@ fn is_loopback_host(host: &Host<&str>) -> bool {
         Host::Ipv4(address) => address.is_loopback(),
         Host::Ipv6(address) => address.is_loopback(),
         Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonConnectionInfo {
+    pub base_url: String,
+    pub ws_url: String,
+    pub token: Option<String>,
+}
+
+impl DaemonConnectionInfo {
+    pub fn new(endpoint: &DaemonEndpoint, token: Option<String>) -> Self {
+        Self {
+            base_url: endpoint.origin(),
+            ws_url: endpoint.websocket_url().as_str().to_owned(),
+            token,
+        }
+    }
+}
+
+impl fmt::Debug for DaemonConnectionInfo {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DaemonConnectionInfo")
+            .field("base_url", &self.base_url)
+            .field("ws_url", &self.ws_url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+pub fn data_dir_from_env() -> PathBuf {
+    let data_dir = std::env::var("OPENSUI_DATA_DIR").ok();
+    let home = std::env::var("HOME").ok();
+    let userprofile = std::env::var("USERPROFILE").ok();
+    resolve_data_dir(data_dir.as_deref(), home.as_deref(), userprofile.as_deref())
+}
+
+pub fn resolve_data_dir(
+    data_dir: Option<&str>,
+    home: Option<&str>,
+    userprofile: Option<&str>,
+) -> PathBuf {
+    if let Some(data_dir) = present(data_dir) {
+        return PathBuf::from(data_dir);
+    }
+    let home = present(home).or_else(|| present(userprofile));
+    PathBuf::from(home.unwrap_or(".")).join(".opensui")
+}
+
+fn present(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+pub fn daemon_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon.token")
+}
+
+pub fn read_daemon_token(data_dir: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(daemon_token_path(data_dir)) {
+        Ok(contents) => {
+            let token = contents.trim();
+            Ok((!token.is_empty()).then(|| token.to_owned()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -273,6 +363,7 @@ pub struct DesktopConfig {
     pub daemon_endpoint: DaemonEndpoint,
     pub allow_remote_daemon: bool,
     pub autostart_daemon: bool,
+    pub data_dir: PathBuf,
     pub desk_pet: DeskPetState,
 }
 
@@ -289,6 +380,9 @@ impl DesktopConfig {
     {
         let mut config = Self::default();
         let mut endpoint_override = None;
+        let mut data_dir = None;
+        let mut home = None;
+        let mut userprofile = None;
         for (key, value) in vars {
             let key = key.as_ref();
             let value = value.as_ref();
@@ -300,9 +394,14 @@ impl DesktopConfig {
                 "OPENSUI_AUTOSTART_DAEMON" => {
                     config.autostart_daemon = parse_bool(value, key)?;
                 }
+                "OPENSUI_DATA_DIR" => data_dir = Some(value.to_owned()),
+                "HOME" => home = Some(value.to_owned()),
+                "USERPROFILE" => userprofile = Some(value.to_owned()),
                 _ => {}
             }
         }
+        config.data_dir =
+            resolve_data_dir(data_dir.as_deref(), home.as_deref(), userprofile.as_deref());
 
         if let Some(endpoint) = endpoint_override {
             config.daemon_endpoint = DaemonEndpoint::parse(&endpoint)
@@ -314,6 +413,11 @@ impl DesktopConfig {
             .map_err(DesktopConfigError::InvalidDaemonEndpointPolicy)?;
         Ok(config)
     }
+
+    pub fn daemon_connection(&self) -> io::Result<DaemonConnectionInfo> {
+        let token = read_daemon_token(&self.data_dir)?;
+        Ok(DaemonConnectionInfo::new(&self.daemon_endpoint, token))
+    }
 }
 
 impl Default for DesktopConfig {
@@ -324,6 +428,7 @@ impl Default for DesktopConfig {
             daemon_endpoint: endpoint,
             allow_remote_daemon: false,
             autostart_daemon: false,
+            data_dir: data_dir_from_env(),
             desk_pet: DeskPetState::default(),
         }
     }
@@ -484,5 +589,122 @@ mod tests {
         let error = DesktopConfig::from_env_iter([("OPENSUI_AUTOSTART_DAEMON", "sometimes")])
             .expect_err("invalid boolean must fail closed");
         assert!(matches!(error, DesktopConfigError::InvalidBoolean { .. }));
+    }
+
+    fn temp_data_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time is after Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "opensui-desktop-config-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("temporary data directory is created");
+        path
+    }
+
+    #[test]
+    fn loopback_endpoint_resolves_launch_socket_for_ipv4_ipv6_and_localhost() {
+        let ipv4 = DaemonEndpoint::parse("http://127.0.0.2:4310").expect("endpoint parses");
+        assert_eq!(
+            ipv4.loopback_socket_addr(),
+            Some("127.0.0.2:4310".parse().expect("socket address parses"))
+        );
+
+        let ipv6 = DaemonEndpoint::parse("http://[::1]:4310").expect("endpoint parses");
+        assert_eq!(
+            ipv6.loopback_socket_addr(),
+            Some("[::1]:4310".parse().expect("socket address parses"))
+        );
+
+        let localhost = DaemonEndpoint::parse("http://localhost:4310").expect("endpoint parses");
+        assert_eq!(
+            localhost.loopback_socket_addr(),
+            Some("127.0.0.1:4310".parse().expect("socket address parses"))
+        );
+
+        let remote =
+            DaemonEndpoint::parse("https://daemon.example.com:443").expect("endpoint parses");
+        assert_eq!(remote.loopback_socket_addr(), None);
+    }
+
+    #[test]
+    fn data_dir_resolution_prefers_explicit_env_then_home_fallbacks() {
+        assert_eq!(
+            resolve_data_dir(Some("/tmp/opensui-explicit"), Some("/home/alice"), None),
+            PathBuf::from("/tmp/opensui-explicit")
+        );
+        assert_eq!(
+            resolve_data_dir(None, Some("/home/alice"), None),
+            PathBuf::from("/home/alice/.opensui")
+        );
+        assert_eq!(
+            resolve_data_dir(None, None, Some("C:\\Users\\alice")),
+            PathBuf::from("C:\\Users\\alice").join(".opensui")
+        );
+        assert_eq!(
+            resolve_data_dir(Some("   "), None, None),
+            PathBuf::from(".").join(".opensui")
+        );
+    }
+
+    #[test]
+    fn environment_config_uses_opensui_data_dir_before_home() {
+        let config = DesktopConfig::from_env_iter([
+            ("OPENSUI_DATA_DIR", "/tmp/opensui-data-override"),
+            ("HOME", "/home/ignored"),
+        ])
+        .expect("environment config is valid");
+        assert_eq!(config.data_dir, PathBuf::from("/tmp/opensui-data-override"));
+    }
+
+    #[test]
+    fn missing_or_empty_daemon_token_is_not_an_error() {
+        let data_dir = temp_data_dir("missing-token");
+        assert_eq!(
+            read_daemon_token(&data_dir).expect("missing token is optional"),
+            None
+        );
+        fs::write(daemon_token_path(&data_dir), " \n\t").expect("empty token file is written");
+        assert_eq!(
+            read_daemon_token(&data_dir).expect("empty token is optional"),
+            None
+        );
+        fs::remove_dir_all(data_dir).expect("temporary data directory is removed");
+    }
+
+    #[test]
+    fn daemon_connection_contains_urls_and_trimmed_token_while_debug_redacts_it() {
+        let data_dir = temp_data_dir("token");
+        let secret = "daemon-token-for-unit-test";
+        fs::write(daemon_token_path(&data_dir), format!("  {secret}\n\n"))
+            .expect("token file is written");
+
+        let config = DesktopConfig {
+            data_dir: data_dir.clone(),
+            ..DesktopConfig::default()
+        };
+        let connection = config
+            .daemon_connection()
+            .expect("daemon connection is available");
+        assert_eq!(connection.base_url, DEFAULT_DAEMON_ENDPOINT);
+        assert_eq!(connection.ws_url, "ws://127.0.0.1:4310/ws");
+        assert_eq!(connection.token.as_deref(), Some(secret));
+
+        let serialized = serde_json::to_value(&connection).expect("connection serializes");
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "base_url": DEFAULT_DAEMON_ENDPOINT,
+                "ws_url": "ws://127.0.0.1:4310/ws",
+                "token": secret,
+            })
+        );
+        let debug = format!("{connection:?}");
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("<redacted>"));
+
+        fs::remove_dir_all(data_dir).expect("temporary data directory is removed");
     }
 }

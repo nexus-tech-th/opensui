@@ -1,20 +1,25 @@
 pub mod config;
 pub mod daemon;
+pub mod loopback_http;
 pub mod tray;
 
 use config::{
-    DeskPetMood, DeskPetState, DesktopConfig, DESKTOP_VERSION, DESK_PET_WINDOW_LABEL,
-    MAIN_WINDOW_LABEL, PRODUCT_NAME,
+    DaemonConnectionInfo, DeskPetMood, DeskPetState, DesktopConfig, DESKTOP_VERSION,
+    DESK_PET_WINDOW_LABEL, MAIN_WINDOW_LABEL, PRODUCT_NAME,
 };
-use daemon::DaemonLifecycleState;
+use daemon::{
+    DaemonBind, DaemonLaunchPlan, DaemonLifecycleState, DaemonProcessSupervisor,
+    DEFAULT_SHUTDOWN_GRACE,
+};
 use serde::Serialize;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tray::{TrayAction, TrayEffect};
 
 const EVENT_DESK_PET_STATE: &str = "opensui:desk-pet-state";
-const EVENT_NAVIGATE: &str = "opensui:navigate";
-const EVENT_PAUSE_ALL_AGENTS: &str = "opensui:pause-all-agents";
+const EVENT_OPEN_NEEDS_YOU: &str = "opensui://open-needs-you";
+const EVENT_AGENTS_PAUSED: &str = "opensui://agents-paused";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DesktopStatus {
@@ -91,6 +96,25 @@ impl DesktopState {
         self.lock().config.daemon_endpoint.origin()
     }
 
+    pub fn autostart_daemon(&self) -> bool {
+        self.lock().config.autostart_daemon
+    }
+
+    pub fn daemon_connection(&self) -> Result<DaemonConnectionInfo, String> {
+        let config = self.lock().config.clone();
+        config
+            .daemon_connection()
+            .map_err(|error| format!("failed to read daemon token: {error}"))
+    }
+
+    pub fn daemon_launch_plan(&self) -> Result<Option<DaemonLaunchPlan>, String> {
+        daemon_launch_plan_for_config(&self.lock().config)
+    }
+
+    pub fn set_daemon_lifecycle(&self, lifecycle: DaemonLifecycleState) {
+        self.lock().daemon_lifecycle = lifecycle;
+    }
+
     pub fn set_agents_paused(&self, paused: bool) {
         self.lock().agents_paused = paused;
     }
@@ -114,6 +138,28 @@ impl Default for DesktopState {
     fn default() -> Self {
         Self::new(DesktopConfig::default())
     }
+}
+
+fn daemon_launch_plan_for_config(
+    config: &DesktopConfig,
+) -> Result<Option<DaemonLaunchPlan>, String> {
+    if !config.autostart_daemon || !config.daemon_endpoint.is_loopback() {
+        return Ok(None);
+    }
+    let socket_addr = config
+        .daemon_endpoint
+        .loopback_socket_addr()
+        .ok_or_else(|| {
+            "daemon endpoint does not resolve to a concrete loopback socket".to_owned()
+        })?;
+    let plan = DaemonLaunchPlan::new(
+        "opensui",
+        DaemonBind::new(socket_addr),
+        false,
+        DEFAULT_SHUTDOWN_GRACE,
+    )
+    .map_err(|error| format!("invalid local daemon launch plan: {error}"))?;
+    Ok(Some(plan))
 }
 
 #[tauri::command]
@@ -141,6 +187,13 @@ fn set_desk_pet_mood(
 #[tauri::command]
 fn get_daemon_endpoint(state: tauri::State<'_, DesktopState>) -> String {
     state.daemon_endpoint()
+}
+
+#[tauri::command]
+fn get_daemon_connection(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<DaemonConnectionInfo, String> {
+    state.daemon_connection()
 }
 
 #[tauri::command]
@@ -177,6 +230,23 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn spawn_pause_all_agents_request(app: &AppHandle) {
+    let connection = app.state::<DesktopState>().daemon_connection();
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let outcome = match connection {
+            Ok(connection) => tray::pause_all_agents(&connection),
+            Err(error) => tray::PauseAllAgentsOutcome::failure(error),
+        };
+        if outcome.success {
+            app_handle.state::<DesktopState>().set_agents_paused(true);
+        }
+        if let Err(error) = app_handle.emit(EVENT_AGENTS_PAUSED, outcome) {
+            eprintln!("failed to emit agents-paused result: {error}");
+        }
+    });
+}
+
 fn handle_tray_action(app: &AppHandle, action: TrayAction) {
     let state = app.state::<DesktopState>();
     let current = state.desk_pet();
@@ -196,16 +266,11 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
             TrayEffect::ShowMainWindow => show_main_window(app),
             TrayEffect::ToggleDeskPetWindow => {}
             TrayEffect::OpenNeedsYouInbox => {
-                if let Err(error) = app.emit(EVENT_NAVIGATE, "needs-you") {
+                if let Err(error) = app.emit(EVENT_OPEN_NEEDS_YOU, "needs-you") {
                     eprintln!("failed to emit Needs You navigation: {error}");
                 }
             }
-            TrayEffect::PauseAllAgents => {
-                state.set_agents_paused(true);
-                if let Err(error) = app.emit(EVENT_PAUSE_ALL_AGENTS, true) {
-                    eprintln!("failed to emit pause-all-agents request: {error}");
-                }
-            }
+            TrayEffect::PauseAllAgents => spawn_pause_all_agents_request(app),
             TrayEffect::QuitApplication => app.exit(0),
         }
     }
@@ -251,22 +316,95 @@ fn setup_tray(_app: &mut tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn setup_daemon(app: &mut tauri::App) -> tauri::Result<()> {
+    if !app.state::<DesktopState>().autostart_daemon() {
+        return Ok(());
+    }
+
+    let plan = match app.state::<DesktopState>().daemon_launch_plan() {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            eprintln!(
+                "OpenSUI daemon autostart is enabled, but the configured endpoint is remote; not spawning a local daemon"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("OpenSUI daemon autostart is disabled by invalid launch policy: {error}");
+            return Ok(());
+        }
+    };
+
+    let supervisor = match DaemonProcessSupervisor::new(plan) {
+        Ok(supervisor) => Arc::new(supervisor),
+        Err(error) => {
+            eprintln!("OpenSUI daemon autostart refused an unsafe bind: {error}");
+            return Ok(());
+        }
+    };
+
+    match supervisor.launch() {
+        Ok(pid) => {
+            app.state::<DesktopState>()
+                .set_daemon_lifecycle(supervisor.lifecycle());
+            app.manage(Arc::clone(&supervisor));
+            let app_handle = app.handle().clone();
+            daemon::spawn_health_monitor(
+                &supervisor,
+                Duration::from_millis(250),
+                move |lifecycle| {
+                    app_handle
+                        .state::<DesktopState>()
+                        .set_daemon_lifecycle(lifecycle);
+                },
+            );
+            eprintln!("OpenSUI daemon autostart launched local child process pid {pid}");
+        }
+        Err(error) => {
+            app.state::<DesktopState>()
+                .set_daemon_lifecycle(supervisor.lifecycle());
+            app.manage(Arc::clone(&supervisor));
+            eprintln!("failed to autostart OpenSUI daemon: {error}");
+        }
+    }
+    Ok(())
+}
+
+fn shutdown_daemon(app: &AppHandle) {
+    if let Some(supervisor) = app.try_state::<Arc<DaemonProcessSupervisor>>() {
+        let shutdown_result = supervisor.shutdown();
+        app.state::<DesktopState>()
+            .set_daemon_lifecycle(supervisor.lifecycle());
+        if let Err(error) = shutdown_result {
+            eprintln!("failed to stop OpenSUI daemon cleanly: {error}");
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(DesktopState::from_environment())
         .invoke_handler(tauri::generate_handler![
             toggle_desk_pet,
             set_desk_pet_mood,
             get_daemon_endpoint,
+            get_daemon_connection,
             get_desktop_status,
         ])
         .setup(|app| {
             setup_tray(app)?;
+            setup_daemon(app)?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running the OpenSUI desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building the OpenSUI desktop application");
+
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            shutdown_daemon(app_handle);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -303,5 +441,83 @@ mod tests {
         assert_eq!(json["agents_paused"], serde_json::json!(true));
         assert_eq!(json["main_window_label"], serde_json::json!("main"));
         assert_eq!(json["desk_pet_window_label"], serde_json::json!("desk-pet"));
+    }
+
+    #[test]
+    fn tray_event_names_match_desktop_bridge_contract() {
+        assert_eq!(EVENT_AGENTS_PAUSED, "opensui://agents-paused");
+        assert_eq!(EVENT_OPEN_NEEDS_YOU, "opensui://open-needs-you");
+    }
+
+    #[test]
+    fn autostart_launch_plan_spawns_opensui_serve_on_configured_loopback_port() {
+        let config = DesktopConfig::from_env_iter([
+            ("OPENSUI_AUTOSTART_DAEMON", "true"),
+            ("OPENSUI_DAEMON_URL", "http://127.0.0.2:4410"),
+        ])
+        .expect("loopback autostart config is valid");
+        let plan = daemon_launch_plan_for_config(&config)
+            .expect("launch plan is valid")
+            .expect("loopback autostart produces a launch plan");
+        assert_eq!(plan.binary, "opensui");
+        assert_eq!(plan.args, ["serve", "--bind", "127.0.0.2:4410"]);
+        assert_eq!(
+            plan.health_check_url.as_str(),
+            "http://127.0.0.2:4410/health"
+        );
+        plan.bind
+            .validate(false)
+            .expect("launch plan remains loopback-only");
+    }
+
+    #[test]
+    fn autostart_does_not_spawn_a_local_daemon_for_remote_or_disabled_config() {
+        let mut remote = DesktopConfig::from_env_iter([
+            ("OPENSUI_AUTOSTART_DAEMON", "true"),
+            ("OPENSUI_ALLOW_REMOTE_DAEMON", "true"),
+            ("OPENSUI_DAEMON_URL", "https://daemon.example.com"),
+        ])
+        .expect("explicit remote config is valid");
+        assert_eq!(
+            daemon_launch_plan_for_config(&remote).expect("policy evaluates"),
+            None
+        );
+
+        remote.autostart_daemon = false;
+        remote.daemon_endpoint = config::DaemonEndpoint::default_local();
+        assert_eq!(
+            daemon_launch_plan_for_config(&remote).expect("policy evaluates"),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_state_reads_daemon_connection_without_exposing_token_in_debug() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time is after Unix epoch")
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "opensui-desktop-state-token-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).expect("temporary data directory is created");
+        std::fs::write(data_dir.join("daemon.token"), " state-test-token\n")
+            .expect("token file is written");
+
+        let config = DesktopConfig {
+            data_dir: data_dir.clone(),
+            ..DesktopConfig::default()
+        };
+        let state = DesktopState::new(config);
+        let connection = state
+            .daemon_connection()
+            .expect("daemon connection is available");
+        assert_eq!(connection.base_url, config::DEFAULT_DAEMON_ENDPOINT);
+        assert_eq!(connection.ws_url, "ws://127.0.0.1:4310/ws");
+        assert_eq!(connection.token.as_deref(), Some("state-test-token"));
+        assert!(!format!("{connection:?}").contains("state-test-token"));
+
+        std::fs::remove_dir_all(data_dir).expect("temporary data directory is removed");
     }
 }

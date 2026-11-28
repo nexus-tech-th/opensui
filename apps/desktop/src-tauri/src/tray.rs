@@ -1,7 +1,12 @@
+use crate::config::DaemonConnectionInfo;
+use crate::loopback_http;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use url::Url;
 
 pub const TRAY_ICON_ID: &str = "opensui-main-tray";
 pub const TRAY_TOOLTIP: &str = "OpenSUI (水) — Your Autonomous AI Team";
+pub const PAUSE_ALL_AGENTS_PATH: &str = "/api/agents/pause-all";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,6 +147,67 @@ pub fn dispatch_tray_action(action: TrayAction, desk_pet_visible: bool) -> TrayD
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseAllAgentsOutcome {
+    pub success: bool,
+    pub status_code: Option<u16>,
+    pub error: Option<String>,
+}
+
+impl PauseAllAgentsOutcome {
+    fn success(status_code: u16) -> Self {
+        Self {
+            success: true,
+            status_code: Some(status_code),
+            error: None,
+        }
+    }
+
+    pub fn failure(error: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            status_code: None,
+            error: Some(error.into()),
+        }
+    }
+
+    fn http_failure(status_code: u16) -> Self {
+        Self {
+            success: false,
+            status_code: Some(status_code),
+            error: Some(format!("daemon returned HTTP {status_code}")),
+        }
+    }
+}
+
+pub fn pause_all_agents(connection: &DaemonConnectionInfo) -> PauseAllAgentsOutcome {
+    pause_all_agents_with_timeout(connection, loopback_http::LOOPBACK_HTTP_TIMEOUT)
+}
+
+pub fn pause_all_agents_with_timeout(
+    connection: &DaemonConnectionInfo,
+    timeout: Duration,
+) -> PauseAllAgentsOutcome {
+    let url = match Url::parse(&format!(
+        "{}{}",
+        connection.base_url.trim_end_matches('/'),
+        PAUSE_ALL_AGENTS_PATH
+    )) {
+        Ok(url) => url,
+        Err(error) => {
+            return PauseAllAgentsOutcome::failure(format!(
+                "invalid daemon pause-all URL: {error}"
+            ));
+        }
+    };
+
+    match loopback_http::post_empty(&url, connection.token.as_deref(), timeout) {
+        Ok(response) if response.is_success() => PauseAllAgentsOutcome::success(response.status),
+        Ok(response) => PauseAllAgentsOutcome::http_failure(response.status),
+        Err(error) => PauseAllAgentsOutcome::failure(error.to_string()),
+    }
+}
+
 pub fn action_for_menu_id(menu_id: &str) -> Option<TrayAction> {
     TrayMenuItemId::from_menu_id(menu_id).map(TrayAction::from)
 }
@@ -205,5 +271,99 @@ mod tests {
             dispatch_tray_action(TrayAction::QuitApplication, false).effects,
             [TrayEffect::QuitApplication]
         );
+    }
+
+    fn capture_post_server(response: &'static [u8]) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("loopback tray test listener binds");
+        let port = listener
+            .local_addr()
+            .expect("listener address is available")
+            .port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("test server accepts one request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout is set");
+            let mut captured = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !captured.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream
+                    .read(&mut buffer)
+                    .expect("request bytes are readable");
+                assert!(read > 0, "connection closed before headers completed");
+                captured.extend_from_slice(&buffer[..read]);
+            }
+            tx.send(String::from_utf8_lossy(&captured).into_owned())
+                .expect("captured request is sent to test");
+            stream.write_all(response).expect("response is written");
+        });
+        (port, rx)
+    }
+
+    fn connection_for_port(port: u16, token: Option<&str>) -> DaemonConnectionInfo {
+        DaemonConnectionInfo {
+            base_url: format!("http://127.0.0.1:{port}"),
+            ws_url: format!("ws://127.0.0.1:{port}/ws"),
+            token: token.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn pause_all_agents_posts_to_daemon_with_bearer_token() {
+        let (port, rx) = capture_post_server(
+            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let outcome = pause_all_agents_with_timeout(
+            &connection_for_port(port, Some("tray-unit-token")),
+            Duration::from_millis(500),
+        );
+        assert_eq!(
+            outcome,
+            PauseAllAgentsOutcome {
+                success: true,
+                status_code: Some(202),
+                error: None,
+            }
+        );
+        let captured = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("request was captured");
+        assert!(captured.starts_with("POST /api/agents/pause-all HTTP/1.1\r\n"));
+        assert!(captured.contains("Authorization: Bearer tray-unit-token\r\n"));
+        assert!(captured.contains("Content-Length: 0\r\n"));
+    }
+
+    #[test]
+    fn pause_all_agents_reports_non_success_http_status() {
+        let (port, _rx) = capture_post_server(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let outcome = pause_all_agents_with_timeout(
+            &connection_for_port(port, None),
+            Duration::from_millis(500),
+        );
+        assert!(!outcome.success);
+        assert_eq!(outcome.status_code, Some(404));
+        assert_eq!(outcome.error.as_deref(), Some("daemon returned HTTP 404"));
+    }
+
+    #[test]
+    fn pause_all_agents_refuses_non_loopback_without_leaking_token() {
+        let outcome = pause_all_agents_with_timeout(
+            &DaemonConnectionInfo {
+                base_url: "http://8.8.8.8:4310".to_owned(),
+                ws_url: "ws://8.8.8.8:4310/ws".to_owned(),
+                token: Some("secret-tray-token".to_owned()),
+            },
+            Duration::from_millis(10),
+        );
+        assert!(!outcome.success);
+        let error = outcome.error.expect("non-loopback failure is reported");
+        assert!(error.contains("not loopback"));
+        assert!(!error.contains("secret-tray-token"));
     }
 }

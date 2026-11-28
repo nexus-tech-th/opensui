@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use url::Url;
 
 pub const DEFAULT_DAEMON_PORT: u16 = 4310;
@@ -101,6 +105,18 @@ impl GracefulShutdownPlan {
     pub fn steps(&self) -> &[ShutdownStep] {
         &self.steps
     }
+
+    pub fn wait_timeout(&self) -> Duration {
+        self.steps
+            .iter()
+            .find_map(|step| match step {
+                ShutdownStep::WaitForExit { timeout_ms } => {
+                    Some(Duration::from_millis(*timeout_ms))
+                }
+                ShutdownStep::SendTerminate | ShutdownStep::ForceKill => None,
+            })
+            .unwrap_or(DEFAULT_SHUTDOWN_GRACE)
+    }
 }
 
 impl Default for GracefulShutdownPlan {
@@ -111,7 +127,7 @@ impl Default for GracefulShutdownPlan {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonLaunchPlan {
-    pub program: String,
+    pub binary: String,
     pub args: Vec<String>,
     pub bind: DaemonBind,
     pub health_check_url: Url,
@@ -128,7 +144,7 @@ impl DaemonLaunchPlan {
         bind.validate(allow_non_loopback)?;
         let bind_authority = bind.authority();
         Ok(Self {
-            program: program.into(),
+            binary: program.into(),
             args: vec!["serve".to_owned(), "--bind".to_owned(), bind_authority],
             bind,
             health_check_url: bind.health_check_url(),
@@ -317,6 +333,12 @@ impl DaemonSupervisorModel {
         };
     }
 
+    pub fn mark_failed(&mut self, reason: impl Into<String>) {
+        self.state = DaemonLifecycleState::Failed {
+            reason: reason.into(),
+        };
+    }
+
     pub fn shutdown_steps(&self) -> &[ShutdownStep] {
         self.launch_plan.shutdown_plan.steps()
     }
@@ -326,6 +348,281 @@ impl Default for DaemonSupervisorModel {
     fn default() -> Self {
         Self::new(DaemonLaunchPlan::default())
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonProcessError {
+    #[error("daemon lifecycle transition failed: {0}")]
+    Lifecycle(#[from] DaemonLifecycleError),
+    #[error("failed to spawn daemon binary `{binary}`: {source}")]
+    Spawn {
+        binary: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("daemon process I/O failed: {0}")]
+    Io(#[from] io::Error),
+}
+
+pub struct DaemonProcessSupervisor {
+    launch_plan: DaemonLaunchPlan,
+    model: Mutex<DaemonSupervisorModel>,
+    child: Mutex<Option<DaemonChild>>,
+}
+
+impl DaemonProcessSupervisor {
+    pub fn new(launch_plan: DaemonLaunchPlan) -> Result<Self, DaemonBindValidationError> {
+        launch_plan.bind.validate(false)?;
+        Ok(Self {
+            model: Mutex::new(DaemonSupervisorModel::new(launch_plan.clone())),
+            launch_plan,
+            child: Mutex::new(None),
+        })
+    }
+
+    pub fn launch_plan(&self) -> &DaemonLaunchPlan {
+        &self.launch_plan
+    }
+
+    pub fn lifecycle(&self) -> DaemonLifecycleState {
+        self.lock_model().state.clone()
+    }
+
+    pub fn launch(&self) -> Result<u32, DaemonProcessError> {
+        self.lock_model().begin_launch()?;
+
+        let spawn_result = Command::new(&self.launch_plan.binary)
+            .args(&self.launch_plan.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        let mut child = match spawn_result {
+            Ok(child) => child,
+            Err(source) => {
+                let binary = self.launch_plan.binary.clone();
+                self.lock_model().mark_failed(format!(
+                    "failed to spawn daemon binary `{binary}`: {source}"
+                ));
+                return Err(DaemonProcessError::Spawn { binary, source });
+            }
+        };
+
+        let pid = child.id();
+        let mark_result = self.lock_model().mark_spawned(pid);
+        if let Err(error) = mark_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(DaemonProcessError::Lifecycle(error));
+        }
+
+        *self.lock_child() = Some(DaemonChild::new(child));
+        Ok(pid)
+    }
+
+    pub fn poll_once(&self) -> DaemonLifecycleState {
+        self.reap_exited_child();
+        let state = self.lifecycle();
+        if !matches!(
+            state,
+            DaemonLifecycleState::Starting { .. }
+                | DaemonLifecycleState::Healthy { .. }
+                | DaemonLifecycleState::Degraded { .. }
+        ) {
+            return state;
+        }
+
+        let healthy = crate::loopback_http::get(
+            &self.launch_plan.health_check_url,
+            crate::loopback_http::LOOPBACK_HTTP_TIMEOUT,
+        )
+        .map(|response| response.is_success())
+        .unwrap_or(false);
+
+        let mut model = self.lock_model();
+        let _ = model.record_health_check(healthy);
+        model.state.clone()
+    }
+
+    pub fn shutdown(&self) -> Result<(), DaemonProcessError> {
+        self.lock_model().begin_shutdown();
+        let child = self.lock_child().take();
+        let Some(mut child) = child else {
+            self.lock_model().mark_process_exited();
+            return Ok(());
+        };
+
+        let grace = self.launch_plan.shutdown_plan.wait_timeout();
+        match child.shutdown_gracefully(grace) {
+            Ok(()) => {
+                self.lock_model().mark_process_exited();
+                Ok(())
+            }
+            Err(error) => {
+                self.lock_model().mark_failed(format!(
+                    "daemon child process did not shut down cleanly: {error}"
+                ));
+                Err(DaemonProcessError::Io(error))
+            }
+        }
+    }
+
+    fn reap_exited_child(&self) {
+        let exited = {
+            let mut child_guard = self.lock_child();
+            let Some(child) = child_guard.as_mut() else {
+                return;
+            };
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    child_guard.take();
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => {
+                    child_guard.take();
+                    true
+                }
+            }
+        };
+
+        if exited {
+            self.lock_model().mark_process_exited();
+        }
+    }
+
+    fn lock_model(&self) -> MutexGuard<'_, DaemonSupervisorModel> {
+        self.model
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_child(&self) -> MutexGuard<'_, Option<DaemonChild>> {
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Drop for DaemonProcessSupervisor {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+struct DaemonChild {
+    child: Child,
+}
+
+impl DaemonChild {
+    fn new(child: Child) -> Self {
+        Self { child }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn shutdown_gracefully(&mut self, grace: Duration) -> io::Result<()> {
+        let terminate_result = self.terminate();
+        match self.wait_timeout(grace) {
+            Ok(true) => terminate_result,
+            Ok(false) => {
+                let force_result = self.force_kill_and_wait();
+                terminate_result.and(force_result)
+            }
+            Err(wait_error) => {
+                let force_result = self.force_kill_and_wait();
+                terminate_result?;
+                force_result?;
+                Err(wait_error)
+            }
+        }
+    }
+
+    fn force_kill_and_wait(&mut self) -> io::Result<()> {
+        if let Err(kill_error) = self.child.kill() {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(kill_error),
+                Err(wait_error) => return Err(wait_error),
+            }
+        }
+        self.child.wait()?;
+        Ok(())
+    }
+
+    fn terminate(&mut self) -> io::Result<()> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        self.terminate_platform()
+    }
+
+    #[cfg(unix)]
+    fn terminate_platform(&mut self) -> io::Result<()> {
+        let status = Command::new("kill")
+            .arg("-TERM")
+            .arg(self.child.id().to_string())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "kill -TERM exited with status {status}"
+            )))
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn terminate_platform(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    fn wait_timeout(&mut self, timeout: Duration) -> io::Result<bool> {
+        let started = Instant::now();
+        loop {
+            if self.child.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return Ok(false);
+            }
+            thread::sleep(Duration::from_millis(20).min(timeout - elapsed));
+        }
+    }
+}
+
+pub fn spawn_health_monitor<F>(
+    supervisor: &Arc<DaemonProcessSupervisor>,
+    interval: Duration,
+    mut on_state: F,
+) -> JoinHandle<()>
+where
+    F: FnMut(DaemonLifecycleState) + Send + 'static,
+{
+    let weak = Arc::downgrade(supervisor);
+    let interval = interval.max(Duration::from_millis(10));
+    thread::spawn(move || loop {
+        let Some(supervisor) = weak.upgrade() else {
+            break;
+        };
+        let state = supervisor.poll_once();
+        let terminal = matches!(
+            state,
+            DaemonLifecycleState::Stopped
+                | DaemonLifecycleState::Stopping { .. }
+                | DaemonLifecycleState::Failed { .. }
+        );
+        on_state(state);
+        if terminal {
+            break;
+        }
+        drop(supervisor);
+        thread::sleep(interval);
+    })
 }
 
 #[cfg(test)]
@@ -373,7 +670,7 @@ mod tests {
     #[test]
     fn launch_plan_uses_opensui_serve_and_loopback_authority() {
         let plan = DaemonLaunchPlan::default();
-        assert_eq!(plan.program, "opensui");
+        assert_eq!(plan.binary, "opensui");
         assert_eq!(plan.args, ["serve", "--bind", "127.0.0.1:4310"]);
         assert_eq!(
             plan.health_check_url.as_str(),
@@ -472,5 +769,233 @@ mod tests {
             supervisor.state,
             DaemonLifecycleState::Failed { ref reason } if reason.contains("unexpectedly")
         ));
+    }
+
+    #[cfg(unix)]
+    fn unused_loopback_port() -> u16 {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("test loopback listener binds")
+            .local_addr()
+            .expect("test listener address is available")
+            .port()
+    }
+
+    #[cfg(unix)]
+    fn sleep_process_plan(port: u16, grace: Duration) -> DaemonLaunchPlan {
+        let mut plan =
+            DaemonLaunchPlan::new("/bin/sleep", DaemonBind::loopback(port), false, grace)
+                .expect("test process plan is valid loopback");
+        plan.args = vec!["30".to_owned()];
+        plan
+    }
+
+    #[cfg(unix)]
+    fn spawn_test_health_server() -> (u16, Arc<std::sync::atomic::AtomicBool>, JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("test health server binds");
+        listener
+            .set_nonblocking(true)
+            .expect("test health server is nonblocking");
+        let port = listener
+            .local_addr()
+            .expect("test health server address is available")
+            .port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buffer = [0_u8; 1024];
+                        let _ = stream.read(&mut buffer);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, handle)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_process_exists(pid: u32) -> bool {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[test]
+    fn process_supervisor_constructor_refuses_non_loopback_even_with_plan_opt_in() {
+        let public_bind = DaemonBind::new("0.0.0.0:4310".parse().expect("socket address parses"));
+        let plan =
+            DaemonLaunchPlan::new("/bin/sleep", public_bind, true, Duration::from_millis(10))
+                .expect("explicit opt-in can construct the pure plan");
+        assert!(matches!(
+            DaemonProcessSupervisor::new(plan),
+            Err(DaemonBindValidationError::NonLoopbackBind(IpAddr::V4(
+                Ipv4Addr::UNSPECIFIED
+            )))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_supervisor_spawns_real_child_and_gracefully_reaps_it() {
+        let port = unused_loopback_port();
+        let supervisor =
+            DaemonProcessSupervisor::new(sleep_process_plan(port, Duration::from_millis(500)))
+                .expect("process supervisor accepts loopback plan");
+        let pid = supervisor.launch().expect("real child process spawns");
+        assert_eq!(
+            supervisor.lifecycle(),
+            DaemonLifecycleState::Starting {
+                pid,
+                health_attempts: 0
+            }
+        );
+
+        supervisor.shutdown().expect("child shuts down gracefully");
+        assert_eq!(supervisor.lifecycle(), DaemonLifecycleState::Stopped);
+        #[cfg(target_os = "linux")]
+        assert!(!linux_process_exists(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_supervisor_force_kills_child_that_ignores_terminate() {
+        let port = unused_loopback_port();
+        let mut plan = DaemonLaunchPlan::new(
+            "/bin/sh",
+            DaemonBind::loopback(port),
+            false,
+            Duration::from_millis(60),
+        )
+        .expect("test shell plan is valid loopback");
+        plan.args = vec![
+            "-c".to_owned(),
+            "trap '' TERM; while :; do :; done".to_owned(),
+        ];
+        let supervisor = DaemonProcessSupervisor::new(plan).expect("supervisor is created");
+        let pid = supervisor.launch().expect("shell child spawns");
+
+        supervisor
+            .shutdown()
+            .expect("force kill cleanup completes after terminate is ignored");
+        assert_eq!(supervisor.lifecycle(), DaemonLifecycleState::Stopped);
+        #[cfg(target_os = "linux")]
+        assert!(!linux_process_exists(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_process_supervisor_cleans_up_child_process() {
+        let port = unused_loopback_port();
+        let pid = {
+            let supervisor =
+                DaemonProcessSupervisor::new(sleep_process_plan(port, Duration::from_millis(200)))
+                    .expect("process supervisor accepts loopback plan");
+            supervisor.launch().expect("real child process spawns")
+        };
+
+        #[cfg(target_os = "linux")]
+        assert!(!linux_process_exists(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_monitor_polls_real_loopback_http_and_stops_after_graceful_shutdown() {
+        use std::sync::mpsc;
+
+        let (port, stop_server, server_handle) = spawn_test_health_server();
+        let supervisor = Arc::new(
+            DaemonProcessSupervisor::new(sleep_process_plan(port, Duration::from_millis(200)))
+                .expect("process supervisor accepts loopback plan"),
+        );
+        supervisor.launch().expect("real child process spawns");
+        let (tx, rx) = mpsc::channel();
+        let monitor = spawn_health_monitor(&supervisor, Duration::from_millis(10), move |state| {
+            let _ = tx.send(state);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_ready = false;
+        while Instant::now() < deadline && !saw_ready {
+            if rx
+                .recv_timeout(Duration::from_millis(100))
+                .map(|state| state.is_ready())
+                .unwrap_or(false)
+            {
+                saw_ready = true;
+            }
+        }
+        assert!(saw_ready, "health monitor did not observe a healthy daemon");
+
+        supervisor.shutdown().expect("child shuts down gracefully");
+        monitor
+            .join()
+            .expect("health monitor exits after supervised shutdown");
+        assert_eq!(supervisor.lifecycle(), DaemonLifecycleState::Stopped);
+
+        stop_server.store(true, std::sync::atomic::Ordering::SeqCst);
+        server_handle.join().expect("test health server stops");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_detects_real_unexpected_child_exit_and_marks_failure() {
+        let port = unused_loopback_port();
+        let mut plan = sleep_process_plan(port, Duration::from_millis(100));
+        plan.args = vec!["0".to_owned()];
+        let supervisor = DaemonProcessSupervisor::new(plan).expect("supervisor is created");
+        supervisor.launch().expect("short-lived child spawns");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let state = supervisor.poll_once();
+            if matches!(state, DaemonLifecycleState::Failed { .. }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child exit was not detected before the deadline; last state {state:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            supervisor.lifecycle(),
+            DaemonLifecycleState::Failed { ref reason } if reason.contains("unexpectedly")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_failure_is_recorded_without_creating_a_process_handle() {
+        let port = unused_loopback_port();
+        let mut plan = DaemonLaunchPlan::new(
+            "/opensui/definitely/missing-daemon-binary",
+            DaemonBind::loopback(port),
+            false,
+            Duration::from_millis(10),
+        )
+        .expect("missing-binary test plan is valid loopback");
+        plan.args = vec![];
+        let supervisor = DaemonProcessSupervisor::new(plan).expect("supervisor is created");
+        assert!(matches!(
+            supervisor.launch(),
+            Err(DaemonProcessError::Spawn { .. })
+        ));
+        assert!(matches!(
+            supervisor.lifecycle(),
+            DaemonLifecycleState::Failed { ref reason } if reason.contains("failed to spawn")
+        ));
+        supervisor
+            .shutdown()
+            .expect("failed supervisor shutdown is a no-op");
     }
 }
