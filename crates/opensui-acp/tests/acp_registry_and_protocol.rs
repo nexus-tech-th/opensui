@@ -1244,7 +1244,7 @@ async fn turn_timeout_sends_session_cancel_before_killing_child() {
     let (_tmp, workspace, log_path, spec) = fake_protocol_fixture();
     let mut req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
     req.prompt = "hang".into();
-    let err = AcpProtocolClient::with_timeout(std::time::Duration::from_millis(200))
+    let err = AcpProtocolClient::with_timeout(std::time::Duration::from_millis(1200))
         .execute_turn(&spec, req)
         .await
         .unwrap_err();

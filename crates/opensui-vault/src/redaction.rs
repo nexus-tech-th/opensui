@@ -189,7 +189,7 @@ impl StreamingRedactor {
                     pem_remainder = Some(rest.to_string());
                 }
                 None => {
-                    self.pem_end_tail = utf8_safe_tail(&combined, 128);
+                    self.pem_end_tail = utf8_safe_tail(&combined, MAX_PEM_END_TAIL_BYTES);
                     return String::new();
                 }
             }
@@ -293,7 +293,7 @@ impl StreamingRedactor {
         if let Some(begin) = self.unclosed_pem_clamp() {
             let before: String = self.pending.drain(..begin).collect();
             let discarded = std::mem::take(&mut self.pending);
-            self.pem_end_tail = utf8_safe_tail(&discarded, 128);
+            self.pem_end_tail = utf8_safe_tail(&discarded, MAX_PEM_END_TAIL_BYTES);
             self.swallowing_pem = true;
             let mut emission = self.registry.redact_text(&before);
             emission.push_str("[REDACTED_SECRET]");
@@ -428,7 +428,7 @@ impl StreamingRedactor {
         }
         let before: String = self.pending.drain(..begin).collect();
         let discarded = std::mem::take(&mut self.pending);
-        self.pem_end_tail = utf8_safe_tail(&discarded, 128);
+        self.pem_end_tail = utf8_safe_tail(&discarded, MAX_PEM_END_TAIL_BYTES);
         self.swallowing_pem = true;
         let mut emission = self.registry.redact_text(&before);
         emission.push_str("[REDACTED_SECRET]");
@@ -560,12 +560,17 @@ fn ends_with_ci(buf: &[u8], pat: &[u8]) -> bool {
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
-/// End byte index of the first COMPLETE PEM end marker (`-----END [A-Z0-9 ]+-----`) in
-/// `haystack` — the same closing shape the PEM block regex requires. Returns None when
-/// the marker is absent or still incomplete.
+/// End byte index of the first COMPLETE PEM private-key end marker
+/// (`-----END [A-Z0-9 ]*PRIVATE KEY-----`) in `haystack` — matching the exact
+/// closing shape of the canonical PEM block regex. Mismatched labels such as
+/// `-----END BOGUS-----` do not release the PEM swallow state.
+const MAX_PEM_END_TAIL_BYTES: usize = 512;
+
 fn pem_end_marker_end(haystack: &str) -> Option<usize> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"-----END [A-Z0-9 ]+-----").expect("pem end regex"));
+    let re = RE.get_or_init(|| {
+        Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("pem end regex")
+    });
     re.find(haystack).map(|m| m.end())
 }
 
@@ -1414,5 +1419,33 @@ mod tests {
                 "complete PEM must be redacted, got: {assembled:?}"
             );
         }
+    }
+
+    #[test]
+    fn capped_pem_ignores_bogus_end_marker_and_handles_long_private_key_label() {
+        let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+        let mut out = String::new();
+        out.push_str(&redactor.push("-----BEGIN PRIVATE KEY-----\n"));
+        let line = "MIIBvQIBADANBgkqhkiG9w0BAQEFAASC+Ab0MIIBvQIBADANBgkqhkiG9w0BAQEF\n";
+        for _ in 0..1200 {
+            out.push_str(&redactor.push(line));
+        }
+        // Bogus non-PRIVATE-KEY END marker must NOT release swallowing_pem.
+        out.push_str(&redactor.push("-----END BOGUS-----\n"));
+        out.push_str(&redactor.push("REMAINING_SECRET_CANARY_987654321\n"));
+        // Real long PRIVATE KEY closing marker split across chunks (>128 bytes) MUST release cleanly.
+        let long_prefix = "A".repeat(140);
+        out.push_str(&redactor.push(&format!("-----END {long_prefix}")));
+        out.push_str(&redactor.push(" PRIVATE KEY-----\nafter_long_pem_ok\n"));
+        out.push_str(&redactor.finish());
+
+        assert!(
+            !out.contains("REMAINING_SECRET_CANARY_987654321"),
+            "bogus END marker leaked remaining PEM body: {out:?}"
+        );
+        assert!(
+            out.contains("after_long_pem_ok\n"),
+            "long valid PRIVATE KEY END marker failed to resume cleanly: {out:?}"
+        );
     }
 }

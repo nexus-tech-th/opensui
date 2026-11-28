@@ -652,12 +652,13 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
         split_payloads
             .iter()
             .map(|payload| {
-                let body = if payload.trim().is_empty() {
+                let normalized_payload = normalize_env_split_payload(payload);
+                let body = if normalized_payload.trim().is_empty() {
                     trailing.clone()
                 } else if trailing.is_empty() {
-                    payload.clone()
+                    normalized_payload
                 } else {
-                    format!("{payload} {trailing}")
+                    format!("{normalized_payload} {trailing}")
                 };
                 if body.is_empty() {
                     "env".to_string()
@@ -685,6 +686,27 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
         split_compositions,
         uses_split_string,
     }
+}
+
+fn normalize_env_split_payload(payload: &str) -> String {
+    let mut out = String::with_capacity(payload.len());
+    let mut chars = payload.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('c') | Some('C') => break, // GNU env -S `\c` stops processing the split string.
+                Some('_') | Some('t') | Some('n') | Some('r') | Some('f') | Some('v') => {
+                    out.push(' ');
+                }
+                Some('\\') => out.push('\\'),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn env_attached_value_option(text: &str) -> bool {
@@ -1201,6 +1223,8 @@ mod tests {
             "env -S '-u PATH rm -rf ${HOME}'",
             "env -S '-i' rm -rf /",
             "env -S '--' rm -rf /",
+            r"env -S 'rm\_-rf\_/'",
+            r"env -S 'rm -rf /\c'",
         ] {
             let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
             assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
