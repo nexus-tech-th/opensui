@@ -30,41 +30,154 @@ struct CachedIdempotentResponse {
     stored_at: std::time::Instant,
 }
 
+enum IdempotencyEntry {
+    InFlight {
+        done_tx: Arc<tokio::sync::watch::Sender<bool>>,
+        started_at: std::time::Instant,
+    },
+    Completed(CachedIdempotentResponse),
+    CompletedOversized {
+        stored_at: std::time::Instant,
+    },
+}
+
+impl IdempotencyEntry {
+    fn timestamp(&self) -> std::time::Instant {
+        match self {
+            Self::InFlight { started_at, .. } => *started_at,
+            Self::Completed(resp) => resp.stored_at,
+            Self::CompletedOversized { stored_at, .. } => *stored_at,
+        }
+    }
+}
+
+enum IdempotencyClaim {
+    Acquired(IdempotencyGuard),
+    Replay(CachedIdempotentResponse),
+    ReplayOversized,
+    Wait(tokio::sync::watch::Receiver<bool>),
+}
+
+struct IdempotencyGuard {
+    store: IdempotencyStore,
+    key: String,
+    done_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    settled: bool,
+}
+
+impl IdempotencyGuard {
+    fn complete(mut self, response: CachedIdempotentResponse) {
+        self.settled = true;
+        self.store
+            .finish(&self.key, IdempotencyEntry::Completed(response));
+        let _ = self.done_tx.send(true);
+    }
+
+    fn complete_oversized(mut self) {
+        self.settled = true;
+        self.store.finish(
+            &self.key,
+            IdempotencyEntry::CompletedOversized {
+                stored_at: std::time::Instant::now(),
+            },
+        );
+        let _ = self.done_tx.send(true);
+    }
+}
+
+impl Drop for IdempotencyGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.store.abort(&self.key, &self.done_tx);
+            let _ = self.done_tx.send(true);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct IdempotencyStore {
-    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, CachedIdempotentResponse>>>,
+    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, IdempotencyEntry>>>,
 }
 
 impl IdempotencyStore {
     const MAX_ENTRIES: usize = 512;
+    const MAX_CACHE_BODY_BYTES: usize = 256 * 1024;
     const TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-    fn get(&self, key: &str) -> Option<CachedIdempotentResponse> {
+    fn prune(
+        guard: &mut std::collections::HashMap<String, IdempotencyEntry>,
+        now: std::time::Instant,
+    ) {
+        guard.retain(|_, value| now.duration_since(value.timestamp()) <= Self::TTL);
+        while guard.len() >= Self::MAX_ENTRIES {
+            // Evict oldest completed entry first; never evict an active in-flight slot if avoidable.
+            let oldest_completed = guard
+                .iter()
+                .filter(|(_, v)| !matches!(v, IdempotencyEntry::InFlight { .. }))
+                .min_by_key(|(_, v)| v.timestamp())
+                .map(|(k, _)| k.clone());
+            let victim = oldest_completed.or_else(|| {
+                guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.timestamp())
+                    .map(|(k, _)| k.clone())
+            });
+            let Some(victim) = victim else { break };
+            guard.remove(&victim);
+        }
+    }
+
+    fn claim(&self, key: &str) -> IdempotencyClaim {
         let mut guard = self.entries.lock().expect("idempotency lock");
         let now = std::time::Instant::now();
         if let Some(entry) = guard.get(key) {
-            if now.duration_since(entry.stored_at) <= Self::TTL {
-                return Some(entry.clone());
+            if now.duration_since(entry.timestamp()) <= Self::TTL {
+                return match entry {
+                    IdempotencyEntry::InFlight { done_tx, .. } => {
+                        IdempotencyClaim::Wait(done_tx.subscribe())
+                    }
+                    IdempotencyEntry::Completed(resp) => IdempotencyClaim::Replay(resp.clone()),
+                    IdempotencyEntry::CompletedOversized { .. } => {
+                        IdempotencyClaim::ReplayOversized
+                    }
+                };
             }
             guard.remove(key);
         }
-        None
+        Self::prune(&mut guard, now);
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let done_tx = Arc::new(tx);
+        guard.insert(
+            key.to_string(),
+            IdempotencyEntry::InFlight {
+                done_tx: Arc::clone(&done_tx),
+                started_at: now,
+            },
+        );
+        IdempotencyClaim::Acquired(IdempotencyGuard {
+            store: self.clone(),
+            key: key.to_string(),
+            done_tx,
+            settled: false,
+        })
     }
 
-    fn insert(&self, key: String, entry: CachedIdempotentResponse) {
+    fn finish(&self, key: &str, entry: IdempotencyEntry) {
         let mut guard = self.entries.lock().expect("idempotency lock");
         let now = std::time::Instant::now();
-        guard.retain(|_, value| now.duration_since(value.stored_at) <= Self::TTL);
-        if guard.len() >= Self::MAX_ENTRIES {
-            if let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, value)| value.stored_at)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
-            }
+        Self::prune(&mut guard, now);
+        guard.insert(key.to_string(), entry);
+    }
+
+    fn abort(&self, key: &str, expected_tx: &Arc<tokio::sync::watch::Sender<bool>>) {
+        let mut guard = self.entries.lock().expect("idempotency lock");
+        let matches_owner = matches!(
+            guard.get(key),
+            Some(IdempotencyEntry::InFlight { done_tx, .. }) if Arc::ptr_eq(done_tx, expected_tx)
+        );
+        if matches_owner {
+            guard.remove(key);
         }
-        guard.insert(key, entry);
     }
 }
 
@@ -355,7 +468,7 @@ async fn loopback_security_middleware(
         && !status_or_logout_public
         && !ics_public_feed
         && !forge_hmac_webhook;
-    let mut idempotency_cache_key: Option<String> = None;
+    let mut idempotency_guard: Option<IdempotencyGuard> = None;
     if auth_required {
         let Some(auth_mode) = auth else {
             let mut resp = json_error(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -386,25 +499,64 @@ async fn loopback_security_middleware(
                     .filter(|k| !k.is_empty() && k.len() <= 128 && k.is_ascii())
                 {
                     let cache_key = format!("{principal}:{method}:{path}:{raw_key}");
-                    if let Some(cached) = state.idempotency.get(&cache_key) {
-                        let mut replay = axum::response::Response::builder()
-                            .status(cached.status)
-                            .header("x-idempotency-replayed", "true")
-                            .body(axum::body::Body::from(cached.body))
-                            .unwrap_or_else(|_| {
-                                json_error(StatusCode::INTERNAL_SERVER_ERROR, "replay_error")
-                            });
-                        if let Some(ct) = cached.content_type.and_then(|v| v.parse().ok()) {
-                            replay.headers_mut().insert(header::CONTENT_TYPE, ct);
-                        }
-                        if origin_sensitive {
-                            if let Some(orig) = tauri_origin {
-                                attach_tauri_cors_headers(&mut replay, orig);
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                    loop {
+                        match state.idempotency.claim(&cache_key) {
+                            IdempotencyClaim::Acquired(guard) => {
+                                idempotency_guard = Some(guard);
+                                break;
+                            }
+                            IdempotencyClaim::Replay(cached) => {
+                                let mut replay = axum::response::Response::builder()
+                                    .status(cached.status)
+                                    .header("x-idempotency-replayed", "true")
+                                    .body(axum::body::Body::from(cached.body))
+                                    .unwrap_or_else(|_| {
+                                        json_error(StatusCode::INTERNAL_SERVER_ERROR, "replay_error")
+                                    });
+                                if let Some(ct) = cached.content_type.and_then(|v| v.parse().ok()) {
+                                    replay.headers_mut().insert(header::CONTENT_TYPE, ct);
+                                }
+                                if origin_sensitive {
+                                    if let Some(orig) = tauri_origin {
+                                        attach_tauri_cors_headers(&mut replay, orig);
+                                    }
+                                }
+                                return replay;
+                            }
+                            IdempotencyClaim::ReplayOversized => {
+                                let mut conflict = json_error(
+                                    StatusCode::CONFLICT,
+                                    "idempotency_already_completed_large",
+                                );
+                                conflict.headers_mut().insert(
+                                    "x-idempotency-replayed",
+                                    header::HeaderValue::from_static("true"),
+                                );
+                                if origin_sensitive {
+                                    if let Some(orig) = tauri_origin {
+                                        attach_tauri_cors_headers(&mut conflict, orig);
+                                    }
+                                }
+                                return conflict;
+                            }
+                            IdempotencyClaim::Wait(mut rx) => {
+                                let wait_result =
+                                    tokio::time::timeout_at(deadline, rx.wait_for(|&done| done))
+                                        .await;
+                                if wait_result.is_err() {
+                                    let mut conflict =
+                                        json_error(StatusCode::CONFLICT, "idempotency_in_flight");
+                                    if origin_sensitive {
+                                        if let Some(orig) = tauri_origin {
+                                            attach_tauri_cors_headers(&mut conflict, orig);
+                                        }
+                                    }
+                                    return conflict;
+                                }
                             }
                         }
-                        return replay;
                     }
-                    idempotency_cache_key = Some(cache_key);
                 }
             }
         }
@@ -417,7 +569,7 @@ async fn loopback_security_middleware(
         response = json_error(StatusCode::NOT_FOUND, "not_found");
     }
 
-    if let Some(cache_key) = idempotency_cache_key {
+    if let Some(guard) = idempotency_guard {
         if !response.status().is_server_error() {
             let status = response.status();
             let resp_headers = response.headers().clone();
@@ -425,16 +577,62 @@ async fn loopback_security_middleware(
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            if let Ok(bytes) = axum::body::to_bytes(response.into_body(), 256 * 1024).await {
-                state.idempotency.insert(
-                    cache_key,
-                    CachedIdempotentResponse {
-                        status,
-                        content_type,
-                        body: bytes.clone(),
-                        stored_at: std::time::Instant::now(),
-                    },
+            let mut stream = response.into_body().into_data_stream();
+            let mut chunks: Vec<Bytes> = Vec::new();
+            let mut total_len: usize = 0;
+            let mut oversized = false;
+            let mut stream_err = false;
+            while let Some(next_chunk) = stream.next().await {
+                match next_chunk {
+                    Ok(chunk) => {
+                        total_len = total_len.saturating_add(chunk.len());
+                        chunks.push(chunk);
+                        if total_len > IdempotencyStore::MAX_CACHE_BODY_BYTES {
+                            oversized = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        stream_err = true;
+                        break;
+                    }
+                }
+            }
+            if stream_err {
+                // Dropping `guard` clears InFlight so the client can safely retry.
+                drop(guard);
+                response = json_error(StatusCode::INTERNAL_SERVER_ERROR, "response_stream_error");
+            } else if oversized {
+                // Never convert a valid >256 KiB response into a 500: pass through the full
+                // response stream intact and mark the key completed-oversized so retries cannot
+                // double-execute the mutation.
+                guard.complete_oversized();
+                let prefix_stream = futures_util::stream::iter(
+                    chunks
+                        .into_iter()
+                        .map(Ok::<Bytes, axum::Error>),
                 );
+                let full_body = axum::body::Body::from_stream(prefix_stream.chain(stream));
+                let mut rebuilt = axum::response::Response::builder()
+                    .status(status)
+                    .body(full_body)
+                    .unwrap_or_else(|_| {
+                        json_error(StatusCode::INTERNAL_SERVER_ERROR, "response_error")
+                    });
+                *rebuilt.headers_mut() = resp_headers;
+                response = rebuilt;
+            } else {
+                let mut combined = Vec::with_capacity(total_len);
+                for chunk in chunks {
+                    combined.extend_from_slice(&chunk);
+                }
+                let bytes = Bytes::from(combined);
+                guard.complete(CachedIdempotentResponse {
+                    status,
+                    content_type,
+                    body: bytes.clone(),
+                    stored_at: std::time::Instant::now(),
+                });
                 let mut rebuilt = axum::response::Response::builder()
                     .status(status)
                     .body(axum::body::Body::from(bytes))
@@ -443,9 +641,10 @@ async fn loopback_security_middleware(
                     });
                 *rebuilt.headers_mut() = resp_headers;
                 response = rebuilt;
-            } else {
-                response = json_error(StatusCode::INTERNAL_SERVER_ERROR, "response_too_large");
             }
+        } else {
+            // 5xx responses release the InFlight claim so the client can retry.
+            drop(guard);
         }
     }
 
@@ -2497,4 +2696,84 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
         }
     }
     send_task.abort();
+}
+
+#[cfg(test)]
+mod idempotency_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn oversized_response_streams_through_without_500_and_blocks_duplicate_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let engine = OrchestratorEngine::new(
+            db,
+            opensui_acp::ProviderRegistry::new(),
+            tmp.path().join("worktrees"),
+            opensui_vault::RedactionRegistry::new(),
+            None,
+        );
+        let token = engine.daemon_token().to_string();
+        let mcp = McpServer::new(
+            engine.mcp_sessions().clone(),
+            Arc::new(EngineMcpBackend(Arc::clone(&engine))),
+        );
+        let state = AppState {
+            engine,
+            mcp,
+            idempotency: IdempotencyStore::default(),
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_handler = Arc::clone(&calls);
+        let router = Router::new()
+            .route(
+                "/api/test/large",
+                post(move || {
+                    let calls = Arc::clone(&calls_handler);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        // Multi-chunk 300 KiB response (> 256 KiB cache cap).
+                        let chunks = (0..10).map(|_| Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'a'; 30 * 1024])));
+                        let body = axum::body::Body::from_stream(futures_util::stream::iter(chunks));
+                        axum::response::Response::builder()
+                            .status(StatusCode::CREATED)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .body(body)
+                            .unwrap()
+                    }
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                loopback_security_middleware,
+            ))
+            .with_state(state);
+
+        let make_req = || {
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/test/large")
+                .header(header::HOST, "127.0.0.1:4310")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-idempotency-key", "big-stream-key")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        let first = router.clone().oneshot(make_req()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(first.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 300 * 1024);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Retry with the same key must NOT re-execute the handler and must return 409.
+        let retry = router.clone().oneshot(make_req()).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::CONFLICT);
+        assert!(retry.headers().contains_key("x-idempotency-replayed"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

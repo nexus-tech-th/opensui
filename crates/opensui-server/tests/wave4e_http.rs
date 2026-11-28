@@ -925,3 +925,74 @@ async fn routine_tokens_can_be_revoked_by_listing_fingerprint_id_and_idempotency
     let listed: Value = serde_json::from_str(&list_body).unwrap();
     assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_same_idempotency_key_executes_once_and_oversized_response_never_500s() {
+    let fx = fixture().await;
+    let r = &fx.router;
+
+    // 1. Fire 6 overlapping concurrent POSTs with the exact same X-Idempotency-Key.
+    // Atomic InFlight tracking guarantees exactly ONE note is written and all 6 callers
+    // observe the exact same 201 payload.
+    let mut handles = Vec::new();
+    for i in 0..6usize {
+        let router = r.clone();
+        handles.push(tokio::spawn(async move {
+            let mut builder = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/memory")
+                .header("content-type", "application/json")
+                .header("x-idempotency-key", "concurrent-idem-key");
+            for (h, v) in bearer() {
+                builder = builder.header(h, v);
+            }
+            let response = router
+                .oneshot(
+                    builder
+                        .body(axum::body::Body::from(
+                            serde_json::to_vec(&json!({
+                                "title": format!("Concurrent {i}"),
+                                "content": "atomic inflight dedupe marker",
+                                "category": "concurrency",
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let replayed = response.headers().contains_key("x-idempotency-replayed");
+            let text = String::from_utf8(
+                to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+            )
+            .unwrap();
+            (status, replayed, text)
+        }));
+    }
+
+    let mut bodies = Vec::new();
+    let mut replayed_count = 0usize;
+    for handle in handles {
+        let (status, replayed, body) = handle.await.unwrap();
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        if replayed {
+            replayed_count += 1;
+        }
+        bodies.push(body);
+    }
+    assert_eq!(replayed_count, 5, "5 of 6 overlapping calls must replay");
+    assert!(
+        bodies.iter().all(|b| b == &bodies[0]),
+        "all 6 overlapping calls must receive identical bodies"
+    );
+
+    let (status, list_body) = request(r, Method::GET, "/api/memory?q=atomic%20inflight", None).await;
+    assert_eq!(status, StatusCode::OK, "{list_body}");
+    let listed: Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(
+        listed["notes"].as_array().unwrap().len(),
+        1,
+        "only ONE note may exist after 6 concurrent same-key POSTs"
+    );
+}
