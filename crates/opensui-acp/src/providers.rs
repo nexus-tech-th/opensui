@@ -689,21 +689,26 @@ impl ProviderAdapter for CodexCliAdapter {
             compose_cli_prompt(&req)
         );
         let mut args = vec!["exec".into()];
-        if let Some(sid) = &req.resume_session_id {
-            args.extend(["resume".into(), sid.clone()]);
+        let resume_session = req.resume_session_id.clone();
+        if resume_session.is_some() {
+            args.push("resume".into());
         }
         args.extend([
             "--json".into(),
             "--skip-git-repo-check".into(),
             "--model".into(),
             req.model.clone(),
-            "--sandbox".into(),
-            match req.permission_ceiling {
-                AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => "read-only",
-                _ => "workspace-write",
-            }
-            .into(),
         ]);
+        if resume_session.is_none() {
+            args.extend([
+                "--sandbox".into(),
+                match req.permission_ceiling {
+                    AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => "read-only",
+                    _ => "workspace-write",
+                }
+                .into(),
+            ]);
+        }
         let mut env = mcp_env(&req);
         if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
             args.extend([
@@ -717,6 +722,9 @@ impl ProviderAdapter for CodexCliAdapter {
                 "-c".into(),
                 "mcp_servers.opensui.env_vars=[\"OPENSUI_MCP_URL\",\"OPENSUI_MCP_TOKEN\"]".into(),
             ]);
+        }
+        if let Some(sid) = resume_session {
+            args.push(sid);
         }
         args.push("-".into());
         let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), codex_delta_parser());

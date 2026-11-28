@@ -227,3 +227,30 @@ printf '%s\n' "{{\"type\":\"result\",\"session_id\":\"tier1-session\",\"result\"
     let _ = std::fs::remove_file(&marker);
     assert_eq!(r.assistant_text, "bwrap-private-tmp");
 }
+
+#[tokio::test]
+async fn codex_resume_uses_valid_resume_subcommand_shape_without_sandbox_flag() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    write_fake(&bin, "codex", r#"#!/bin/sh
+printf '%s
+' "$@" > argv.txt
+cat >/dev/null
+printf '%s
+' '{"type":"thread.started","thread_id":"codex-resume-1"}'
+printf '%s
+' '{"type":"response.output_text.delta","delta":"resumed"}'
+"#);
+    let _p = FakePath::install(&bin);
+    let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    req.resume_session_id = Some("codex-resume-1".into());
+    let r = CodexCliAdapter.execute_turn(req).await.unwrap();
+    assert_eq!(r.provider_session_id, "codex-resume-1");
+    let lines = read(&ws.join("argv.txt"));
+    let argv: Vec<&str> = lines.lines().collect();
+    assert_eq!(argv.first(), Some(&"exec"));
+    assert_eq!(argv.get(1), Some(&"resume"));
+    assert!(argv.iter().any(|v| *v == "codex-resume-1"));
+    assert!(!argv.iter().any(|v| *v == "--sandbox"));
+    assert_eq!(argv.last(), Some(&"-"));
+}
