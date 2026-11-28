@@ -1653,6 +1653,7 @@ name = "opensui-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "opensui-acp",
  "opensui-connect",
@@ -1664,11 +1665,15 @@ dependencies = [
  "opensui-server",
  "opensui-vault",
  "rand 0.8.8",
+ "regex",
  "reqwest",
  "serde_json",
+ "sqlx",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
