@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">OpenSUI Sui Droplet</title>
+  <desc id="desc">A warm aqua water droplet with a friendly resting face.</desc>
+  <defs>
+    <radialGradient id="body" cx="38%" cy="25%" r="78%">
+      <stop offset="0%" stop-color="#e8fbff"/>
+      <stop offset="42%" stop-color="#79dcff"/>
+      <stop offset="100%" stop-color="#2497dc"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#7de5ff" stop-opacity="0.18"/>
+    </linearGradient>
+    <filter id="softShadow" x="-30%" y="-20%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="12" stdDeviation="12" flood-color="#075985" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+  <path filter="url(#softShadow)" fill="url(#body)" d="M128 19C112 48 82 82 63 116c-14 25-16 55-3 80 15 28 43 43 68 43s53-15 68-43c13-25 11-55-3-80-19-34-49-68-65-97Z"/>
+  <path fill="none" stroke="url(#rim)" stroke-width="7" stroke-linecap="round" d="M126 32c-15 27-44 59-60 91-11 23-12 48-1 70"/>
+  <ellipse cx="94" cy="91" rx="19" ry="31" fill="#ffffff" opacity="0.32" transform="rotate(18 94 91)"/>
+  <circle cx="97" cy="151" r="10" fill="#12384f"/>
+  <circle cx="159" cy="151" r="10" fill="#12384f"/>
+  <circle cx="100.5" cy="147.5" r="3.2" fill="#ffffff"/>
+  <circle cx="162.5" cy="147.5" r="3.2" fill="#ffffff"/>
+  <path fill="none" stroke="#12384f" stroke-width="7" stroke-linecap="round" d="M111 177c10 10 24 10 34 0"/>
+  <circle cx="76" cy="169" r="10" fill="#ff9eb5" opacity="0.42"/>
+  <circle cx="180" cy="169" r="10" fill="#ff9eb5" opacity="0.42"/>
+</svg>
