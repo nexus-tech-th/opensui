@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use opensui_engine::orchestrator::EngineMcpBackend;
@@ -39,13 +39,20 @@ pub async fn serve(
 }
 
 pub fn build_router(engine: Arc<OrchestratorEngine>) -> Router {
+    build_router_with_web_dist(engine, web_dist_dir())
+}
+
+pub fn build_router_with_web_dist(
+    engine: Arc<OrchestratorEngine>,
+    web_dist: Option<PathBuf>,
+) -> Router {
     let mcp = McpServer::new(
         engine.mcp_sessions().clone(),
         Arc::new(EngineMcpBackend(Arc::clone(&engine))),
     );
     let state = AppState { engine, mcp };
 
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/providers", get(list_providers))
         .route("/api/agents", get(list_agents).post(create_agent))
@@ -103,23 +110,28 @@ pub fn build_router(engine: Arc<OrchestratorEngine>) -> Router {
         )
         .route("/api/oauth-tunnel/start", post(start_oauth_tunnel))
         .route("/api/oauth-tunnel/callback", post(oauth_tunnel_callback))
+        .route("/api/{*rest}", any(api_not_found))
         .route("/routines/{filename}", get(routine_ics_feed))
         .route("/mcp", post(handle_mcp))
-        .route("/ws", get(ws_upgrade))
+        .route("/ws", get(ws_upgrade));
+
+    if let Some(dist) = web_dist {
+        router = router.fallback_service(
+            ServeDir::new(&dist).fallback(ServeFile::new(dist.join("index.html"))),
+        );
+    }
+
+    router
         .layer(middleware::from_fn_with_state(
             state.clone(),
             loopback_security_middleware,
         ))
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state)
+}
 
-    if let Some(dist) = web_dist_dir() {
-        router.fallback_service(
-            ServeDir::new(&dist).fallback(ServeFile::new(dist.join("index.html"))),
-        )
-    } else {
-        router
-    }
+async fn api_not_found() -> Response {
+    json_error(StatusCode::NOT_FOUND, "not_found")
 }
 
 /// Loopback daemon security boundary. Host validation defeats DNS rebinding on every route;

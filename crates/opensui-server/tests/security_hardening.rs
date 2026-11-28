@@ -8,7 +8,7 @@ use opensui_engine::OrchestratorEngine;
 use opensui_protocol::{
     AccessPolicy, AttentionKind, BusyMessageMode, CreateAgentRequest, ExecutionRole,
 };
-use opensui_server::build_router;
+use opensui_server::{build_router, build_router_with_web_dist};
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -225,4 +225,47 @@ async fn secrets_attention_and_path_security_contracts_fail_closed() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn spa_fallback_still_enforces_host_cookie_and_api_404() {
+    let (engine, _) = fixture().await;
+    let dist = tempfile::tempdir().unwrap();
+    std::fs::write(dist.path().join("index.html"), "<!doctype html><div id=root></div>").unwrap();
+    let router = build_router_with_web_dist(engine, Some(dist.path().to_path_buf()));
+    let auth = loopback();
+
+    // Foreign Host on / must be blocked even with SPA fallback mounted.
+    let (status, _) = request(&router, Method::GET, "/", &[("host", "rebind.evil")], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Loopback GET / must succeed and set the HttpOnly SameSite=Strict session cookie.
+    let root_resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header("host", "127.0.0.1:4310")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    let cookie = root_resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cookie.contains("opensui_session="));
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("SameSite=Strict"));
+
+    // Unknown /api/* must NEVER fall through to SPA 200 index.html.
+    let (status, _) = request(&router, Method::GET, "/api/unknown", &[("host", "127.0.0.1:4310")], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = request(&router, Method::GET, "/api/unknown", &auth, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("not_found"));
 }
