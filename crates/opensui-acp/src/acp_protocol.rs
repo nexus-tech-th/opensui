@@ -34,6 +34,11 @@ const MAX_FILE_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEFAULT_TERMINAL_OUTPUT_LIMIT: usize = 64 * 1024;
 const MAX_TERMINAL_OUTPUT_LIMIT: usize = 1024 * 1024;
 
+#[cfg(unix)]
+type WorkspacePin = OwnedFd;
+#[cfg(not(unix))]
+type WorkspacePin = ();
+
 /// Resolved executable invocation for an ACP-speaking agent. `program` is either
 /// a PATH-resolved executable (`npx`, `uvx`, a user override) or an absolute
 /// registry-installed binary path.
@@ -802,32 +807,37 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     max_bytes: usize,
 ) -> Result<Option<()>, String> {
     buffer.clear();
+    let mut bytes = Vec::new();
     loop {
         let available = reader
             .fill_buf()
             .await
             .map_err(|err| format!("framing read failed: {err}"))?;
         if available.is_empty() {
-            return if buffer.is_empty() {
-                Ok(None)
-            } else {
-                // EOF without a newline is still a complete final line, but it
-                // can never exceed max_bytes because every chunk is prechecked.
-                Ok(Some(()))
-            };
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            // EOF without a newline is still a complete final line. Decode only
+            // after all bytes are present so multibyte UTF-8 sequences may span
+            // arbitrarily small reader chunks.
+            *buffer = String::from_utf8(bytes)
+                .map_err(|_| "framing line is not valid UTF-8".to_string())?;
+            return Ok(Some(()));
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let chunk_len = newline.map(|index| index + 1).unwrap_or(available.len());
-        if buffer.len().saturating_add(chunk_len) > max_bytes {
+        if bytes.len().saturating_add(chunk_len) > max_bytes {
             return Err(format!("framing line exceeded {max_bytes} bytes"));
         }
-        let chunk = &available[..chunk_len];
-        let text = std::str::from_utf8(chunk)
-            .map_err(|_| "framing line is not valid UTF-8".to_string())?;
-        buffer.push_str(text);
+        bytes
+            .try_reserve_exact(chunk_len)
+            .map_err(|_| "framing line allocation failed".to_string())?;
+        bytes.extend_from_slice(&available[..chunk_len]);
         let consumed = chunk_len;
         reader.consume(consumed);
         if newline.is_some() {
+            *buffer = String::from_utf8(bytes)
+                .map_err(|_| "framing line is not valid UTF-8".to_string())?;
             return Ok(Some(()));
         }
     }
@@ -1475,15 +1485,13 @@ fn shell_script_commands(script: &str) -> Result<Vec<Vec<String>>, String> {
     if script.len() > 1024 * 1024 {
         return Err("shell payload exceeds the machine-analysis size cap".into());
     }
-    // Command substitution and process substitution are intentionally not
-    // approximated: their nested text is itself executable shell syntax.
-    if script.contains("$(")
-        || script.contains('`')
-        || script.contains("${")
-        || script.contains("<(")
-        || script.contains(">(")
-    {
-        return Err("shell payload contains command/process substitution".into());
+    // Mediated shell payloads are deliberately limited to literal command
+    // pipelines. Any expansion or redirection is outside that strict model.
+    if script.contains('$') || script.contains('`') {
+        return Err("shell payload contains expansion or command substitution".into());
+    }
+    if script.contains('<') || script.contains('>') {
+        return Err("shell payload contains redirection".into());
     }
 
     let mut commands = Vec::new();
@@ -1631,6 +1639,49 @@ fn unwrap_sudo_invocation(args: &[String]) -> Result<Option<(String, Vec<String>
     Err("sudo invocation does not expose an executable".into())
 }
 
+fn validate_shell_command_segment(words: &[String]) -> Result<(), String> {
+    let Some((first, _)) = words.split_first() else {
+        return Err("shell segment does not expose a command".into());
+    };
+    if first == "!" || first.starts_with('!') {
+        return Err("shell negation is not machine-checkable".into());
+    }
+    if first
+        .split_once('=')
+        .map(|(name, _)| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                && !name.chars().next().unwrap_or('0').is_ascii_digit()
+        })
+        .unwrap_or(false)
+    {
+        return Err("shell assignment prefixes are not allowed in mediated commands".into());
+    }
+    if first.contains(['*', '?', '[', ']']) {
+        return Err("shell glob metacharacters are not allowed in command position".into());
+    }
+    if matches!(
+        executable_basename(first).as_str(),
+        "eval"
+            | "builtin"
+            | "source"
+            | "."
+            | "exec"
+            | "command"
+            | "xargs"
+            | "trap"
+            | "alias"
+            | "function"
+            | "set"
+            | "shopt"
+    ) {
+        return Err("shell indirection/meta builtins are not machine-checkable".into());
+    }
+    Ok(())
+}
+
 fn semantic_invocations(
     command: &str,
     args: &[String],
@@ -1640,10 +1691,19 @@ fn semantic_invocations(
         return Err("wrapper command nesting is too deep to analyze".into());
     }
     let base = executable_basename(command);
-    if matches!(base.as_str(), "eval" | "xargs") {
+    if matches!(base.as_str(), "eval" | "builtin" | "source" | "." | "xargs") {
         return Err(format!(
             "'{base}' command indirection is not machine-checkable"
         ));
+    }
+    if matches!(base.as_str(), "command" | "exec")
+        && args
+            .iter()
+            .take_while(|arg| arg.starts_with('-'))
+            .next()
+            .is_some()
+    {
+        return Err(format!("'{base}' wrapper flags are not machine-checkable"));
     }
     let mut out = vec![
         std::iter::once(command.to_string())
@@ -1662,6 +1722,7 @@ fn semantic_invocations(
             return Err("shell payload does not expose a command".into());
         }
         for words in script_commands {
+            validate_shell_command_segment(&words)?;
             let Some((inner, inner_args)) = words.split_first() else {
                 continue;
             };
@@ -1817,8 +1878,7 @@ struct ClientRequestHandler {
     sandbox_tier: SandboxTier,
     container_image: Option<String>,
     redaction: RedactionRegistry,
-    #[cfg(unix)]
-    workspace_fd: Option<OwnedFd>,
+    workspace_fd: Result<WorkspacePin, String>,
     terminals: TerminalManager,
     permission_log: Mutex<Vec<Value>>,
 }
@@ -1832,18 +1892,47 @@ impl ClientRequestHandler {
         redaction: RedactionRegistry,
     ) -> Self {
         #[cfg(unix)]
-        let workspace_fd = open_workspace_root(&workspace_root).ok();
+        let workspace_fd = open_workspace_root(&workspace_root).map_err(|(_, message)| message);
+        #[cfg(not(unix))]
+        let workspace_fd = Err(
+            "descriptor-relative filesystem mediation is unavailable on non-Unix platforms"
+                .to_string(),
+        );
         Self {
             workspace_root,
             permission_ceiling,
             sandbox_tier,
             container_image,
-            #[cfg(unix)]
             workspace_fd,
             redaction,
             terminals: TerminalManager::new(),
             permission_log: Mutex::new(Vec::new()),
         }
+    }
+
+    #[cfg(unix)]
+    fn pinned_workspace_fd(&self) -> Result<WorkspacePin, (i64, String)> {
+        let fd = self.workspace_fd.as_ref().map_err(|message| {
+            (
+                -32001,
+                format!("canonical workspace descriptor is unavailable: {message}"),
+            )
+        })?;
+        duplicate_workspace_fd(fd)
+    }
+
+    #[cfg(not(unix))]
+    fn pinned_workspace_fd(&self) -> Result<WorkspacePin, (i64, String)> {
+        let message = self
+            .workspace_fd
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| {
+                "descriptor-relative filesystem mediation is unavailable on non-Unix platforms"
+                    .to_string()
+            });
+        Err((-32001, message))
     }
 
     fn permission_decisions(&self) -> Vec<Value> {
@@ -2034,8 +2123,11 @@ impl ClientRequestHandler {
                 }
             }
             "fetch" => {
-                if self.permission_ceiling >= AccessPolicy::AutonomousPr {
-                    reason = "fetch is inside autonomous PR ceiling".into();
+                if locations.is_empty() {
+                    reason = "fetch request did not expose verifiable locations".into();
+                    false
+                } else if self.permission_ceiling >= AccessPolicy::AutonomousPr {
+                    reason = "fetch with explicit locations is inside autonomous PR ceiling".into();
                     true
                 } else {
                     reason = "network fetch is outside the interactive permission ceiling".into();
@@ -2065,11 +2157,7 @@ impl ClientRequestHandler {
             .max(1) as usize;
         let limit = params.get("limit").and_then(Value::as_u64);
         let workspace = self.workspace_root.clone();
-        let pinned_root = self
-            .workspace_fd
-            .as_ref()
-            .map(duplicate_workspace_fd)
-            .transpose()?;
+        let pinned_root = self.pinned_workspace_fd()?;
         let content = tokio::task::spawn_blocking(move || {
             read_workspace_file_pinned(&workspace, &path, pinned_root)
         })
@@ -2139,11 +2227,7 @@ impl ClientRequestHandler {
         }
         let bytes = content.as_bytes().to_vec();
         let workspace = self.workspace_root.clone();
-        let pinned_root = self
-            .workspace_fd
-            .as_ref()
-            .map(duplicate_workspace_fd)
-            .transpose()?;
+        let pinned_root = self.pinned_workspace_fd()?;
         tokio::task::spawn_blocking(move || {
             write_workspace_file_pinned(&workspace, &path, &bytes, pinned_root)
         })
@@ -2272,14 +2356,11 @@ fn duplicate_workspace_fd(fd: &OwnedFd) -> Result<OwnedFd, (i64, String)> {
 fn open_workspace_parent_read(
     workspace: &Path,
     input: &Path,
-    pinned_root: Option<OwnedFd>,
+    pinned_root: WorkspacePin,
 ) -> Result<(OwnedFd, OsString), (i64, String)> {
     let components = workspace_relative_components(workspace, input)?;
     let (leaf, directories) = components.split_last().expect("non-empty components");
-    let mut fd = match pinned_root {
-        Some(fd) => fd,
-        None => open_workspace_root(workspace)?,
-    };
+    let mut fd = pinned_root;
     for component in directories {
         fd = openat_dir(fd.as_raw_fd(), component)?;
     }
@@ -2290,7 +2371,7 @@ fn open_workspace_parent_read(
 fn read_workspace_file_pinned(
     workspace: &Path,
     input: &Path,
-    pinned_root: Option<OwnedFd>,
+    pinned_root: WorkspacePin,
 ) -> Result<String, (i64, String)> {
     let (parent, leaf) = open_workspace_parent_read(workspace, input, pinned_root)?;
     let name = c_path_component(&leaf)?;
@@ -2359,14 +2440,11 @@ fn write_workspace_file_pinned(
     workspace: &Path,
     input: &Path,
     bytes: &[u8],
-    pinned_root: Option<OwnedFd>,
+    pinned_root: WorkspacePin,
 ) -> Result<(), (i64, String)> {
     let components = workspace_relative_components(workspace, input)?;
     let (leaf, directories) = components.split_last().expect("non-empty components");
-    let mut parent = match pinned_root {
-        Some(fd) => fd,
-        None => open_workspace_root(workspace)?,
-    };
+    let mut parent = pinned_root;
     for component in directories {
         parent = open_or_create_dir(parent.as_raw_fd(), component)?;
     }
@@ -2446,7 +2524,11 @@ fn write_workspace_file_pinned(
 }
 
 #[cfg(not(unix))]
-fn read_workspace_file_pinned(_workspace: &Path, _input: &Path) -> Result<String, (i64, String)> {
+fn read_workspace_file_pinned(
+    _workspace: &Path,
+    _input: &Path,
+    _pinned_root: WorkspacePin,
+) -> Result<String, (i64, String)> {
     Err((
         -32001,
         "descriptor-relative filesystem mediation is unavailable on non-Unix platforms".into(),
@@ -2458,6 +2540,7 @@ fn write_workspace_file_pinned(
     _workspace: &Path,
     _input: &Path,
     _bytes: &[u8],
+    _pinned_root: WorkspacePin,
 ) -> Result<(), (i64, String)> {
     Err((
         -32001,
@@ -3056,6 +3139,18 @@ mod tests {
         assert!(!evaluation.allowed);
     }
 
+    #[tokio::test]
+    async fn bounded_line_reader_decodes_utf8_split_across_tiny_chunks() {
+        let text = "สวัสดี 😀\n";
+        let mut reader = BufReader::with_capacity(2, text.as_bytes());
+        let mut line = String::new();
+        read_bounded_line(&mut reader, &mut line, 1024)
+            .await
+            .unwrap()
+            .expect("line present");
+        assert_eq!(line, text);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn terminal_creation_cap_is_atomic_under_concurrency() {
@@ -3117,28 +3212,31 @@ mod tests {
         assert!(read_workspace_file_pinned(
             &workspace,
             &workspace.join("linked-parent/secret.txt"),
-            None
+            open_workspace_root(&workspace).unwrap()
         )
         .is_err());
         assert!(write_workspace_file_pinned(
             &workspace,
             &workspace.join("linked-parent/new.txt"),
             b"bad",
-            None
+            open_workspace_root(&workspace).unwrap()
         )
         .is_err());
 
         std::fs::write(workspace.join("real.txt"), "real").unwrap();
         std::os::unix::fs::symlink(workspace.join("real.txt"), workspace.join("leaf-link"))
             .unwrap();
-        assert!(
-            read_workspace_file_pinned(&workspace, &workspace.join("leaf-link"), None).is_err()
-        );
+        assert!(read_workspace_file_pinned(
+            &workspace,
+            &workspace.join("leaf-link"),
+            open_workspace_root(&workspace).unwrap()
+        )
+        .is_err());
         assert!(write_workspace_file_pinned(
             &workspace,
             &workspace.join("leaf-link"),
             b"bad",
-            None
+            open_workspace_root(&workspace).unwrap()
         )
         .is_err());
 
@@ -3146,7 +3244,7 @@ mod tests {
             &workspace,
             &workspace.join("new/nested/file.txt"),
             b"nested",
-            None,
+            open_workspace_root(&workspace).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -3156,9 +3254,12 @@ mod tests {
 
         let oversized = vec![b'x'; MAX_FILE_READ_BYTES + 1];
         std::fs::write(workspace.join("oversized.txt"), oversized).unwrap();
-        assert!(
-            read_workspace_file_pinned(&workspace, &workspace.join("oversized.txt"), None).is_err()
-        );
+        assert!(read_workspace_file_pinned(
+            &workspace,
+            &workspace.join("oversized.txt"),
+            open_workspace_root(&workspace).unwrap()
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -3201,6 +3302,14 @@ mod tests {
             ("/bin/sh", vec!["-c", "echo ok; env /bin/rm -rf /"]),
             ("/bin/sh", vec!["-c", "echo ok; echo / | xargs rm -rf"]),
             ("env", vec!["-u", "X", "/bin/rm", "-rf", "/"]),
+            ("sh", vec!["-c", "! rm -rf ~"]),
+            ("sh", vec!["-c", "2>/dev/null rm -rf ~"]),
+            ("sh", vec!["-c", "X=1 rm -rf ~"]),
+            ("sh", vec!["-c", "/bin/r[m] -rf ~"]),
+            ("sh", vec!["-c", "T=$HOME; rm -rf \"$T\""]),
+            ("bash", vec!["-c", "builtin eval \"rm -rf ~\""]),
+            ("command", vec!["-p", "rm", "-rf", "/"]),
+            ("exec", vec!["-c", "rm", "-rf", "/"]),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert!(
@@ -3253,6 +3362,15 @@ mod tests {
             }
         }));
         assert!(!evaluation.allowed, "{}", evaluation.reason);
+
+        let fetch = handler.evaluate_permission(&json!({
+            "toolCall": {
+                "kind": "fetch",
+                "locations": [],
+                "rawInput": {"url": "https://example.com"}
+            }
+        }));
+        assert!(!fetch.allowed, "{}", fetch.reason);
     }
 
     #[test]
