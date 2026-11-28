@@ -733,3 +733,689 @@ async fn stale_running_outbox_rows_are_requeued() {
         .unwrap();
     assert_eq!(status, "PENDING");
 }
+
+
+// ---------- R3b regression tests ----------
+
+fn structured_response(
+    _req: &opensui_acp::ProviderTurnRequest,
+    valid: bool,
+) -> ProviderTurnResponse {
+    ProviderTurnResponse {
+        provider_session_id: format!("sess_{}", uuid::Uuid::new_v4().simple()),
+        assistant_text: "done".into(),
+        usage: TokenUsage {
+            uncached_input_tokens: 64,
+            cached_input_tokens: 0,
+            output_tokens: 32,
+            reasoning_tokens: 8,
+        },
+        resumed_existing_session: false,
+        structured_output: if valid {
+            Some(json!({
+                "summary": "implemented the slice",
+                "files_changed": ["src/core/mod.rs"],
+                "verification": {"passed": true},
+                "risks": []
+            }))
+        } else {
+            // Missing required keys: schema validation must fail terminally.
+            Some(json!({"unexpected": true}))
+        },
+        metadata: json!({"mock": true}),
+    }
+}
+
+/// P1-13: with Account A exhausted (90% used) and Account B fresh (20% used) on the same
+/// provider, a turn whose concrete binding is Account A MUST defer — the freshness of
+/// sibling Account B must never launder headroom across accounts.
+#[tokio::test]
+async fn multi_account_reserve_binds_to_the_concrete_execution_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (_agent, thread) = agent_and_thread(&engine, &repo_path).await;
+
+    let snap = |account: &str, used: f64| json!({"provider":"mock", "snapshot": {
+        "provider_account_id": account,
+        "checked_at": chrono::Utc::now(),
+        "windows": [{
+            "id": "session", "kind": "session", "label": "session",
+            "used_percent": used,
+            "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
+            "window_duration_mins": 300,
+            "model_ids": ["mock-model"], "provider_ids": null,
+            "unit": "percent_only", "used_amount": null, "limit_amount": null
+        }],
+        "reset_credits": null, "zero_spend_cap": false,
+        "evidence": "native_exact", "staleness_seconds": 0,
+        "unavailable": null, "raw_hash": null
+    }});
+
+    // Phase 1: only Account A exists (fresh) — a user turn executes and binds sticky to A.
+    engine.ingest_quota_snapshot(snap("acct-a", 50.0)).await.unwrap();
+    engine
+        .execute_turn(&thread.id, "bind me", CreatedBy::User, false)
+        .await
+        .unwrap();
+    let bound: Option<String> = sqlx::query_scalar(
+        "SELECT provider_account_id FROM usage_ledger WHERE thread_id = ? AND provider_account_id IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(bound.as_deref(), Some("acct-a"), "first turn must bind account A");
+
+    // Phase 2: A degrades to 90% used (10% remaining); fresh Account B appears at 20% used.
+    engine.ingest_quota_snapshot(snap("acct-a", 90.0)).await.unwrap();
+    engine.ingest_quota_snapshot(snap("acct-b", 20.0)).await.unwrap();
+
+    // A background turn bound to A must defer DESPITE B having 80% headroom.
+    let deferred = engine
+        .execute_turn(&thread.id, "background work", CreatedBy::System, false)
+        .await;
+    assert!(
+        deferred.is_err(),
+        "turn bound to exhausted account A must not launder headroom through fresh account B"
+    );
+}
+
+/// P1-11: a human takeover landing while the provider executes must cancel/preempt the
+/// turn and commit ZERO post-takeover assistant messages, usage rows, or checkpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            // Slow provider: the takeover lands while execution is in flight.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Ok(response(&req, "slow completion"))
+        }),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (_agent, thread) = agent_and_thread(&engine, &repo_path).await;
+
+    let engine2 = Arc::clone(&engine);
+    let tid = thread.id.clone();
+    let turn = tokio::spawn(async move {
+        engine2
+            .execute_turn(&tid, "long running work", CreatedBy::User, false)
+            .await
+    });
+    // Let the turn enter provider execution, then take over.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    engine
+        .create_thread_takeover(&thread.id, &json!({"user_note": "stop"}))
+        .await
+        .unwrap();
+
+    let outcome = turn.await.unwrap();
+    assert!(
+        outcome.is_err(),
+        "preempted turn must not succeed after takeover"
+    );
+
+    // Zero post-takeover writes: no assistant message, no usage rows for this turn.
+    let assistant_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant'",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(assistant_count, 0, "post-takeover assistant message committed");
+    let usage_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ?")
+            .bind(&thread.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(usage_count, 0, "post-takeover usage row committed");
+}
+
+/// P1-3: invalid structured output escaping the closed loop routes to the terminal
+/// finalizer — task Failed, in-memory locks released (a second overlapping delegation
+/// succeeds), and the parent durably woken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verification_error_finalizer_fails_task_releases_locks_and_wakes_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| Ok(structured_response(&req, false))),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (_agent, thread) = agent_and_thread(&engine, &repo_path).await;
+
+    let req = DelegateTaskRequest {
+        client_request_id: Some("finalizer-test".into()),
+        title: "schema-invalid child".into(),
+        task: "produce output".into(),
+        role: DelegationRole::Implementation,
+        target: None,
+        isolation: IsolationMode::Shared,
+        base_ref: None,
+        target_paths: vec!["src/core/**".into()],
+        verify_command: None,
+        max_retries: 0,
+        requested_access_policy: None,
+        output_schema: Some(opensui_missions::default_worker_output_schema()),
+        mode: DelegationMode::Async,
+    };
+    let task = engine.spawn_delegated_task(&thread.id, req).await.unwrap();
+
+    // Wait for terminal state.
+    let mut terminal = None;
+    for _ in 0..100 {
+        let t = engine.db().get_delegated_task(&task.id).await.unwrap();
+        if matches!(t.work_state, WorkState::Failed | WorkState::ResultAvailable | WorkState::Cancelled) {
+            terminal = Some(t);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let terminal = terminal.expect("task never reached terminal state");
+    assert_eq!(
+        terminal.work_state,
+        WorkState::Failed,
+        "invalid structured output must fail the task terminally"
+    );
+
+    // Locks released: a second delegation overlapping the same paths must succeed.
+    let req2 = DelegateTaskRequest {
+        client_request_id: Some("finalizer-test-2".into()),
+        title: "overlap probe".into(),
+        task: "probe".into(),
+        role: DelegationRole::Implementation,
+        target: None,
+        isolation: IsolationMode::Shared,
+        base_ref: None,
+        target_paths: vec!["src/core/**".into()],
+        verify_command: None,
+        max_retries: 0,
+        requested_access_policy: None,
+        output_schema: None,
+        mode: DelegationMode::Async,
+    };
+    engine
+        .spawn_delegated_task(&thread.id, req2)
+        .await
+        .expect("in-memory path locks were not released after terminal failure");
+
+    // Parent woken: either the inline wake already appended the wakeup prompt or the
+    // durable idempotent outbox effect guarantees it.
+    let woken_messages: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND content LIKE '%Delegated Subagent Completion Wakeup%'",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let wake_effects: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_effects WHERE payload_json LIKE '%Delegated Subagent Completion Wakeup%'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        woken_messages + wake_effects > 0,
+        "parent was never woken after terminal failure"
+    );
+}
+
+
+/// Helper: engine with a structured-output-valid mock for mission child loops.
+async fn mission_engine(
+    tmp: &tempfile::TempDir,
+) -> (Arc<OrchestratorEngine>, Database, String) {
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| Ok(structured_response(&req, true))),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees-m"),
+        RedactionRegistry::new(),
+        None,
+    );
+    (engine, db, repo_path)
+}
+
+fn greenfield_config() -> serde_json::Value {
+    json!({
+        "greenfield": {"milestones": [{
+            "key": "foundation",
+            "title": "Foundation",
+            "target_paths": ["src/**"],
+            "acceptance_criteria": ["foundation exists"],
+            "slices": [{
+                "key": "core",
+                "title": "Core slice",
+                "target_paths": ["src/core/**"],
+                "acceptance_criteria": ["core behavior verified"]
+            }]
+        }]}
+    })
+}
+
+/// P1-2: mission tick -> fast child finishes -> attempt terminal, item out of Delegated,
+/// durable + in-memory locks released, MissionUpdated semantics intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mission_reconcile_e2e_terminal_child_releases_locks_and_completes_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db, repo_path) = mission_engine(&tmp).await;
+    let mission = engine
+        .create_mission_with_config(
+            "reconcile mission",
+            "greenfield_build",
+            Some(&repo_path),
+            Some("build slices"),
+            Some(&greenfield_config()),
+        )
+        .await
+        .unwrap();
+
+    // The first tick provisions the orchestrator thread and initializes the plan;
+    // dispatch happens once items exist and are ready.
+    let tick1 = engine.mission_tick(&mission.id).await.unwrap();
+    let tick2 = engine.mission_tick(&mission.id).await.unwrap();
+    let dbg_ticks = json!({"t1": tick1, "t2": tick2});
+
+    // Wait until every attempt is terminal.
+    let mut terminal_rows = 0i64;
+    let mut total = 0i64;
+    for _ in 0..160 {
+        total = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mission_attempts a JOIN mission_items i ON i.id = a.mission_item_id WHERE i.mission_id = ?",
+        )
+        .bind(&mission.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        terminal_rows = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mission_attempts a JOIN mission_items i ON i.id = a.mission_item_id WHERE i.mission_id = ? AND a.status IN ('COMPLETED','FAILED','CANCELLED')",
+        )
+        .bind(&mission.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        if total > 0 && terminal_rows == total {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(total > 0, "tick never created mission attempts: {}", serde_json::to_string_pretty(&dbg_ticks).unwrap());
+    assert_eq!(
+        terminal_rows, total,
+        "not all attempts reconciled to terminal states ({terminal_rows}/{total})"
+    );
+
+    // Items must be out of DELEGATED — completed or retrying/failed, never stuck.
+    let stuck: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mission_items WHERE mission_id = ? AND status IN ('DELEGATED','RUNNING')",
+    )
+    .bind(&mission.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(stuck, 0, "mission items stuck in Delegated/Running");
+
+    // At least one item actually completed.
+    let done: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mission_items WHERE mission_id = ? AND status IN ('DONE','COMPLETED')",
+    )
+    .bind(&mission.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(done >= 1, "no mission item completed; reconcile outcome wrong");
+
+    // Durable locks released.
+    let active_locks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM target_path_locks WHERE status = 'ACTIVE'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(active_locks, 0, "durable target path locks never released");
+}
+
+/// P1-4: two concurrent ticks of the same mission never double-dispatch a single item —
+/// exactly one attempt exists per item even under the race.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_mission_tick_never_double_dispatches_items() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db, repo_path) = mission_engine(&tmp).await;
+    let mission = engine
+        .create_mission_with_config(
+            "race mission",
+            "greenfield_build",
+            Some(&repo_path),
+            Some("build slices"),
+            Some(&greenfield_config()),
+        )
+        .await
+        .unwrap();
+
+    let (a, b) = {
+        let e1 = Arc::clone(&engine);
+        let e2 = Arc::clone(&engine);
+        let m1 = mission.id.clone();
+        let m2 = mission.id.clone();
+        tokio::join!(
+            async move { e1.mission_tick(&m1).await },
+            async move { e2.mission_tick(&m2).await },
+        )
+    };
+    assert!(a.is_ok(), "first tick failed: {:?}", a.err());
+    assert!(b.is_ok(), "second tick failed: {:?}", b.err());
+
+    // No item may have more than one non-compensated attempt, and no duplicated rows.
+    let duplicates: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (SELECT mission_item_id, COUNT(*) c FROM mission_attempts a JOIN mission_items i ON i.id = a.mission_item_id WHERE i.mission_id = ? GROUP BY mission_item_id HAVING c > 1)",
+    )
+    .bind(&mission.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(duplicates, 0, "concurrent ticks double-dispatched mission items");
+}
+
+/// P1-2/P1-3: cascading cancellation reconciles the mission and durably wakes the parent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_delegated_task_reconciles_and_wakes_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(structured_response(&req, true))
+        }),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (_agent, thread) = agent_and_thread(&engine, &repo_path).await;
+
+    let req = DelegateTaskRequest {
+        client_request_id: Some("cancel-test".into()),
+        title: "cancellable child".into(),
+        task: "long work".into(),
+        role: DelegationRole::Implementation,
+        target: None,
+        isolation: IsolationMode::Shared,
+        base_ref: None,
+        target_paths: vec!["src/**".into()],
+        verify_command: None,
+        max_retries: 0,
+        requested_access_policy: None,
+        output_schema: None,
+        mode: DelegationMode::Async,
+    };
+    let task = engine.spawn_delegated_task(&thread.id, req).await.unwrap();
+    let cancelled = engine
+        .cancel_delegated_task_cascade(&task.id, Some("test cancellation"))
+        .await
+        .unwrap();
+    assert!(cancelled.contains(&task.id));
+
+    // Durable parent wake guarantee exists.
+    let wake_effects: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_effects WHERE payload_json LIKE '%Delegated Subagent Completion Wakeup%'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let woken_inline: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND content LIKE '%Delegated Subagent Completion Wakeup%'",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        wake_effects + woken_inline > 0,
+        "cancellation never woke the parent"
+    );
+}
+
+/// P1-4: glob normalization — empty, `**`, and wildcarded paths collapse conservatively,
+/// and overlapping normalized scopes conflict while disjoint ones do not.
+#[test]
+fn glob_lock_normalization_is_conservative_and_deterministic() {
+    use opensui_missions::driver::normalize_target_lock_paths;
+    // Empty -> repo-wide.
+    assert_eq!(normalize_target_lock_paths(&[]), vec![".".to_string()]);
+    // Bare wildcards -> repo-wide.
+    assert_eq!(
+        normalize_target_lock_paths(&["**".to_string()]),
+        vec![".".to_string()]
+    );
+    assert_eq!(
+        normalize_target_lock_paths(&["*".to_string()]),
+        vec![".".to_string()]
+    );
+    // Directory-scoped globs truncate to their parent prefix.
+    assert_eq!(
+        normalize_target_lock_paths(&["src/*.rs".to_string()]),
+        vec!["src".to_string()]
+    );
+    assert_eq!(
+        normalize_target_lock_paths(&["crates/**".to_string()]),
+        vec!["crates".to_string()]
+    );
+    // First-segment wildcard -> repo-wide.
+    assert_eq!(
+        normalize_target_lock_paths(&["*.rs".to_string()]),
+        vec![".".to_string()]
+    );
+    // Overlap semantics through the shared detector.
+    assert!(opensui_missions::driver::path_globs_overlap(
+        &normalize_target_lock_paths(&["src/*.rs".to_string()])[0],
+        "src/core"
+    ));
+    assert!(opensui_missions::driver::path_globs_overlap(
+        &normalize_target_lock_paths(&[])[0],
+        "anything/at/all"
+    ));
+    assert!(!opensui_missions::driver::path_globs_overlap("src", "docs"));
+}
+
+/// P1-5/6/7 R3b: MCP cross-agent negative authorization matrix. A Worker-scoped caller
+/// must NEVER (a) read a victim's takeover by pairing their own thread_id with the
+/// victim's takeover_id, (b) see operator account metadata in quota_status, or
+/// (c) list wiki pages outside their own workspace containment root.
+#[tokio::test]
+async fn mcp_cross_agent_negative_matrix_denies_takeover_quota_and_wiki_confusion() {
+    use opensui_mcp::{ControlPlaneBackend, McpError, SessionClaims};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let outside = tmp.path().join("outside");
+    init_repo(&outside);
+    let outside_path = outside.to_string_lossy().to_string();
+
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (_victim_agent, victim_thread) = agent_and_thread(&engine, &repo_path).await;
+    let (attacker_agent, attacker_thread) = agent_and_thread(&engine, &repo_path).await;
+
+    // Victim has an active human takeover.
+    let takeover = engine
+        .create_thread_takeover(&victim_thread.id, &json!({"user_note": "victim pause"}))
+        .await
+        .unwrap();
+    let victim_takeover_id = takeover["takeover"]["id"].as_str().unwrap().to_string();
+
+    let worker_claims = || SessionClaims {
+        thread_id: attacker_thread.id.clone(),
+        agent_id: attacker_agent.id.clone(),
+        profile: RuntimeInstructionsProfile::Worker,
+        permission_ceiling: AccessPolicy::AskFirst,
+        pinned_tools: vec![],
+    };
+
+    // (a) attacker thread_id + victim takeover_id — the classic confused-deputy pair.
+    let denied = ControlPlaneBackend::takeover_status(
+        engine.as_ref(),
+        &worker_claims(),
+        json!({"thread_id": attacker_thread.id, "takeover_id": victim_takeover_id}),
+    )
+    .await;
+    assert!(
+        matches!(denied, Err(McpError::PermissionDenied(_))),
+        "cross-thread takeover pairing must be denied, got {denied:?}"
+    );
+
+    // Even WITHOUT the attacker thread_id, a victim takeover id alone must be denied
+    // for a worker whose own thread does not own it.
+    let denied = ControlPlaneBackend::takeover_status(
+        engine.as_ref(),
+        &worker_claims(),
+        json!({"takeover_id": victim_takeover_id}),
+    )
+    .await;
+    assert!(
+        matches!(denied, Err(McpError::PermissionDenied(_))),
+        "victim takeover id must be denied for unrelated worker, got {denied:?}"
+    );
+
+    // Bare listing must never enumerate the victim takeover for a worker.
+    let denied = ControlPlaneBackend::takeover_status(engine.as_ref(), &worker_claims(), json!({})).await;
+    assert!(
+        matches!(denied, Err(McpError::PermissionDenied(_))),
+        "unscoped takeover listing must be denied for workers, got {denied:?}"
+    );
+
+    // (b) quota_status minimization: ingest account-bearing snapshots, then confirm the
+    // worker-facing projection contains no account ids, emails, or provider metadata.
+    let snap = json!({"provider":"mock", "snapshot": {
+        "provider_account_id": "acct-operator",
+        "checked_at": chrono::Utc::now(),
+        "windows": [{
+            "id": "session", "kind": "session", "label": "session",
+            "used_percent": 40.0,
+            "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
+            "window_duration_mins": 300,
+            "model_ids": ["mock-model"], "provider_ids": null,
+            "unit": "percent_only", "used_amount": null, "limit_amount": null
+        }],
+        "reset_credits": null, "zero_spend_cap": false,
+        "evidence": "native_exact", "staleness_seconds": 0,
+        "unavailable": null, "raw_hash": null
+    }});
+    engine.ingest_quota_snapshot(snap).await.unwrap();
+    if let Ok(quota) =
+        ControlPlaneBackend::quota_status(engine.as_ref(), &worker_claims(), json!({})).await
+    {
+        let serialized = quota.to_string();
+        assert!(
+            !serialized.contains("acct-operator"),
+            "worker quota view leaks operator account id: {serialized}"
+        );
+        assert!(
+            !serialized.contains("email") && !serialized.contains("account_id"),
+            "worker quota view leaks account metadata keys: {serialized}"
+        );
+    }
+
+    // (c) cross-workspace wiki_list: the worker's containment root is `repo`, so the
+    // sibling `outside` repo must be denied even though it exists on disk.
+    let denied = ControlPlaneBackend::wiki_list(
+        engine.as_ref(),
+        &worker_claims(),
+        json!({"repo_path": outside_path}),
+    )
+    .await;
+    assert!(
+        matches!(denied, Err(McpError::PermissionDenied(_))),
+        "cross-workspace wiki_list must be denied, got {denied:?}"
+    );
+
+    // Positive control: the victim's own orchestrator-profile access is NOT broken —
+    // an orchestrator on the victim's agent can read the takeover by id.
+    let victim_claims = SessionClaims {
+        thread_id: victim_thread.id.clone(),
+        agent_id: victim_thread.agent_id.clone(),
+        profile: RuntimeInstructionsProfile::Orchestrator,
+        permission_ceiling: AccessPolicy::AskFirst,
+        pinned_tools: vec![],
+    };
+    let allowed = ControlPlaneBackend::takeover_status(
+        engine.as_ref(),
+        &victim_claims,
+        json!({"takeover_id": victim_takeover_id}),
+    )
+    .await;
+    assert!(
+        allowed.is_ok(),
+        "in-scope orchestrator must retain takeover visibility: {allowed:?}"
+    );
+}

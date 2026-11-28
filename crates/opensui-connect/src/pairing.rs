@@ -145,6 +145,20 @@ pub struct RemoteNoiseEnrollmentInput {
     pub device_expires_at: Option<DateTime<Utc>>,
 }
 
+/// Operator-verified local trust-on-first-use enrollment input. Deliberately carries NO
+/// transcript hash or SAS material: there is no Noise session in this flow, and the type
+/// makes that absence structural rather than conventional.
+#[derive(Debug, Clone)]
+pub struct LocalTofuEnrollmentInput {
+    pub pairing_session_id: String,
+    pub environment_id: String,
+    pub device: DeviceIdentityV1,
+    pub requested_scopes: Vec<String>,
+    pub parent_scopes: Vec<String>,
+    pub device_expires_at: Option<DateTime<Utc>>,
+}
+
+
 /// Real enrollment artifacts derived from the authenticated remote Noise identity.
 #[derive(Clone, Debug)]
 pub struct RemoteNoiseEnrollment {
@@ -368,6 +382,82 @@ impl PairingEngine {
     /// unless the host-approved SAS matches the real transcript SAS, consumes the
     /// one-time pairing session, issues a non-widening signed device grant, and returns
     /// real key material suitable for persistence in `connect_devices`.
+    /// Local operator trust-on-first-use enrollment. Unlike `complete_remote_noise_enrollment`
+    /// there is NO Noise transcript: the operator physically compared the device fingerprint
+    /// out-of-band and explicitly chose local pairing. Provenance is always persisted as
+    /// `local-tofu` so a TOFU device can never masquerade as a Noise-verified one.
+    pub fn complete_local_tofu_enrollment(
+        &self,
+        issuer: &IdentityKeypair,
+        input: LocalTofuEnrollmentInput,
+    ) -> ConnectResult<RemoteNoiseEnrollment> {
+        if input.pairing_session_id.trim().is_empty()
+            || input.device.device_id.trim().is_empty()
+            || input.device.device_id.len() > 128
+            || input.device.device_id.chars().any(char::is_control)
+            || input.device.label.trim().is_empty()
+            || input.device.label.len() > 120
+            || input.device.app_version.trim().is_empty()
+            || input.device.app_version.len() > 64
+        {
+            return Err(ConnectError::InvalidInput(
+                "local tofu enrollment session and device metadata are invalid".to_string(),
+            ));
+        }
+        let session_environment = self.environment_id(&input.pairing_session_id)?;
+        if session_environment != input.environment_id {
+            return Err(ConnectError::InvalidInput(
+                "pairing session environment mismatch".to_string(),
+            ));
+        }
+        let noise_public_key = decode_device_public_key_32(&input.device.noise_public_key)?;
+        let signing_public_key = decode_device_public_key_32(&input.device.signing_public_key)?;
+        let platform = device_platform_label(&input.device.platform);
+        if platform.is_empty() || platform.len() > 32 || platform.chars().any(char::is_control) {
+            return Err(ConnectError::InvalidInput(
+                "remote device platform is invalid".to_string(),
+            ));
+        }
+        let noise_key_fingerprint = canonical_key_fingerprint("dev", &noise_public_key);
+        let signing_key_fingerprint = canonical_key_fingerprint("sig", &signing_public_key);
+        let grant = DeviceGrantV1::issue(
+            issuer,
+            input.environment_id.clone(),
+            input.device.device_id.clone(),
+            noise_key_fingerprint.clone(),
+            signing_key_fingerprint.clone(),
+            &input.parent_scopes,
+            input.requested_scopes.clone(),
+            input.device_expires_at,
+        )?;
+        grant.verify_strict(
+            &issuer.signing_public_key_b64(),
+            &input.parent_scopes,
+            Utc::now(),
+        )?;
+        self.approve_on_host(&input.pairing_session_id)?;
+        self.consume(&input.pairing_session_id)?;
+
+        Ok(RemoteNoiseEnrollment {
+            new_device: NewConnectDevice {
+                environment_id: input.environment_id,
+                label: input.device.label,
+                platform,
+                app_version: Some(input.device.app_version),
+                noise_public_key: input.device.noise_public_key,
+                signing_public_key: input.device.signing_public_key,
+                key_fingerprint: noise_key_fingerprint,
+                signing_key_fingerprint,
+                scopes: grant.scopes.clone(),
+                paired_via: "local-tofu".to_string(),
+                expires_at: input.device_expires_at,
+            },
+            grant,
+            sas: String::new(),
+            transcript_hash_b64: String::new(),
+        })
+    }
+
     pub fn complete_remote_noise_enrollment(
         &self,
         issuer: &IdentityKeypair,

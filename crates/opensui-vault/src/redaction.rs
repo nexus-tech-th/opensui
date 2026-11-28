@@ -93,24 +93,71 @@ impl StreamingRedactor {
 
     /// Append one streamed chunk and return the redacted text that is provably safe to
     /// emit now. May return an empty string when everything is still held back.
+    ///
+    /// Airtight ordering: the buffer is redacted as a WHOLE first, so any complete secret
+    /// (punctuation, whitespace, Unicode — anything `redact_text` matches) is already
+    /// replaced before the emit/holdback split is computed. Only incomplete fragments can
+    /// survive in the buffer, and those are exactly what the holdback covers.
     pub fn push(&mut self, chunk: &str) -> String {
         if chunk.is_empty() {
             return String::new();
         }
         self.pending.push_str(chunk);
+        self.pending = self.registry.redact_text(&self.pending);
+        self.contain_unclosed_pem();
         let hold = self.holdback_len();
-        let split = floor_char_boundary(&self.pending, self.pending.len() - hold);
+        let pem_clamp = self.unclosed_pem_clamp();
+        let mut end = self.pending.len().saturating_sub(hold);
+        if let Some(clamp) = pem_clamp {
+            end = end.min(clamp);
+        }
+        let split = floor_char_boundary(&self.pending, end);
         if split == 0 {
             return String::new();
         }
-        let emit_raw: String = self.pending.drain(..split).collect();
-        self.registry.redact_text(&emit_raw)
+        self.pending.drain(..split).collect()
     }
 
-    /// Redact and flush all remaining held-back bytes at end-of-stream.
+    /// Redact and flush all remaining held-back bytes at end-of-stream. The buffer was
+    /// continuously whole-buffer redacted during streaming, so this final pass only needs
+    /// one more whole-buffer redaction for any tail fragment.
     pub fn finish(&mut self) -> String {
         let rest = std::mem::take(&mut self.pending);
         self.registry.redact_text(&rest)
+    }
+
+    /// If an unclosed PEM block grows beyond the safety cap, redact the whole suspect
+    /// block in place so a malformed stream can neither leak key material nor grow memory
+    /// without bound.
+    fn contain_unclosed_pem(&mut self) {
+        const PEM_CAP: usize = 64 * 1024;
+        if let Some(begin) = self.unclosed_pem_clamp() {
+            if self.pending.len() - begin > PEM_CAP {
+                let redacted = "[REDACTED_SECRET]".to_string();
+                self.pending.replace_range(begin.., &redacted);
+            }
+        }
+    }
+
+    /// Byte index of an unclosed `-----BEGIN ` marker: a BEGIN with no subsequent END.
+    /// Everything from that index onward is suspect key material and must not be emitted
+    /// until the END marker arrives (at which point the built-in PEM regex has already
+    /// redacted the complete block).
+    fn unclosed_pem_clamp(&self) -> Option<usize> {
+        let begin = self.pending.rfind("-----BEGIN ")?;
+        let after = &self.pending[begin..];
+        // The block is closed only by a COMPLETE END marker line (`-----END ...-----`).
+        // A partially arrived `-----END ` prefix must NOT release the clamp: the redaction
+        // regex can only match once the whole marker is present, and push() redacts the
+        // whole buffer before this clamp is consulted, so a completed block is already
+        // `[REDACTED_SECRET]` and no BEGIN remains at all.
+        if let Some(end_start) = after.find("-----END ") {
+            let tail = &after[end_start + "-----END ".len()..];
+            if tail.contains("-----") {
+                return None;
+            }
+        }
+        Some(begin)
     }
 
     /// Bytes currently held back for potential secret completion. Exposed for tests.
@@ -123,21 +170,20 @@ impl StreamingRedactor {
         let buf = self.pending.as_bytes();
         let mut hold = trailing_secret_alphabet_run(buf);
 
-        // Registered secrets may contain characters outside the token alphabet, so scan
-        // every registered pattern for a proper-prefix suffix match as a second layer.
+        // A trailing fragment of a PEM BEGIN marker ("---", "-----BEGIN PRIVA...") can
+        // still grow into a key block header, so hold back any proper-prefix suffix of it.
+        hold = hold.max(proper_prefix_suffix_len(buf, b"-----BEGIN "));
+        // Trailing credential introducers can precede a built-in bearer/psk match.
+        for introducer in [b"Bearer ".as_slice(), b"bearer ".as_slice(), b"psk=".as_slice()] {
+            hold = hold.max(proper_prefix_suffix_len(buf, introducer));
+        }
+
+        // Registered secrets may contain characters outside the token alphabet
+        // (punctuation, spaces, Unicode — anything), so scan every registered pattern for
+        // a proper-prefix suffix match as the strongest layer.
         let guard = self.registry.patterns.read().expect("redaction lock");
         for pat in guard.iter() {
-            let pat = pat.as_bytes();
-            if pat.len() < 2 {
-                continue;
-            }
-            let max_k = pat.len().min(buf.len()).min(pat.len() - 1);
-            for k in (1..=max_k).rev() {
-                if buf.len() >= k && buf[buf.len() - k..] == pat[..k] {
-                    hold = hold.max(k);
-                    break;
-                }
-            }
+            hold = hold.max(proper_prefix_suffix_len(buf, pat.as_bytes()));
         }
         hold.min(buf.len())
     }
@@ -160,6 +206,21 @@ fn trailing_secret_alphabet_run(buf: &[u8]) -> usize {
         }
     }
     n
+}
+
+/// Length of the longest suffix of `buf` that is a proper prefix of `pat`. Byte-exact,
+/// so it works uniformly for punctuation, whitespace, and multibyte Unicode secrets.
+fn proper_prefix_suffix_len(buf: &[u8], pat: &[u8]) -> usize {
+    if pat.len() < 2 {
+        return 0;
+    }
+    let max_k = pat.len().min(buf.len()).min(pat.len() - 1);
+    for k in (1..=max_k).rev() {
+        if buf.len() >= k && buf[buf.len() - k..] == pat[..k] {
+            return k;
+        }
+    }
+    0
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -313,5 +374,111 @@ mod tests {
         assert!(out.is_empty() || !out.contains("trailingtoken"));
         out.push_str(&redactor.finish());
         assert_eq!(out, "trailingtoken");
+    }
+
+    /// P0-1 R3b: punctuation-bearing secrets must never leak — single push, and split at
+    /// the punctuation boundary itself.
+    #[test]
+    fn streaming_redactor_never_leaks_punctuation_secret_split_at_boundary() {
+        let reg = RedactionRegistry::new();
+        let secret = "abc!def";
+        reg.register_secret(secret);
+
+        // Single push.
+        let out = streamed_output(&reg, &format!("token is {secret} ok"), 1024);
+        assert!(!out.contains(secret), "single push leaked: {out}");
+        assert!(out.contains("[REDACTED_SECRET]"));
+
+        // Split exactly at the punctuation boundary — the historical leak shape.
+        let mut redactor = StreamingRedactor::new(reg.clone());
+        let mut out = String::new();
+        for chunk in ["token is abc!", "def ok"] {
+            out.push_str(&redactor.push(chunk));
+        }
+        out.push_str(&redactor.finish());
+        assert!(!out.contains("abc!"), "first half leaked: {out}");
+        assert!(!out.contains(secret), "whole secret leaked: {out}");
+
+        // One byte at a time.
+        let out = streamed_output(&reg, &format!("x{secret}y"), 1);
+        assert!(!out.contains(secret), "1-byte streaming leaked: {out}");
+    }
+
+    /// P0-1 R3b: Unicode/Thai secrets ending in ASCII bytes must never leak.
+    #[test]
+    fn streaming_redactor_never_leaks_unicode_secret() {
+        let reg = RedactionRegistry::new();
+        let secret = "รหัส!abc123";
+        reg.register_secret(secret);
+        for size in [1, 2, 3, 5, 64] {
+            // Chunk by characters (not bytes) — streaming deltas never split a UTF-8
+            // scalar, but they absolutely split multi-byte characters across deltas.
+            let input = format!("key={secret}!");
+            let mut redactor = StreamingRedactor::new(reg.clone());
+            let mut out = String::new();
+            let chars: Vec<char> = input.chars().collect();
+            for piece in chars.chunks(size) {
+                let chunk: String = piece.iter().collect();
+                let emitted = redactor.push(&chunk);
+                assert!(!emitted.contains(secret), "mid-stream unicode leak: {emitted}");
+                out.push_str(&emitted);
+            }
+            out.push_str(&redactor.finish());
+            assert!(!out.contains(secret), "unicode secret leaked at chunk {size}: {out}");
+            assert!(
+                out.contains("[REDACTED_SECRET]"),
+                "redaction marker missing at chunk {size}: {out}"
+            );
+        }
+    }
+
+    /// P0-1 R3b: a PEM private key streamed line by line must never emit a single raw
+    /// byte of the key material — neither the header fragments, nor base64 body lines,
+    /// nor the END marker — in any chunk or finish().
+    #[test]
+    fn streaming_redactor_never_leaks_multiline_pem_line_by_line() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIBvQIBADANBgkqhkiG9w0BAQEFAASC+Ab0\nmorebase64materialhere1234567890==\n-----END PRIVATE KEY-----\n";
+        let body_lines: Vec<&str> = pem.split('\n').collect();
+        for chunking in ["line", "byte"] {
+            let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+            let mut emitted: Vec<String> = Vec::new();
+            if chunking == "line" {
+                for line in &body_lines {
+                    let chunk = format!("{line}\n");
+                    let out = redactor.push(&chunk);
+                    assert!(
+                        !out.contains("MIIB") && !out.contains("PRIVATE KEY"),
+                        "raw PEM material emitted mid-stream: {out:?}"
+                    );
+                    emitted.push(out);
+                }
+            } else {
+                for b in pem.as_bytes() {
+                    let arr = [*b];
+                    let chunk = std::str::from_utf8(&arr).unwrap().to_string();
+                    let out = redactor.push(&chunk);
+                    assert!(
+                        !out.contains("MIIB") && !out.contains("PRIVATE KEY"),
+                        "raw PEM material emitted byte-wise: {out:?}"
+                    );
+                    emitted.push(out);
+                }
+            }
+            let fin = redactor.finish();
+            assert!(
+                !fin.contains("MIIB") && !fin.contains("PRIVATE KEY"),
+                "raw PEM material in finish(): {fin:?}"
+            );
+            emitted.push(fin);
+            let assembled: String = emitted.concat();
+            assert!(
+                !assembled.contains("MIIBvQIBADANBgkqhkiG9w0BAQEFAASC+Ab0"),
+                "reassembled stream leaks the key body"
+            );
+            assert!(
+                assembled.contains("[REDACTED_SECRET]"),
+                "complete PEM must be redacted, got: {assembled:?}"
+            );
+        }
     }
 }

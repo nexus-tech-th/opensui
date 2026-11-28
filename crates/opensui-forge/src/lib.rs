@@ -29,6 +29,7 @@ pub use coordinator::{
 };
 pub use error::{ForgeError, ForgeResult};
 pub use guide_engine::{
+    has_parsed_diff_evidence,
     parse_numstat, parse_unified_diff, DiffHunkSummary, DiffKeyLine, FileRiskClassification,
     GeneratedReviewGuide, GitDiffEvidence, GuideRisk, ParsedFileDiff, ParsedUnifiedDiff,
     ReviewGuideEngine, ReviewGuideInput,

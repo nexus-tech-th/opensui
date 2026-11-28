@@ -1455,10 +1455,8 @@ impl OrchestratorEngine {
             .map(str::to_string);
         // P1-14: `ready` is reserved for guides grounded in real parsed diff evidence
         // with complete coverage; everything else degrades honestly.
-        let has_diff_evidence = unified_diff
-            .as_deref()
-            .map(|d| !d.trim().is_empty())
-            .unwrap_or(false);
+        let has_diff_evidence =
+            opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
         let generated =
             opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
                 opensui_forge::ReviewGuideInput::from_detail(detail, unified_diff),
@@ -1855,15 +1853,12 @@ impl OrchestratorEngine {
         let device_value = remote
             .get("device")
             .cloned()
-            .ok_or_else(|| EngineError::InvalidState("remote_noise.device is required".into()))?;
+            .ok_or_else(|| EngineError::InvalidState("local_tofu.device is required".into()))?;
         let device: opensui_connect::DeviceIdentityV1 = serde_json::from_value(device_value)?;
-        let transcript_hash: [u8; 32] = serde_json::from_value(
-            remote
-                .get("transcript_hash")
-                .cloned()
-                .ok_or_else(|| EngineError::InvalidState("transcript_hash is required".into()))?,
-        )?;
-        let input = opensui_connect::RemoteNoiseEnrollmentInput {
+        // P1-9 R3b: local TOFU enrollment carries NO transcript/SAS material whatsoever.
+        // Provenance is persisted as `local-tofu` — never `remote-noise-xxpsk3` — so a
+        // TOFU-paired device can never impersonate a Noise-verified one downstream.
+        let input = opensui_connect::LocalTofuEnrollmentInput {
             pairing_session_id: session_id.to_string(),
             environment_id: remote
                 .get("environment_id")
@@ -1887,22 +1882,11 @@ impl OrchestratorEngine {
                 "read-only".into(),
                 "approval-required".into(),
             ],
-            transcript_hash,
-            handshake_sas: remote
-                .get("handshake_sas")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            host_approved_sas: remote
-                .get("host_approved_sas")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
             device_expires_at: None,
         };
         let enrollment = self
             .pairing_engine
-            .complete_remote_noise_enrollment(&self.connect_identity, input)?;
+            .complete_local_tofu_enrollment(&self.connect_identity, input)?;
         let device = self
             .connect_repo
             .insert_device_with_id(&enrollment.grant.device_id, enrollment.new_device)

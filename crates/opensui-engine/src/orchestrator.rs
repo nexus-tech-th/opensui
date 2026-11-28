@@ -45,9 +45,38 @@ use crate::verifier::ClosedLoopVerifier;
 /// every turn execution on a thread (mailbox dispatch, user turns, subagent wakeups), while
 /// `cancel` lives outside the lease so a human takeover can interrupt an in-flight provider
 /// turn without waiting for the lease itself.
+/// RAII guard for in-memory target-path locks held during delegation setup. If ANY error
+/// path (`create_thread`, `create_delegated_task`, worktree setup) returns early, dropping
+/// the guard releases the locks — they can never leak. The guard is disarmed only once the
+/// locks have been re-keyed to the durable task id and handed to the running child.
+pub(crate) struct PathLockGuard {
+    registry: TargetPathLockRegistry,
+    repo_key: String,
+    holder: String,
+    armed: bool,
+}
+
+impl PathLockGuard {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PathLockGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.release(&self.repo_key, &self.holder);
+        }
+    }
+}
+
 pub(crate) struct TurnSlot {
     pub lease: Arc<tokio::sync::Mutex<()>>,
     pub cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// Linearizes takeover insertion against turn commits: both `create_thread_takeover`
+    /// and `execute_turn`'s final check-and-commit block hold this gate, so the takeover
+    /// status re-check inside the gate is atomic with respect to takeover creation.
+    pub commit_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub struct OrchestratorEngine {
@@ -280,6 +309,7 @@ impl OrchestratorEngine {
                 Arc::new(TurnSlot {
                     lease: Arc::new(tokio::sync::Mutex::new(())),
                     cancel: std::sync::Mutex::new(None),
+                    commit_gate: Arc::new(tokio::sync::Mutex::new(())),
                 })
             })
             .clone()
@@ -1022,9 +1052,44 @@ impl OrchestratorEngine {
                         let routed_model = route.get("model_id").and_then(|v| v.as_str());
                         if let (Some(provider), Some(model)) = (routed_provider, routed_model) {
                             if provider != thread.provider {
-                                thread.provider = provider.to_string();
-                                thread.model = model.to_string();
-                                has_headroom = true;
+                                // P1-13 R3b: rerouting rebinds to the BACKUP provider's own
+                                // concrete account — never carry the exhausted original
+                                // account binding across providers, and never execute under
+                                // a backup account whose own reserve was never checked.
+                                let backup_accounts = self
+                                    .quota_repo
+                                    .list_provider_accounts(Some(provider), true)
+                                    .await?;
+                                let mut backup_pairs = Vec::new();
+                                for account in &backup_accounts {
+                                    if let Some(stored) =
+                                        self.quota_repo.latest_snapshot(&account.id).await?
+                                    {
+                                        backup_pairs.push((account.clone(), stored.snapshot));
+                                    }
+                                }
+                                if backup_pairs.is_empty() {
+                                    // Local/$0 provider with no metered accounts: unbound.
+                                    bound_account_id = None;
+                                    thread.provider = provider.to_string();
+                                    thread.model = model.to_string();
+                                    has_headroom = true;
+                                } else if let Some((account, snap)) = backup_pairs.iter().max_by(|(_, sa), (_, sb)| {
+                                    let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                                    let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                                    ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                                }) {
+                                    let backup_headroom = snap
+                                        .worst_window()
+                                        .map(|w| w.used_percent <= 80.0)
+                                        .unwrap_or(true);
+                                    if backup_headroom || matches!(created_by, CreatedBy::User) {
+                                        bound_account_id = Some(account.id.clone());
+                                        thread.provider = provider.to_string();
+                                        thread.model = model.to_string();
+                                        has_headroom = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1371,6 +1436,11 @@ impl OrchestratorEngine {
         }
         let result = cancelled.expect("cancelled checked above");
 
+        // P1-11 R3b atomic write gate: the takeover re-check AND every commit write below
+        // execute inside the per-thread commit gate. `create_thread_takeover` inserts its
+        // record under the same gate, so takeover insertion and turn commits are fully
+        // linearized — a takeover can never slip between the check and the writes.
+        let _commit_guard = slot.commit_gate.lock().await;
         // P1-11: even when the provider future completed, a takeover that landed during
         // execution must prevent ANY post-takeover writes: no assistant message, no
         // checkpoint, no usage ledger, no outbox effects.
@@ -1483,7 +1553,38 @@ impl OrchestratorEngine {
                 // that actually served the turn (failover to another provider invalidates
                 // the original binding).
                 if used_provider == thread.provider {
-                    usage_entry.provider_account_id = bound_account_id.clone();
+                    // P1-13 R3b: the bound account only applies when execution actually
+                    // ran on the provider it was bound to. Runtime failover to a backup
+                    // provider re-resolves THAT provider's best-headroom account for
+                    // attribution (or records none for local/unmetered providers).
+                    usage_entry.provider_account_id = if used_provider == thread.provider {
+                        bound_account_id.clone()
+                    } else {
+                        let mut failover_account: Option<String> = None;
+                        if let Ok(accounts) = self
+                            .quota_repo
+                            .list_provider_accounts(Some(&used_provider), true)
+                            .await
+                        {
+                            let mut best: Option<(String, f64)> = None;
+                            for account in &accounts {
+                                if let Ok(Some(stored)) =
+                                    self.quota_repo.latest_snapshot(&account.id).await
+                                {
+                                    let remaining = stored
+                                        .snapshot
+                                        .worst_window()
+                                        .map(|w| w.remaining_percent())
+                                        .unwrap_or(0.0);
+                                    if best.as_ref().map(|(_, r)| remaining > *r).unwrap_or(true) {
+                                        best = Some((account.id.clone(), remaining));
+                                    }
+                                }
+                            }
+                            failover_account = best.map(|(id, _)| id);
+                        }
+                        failover_account
+                    };
                 }
                 usage_entry.dedupe_key =
                     Some(format!("engine-turn:{}:{}", thread.id, assistant_msg.seq));
@@ -1740,7 +1841,11 @@ impl OrchestratorEngine {
             )));
         }
 
-        // Acquire target-path locks before touching git/DB.
+        // Acquire target-path locks before touching git/DB. P1-4: paths are normalized
+        // ONCE through the shared conservative helper — empty target scopes become the
+        // repo-wide `.` lock (never a silent bypass) and any glob metacharacters collapse
+        // to their parent directory prefix. The exact same set feeds durable SQLite locks
+        // in mission dispatch and this in-memory registry.
         let repo_key = parent
             .repo_path
             .clone()
@@ -1749,13 +1854,21 @@ impl OrchestratorEngine {
             .client_request_id
             .clone()
             .unwrap_or_else(|| format!("hold_{}", uuid::Uuid::new_v4().simple()));
+        let normalized_lock_paths = opensui_missions::driver::normalize_target_lock_paths(&req.target_paths);
         self.path_locks
-            .acquire(&repo_key, &lock_holder, &req.target_paths)?;
+            .acquire(&repo_key, &lock_holder, &normalized_lock_paths)?;
+        // RAII: any `?` below (thread creation, task insertion) releases the temporary
+        // hold automatically. Disarmed only after re-keying to the durable task id.
+        let hold_guard = PathLockGuard {
+            registry: self.path_locks.clone(),
+            repo_key: repo_key.clone(),
+            holder: lock_holder.clone(),
+            armed: true,
+        };
 
         // Prepare isolated git worktree if requested.
         let (worktree_path, worktree_branch) = if req.isolation == IsolationMode::Worktree {
             let repo_path = parent.repo_path.as_deref().ok_or_else(|| {
-                self.path_locks.release(&repo_key, &lock_holder);
                 EngineError::InvalidState(
                     "worktree isolation requested on a thread without repo_path".into(),
                 )
@@ -1775,7 +1888,6 @@ impl OrchestratorEngine {
                     Some(handle.branch),
                 ),
                 Err(e) => {
-                    self.path_locks.release(&repo_key, &lock_holder);
                     return Err(EngineError::Worktree(e));
                 }
             }
@@ -1829,10 +1941,14 @@ impl OrchestratorEngine {
             )
             .await?;
 
-        // Re-key path lock from temporary holder to durable task.id.
+        // Re-key path lock from temporary holder to durable task.id. The temporary hold
+        // is released explicitly here and the RAII guard disarmed: from this point the
+        // running child owns the lock under its durable task id and terminal finalizers
+        // are responsible for release.
         self.path_locks.release(&repo_key, &lock_holder);
+        hold_guard.disarm();
         self.path_locks
-            .acquire(&repo_key, &task.id, &req.target_paths)?;
+            .acquire(&repo_key, &task.id, &normalized_lock_paths)?;
 
         self.db
             .update_thread_state(&parent.id, WorkState::WaitingForChildren)
@@ -2021,6 +2137,11 @@ impl OrchestratorEngine {
                     "task cancelled",
                 )
                 .await?;
+                // Never return early on a terminal cancellation path: the delegation
+                // update must be emitted and the parent must be woken so it can observe
+                // the cancellation instead of waiting forever.
+                self.emit_ws(WsServerEvent::DelegationUpdated { task: task.clone() });
+                self.maybe_wake_parent(&task.parent_thread_id).await?;
                 return Ok(());
             }
 
@@ -2272,6 +2393,19 @@ Reasons: {}",
     ) -> EngineResult<()> {
         let current = self.db.get_delegated_task(task_id).await?;
         if current.work_state == WorkState::Cancelled {
+            // Cancelled terminal path: never return early before releasing locks,
+            // reconciling the mission, emitting the update, and waking the parent.
+            self.path_locks.release(repo_key, task_id);
+            self.reconcile_mission_for_task(
+                task_id,
+                opensui_missions::AttemptStatus::Cancelled,
+                "task cancelled before finalization",
+            )
+            .await?;
+            self.emit_ws(WsServerEvent::DelegationUpdated {
+                task: current.clone(),
+            });
+            self.maybe_wake_parent(&current.parent_thread_id).await?;
             return Ok(());
         }
         // Ensure required output schema was satisfied if configured.
@@ -2425,6 +2559,73 @@ Reasons: {}",
             self.db.complete_outbox(&effect.id).await?;
         }
         wake_result?;
+        Ok(())
+    }
+
+    /// Durable-only parent wakeup for contexts without Arc access (cascade cancellation).
+    /// Runs the same undelivered-completion scan, marks tasks delivered, and enqueues the
+    /// idempotent WakeParent outbox effect — the outbox worker then executes the actual
+    /// parent turn, so the parent is ALWAYS woken even when no immediate execution is
+    /// possible from this call site.
+    async fn enqueue_parent_wakeup_durable(&self, parent_thread_id: &str) -> EngineResult<()> {
+        let remaining = self
+            .db
+            .count_active_child_delegations(parent_thread_id)
+            .await?;
+        if remaining > 0 {
+            return Ok(());
+        }
+        let children = self.db.list_child_delegations(parent_thread_id).await?;
+        let undelivered: Vec<DelegatedTask> = children
+            .into_iter()
+            .filter(|t| {
+                t.delivered_at.is_none()
+                    && matches!(
+                        t.work_state,
+                        WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
+                    )
+            })
+            .collect();
+        if undelivered.is_empty() {
+            return Ok(());
+        }
+        let mut wakeup_body = String::from("## Delegated Subagent Completion Wakeup
+");
+        for t in &undelivered {
+            wakeup_body.push_str(&format!(
+                "
+### [{}] {} ({})
+- Task ID: `{}` | Child Thread: `{}`
+- Summary: {}
+",
+                t.work_state.as_str(),
+                t.title,
+                t.role.as_str(),
+                t.id,
+                t.child_thread_id,
+                t.summary.as_deref().unwrap_or("(no summary)")
+            ));
+            self.db.mark_delegated_task_delivered(&t.id).await?;
+        }
+        let delivered_ids: Vec<String> = undelivered.iter().map(|t| t.id.clone()).collect();
+        let idempotency_key = format!(
+            "wake-parent:{}:{}",
+            parent_thread_id,
+            blake3::hash(delivered_ids.join(",").as_bytes()).to_hex()
+        );
+        self.db
+            .enqueue_outbox_idempotent(
+                OutboxKind::WakeParent,
+                json!({
+                    "thread_id": parent_thread_id,
+                    "parent_thread_id": parent_thread_id,
+                    "prompt": wakeup_body,
+                    "delivered_tasks": delivered_ids,
+                }),
+                None,
+                &idempotency_key,
+            )
+            .await?;
 
         Ok(())
     }
@@ -2487,6 +2688,10 @@ Reasons: {}",
                 )
                 .await;
             self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
+            // Terminal cancellation must always wake the parent so it never waits forever
+            // on a child that will never complete. The durable idempotent outbox effect
+            // guarantees delivery through the outbox worker even without Arc access here.
+            let _ = self.enqueue_parent_wakeup_durable(&task.parent_thread_id).await;
             cancelled_ids.push(task.id);
             Ok(cancelled_ids)
         })
@@ -2924,14 +3129,22 @@ impl ControlPlaneBackend for OrchestratorEngine {
 
     async fn quota_status(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         let value = self
             .mcp_quota_status(args)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
-        Ok(self.redaction().redact_json(&value))
+        let redacted = self.redaction().redact_json(&value);
+        if caller.profile == RuntimeInstructionsProfile::Orchestrator {
+            return Ok(redacted);
+        }
+        // P1-7 R3b least-privilege minimization: workers and routines receive ONLY a
+        // headroom boolean for their own execution context — never account emails, raw
+        // account ids, or unrelated provider/account metadata belonging to the operator.
+        let minimized = minimize_quota_for_worker(&redacted);
+        Ok(minimized)
     }
 
     async fn forge_pr_status(
@@ -3081,7 +3294,12 @@ impl ControlPlaneBackend for EngineMcpBackend {
             .await
             .map_err(|e| match e {
                 EngineError::PermissionDenied(m) => McpError::PermissionDenied(m),
-                EngineError::LockConflict(c) => McpError::InvalidParams(c.to_string()),
+                // P2-6 R3b: lock conflict text carries repo paths, target paths, and holder
+                // task ids — redact vault-registered material before it crosses the MCP
+                // trust boundary back into a child model's context.
+                EngineError::LockConflict(c) => McpError::InvalidParams(
+                    self.0.redaction().redact_text(&c.to_string()),
+                ),
                 other => McpError::Internal(other.to_string()),
             })?;
         Ok(json!({
@@ -3414,11 +3632,10 @@ impl OrchestratorEngine {
     ) -> Result<serde_json::Value, McpError> {
         let thread_id = args.get("thread_id").and_then(|v| v.as_str());
         let takeover_id = args.get("takeover_id").and_then(|v| v.as_str());
-        if let Some(thread_id) = thread_id {
-            self.authorize_thread_access(caller, thread_id).await?;
-        } else if let Some(takeover_id) = takeover_id {
-            // P1-7: a bare takeover id is not authority — load the record first and run
-            // full thread lineage authorization against its owning thread.
+        if let Some(takeover_id) = takeover_id {
+            // P1-7 R3b: a takeover id ALWAYS resolves its owning thread first, and that
+            // owning thread is what gets authorized — never the caller-supplied thread_id,
+            // which an attacker could point at their own thread to read victim takeovers.
             let takeover = self
                 .mission_repo
                 .get_human_takeover(takeover_id)
@@ -3426,8 +3643,17 @@ impl OrchestratorEngine {
                 .map_err(|_| {
                     McpError::PermissionDenied("takeover is outside caller scope".into())
                 })?;
+            if let Some(thread_id) = thread_id {
+                if takeover.thread_id != thread_id {
+                    return Err(McpError::PermissionDenied(
+                        "takeover does not belong to the supplied thread".into(),
+                    ));
+                }
+            }
             self.authorize_thread_access(caller, &takeover.thread_id)
                 .await?;
+        } else if let Some(thread_id) = thread_id {
+            self.authorize_thread_access(caller, thread_id).await?;
         } else {
             // Scoped listing only: never enumerate takeovers across unrelated threads.
             match caller.profile {
@@ -3439,9 +3665,29 @@ impl OrchestratorEngine {
                 }
             }
         }
-        self.takeover_status(thread_id, takeover_id)
+        let value = self
+            .takeover_status(thread_id, takeover_id)
             .await
-            .map_err(|e| McpError::Internal(e.to_string()))
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        // Defensive post-filter for the bare-listing shape: even orchestrators only see
+        // takeovers whose owning thread belongs to their own agent or delegated subtree.
+        if thread_id.is_none() && takeover_id.is_none() {
+            if let Some(arr) = value.get("takeovers").and_then(serde_json::Value::as_array) {
+                let mut visible = Vec::new();
+                for entry in arr {
+                    let tid = entry.get("thread_id").and_then(serde_json::Value::as_str);
+                    let allowed = match tid {
+                        Some(tid) => self.authorize_thread_access(caller, tid).await.is_ok(),
+                        None => false,
+                    };
+                    if allowed {
+                        visible.push(entry.clone());
+                    }
+                }
+                return Ok(json!({ "takeovers": visible }));
+            }
+        }
+        Ok(value)
     }
 
     async fn mcp_wiki_list_impl(
@@ -3514,5 +3760,75 @@ impl OrchestratorEngine {
         self.probe_quota_now()
             .await
             .map_err(|e| McpError::Internal(e.to_string()))
+    }
+}
+
+
+/// Strip operator account metadata out of quota payloads for non-orchestrator MCP callers,
+/// keeping only the headroom signal a worker legitimately needs to pace itself.
+fn minimize_quota_for_worker(value: &serde_json::Value) -> serde_json::Value {
+    fn headroom_of(entry: &serde_json::Value) -> serde_json::Value {
+        let mut out = serde_json::Map::new();
+        for key in ["provider", "has_headroom", "remaining_pct", "window_kind", "status"] {
+            if let Some(v) = entry.get(key) {
+                out.insert(key.to_string(), v.clone());
+            }
+        }
+        if let Some(accounts) = entry.get("accounts").and_then(serde_json::Value::as_array) {
+            let minimized_accounts: Vec<serde_json::Value> = accounts
+                .iter()
+                .map(|acct| {
+                    let mut a = serde_json::Map::new();
+                    for key in ["has_headroom", "remaining_pct", "window_kind", "status"] {
+                        if let Some(v) = acct.get(key) {
+                            a.insert(key.to_string(), v.clone());
+                        }
+                    }
+                    serde_json::Value::Object(a)
+                })
+                .collect();
+            out.insert("accounts".to_string(), serde_json::Value::Array(minimized_accounts));
+        }
+        serde_json::Value::Object(out)
+    }
+    match value {
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(minimize_quota_for_worker).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                // Routing rationale embeds concrete account ids in its human-readable
+                // reason string; workers must never receive route internals at all.
+                if k == "recommended_route" || k == "fallback_chain" {
+                    continue;
+                }
+                if matches!(
+                    k.as_str(),
+                    "account_email"
+                        | "account_id"
+                        | "provider_account_id"
+                        | "active_model"
+                        | "reset_at"
+                        | "burn_rate_pct_per_hour"
+                ) {
+                    continue;
+                }
+                if k == "providers" || k == "accounts" || k == "snapshots" {
+                    if let Some(arr) = v.as_array() {
+                        out.insert(
+                            k.clone(),
+                            serde_json::Value::Array(arr.iter().map(headroom_of).collect()),
+                        );
+                        continue;
+                    }
+                }
+                // Recurse so nesting (e.g. providers under a "quota" envelope key) can
+                // never launder unminimized account metadata past the top-level pass.
+                out.insert(k.clone(), minimize_quota_for_worker(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
     }
 }

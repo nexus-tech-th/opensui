@@ -204,17 +204,28 @@ impl OrchestratorEngine {
             .get("unified_diff")
             .and_then(Value::as_str)
             .map(str::to_string);
+        // P1-14 R3b: manual regeneration uses the exact same evidence contract as the
+        // automatic path — `ready` requires real parsed diff entries with hunks plus
+        // complete coverage; anything else persists as `degraded`.
+        let has_diff_evidence =
+            opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
         let generated =
             opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
                 opensui_forge::ReviewGuideInput::from_detail(&detail, unified_diff),
             )?;
         let guide_id = opensui_forge::ForgeRepository::new(self.db())
-            .insert_review_guide(pr_id, &generated.guide, generated.coverage_complete)
+            .insert_review_guide_with_status(
+                pr_id,
+                &generated.guide,
+                generated.coverage_complete,
+                has_diff_evidence,
+            )
             .await?;
         Ok(json!({
             "guide_id": guide_id,
             "risk_level": generated.risk_level.as_str(),
             "coverage_complete": generated.coverage_complete,
+            "has_diff_evidence": has_diff_evidence,
         }))
     }
 

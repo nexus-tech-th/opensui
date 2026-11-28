@@ -592,10 +592,21 @@ pub fn normalize_path_glob(raw: &str) -> String {
         .trim_end_matches("/**")
         .trim_end_matches("/*")
         .trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "**" || trimmed == "." {
+        return ".".to_string();
+    }
     let mut parts = Vec::new();
     for component in std::path::Path::new(trimmed).components() {
         if let std::path::Component::Normal(os) = component {
-            parts.push(os.to_string_lossy().to_string());
+            let part = os.to_string_lossy().to_string();
+            // Conservative prefix rule: any glob metacharacter in a segment makes that
+            // segment (and everything below it) opaque to conflict detection, so the
+            // normalized path truncates at the segment BEFORE the first wildcard.
+            // `src/*.rs` -> `src`, `crates/**` -> `crates`, `*.rs` -> `.`.
+            if part.contains('*') || part.contains('?') || part.contains('[') {
+                break;
+            }
+            parts.push(part);
         }
     }
     if parts.is_empty() {
@@ -603,6 +614,22 @@ pub fn normalize_path_glob(raw: &str) -> String {
     } else {
         parts.join("/")
     }
+}
+
+/// Canonical lock-path normalization shared by durable SQLite `target_path_locks` and the
+/// in-memory `TargetPathLockRegistry`. Empty path sets are repo-wide mutable scope and must
+/// never bypass conflict detection: they normalize to `["."]`, which overlaps everything.
+pub fn normalize_target_lock_paths(paths: &[String]) -> Vec<String> {
+    if paths.is_empty() {
+        return vec![".".to_string()];
+    }
+    let mut out: Vec<String> = paths.iter().map(|p| normalize_path_glob(p)).collect();
+    out.sort();
+    out.dedup();
+    if out.iter().any(|p| p == ".") {
+        return vec![".".to_string()];
+    }
+    out
 }
 
 pub fn materialize_mission_item(

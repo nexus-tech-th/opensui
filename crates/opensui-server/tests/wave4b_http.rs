@@ -703,3 +703,181 @@ async fn real_github_webhook_without_timestamp_succeeds_and_replays_cleanly() {
     .unwrap();
     assert_eq!(event_type.as_deref(), Some("pull_request"));
 }
+
+
+// ---------- R3b server regression tests ----------
+
+fn b64u_32(byte: u8) -> String {
+    // Any 43-char base64url string decodes to exactly 32 bytes; derive deterministic
+    // distinct test keys without a base64 dev-dependency.
+    let mut chars = vec!['A'; 43];
+    chars[0] = char::from(b'A' + byte % 26);
+    chars[1] = char::from(b'A' + (byte / 26) % 26);
+    chars.into_iter().collect()
+}
+
+/// P1-9 R3b: explicit mode=local_tofu enrollment succeeds ONLY as operator TOFU and
+/// persists paired_via = "local-tofu" — never "remote-noise-xxpsk3".
+#[tokio::test]
+async fn local_tofu_enrollment_persists_local_tofu_provenance() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+
+    let (status, text, _) = request(
+        &router,
+        Method::POST,
+        "/api/connect/pair",
+        &bearer(),
+        Some(json!({ "device_label": "operator-laptop" })),
+    )
+    .await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::CREATED,
+        "pair start failed: {status} {text}"
+    );
+    let started: Value = serde_json::from_str(&text).unwrap();
+    let session_id = started["session_id"]
+        .as_str()
+        .or_else(|| started["pairing_session_id"].as_str())
+        .expect("pairing session id")
+        .to_string();
+    let short_code = started["short_code"]
+        .as_str()
+        .expect("pairing short code")
+        .to_string();
+
+    let (status, text, _) = request(
+        &router,
+        Method::POST,
+        "/api/connect/pair/complete",
+        &bearer(),
+        Some(json!({
+            "session_id": session_id,
+            "short_code": short_code,
+            "mode": "local_tofu",
+            "local_tofu": {
+                "device": {
+                    "device_id": "tofu-device-1",
+                    "label": "Operator Laptop",
+                    "platform": "Linux",
+                    "app_version": "1.0.0",
+                    "noise_public_key": b64u_32(7),
+                    "signing_public_key": b64u_32(9)
+                },
+                "requested_scopes": ["read-only"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "local tofu completion failed: {text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["verification_state"], "operator_tofu");
+
+    let paired_via: Option<String> =
+        sqlx::query_scalar("SELECT paired_via FROM connect_devices WHERE id = 'tofu-device-1'")
+            .fetch_optional(fixture.engine.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        paired_via.as_deref(),
+        Some("local-tofu"),
+        "TOFU enrollment must persist local-tofu provenance, got {paired_via:?}"
+    );
+}
+
+/// P1-14 R3b: a PR without real parsed diff evidence regenerates as `degraded` with
+/// explicit evidence state, never impersonating a review-ready guide.
+#[tokio::test]
+async fn regenerate_pr_guide_without_real_diff_is_degraded() {
+    let fixture = fixture().await;
+    let pr = fixture
+        .engine
+        .track_forge_pr(&json!({
+            "repo":"nexus-tech-th/opensui",
+            "number":99,
+            "title":"Degraded guide test",
+            "branch":"wave4b/degraded",
+            "head_sha":"degraded-head-1",
+            "files":[{"path":"crates/opensui-engine/src/orchestrator.rs","additions":10,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+
+    let detail_json = |head: &str, diff: Option<&str>| {
+        let mut raw = json!({});
+        if let Some(d) = diff {
+            raw = json!({"unified_diff": d});
+        }
+        json!({
+            "provider": "github",
+            "host": "github.com",
+            "repository": "nexus-tech-th/opensui",
+            "number": 99,
+            "url": "https://github.com/nexus-tech-th/opensui/pull/99",
+            "title": "Degraded guide test",
+            "body": "",
+            "author": null,
+            "head_branch": "wave4b/degraded",
+            "base_branch": "main",
+            "head_sha": head,
+            "state": "open",
+            "is_draft": false,
+            "mergeability": "unknown",
+            "rebase_required": null,
+            "review_decision": "unknown",
+            "checks": [],
+            "labels": [],
+            "reviewers": [],
+            "additions": 10,
+            "deletions": 2,
+            "changed_files": 1,
+            "files": [{"path":"crates/opensui-engine/src/orchestrator.rs","additions":10,"deletions":2,"status":"modified"}],
+            "updated_at": "2026-01-01T00:00:00Z",
+            "merged_at": null,
+            "closed_at": null,
+            "merge_commit_sha": null,
+            "merge_queue_removal_id": null,
+            "raw": raw
+        })
+    };
+    sqlx::query("UPDATE pull_requests SET snapshot_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&detail_json("degraded-head-1", None)).unwrap())
+        .bind(&pr.id)
+        .execute(fixture.engine.db().pool())
+        .await
+        .unwrap();
+
+    let regen = fixture.engine.regenerate_pr_guide(&pr.id).await.unwrap();
+    assert_eq!(regen["has_diff_evidence"], false);
+
+    let guide = fixture.engine.read_pr_guide(&pr.id).await.unwrap();
+    assert_eq!(guide["status"], "degraded");
+    assert_eq!(guide["evidence_state"], "insufficient_diff_evidence");
+
+    // And the positive contract: real unified diff hunks yield ready + full coverage.
+    let diff = "diff --git a/crates/opensui-engine/src/orchestrator.rs b/crates/opensui-engine/src/orchestrator.rs\nindex 1111111..2222222 100644\n--- a/crates/opensui-engine/src/orchestrator.rs\n+++ b/crates/opensui-engine/src/orchestrator.rs\n@@ -1,3 +1,4 @@\n fn a() {}\n+fn added() {}\n fn b() {}\n";
+    let pr2 = fixture
+        .engine
+        .track_forge_pr(&json!({
+            "repo":"nexus-tech-th/opensui",
+            "number":100,
+            "title":"Ready guide test",
+            "branch":"wave4b/ready",
+            "head_sha":"ready-head-1",
+            "files":[{"path":"crates/opensui-engine/src/orchestrator.rs","additions":1,"deletions":0}],
+            "unified_diff": diff
+        }))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE pull_requests SET snapshot_json = ? WHERE id = ?")
+        .bind(serde_json::to_string(&detail_json("ready-head-1", Some(diff))).unwrap())
+        .bind(&pr2.id)
+        .execute(fixture.engine.db().pool())
+        .await
+        .unwrap();
+    fixture.engine.regenerate_pr_guide(&pr2.id).await.unwrap();
+    let guide2 = fixture.engine.read_pr_guide(&pr2.id).await.unwrap();
+    assert_eq!(guide2["status"], "ready", "real diff must produce ready: {guide2}");
+    assert_eq!(guide2["coverage_complete"], true);
+    assert_eq!(guide2["evidence_state"], "diff_grounded");
+}

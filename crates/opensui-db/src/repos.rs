@@ -897,7 +897,7 @@ impl Database {
             WHERE id = (
                 SELECT id FROM mailbox_messages
                 WHERE thread_id = ? AND status = 'PENDING'
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, rowid ASC
                 LIMIT 1
             ) AND status = 'PENDING'
             RETURNING *

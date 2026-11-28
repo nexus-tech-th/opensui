@@ -262,12 +262,32 @@ impl OrchestratorEngine {
         outcome: opensui_missions::AttemptStatus,
         summary: &str,
     ) -> EngineResult<()> {
-        let row = sqlx::query(
-            "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? ORDER BY started_at DESC LIMIT 1",
+        // P1-4: attempts are pre-created before spawn with the deterministic client
+        // request id as a placeholder linkage, so a fast child can finish before the
+        // re-link UPDATE lands. Match either the real task id or the placeholder.
+        let task_request_id: Option<String> = sqlx::query_scalar(
+            "SELECT client_request_id FROM delegated_tasks WHERE id = ?",
         )
         .bind(delegated_task_id)
         .fetch_optional(self.db().pool())
-        .await?;
+        .await?
+        .flatten();
+        let row = if let Some(request_id) = task_request_id.as_deref() {
+            sqlx::query(
+                "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? OR (delegated_task_id IS NULL AND json_extract(output_json, '$.link_request_id') = ?) ORDER BY started_at DESC LIMIT 1",
+            )
+            .bind(delegated_task_id)
+            .bind(request_id)
+            .fetch_optional(self.db().pool())
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? ORDER BY started_at DESC LIMIT 1",
+            )
+            .bind(delegated_task_id)
+            .fetch_optional(self.db().pool())
+            .await?
+        };
         let Some(row) = row else {
             return Ok(());
         };
@@ -275,19 +295,10 @@ impl OrchestratorEngine {
         let attempt_id: String = row.get("id");
         let item_id: String = row.get("mission_item_id");
         let prior_status: String = row.get("status");
-        if matches!(prior_status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") {
-            return Ok(());
-        }
+        let already_terminal = matches!(prior_status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED");
         let now = Utc::now();
+        let now_s = now.to_rfc3339();
         let safe_summary = self.redaction().redact_text(summary);
-        self.mission_repo
-            .finish_mission_attempt(
-                &attempt_id,
-                outcome,
-                Some(json!({"summary": safe_summary})),
-                now,
-            )
-            .await?;
 
         let item = self.mission_repo.get_mission_item(&item_id).await?;
         let item_status = match outcome {
@@ -302,37 +313,84 @@ impl OrchestratorEngine {
                     .and_then(Value::as_u64)
                     .unwrap_or(3);
                 if (item.retry_count as u64) < max_retries {
-                    sqlx::query("UPDATE mission_items SET retry_count = retry_count + 1 WHERE id = ?")
-                        .bind(&item_id)
-                        .execute(self.db().pool())
-                        .await?;
                     MissionItemStatus::Ready
                 } else {
                     MissionItemStatus::Failed
                 }
             }
         };
-        self.mission_repo
-            .update_mission_item_status(&item_id, item_status, now)
-            .await?;
-        self.mission_repo
-            .release_locks_for_attempt(&attempt_id, now)
-            .await?;
-        self.mission_repo
-            .record_mission_event(
-                &item.mission_id,
-                Some(&item_id),
-                "mission.attempt_terminal",
-                json!({
-                    "attempt_id": attempt_id,
-                    "delegated_task_id": delegated_task_id,
-                    "outcome": outcome.as_str(),
-                    "item_status": item_status.as_str(),
-                }),
-                "system",
-                now,
+
+        // P1-2: attempt finalization, item transition, durable lock release, and the
+        // terminal event ALL commit in one BEGIN IMMEDIATE transaction. A crash between
+        // them can no longer strand items in Delegated with locks held forever. On
+        // re-entry with an already-terminal attempt, we idempotently repair item state
+        // and release any lingering ACTIVE locks instead of returning early.
+        let attempt_output_json = serde_json::to_string(&json!({"summary": safe_summary}))?;
+        let terminal_event_json = serde_json::to_string(&json!({
+            "attempt_id": attempt_id,
+            "delegated_task_id": delegated_task_id,
+            "outcome": outcome.as_str(),
+            "item_status": item_status.as_str(),
+        }))?;
+        let mut conn = self.db().pool().acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let tx_result: Result<(), sqlx::Error> = async {
+            if !already_terminal {
+                sqlx::query(
+                    "UPDATE mission_attempts SET status = ?, output_json = ?, finished_at = ? WHERE id = ?",
+                )
+                .bind(outcome.as_str())
+                .bind(&attempt_output_json)
+                .bind(&now_s)
+                .bind(&attempt_id)
+                .execute(&mut *conn)
+                .await?;
+                if matches!(item_status, MissionItemStatus::Ready)
+                    && !matches!(outcome, opensui_missions::AttemptStatus::Completed | opensui_missions::AttemptStatus::Cancelled)
+                {
+                    sqlx::query("UPDATE mission_items SET retry_count = retry_count + 1 WHERE id = ?")
+                        .bind(&item_id)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                sqlx::query(
+                    "INSERT INTO mission_events (mission_id, mission_item_id, event_type, inbox_entry_id, payload_json, created_by, created_at) VALUES (?, ?, ?, NULL, ?, 'system', ?)",
+                )
+                .bind(&item.mission_id)
+                .bind(&item_id)
+                .bind("mission.attempt_terminal")
+.bind(&terminal_event_json)
+                .bind(&now_s)
+                .execute(&mut *conn)
+                .await?;
+            }
+            // Item repair is unconditional: a Delegated item whose attempt is terminal must
+            // transition even when the attempt row was finished by an earlier partial run.
+            sqlx::query("UPDATE mission_items SET status = ?, updated_at = ? WHERE id = ? AND status IN ('DELEGATED','RUNNING','READY','PENDING')")
+                .bind(item_status.as_str())
+                .bind(&now_s)
+                .bind(&item_id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query(
+                "UPDATE target_path_locks SET status = 'RELEASED', released_at = ? WHERE owner_attempt_id = ? AND status = 'ACTIVE'",
             )
+            .bind(&now_s)
+            .bind(&attempt_id)
+            .execute(&mut *conn)
             .await?;
+            Ok(())
+        }
+        .await;
+        match tx_result {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(err.into());
+            }
+        }
         if let Ok(mission) = self.mission_repo.get_mission(&item.mission_id).await {
             self.broadcast_ws(WsServerEvent::MissionUpdated {
                 mission: serde_json::to_value(&mission)?,
@@ -473,6 +531,10 @@ impl OrchestratorEngine {
             EngineError::InvalidState("mission has no orchestrator thread".into())
         })?;
 
+        let parent_thread_row = self.db().get_thread(&parent_thread_id).await?;
+        let parent_provider = parent_thread_row.provider.clone();
+        let parent_model = parent_thread_row.model.clone();
+
         for ready_item in ready {
             let Some(item) = item_by_key.get(ready_item.item_key.as_str()).copied() else {
                 continue;
@@ -499,17 +561,49 @@ impl OrchestratorEngine {
             if !claimed {
                 continue;
             }
+            let request_id = format!("mission:{}:{}:{}", mission.id, item.item_key, item.retry_count + 1);
 
-            // P1-4: empty target_paths on a mutable item must still serialize against
-            // every other item in the repo — acquire an explicit repo-wide lock instead
-            // of silently bypassing conflict detection.
-            let lock_paths: Vec<String> = if item.target_paths.is_empty() {
-                // `.` is the canonical repo-wide glob in opensui-missions conflict
-                // detection: it overlaps every other path in the repository.
-                vec![".".to_string()]
-            } else {
-                item.target_paths.clone()
+            // P1-4: lock paths are normalized ONCE through the shared conservative
+            // helper — empty target scopes become the repo-wide `.` lock (never a silent
+            // bypass), `*`/`**` collapse to `.`, and glob metacharacters truncate to
+            // their parent directory prefix. The in-memory registry inside
+            // `spawn_delegated_task` applies the exact same normalization.
+            let lock_paths: Vec<String> =
+                opensui_missions::driver::normalize_target_lock_paths(&item.target_paths);
+            // P1-4: the mission attempt row exists BEFORE locks are acquired and the
+            // child is spawned — `target_path_locks.owner_attempt_id` has a real FK to
+            // `mission_attempts(id)`, so the row must exist first. Until the
+            // real task id is known, `delegated_task_id` carries the deterministic client
+            // request id — reconciliation matches either value, so a fast child can never
+            // finish into a void where no attempt row is linked yet.
+            let pre_attempt = MissionAttempt {
+                id: attempt_id.clone(),
+                mission_item_id: item.id.clone(),
+                // FK-safe placeholder linkage: `delegated_task_id` references
+                // `delegated_tasks(id)`, so it must stay NULL until the real task exists.
+                // The deterministic client request id rides in output_json instead —
+                // reconciliation matches either path, closing the fast-child race.
+                delegated_task_id: None,
+                ticket_id: None,
+                provider: parent_provider.clone(),
+                model: parent_model.clone(),
+                role: "implementation".into(),
+                status: opensui_missions::AttemptStatus::Working,
+                context_pack_id: ready_item.context_pack_id.clone(),
+                output: Some(json!({"link_request_id": request_id})),
+                cost_usage: json!({}),
+                started_at: now,
+                finished_at: None,
             };
+            if let Err(err) = self.mission_repo.insert_mission_attempt(&pre_attempt).await {
+                let _ = self.mission_repo.release_locks_for_attempt(&attempt_id, now).await;
+                let _ = self.mission_repo
+                    .update_mission_item_status(&item.id, MissionItemStatus::Ready, now)
+                    .await;
+                dispatch_errors.push(json!({"item_key": item.item_key, "error": self.redaction().redact_text(&err.to_string())}));
+                continue;
+            }
+
             if let Err(err) = self
                 .mission_repo
                 .acquire_target_path_locks(
@@ -523,8 +617,18 @@ impl OrchestratorEngine {
                 )
                 .await
             {
-                // Compensation: lock acquisition failed after the atomic claim — restore
-                // the item so a later tick can retry.
+                // Compensation: lock acquisition failed after the atomic claim and
+                // attempt pre-creation — finish the attempt terminally and restore the
+                // item so a later tick can retry cleanly.
+                let _ = self
+                    .mission_repo
+                    .finish_mission_attempt(
+                        &attempt_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        Some(json!({"summary": "target path lock acquisition failed"})),
+                        now,
+                    )
+                    .await;
                 let _ = self
                     .mission_repo
                     .update_mission_item_status(&item.id, MissionItemStatus::Ready, now)
@@ -536,7 +640,7 @@ impl OrchestratorEngine {
             }
 
             let req = DelegateTaskRequest {
-                client_request_id: Some(format!("mission:{}:{}:{}", mission.id, item.item_key, item.retry_count + 1)),
+                client_request_id: Some(request_id.clone()),
                 title: item.title.clone(),
                 task: format!(
                     "Mission item `{}`.\n\nObjective:\n{}\n\nAcceptance criteria:\n- {}\n\nTarget paths: {}",
@@ -558,23 +662,26 @@ impl OrchestratorEngine {
             };
             match self.spawn_delegated_task(&parent_thread_id, req).await {
                 Ok(task) => {
-                    let thread = self.db().get_thread(&task.child_thread_id).await?;
-                    let attempt = MissionAttempt {
-                        id: attempt_id.clone(),
-                        mission_item_id: item.id.clone(),
-                        delegated_task_id: Some(task.id.clone()),
-                        ticket_id: None,
-                        provider: thread.provider,
-                        model: thread.model,
-                        role: "implementation".into(),
-                        status: opensui_missions::AttemptStatus::Working,
-                        context_pack_id: ready_item.context_pack_id.clone(),
-                        output: None,
-                        cost_usage: json!({}),
-                        started_at: now,
-                        finished_at: None,
-                    };
-                    self.mission_repo.insert_mission_attempt(&attempt).await?;
+                    // Re-link the pre-created attempt to the real task id. On ANY
+                    // persistence error here the child is cancelled and everything
+                    // compensated — a running child never outlives its bookkeeping.
+                    if let Err(err) = sqlx::query(
+                        "UPDATE mission_attempts SET delegated_task_id = ? WHERE id = ?",
+                    )
+                    .bind(&task.id)
+                    .bind(&attempt_id)
+                    .execute(self.db().pool())
+                    .await
+                    {
+                        let safe = self.redaction().redact_text(&err.to_string());
+                        let _ = self.cancel_delegated_task_cascade(&task.id, Some("mission attempt linkage failed")).await;
+                        let _ = self.mission_repo.release_locks_for_attempt(&attempt_id, now).await;
+                        let _ = self.mission_repo
+                            .update_mission_item_status(&item.id, MissionItemStatus::Ready, now)
+                            .await;
+                        dispatch_errors.push(json!({"item_key": item.item_key, "error": safe}));
+                        continue;
+                    }
                     self.mission_repo
                         .update_mission_item_status(&item.id, MissionItemStatus::Delegated, now)
                         .await?;
@@ -595,9 +702,19 @@ impl OrchestratorEngine {
                     dispatched.push(json!({"item_key": item.item_key, "attempt_id": attempt_id, "delegated_task_id": task.id}));
                 }
                 Err(err) => {
-                    // P1-4 compensation: the item was atomically claimed and durable locks
-                    // were acquired before the spawn failed — unwind both so no item is
-                    // ever stuck DELEGATED with locks held and no underlying work running.
+                    // P1-4 compensation: the item was atomically claimed, durable locks
+                    // acquired, and the attempt pre-created before the spawn failed —
+                    // unwind ALL THREE so nothing is stuck DELEGATED with locks held and
+                    // no underlying work running.
+                    let _ = self
+                        .mission_repo
+                        .finish_mission_attempt(
+                            &attempt_id,
+                            opensui_missions::AttemptStatus::Failed,
+                            Some(json!({"summary": "spawn failed before child start"})),
+                            now,
+                        )
+                        .await;
                     let _ = self
                         .mission_repo
                         .release_locks_for_attempt(&attempt_id, now)
@@ -720,12 +837,17 @@ impl OrchestratorEngine {
             .get("user_note")
             .and_then(Value::as_str)
             .map(|v| self.redaction().redact_text(v));
-        self.mission_repo.insert_human_takeover(&takeover).await?;
-        // P1-11: interrupt any in-flight provider turn on this thread immediately. The
-        // cancellation token fires inside `execute_turn`'s select; the post-execution
-        // takeover re-check additionally guarantees zero post-takeover commits even when
-        // the provider future had already finished.
+        // P1-11 R3b: fire the cancellation token FIRST and OUTSIDE the commit gate so an
+        // in-flight provider turn is interrupted immediately — no waiting for a committing
+        // turn to finish. Then insert the takeover record INSIDE the per-thread commit
+        // gate: turn commits re-check takeover status under the same gate, so insertion
+        // and commit writes are fully linearized and zero post-takeover writes can race.
         let cancelled = self.cancel_active_turn(thread_id);
+        let slot = self.turn_slot(thread_id);
+        {
+            let _commit_guard = slot.commit_gate.lock().await;
+            self.mission_repo.insert_human_takeover(&takeover).await?;
+        }
         self.db()
             .append_event(
                 Some(thread_id),
