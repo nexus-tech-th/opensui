@@ -9,4 +9,7 @@ pub use alerts::{
     RedactedAlert, WebhookDispatcher,
 };
 pub use error::{NotifyError, NotifyResult};
-pub use ics_feed::{generate_private_ics_feed, IcsEventStatus, IcsRoutineEvent};
+pub use ics_feed::{
+    generate_private_ics_feed, generate_private_ics_feed_with_warnings, IcsEventStatus,
+    IcsFeedOutput, IcsFeedWarning, IcsRoutineEvent,
+};

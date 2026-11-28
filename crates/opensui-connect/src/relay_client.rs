@@ -1,0 +1,1447 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use uuid::Uuid;
+
+use crate::error::{ConnectError, ConnectResult};
+use crate::identity::{
+    blake2s256_digest, canonical_key_fingerprint, decode_b64u, encode_b64u, ensure_scope_narrowing,
+    fingerprints_match, verify_signed_message, DeviceGrantV1, DeviceIdentityV1, IdentityKeypair,
+};
+use crate::noise::{connect_prologue, NoiseHandshake, NoiseTransport, CONNECT_PROTOCOL_VERSION};
+use crate::pairing::{PairingEngine, RemoteNoiseEnrollmentInput, ScannedPairingOffer};
+use crate::relay_frames::{
+    RelayCloseReason, RelayErrorCode, RelayFrame, DEFAULT_MAX_CHUNK_BYTES, MAX_RELAY_FRAME_BYTES,
+    RELAY_FRAME_VERSION,
+};
+use crate::repo::{ConnectDeviceRecord, ConnectRepository, NewConnectSession};
+
+pub const RELAY_CONTROL_VERSION: u8 = 1;
+pub const RELAY_HOST_REGISTRATION_DOMAIN: &[u8] = b"opensui-relay-host-registration-v1";
+pub const DEVICE_PAIRING_PROOF_DOMAIN: &[u8] = b"opensui-device-pairing-hello-v1";
+pub const PAIRED_DEVICE_NOISE_PURPOSE: &str = "paired-device";
+pub const PAIRING_NOISE_PURPOSE: &str = "pairing";
+pub const MAX_RPC_APPLICATION_BYTES: usize = 48 * 1024;
+const RELAY_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const STABLE_CONNECTION_RESET: Duration = Duration::from_secs(30);
+
+pub type BoxedConnectFuture<T> = Pin<Box<dyn Future<Output = ConnectResult<T>> + Send + 'static>>;
+pub type RelayRpcHandler =
+    Arc<dyn Fn(String, Vec<u8>) -> BoxedConnectFuture<Vec<u8>> + Send + Sync>;
+pub type PairingApprovalHandler =
+    Arc<dyn Fn(RemotePairingApprovalRequest) -> BoxedConnectFuture<bool> + Send + Sync>;
+
+type ConnectWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Derive the public relay mailbox identifier from the environment Noise public key.
+/// This mirrors the zero-knowledge relay rendezvous formula; it is not a credential.
+pub fn derive_relay_mailbox_id(
+    noise_public_key_b64: &str,
+    relay_epoch: &str,
+) -> ConnectResult<String> {
+    let noise_public_key = decode_b64u(noise_public_key_b64)?;
+    if noise_public_key.len() != 32 {
+        return Err(ConnectError::InvalidKeyMaterial);
+    }
+    let mut input = b"opensui-mailbox-v1".to_vec();
+    input.push(0);
+    input.extend_from_slice(&noise_public_key);
+    input.push(0);
+    input.extend_from_slice(relay_epoch.as_bytes());
+    Ok(encode_b64u(&blake2s256_digest(&input)))
+}
+
+/// Canonical host-registration proof message signed by the environment Ed25519 key.
+pub fn relay_host_registration_message(
+    mailbox_id: &str,
+    nonce: &str,
+    noise_public_key: &str,
+) -> Vec<u8> {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(mailbox_id.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(nonce.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(noise_public_key.as_bytes());
+    msg
+}
+
+/// Deterministic public PSK label used only for already-paired device reconnects.
+///
+/// Initial enrollment uses the high-entropy one-time pairing PSK. For reconnects, XX
+/// static-key possession plus the signed grant and host device table provide the actual
+/// authentication boundary; this value merely satisfies the Noise psk3 pattern input and
+/// is deliberately not treated as a secret.
+pub fn paired_device_resume_psk() -> [u8; 32] {
+    blake2s256_digest(b"opensui-paired-device-resume-v1")
+}
+
+/// Canonical message the device Ed25519 key signs inside its encrypted pairing hello.
+/// This proves possession of the declared signing key while the Noise static key is
+/// independently proven by the XX handshake itself.
+pub fn device_pairing_proof_message(
+    pairing_session_id: &str,
+    noise_public_key: &str,
+    signing_public_key: &str,
+    client_nonce: &str,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in [
+        pairing_session_id,
+        noise_public_key,
+        signing_public_key,
+        client_nonce,
+    ] {
+        out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
+}
+
+/// Pairing hello used by the live relay pipeline. It intentionally adds proof of
+/// possession for the declared Ed25519 device signing key instead of trusting key bytes
+/// merely because they arrived inside the encrypted Noise payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenPairingClientHelloV1 {
+    pub v: u8,
+    pub pairing_session_id: String,
+    pub device: DeviceIdentityV1,
+    pub requested_scopes: Vec<String>,
+    pub client_nonce: String,
+    pub capabilities: Vec<String>,
+    pub device_proof_signature: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconnectClientHelloV1 {
+    pub v: u8,
+    pub device_id: String,
+    pub grant: DeviceGrantV1,
+    pub client_nonce: String,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SecureClientHelloV1 {
+    Pairing { hello: ProvenPairingClientHelloV1 },
+    Reconnect { hello: ReconnectClientHelloV1 },
+}
+
+/// First encrypted application message emitted by the host after it has verified the
+/// pairing approval or an existing non-widening device grant. It is encrypted inside the
+/// Noise channel and is therefore never visible to the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecureHostHelloV1 {
+    pub v: u8,
+    pub environment_id: String,
+    pub environment_label: String,
+    pub environment_noise_public_key: String,
+    pub sas: String,
+    pub accepted: bool,
+    pub error: Option<String>,
+    pub device_grant: Option<DeviceGrantV1>,
+}
+
+/// Secret-free pairing approval input passed to the host approval authority. The SAS is
+/// derived from the actual Noise transcript hash, not from deterministic session data.
+#[derive(Clone, Debug)]
+pub struct RemotePairingApprovalRequest {
+    pub pairing_session_id: String,
+    pub environment_id: String,
+    pub client_instance_id: String,
+    pub device: DeviceIdentityV1,
+    pub requested_scopes: Vec<String>,
+    pub sas: String,
+    pub transcript_hash: [u8; 32],
+}
+
+#[derive(Clone)]
+pub struct RelayClientConfig {
+    pub relay_url: String,
+    pub environment_id: String,
+    pub environment_label: String,
+    pub identity: IdentityKeypair,
+    pub pairing_engine: Arc<PairingEngine>,
+    pub repository: ConnectRepository,
+    pub parent_scopes: Vec<String>,
+    pub rpc_handler: RelayRpcHandler,
+    pub pairing_approver: PairingApprovalHandler,
+    pub initial_reconnect_delay: Duration,
+    pub max_reconnect_delay: Duration,
+    pub max_reconnect_attempts: Option<u32>,
+    pub max_streams: usize,
+}
+
+/// Real outbound host relay client. It registers the environment mailbox using a fresh
+/// Ed25519 proof for every connection, accepts relayed logical streams, completes real
+/// Noise_XXpsk3 handshakes, and serves encrypted request/response traffic.
+pub struct RelayClient {
+    config: RelayClientConfig,
+}
+
+impl RelayClient {
+    pub fn new(config: RelayClientConfig) -> ConnectResult<Self> {
+        validate_relay_url(&config.relay_url)?;
+        if config.environment_id.trim().is_empty()
+            || config.environment_label.trim().is_empty()
+            || config.parent_scopes.is_empty()
+        {
+            return Err(ConnectError::InvalidInput(
+                "relay client requires environment metadata and parent scopes".to_string(),
+            ));
+        }
+        if config.initial_reconnect_delay.is_zero()
+            || config.max_reconnect_delay < config.initial_reconnect_delay
+            || config.max_streams == 0
+        {
+            return Err(ConnectError::InvalidInput(
+                "invalid relay reconnect or stream limits".to_string(),
+            ));
+        }
+        Ok(Self { config })
+    }
+
+    pub fn config(&self) -> &RelayClientConfig {
+        &self.config
+    }
+
+    /// Establish one authenticated host mailbox connection. The caller owns the returned
+    /// connection lifecycle, which is useful for tests and for a server supervisor that
+    /// already has its own retry policy.
+    pub async fn connect(&self) -> ConnectResult<RelayHostConnection> {
+        let (mut ws, _) = connect_async(&self.config.relay_url)
+            .await
+            .map_err(|err| ConnectError::WebSocket(err.to_string()))?;
+        let hello = read_control_message(&mut ws).await?;
+        let WireControlMessage::ServerHello {
+            v,
+            nonce,
+            relay_epoch,
+        } = hello
+        else {
+            return Err(ConnectError::RelayProtocol(
+                "relay did not send a server hello".to_string(),
+            ));
+        };
+        if v != RELAY_CONTROL_VERSION {
+            return Err(ConnectError::RelayProtocol(
+                "unsupported relay control version".to_string(),
+            ));
+        }
+        let noise_public_key = self.config.identity.noise_public_key_b64();
+        let mailbox_id = derive_relay_mailbox_id(&noise_public_key, &relay_epoch)?;
+        let proof_message = relay_host_registration_message(&mailbox_id, &nonce, &noise_public_key);
+        let signature = self
+            .config
+            .identity
+            .sign_message(RELAY_HOST_REGISTRATION_DOMAIN, &proof_message);
+        let register = WireControlMessage::RegisterHost {
+            v: RELAY_CONTROL_VERSION,
+            mailbox_id: mailbox_id.clone(),
+            noise_public_key,
+            signing_public_key: self.config.identity.signing_public_key_b64(),
+            signature,
+        };
+        send_control_message(&mut ws, &register).await?;
+        match read_control_message(&mut ws).await? {
+            WireControlMessage::RegisterHostAck { accepted: true, .. } => {}
+            WireControlMessage::RegisterHostAck { error, .. } => {
+                return Err(ConnectError::RelayProtocol(format!(
+                    "relay host registration rejected: {}",
+                    error.unwrap_or_else(|| "unknown".to_string())
+                )));
+            }
+            _ => {
+                return Err(ConnectError::RelayProtocol(
+                    "relay sent unexpected control response".to_string(),
+                ));
+            }
+        }
+        Ok(RelayHostConnection {
+            ws,
+            mailbox_id,
+            relay_epoch,
+            config: self.config.clone(),
+        })
+    }
+
+    /// Connect and serve until the websocket closes or a protocol/transport error occurs.
+    pub async fn run_once(&self) -> ConnectResult<()> {
+        self.connect().await?.run().await
+    }
+
+    /// Supervise the outbound relay connection with bounded exponential backoff and
+    /// jitter. Reconnection never refreshes or weakens device grants; every new socket
+    /// performs a fresh mailbox proof and every logical stream performs a fresh Noise
+    /// handshake.
+    pub async fn run_with_reconnect(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> ConnectResult<()> {
+        let mut attempts = 0u32;
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let started = Instant::now();
+            let _run_result = self.run_once().await;
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            if started.elapsed() >= STABLE_CONNECTION_RESET {
+                attempts = 0;
+            }
+            if let Some(max_attempts) = self.config.max_reconnect_attempts {
+                if attempts >= max_attempts {
+                    return Err(ConnectError::RelayReconnectExhausted);
+                }
+            }
+            let delay = jittered_reconnect_delay(
+                self.config.initial_reconnect_delay,
+                self.config.max_reconnect_delay,
+                attempts,
+            );
+            attempts = attempts.saturating_add(1);
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bounded exponential backoff with ±25% jitter. The cap is applied before jitter and
+/// then clamped again so jitter can never exceed the configured maximum.
+pub fn jittered_reconnect_delay(initial: Duration, max: Duration, attempt: u32) -> Duration {
+    let shift = attempt.min(16);
+    let factor = 1u32 << shift;
+    let capped = initial.checked_mul(factor).unwrap_or(max).min(max);
+    let capped_ms = capped.as_millis() as u64;
+    if capped_ms == 0 {
+        return capped;
+    }
+    let min = capped_ms.saturating_mul(3) / 4;
+    let spread = capped_ms / 2;
+    let jitter = if spread == 0 {
+        0
+    } else {
+        rand::thread_rng().gen_range(0..=spread)
+    };
+    Duration::from_millis((min + jitter).min(max.as_millis() as u64))
+}
+
+/// One live host mailbox websocket registration.
+pub struct RelayHostConnection {
+    ws: ConnectWebSocket,
+    mailbox_id: String,
+    relay_epoch: String,
+    config: RelayClientConfig,
+}
+
+impl RelayHostConnection {
+    pub fn mailbox_id(&self) -> &str {
+        &self.mailbox_id
+    }
+
+    pub fn relay_epoch(&self) -> &str {
+        &self.relay_epoch
+    }
+
+    pub async fn run(self) -> ConnectResult<()> {
+        let (sink, mut stream) = self.ws.split();
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(256);
+        let writer = tokio::spawn(async move {
+            let mut sink = sink;
+            while let Some(message) = outbound_rx.recv().await {
+                if sink.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut streams: HashMap<
+            u64,
+            (
+                mpsc::UnboundedSender<RelayFrame>,
+                tokio::task::JoinHandle<()>,
+            ),
+        > = HashMap::new();
+        let mut result = Ok(());
+        while let Some(message) = stream.next().await {
+            streams.retain(|_, (_, task)| !task.is_finished());
+            match message {
+                Ok(Message::Binary(bytes)) => {
+                    let frame = match RelayFrame::decode(&bytes) {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            result = Err(err);
+                            break;
+                        }
+                    };
+                    match frame {
+                        RelayFrame::Open {
+                            v,
+                            mailbox_id,
+                            stream_id,
+                            client_instance_id,
+                            pairing_session_id,
+                            max_chunk_bytes,
+                        } => {
+                            if streams.len() >= self.config.max_streams {
+                                send_relay_frame(
+                                    &outbound_tx,
+                                    RelayFrame::OpenAck {
+                                        stream_id,
+                                        accepted: false,
+                                        error: Some(RelayErrorCode::RateLimited),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
+                            let (stream_tx, stream_rx) = mpsc::unbounded_channel();
+                            let open = OpenStreamMetadata {
+                                v,
+                                mailbox_id,
+                                expected_mailbox_id: self.mailbox_id.clone(),
+                                stream_id,
+                                client_instance_id,
+                                pairing_session_id,
+                                max_chunk_bytes,
+                            };
+                            let task = tokio::spawn(host_stream_task(
+                                self.config.clone(),
+                                open,
+                                stream_rx,
+                                outbound_tx.clone(),
+                            ));
+                            streams.insert(stream_id, (stream_tx, task));
+                            send_relay_frame(
+                                &outbound_tx,
+                                RelayFrame::OpenAck {
+                                    stream_id,
+                                    accepted: true,
+                                    error: None,
+                                },
+                            )
+                            .await?;
+                        }
+                        RelayFrame::Data { stream_id, .. }
+                        | RelayFrame::Credit { stream_id, .. }
+                        | RelayFrame::Close { stream_id, .. } => {
+                            if let Some((tx, _)) = streams.get(&stream_id) {
+                                let _ = tx.send(frame);
+                            }
+                        }
+                        RelayFrame::Ping { nonce } => {
+                            send_relay_frame(&outbound_tx, RelayFrame::Pong { nonce }).await?;
+                        }
+                        RelayFrame::OpenAck { .. } | RelayFrame::Pong { .. } => {}
+                    }
+                }
+                Ok(Message::Text(_)) => {
+                    result = Err(ConnectError::RelayProtocol(
+                        "unexpected relay control message after registration".to_string(),
+                    ));
+                    break;
+                }
+                Ok(Message::Close(_)) => break,
+                Ok(Message::Ping(_) | Message::Pong(_)) => {}
+                Ok(Message::Frame(_)) => {
+                    result = Err(ConnectError::RelayProtocol(
+                        "unexpected raw websocket frame".to_string(),
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    result = Err(ConnectError::WebSocket(err.to_string()));
+                    break;
+                }
+            }
+        }
+
+        for (_, (_, task)) in streams.drain() {
+            task.abort();
+        }
+        drop(outbound_tx);
+        writer.abort();
+        result
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OpenStreamMetadata {
+    v: u8,
+    mailbox_id: String,
+    expected_mailbox_id: String,
+    stream_id: u64,
+    client_instance_id: String,
+    pairing_session_id: Option<String>,
+    max_chunk_bytes: u32,
+}
+
+struct HostStreamIo {
+    rx: mpsc::UnboundedReceiver<RelayFrame>,
+    outbound: mpsc::Sender<Message>,
+    stream_id: u64,
+    outbound_credit: u32,
+}
+
+impl HostStreamIo {
+    async fn send_frame(&self, frame: RelayFrame) -> ConnectResult<()> {
+        send_relay_frame(&self.outbound, frame).await
+    }
+
+    async fn send_data(&mut self, payload: Vec<u8>) -> ConnectResult<()> {
+        let len = payload.len() as u32;
+        if len > self.outbound_credit {
+            return Err(ConnectError::RelayProtocol(
+                "relay stream flow-control credit exhausted".to_string(),
+            ));
+        }
+        self.outbound_credit -= len;
+        self.send_frame(RelayFrame::Data {
+            stream_id: self.stream_id,
+            payload: payload.into(),
+        })
+        .await
+    }
+
+    async fn recv_data(&mut self) -> ConnectResult<Bytes> {
+        loop {
+            let Some(frame) = self.rx.recv().await else {
+                return Err(ConnectError::RelayProtocol(
+                    "relay stream closed by websocket supervisor".to_string(),
+                ));
+            };
+            match frame {
+                RelayFrame::Data { stream_id, payload } if stream_id == self.stream_id => {
+                    let credit = payload.len() as u32;
+                    if credit > 0 {
+                        // Replenish exactly what we consumed. Credit frames are relay control
+                        // metadata only and contain no application bytes.
+                        let _ = self
+                            .send_frame(RelayFrame::Credit {
+                                stream_id,
+                                bytes: credit,
+                            })
+                            .await;
+                    }
+                    return Ok(payload);
+                }
+                RelayFrame::Credit { stream_id, bytes } if stream_id == self.stream_id => {
+                    self.outbound_credit = self
+                        .outbound_credit
+                        .saturating_add(bytes)
+                        .min(MAX_RELAY_FRAME_BYTES as u32);
+                }
+                RelayFrame::Close { .. } => {
+                    return Err(ConnectError::RemoteStreamClosed);
+                }
+                _ => {
+                    return Err(ConnectError::RelayProtocol(
+                        "unexpected frame inside logical relay stream".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+async fn host_stream_task(
+    config: RelayClientConfig,
+    open: OpenStreamMetadata,
+    rx: mpsc::UnboundedReceiver<RelayFrame>,
+    outbound: mpsc::Sender<Message>,
+) {
+    let mut io = HostStreamIo {
+        rx,
+        outbound,
+        stream_id: open.stream_id,
+        outbound_credit: open.max_chunk_bytes,
+    };
+    if let Err(err) = host_stream_task_inner(&config, &open, &mut io).await {
+        if matches!(err, ConnectError::RemoteStreamClosed) {
+            return;
+        }
+        tracing::warn!(stream_id = open.stream_id, error = %err, "relay stream authentication or RPC loop failed");
+        let _ = io
+            .send_frame(RelayFrame::Close {
+                stream_id: open.stream_id,
+                reason: RelayCloseReason::ProtocolError,
+            })
+            .await;
+    }
+}
+
+async fn host_stream_task_inner(
+    config: &RelayClientConfig,
+    open: &OpenStreamMetadata,
+    io: &mut HostStreamIo,
+) -> ConnectResult<()> {
+    if open.v != RELAY_FRAME_VERSION
+        || open.max_chunk_bytes == 0
+        || open.max_chunk_bytes > DEFAULT_MAX_CHUNK_BYTES
+        || open.mailbox_id != open.expected_mailbox_id
+    {
+        return Err(ConnectError::RelayProtocol(
+            "invalid relay stream open parameters".to_string(),
+        ));
+    }
+    config.pairing_engine.purge_expired();
+    let (pairing_session_id, pairing_psk) = if let Some(session_id) = &open.pairing_session_id {
+        config.pairing_engine.record_remote_attempt(session_id)?;
+        let psk = config.pairing_engine.noise_psk_for_session(session_id)?;
+        (Some(session_id.clone()), Some(psk))
+    } else {
+        (None, None)
+    };
+    let resume_psk = paired_device_resume_psk();
+    let psk: &[u8; 32] = pairing_psk
+        .as_ref()
+        .map(|psk| psk.as_bytes())
+        .unwrap_or(&resume_psk);
+    let purpose = if pairing_session_id.is_some() {
+        PAIRING_NOISE_PURPOSE
+    } else {
+        PAIRED_DEVICE_NOISE_PURPOSE
+    };
+    let prologue = connect_prologue(&config.environment_id, purpose);
+    let mut responder = NoiseHandshake::new_responder(&config.identity, psk, &prologue)?;
+
+    let m1 = io.recv_data().await?;
+    responder.read_message(&m1)?;
+    let m2 = responder.write_message(&[])?;
+    io.send_data(m2).await?;
+    let m3 = io.recv_data().await?;
+    let client_hello_bytes = responder.read_message(&m3)?;
+    if !responder.is_finished() {
+        return Err(ConnectError::HandshakeIncomplete);
+    }
+    let transcript_hash = responder.transcript_hash();
+    let sas = crate::noise::sas_from_transcript_hash(&transcript_hash);
+    let mut transport = responder.into_transport()?;
+    let remote_static = *transport.remote_static_key();
+
+    let client_hello: SecureClientHelloV1 = serde_json::from_slice(&client_hello_bytes)?;
+    let authenticated = match (pairing_session_id, client_hello) {
+        (
+            Some(expected_session_id),
+            SecureClientHelloV1::Pairing {
+                hello: pairing_hello,
+            },
+        ) => {
+            if pairing_hello.v != 1 || pairing_hello.pairing_session_id != expected_session_id {
+                return Err(ConnectError::RelayProtocol(
+                    "pairing hello does not match relayed pairing session".to_string(),
+                ));
+            }
+            authenticate_pairing_device(
+                config,
+                open,
+                pairing_hello,
+                remote_static,
+                transcript_hash,
+                sas.clone(),
+                &mut transport,
+            )
+            .await?
+        }
+        (None, SecureClientHelloV1::Reconnect { hello }) => {
+            authenticate_reconnecting_device(
+                config,
+                hello,
+                remote_static,
+                transcript_hash,
+                &mut transport,
+            )
+            .await?
+        }
+        _ => {
+            return Err(ConnectError::RelayProtocol(
+                "client hello type does not match stream authentication mode".to_string(),
+            ));
+        }
+    };
+
+    let host_hello = SecureHostHelloV1 {
+        v: 1,
+        environment_id: config.environment_id.clone(),
+        environment_label: config.environment_label.clone(),
+        environment_noise_public_key: config.identity.noise_public_key_b64(),
+        sas,
+        accepted: true,
+        error: None,
+        device_grant: authenticated.enrollment_grant,
+    };
+    let host_hello_bytes = serde_json::to_vec(&host_hello)?;
+    let encrypted = transport.encrypt(&host_hello_bytes)?;
+    io.send_data(encrypted).await?;
+
+    loop {
+        let ciphertext = io.recv_data().await?;
+        if ciphertext.len() > MAX_RPC_APPLICATION_BYTES + 32 {
+            return Err(ConnectError::RelayProtocol(
+                "encrypted RPC frame exceeds application limit".to_string(),
+            ));
+        }
+        let plaintext = transport.decrypt(&ciphertext)?;
+        if plaintext.len() > MAX_RPC_APPLICATION_BYTES {
+            return Err(ConnectError::RelayProtocol(
+                "RPC plaintext exceeds application limit".to_string(),
+            ));
+        }
+        // Authentication is not a one-time bypass: revocation or expiry must terminate
+        // application authority even when the Noise session itself remains mathematically
+        // valid. The durable device row is checked before every application dispatch.
+        let device = config
+            .repository
+            .device_by_id(&authenticated.device_id)
+            .await
+            .map_err(|_| ConnectError::RemoteDeviceRejected)?;
+        if device.trust_state != "trusted"
+            || device.revoked_at.is_some()
+            || device
+                .expires_at
+                .map(|expires| expires <= Utc::now())
+                .unwrap_or(false)
+        {
+            return Err(ConnectError::RemoteDeviceRejected);
+        }
+        let response = (config.rpc_handler)(authenticated.device_id.clone(), plaintext).await?;
+        if response.len() > MAX_RPC_APPLICATION_BYTES {
+            return Err(ConnectError::RelayProtocol(
+                "RPC response exceeds application limit".to_string(),
+            ));
+        }
+        let encrypted_response = transport.encrypt(&response)?;
+        io.send_data(encrypted_response).await?;
+    }
+}
+
+struct AuthenticatedDevice {
+    device_id: String,
+    enrollment_grant: Option<DeviceGrantV1>,
+}
+
+async fn authenticate_pairing_device(
+    config: &RelayClientConfig,
+    open: &OpenStreamMetadata,
+    hello: ProvenPairingClientHelloV1,
+    remote_static: [u8; 32],
+    transcript_hash: [u8; 32],
+    sas: String,
+    transport: &mut NoiseTransport,
+) -> ConnectResult<AuthenticatedDevice> {
+    let remote_noise_key = decode_fixed_public_key(&hello.device.noise_public_key)?;
+    decode_fixed_public_key(&hello.device.signing_public_key)?;
+    let proof_message = device_pairing_proof_message(
+        &hello.pairing_session_id,
+        &hello.device.noise_public_key,
+        &hello.device.signing_public_key,
+        &hello.client_nonce,
+    );
+    verify_signed_message(
+        &hello.device.signing_public_key,
+        DEVICE_PAIRING_PROOF_DOMAIN,
+        &proof_message,
+        &hello.device_proof_signature,
+    )?;
+    if remote_noise_key != remote_static {
+        return Err(ConnectError::DeviceKeyMismatch);
+    }
+    let approval = (config.pairing_approver)(RemotePairingApprovalRequest {
+        pairing_session_id: hello.pairing_session_id.clone(),
+        environment_id: config.environment_id.clone(),
+        client_instance_id: open.client_instance_id.clone(),
+        device: hello.device.clone(),
+        requested_scopes: hello.requested_scopes.clone(),
+        sas: sas.clone(),
+        transcript_hash,
+    })
+    .await?;
+    if !approval {
+        return Err(ConnectError::RemoteDeviceRejected);
+    }
+    let enrollment = config.pairing_engine.complete_remote_noise_enrollment(
+        &config.identity,
+        RemoteNoiseEnrollmentInput {
+            pairing_session_id: hello.pairing_session_id,
+            environment_id: config.environment_id.clone(),
+            device: hello.device,
+            requested_scopes: hello.requested_scopes,
+            parent_scopes: config.parent_scopes.clone(),
+            transcript_hash,
+            handshake_sas: sas,
+            host_approved_sas: transport.sas(),
+            device_expires_at: None,
+        },
+    )?;
+    if enrollment.sas != transport.sas() {
+        return Err(ConnectError::PairingSasMismatch);
+    }
+    let device = config
+        .repository
+        .insert_device_with_id(&enrollment.grant.device_id, enrollment.new_device.clone())
+        .await?;
+    config.repository.mark_device_trusted(&device.id).await?;
+    let device = config.repository.device_by_id(&device.id).await?;
+    insert_connect_session(&config.repository, &device, &enrollment.transcript_hash_b64).await?;
+    transport.verify_remote_fingerprint(&device.key_fingerprint)?;
+    Ok(AuthenticatedDevice {
+        device_id: device.id,
+        enrollment_grant: Some(enrollment.grant),
+    })
+}
+
+async fn authenticate_reconnecting_device(
+    config: &RelayClientConfig,
+    hello: ReconnectClientHelloV1,
+    remote_static: [u8; 32],
+    transcript_hash: [u8; 32],
+    transport: &mut NoiseTransport,
+) -> ConnectResult<AuthenticatedDevice> {
+    if hello.v != 1 || hello.device_id.trim().is_empty() {
+        return Err(ConnectError::RelayProtocol(
+            "invalid reconnect client hello".to_string(),
+        ));
+    }
+    hello.grant.verify_strict(
+        &config.identity.signing_public_key_b64(),
+        &config.parent_scopes,
+        Utc::now(),
+    )?;
+    if hello.grant.environment_id != config.environment_id
+        || hello.grant.device_id != hello.device_id
+    {
+        return Err(ConnectError::RemoteDeviceRejected);
+    }
+    let remote_fingerprint = canonical_key_fingerprint("dev", &remote_static);
+    if !fingerprints_match(&hello.grant.noise_key_fingerprint, &remote_static)?
+        || remote_fingerprint != hello.grant.noise_key_fingerprint
+    {
+        return Err(ConnectError::DeviceKeyMismatch);
+    }
+    let Some(device) = config
+        .repository
+        .device_by_fingerprint(&hello.grant.noise_key_fingerprint)
+        .await?
+    else {
+        return Err(ConnectError::RemoteDeviceRejected);
+    };
+    if device.id != hello.device_id
+        || device.trust_state != "trusted"
+        || device.revoked_at.is_some()
+        || device
+            .expires_at
+            .map(|expires| expires <= Utc::now())
+            .unwrap_or(false)
+    {
+        return Err(ConnectError::RemoteDeviceRejected);
+    }
+    let stored_noise_key = decode_fixed_public_key(&device.noise_public_key)?;
+    if stored_noise_key != remote_static
+        || device.signing_key_fingerprint != hello.grant.signing_key_fingerprint
+    {
+        return Err(ConnectError::DeviceKeyMismatch);
+    }
+    // The signed grant is a capability artifact, but the host's current device row is
+    // the narrower live authority. If scopes were subsequently reduced, an old broader
+    // grant must not resurrect them.
+    ensure_scope_narrowing(&device.scopes, &hello.grant.scopes)?;
+    transport.verify_remote_fingerprint(&device.key_fingerprint)?;
+    insert_connect_session(&config.repository, &device, &encode_b64u(&transcript_hash)).await?;
+    Ok(AuthenticatedDevice {
+        device_id: device.id,
+        enrollment_grant: None,
+    })
+}
+
+async fn insert_connect_session(
+    repository: &ConnectRepository,
+    device: &ConnectDeviceRecord,
+    transcript_hash_b64: &str,
+) -> ConnectResult<()> {
+    repository
+        .insert_connect_session(NewConnectSession {
+            device_id: device.id.clone(),
+            environment_id: device.environment_id.clone(),
+            noise_session_id: format!("noise_{}", Uuid::new_v4().simple()),
+            transcript_hash: transcript_hash_b64.to_string(),
+            route_kind: "relay-ws".to_string(),
+            remote_addr_hash: None,
+            protocol_version: CONNECT_PROTOCOL_VERSION,
+            expires_at: None,
+        })
+        .await?;
+    Ok(())
+}
+
+fn decode_fixed_public_key(value: &str) -> ConnectResult<[u8; 32]> {
+    let bytes = decode_b64u(value)?;
+    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| ConnectError::InvalidKeyMaterial)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireControlMessage {
+    ServerHello {
+        v: u8,
+        nonce: String,
+        relay_epoch: String,
+    },
+    RegisterHost {
+        v: u8,
+        mailbox_id: String,
+        noise_public_key: String,
+        signing_public_key: String,
+        signature: String,
+    },
+    RegisterHostAck {
+        accepted: bool,
+        error: Option<String>,
+    },
+    RegisterClient {
+        v: u8,
+        client_instance_id: String,
+    },
+    RegisterClientAck {
+        accepted: bool,
+        error: Option<String>,
+    },
+}
+
+async fn send_control_message(
+    ws: &mut ConnectWebSocket,
+    control: &WireControlMessage,
+) -> ConnectResult<()> {
+    let text = serde_json::to_string(control)?;
+    ws.send(Message::Text(text.into()))
+        .await
+        .map_err(|err| ConnectError::WebSocket(err.to_string()))
+}
+
+async fn read_control_message(ws: &mut ConnectWebSocket) -> ConnectResult<WireControlMessage> {
+    loop {
+        let message = tokio::time::timeout(RELAY_CONTROL_TIMEOUT, ws.next())
+            .await
+            .map_err(|_| ConnectError::RelayProtocol("relay control timeout".to_string()))?
+            .ok_or_else(|| ConnectError::RelayProtocol("relay websocket closed".to_string()))?
+            .map_err(|err| ConnectError::WebSocket(err.to_string()))?;
+        match message {
+            Message::Text(text) => {
+                return serde_json::from_str(&text).map_err(|_| {
+                    ConnectError::RelayProtocol("malformed relay control message".to_string())
+                });
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => {
+                return Err(ConnectError::RelayProtocol(
+                    "unexpected websocket message during relay registration".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+async fn send_relay_frame(
+    outbound: &mpsc::Sender<Message>,
+    frame: RelayFrame,
+) -> ConnectResult<()> {
+    let encoded = frame.encode()?;
+    outbound
+        .send(Message::Binary(encoded.into()))
+        .await
+        .map_err(|_| ConnectError::RelayProtocol("relay websocket writer closed".to_string()))
+}
+
+fn validate_relay_url(relay_url: &str) -> ConnectResult<()> {
+    let url = url::Url::parse(relay_url)?;
+    if url.username() != "" || url.password().is_some() {
+        return Err(ConnectError::InvalidInput(
+            "relay URL must not embed credentials".to_string(),
+        ));
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if url.scheme() == "wss" || (url.scheme() == "ws" && loopback) {
+        Ok(())
+    } else {
+        Err(ConnectError::RouteDowngrade)
+    }
+}
+
+/// Pairing session plus the exact outbound relay frame bytes used for test-only
+/// zero-knowledge verification. The byte vectors are outer binary relay frames; their
+/// Noise payloads must be ciphertext, never application plaintext.
+pub struct RelayPairingExchange {
+    pub session: RelayPeerSession,
+    pub outbound_handshake_relay_frame_bytes: Vec<Vec<u8>>,
+}
+
+/// Companion/mobile-side relay client. It opens logical streams through the same
+/// zero-knowledge relay and performs the initiator side of the real Noise_XXpsk3
+/// handshake for either initial pairing or signed-grant reconnect.
+pub struct RelayPeerClient {
+    relay_url: String,
+    client_instance_id: String,
+    identity: IdentityKeypair,
+}
+
+impl RelayPeerClient {
+    pub fn new(
+        relay_url: impl Into<String>,
+        client_instance_id: impl Into<String>,
+        identity: IdentityKeypair,
+    ) -> ConnectResult<Self> {
+        let relay_url = relay_url.into();
+        validate_relay_url(&relay_url)?;
+        let client_instance_id = client_instance_id.into();
+        if client_instance_id.trim().is_empty() || client_instance_id.len() > 256 {
+            return Err(ConnectError::InvalidInput(
+                "client instance id must be 1..256 characters".to_string(),
+            ));
+        }
+        Ok(Self {
+            relay_url,
+            client_instance_id,
+            identity,
+        })
+    }
+
+    /// Complete initial remote pairing through the relay using a scanned QR offer. The
+    /// offer must carry the non-secret environment Noise public key (`npub`) so the
+    /// client can derive the relay mailbox without trusting an unauthenticated lookup.
+    pub async fn pair_with_offer(
+        &self,
+        offer: &ScannedPairingOffer,
+        device: DeviceIdentityV1,
+        requested_scopes: Vec<String>,
+        capabilities: Vec<String>,
+    ) -> ConnectResult<RelayPeerSession> {
+        Ok(self
+            .pair_with_offer_observed(offer, device, requested_scopes, capabilities)
+            .await?
+            .session)
+    }
+
+    /// Pairing variant that also returns exact outbound relay frame bytes for integration
+    /// tests which prove the relay never sees pairing metadata or application plaintext.
+    /// Production callers should use `pair_with_offer`.
+    pub async fn pair_with_offer_observed(
+        &self,
+        offer: &ScannedPairingOffer,
+        device: DeviceIdentityV1,
+        requested_scopes: Vec<String>,
+        capabilities: Vec<String>,
+    ) -> ConnectResult<RelayPairingExchange> {
+        if offer.expires_at <= Utc::now() {
+            return Err(ConnectError::PairingExpired);
+        }
+        if device.noise_public_key != self.identity.noise_public_key_b64()
+            || device.signing_public_key != self.identity.signing_public_key_b64()
+        {
+            return Err(ConnectError::DeviceKeyMismatch);
+        }
+        let environment_noise_public_key =
+            offer.environment_noise_public_key.clone().ok_or_else(|| {
+                ConnectError::InvalidInput(
+                    "pairing offer is missing environment Noise public key".to_string(),
+                )
+            })?;
+        let mut wire = self
+            .open_stream(
+                &environment_noise_public_key,
+                Some(offer.session_id.clone()),
+            )
+            .await?;
+        let prologue = connect_prologue(&offer.environment_id, PAIRING_NOISE_PURPOSE);
+        let mut handshake =
+            NoiseHandshake::new_initiator(&self.identity, offer.psk.as_bytes(), &prologue)?;
+        let m1 = handshake.write_message(&[])?;
+        let m1_frame_bytes = wire.send_data(m1).await?;
+        let m2 = wire.recv_data().await?;
+        handshake.read_message(&m2)?;
+        let client_nonce = Uuid::new_v4().to_string();
+        let proof_message = device_pairing_proof_message(
+            &offer.session_id,
+            &device.noise_public_key,
+            &device.signing_public_key,
+            &client_nonce,
+        );
+        let device_proof_signature = self
+            .identity
+            .sign_message(DEVICE_PAIRING_PROOF_DOMAIN, &proof_message);
+        let hello = ProvenPairingClientHelloV1 {
+            v: 1,
+            pairing_session_id: offer.session_id.clone(),
+            device,
+            requested_scopes,
+            client_nonce,
+            capabilities,
+            device_proof_signature,
+        };
+        let payload = serde_json::to_vec(&SecureClientHelloV1::Pairing { hello })?;
+        let m3 = handshake.write_message(&payload)?;
+        let m3_frame_bytes = wire.send_data(m3).await?;
+        if !handshake.is_finished() {
+            return Err(ConnectError::HandshakeIncomplete);
+        }
+        let mut transport = handshake.into_transport()?;
+        transport.verify_remote_fingerprint(&offer.environment_noise_fingerprint)?;
+        let session = finish_peer_handshake(wire, transport, &offer.environment_id, true).await?;
+        Ok(RelayPairingExchange {
+            session,
+            outbound_handshake_relay_frame_bytes: vec![m1_frame_bytes, m3_frame_bytes],
+        })
+    }
+
+    /// Reconnect an already paired device using its real static X25519 key and signed
+    /// non-widening grant. The host checks the current device table on every reconnect,
+    /// so revoked devices fail before any application plaintext is accepted.
+    pub async fn connect_paired_device(
+        &self,
+        environment_id: &str,
+        environment_noise_public_key: &str,
+        environment_noise_fingerprint: &str,
+        grant: DeviceGrantV1,
+        capabilities: Vec<String>,
+    ) -> ConnectResult<RelayPeerSession> {
+        let mut wire = self.open_stream(environment_noise_public_key, None).await?;
+        let prologue = connect_prologue(environment_id, PAIRED_DEVICE_NOISE_PURPOSE);
+        let psk = paired_device_resume_psk();
+        let mut handshake = NoiseHandshake::new_initiator(&self.identity, &psk, &prologue)?;
+        let m1 = handshake.write_message(&[])?;
+        wire.send_data(m1).await?;
+        let m2 = wire.recv_data().await?;
+        handshake.read_message(&m2)?;
+        let hello = ReconnectClientHelloV1 {
+            v: 1,
+            device_id: grant.device_id.clone(),
+            grant,
+            client_nonce: Uuid::new_v4().to_string(),
+            capabilities,
+        };
+        let payload = serde_json::to_vec(&SecureClientHelloV1::Reconnect { hello })?;
+        let m3 = handshake.write_message(&payload)?;
+        wire.send_data(m3).await?;
+        if !handshake.is_finished() {
+            return Err(ConnectError::HandshakeIncomplete);
+        }
+        let mut transport = handshake.into_transport()?;
+        transport.verify_remote_fingerprint(environment_noise_fingerprint)?;
+        finish_peer_handshake(wire, transport, environment_id, false).await
+    }
+
+    async fn open_stream(
+        &self,
+        environment_noise_public_key: &str,
+        pairing_session_id: Option<String>,
+    ) -> ConnectResult<PeerWire> {
+        let (mut ws, _) = connect_async(&self.relay_url)
+            .await
+            .map_err(|err| ConnectError::WebSocket(err.to_string()))?;
+        let hello = read_control_message(&mut ws).await?;
+        let WireControlMessage::ServerHello { relay_epoch, .. } = hello else {
+            return Err(ConnectError::RelayProtocol(
+                "relay did not send a server hello".to_string(),
+            ));
+        };
+        let register = WireControlMessage::RegisterClient {
+            v: RELAY_CONTROL_VERSION,
+            client_instance_id: self.client_instance_id.clone(),
+        };
+        send_control_message(&mut ws, &register).await?;
+        match read_control_message(&mut ws).await? {
+            WireControlMessage::RegisterClientAck { accepted: true, .. } => {}
+            WireControlMessage::RegisterClientAck { error, .. } => {
+                return Err(ConnectError::RelayProtocol(format!(
+                    "relay client registration rejected: {}",
+                    error.unwrap_or_else(|| "unknown".to_string())
+                )));
+            }
+            _ => {
+                return Err(ConnectError::RelayProtocol(
+                    "relay sent unexpected client registration response".to_string(),
+                ));
+            }
+        }
+        let mailbox_id = derive_relay_mailbox_id(environment_noise_public_key, &relay_epoch)?;
+        let mut stream_id = rand::random::<u64>();
+        if stream_id == 0 {
+            stream_id = 1;
+        }
+        let open = RelayFrame::Open {
+            v: RELAY_FRAME_VERSION,
+            mailbox_id,
+            stream_id,
+            client_instance_id: self.client_instance_id.clone(),
+            pairing_session_id,
+            max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+        };
+        send_frame_ws(&mut ws, open).await?;
+        let mut wire = PeerWire {
+            ws,
+            stream_id,
+            outbound_credit: DEFAULT_MAX_CHUNK_BYTES,
+        };
+        match wire.read_frame().await? {
+            RelayFrame::OpenAck {
+                stream_id: ack_stream,
+                accepted: true,
+                error: None,
+            } if ack_stream == stream_id => {}
+            RelayFrame::OpenAck { error, .. } => {
+                return Err(ConnectError::RelayProtocol(format!(
+                    "relay stream open rejected: {error:?}"
+                )));
+            }
+            other => {
+                return Err(ConnectError::RelayProtocol(format!(
+                    "unexpected relay frame before open acknowledgement: {other:?}"
+                )));
+            }
+        }
+        Ok(wire)
+    }
+}
+
+struct PeerWire {
+    ws: ConnectWebSocket,
+    stream_id: u64,
+    outbound_credit: u32,
+}
+
+impl PeerWire {
+    async fn send_data(&mut self, payload: Vec<u8>) -> ConnectResult<Vec<u8>> {
+        let len = payload.len() as u32;
+        if len > self.outbound_credit {
+            return Err(ConnectError::RelayProtocol(
+                "relay stream flow-control credit exhausted".to_string(),
+            ));
+        }
+        self.outbound_credit -= len;
+        let frame = RelayFrame::Data {
+            stream_id: self.stream_id,
+            payload: payload.into(),
+        };
+        let encoded = frame.encode()?;
+        self.ws
+            .send(Message::Binary(encoded.clone().into()))
+            .await
+            .map_err(|err| ConnectError::WebSocket(err.to_string()))?;
+        Ok(encoded)
+    }
+
+    async fn send_control_frame(&mut self, frame: RelayFrame) -> ConnectResult<()> {
+        send_frame_ws(&mut self.ws, frame).await
+    }
+
+    async fn read_frame(&mut self) -> ConnectResult<RelayFrame> {
+        loop {
+            let message = tokio::time::timeout(RELAY_CONTROL_TIMEOUT, self.ws.next())
+                .await
+                .map_err(|_| ConnectError::RelayProtocol("relay stream timeout".to_string()))?
+                .ok_or_else(|| ConnectError::RelayProtocol("relay websocket closed".to_string()))?
+                .map_err(|err| ConnectError::WebSocket(err.to_string()))?;
+            match message {
+                Message::Binary(bytes) => return RelayFrame::decode(&bytes),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Close(_) => {
+                    return Err(ConnectError::RelayProtocol(
+                        "relay websocket closed".to_string(),
+                    ));
+                }
+                Message::Text(_) => {
+                    return Err(ConnectError::RelayProtocol(
+                        "unexpected relay control text after registration".to_string(),
+                    ));
+                }
+                Message::Frame(_) => {
+                    return Err(ConnectError::RelayProtocol(
+                        "unexpected raw websocket frame".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn recv_data(&mut self) -> ConnectResult<Bytes> {
+        loop {
+            match self.read_frame().await? {
+                RelayFrame::Data { stream_id, payload } if stream_id == self.stream_id => {
+                    let credit = payload.len() as u32;
+                    if credit > 0 {
+                        self.send_control_frame(RelayFrame::Credit {
+                            stream_id,
+                            bytes: credit,
+                        })
+                        .await?;
+                    }
+                    return Ok(payload);
+                }
+                RelayFrame::Credit { stream_id, bytes } if stream_id == self.stream_id => {
+                    self.outbound_credit = self
+                        .outbound_credit
+                        .saturating_add(bytes)
+                        .min(MAX_RELAY_FRAME_BYTES as u32);
+                }
+                RelayFrame::Close { .. } => return Err(ConnectError::RemoteDeviceRejected),
+                RelayFrame::Ping { nonce } => {
+                    self.send_control_frame(RelayFrame::Pong { nonce }).await?;
+                }
+                other => {
+                    return Err(ConnectError::RelayProtocol(format!(
+                        "unexpected relay frame inside peer stream: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+async fn finish_peer_handshake(
+    mut wire: PeerWire,
+    mut transport: NoiseTransport,
+    expected_environment_id: &str,
+    pairing: bool,
+) -> ConnectResult<RelayPeerSession> {
+    let encrypted_hello = wire.recv_data().await?;
+    let hello_bytes = transport.decrypt(&encrypted_hello)?;
+    let host_hello: SecureHostHelloV1 = serde_json::from_slice(&hello_bytes)?;
+    if host_hello.v != 1
+        || !host_hello.accepted
+        || host_hello.environment_id != expected_environment_id
+    {
+        return Err(ConnectError::RemoteDeviceRejected);
+    }
+    if host_hello.sas != transport.sas() {
+        return Err(ConnectError::PairingSasMismatch);
+    }
+    if pairing && host_hello.device_grant.is_none() {
+        return Err(ConnectError::RelayProtocol(
+            "pairing host hello did not include a device grant".to_string(),
+        ));
+    }
+    Ok(RelayPeerSession {
+        wire,
+        transport,
+        sas: host_hello.sas.clone(),
+        host_hello,
+    })
+}
+
+/// Live encrypted peer session. Application payloads pass only through `NoiseTransport`;
+/// outer relay frames expose stream metadata and ciphertext bytes only.
+pub struct RelayPeerSession {
+    wire: PeerWire,
+    transport: NoiseTransport,
+    sas: String,
+    host_hello: SecureHostHelloV1,
+}
+
+impl RelayPeerSession {
+    pub fn sas(&self) -> &str {
+        &self.sas
+    }
+
+    pub fn host_hello(&self) -> &SecureHostHelloV1 {
+        &self.host_hello
+    }
+
+    pub async fn rpc(&mut self, plaintext: Vec<u8>) -> ConnectResult<Vec<u8>> {
+        Ok(self.rpc_observed(plaintext).await?.response)
+    }
+
+    /// Perform one encrypted RPC and return the exact ciphertext/outer frame bytes for
+    /// zero-knowledge relay verification tests. Production callers should use `rpc`.
+    pub async fn rpc_observed(&mut self, plaintext: Vec<u8>) -> ConnectResult<RelayRpcExchange> {
+        if plaintext.len() > MAX_RPC_APPLICATION_BYTES {
+            return Err(ConnectError::InvalidInput(
+                "RPC plaintext exceeds application limit".to_string(),
+            ));
+        }
+        let ciphertext = self.transport.encrypt(&plaintext)?;
+        let relay_frame_bytes = self.wire.send_data(ciphertext.clone()).await?;
+        let encrypted_response = self.wire.recv_data().await?;
+        let response = self.transport.decrypt(&encrypted_response)?;
+        Ok(RelayRpcExchange {
+            response,
+            request_ciphertext: ciphertext,
+            request_relay_frame_bytes: relay_frame_bytes,
+            response_ciphertext: encrypted_response.to_vec(),
+        })
+    }
+
+    pub async fn close(mut self) -> ConnectResult<()> {
+        self.wire
+            .send_control_frame(RelayFrame::Close {
+                stream_id: self.wire.stream_id,
+                reason: RelayCloseReason::Normal,
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayRpcExchange {
+    pub response: Vec<u8>,
+    pub request_ciphertext: Vec<u8>,
+    pub request_relay_frame_bytes: Vec<u8>,
+    pub response_ciphertext: Vec<u8>,
+}
+
+async fn send_frame_ws(ws: &mut ConnectWebSocket, frame: RelayFrame) -> ConnectResult<()> {
+    let encoded = frame.encode()?;
+    ws.send(Message::Binary(encoded.into()))
+        .await
+        .map_err(|err| ConnectError::WebSocket(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_is_bounded_and_jittered() {
+        for attempt in 0..16 {
+            let delay = jittered_reconnect_delay(
+                Duration::from_millis(500),
+                Duration::from_secs(30),
+                attempt,
+            );
+            assert!(delay <= Duration::from_secs(30));
+            assert!(delay >= Duration::from_millis(250));
+        }
+    }
+
+    #[test]
+    fn mailbox_derivation_matches_relay_rendezvous_formula() {
+        let identity = IdentityKeypair::generate();
+        let key = identity.noise_public_key_b64();
+        let mailbox = derive_relay_mailbox_id(&key, "epoch").unwrap();
+        assert_eq!(mailbox, derive_relay_mailbox_id(&key, "epoch").unwrap());
+        assert_ne!(mailbox, derive_relay_mailbox_id(&key, "epoch2").unwrap());
+    }
+}

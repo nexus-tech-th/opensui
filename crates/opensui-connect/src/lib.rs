@@ -12,6 +12,7 @@ pub mod oauth_tunnel;
 pub mod pairing;
 pub mod presence;
 pub mod push;
+pub mod relay_client;
 pub mod relay_frames;
 pub mod repo;
 pub mod routes;
@@ -28,11 +29,22 @@ pub use noise::{
     PairingPsk, CONNECT_PROTOCOL_VERSION, NOISE_PATTERN,
 };
 pub use oauth_tunnel::{OAuthTunnelManager, OAuthTunnelSessionPublic, OAuthTunnelStatus};
-pub use pairing::{PairingEngine, PairingOffer, PairingSessionConfig, PairingSessionStatus};
+pub use pairing::{
+    PairingEngine, PairingOffer, PairingSessionConfig, PairingSessionStatus, RemoteNoiseEnrollment,
+    RemoteNoiseEnrollmentInput, ScannedPairingOffer,
+};
 pub use presence::{ClientSurface, ExplicitPresenceTracker, PresenceSignal};
 pub use push::{
     derive_notification_key, open_notification, seal_notification, LiveActivityBudgeter,
-    NotificationKind, SealedNotificationPayload, SealedPushEnvelope,
+    NotificationKind, PushEnqueueOutcome, PushEnqueueStatus, PushNotificationCoordinator,
+    PushNotificationTarget, SealedNotificationPayload, SealedPushEnvelope,
+};
+pub use relay_client::{
+    derive_relay_mailbox_id, device_pairing_proof_message, jittered_reconnect_delay,
+    paired_device_resume_psk, BoxedConnectFuture, PairingApprovalHandler,
+    ProvenPairingClientHelloV1, ReconnectClientHelloV1, RelayClient, RelayClientConfig,
+    RelayHostConnection, RelayPairingExchange, RelayPeerClient, RelayPeerSession, RelayRpcExchange,
+    RelayRpcHandler, RemotePairingApprovalRequest, SecureClientHelloV1, SecureHostHelloV1,
 };
 pub use relay_frames::{RelayCloseReason, RelayErrorCode, RelayFrame};
 pub use repo::{ConnectRepository, NewConnectDevice, NewPairingSessionMetadata, NewPushDevice};

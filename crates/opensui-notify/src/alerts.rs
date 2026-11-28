@@ -141,7 +141,23 @@ pub struct DiscordAllowedMentions {
     pub parse: Vec<String>,
 }
 
-/// Telegram/Discord webhook dispatcher. Errors intentionally do not include response
+#[derive(Clone, Debug, Serialize)]
+pub struct SlackWebhookPayload {
+    pub text: String,
+}
+
+/// Provider-neutral JSON shape for custom automation endpoints. The event kind is
+/// metadata only; title/body/deep-link content has already passed through redaction.
+#[derive(Clone, Debug, Serialize)]
+pub struct GenericWebhookPayload {
+    pub v: u8,
+    pub kind: String,
+    pub text: String,
+    pub deep_link: String,
+}
+
+/// Redacting webhook dispatcher for Telegram, Discord, Slack, and custom JSON endpoints.
+/// Errors intentionally do not include response
 /// bodies because hosted webhook endpoints can echo secrets or provider metadata.
 #[derive(Clone, Debug)]
 pub struct WebhookDispatcher {
@@ -180,6 +196,27 @@ impl WebhookDispatcher {
         let payload = DiscordWebhookPayload {
             content: alert.text,
             allowed_mentions: DiscordAllowedMentions { parse: Vec::new() },
+        };
+        self.post_json(webhook_url, &payload).await
+    }
+
+    pub async fn send_slack(&self, webhook_url: &str, event: &AlertEvent) -> NotifyResult<u16> {
+        validate_webhook_url(webhook_url)?;
+        let alert = format_redacted_alert(event, &self.redactor)?;
+        let payload = SlackWebhookPayload { text: alert.text };
+        self.post_json(webhook_url, &payload).await
+    }
+
+    /// Send a provider-neutral JSON webhook. Custom endpoints receive the exact same
+    /// redacted text as first-party providers; never the raw `AlertEvent` fields.
+    pub async fn send_generic(&self, webhook_url: &str, event: &AlertEvent) -> NotifyResult<u16> {
+        validate_webhook_url(webhook_url)?;
+        let alert = format_redacted_alert(event, &self.redactor)?;
+        let payload = GenericWebhookPayload {
+            v: 1,
+            kind: alert.kind.as_str().to_string(),
+            text: alert.text,
+            deep_link: alert.deep_link,
         };
         self.post_json(webhook_url, &payload).await
     }
@@ -316,5 +353,62 @@ mod tests {
         assert!(body.contains("[REDACTED_SECRET]"));
         assert!(body.contains("\"parse\":[]"));
         assert!(!body.contains(secret));
+    }
+    async fn spawn_capture_server() -> (String, Arc<Mutex<String>>) {
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured);
+        let app = axum::Router::new().route(
+            "/hook",
+            post(move |Json(value): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    *captured.lock().unwrap() = value.to_string();
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/hook"), captured)
+    }
+
+    #[tokio::test]
+    async fn slack_and_generic_dispatchers_post_only_redacted_payloads() {
+        let redactor = RedactionRegistry::new();
+        let secret = "sk-live-canary-slack-generic";
+        redactor.register_secret(secret);
+        let dispatcher = WebhookDispatcher::new(redactor);
+
+        let (slack_url, slack_capture) = spawn_capture_server().await;
+        assert_eq!(
+            dispatcher
+                .send_slack(&slack_url, &event(secret))
+                .await
+                .unwrap(),
+            200
+        );
+        let slack_body = slack_capture.lock().unwrap().clone();
+        assert!(slack_body.contains("[REDACTED_SECRET]"));
+        assert!(slack_body.contains("\"text\":"));
+        assert!(!slack_body.contains(secret));
+
+        let (generic_url, generic_capture) = spawn_capture_server().await;
+        assert_eq!(
+            dispatcher
+                .send_generic(&generic_url, &event(secret))
+                .await
+                .unwrap(),
+            200
+        );
+        let generic_body = generic_capture.lock().unwrap().clone();
+        assert!(generic_body.contains("[REDACTED_SECRET]"));
+        assert!(
+            generic_body.contains("\"kind\":\"needs-you\"")
+                || generic_body.contains("\"kind\":\"needs_you\"")
+        );
+        assert!(!generic_body.contains(secret));
     }
 }

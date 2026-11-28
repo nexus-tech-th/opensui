@@ -30,6 +30,26 @@ impl ConnectRepository {
 
     pub async fn insert_device(&self, req: NewConnectDevice) -> ConnectResult<ConnectDeviceRecord> {
         let id = format!("dev_{}", Uuid::new_v4().simple());
+        self.insert_device_with_id(&id, req).await
+    }
+
+    /// Insert a device using a caller-selected stable device identity. Remote pairing uses
+    /// this because the signed grant must bind to the same device id that later reconnects
+    /// present; arbitrary callers should prefer `insert_device`.
+    pub async fn insert_device_with_id(
+        &self,
+        device_id: &str,
+        req: NewConnectDevice,
+    ) -> ConnectResult<ConnectDeviceRecord> {
+        if device_id.trim().is_empty()
+            || device_id.len() > 128
+            || device_id.chars().any(char::is_control)
+        {
+            return Err(ConnectError::InvalidInput(
+                "device id must be 1..128 non-control characters".to_string(),
+            ));
+        }
+        let id = device_id.to_string();
         let now = sqlite_now();
         let scopes_json = serde_json::to_string(&req.scopes)?;
         sqlx::query(
@@ -559,12 +579,50 @@ impl ConnectRepository {
         priority: u8,
         ttl_seconds: u32,
     ) -> ConnectResult<String> {
+        let id = format!("push_{}", Uuid::new_v4().simple());
+        self.enqueue_push_outbox_with_id(
+            &id,
+            push_device_id,
+            kind,
+            sealed_payload,
+            payload_nonce,
+            priority,
+            ttl_seconds,
+        )
+        .await
+    }
+
+    /// Enqueue using a caller-generated id. The push coordinator uses the same value as
+    /// the sealed envelope's associated-data message id, making the stored ciphertext
+    /// decryptable without adding plaintext or secret columns to the outbox schema.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_push_outbox_with_id(
+        &self,
+        push_id: &str,
+        push_device_id: &str,
+        kind: NotificationKind,
+        sealed_payload: &[u8],
+        payload_nonce: &[u8],
+        priority: u8,
+        ttl_seconds: u32,
+    ) -> ConnectResult<String> {
         if priority > 10 {
             return Err(ConnectError::InvalidInput(
                 "push priority must be between 0 and 10".to_string(),
             ));
         }
-        let id = format!("push_{}", Uuid::new_v4().simple());
+        if push_id.trim().is_empty() || push_id.len() > 128 || push_id.chars().any(char::is_control)
+        {
+            return Err(ConnectError::InvalidInput(
+                "push outbox id must be 1..128 non-control characters".to_string(),
+            ));
+        }
+        if payload_nonce.len() != 12 || sealed_payload.is_empty() {
+            return Err(ConnectError::InvalidInput(
+                "sealed push payload and 12-byte nonce are required".to_string(),
+            ));
+        }
+        let id = push_id.to_string();
         sqlx::query(
             r#"
             INSERT INTO push_outbox (
@@ -582,6 +640,46 @@ impl ConnectRepository {
         .execute(self.db.pool())
         .await?;
         Ok(id)
+    }
+
+    pub async fn push_device_by_id(
+        &self,
+        push_device_id: &str,
+    ) -> ConnectResult<Option<PushDeviceRecord>> {
+        let row = sqlx::query("SELECT * FROM push_devices WHERE id = ?")
+            .bind(push_device_id)
+            .fetch_optional(self.db.pool())
+            .await?;
+        row.map(row_to_push_device).transpose()
+    }
+
+    pub async fn active_push_devices_for_connect_device(
+        &self,
+        connect_device_id: &str,
+    ) -> ConnectResult<Vec<PushDeviceRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM push_devices
+            WHERE connect_device_id = ? AND unregistered_at IS NULL
+            ORDER BY created_at ASC
+            "#,
+        )
+        .bind(connect_device_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        rows.into_iter().map(row_to_push_device).collect()
+    }
+
+    /// Cancel one pending or in-flight push row when cancellation is still meaningful.
+    /// Rows already marked sent are immutable evidence of an attempted delivery.
+    pub async fn cancel_pending_push_outbox(&self, push_id: &str) -> ConnectResult<bool> {
+        let result = sqlx::query(
+            "UPDATE push_outbox SET status = 'cancelled' WHERE id = ? AND status IN ('pending','sending')",
+        )
+        .bind(push_id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     pub async fn due_push_outbox(&self, limit: u32) -> ConnectResult<Vec<PushOutboxRow>> {
@@ -866,6 +964,20 @@ pub struct ClientOutboxActionRow {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct PushDeviceRecord {
+    pub id: String,
+    pub connect_device_id: String,
+    pub platform: String,
+    pub provider: String,
+    pub notification_key_ref: String,
+    pub language: Option<String>,
+    pub level: String,
+    pub preview_mode: String,
+    pub sound: Option<String>,
+    pub away: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PushOutboxRow {
     pub id: String,
     pub push_device_id: String,
@@ -947,6 +1059,21 @@ fn row_to_client_outbox_action(
             .try_get::<Option<i64>, _>("ack_seq")?
             .map(|value| value as u64),
         error_json: error_json.map(|v| serde_json::from_str(&v)).transpose()?,
+    })
+}
+
+fn row_to_push_device(row: sqlx::sqlite::SqliteRow) -> ConnectResult<PushDeviceRecord> {
+    Ok(PushDeviceRecord {
+        id: row.try_get("id")?,
+        connect_device_id: row.try_get("connect_device_id")?,
+        platform: row.try_get("platform")?,
+        provider: row.try_get("provider")?,
+        notification_key_ref: row.try_get("notification_key_ref")?,
+        language: row.try_get("language")?,
+        level: row.try_get("level")?,
+        preview_mode: row.try_get("preview_mode")?,
+        sound: row.try_get("sound")?,
+        away: row.try_get::<i64, _>("away")? != 0,
     })
 }
 

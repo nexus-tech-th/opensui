@@ -35,14 +35,46 @@ impl IcsEventStatus {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcsFeedWarning {
+    pub event_uid: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcsFeedOutput {
+    pub feed: String,
+    pub warnings: Vec<IcsFeedWarning>,
+}
+
+/// Generate a feed and omit only malformed recurrence rules. A single bad RRULE must
+/// never discard the whole calendar; warnings identify the affected event without
+/// copying untrusted RRULE text into diagnostics.
+pub fn generate_private_ics_feed_with_warnings(
+    calendar_name: &str,
+    events: &[IcsRoutineEvent],
+    redactor: &RedactionRegistry,
+) -> NotifyResult<IcsFeedOutput> {
+    generate_private_ics_feed_impl(calendar_name, events, redactor)
+}
+
 /// Generate a local private RFC 5545 iCalendar feed for routines/missions. Inputs are
 /// redacted immediately before output so registered secrets cannot leak into calendar
-/// apps, sync logs, reminders, or notifications.
+/// apps, sync logs, reminders, or notifications. Malformed recurrence rules are omitted;
+/// use `generate_private_ics_feed_with_warnings` when callers need structured warnings.
 pub fn generate_private_ics_feed(
     calendar_name: &str,
     events: &[IcsRoutineEvent],
     redactor: &RedactionRegistry,
 ) -> NotifyResult<String> {
+    Ok(generate_private_ics_feed_impl(calendar_name, events, redactor)?.feed)
+}
+
+fn generate_private_ics_feed_impl(
+    calendar_name: &str,
+    events: &[IcsRoutineEvent],
+    redactor: &RedactionRegistry,
+) -> NotifyResult<IcsFeedOutput> {
     if calendar_name.trim().is_empty() || calendar_name.len() > 120 {
         return Err(NotifyError::InvalidInput(
             "calendar name must be 1..120 characters".to_string(),
@@ -60,6 +92,7 @@ pub fn generate_private_ics_feed(
         ),
     ];
     let now = ics_timestamp(Utc::now());
+    let mut warnings = Vec::new();
     for event in events {
         validate_event(event)?;
         lines.push("BEGIN:VEVENT".to_string());
@@ -88,8 +121,14 @@ pub fn generate_private_ics_feed(
             ));
         }
         if let Some(rrule) = &event.rrule {
-            validate_rrule(rrule)?;
-            lines.push(format!("RRULE:{rrule}"));
+            if validate_rrule(rrule).is_ok() {
+                lines.push(format!("RRULE:{rrule}"));
+            } else {
+                warnings.push(IcsFeedWarning {
+                    event_uid: redactor.redact_text(&event.uid),
+                    message: "malformed recurrence rule omitted".to_string(),
+                });
+            }
         }
         lines.push(format!("STATUS:{}", event.status.as_str()));
         lines.push("TRANSP:TRANSPARENT".to_string());
@@ -103,7 +142,10 @@ pub fn generate_private_ics_feed(
             out.push_str("\r\n");
         }
     }
-    Ok(out)
+    Ok(IcsFeedOutput {
+        feed: out,
+        warnings,
+    })
 }
 
 fn validate_event(event: &IcsRoutineEvent) -> NotifyResult<()> {
@@ -242,5 +284,36 @@ mod tests {
         assert!(folded.len() > 1);
         assert!(folded.iter().all(|line| line.len() <= 75));
         assert!(folded.iter().skip(1).all(|line| line.starts_with(' ')));
+    }
+    #[test]
+    fn one_malformed_rrule_is_omitted_with_warning_without_losing_feed() {
+        let redactor = RedactionRegistry::new();
+        let bad = IcsRoutineEvent {
+            uid: "bad@opensui.local".to_string(),
+            summary: "Bad recurrence".to_string(),
+            description: None,
+            starts_at: Utc::now(),
+            ends_at: None,
+            rrule: Some("FREQ=DAILY;DTSTART=bad<script>".to_string()),
+            status: IcsEventStatus::Confirmed,
+        };
+        let good = IcsRoutineEvent {
+            uid: "good@opensui.local".to_string(),
+            summary: "Good recurrence".to_string(),
+            description: None,
+            starts_at: Utc::now(),
+            ends_at: None,
+            rrule: Some("FREQ=WEEKLY;INTERVAL=1".to_string()),
+            status: IcsEventStatus::Confirmed,
+        };
+        let output =
+            generate_private_ics_feed_with_warnings("Private", &[bad, good], &redactor).unwrap();
+        assert_eq!(output.warnings.len(), 1);
+        assert_eq!(output.warnings[0].event_uid, "bad@opensui.local");
+        assert!(output.feed.contains("SUMMARY:Bad recurrence"));
+        assert!(output.feed.contains("SUMMARY:Good recurrence"));
+        assert!(output.feed.contains("RRULE:FREQ=WEEKLY;INTERVAL=1"));
+        assert!(!output.feed.contains("bad<script>"));
+        assert!(!output.feed.contains("DTSTART=bad"));
     }
 }
