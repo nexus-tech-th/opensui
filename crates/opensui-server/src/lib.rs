@@ -23,9 +23,56 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
+struct CachedIdempotentResponse {
+    status: StatusCode,
+    content_type: Option<String>,
+    body: Bytes,
+    stored_at: std::time::Instant,
+}
+
+#[derive(Clone, Default)]
+struct IdempotencyStore {
+    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, CachedIdempotentResponse>>>,
+}
+
+impl IdempotencyStore {
+    const MAX_ENTRIES: usize = 512;
+    const TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+    fn get(&self, key: &str) -> Option<CachedIdempotentResponse> {
+        let mut guard = self.entries.lock().expect("idempotency lock");
+        let now = std::time::Instant::now();
+        if let Some(entry) = guard.get(key) {
+            if now.duration_since(entry.stored_at) <= Self::TTL {
+                return Some(entry.clone());
+            }
+            guard.remove(key);
+        }
+        None
+    }
+
+    fn insert(&self, key: String, entry: CachedIdempotentResponse) {
+        let mut guard = self.entries.lock().expect("idempotency lock");
+        let now = std::time::Instant::now();
+        guard.retain(|_, value| now.duration_since(value.stored_at) <= Self::TTL);
+        if guard.len() >= Self::MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, value)| value.stored_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(key, entry);
+    }
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<OrchestratorEngine>,
     pub mcp: McpServer,
+    idempotency: IdempotencyStore,
 }
 
 pub async fn serve(
@@ -50,7 +97,11 @@ pub fn build_router_with_web_dist(
         engine.mcp_sessions().clone(),
         Arc::new(EngineMcpBackend(Arc::clone(&engine))),
     );
-    let state = AppState { engine, mcp };
+    let state = AppState {
+        engine,
+        mcp,
+        idempotency: IdempotencyStore::default(),
+    };
 
     let mut router = Router::new()
         .route("/health", get(health))
@@ -304,6 +355,7 @@ async fn loopback_security_middleware(
         && !status_or_logout_public
         && !ics_public_feed
         && !forge_hmac_webhook;
+    let mut idempotency_cache_key: Option<String> = None;
     if auth_required {
         let Some(auth_mode) = auth else {
             let mut resp = json_error(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -311,6 +363,10 @@ async fn loopback_security_middleware(
                 attach_tauri_cors_headers(&mut resp, orig);
             }
             return resp;
+        };
+        let principal = match &auth_mode {
+            AuthMode::Bearer => "bearer".to_string(),
+            AuthMode::Session(session) => format!("session:{}", session.session_id),
         };
         if matches!(method, Method::POST | Method::PATCH | Method::DELETE) {
             if let AuthMode::Session(session) = auth_mode {
@@ -320,6 +376,35 @@ async fn loopback_security_middleware(
                     .unwrap_or("");
                 if !constant_time_token_eq(csrf, &session.csrf_token) {
                     return json_error(StatusCode::FORBIDDEN, "csrf_required");
+                }
+            }
+            if idempotency_cacheable_path(&path) {
+                if let Some(raw_key) = headers
+                    .get("x-idempotency-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty() && k.len() <= 128 && k.is_ascii())
+                {
+                    let cache_key = format!("{principal}:{method}:{path}:{raw_key}");
+                    if let Some(cached) = state.idempotency.get(&cache_key) {
+                        let mut replay = axum::response::Response::builder()
+                            .status(cached.status)
+                            .header("x-idempotency-replayed", "true")
+                            .body(axum::body::Body::from(cached.body))
+                            .unwrap_or_else(|_| {
+                                json_error(StatusCode::INTERNAL_SERVER_ERROR, "replay_error")
+                            });
+                        if let Some(ct) = cached.content_type.and_then(|v| v.parse().ok()) {
+                            replay.headers_mut().insert(header::CONTENT_TYPE, ct);
+                        }
+                        if origin_sensitive {
+                            if let Some(orig) = tauri_origin {
+                                attach_tauri_cors_headers(&mut replay, orig);
+                            }
+                        }
+                        return replay;
+                    }
+                    idempotency_cache_key = Some(cache_key);
                 }
             }
         }
@@ -332,12 +417,53 @@ async fn loopback_security_middleware(
         response = json_error(StatusCode::NOT_FOUND, "not_found");
     }
 
+    if let Some(cache_key) = idempotency_cache_key {
+        if !response.status().is_server_error() {
+            let status = response.status();
+            let resp_headers = response.headers().clone();
+            let content_type = resp_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if let Ok(bytes) = axum::body::to_bytes(response.into_body(), 256 * 1024).await {
+                state.idempotency.insert(
+                    cache_key,
+                    CachedIdempotentResponse {
+                        status,
+                        content_type,
+                        body: bytes.clone(),
+                        stored_at: std::time::Instant::now(),
+                    },
+                );
+                let mut rebuilt = axum::response::Response::builder()
+                    .status(status)
+                    .body(axum::body::Body::from(bytes))
+                    .unwrap_or_else(|_| {
+                        json_error(StatusCode::INTERNAL_SERVER_ERROR, "response_error")
+                    });
+                *rebuilt.headers_mut() = resp_headers;
+                response = rebuilt;
+            } else {
+                response = json_error(StatusCode::INTERNAL_SERVER_ERROR, "response_too_large");
+            }
+        }
+    }
+
     if origin_sensitive {
         if let Some(orig) = tauri_origin {
             attach_tauri_cors_headers(&mut response, orig);
         }
     }
     response
+}
+
+fn idempotency_cacheable_path(path: &str) -> bool {
+    path.starts_with("/api/")
+        && !path.starts_with("/api/secrets")
+        && !path.starts_with("/api/auth/")
+        && !path.starts_with("/api/connect/pair")
+        && !path.starts_with("/api/oauth-tunnel/")
+        && !path.starts_with("/api/routines/tokens")
 }
 
 #[derive(Clone)]
@@ -1132,6 +1258,10 @@ async fn create_auth_session(
     if let Ok(value) = cookie.parse() {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store, private"),
+    );
     Ok(response)
 }
 
@@ -1145,6 +1275,10 @@ async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
     {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store, private"),
+    );
     Ok(response)
 }
 
@@ -1881,25 +2015,32 @@ async fn get_auth_session(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    match authenticate_request(&state, &headers, "", "/api/auth/session").await {
-        Some(AuthMode::Session(session)) => Ok(Json(json!({
+    let mut response = match authenticate_request(&state, &headers, "", "/api/auth/session").await {
+        Some(AuthMode::Session(session)) => Json(json!({
             "authenticated": true,
             "mode": "session",
             "session_id": session.session_id,
             "csrf_token": session.csrf_token,
             "expires_at": session.expires_at,
         }))
-        .into_response()),
-        Some(AuthMode::Bearer) => Ok(Json(json!({
+        .into_response(),
+        Some(AuthMode::Bearer) => Json(json!({
             "authenticated": true,
             "mode": "bearer",
         }))
-        .into_response()),
-        None => Err((
-            StatusCode::UNAUTHORIZED,
-            "no valid browser session or bearer token".into(),
-        )),
-    }
+        .into_response(),
+        None => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "no valid browser session or bearer token".into(),
+            ));
+        }
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store, private"),
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize)]

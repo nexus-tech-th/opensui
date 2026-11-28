@@ -1,6 +1,7 @@
 import { act, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultDroplet } from '../lib/demo-data';
+import { enqueueOfflineAction } from '../lib/offline-outbox';
 import {
   agent,
   attention,
@@ -30,6 +31,33 @@ async function liveWorkspace() {
 const demoIds = /agent_kori|agent_sora|mission_parity|att_pr_review/;
 
 describe('live hydration and graceful degradation', () => {
+
+  it('automatically flushes a safe queued action when live hydration succeeds again', async () => {
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace();
+    await harness.ready('demo');
+    await enqueueOfflineAction({ method: 'POST', path: '/api/quota/probe', idempotencyKey: 'reconnect-probe', body: {} });
+    expect(daemon.callsTo('POST', '/api/quota/probe')).toHaveLength(0);
+
+    daemon.setOffline(false);
+    await act(async () => {
+      await harness.value().refreshWorkspace();
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/quota/probe')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/quota/probe')[0].headers['x-idempotency-key']).toBe('reconnect-probe');
+  });
+
+  it('syncs the ACP registry against the real daemon summary response and refreshes the catalog', async () => {
+    const harness = await liveWorkspace();
+    let ok = false;
+    await act(async () => {
+      ok = await harness.value().syncAcpRegistry();
+    });
+    expect(ok).toBe(true);
+    expect(daemon.callsTo('POST', '/api/acp/registry/sync')).toHaveLength(1);
+    expect(daemon.callsTo('GET', '/api/acp/registry')).toHaveLength(1);
+    expect(harness.value().state.acpRegistry?.agents).toHaveLength(2);
+  });
   it('hydrates live data and only fetches the open thread', async () => {
     daemon.data.threads = [thread(), thread({ id: 'live_side', relationship_to_parent: 'fork', parent_thread_id: 'live_thread', title: 'Side quest', created_at: '2026-11-28T10:05:00.000Z' })];
     const harness = await liveWorkspace();
@@ -100,8 +128,11 @@ describe('live hydration and graceful degradation', () => {
       await harness.value().unlockDaemon('daemon-token-123', false);
     });
     expect(harness.value().state.connectionMode).toBe('live');
-    expect(daemon.calls[daemon.calls.length - 1].headers.authorization).toBe('Bearer daemon-token-123');
+    const exchange = daemon.calls.find((call) => call.path === '/api/auth/session' && call.method === 'POST');
+    expect(exchange?.headers.authorization).toBe('Bearer daemon-token-123');
     expect(JSON.stringify(harness.value().state)).not.toContain('daemon-token-123');
+    expect(JSON.stringify(window.localStorage)).not.toContain('daemon-token-123');
+    expect(JSON.stringify(window.sessionStorage)).not.toContain('daemon-token-123');
   });
 
   it('applies socket events and reloads durable state after a reconnect', async () => {

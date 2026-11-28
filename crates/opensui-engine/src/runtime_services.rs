@@ -385,7 +385,9 @@ impl OrchestratorEngine {
                 expires_at,
             )
             .await?;
+        let fingerprint = ics_token_fingerprint(&token.token);
         Ok(json!({
+            "id": fingerprint,
             "token": token.token,
             "agent_id": token.agent_id,
             "label": token.label,
@@ -395,8 +397,22 @@ impl OrchestratorEngine {
         }))
     }
 
-    pub async fn revoke_ics_token(&self, token: &str) -> EngineResult<Value> {
-        let revoked = self.db().revoke_ics_feed_token(token).await?;
+    pub async fn revoke_ics_token(&self, token_or_id: &str) -> EngineResult<Value> {
+        let mut revoked = self.db().revoke_ics_feed_token(token_or_id).await?;
+        if !revoked {
+            // Also accept the stable 16-hex blake3 listing fingerprint (`id`) returned by
+            // `GET /api/routines/tokens`, so operators can revoke tokens listed after creation
+            // without the server ever re-exposing raw `ics_` bearer strings.
+            let tokens = self.db().list_ics_feed_tokens().await?;
+            for entry in tokens {
+                if entry.revoked_at.is_none()
+                    && ics_token_fingerprint(&entry.token) == token_or_id
+                {
+                    revoked = self.db().revoke_ics_feed_token(&entry.token).await?;
+                    break;
+                }
+            }
+        }
         if !revoked {
             return Err(EngineError::InvalidState("ICS feed token not found".into()));
         }
@@ -537,4 +553,10 @@ fn canonical_existing_dir(repo_path: &str) -> EngineResult<PathBuf> {
         ));
     }
     Ok(path)
+}
+
+/// Stable 16-hex blake3 fingerprint used as the public `id` for ICS feed tokens so listings
+/// and revocation never need to echo raw `ics_` credentials after initial minting.
+pub fn ics_token_fingerprint(raw_token: &str) -> String {
+    blake3::hash(raw_token.as_bytes()).to_hex().as_str()[..16].to_string()
 }

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError, websocketUrl } from './api';
-import { API_BASE_URL_KEY, API_TOKEN_KEY, currentRuntimeConfig, ensureRuntimeConfig, setSessionToken } from './runtime-config';
+import { API_BASE_URL_KEY, API_TOKEN_KEY, currentRuntimeConfig, ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from './runtime-config';
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -123,7 +123,7 @@ describe('daemon connection and bearer auth', () => {
     await api.listAgents();
     const [path, init] = lastCall();
     expect(path).toBe('/api/agents');
-    expect(init.credentials).toBe('same-origin');
+    expect(init.credentials).toBe('include');
     expect(init.headers.authorization).toBeUndefined();
     const socket = new URL(websocketUrl());
     expect(socket.pathname).toBe('/ws');
@@ -131,25 +131,51 @@ describe('daemon connection and bearer auth', () => {
     expect(socket.searchParams.has('token')).toBe(false);
   });
 
-  it('uses window.__OPENSUI_CONFIG__ for the base URL, bearer header, and WebSocket token', async () => {
+  it('uses window.__OPENSUI_CONFIG__ for the memory-only bearer header, but not a browser WebSocket token', async () => {
     window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310/', token: 'cfg-token' };
     fetchMock.mockResolvedValue(jsonResponse([]));
     await api.listAgents();
     const [url, init] = lastCall();
     expect(url).toBe('http://127.0.0.1:4310/api/agents');
     expect(init.headers.authorization).toBe('Bearer cfg-token');
-    expect(websocketUrl()).toBe('ws://127.0.0.1:4310/ws?token=cfg-token');
+    expect(websocketUrl()).toBe('ws://127.0.0.1:4310/ws');
   });
 
-  it('falls back to localStorage, and a pasted session token wins', async () => {
+  it('strips credentials from a configured WebSocket URL in browser mode', () => {
+    window.__OPENSUI_CONFIG__ = {
+      wsUrl: 'ws://127.0.0.1:4310/ws?token=embedded&accessToken=also&TOKEN=upper&jwt=j&apikey=k1&api-key=k2&password=p&secret=s&client_secret=cs&keep=1',
+      token: 'cfg-token',
+    };
+    expect(websocketUrl()).toBe('ws://127.0.0.1:4310/ws?keep=1');
+  });
+
+  it('clears the memory-only bearer token after an ordinary 401', async () => {
+    setSessionToken('stale-memory-token');
+    fetchMock.mockResolvedValueOnce(new Response('unauthorized', { status: 401 })).mockResolvedValueOnce(jsonResponse([]));
+    await expect(api.listAgents()).rejects.toMatchObject({ status: 401 });
+    expect(currentRuntimeConfig().token).toBeNull();
+    await api.listAgents();
+    expect(lastCall()[1].headers.authorization).toBeUndefined();
+  });
+
+  it('uses a saved daemon address, scrubs legacy tokens, and keeps pasted tokens memory-only', async () => {
     window.localStorage.setItem(API_BASE_URL_KEY, 'https://daemon.example.test');
     window.localStorage.setItem(API_TOKEN_KEY, 'stored-token');
-    expect(currentRuntimeConfig()).toMatchObject({ source: 'local-storage', token: 'stored-token' });
+    expect(currentRuntimeConfig()).toMatchObject({ source: 'local-storage', token: null });
+    expect(window.localStorage.getItem(API_TOKEN_KEY)).toBeNull();
     setSessionToken('pasted-token');
     fetchMock.mockResolvedValue(jsonResponse([]));
     await api.listAgents();
     expect(lastCall()[1].headers.authorization).toBe('Bearer pasted-token');
-    expect(websocketUrl()).toBe('wss://daemon.example.test/ws?token=pasted-token');
+    expect(websocketUrl()).toBe('wss://daemon.example.test/ws');
+  });
+
+  it('explicit lock suppresses ambient host tokens but not a newly validated memory fallback', () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'ambient-token' };
+    setSessionToken('explicit-memory-token');
+    setExplicitlyLocked(true);
+    expect(currentRuntimeConfig().token).toBe('explicit-memory-token');
+    expect(currentRuntimeConfig().token).not.toBe('ambient-token');
   });
 
   it('never sends the token over cleartext to a non-loopback host', async () => {
@@ -194,6 +220,17 @@ describe('daemon connection and bearer auth', () => {
       await expect(api.listAgents()).resolves.toEqual([]);
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(lastCall()[1].headers.authorization).toBe('Bearer fresh-token');
+    });
+
+    it('drops a stale memory token on 401 so a rotated Tauri daemon token takes effect', async () => {
+      setSessionToken('stale-memory-token');
+      invoke
+        .mockResolvedValueOnce({ base_url: 'http://127.0.0.1:4310', ws_url: null, token: 'stale-memory-token' })
+        .mockResolvedValue({ base_url: 'http://127.0.0.1:4310', ws_url: null, token: 'rotated-tauri-token' });
+      fetchMock.mockResolvedValueOnce(new Response('unauthorized', { status: 401 })).mockResolvedValueOnce(jsonResponse([]));
+      await expect(api.listAgents()).resolves.toEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(lastCall()[1].headers.authorization).toBe('Bearer rotated-tauri-token');
     });
   });
 });

@@ -1,5 +1,7 @@
 import { cleanup } from '@testing-library/react';
 import { afterEach, beforeEach } from 'vitest';
+import { resetApiAuthForTests } from '../lib/api';
+import { resetOfflineOutboxForTests } from '../lib/offline-outbox';
 import { resetRuntimeConfigForTests } from '../lib/runtime-config';
 
 beforeEach(() => {
@@ -7,9 +9,13 @@ beforeEach(() => {
   HTMLCanvasElement.prototype.getContext = (() => null) as typeof HTMLCanvasElement.prototype.getContext;
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   resetRuntimeConfigForTests();
+  resetApiAuthForTests();
+  await resetOfflineOutboxForTests();
   window.localStorage.clear();
+  window.sessionStorage.clear();
+  window.location.hash = '';
   delete window.__OPENSUI_CONFIG__;
 });

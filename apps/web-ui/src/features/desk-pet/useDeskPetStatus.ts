@@ -54,6 +54,7 @@ export function useDeskPetStatus(): DeskPetPresentation {
 
   const refresh = useCallback(async () => {
     await ensureRuntimeConfig(true);
+    await api.bootstrapAuthSession().catch(() => undefined);
     const [agents, attention] = await Promise.allSettled([api.listAgents(), api.listAttention()]);
     setFeed((previous) => {
       const results = [agents, attention];
@@ -91,6 +92,7 @@ export function useDeskPetStatus(): DeskPetPresentation {
     let missedEvents = false;
     const connect = async () => {
       const config = await ensureRuntimeConfig(attempt > 0);
+      await api.bootstrapAuthSession().catch(() => undefined);
       if (closed) return;
       socket = new WebSocket(websocketUrl(config));
       socket.onopen = () => {

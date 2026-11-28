@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { CommandPalette } from './components/CommandPalette';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { LeftRail } from './components/layout/LeftRail';
 import { MainStage } from './components/layout/MainStage';
 import { MobileNav } from './components/layout/MobileNav';
@@ -8,11 +10,104 @@ import { DropletSuspendContext, SharedDropletCanvas } from './components/sui-dro
 import { ToastStack } from './components/ui/ToastStack';
 import { DeskPetView } from './features/desk-pet/DeskPetView';
 import { DropletStudio } from './features/droplet-studio/DropletStudio';
+import { hashForRoute, parseHashRoute, routeFromWorkspace } from './lib/router';
 import { applyDocumentTheme } from './lib/theme';
 import { useWorkspace, WorkspaceProvider } from './state/workspace';
 
-export function isDeskPetMode(search: string = window.location.search): boolean {
-  return new URLSearchParams(search).get('mode') === 'desk-pet';
+export function isDeskPetMode(search: string = window.location.search, hash = ''): boolean {
+  return new URLSearchParams(search).get('mode') === 'desk-pet' || parseHashRoute(hash).deskPet === true;
+}
+
+export function HashRouteSync() {
+  const { state, setActiveView, selectAgent, selectThread, selectMission, openStudio, closeStudio } = useWorkspace();
+  const initialized = useRef(false);
+  const applyingHash = useRef(false);
+  const initialCanonicalWritePending = useRef(true);
+  const initialRouteRef = useRef<ReturnType<typeof parseHashRoute> | null>(null);
+  const pendingInitialRouteRef = useRef(true);
+  if (initialRouteRef.current === null) initialRouteRef.current = parseHashRoute();
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const applyRoute = useCallback((initialRoute?: ReturnType<typeof parseHashRoute>) => {
+    const current = stateRef.current;
+    const route = initialRoute ?? parseHashRoute();
+    let navigated = false;
+    if (current.activeView !== route.view) {
+      setActiveView(route.view);
+      navigated = true;
+    }
+    if (route.studioAgentId !== undefined) {
+      if (!current.studioOpen || current.studioAgentId !== route.studioAgentId) {
+        openStudio(route.studioAgentId);
+        navigated = true;
+      }
+    } else if (current.studioOpen) {
+      closeStudio();
+      navigated = true;
+    }
+    if (route.agentId && route.agentId !== current.selectedAgentId && current.agents.some((agent) => agent.id === route.agentId)) {
+      selectAgent(route.agentId);
+      navigated = true;
+    }
+    if (route.threadId && route.threadId !== current.selectedThreadId && current.threads.some((thread) => thread.id === route.threadId)) {
+      selectThread(route.threadId);
+      navigated = true;
+    }
+    if (route.missionId && route.missionId !== current.selectedMissionId && current.missions.some((mission) => mission.id === route.missionId)) {
+      selectMission(route.missionId);
+      navigated = true;
+    }
+    if (!route.missionId && current.selectedMissionId) {
+      selectMission(null);
+      navigated = true;
+    }
+    // React flushes these effect-time updates before a zero timeout. Suppressing the writer only
+    // when a dispatch really happened prevents echoing pre-route state back into the URL.
+    if (navigated) {
+      applyingHash.current = true;
+      window.setTimeout(() => {
+        applyingHash.current = false;
+      }, 0);
+    }
+  }, [closeStudio, openStudio, selectAgent, selectMission, selectThread, setActiveView]);
+
+  useEffect(() => {
+    applyRoute();
+    initialized.current = true;
+    const onHashChange = () => {
+      pendingInitialRouteRef.current = false;
+      applyRoute();
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [applyRoute]);
+
+  // IDs in a cold-start deep link only become selectable after hydration has loaded those lists.
+  // Apply that initial URL exactly once; later array updates are local workspace truth and must not
+  // cause a stale hash to undo a newly created/forked/summoned selection.
+  useEffect(() => {
+    if (!initialized.current || !pendingInitialRouteRef.current || state.connectionMode === 'connecting' || state.connectionMode === 'locked') return;
+    pendingInitialRouteRef.current = false;
+    if (initialRouteRef.current) applyRoute(initialRouteRef.current);
+  }, [state.connectionMode, state.agents, state.threads, state.missions, applyRoute]);
+
+  useEffect(() => {
+    if (!initialized.current || applyingHash.current || state.connectionMode === 'connecting' || state.connectionMode === 'locked') return;
+    const desired = hashForRoute(routeFromWorkspace(state));
+    if (window.location.hash !== desired) {
+      if (initialCanonicalWritePending.current) {
+        // Boot/hydration normalization must not create a phantom pre-hydration history entry;
+        // otherwise Back lands on a transient `#/chat` and is immediately forwarded again.
+        window.history.replaceState(null, '', desired);
+      } else {
+        window.location.hash = desired;
+      }
+    }
+    initialCanonicalWritePending.current = false;
+  }, [state]);
+
+  return null;
 }
 
 function Shell() {
@@ -26,17 +121,19 @@ function Shell() {
     <DropletSuspendContext.Provider value={state.studioOpen}>
       <div ref={rootRef} className="app-shell" data-theme={state.theme}>
         <WaterBackdrop />
+        <HashRouteSync />
         <div className="relative z-10 flex h-full min-h-0 flex-col">
           <div className="flex min-h-0 flex-1">
             <LeftRail />
             <Sidebar />
-            <MainStage />
+            <ErrorBoundary label="Workspace stage"><MainStage /></ErrorBoundary>
           </div>
           <MobileNav />
         </div>
         {/* At the shell level so the backdrop covers the rail and sidebar too. */}
-        <DropletStudio />
+        <ErrorBoundary label="Droplet Studio"><DropletStudio /></ErrorBoundary>
         <ToastStack />
+        <CommandPalette />
         <SharedDropletCanvas eventSource={rootRef as unknown as RefObject<HTMLElement>} />
       </div>
     </DropletSuspendContext.Provider>
@@ -45,11 +142,13 @@ function Shell() {
 
 export default function App() {
   // The desktop shell opens a second, tiny window at `?mode=desk-pet`.
-  const [deskPet] = useState(() => isDeskPetMode());
+  const [deskPet] = useState(() => isDeskPetMode(window.location.search, window.location.hash));
   if (deskPet) return <DeskPetView />;
   return (
-    <WorkspaceProvider>
-      <Shell />
-    </WorkspaceProvider>
+    <ErrorBoundary label="OpenSUI">
+      <WorkspaceProvider>
+        <Shell />
+      </WorkspaceProvider>
+    </ErrorBoundary>
   );
 }

@@ -838,3 +838,90 @@ async fn channel_creation_redacts_secret_shaped_description() {
         "channel description must be redacted before insert: {stored}"
     );
 }
+
+#[tokio::test]
+async fn routine_tokens_can_be_revoked_by_listing_fingerprint_id_and_idempotency_key_deduplicates_mutations() {
+    let fx = fixture().await;
+    let r = &fx.router;
+
+    // 1. Mint ICS token -> GET list exposes only `id` (never raw token) -> DELETE by `id` revokes it.
+    let (status, body) = request(
+        r,
+        Method::POST,
+        "/api/routines/tokens",
+        Some(json!({"agent_id": fx.agent_id, "label": "revoke-by-id"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let minted: Value = serde_json::from_str(&body).unwrap();
+    let id = minted["id"].as_str().expect("minted id").to_string();
+    let raw = minted["token"].as_str().expect("minted raw token").to_string();
+
+    let (status, list_body) = request(r, Method::GET, "/api/routines/tokens", None).await;
+    assert_eq!(status, StatusCode::OK, "{list_body}");
+    assert!(list_body.contains(&id));
+    assert!(!list_body.contains(&raw));
+
+    let (status, revoke_body) = request(
+        r,
+        Method::DELETE,
+        &format!("/api/routines/tokens/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "revoke by fingerprint id must work: {revoke_body}");
+
+    // 2. X-Idempotency-Key deduplicates mutating POSTs and returns cached body + replay header.
+    let send_with_key = |key: &str, title: &str| {
+        let router = r.clone();
+        let key = key.to_string();
+        let title = title.to_string();
+        async move {
+            let mut builder = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/memory")
+                .header("content-type", "application/json")
+                .header("x-idempotency-key", key);
+            for (h, v) in bearer() {
+                builder = builder.header(h, v);
+            }
+            let response = router
+                .oneshot(
+                    builder
+                        .body(axum::body::Body::from(
+                            serde_json::to_vec(&json!({
+                                "title": title,
+                                "content": "dedupe test note",
+                                "category": "ops",
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let replayed = response.headers().contains_key("x-idempotency-replayed");
+            let text = String::from_utf8(
+                to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+            )
+            .unwrap();
+            (status, replayed, text)
+        }
+    };
+
+    let (s1, rep1, b1) = send_with_key("idem-note-1", "First Title").await;
+    assert_eq!(s1, StatusCode::CREATED, "{b1}");
+    assert!(!rep1);
+
+    let (s2, rep2, b2) = send_with_key("idem-note-1", "Second Title Ignored").await;
+    assert_eq!(s2, StatusCode::CREATED, "{b2}");
+    assert!(rep2, "second call with same X-Idempotency-Key must replay");
+    assert_eq!(b1, b2, "replayed response body must match original");
+
+    // Verify only ONE memory note was created.
+    let (status, list_body) = request(r, Method::GET, "/api/memory?q=dedupe", None).await;
+    assert_eq!(status, StatusCode::OK, "{list_body}");
+    let listed: Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
+}

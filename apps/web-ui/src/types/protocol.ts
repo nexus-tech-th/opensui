@@ -305,7 +305,13 @@ export type WsServerEvent =
   | { type: 'delegation_updated'; task: DelegatedTask }
   | { type: 'checkpoint_recorded'; checkpoint: TurnCheckpoint }
   | { type: 'attention_raised'; item: AttentionItem }
-  | { type: 'attention_resolved'; attention_id: string };
+  | { type: 'attention_resolved'; attention_id: string }
+  /** Serialized by `opensui-missions`; the exact projection is forward-compatible. */
+  | { type: 'mission_updated'; mission: unknown }
+  /** Quota probe/routing projection. Usually a signal to refresh detailed quota panels. */
+  | { type: 'quota_updated'; quota: unknown }
+  /** Redacted outbound notification status projection. */
+  | { type: 'notification_dispatched'; notification: unknown };
 
 /** Lowercase tier ids as returned by `GET /api/sandbox/capabilities`. */
 export type SandboxTierId = 'tier0' | 'tier1' | 'tier2';
@@ -605,4 +611,543 @@ export interface UpdateAgentRequest {
 
 export interface PauseAllAgentsResponse {
   paused_count: number;
+}
+
+/* ---------------------------------------------------------------------------------------------- */
+/* Wave 5 control-plane API DTOs                                                                   */
+/* ---------------------------------------------------------------------------------------------- */
+
+/** `POST /api/auth/session` — the CSRF token is memory-only in the browser client. */
+export interface AuthSessionDto {
+  session_id: string;
+  csrf_token: string;
+  expires_at: string;
+}
+
+/** `GET /api/auth/session`; older daemons only expose the smaller `/api/auth/status` shape. */
+export interface AuthSessionStatusDto {
+  authenticated: boolean;
+  session_id?: string | null;
+  csrf_token?: string | null;
+  expires_at?: string | null;
+  mode?: 'session' | 'bearer' | 'none' | (string & {});
+}
+
+export interface AuthLogoutDto {
+  logged_out: boolean;
+}
+
+/** Full mission projection inside `GET /api/missions/{id}/dag` and `mission_updated`. */
+export interface MissionRecordDto {
+  id: string;
+  kind?: string;
+  mode?: string;
+  name?: string;
+  title?: string;
+  goal_prompt?: string;
+  owner_agent_id?: string;
+  orchestrator_thread_id?: string | null;
+  status?: string;
+  config?: unknown;
+  policy?: unknown;
+  target_repos?: string[];
+  confidence_score?: number | null;
+  confidence_level?: string | null;
+  current_plan_version?: number;
+  last_progress_at?: string | null;
+  next_wake_at?: string | null;
+  completed_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
+export interface MissionItemDto {
+  id: string;
+  mission_id: string;
+  item_key: string;
+  parent_item_id?: string | null;
+  kind?: string;
+  title: string;
+  status?: string;
+  priority?: number;
+  layer_rank?: number;
+  depends_on?: string[];
+  input?: unknown;
+  source_paths?: string[];
+  target_paths?: string[];
+  acceptance_criteria?: string[];
+  assigned_thread_id?: string | null;
+  result?: unknown;
+  verification_status?: string;
+  review_status?: string;
+  retry_count?: number;
+  last_error_fingerprint?: string | null;
+  created_at?: string;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
+export interface MissionDependencyDto {
+  id?: string;
+  mission_id?: string;
+  mission_item_id?: string;
+  item_id?: string;
+  depends_on_item_id?: string;
+  depends_on_mission_item_id?: string;
+  [key: string]: unknown;
+}
+
+export interface MissionDagDto {
+  mission: MissionRecordDto;
+  items: MissionItemDto[];
+  dependencies: MissionDependencyDto[];
+  file_pairs: Array<Record<string, unknown>>;
+  stuck_signals: Array<Record<string, unknown>>;
+}
+
+export interface MissionTickResponseDto {
+  mission_id: string;
+  skipped?: boolean;
+  reason?: string;
+  watcher?: unknown;
+  ready_count?: number;
+  dispatched?: Array<Record<string, unknown>>;
+  dispatch_errors?: Array<Record<string, unknown>>;
+  stuck_signals_recorded?: number;
+  [key: string]: unknown;
+}
+
+export interface RunPlaybookRequest {
+  inputs?: Record<string, unknown>;
+  run_id?: string;
+  thread_id?: string;
+  mission_id?: string;
+  agent_id?: string;
+  repo_path?: string;
+  ir?: unknown;
+  [key: string]: unknown;
+}
+
+export interface PlaybookRunResponseDto {
+  run_id: string;
+  status: string;
+  executed_nodes: string[];
+  waiting_human_nodes: string[];
+  outputs: unknown;
+  checkpoint?: unknown;
+  [key: string]: unknown;
+}
+
+export type TakeoverStatus =
+  | 'AGENT_CONTROL'
+  | 'HANDOFF_PENDING'
+  | 'HUMAN_CONTROL'
+  | 'RESUME_RECONCILIATION'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | (string & {});
+
+export type LeaseOwner = 'Agent' | 'Transitioning' | 'Human' | (string & {});
+
+export interface ControlLeaseDto {
+  thread_id: string;
+  owner: LeaseOwner;
+  write_locked: boolean;
+  input_locked: boolean;
+  acquired_at: string;
+  expires_at?: string | null;
+}
+
+export interface ChangedFileDto {
+  path: string;
+  change_kind: string;
+  diff_stat: string;
+  unified_diff_excerpt?: string | null;
+}
+
+export interface CommandRecordDto {
+  command_redacted: string;
+  exit_code?: number | null;
+  output_tail_redacted: string;
+  ran_at: string;
+}
+
+export interface TakeoverDeltaDto {
+  files_changed: ChangedFileDto[];
+  commands_run: CommandRecordDto[];
+  browser_state_changes: string[];
+  user_note?: string | null;
+  before_checkpoint_ref: string;
+  after_checkpoint_ref: string;
+}
+
+export interface HumanTakeoverDto {
+  id: string;
+  thread_id: string;
+  mission_item_id?: string | null;
+  status: TakeoverStatus;
+  before_checkpoint_ref?: string | null;
+  after_checkpoint_ref?: string | null;
+  takeover_delta?: TakeoverDeltaDto | null;
+  user_note?: string | null;
+  started_at: string;
+  completed_at?: string | null;
+}
+
+export interface TakeoverResponseDto {
+  takeover: HumanTakeoverDto;
+  lease?: ControlLeaseDto;
+}
+
+export interface RepoIndexScanResponseDto {
+  repo_index_id: string;
+  head_sha?: string | null;
+  file_count: number;
+  symbol_count: number;
+  edge_count: number;
+  chunk_count: number;
+  recipe_count: number;
+  cache_hit: boolean;
+  [key: string]: unknown;
+}
+
+export interface WikiPageSummaryDto {
+  id: string;
+  repo_index_id?: string;
+  page_key: string;
+  title: string;
+  purpose?: string;
+  parent_page_key?: string | null;
+  generated_by?: string;
+  source_head_sha?: string | null;
+  stale?: boolean;
+  generated_at?: string;
+  source_count?: number;
+  [key: string]: unknown;
+}
+
+export interface WikiPagesResponseDto {
+  repo_index_id: string;
+  pages: WikiPageSummaryDto[];
+}
+
+export interface WikiRegenerateResponseDto {
+  repo_index_id: string;
+  page_count: number;
+  pages: WikiPageSummaryDto[];
+}
+
+export interface WikiPageSourceDto {
+  file_path: string;
+  symbol_id?: string | null;
+  start_line?: number | null;
+  end_line?: number | null;
+  citation_note?: string | null;
+}
+
+export interface WikiPageDetailDto extends WikiPageSummaryDto {
+  body_md?: string;
+  markdown?: string;
+  diagram_mermaid?: string | null;
+  sources?: WikiPageSourceDto[];
+}
+
+export interface QuotaProbeAccountDto {
+  account_id: string;
+  provider: string;
+  ok: boolean;
+  error?: string | null;
+}
+
+export interface QuotaProbeResponseDto {
+  probed_at: string;
+  accounts?: QuotaProbeAccountDto[];
+  account_count?: number;
+  ok_count?: number;
+  [key: string]: unknown;
+}
+
+export interface ForgePrGuideRegenerateResponseDto {
+  guide_id: string;
+  risk_level: string;
+  coverage_complete: boolean;
+  has_diff_evidence: boolean;
+  [key: string]: unknown;
+}
+
+/* Official Zed ACP registry wire types. They intentionally mirror `opensui-acp` without secret or
+ * process environment material beyond the command metadata the daemon deliberately exposes. */
+export interface AcpRegistryDocumentDto {
+  version: string;
+  agents: AcpRegistryAgentDto[];
+  extensions: AcpRegistryAgentDto[];
+}
+
+export interface AcpRegistryAgentDto {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  repository?: string | null;
+  website?: string | null;
+  authors?: string[];
+  license?: string | null;
+  license_url?: string | null;
+  icon?: string | null;
+  distribution: AcpDistributionDto;
+  preview?: AcpPreviewChannelDto | null;
+}
+
+export interface AcpPreviewChannelDto {
+  version: string;
+  distribution: AcpDistributionDto;
+}
+
+export interface AcpDistributionDto {
+  binary?: Record<string, AcpBinaryTargetDto> | null;
+  npx?: AcpNpxDistributionDto | null;
+  uvx?: AcpUvxDistributionDto | null;
+}
+
+export interface AcpBinaryTargetDto {
+  archive: string;
+  sha256?: string | null;
+  cmd: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+export interface AcpNpxDistributionDto {
+  package: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+export interface AcpUvxDistributionDto {
+  package: string;
+  args?: string[];
+  env?: Record<string, string>;
+}
+
+export type AcpRegistrySource = 'network' | 'not_modified' | 'cache_fallback' | (string & {});
+export type AcpDistributionKind = 'binary' | 'npx' | 'uvx' | 'override' | (string & {});
+
+export interface AcpAgentOverrideDto {
+  disabled?: boolean;
+  pinned_version?: string | null;
+  version?: string | null;
+  command?: string | null;
+  args?: string[] | null;
+  env?: Record<string, string> | null;
+  distribution?: AcpDistributionDto | null;
+}
+
+export interface AcpAgentLaunchDto {
+  version: string;
+  distribution_kind: AcpDistributionKind;
+  program: string;
+  args?: string[];
+  env?: Record<string, string>;
+  install_dir?: string | null;
+  checksum_verified?: boolean;
+  observed_sha256?: string | null;
+}
+
+export interface InstalledAcpAgentDto {
+  agent_id: string;
+  active: AcpAgentLaunchDto;
+  previous?: AcpAgentLaunchDto | null;
+  updated_at: string;
+}
+
+export interface AcpRegistryCatalogDto extends AcpRegistryDocumentDto {
+  source?: AcpRegistrySource;
+  etag?: string | null;
+  fetched_at?: string | null;
+  registry_url?: string | null;
+  last_status?: string | null;
+  used_cache_fallback?: boolean;
+  overridden_agents?: string[];
+  installed?: Record<string, InstalledAcpAgentDto> | InstalledAcpAgentDto[];
+  overrides?: Record<string, AcpAgentOverrideDto>;
+  [key: string]: unknown;
+}
+
+export interface AcpRegistrySyncResultDto {
+  synced: boolean;
+  not_modified: boolean;
+  agent_count: number;
+  updated_at?: string;
+  source: AcpRegistrySource;
+  used_cache_fallback: boolean;
+  /** Optional wrapped document for custom mocks/extensions; daemon returns summary fields above. */
+  document?: AcpRegistryDocumentDto;
+  etag?: string | null;
+  overridden_agents?: string[];
+  [key: string]: unknown;
+}
+
+export interface InstallAcpAgentOptions {
+  channel?: 'stable' | 'preview' | (string & {});
+  version?: string;
+  distribution?: 'binary' | 'npx' | 'uvx' | (string & {});
+  allow_unverified_hashless?: boolean;
+  [key: string]: unknown;
+}
+
+export interface AcpAgentInstallResponseDto {
+  id?: string;
+  agent_id?: string;
+  provider_id?: string;
+  installed?: boolean | InstalledAcpAgentDto;
+  version?: string;
+  active_version?: string;
+  previous_version?: string | null;
+  distribution_kind?: string;
+  checksum_verified?: boolean;
+  observed_sha256?: string | null;
+  allow_unverified_hashless?: boolean;
+  launch?: AcpAgentLaunchDto;
+  rolled_back?: boolean;
+  [key: string]: unknown;
+}
+
+export interface AcpSyncFailureDto {
+  agent_id: string;
+  error: string;
+}
+
+export interface AcpSyncReportDto {
+  checked: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  mode?: string;
+  total_catalog_agents?: number;
+  updated_agents: string[];
+  skipped_agents?: string[];
+  failed_agents: AcpSyncFailureDto[];
+  [key: string]: unknown;
+}
+
+export type NotificationWebhookKind = 'telegram' | 'discord' | 'slack' | 'generic' | (string & {});
+
+export interface NotificationWebhookDto {
+  id: string;
+  kind: NotificationWebhookKind;
+  label: string;
+  enabled: boolean;
+  url_secret_ref?: unknown;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+export interface CreateNotificationWebhookRequest {
+  id?: string;
+  kind: NotificationWebhookKind;
+  label: string;
+  /** Sent once to the daemon vault; the client never retains it in workspace state. */
+  url: string;
+  enabled?: boolean;
+}
+
+export interface DeleteNotificationWebhookResponseDto {
+  deleted: boolean;
+}
+
+export interface IcsFeedTokenDto {
+  /** Stable non-secret 16-hex fingerprint returned by GET and POST /api/routines/tokens. */
+  id: string;
+  /** Raw `ics_` bearer token returned ONLY once at creation; omitted from listings. */
+  token?: string;
+  agent_id: string;
+  label?: string | null;
+  expires_at?: string | null;
+  created_at?: string;
+  feed_path?: string;
+  revoked_at?: string | null;
+  revoked?: boolean;
+  [key: string]: unknown;
+}
+
+export interface CreateIcsTokenRequest {
+  agent_id?: string;
+  agentId?: string;
+  label?: string;
+  expires_at?: string;
+}
+
+export interface RevokeIcsTokenResponseDto {
+  revoked: boolean;
+}
+
+export interface QuotaWindowDto {
+  id: string;
+  kind: string;
+  label: string;
+  used_percent: number;
+  resets_at?: string | null;
+  window_duration_mins?: number | null;
+  model_ids?: string[] | null;
+  provider_ids?: string[] | null;
+  unit: string;
+  used_amount?: number | null;
+  limit_amount?: number | null;
+}
+
+export interface QuotaSnapshotDto {
+  provider_account_id: string;
+  checked_at: string;
+  windows: QuotaWindowDto[];
+  reset_credits?: unknown;
+  zero_spend_cap: boolean;
+  evidence: string;
+  staleness_seconds?: number;
+  unavailable?: { reason: string; message?: string | null } | null;
+  raw_hash?: string | null;
+}
+
+/** The daemon accepts either a bare serialized snapshot or `{ snapshot }`; the wrapped form is explicit. */
+export interface QuotaSnapshotIngestRequest {
+  snapshot?: QuotaSnapshotDto;
+}
+
+export interface CleanupWorktreeRequest {
+  repo_root: string;
+  worktree_path: string;
+  branch: string;
+  base_ref?: string;
+  mode?: 'refuse_if_dirty' | 'checkpoint_if_dirty' | 'force_with_approval';
+  /** Required together with `mode: "force_with_approval"`; the server rejects force otherwise. */
+  approved?: boolean;
+}
+
+export interface RestoreCheckpointResponseDto {
+  restored: boolean;
+  checkpoint_id: string;
+  restored_ref: string;
+  safety_checkpoint_ref: string;
+}
+
+export interface TrackForgePrRequest {
+  repo: string;
+  number: number;
+  url?: string;
+  branch?: string;
+  title?: string;
+  [key: string]: unknown;
+}
+
+export interface OAuthTunnelStartRequest {
+  provider: string;
+  redirect_uri?: string;
+  [key: string]: unknown;
+}
+
+export interface OAuthTunnelCallbackRequest {
+  state: string;
+  code?: string;
+  error?: string;
+  [key: string]: unknown;
 }

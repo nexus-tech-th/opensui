@@ -61,8 +61,7 @@ function MentionMenu({ onPick, panelRef }: { onPick: (name: string) => void; pan
 }
 
 export function Composer() {
-  const { state, sendMessage, notify } = useWorkspace();
-  const [content, setContent] = useState('');
+  const { state, sendMessage, setThreadDraft, notify } = useWorkspace();
   const [mode, setMode] = useState<MessageMode>('queue');
   const [mentionsOpen, setMentionsOpen] = useState(false);
   const [listening, setListening] = useState(false);
@@ -75,6 +74,12 @@ export function Composer() {
 
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
   const thread = state.threads.find((item) => item.id === state.selectedThreadId);
+  const draftThreadId = thread?.id ?? 'no-thread';
+  const content = state.draftsByThread[draftThreadId] ?? '';
+  const setContent = (next: string | ((current: string) => string)) => {
+    const value = typeof next === 'function' ? next(state.draftsByThread[draftThreadId] ?? '') : next;
+    setThreadDraft(draftThreadId, value);
+  };
   const inFlight = state.pendingSends.filter((send) => send.threadId === thread?.id && send.status === 'sending').length;
   const turnRunning = inFlight > 0 || thread?.work_state === 'working' || thread?.work_state === 'waiting_for_children';
   const voiceSupported = speechRecognition() !== null;

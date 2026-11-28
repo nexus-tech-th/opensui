@@ -8,8 +8,9 @@ import {
   useRef,
   type ReactNode,
 } from 'react';
-import { api, ApiError, isUnauthorizedError, websocketUrl } from '../lib/api';
-import { ensureRuntimeConfig, setSessionToken } from '../lib/runtime-config';
+import { api, ApiError, isOfflineQueueReceipt, isUnauthorizedError, websocketUrl } from '../lib/api';
+import { ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from '../lib/runtime-config';
+import { flushOfflineOutbox } from '../lib/offline-outbox';
 import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, useTauriEvent } from '../lib/tauri';
 import {
   createDemoContextPack,
@@ -43,7 +44,9 @@ import type {
   ContextPackRequest,
   ContextPackResultDto,
   CreateAgentRequest,
+  CreateIcsTokenRequest,
   CreateMissionRequest,
+  CreateNotificationWebhookRequest,
   CreatePlaybookRequest,
   DelegatedTask,
   DelegateTaskRequest,
@@ -52,12 +55,15 @@ import type {
   ForgeReviewDecision,
   KnowledgeScanResultDto,
   MessageMode,
+  MissionDagDto,
   MissionStatus,
   MissionSummaryDto,
   ModelTarget,
+  PlaybookRunResponseDto,
   PlaybookSummaryDto,
   RouterDecisionDto,
   RouterRouteRequest,
+  RunPlaybookRequest,
   SuiDropletConfig,
   Thread,
   ThreadMessage,
@@ -123,6 +129,7 @@ interface WorkspaceContextValue {
   setActiveView: (view: ViewKey) => void;
   selectAgent: (agentId: string) => void;
   selectThread: (threadId: string) => void;
+  selectMission: (missionId: string | null) => void;
   setTheme: (theme: ThemeKey) => void;
   setBackdrop: (backdrop: BackdropKey) => void;
   setSidebarOpen: (open: boolean) => void;
@@ -135,9 +142,14 @@ interface WorkspaceContextValue {
   dismissNotice: (id: number) => void;
   refreshWorkspace: () => Promise<void>;
   unlockDaemon: (token: string, remember: boolean) => Promise<boolean>;
+  signOut: () => Promise<boolean>;
+  probeQuotaNow: () => Promise<boolean>;
+  syncAcpRegistry: () => Promise<boolean>;
+  regenerateWiki: () => Promise<boolean>;
   retryPanel: (panel: PanelKey) => Promise<boolean>;
   retryThread: (threadId: string) => Promise<void>;
   sendMessage: (content: string, mode: MessageMode) => Promise<boolean>;
+  setThreadDraft: (threadId: string, draft: string) => void;
   retryPendingSend: (id: string) => Promise<boolean>;
   dismissPendingSend: (id: string) => void;
   createSideThread: (title?: string) => Promise<Thread | null>;
@@ -157,6 +169,20 @@ interface WorkspaceContextValue {
   pauseMission: (missionId: string) => Promise<boolean>;
   resumeMission: (missionId: string) => Promise<boolean>;
   createPlaybook: (input: CreatePlaybookRequest) => Promise<PlaybookSummaryDto | null>;
+  loadMissionDag: (missionId: string) => Promise<MissionDagDto | null>;
+  tickMission: (missionId: string) => Promise<boolean>;
+  runPlaybook: (playbookId: string, payload?: RunPlaybookRequest) => Promise<PlaybookRunResponseDto | null>;
+  createTakeover: (threadId: string, reason?: string) => Promise<boolean>;
+  releaseTakeover: (takeoverId: string, note?: string) => Promise<boolean>;
+  loadWikiPages: () => Promise<boolean>;
+  loadAcpRegistry: () => Promise<boolean>;
+  loadTakeovers: (threadId?: string) => Promise<boolean>;
+  loadNotificationWebhooks: () => Promise<boolean>;
+  createNotificationWebhook: (input: CreateNotificationWebhookRequest) => Promise<boolean>;
+  deleteNotificationWebhook: (webhookId: string) => Promise<boolean>;
+  loadIcsTokens: () => Promise<boolean>;
+  createIcsToken: (input: CreateIcsTokenRequest) => Promise<boolean>;
+  revokeIcsToken: (token: string) => Promise<boolean>;
   pairDevice: (input?: ConnectPairRequest) => Promise<ConnectPairingSessionDto | null>;
   completePairing: (input: PairingCompletionInput) => Promise<boolean>;
   clearPairing: () => void;
@@ -240,6 +266,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const stateRef = useRef(state);
   const mountedRef = useRef(true);
   const hydrateRunRef = useRef(0);
+  const authEpochRef = useRef(0);
+  const authTransitionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const noticeIdRef = useRef(0);
   const busyRef = useRef(new Set<string>());
   /** Opaque vault references awaiting a successful resolve. Deliberately outside React state. */
@@ -288,15 +316,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const hydrateWorkspace = useCallback(async () => {
     hydrateRunRef.current += 1;
     const run = hydrateRunRef.current;
+    const authEpoch = authEpochRef.current;
     dispatch({ type: 'set-refreshing', refreshing: true });
     await ensureRuntimeConfig(true);
+    // Cookie sessions survive reloads without persisting the bearer token. A Tauri/bootstrap token,
+    // when present in memory, is exchanged before the control-plane snapshot is requested.
+    await api.bootstrapAuthSession().catch(() => undefined);
     const before = stateRef.current;
     const result = await loadWorkspaceSnapshotWithFallback(api, {
       previous: before.connectionMode === 'live' ? snapshotFromState(before) : undefined,
       focusAgentId: before.selectedAgentId,
       focusThreadId: before.selectedThreadId,
     });
-    if (!mountedRef.current || run !== hydrateRunRef.current) return;
+    if (!mountedRef.current || run !== hydrateRunRef.current || authEpoch !== authEpochRef.current) return;
     if (result.mode === 'demo' && stateRef.current.everLive) {
       dispatch({ type: 'daemon-unreachable' });
       return;
@@ -307,19 +339,34 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       return;
     }
     dispatch({ type: 'hydrate', result });
+    if (result.mode === 'live') void flushOfflineOutbox().catch(() => undefined);
   }, []);
 
   useEffect(() => {
     void hydrateWorkspace();
   }, [hydrateWorkspace]);
 
+  // A 401/403 anywhere (expired cookie, rotated bearer, missing CSRF after an older daemon's
+  // refresh) is authentication truth, not a panel-local rendering error. Rehydrate through the
+  // central loader, but coalesce concurrent failures: a locked daemon rejects every panel request,
+  // and naive recursion would otherwise turn one lockout into an unbounded hydrate storm.
+  const authRefreshInFlightRef = useRef(false);
+  useEffect(() => api.subscribeAuthFailure(() => {
+    if (authRefreshInFlightRef.current) return;
+    authRefreshInFlightRef.current = true;
+    void hydrateWorkspace().finally(() => {
+      authRefreshInFlightRef.current = false;
+    });
+  }), [hydrateWorkspace]);
+
   const loadThread = useCallback(async (threadId: string) => {
+    const authEpoch = authEpochRef.current;
     dispatch({ type: 'thread-loading', threadId });
     try {
       const data = await loadThreadData(api, threadId);
-      if (mountedRef.current) dispatch({ type: 'thread-loaded', threadId, ...data });
+      if (mountedRef.current && authEpoch === authEpochRef.current) dispatch({ type: 'thread-loaded', threadId, ...data });
     } catch (error) {
-      if (mountedRef.current) dispatch({ type: 'thread-failed', threadId, error: describeError(error) });
+      if (mountedRef.current && authEpoch === authEpochRef.current) dispatch({ type: 'thread-failed', threadId, error: describeError(error) });
     }
   }, []);
 
@@ -339,6 +386,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     let retry: number | undefined;
     let attempt = 0;
     let missedEvents = false;
+    const socketAuthEpoch = authEpochRef.current;
 
     const connect = async () => {
       const config = await ensureRuntimeConfig(attempt > 0);
@@ -361,7 +409,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         } catch {
           return;
         }
-        dispatch({ type: 'ws-event', event });
+        if (socketAuthEpoch === authEpochRef.current) dispatch({ type: 'ws-event', event });
       };
       socket.onclose = () => {
         if (closed) return;
@@ -396,6 +444,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const setActiveView = useCallback((view: ViewKey) => dispatch({ type: 'set-view', view }), []);
   const selectAgent = useCallback((agentId: string) => dispatch({ type: 'select-agent', agentId }), []);
   const selectThread = useCallback((threadId: string) => dispatch({ type: 'select-thread', threadId }), []);
+  const selectMission = useCallback((missionId: string | null) => dispatch({ type: 'select-mission', missionId }), []);
   const setTheme = useCallback((theme: ThemeKey) => {
     writePref(THEME_PREF_KEY, theme);
     dispatch({ type: 'set-theme', theme });
@@ -417,39 +466,171 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'set-pinned', agentIds: next });
   }, []);
 
+  const serializeAuthTransition = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
+    const run = authTransitionQueueRef.current.then(operation, operation);
+    authTransitionQueueRef.current = run.then(() => undefined, () => undefined);
+    return run;
+  }, []);
+
   const unlockDaemon = useCallback(
-    async (token: string, remember: boolean) => {
-      setSessionToken(token, remember);
+    async (token: string, _remember: boolean) => serializeAuthTransition(async () => {
+      // `_remember` is retained for the existing UI contract but deliberately ignored: durable
+      // authentication is the daemon-owned HttpOnly cookie, never browser key/value storage.
+      // A failed attempt must not re-enable ambient host/Tauri bootstrap credentials.
+      try {
+        await api.createAuthSession(token);
+      } catch (error) {
+        api.clearAuthSession();
+        notify(isUnauthorizedError(error) ? 'The daemon rejected that token.' : describeError(error), 'error');
+        return false;
+      }
       const result = await loadWorkspaceSnapshotWithFallback(api);
       if (!mountedRef.current) return false;
       if (result.mode !== 'live') {
-        setSessionToken(null);
-        notify(
-          result.mode === 'locked' ? 'The daemon rejected that token.' : 'The daemon is not reachable right now.',
-          'error',
-        );
+        api.clearAuthSession();
+        notify(result.mode === 'locked' ? 'The daemon rejected that token.' : 'The daemon is not reachable right now.', 'error');
         return false;
       }
+      setExplicitlyLocked(false);
       dispatch({ type: 'hydrate', result });
-      notify('Unlocked — connected to your daemon.', 'success');
+      void flushOfflineOutbox().catch(() => undefined);
+      notify('Unlocked — this browser now uses a secure session cookie.', 'success');
       return true;
-    },
-    [notify],
+    }),
+    [notify, serializeAuthTransition],
   );
+
+  const signOut = useCallback(async () => serializeAuthTransition(async () => {
+    // Suppress new ambient bootstrap exchanges before revocation starts; serialized auth operations
+    // then let any already-running exchange finish so logout can revoke the session it minted.
+    // Invalidating hydration is equally important: pre-revocation panel responses must not be
+    // allowed to dispatch a stale live snapshot after the user has signed out.
+    hydrateRunRef.current += 1;
+    authEpochRef.current += 1;
+    setExplicitlyLocked(true);
+    try {
+      await api.logoutAuthSession();
+    } catch (error) {
+      // A 401 means the server already considers the cookie/session invalid. Other failures are
+      // uncertain: the HttpOnly cookie may still be valid, so claiming sign-out would be false.
+      if (!(error instanceof ApiError) || error.status !== 401) {
+        fail('Server-side sign-out could not be confirmed. This browser may still have workspace access', error);
+        return false;
+      }
+    }
+    setSessionToken(null);
+    api.clearAuthSession();
+    // Revocation is the auth epoch boundary. Any hydration started while logout was pending may
+    // still be using pre-revocation bootstrap/snapshot responses, so invalidate it once more
+    // before loading the post-sign-out truth.
+    hydrateRunRef.current += 1;
+    authEpochRef.current += 1;
+    const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
+    if (result) dispatch({ type: 'hydrate', result });
+    notify('Signed out. This browser no longer has workspace access.', 'success');
+    return true;
+  }), [fail, notify, serializeAuthTransition]);
+
+  const probeQuotaNow = useCallback(async () => {
+    if (!isLive()) return false;
+    try {
+      const result = await api.probeQuotaNow();
+      if (isOfflineQueueReceipt(result)) notify('Offline — quota probe will replay after reconnect.', 'success');
+      else {
+        notify('Quota probe requested.', 'success');
+        void hydrateWorkspace();
+      }
+      return true;
+    } catch (error) {
+      fail('Unable to probe quota', error);
+      return false;
+    }
+  }, [fail, hydrateWorkspace, notify]);
+
+  const syncAcpRegistry = useCallback(async () => {
+    if (!isLive()) return false;
+    try {
+      const result = await api.syncAcpRegistry();
+      if (isOfflineQueueReceipt(result)) {
+        notify('Offline — ACP registry sync will replay after reconnect.', 'success');
+        return true;
+      }
+      if (result.document && Array.isArray(result.document.agents)) {
+        dispatch({
+          type: 'set-acp-registry',
+          registry: {
+            ...result.document,
+            source: result.source,
+            etag: result.etag ?? null,
+            used_cache_fallback: result.used_cache_fallback,
+            overridden_agents: result.overridden_agents,
+          },
+        });
+      } else {
+        const refreshed = await api.listAcpRegistry();
+        dispatch({
+          type: 'set-acp-registry',
+          registry: {
+            ...refreshed,
+            source: result.source ?? refreshed.source,
+            used_cache_fallback: result.used_cache_fallback ?? refreshed.used_cache_fallback,
+          },
+        });
+      }
+      const count = typeof result.agent_count === 'number'
+        ? result.agent_count
+        : result.document?.agents?.length ?? stateRef.current.acpRegistry?.agents.length ?? 0;
+      notify(`ACP registry synced (${count} agents).`, 'success');
+      return true;
+    } catch (error) {
+      fail('Unable to sync the ACP registry', error);
+      return false;
+    }
+  }, [fail, notify]);
+
+  const regenerateWiki = useCallback(async () => {
+    if (!isLive()) return false;
+    try {
+      const current = stateRef.current;
+      const repoPath = current.agents.find((agent) => agent.id === current.selectedAgentId)?.workspace_path
+        ?? current.agents[0]?.workspace_path;
+      if (!repoPath) {
+        notify('Choose a droplet workspace before regenerating the wiki.', 'error');
+        return false;
+      }
+      const result = await api.regenerateWiki(repoPath);
+      if (isOfflineQueueReceipt(result)) {
+        notify('Offline — living wiki regeneration will replay after reconnect.', 'success');
+        return true;
+      }
+      dispatch({ type: 'set-wiki-pages', pages: result.pages });
+      notify(`Living wiki regenerated (${result.page_count} pages).`, 'success');
+      return true;
+    } catch (error) {
+      fail('Unable to regenerate the living wiki', error);
+      return false;
+    }
+  }, [fail, notify]);
+
+  const setThreadDraft = useCallback((threadId: string, draft: string) => {
+    dispatch({ type: 'set-thread-draft', threadId, draft });
+  }, []);
 
   const retryPanel = useCallback(
     async (panel: PanelKey) => {
+      const authEpoch = authEpochRef.current;
+      const current = () => authEpoch === authEpochRef.current;
       dispatch({ type: 'panel-retrying', panel, retrying: true });
       try {
         const data = await PANEL_LOADERS[panel](api);
-        dispatch({ type: 'panel-loaded', panel, data });
-        return true;
+        if (current()) dispatch({ type: 'panel-loaded', panel, data });
+        return current();
       } catch (error) {
-        dispatch({ type: 'panel-failed', panel, error: describeError(error) });
+        if (current()) dispatch({ type: 'panel-failed', panel, error: describeError(error) });
         if (isUnauthorizedError(error)) void hydrateWorkspace();
         return false;
       } finally {
-        dispatch({ type: 'panel-retrying', panel, retrying: false });
+        if (current()) dispatch({ type: 'panel-retrying', panel, retrying: false });
       }
     },
     [hydrateWorkspace],
@@ -999,6 +1180,212 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [fail, notify],
   );
 
+  const loadMissionDag = useCallback(
+    async (missionId: string): Promise<MissionDagDto | null> => {
+      if (!isLive()) return null;
+      try {
+        const dag = await api.getMissionDag(missionId);
+        dispatch({ type: 'set-mission-dag', missionId, dag });
+        return dag;
+      } catch (error) {
+        fail('Unable to load the mission DAG', error);
+        return null;
+      }
+    },
+    [fail],
+  );
+
+  const tickMission = useCallback(
+    async (missionId: string) => {
+      if (!isLive()) return false;
+      try {
+        const result = await api.tickMission(missionId);
+        if (isOfflineQueueReceipt(result)) notify('Offline — mission tick will replay after reconnect.', 'success');
+        else {
+          notify('Mission watcher tick complete.', 'success');
+          void loadMissionDag(missionId);
+        }
+        return true;
+      } catch (error) {
+        fail('Unable to tick the mission', error);
+        return false;
+      }
+    },
+    [fail, loadMissionDag, notify],
+  );
+
+  const runPlaybook = useCallback(
+    async (playbookId: string, payload: RunPlaybookRequest = {}): Promise<PlaybookRunResponseDto | null> => {
+      if (!isLive()) return null;
+      try {
+        const result = await api.runPlaybook(playbookId, payload);
+        notify(`Playbook run ${result.status}.`, 'success');
+        return result;
+      } catch (error) {
+        fail('Unable to run the playbook', error);
+        return null;
+      }
+    },
+    [fail, notify],
+  );
+
+  const createTakeover = useCallback(
+    async (threadId: string, reason?: string) => {
+      if (!isLive()) return false;
+      try {
+        const result = await api.createTakeover(threadId, reason);
+        dispatch({ type: 'upsert-takeover', takeover: result.takeover });
+        notify('You have control of the thread.', 'success');
+        return true;
+      } catch (error) {
+        fail('Unable to start a human takeover', error);
+        return false;
+      }
+    },
+    [fail, notify],
+  );
+
+  const releaseTakeover = useCallback(
+    async (takeoverId: string, note?: string) => {
+      if (!isLive()) return false;
+      try {
+        const result = await api.releaseTakeover(takeoverId, note);
+        dispatch({ type: 'upsert-takeover', takeover: result.takeover });
+        notify('Takeover released for agent reconciliation.', 'success');
+        return true;
+      } catch (error) {
+        fail('Unable to release the takeover', error);
+        return false;
+      }
+    },
+    [fail, notify],
+  );
+
+  const loadWikiPages = useCallback(async () => {
+    if (!isLive()) return false;
+    try {
+      const current = stateRef.current;
+      const repoPath = current.agents.find((agent) => agent.id === current.selectedAgentId)?.workspace_path
+        ?? current.agents[0]?.workspace_path;
+      if (!repoPath) return false;
+      const result = await api.getWikiPages(repoPath);
+      dispatch({ type: 'set-wiki-pages', pages: result.pages });
+      return true;
+    } catch (error) {
+      fail('Unable to load the living wiki', error);
+      return false;
+    }
+  }, [fail]);
+
+  const loadAcpRegistry = useCallback(async () => {
+    if (!isLive()) return false;
+    try {
+      dispatch({ type: 'set-acp-registry', registry: await api.listAcpRegistry() });
+      return true;
+    } catch (error) {
+      fail('Unable to load the ACP registry', error);
+      return false;
+    }
+  }, [fail]);
+
+  const loadTakeovers = useCallback(async (threadId?: string) => {
+    if (!isLive()) return false;
+    try {
+      dispatch({ type: 'set-takeovers', takeovers: await api.listTakeovers(threadId) });
+      return true;
+    } catch (error) {
+      fail('Unable to load human takeovers', error);
+      return false;
+    }
+  }, [fail]);
+
+  const loadNotificationWebhooks = useCallback(async () => {
+    if (!isLive()) return false;
+    try {
+      dispatch({ type: 'set-notification-webhooks', webhooks: await api.listNotificationWebhooks() });
+      return true;
+    } catch (error) {
+      fail('Unable to load notification webhooks', error);
+      return false;
+    }
+  }, [fail]);
+
+  const createNotificationWebhook = useCallback(
+    async (input: CreateNotificationWebhookRequest) => {
+      if (!isLive()) return false;
+      try {
+        await api.createNotificationWebhook(input);
+        notify(`Notification webhook “${input.label}” saved.`, 'success');
+        return await loadNotificationWebhooks();
+      } catch (error) {
+        fail('Unable to save the notification webhook', error);
+        return false;
+      }
+    },
+    [fail, loadNotificationWebhooks, notify],
+  );
+
+  const deleteNotificationWebhook = useCallback(
+    async (webhookId: string) => {
+      if (!isLive()) return false;
+      try {
+        await api.deleteNotificationWebhook(webhookId);
+        dispatch({ type: 'set-notification-webhooks', webhooks: stateRef.current.notificationWebhooks.filter((hook) => hook.id !== webhookId) });
+        notify('Notification webhook removed.', 'success');
+        return true;
+      } catch (error) {
+        fail('Unable to remove the notification webhook', error);
+        return false;
+      }
+    },
+    [fail, notify],
+  );
+
+  const loadIcsTokens = useCallback(async () => {
+    if (!isLive()) return false;
+    try {
+      dispatch({ type: 'set-ics-tokens', tokens: await api.listIcsTokens() });
+      return true;
+    } catch (error) {
+      fail('Unable to load private calendar feed tokens', error);
+      return false;
+    }
+  }, [fail]);
+
+  const createIcsToken = useCallback(
+    async (input: CreateIcsTokenRequest) => {
+      if (!isLive()) return false;
+      try {
+        await api.createIcsToken(input);
+        notify('Private calendar feed token created.', 'success');
+        return await loadIcsTokens();
+      } catch (error) {
+        fail('Unable to create the calendar feed token', error);
+        return false;
+      }
+    },
+    [fail, loadIcsTokens, notify],
+  );
+
+  const revokeIcsToken = useCallback(
+    async (tokenOrId: string) => {
+      if (!isLive()) return false;
+      try {
+        await api.revokeIcsToken(tokenOrId);
+        dispatch({
+          type: 'set-ics-tokens',
+          tokens: stateRef.current.icsTokens.filter((item) => item.id !== tokenOrId && item.token !== tokenOrId),
+        });
+        notify('Calendar feed token revoked.', 'success');
+        return true;
+      } catch (error) {
+        fail('Unable to revoke the calendar feed token', error);
+        return false;
+      }
+    },
+    [fail, notify],
+  );
+
   const pairDevice = useCallback(
     async (input: ConnectPairRequest = {}): Promise<ConnectPairingSessionDto | null> => {
       try {
@@ -1159,6 +1546,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveView,
       selectAgent,
       selectThread,
+      selectMission,
       setTheme,
       setBackdrop,
       setSidebarOpen,
@@ -1170,9 +1558,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       dismissNotice,
       refreshWorkspace: hydrateWorkspace,
       unlockDaemon,
+      signOut,
+      probeQuotaNow,
+      syncAcpRegistry,
+      regenerateWiki,
       retryPanel,
       retryThread: loadThread,
       sendMessage,
+      setThreadDraft,
       retryPendingSend,
       dismissPendingSend,
       createSideThread,
@@ -1190,6 +1583,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       pauseMission,
       resumeMission,
       createPlaybook,
+      loadMissionDag,
+      tickMission,
+      runPlaybook,
+      createTakeover,
+      releaseTakeover,
+      loadWikiPages,
+      loadAcpRegistry,
+      loadTakeovers,
+      loadNotificationWebhooks,
+      createNotificationWebhook,
+      deleteNotificationWebhook,
+      loadIcsTokens,
+      createIcsToken,
+      revokeIcsToken,
       pairDevice,
       completePairing,
       clearPairing,
@@ -1205,6 +1612,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveView,
       selectAgent,
       selectThread,
+      selectMission,
       setTheme,
       setBackdrop,
       setSidebarOpen,
@@ -1216,9 +1624,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       dismissNotice,
       hydrateWorkspace,
       unlockDaemon,
+      signOut,
+      probeQuotaNow,
+      syncAcpRegistry,
+      regenerateWiki,
       retryPanel,
       loadThread,
       sendMessage,
+      setThreadDraft,
       retryPendingSend,
       dismissPendingSend,
       createSideThread,
@@ -1236,6 +1649,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       pauseMission,
       resumeMission,
       createPlaybook,
+      loadMissionDag,
+      tickMission,
+      runPlaybook,
+      createTakeover,
+      releaseTakeover,
+      loadWikiPages,
+      loadAcpRegistry,
+      loadTakeovers,
+      loadNotificationWebhooks,
+      createNotificationWebhook,
+      deleteNotificationWebhook,
+      loadIcsTokens,
+      createIcsToken,
+      revokeIcsToken,
       pairDevice,
       completePairing,
       clearPairing,
