@@ -15,6 +15,24 @@ export type AgentStatus =
   | 'NEEDS_YOU'
   | 'PAUSED';
 
+export const AGENT_STATUSES = [
+  'IDLE',
+  'ROUTINE_CHECKING',
+  'PLANNING',
+  'CODING',
+  'WAITING_FOR_CHILDREN',
+  'VERIFYING',
+  'SELF_HEALING',
+  'COMPACTING',
+  'HUMAN_TAKEOVER',
+  'FAILOVER_SWITCHING',
+  'RATE_LIMIT_WAITING',
+  'WAITING_TEAMMATE',
+  'NEEDS_REVIEW',
+  'NEEDS_YOU',
+  'PAUSED',
+] as const satisfies readonly AgentStatus[];
+
 export type ExecutionRole = 'ORCHESTRATOR' | 'SPECIALIST';
 export type AccessPolicy = 'WORKSPACE_ONLY' | 'ASK_FIRST' | 'AUTONOMOUS_PR' | 'FULL_AUTO_MERGE';
 export type BusyMessageMode = 'QUEUE' | 'STEER';
@@ -26,7 +44,22 @@ export type DropletShape =
   | 'rain_spirit'
   | 'sui_dragon_chibi';
 
+export const DROPLET_SHAPES = [
+  'classic_tear',
+  'chubby_mochi',
+  'aqua_jellyfish',
+  'rain_spirit',
+  'sui_dragon_chibi',
+] as const satisfies readonly DropletShape[];
+
 export type DropletMaterial = 'aqua_glass' | 'jelly_slime' | 'plush_felt' | 'cyber_mercury';
+
+export const DROPLET_MATERIALS = [
+  'aqua_glass',
+  'jelly_slime',
+  'plush_felt',
+  'cyber_mercury',
+] as const satisfies readonly DropletMaterial[];
 
 export type RestingExpression =
   | 'cheerful'
@@ -37,6 +70,17 @@ export type RestingExpression =
   | 'excited'
   | 'shy'
   | 'cool';
+
+export const RESTING_EXPRESSIONS = [
+  'cheerful',
+  'attentive',
+  'curious',
+  'proud',
+  'calm_zen',
+  'excited',
+  'shy',
+  'cool',
+] as const satisfies readonly RestingExpression[];
 
 export type DropletParticles = 'none' | 'bubbles' | 'sparkles' | 'orbit_drops';
 export type DropletHeadgear = 'none' | 'lotus_leaf' | 'dev_headphones' | 'builder_helmet' | 'ice_crown' | 'bot_antenna';
@@ -262,4 +306,210 @@ export interface ProviderCapability {
   models?: string[];
   available?: boolean;
   [key: string]: unknown;
+}
+
+export type MissionStatus =
+  | 'DRAFT'
+  | 'SCOPING'
+  | 'NEEDS_INPUT'
+  | 'PLAN_READY'
+  | 'AWAITING_APPROVAL'
+  | 'EXECUTING'
+  | 'WAITING_FOR_WORKERS'
+  | 'VERIFYING'
+  | 'REVIEWING'
+  | 'LEARNING'
+  | 'WATCHING'
+  | 'BLOCKED_NEEDS_HUMAN'
+  | 'PAUSED'
+  | 'COMPLETING'
+  | 'COMPLETE'
+  | 'FAILED';
+
+export interface MissionSummaryDto {
+  id: string;
+  title: string;
+  mode: string;
+  status: MissionStatus;
+  progress_pct: number;
+  active_items: number;
+  completed_items: number;
+  blocked_items: number;
+  updated_at: string;
+}
+
+export interface CreateMissionRequest {
+  title: string;
+  mode: string;
+  repo_path?: string;
+  goal?: string;
+}
+
+export interface PlaybookSummaryDto {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  node_count: number;
+  is_valid: boolean;
+  updated_at: string;
+}
+
+export interface CreatePlaybookRequest {
+  slug: string;
+  title: string;
+  markdown: string;
+}
+
+export interface QuotaProviderLimitDto {
+  provider_id: string;
+  label: string;
+  account_email?: string | null;
+  used_pct: number;
+  remaining_pct: number;
+  human_reserve_pct: number;
+  burn_rate_pct_per_hour: number;
+  reset_at?: string | null;
+  status: string;
+  active_model: string;
+}
+
+export interface QuotaLimitsResponse {
+  providers: QuotaProviderLimitDto[];
+  global_human_reserve_pct: number;
+}
+
+export interface QuotaProviderCostDto {
+  provider_id: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cost_usd: number;
+}
+
+export interface QuotaCostsResponse {
+  total_usd_today: number;
+  total_usd_month: number;
+  by_provider: QuotaProviderCostDto[];
+}
+
+export interface RouterRouteRequest {
+  task_kind: string;
+  prompt_tokens?: number;
+  require_reasoning?: boolean;
+}
+
+export interface RouterDecisionDto {
+  provider_id: string;
+  model_id: string;
+  reason: string;
+  fallback_chain: string[];
+  reserved_human_headroom_pct: number;
+}
+
+export interface KnowledgeDirectiveDto {
+  id: string;
+  name: string;
+  scope: string;
+  path: string;
+  token_estimate: number;
+  status: string;
+}
+
+export interface KnowledgeScanRequest {
+  repo_path: string;
+}
+
+export interface KnowledgeScanResultDto {
+  scanned: number;
+  directives: number;
+  conflicts: number;
+}
+
+export interface ContextPackRequest {
+  repo_path: string;
+  query: string;
+  token_budget?: number;
+}
+
+export interface ContextPackCitationDto {
+  path: string;
+  symbol?: string | null;
+  score: number;
+}
+
+export interface ContextPackResultDto {
+  total_tokens: number;
+  citations: ContextPackCitationDto[];
+  summary_markdown: string;
+}
+
+export interface ForgePrSummaryDto {
+  id: string;
+  number: number;
+  repo: string;
+  title: string;
+  branch: string;
+  status: string;
+  checks_state: string;
+  risk_level: string;
+  estimated_review_seconds: number;
+  url?: string | null;
+}
+
+export interface ForgePrWalkthroughStepDto {
+  order: number;
+  title: string;
+  file_path: string;
+  explanation: string;
+  risk_note?: string | null;
+}
+
+export interface ForgePrGuideDto {
+  pr_id: string;
+  summary: string;
+  risk_level: string;
+  estimated_review_seconds: number;
+  walkthrough_steps: ForgePrWalkthroughStepDto[];
+}
+
+export interface SandboxTierCapabilityDto {
+  tier: string;
+  available: boolean;
+  label: string;
+}
+
+export interface SandboxCapabilitiesDto {
+  active_tier: string;
+  bwrap_available: boolean;
+  container_runtime?: string | null;
+  tiers: SandboxTierCapabilityDto[];
+}
+
+export interface ConnectPairRequest {
+  device_name?: string;
+  relay_url?: string;
+}
+
+export interface ConnectPairingSessionDto {
+  session_id: string;
+  qr_uri: string;
+  short_code: string;
+  sas_fingerprint: string;
+  expires_at: string;
+}
+
+export interface ConnectDeviceDto {
+  device_id: string;
+  name: string;
+  platform: string;
+  access_level: string;
+  fingerprint: string;
+  last_seen_at?: string | null;
+  revoked: boolean;
+}
+
+export interface ConnectRevokeDeviceResponse {
+  device_id: string;
+  revoked: true;
 }

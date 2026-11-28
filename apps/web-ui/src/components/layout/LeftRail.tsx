@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { BarChart3, ClipboardList, Droplets, Palette, Settings, Waves, Workflow } from 'lucide-react';
+import { BarChart3, ClipboardList, Droplets, Palette, Settings, Smartphone, Waves, Workflow } from 'lucide-react';
 import { cx } from '../../lib/utils';
 import { useWorkspace, type BackdropKey, type ThemeKey, type ViewKey } from '../../state/workspace';
 
@@ -8,6 +8,7 @@ const navItems: Array<{ key: ViewKey; label: string; icon: typeof Droplets }> = 
   { key: 'missions', label: 'Missions / Tasks', icon: ClipboardList },
   { key: 'playbooks', label: 'Playbooks / Flows', icon: Workflow },
   { key: 'quota', label: 'Quota & Usage', icon: BarChart3 },
+  { key: 'connect', label: 'Connect & Security', icon: Smartphone },
   { key: 'settings', label: 'Settings / Setup', icon: Settings },
 ];
 

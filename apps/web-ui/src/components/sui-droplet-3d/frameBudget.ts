@@ -35,3 +35,8 @@ export function adaptiveFrameIntervalMs(): number {
   if (activeInstances > 0) return 1000 / 60;
   return 1000 / 28;
 }
+
+export function resetFrameBudgetForTests(): void {
+  activeInstances = 0;
+  hoveredInstances = 0;
+}

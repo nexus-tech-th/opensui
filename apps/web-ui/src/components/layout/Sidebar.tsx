@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Bell, ChevronDown, ChevronRight, Folder, Pin, Plus, Sparkles, X, Zap } from 'lucide-react';
-import { cx, hexToRgba, isActiveStatus, statusLabel } from '../../lib/utils';
+import { Bell, ChevronDown, ChevronRight, Folder, Pin, Plus, RefreshCw, Sparkles, X, Zap } from 'lucide-react';
+import { cx, hexToRgba, isActiveStatus, statusLabel, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type { Agent } from '../../types/protocol';
 import { DropletView } from '../sui-droplet-3d';
@@ -113,7 +113,7 @@ function FolderNodeView({ node, depth, open, toggle }: { node: FolderNode; depth
 }
 
 export function Sidebar() {
-  const { state, setActiveView, openStudio, setSidebarOpen } = useWorkspace();
+  const { state, setActiveView, openStudio, setSidebarOpen, refreshWorkspace } = useWorkspace();
   const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({ 'mobile-team': true, 'ios-android-sync': true, 'backend-team': true });
   const openAttention = state.attention.filter((item) => !item.resolved_at);
   const workingAgents = state.agents.filter((agent) => isActiveStatus(agent.status) || ['ROUTINE_CHECKING', 'PLANNING', 'COMPACTING', 'FAILOVER_SWITCHING', 'RATE_LIMIT_WAITING', 'WAITING_TEAMMATE'].includes(agent.status));
@@ -135,13 +135,41 @@ export function Sidebar() {
         )}
       >
         <div className="flex items-center justify-between border-b border-white/45 px-4 py-3">
-          <div>
+          <div className="min-w-0">
             <div className="text-sm font-black text-slate-800">OpenSUI 水</div>
-            <div className="text-[10px] font-bold text-sky-700/70">{state.connectionMode === 'live' ? 'Live daemon' : state.connectionMode === 'demo' ? 'Rich demo workspace' : 'Connecting…'}</div>
+            <div className="mt-1 flex items-center gap-1.5">
+              <span
+                className={cx(
+                  'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black uppercase',
+                  state.connectionMode === 'live'
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : state.connectionMode === 'demo'
+                      ? 'bg-amber-100 text-amber-700'
+                      : 'bg-sky-100 text-sky-700',
+                )}
+                title={state.connectionNote ?? 'Connection state'}
+              >
+                <span className={cx('size-1.5 rounded-full', state.connectionMode === 'live' ? 'bg-emerald-500 animate-pulse-soft' : state.connectionMode === 'demo' ? 'bg-amber-500' : 'bg-sky-500 animate-pulse-soft')} />
+                {state.connectionMode === 'live' ? 'Live' : state.connectionMode === 'demo' ? 'Demo' : 'Linking'}
+              </span>
+              <span className="truncate text-[10px] font-bold text-sky-700/70">{state.connectionMode === 'live' ? 'daemon' : state.connectionMode === 'demo' ? 'rich offline' : 'connecting…'}</span>
+            </div>
           </div>
-          <button type="button" className="icon-button size-8 md:hidden" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar">
-            <X className="size-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              className="icon-button size-8"
+              onClick={() => void refreshWorkspace()}
+              disabled={state.refreshing}
+              aria-label="Refresh live workspace data"
+              title={state.lastRefreshAt ? `Last refreshed ${timeAgo(state.lastRefreshAt)}` : 'Refresh workspace data'}
+            >
+              <RefreshCw className={cx('size-4', state.refreshing && 'animate-spin')} />
+            </button>
+            <button type="button" className="icon-button size-8 md:hidden" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar">
+              <X className="size-4" />
+            </button>
+          </div>
         </div>
         <div className="sidebar-scroll min-h-0 flex-1 overflow-y-auto px-2.5 pb-3">
           <SectionTitle icon={Bell} label="Needs You" count={openAttention.length} />
