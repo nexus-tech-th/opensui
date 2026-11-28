@@ -250,7 +250,7 @@ printf '%s
     let argv: Vec<&str> = lines.lines().collect();
     assert_eq!(argv.first(), Some(&"exec"));
     assert_eq!(argv.get(1), Some(&"resume"));
-    assert!(argv.iter().any(|v| *v == "codex-resume-1"));
-    assert!(!argv.iter().any(|v| *v == "--sandbox"));
+    assert!(argv.contains(&"codex-resume-1"));
+    assert!(!argv.contains(&"--sandbox"));
     assert_eq!(argv.last(), Some(&"-"));
 }
