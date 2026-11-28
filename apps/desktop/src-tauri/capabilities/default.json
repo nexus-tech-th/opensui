@@ -1,0 +1,12 @@
+{
+  "identifier": "desktop-default",
+  "description": "Least-privilege desktop capability: both local windows may subscribe to OpenSUI shell events, while window mutation and daemon lifecycle actions remain inside audited Rust IPC commands.",
+  "windows": [
+    "main",
+    "desk-pet"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
