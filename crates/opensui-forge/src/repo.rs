@@ -960,6 +960,149 @@ impl<'a> ForgeRepository<'a> {
         .await?;
         Ok(id)
     }
+
+    /// List active watches joined to their pull-request projection identity. This is the
+    /// coordinator's durable polling queue; canonical provider state is still re-read every tick.
+    pub async fn list_active_watch_targets(&self) -> ForgeResult<Vec<ActiveWatchTarget>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT w.id, w.thread_id, w.pull_request_id, w.until, w.baseline_head_sha, w.head_sha,
+                   w.failed_checks_json, w.passed_checks_json, w.owed_checks_json,
+                   w.awaiting_approval_json, w.remarks_through, w.remark_ids_json, w.conflicting,
+                   w.rebase_required, w.merge_queue_removal_id, w.checks_awaited_since,
+                   w.checks_pending, w.comment_only_wakes, w.consecutive_read_failures,
+                   w.last_read_at, w.next_poll_after,
+                   p.provider, p.host, p.repository, p.number
+            FROM pr_watches w
+            JOIN pull_requests p ON p.id = w.pull_request_id
+            WHERE w.state = 'watching'
+            ORDER BY w.updated_at ASC
+            "#,
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let until = match row.get::<String, _>("until").as_str() {
+                "merged" => WatchUntil::Merged,
+                "manual" => WatchUntil::Manual,
+                _ => WatchUntil::Checks,
+            };
+            let state = PrWatchState {
+                until,
+                lifecycle: WatchLifecycle::Watching,
+                baseline_head_sha: row.get("baseline_head_sha"),
+                head_sha: row.get("head_sha"),
+                failed_checks: parse_json_row(&row, "failed_checks_json")?,
+                passed_checks: parse_json_row(&row, "passed_checks_json")?,
+                owed_checks: parse_json_row(&row, "owed_checks_json")?,
+                awaiting_approval_checks: parse_json_row(&row, "awaiting_approval_json")?,
+                remarks_through: parse_opt_dt(row.get("remarks_through"))?,
+                remark_ids: parse_json_row(&row, "remark_ids_json")?,
+                conflicting: row.get::<i64, _>("conflicting") != 0,
+                rebase_required: row.get::<Option<i64>, _>("rebase_required").map(|v| v != 0),
+                merge_queue_removal_id: row.get("merge_queue_removal_id"),
+                checks_awaited_since: parse_opt_dt(row.get("checks_awaited_since"))?,
+                checks_pending: row
+                    .get::<Option<i64>, _>("checks_pending")
+                    .map(|v| v as u32),
+                comment_only_wakes: row.get::<i64, _>("comment_only_wakes") as u32,
+                consecutive_read_failures: row.get::<i64, _>("consecutive_read_failures") as u32,
+                last_read_at: parse_opt_dt(row.get("last_read_at"))?,
+                next_poll_after: parse_opt_dt(row.get("next_poll_after"))?,
+            };
+            out.push(ActiveWatchTarget {
+                watch_id: row.get("id"),
+                thread_id: row.get("thread_id"),
+                pull_request_id: row.get("pull_request_id"),
+                provider: row.get("provider"),
+                host: row.get("host"),
+                repository: row.get("repository"),
+                number: row.get::<i64, _>("number") as u64,
+                until,
+                state,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Count durable rerun intents previously emitted for a check. Auto-fix attempts are the
+    /// conservative budget ledger because they survive process crashes before outbox execution.
+    pub async fn count_ci_rerun_requests(
+        &self,
+        pull_request_id: &str,
+        check_name: &str,
+    ) -> ForgeResult<u32> {
+        let count = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT COUNT(*) FROM auto_fix_attempts a
+            JOIN ci_runs c ON c.id = a.ci_run_id
+            WHERE a.pull_request_id = ? AND c.check_name = ? AND a.kind = 'ci_rerun'
+            "#,
+        )
+        .bind(pull_request_id)
+        .bind(check_name)
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(count.max(0) as u32)
+    }
+
+    /// Count targeted-fix attempts with the same deterministic failure signature. CI reruns
+    /// deliberately do not count here so flaky infrastructure can use its separate rerun budget.
+    pub async fn count_identical_targeted_fix_attempts(
+        &self,
+        pull_request_id: &str,
+        failure_signature: &str,
+    ) -> ForgeResult<u32> {
+        let count = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT COUNT(*) FROM auto_fix_attempts
+            WHERE pull_request_id = ? AND failure_signature = ? AND kind = 'targeted_fix'
+            "#,
+        )
+        .bind(pull_request_id)
+        .bind(failure_signature)
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(count.max(0) as u32)
+    }
+
+    pub async fn review_guide_status(
+        &self,
+        pull_request_id: &str,
+        head_sha: &str,
+    ) -> ForgeResult<Option<(String, bool)>> {
+        let row = sqlx::query(
+            r#"
+            SELECT status, coverage_complete FROM pr_review_guides
+            WHERE pull_request_id = ? AND head_sha = ?
+            ORDER BY generated_at DESC LIMIT 1
+            "#,
+        )
+        .bind(pull_request_id)
+        .bind(head_sha)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(row.map(|row| {
+            (
+                row.get::<String, _>("status"),
+                row.get::<i64, _>("coverage_complete") != 0,
+            )
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveWatchTarget {
+    pub watch_id: String,
+    pub thread_id: String,
+    pub pull_request_id: String,
+    pub provider: String,
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub until: WatchUntil,
+    pub state: PrWatchState,
 }
 
 #[derive(Debug, Clone)]

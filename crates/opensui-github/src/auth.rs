@@ -1,4 +1,5 @@
 use opensui_forge::CredentialReference;
+use zeroize::Zeroize;
 
 /// GitHub credential material kept in memory only. `Debug` intentionally redacts the token.
 #[derive(Clone)]
@@ -43,6 +44,12 @@ impl GitHubCredential {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+}
+
+impl Drop for GitHubCredential {
+    fn drop(&mut self) {
+        self.token.zeroize();
     }
 }
 

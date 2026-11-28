@@ -29,6 +29,6 @@ pub use stack::{
     validate_expected_stack_heads,
 };
 pub use webhooks::{
-    normalize_github_webhook, verify_github_webhook,
+    normalize_github_webhook, verify_github_webhook, verify_github_webhook_headers,
     verify_github_webhook_allowing_missing_timestamp,
 };

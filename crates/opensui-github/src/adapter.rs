@@ -1,4 +1,6 @@
 use async_trait::async_trait;
+use opensui_vault::{SecretBroker, SecretRef, SecretScope};
+
 use opensui_forge::{
     CapabilitySet, CheckRun, CiLogTail, CreateIssueRequest, ForgeResult, IssueDetail,
     IssueStateCategory, IssueTracker, MergePullRequestRequest, MergePullRequestResult, Page,
@@ -24,6 +26,88 @@ impl GitHubForgeAdapter {
     pub fn github_com(credential: Option<GitHubCredential>) -> ForgeResult<Self> {
         let rest = GitHubRestClient::github_com(credential)?;
         Ok(Self::from_rest(rest, "github.com"))
+    }
+
+    /// Clean token constructor for engine wiring. The token is stored only in memory inside
+    /// a redacting credential wrapper; validation errors never echo any part of it.
+    pub fn from_token(token: impl Into<String>) -> ForgeResult<Self> {
+        Self::from_token_with_actor(token, "github-token-user")
+    }
+
+    pub fn from_token_with_actor(
+        token: impl Into<String>,
+        actor_login: impl Into<String>,
+    ) -> ForgeResult<Self> {
+        let token = token.into();
+        if token.len() < 8
+            || token
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(opensui_forge::ForgeError::InvalidInput(
+                "github token is empty, malformed, or contains whitespace/control characters"
+                    .into(),
+            ));
+        }
+        let fingerprint = opensui_forge::blake3_hex(token.as_bytes());
+        let credential = GitHubCredential::new(
+            token,
+            opensui_forge::CredentialReference {
+                secret_ref: "github-token".into(),
+                fingerprint,
+                account_kind: "token".into(),
+                actor_login: actor_login.into(),
+                scopes: vec![],
+            },
+        );
+        Self::github_com(Some(credential))
+    }
+
+    /// Resolve `GITHUB_TOKEN` (or `GH_TOKEN` as a compatibility fallback) without printing,
+    /// logging, or embedding the secret value in errors.
+    pub fn from_env() -> ForgeResult<Self> {
+        let token = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var("GH_TOKEN")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .ok_or_else(|| opensui_forge::ForgeError::Unauthorized {
+                scope: "GITHUB_TOKEN or GH_TOKEN is not configured".into(),
+            })?;
+        Self::from_token(token)
+    }
+
+    /// Resolve a vault-brokered GitHub secret exactly once for engine adapter construction.
+    /// Vault errors are scope-only and never include plaintext or MAC material.
+    pub fn from_vault_secret(
+        broker: &SecretBroker,
+        secret_ref: &SecretRef,
+        caller_scope: &SecretScope,
+        actor_login: impl Into<String>,
+    ) -> ForgeResult<Self> {
+        let token = broker
+            .resolve_secret(secret_ref, caller_scope)
+            .map_err(|_| opensui_forge::ForgeError::Unauthorized {
+                scope: "vault github token resolution rejected".into(),
+            })?;
+        Self::from_token_with_actor(token, actor_login)
+    }
+
+    /// Environment-first convenience constructor used by local development. If no token
+    /// environment variable exists, it performs the existing read-only `gh auth token` lookup.
+    pub async fn from_env_or_gh_cli() -> ForgeResult<Self> {
+        for name in ["GITHUB_TOKEN", "GH_TOKEN"] {
+            if let Ok(token) = std::env::var(name) {
+                if !token.trim().is_empty() {
+                    return Self::from_token(token);
+                }
+            }
+        }
+        let credential = crate::gh_cli::GhCli::new("github.com").read_token().await?;
+        Self::github_com(Some(credential))
     }
 
     pub fn from_rest(rest: GitHubRestClient, host: impl Into<String>) -> Self {
@@ -170,5 +254,22 @@ impl IssueTracker for GitHubForgeAdapter {
 
     async fn set_issue_state(&self, scope: &str, issue_key: &str, state_name: &str) -> ForgeResult<IssueDetail> {
         self.issues.set_issue_state(scope, issue_key, state_name).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GitHubForgeAdapter;
+
+    #[test]
+    fn token_constructor_accepts_valid_token_and_redacts_validation_errors() {
+        assert!(GitHubForgeAdapter::from_token("ghp_exampletoken123456").is_ok());
+        let secret = "bad token with spaces secret";
+        let error = match GitHubForgeAdapter::from_token(secret) {
+            Ok(_) => panic!("malformed token unexpectedly accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(!error.contains(secret));
+        assert!(error.contains("malformed"));
     }
 }

@@ -7,7 +7,8 @@ use crate::error::{ForgeError, ForgeResult};
 use crate::types::{hex_encode, sha256_hex};
 
 pub const DEFAULT_BODY_LIMIT_BYTES: usize = 256 * 1024;
-pub const DEFAULT_CLOCK_SKEW_SECONDS: i64 = 300;
+pub const DEFAULT_MAX_AGE_SECONDS: i64 = 300;
+pub const DEFAULT_CLOCK_SKEW_SECONDS: i64 = DEFAULT_MAX_AGE_SECONDS;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -87,6 +88,16 @@ impl WebhookVerifier {
     pub fn with_clock_skew(mut self, clock_skew: Duration) -> Self {
         self.clock_skew = clock_skew;
         self
+    }
+
+    /// Explicit replay-freshness window in seconds. Timestamp-bearing deliveries older
+    /// than this age (or too far in the future) are rejected before signature verification.
+    pub fn with_max_age_secs(self, max_age_secs: i64) -> Self {
+        self.with_clock_skew(Duration::seconds(max_age_secs.max(1)))
+    }
+
+    pub fn max_age_secs(&self) -> i64 {
+        self.clock_skew.num_seconds()
     }
 
     /// GitHub does not currently send a standard timestamp on every webhook. Endpoints
@@ -194,6 +205,17 @@ pub struct WebhookRequest<'a> {
 }
 
 impl<'a> WebhookRequest<'a> {
+    /// Build a request from optional transport headers. Missing delivery IDs are a hard
+    /// replay-protection failure; implementations must never fabricate a random substitute.
+    pub fn from_headers(
+        delivery_id: Option<&'a str>,
+        signature: Option<&'a str>,
+        timestamp: Option<&'a str>,
+        body: &'a [u8],
+    ) -> ForgeResult<Self> {
+        Ok(Self::new(require_delivery_id(delivery_id)?, signature, timestamp, body))
+    }
+
     pub fn new(
         delivery_id: &'a str,
         signature: Option<&'a str>,
@@ -207,6 +229,16 @@ impl<'a> WebhookRequest<'a> {
             body,
         }
     }
+}
+
+/// Require a transport-supplied delivery identifier. `None` means the provider did not
+/// supply one and the webhook must be rejected rather than assigned a synthetic UUID.
+pub fn require_delivery_id(delivery_id: Option<&str>) -> ForgeResult<&str> {
+    let delivery_id = delivery_id.ok_or_else(|| ForgeError::WebhookRejected {
+        reason: "missing webhook delivery id".into(),
+    })?;
+    validate_delivery_id(delivery_id)?;
+    Ok(delivery_id)
 }
 
 pub fn validate_delivery_id(delivery_id: &str) -> ForgeResult<()> {
@@ -452,6 +484,22 @@ mod tests {
             .is_err());
 
         assert!(validate_delivery_id("bad\nid").is_err());
+    }
+
+    #[test]
+    fn missing_delivery_id_and_configured_stale_replay_are_rejected() {
+        assert!(require_delivery_id(None).is_err());
+        assert!(WebhookRequest::from_headers(None, None, None, b"{}").is_err());
+        let body = b"{}";
+        let verifier = WebhookVerifier::github("test-secret-123")
+            .unwrap()
+            .with_max_age_secs(30);
+        assert_eq!(verifier.max_age_secs(), 30);
+        let sig = github_signature_hex(b"test-secret-123", body).unwrap();
+        let stale = (now() - Duration::seconds(31)).timestamp().to_string();
+        assert!(verifier
+            .verify(&WebhookRequest::new("delivery-1", Some(&sig), Some(&stale), body), now())
+            .is_err());
     }
 
     #[test]
