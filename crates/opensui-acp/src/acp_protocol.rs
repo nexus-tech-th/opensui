@@ -1587,11 +1587,46 @@ fn shell_script_commands(script: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(commands)
 }
 
+fn validate_env_assignment_key(assignment: &str) -> Result<(), String> {
+    let key = assignment
+        .split_once('=')
+        .map(|(key, _)| key)
+        .unwrap_or_default();
+    let valid_key = !key.is_empty()
+        && key.chars().enumerate().all(|(index, ch)| {
+            if index == 0 {
+                ch.is_ascii_alphabetic() || ch == '_'
+            } else {
+                ch.is_ascii_alphanumeric() || ch == '_'
+            }
+        });
+    if !valid_key {
+        return Err("environment assignment does not expose a valid variable name".into());
+    }
+    if is_dangerous_terminal_env_key(key) {
+        return Err(format!(
+            "environment assignment '{key}' can alter execution or startup behavior"
+        ));
+    }
+    Ok(())
+}
+
 fn unwrap_env_invocation(args: &[String]) -> Result<Option<(String, Vec<String>)>, String> {
+    unwrap_env_invocation_inner(args, 0)
+}
+
+fn unwrap_env_invocation_inner(
+    args: &[String],
+    depth: usize,
+) -> Result<Option<(String, Vec<String>)>, String> {
+    if depth > 2 {
+        return Err("env --split-string nesting is too deep to analyze".into());
+    }
     let mut index = 0usize;
     while index < args.len() {
         let arg = &args[index];
         if !arg.starts_with('-') && arg.contains('=') {
+            validate_env_assignment_key(arg)?;
             index += 1;
             continue;
         }
@@ -1617,9 +1652,8 @@ fn unwrap_env_invocation(args: &[String]) -> Result<Option<(String, Vec<String>)
                 if words.is_empty() {
                     return Err("env --split-string does not expose an executable".into());
                 }
-                let inner = words.remove(0);
                 words.extend(args[index + 2..].iter().cloned());
-                return Ok(Some((inner, words)));
+                return unwrap_env_invocation_inner(&words, depth + 1);
             }
             _ if arg.starts_with("--unset=") || arg.starts_with("--chdir=") => index += 1,
             _ if arg.starts_with('-') => {
@@ -1639,9 +1673,17 @@ fn unwrap_sudo_invocation(args: &[String]) -> Result<Option<(String, Vec<String>
         let arg = &args[index];
         match arg.as_str() {
             "--" => {
+                let mut command_index = index + 1;
+                while let Some(word) = args.get(command_index) {
+                    if !word.contains('=') {
+                        break;
+                    }
+                    validate_env_assignment_key(word)?;
+                    command_index += 1;
+                }
                 return args
-                    .get(index + 1)
-                    .map(|inner| Some((inner.clone(), args[index + 2..].to_vec())))
+                    .get(command_index)
+                    .map(|inner| Some((inner.clone(), args[command_index + 1..].to_vec())))
                     .ok_or_else(|| "sudo -- does not expose an executable".into());
             }
             "-H" | "-S" | "-n" | "-b" | "-E" | "-k" | "-K" | "-v" => index += 1,
@@ -1659,6 +1701,10 @@ fn unwrap_sudo_invocation(args: &[String]) -> Result<Option<(String, Vec<String>
                 index += 1
             }
             _ if arg.starts_with('-') => return Err(format!("unknown sudo option '{arg}'")),
+            _ if arg.contains('=') => {
+                validate_env_assignment_key(arg)?;
+                index += 1;
+            }
             _ => return Ok(Some((arg.clone(), args[index + 1..].to_vec()))),
         }
     }
@@ -1692,6 +1738,12 @@ fn validate_shell_command_segment(words: &[String]) -> Result<(), String> {
             | "function"
             | "set"
             | "shopt"
+            | "export"
+            | "declare"
+            | "typeset"
+            | "unset"
+            | "readonly"
+            | "local"
     ) {
         return Err("shell indirection/meta builtins are not machine-checkable".into());
     }
@@ -2142,7 +2194,7 @@ impl ClientRequestHandler {
                 if locations.is_empty()
                     || !locations
                         .iter()
-                        .any(|location| valid_fetch_location(location))
+                        .all(|location| valid_fetch_location(location))
                 {
                     reason = "fetch request did not expose verifiable locations".into();
                     false
@@ -2655,21 +2707,20 @@ fn extract_paths_from_tool_input(value: Option<&Value>) -> Vec<String> {
 
 fn extract_tool_locations(tool_call: &Value) -> Vec<String> {
     let mut locations = Vec::new();
-    if let Some(values) = tool_call.get("locations").and_then(Value::as_array) {
+    if let Some(raw_values) = tool_call.get("locations") {
+        let Some(values) = raw_values.as_array() else {
+            return vec![String::new()];
+        };
         for location in values {
+            let before = locations.len();
             if let Some(path) = location.get("path").and_then(Value::as_str) {
-                if !path.trim().is_empty() {
-                    locations.push(path.to_string());
-                }
+                locations.push(path.to_string());
             }
             if let Some(uri) = location.get("uri").and_then(Value::as_str) {
-                if let Some(path) = uri.strip_prefix("file://") {
-                    if !path.trim().is_empty() {
-                        locations.push(path.to_string());
-                    }
-                } else if !uri.trim().is_empty() {
-                    locations.push(uri.to_string());
-                }
+                locations.push(uri.strip_prefix("file://").unwrap_or(uri).to_string());
+            }
+            if locations.len() == before {
+                locations.push(String::new());
             }
         }
     }
@@ -2677,11 +2728,13 @@ fn extract_tool_locations(tool_call: &Value) -> Vec<String> {
 }
 
 fn valid_fetch_location(location: &str) -> bool {
-    let location = location.trim();
-    if location.is_empty() || location.chars().any(char::is_control) {
+    if location.trim().is_empty() || location.chars().any(char::is_control) {
         return false;
     }
     if location.starts_with("http://") || location.starts_with("https://") {
+        if location.chars().any(char::is_whitespace) {
+            return false;
+        }
         return reqwest::Url::parse(location)
             .ok()
             .and_then(|url| url.host_str().map(str::to_string))
@@ -2701,10 +2754,13 @@ fn valid_fetch_location(location: &str) -> bool {
                 })
         })
         .unwrap_or(false);
+    if Path::new(location).is_absolute() {
+        return true;
+    }
     if looks_like_uri {
         return false;
     }
-    Path::new(location).is_absolute()
+    false
 }
 
 fn workspace_path_contained(workspace: &Path, path: &Path) -> bool {
@@ -3051,7 +3107,7 @@ fn terminal_id(params: &Value) -> Result<String, (i64, String)> {
         .ok_or_else(|| (-32602, "terminal request requires terminalId".to_string()))
 }
 
-fn is_dangerous_terminal_env_name(name: &str) -> bool {
+fn is_dangerous_terminal_env_key(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.starts_with("BASH_FUNC_")
         || upper.starts_with("LD_")
@@ -3104,7 +3160,7 @@ fn parse_env_variables(value: Option<&Value>) -> Result<BTreeMap<String, String>
                 "terminal env contains an invalid variable name".into(),
             ));
         }
-        if is_dangerous_terminal_env_name(name) {
+        if is_dangerous_terminal_env_key(name) {
             return Err((
                 -32001,
                 format!("terminal env variable '{name}' can alter execution or startup behavior"),
@@ -3230,6 +3286,8 @@ mod tests {
         assert!(!valid_fetch_location("relative/source.txt"));
         assert!(!valid_fetch_location("javascript:alert(1)"));
         assert!(!valid_fetch_location("https://"));
+        assert!(!valid_fetch_location(" https://example.com"));
+        assert!(!valid_fetch_location("https://example.com "));
     }
 
     #[test]
@@ -3449,6 +3507,32 @@ mod tests {
             ("sh", vec!["-c", "2>/dev/null rm -rf ~"]),
             ("sh", vec!["-c", "X=1 rm -rf ~"]),
             ("bash", vec!["-c", "X+=1 rm -rf ~"]),
+            (
+                "env",
+                vec!["BASH_ENV=/workspace/poc.sh", "bash", "-c", "echo benign"],
+            ),
+            (
+                "sh",
+                vec!["-c", "export BASH_ENV=/tmp/x; bash -c \"echo ok\""],
+            ),
+            (
+                "env",
+                vec!["-S", "BASH_ENV=/workspace/poc.sh bash", "-c", "echo benign"],
+            ),
+            (
+                "sudo",
+                vec!["BASH_ENV=/workspace/poc.sh", "bash", "-c", "echo benign"],
+            ),
+            (
+                "sudo",
+                vec![
+                    "--",
+                    "BASH_ENV=/workspace/poc.sh",
+                    "bash",
+                    "-c",
+                    "echo benign",
+                ],
+            ),
             ("sh", vec!["-c", "/bin/r[m] -rf ~"]),
             ("sh", vec!["-c", "T=$HOME; rm -rf \"$T\""]),
             ("bash", vec!["-c", "builtin eval \"rm -rf ~\""]),
@@ -3527,6 +3611,41 @@ mod tests {
             }
         }));
         assert!(!blank_fetch.allowed, "{}", blank_fetch.reason);
+
+        let autonomous = ClientRequestHandler::new(
+            tmp.path().canonicalize().unwrap(),
+            AccessPolicy::AutonomousPr,
+            SandboxTier::Tier0LocalTrusted,
+            None,
+            RedactionRegistry::new(),
+        );
+        let valid_fetch = autonomous.evaluate_permission(&json!({
+            "toolCall": {
+                "kind": "fetch",
+                "locations": [{"uri": "https://example.com/repository"}],
+                "rawInput": {"url": "https://example.com/repository"}
+            }
+        }));
+        assert!(valid_fetch.allowed, "{}", valid_fetch.reason);
+        for locations in [
+            json!([
+                {"uri": "https://example.com"},
+                {"uri": "javascript:alert(1)"}
+            ]),
+            json!([
+                {"uri": "https://example.com"},
+                {"path": ""}
+            ]),
+        ] {
+            let mixed = autonomous.evaluate_permission(&json!({
+                "toolCall": {
+                    "kind": "fetch",
+                    "locations": locations,
+                    "rawInput": {"url": "https://example.com"}
+                }
+            }));
+            assert!(!mixed.allowed, "{}", mixed.reason);
+        }
     }
 
     #[test]
