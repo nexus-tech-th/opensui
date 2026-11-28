@@ -41,4 +41,19 @@ pub enum WsServerEvent {
     AttentionResolved {
         attention_id: String,
     },
+    /// Mission projection changed. The payload is serialized by `opensui-missions`;
+    /// protocol deliberately keeps it acyclic instead of depending on a higher-layer crate.
+    MissionUpdated {
+        mission: serde_json::Value,
+    },
+    /// Quota/routing projection changed. The payload is serialized by `opensui-quota`
+    /// or `opensui-router` while this Layer-0 contract remains dependency-free.
+    QuotaUpdated {
+        quota: serde_json::Value,
+    },
+    /// A notification dispatch attempt changed state. The payload is already redacted
+    /// by the control plane and must never contain secrets or sensitive message bodies.
+    NotificationDispatched {
+        notification: serde_json::Value,
+    },
 }

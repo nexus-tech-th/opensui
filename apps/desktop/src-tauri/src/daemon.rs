@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -125,11 +127,168 @@ impl Default for GracefulShutdownPlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonBinarySource {
+    EnvOverride,
+    Sibling,
+    WorkspaceDebug,
+    WorkspaceRelease,
+    Path,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonBinaryResolution {
+    pub binary: String,
+    pub source: DaemonBinarySource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DaemonBinaryResolutionError {
+    #[error("OPENSUI_CLI_PATH points to `{0}`, but no executable file exists there")]
+    EnvOverrideMissing(String),
+}
+
+pub fn opensui_cli_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "opensui.exe"
+    } else {
+        "opensui"
+    }
+}
+
+pub fn resolve_opensui_binary_from_environment(
+) -> Result<DaemonBinaryResolution, DaemonBinaryResolutionError> {
+    let env_override = std::env::var_os("OPENSUI_CLI_PATH");
+    let executable = std::env::current_exe().ok();
+    let current_dir = std::env::current_dir().ok();
+    resolve_opensui_binary_with_inputs(env_override, executable.as_deref(), current_dir.as_deref())
+}
+
+pub fn resolve_opensui_binary_with_inputs(
+    env_override: Option<OsString>,
+    executable_path: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Result<DaemonBinaryResolution, DaemonBinaryResolutionError> {
+    if let Some(path) = env_override.filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            return Err(DaemonBinaryResolutionError::EnvOverrideMissing(
+                path.display().to_string(),
+            ));
+        }
+        let path = normalize_path_lexically(&path);
+        return Ok(DaemonBinaryResolution {
+            binary: path.to_string_lossy().into_owned(),
+            source: DaemonBinarySource::EnvOverride,
+        });
+    }
+
+    let binary_name = opensui_cli_binary_name();
+    if let Some(executable) = executable_path {
+        if let Some(parent) = executable.parent() {
+            let sibling = parent.join(binary_name);
+            if sibling.is_file() {
+                let sibling = normalize_path_lexically(&sibling);
+                return Ok(DaemonBinaryResolution {
+                    binary: sibling.to_string_lossy().into_owned(),
+                    source: DaemonBinarySource::Sibling,
+                });
+            }
+        }
+    }
+
+    for (candidate, source) in workspace_binary_candidates(executable_path, current_dir) {
+        if candidate.is_file() {
+            let candidate = normalize_path_lexically(&candidate);
+            return Ok(DaemonBinaryResolution {
+                binary: candidate.to_string_lossy().into_owned(),
+                source,
+            });
+        }
+    }
+
+    Ok(DaemonBinaryResolution {
+        binary: "opensui".to_owned(),
+        source: DaemonBinarySource::Path,
+    })
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn workspace_binary_candidates(
+    executable_path: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Vec<(PathBuf, DaemonBinarySource)> {
+    let binary_name = opensui_cli_binary_name();
+    let mut candidates: Vec<(PathBuf, DaemonBinarySource)> = Vec::new();
+    let mut push = |path: PathBuf, source: DaemonBinarySource| {
+        if !candidates.iter().any(|(existing, _)| existing == &path) {
+            candidates.push((path, source));
+        }
+    };
+
+    if let Some(cwd) = current_dir {
+        push(
+            cwd.join("../../target/debug").join(binary_name),
+            DaemonBinarySource::WorkspaceDebug,
+        );
+        push(
+            cwd.join("../../target/release").join(binary_name),
+            DaemonBinarySource::WorkspaceRelease,
+        );
+    }
+
+    let mut bases = Vec::new();
+    if let Some(parent) = executable_path.and_then(Path::parent) {
+        bases.push(parent.to_path_buf());
+    }
+    if let Some(cwd) = current_dir {
+        bases.push(cwd.to_path_buf());
+    }
+
+    for base in bases {
+        for ancestor in base.ancestors().take(10) {
+            if looks_like_opensui_workspace_root(ancestor) {
+                push(
+                    ancestor.join("target/debug").join(binary_name),
+                    DaemonBinarySource::WorkspaceDebug,
+                );
+                push(
+                    ancestor.join("target/release").join(binary_name),
+                    DaemonBinarySource::WorkspaceRelease,
+                );
+            }
+        }
+    }
+    candidates
+}
+
+fn looks_like_opensui_workspace_root(path: &Path) -> bool {
+    path.join("Cargo.toml").is_file() && path.join("crates/opensui-cli").is_dir()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonLaunchPlan {
     pub binary: String,
     pub args: Vec<String>,
     pub bind: DaemonBind,
+    pub data_dir: PathBuf,
     pub health_check_url: Url,
     pub shutdown_plan: GracefulShutdownPlan,
 }
@@ -140,13 +299,23 @@ impl DaemonLaunchPlan {
         bind: DaemonBind,
         allow_non_loopback: bool,
         shutdown_grace: Duration,
+        data_dir: impl AsRef<Path>,
     ) -> Result<Self, DaemonBindValidationError> {
         bind.validate(allow_non_loopback)?;
         let bind_authority = bind.authority();
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let data_dir_arg = data_dir.to_string_lossy().into_owned();
         Ok(Self {
             binary: program.into(),
-            args: vec!["serve".to_owned(), "--bind".to_owned(), bind_authority],
+            args: vec![
+                "--data-dir".to_owned(),
+                data_dir_arg,
+                "serve".to_owned(),
+                "--bind".to_owned(),
+                bind_authority,
+            ],
             bind,
+            data_dir,
             health_check_url: bind.health_check_url(),
             shutdown_plan: GracefulShutdownPlan::new(shutdown_grace),
         })
@@ -160,6 +329,7 @@ impl Default for DaemonLaunchPlan {
             DaemonBind::default(),
             false,
             DEFAULT_SHUTDOWN_GRACE,
+            crate::config::data_dir_from_env(),
         )
         .expect("the built-in loopback daemon launch plan must remain valid")
     }
@@ -182,6 +352,10 @@ pub enum DaemonLifecycleState {
         pid: u32,
         consecutive_failures: u8,
     },
+    Adopted {
+        healthy: bool,
+        consecutive_failures: u8,
+    },
     Stopping {
         pid: u32,
     },
@@ -197,12 +371,16 @@ impl DaemonLifecycleState {
             | Self::Healthy { pid }
             | Self::Degraded { pid, .. }
             | Self::Stopping { pid } => Some(*pid),
-            Self::Stopped | Self::Launching | Self::Failed { .. } => None,
+            Self::Stopped | Self::Launching | Self::Adopted { .. } | Self::Failed { .. } => None,
         }
     }
 
     pub fn is_ready(&self) -> bool {
-        matches!(self, Self::Healthy { .. })
+        match self {
+            Self::Healthy { .. } => true,
+            Self::Adopted { healthy, .. } => *healthy,
+            _ => false,
+        }
     }
 }
 
@@ -246,6 +424,19 @@ impl DaemonSupervisorModel {
                 self.state = DaemonLifecycleState::Starting {
                     pid,
                     health_attempts: 0,
+                };
+                Ok(())
+            }
+            _ => Err(DaemonLifecycleError::InvalidSpawnState(self.state.clone())),
+        }
+    }
+
+    pub fn mark_adopted(&mut self) -> Result<(), DaemonLifecycleError> {
+        match self.state {
+            DaemonLifecycleState::Launching => {
+                self.state = DaemonLifecycleState::Adopted {
+                    healthy: true,
+                    consecutive_failures: 0,
                 };
                 Ok(())
             }
@@ -309,6 +500,31 @@ impl DaemonSupervisorModel {
                     }
                 }
             }
+            DaemonLifecycleState::Adopted {
+                consecutive_failures,
+                ..
+            } => {
+                if healthy {
+                    DaemonLifecycleState::Adopted {
+                        healthy: true,
+                        consecutive_failures: 0,
+                    }
+                } else {
+                    let consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures >= MAX_HEALTH_ATTEMPTS {
+                        DaemonLifecycleState::Failed {
+                            reason: format!(
+                                "adopted daemon health failed for {MAX_HEALTH_ATTEMPTS} consecutive probes"
+                            ),
+                        }
+                    } else {
+                        DaemonLifecycleState::Adopted {
+                            healthy: false,
+                            consecutive_failures,
+                        }
+                    }
+                }
+            }
             state => return Err(DaemonLifecycleError::InvalidHealthState(state)),
         };
         self.state = next;
@@ -333,6 +549,12 @@ impl DaemonSupervisorModel {
         };
     }
 
+    pub fn mark_detached(&mut self) {
+        if matches!(self.state, DaemonLifecycleState::Adopted { .. }) {
+            self.state = DaemonLifecycleState::Stopped;
+        }
+    }
+
     pub fn mark_failed(&mut self, reason: impl Into<String>) {
         self.state = DaemonLifecycleState::Failed {
             reason: reason.into(),
@@ -350,6 +572,38 @@ impl Default for DaemonSupervisorModel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonProbeOutcome {
+    HealthyOpenSui,
+    UnrecognizedService,
+    Unreachable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonAttachOutcome {
+    Adopted,
+    Spawned(u32),
+}
+
+pub fn probe_existing_daemon(url: &Url, timeout: Duration) -> DaemonProbeOutcome {
+    match crate::loopback_http::get(url, timeout) {
+        Ok(response) if is_opensui_health_response(&response) => DaemonProbeOutcome::HealthyOpenSui,
+        Ok(_) => DaemonProbeOutcome::UnrecognizedService,
+        Err(_) => DaemonProbeOutcome::Unreachable,
+    }
+}
+
+fn is_opensui_health_response(response: &crate::loopback_http::LoopbackHttpResponse) -> bool {
+    if !response.is_success() {
+        return false;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+        return false;
+    };
+    body.get("service").and_then(|value| value.as_str()) == Some("opensui-server")
+        && body.get("status").and_then(|value| value.as_str()) == Some("ok")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonProcessError {
     #[error("daemon lifecycle transition failed: {0}")]
@@ -360,6 +614,8 @@ pub enum DaemonProcessError {
         #[source]
         source: io::Error,
     },
+    #[error("loopback daemon endpoint is already occupied by an unrecognized service")]
+    EndpointOccupiedByUnrecognizedService,
     #[error("daemon process I/O failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -390,7 +646,32 @@ impl DaemonProcessSupervisor {
 
     pub fn launch(&self) -> Result<u32, DaemonProcessError> {
         self.lock_model().begin_launch()?;
+        self.spawn_after_begin()
+    }
 
+    pub fn launch_or_adopt(&self) -> Result<DaemonAttachOutcome, DaemonProcessError> {
+        self.lock_model().begin_launch()?;
+        match probe_existing_daemon(
+            &self.launch_plan.health_check_url,
+            crate::loopback_http::LOOPBACK_HTTP_TIMEOUT,
+        ) {
+            DaemonProbeOutcome::HealthyOpenSui => {
+                self.lock_model().mark_adopted()?;
+                Ok(DaemonAttachOutcome::Adopted)
+            }
+            DaemonProbeOutcome::UnrecognizedService => {
+                let reason =
+                    "loopback daemon endpoint is already occupied by an unrecognized service";
+                self.lock_model().mark_failed(reason);
+                Err(DaemonProcessError::EndpointOccupiedByUnrecognizedService)
+            }
+            DaemonProbeOutcome::Unreachable => {
+                self.spawn_after_begin().map(DaemonAttachOutcome::Spawned)
+            }
+        }
+    }
+
+    fn spawn_after_begin(&self) -> Result<u32, DaemonProcessError> {
         let spawn_result = Command::new(&self.launch_plan.binary)
             .args(&self.launch_plan.args)
             .stdin(Stdio::null())
@@ -429,6 +710,7 @@ impl DaemonProcessSupervisor {
             DaemonLifecycleState::Starting { .. }
                 | DaemonLifecycleState::Healthy { .. }
                 | DaemonLifecycleState::Degraded { .. }
+                | DaemonLifecycleState::Adopted { .. }
         ) {
             return state;
         }
@@ -437,7 +719,7 @@ impl DaemonProcessSupervisor {
             &self.launch_plan.health_check_url,
             crate::loopback_http::LOOPBACK_HTTP_TIMEOUT,
         )
-        .map(|response| response.is_success())
+        .map(|response| is_opensui_health_response(&response))
         .unwrap_or(false);
 
         let mut model = self.lock_model();
@@ -446,6 +728,10 @@ impl DaemonProcessSupervisor {
     }
 
     pub fn shutdown(&self) -> Result<(), DaemonProcessError> {
+        if matches!(self.lifecycle(), DaemonLifecycleState::Adopted { .. }) {
+            self.lock_model().mark_detached();
+            return Ok(());
+        }
         self.lock_model().begin_shutdown();
         let child = self.lock_child().take();
         let Some(mut child) = child else {
@@ -671,7 +957,9 @@ mod tests {
     fn launch_plan_uses_opensui_serve_and_loopback_authority() {
         let plan = DaemonLaunchPlan::default();
         assert_eq!(plan.binary, "opensui");
-        assert_eq!(plan.args, ["serve", "--bind", "127.0.0.1:4310"]);
+        assert_eq!(plan.args[0], "--data-dir");
+        assert!(!plan.args[1].is_empty());
+        assert_eq!(plan.args[2..], ["serve", "--bind", "127.0.0.1:4310"]);
         assert_eq!(
             plan.health_check_url.as_str(),
             "http://127.0.0.1:4310/health"
@@ -771,6 +1059,100 @@ mod tests {
         ));
     }
 
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time is after Unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "opensui-desktop-daemon-{label}-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn binary_resolution_prefers_explicit_env_override() {
+        let root = unique_test_dir("env-override");
+        let binary = root.join(opensui_cli_binary_name());
+        std::fs::create_dir_all(&root).expect("test directory is created");
+        std::fs::write(&binary, "#!/bin/sh\n").expect("test binary is created");
+
+        let resolution =
+            resolve_opensui_binary_with_inputs(Some(OsString::from(&binary)), None, None)
+                .expect("explicit binary resolves");
+        assert_eq!(resolution.binary, binary.to_string_lossy());
+        assert_eq!(resolution.source, DaemonBinarySource::EnvOverride);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn binary_resolution_uses_sibling_then_workspace_debug_before_release_and_path() {
+        let root = unique_test_dir("resolution-order");
+        let bundled = root.join("bundle");
+        let desktop = root.join("apps/desktop");
+        let workspace_target = root.join("target");
+        for directory in [&bundled, &desktop, &workspace_target] {
+            std::fs::create_dir_all(directory).expect("test directory is created");
+        }
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("workspace marker");
+        std::fs::create_dir_all(root.join("crates/opensui-cli")).expect("cli crate marker");
+        let executable = bundled.join(if cfg!(windows) {
+            "opensui-desktop.exe"
+        } else {
+            "opensui-desktop"
+        });
+        std::fs::write(&executable, "desktop").expect("desktop executable placeholder");
+        let sibling = bundled.join(opensui_cli_binary_name());
+        std::fs::write(&sibling, "cli").expect("sibling cli placeholder");
+
+        let resolution =
+            resolve_opensui_binary_with_inputs(None, Some(&executable), Some(&desktop))
+                .expect("sibling binary resolves");
+        assert_eq!(resolution.binary, sibling.to_string_lossy());
+        assert_eq!(resolution.source, DaemonBinarySource::Sibling);
+
+        std::fs::remove_file(&sibling).expect("sibling placeholder is removed");
+        let debug = workspace_target
+            .join("debug")
+            .join(opensui_cli_binary_name());
+        let release = workspace_target
+            .join("release")
+            .join(opensui_cli_binary_name());
+        std::fs::create_dir_all(debug.parent().expect("debug parent"))
+            .expect("debug directory is created");
+        std::fs::create_dir_all(release.parent().expect("release parent"))
+            .expect("release directory is created");
+        std::fs::write(&debug, "debug cli").expect("debug cli placeholder");
+        std::fs::write(&release, "release cli").expect("release cli placeholder");
+        let resolution =
+            resolve_opensui_binary_with_inputs(None, Some(&executable), Some(&desktop))
+                .expect("workspace debug binary resolves");
+        assert_eq!(resolution.binary, debug.to_string_lossy());
+        assert_eq!(resolution.source, DaemonBinarySource::WorkspaceDebug);
+
+        std::fs::remove_file(&debug).expect("debug placeholder is removed");
+        let resolution =
+            resolve_opensui_binary_with_inputs(None, Some(&executable), Some(&desktop))
+                .expect("workspace release binary resolves");
+        assert_eq!(resolution.binary, release.to_string_lossy());
+        assert_eq!(resolution.source, DaemonBinarySource::WorkspaceRelease);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn binary_resolution_falls_back_to_path_and_rejects_missing_env_override() {
+        let root = unique_test_dir("path-fallback");
+        let resolution = resolve_opensui_binary_with_inputs(None, None, Some(&root))
+            .expect("PATH fallback always produces a command");
+        assert_eq!(resolution.binary, "opensui");
+        assert_eq!(resolution.source, DaemonBinarySource::Path);
+
+        let missing = root.join("missing-opensui");
+        let error = resolve_opensui_binary_with_inputs(Some(OsString::from(&missing)), None, None)
+            .expect_err("missing explicit override is a configuration error");
+        assert!(error.to_string().contains("OPENSUI_CLI_PATH"));
+    }
+
     #[cfg(unix)]
     fn unused_loopback_port() -> u16 {
         std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -782,9 +1164,14 @@ mod tests {
 
     #[cfg(unix)]
     fn sleep_process_plan(port: u16, grace: Duration) -> DaemonLaunchPlan {
-        let mut plan =
-            DaemonLaunchPlan::new("/bin/sleep", DaemonBind::loopback(port), false, grace)
-                .expect("test process plan is valid loopback");
+        let mut plan = DaemonLaunchPlan::new(
+            "/bin/sleep",
+            DaemonBind::loopback(port),
+            false,
+            grace,
+            "opensui-test-data",
+        )
+        .expect("test process plan is valid loopback");
         plan.args = vec!["30".to_owned()];
         plan
     }
@@ -811,9 +1198,13 @@ mod tests {
                     Ok((mut stream, _)) => {
                         let mut buffer = [0_u8; 1024];
                         let _ = stream.read(&mut buffer);
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        let body = r#"{"service":"opensui-server","status":"ok"}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
                         );
+                        let _ = stream.write_all(response.as_bytes());
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -833,15 +1224,48 @@ mod tests {
     #[test]
     fn process_supervisor_constructor_refuses_non_loopback_even_with_plan_opt_in() {
         let public_bind = DaemonBind::new("0.0.0.0:4310".parse().expect("socket address parses"));
-        let plan =
-            DaemonLaunchPlan::new("/bin/sleep", public_bind, true, Duration::from_millis(10))
-                .expect("explicit opt-in can construct the pure plan");
+        let plan = DaemonLaunchPlan::new(
+            "/bin/sleep",
+            public_bind,
+            true,
+            Duration::from_millis(10),
+            "opensui-test-data",
+        )
+        .expect("explicit opt-in can construct the pure plan");
         assert!(matches!(
             DaemonProcessSupervisor::new(plan),
             Err(DaemonBindValidationError::NonLoopbackBind(IpAddr::V4(
                 Ipv4Addr::UNSPECIFIED
             )))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_or_adopt_adopts_existing_opensui_daemon_without_owning_it() {
+        let (port, stop_server, server_handle) = spawn_test_health_server();
+        let supervisor =
+            DaemonProcessSupervisor::new(sleep_process_plan(port, Duration::from_millis(100)))
+                .expect("process supervisor accepts loopback plan");
+
+        let outcome = supervisor
+            .launch_or_adopt()
+            .expect("healthy OpenSUI daemon is adopted");
+        assert_eq!(outcome, DaemonAttachOutcome::Adopted);
+        assert!(matches!(
+            supervisor.lifecycle(),
+            DaemonLifecycleState::Adopted {
+                healthy: true,
+                consecutive_failures: 0
+            }
+        ));
+
+        supervisor
+            .shutdown()
+            .expect("adopted daemon is detached without being killed");
+        assert_eq!(supervisor.lifecycle(), DaemonLifecycleState::Stopped);
+        stop_server.store(true, std::sync::atomic::Ordering::SeqCst);
+        server_handle.join().expect("test health server stops");
     }
 
     #[cfg(unix)]
@@ -875,6 +1299,7 @@ mod tests {
             DaemonBind::loopback(port),
             false,
             Duration::from_millis(60),
+            "opensui-test-data",
         )
         .expect("test shell plan is valid loopback");
         plan.args = vec![
@@ -982,6 +1407,7 @@ mod tests {
             DaemonBind::loopback(port),
             false,
             Duration::from_millis(10),
+            "opensui-test-data",
         )
         .expect("missing-binary test plan is valid loopback");
         plan.args = vec![];

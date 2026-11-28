@@ -5,4 +5,4 @@ pub mod stream_batcher;
 
 pub use error::{DbError, DbResult};
 pub use pool::Database;
-pub use stream_batcher::StreamBatcher;
+pub use stream_batcher::{FlushedChunk, StreamBatcher};

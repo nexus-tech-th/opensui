@@ -8,8 +8,9 @@ use config::{
     DESK_PET_WINDOW_LABEL, MAIN_WINDOW_LABEL, PRODUCT_NAME,
 };
 use daemon::{
-    DaemonBind, DaemonLaunchPlan, DaemonLifecycleState, DaemonProcessSupervisor,
-    DEFAULT_SHUTDOWN_GRACE,
+    resolve_opensui_binary_from_environment, DaemonAttachOutcome, DaemonBinaryResolution,
+    DaemonBinarySource, DaemonBind, DaemonLaunchPlan, DaemonLifecycleState,
+    DaemonProcessSupervisor,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,6 +27,9 @@ pub struct DesktopStatus {
     pub product_name: String,
     pub version: String,
     pub daemon_endpoint: String,
+    pub daemon_data_dir: std::path::PathBuf,
+    pub daemon_binary: Option<String>,
+    pub daemon_binary_source: Option<DaemonBinarySource>,
     pub daemon_lifecycle: DaemonLifecycleState,
     pub desk_pet: DeskPetState,
     pub agents_paused: bool,
@@ -36,6 +40,8 @@ pub struct DesktopStatus {
 #[derive(Debug)]
 struct DesktopCore {
     config: DesktopConfig,
+    daemon_binary: Option<String>,
+    daemon_binary_source: Option<DaemonBinarySource>,
     daemon_lifecycle: DaemonLifecycleState,
     agents_paused: bool,
 }
@@ -50,6 +56,8 @@ impl DesktopState {
         Self {
             inner: Mutex::new(DesktopCore {
                 config,
+                daemon_binary: None,
+                daemon_binary_source: None,
                 daemon_lifecycle: DaemonLifecycleState::Stopped,
                 agents_paused: false,
             }),
@@ -108,7 +116,15 @@ impl DesktopState {
     }
 
     pub fn daemon_launch_plan(&self) -> Result<Option<DaemonLaunchPlan>, String> {
-        daemon_launch_plan_for_config(&self.lock().config)
+        let mut core = self.lock();
+        if !core.config.autostart_daemon || !core.config.daemon_endpoint.is_loopback() {
+            return Ok(None);
+        }
+        let resolution = resolve_opensui_binary_from_environment()
+            .map_err(|error| format!("failed to resolve OpenSUI CLI binary: {error}"))?;
+        core.daemon_binary = Some(resolution.binary.clone());
+        core.daemon_binary_source = Some(resolution.source);
+        daemon_launch_plan_for_config(&core.config, &resolution)
     }
 
     pub fn set_daemon_lifecycle(&self, lifecycle: DaemonLifecycleState) {
@@ -125,6 +141,9 @@ impl DesktopState {
             product_name: PRODUCT_NAME.to_owned(),
             version: DESKTOP_VERSION.to_owned(),
             daemon_endpoint: core.config.daemon_endpoint.origin(),
+            daemon_data_dir: core.config.data_dir.clone(),
+            daemon_binary: core.daemon_binary.clone(),
+            daemon_binary_source: core.daemon_binary_source,
             daemon_lifecycle: core.daemon_lifecycle.clone(),
             desk_pet: core.config.desk_pet.clone(),
             agents_paused: core.agents_paused,
@@ -142,6 +161,7 @@ impl Default for DesktopState {
 
 fn daemon_launch_plan_for_config(
     config: &DesktopConfig,
+    binary: &DaemonBinaryResolution,
 ) -> Result<Option<DaemonLaunchPlan>, String> {
     if !config.autostart_daemon || !config.daemon_endpoint.is_loopback() {
         return Ok(None);
@@ -153,10 +173,11 @@ fn daemon_launch_plan_for_config(
             "daemon endpoint does not resolve to a concrete loopback socket".to_owned()
         })?;
     let plan = DaemonLaunchPlan::new(
-        "opensui",
+        binary.binary.clone(),
         DaemonBind::new(socket_addr),
         false,
-        DEFAULT_SHUTDOWN_GRACE,
+        daemon::DEFAULT_SHUTDOWN_GRACE,
+        &config.data_dir,
     )
     .map_err(|error| format!("invalid local daemon launch plan: {error}"))?;
     Ok(Some(plan))
@@ -335,6 +356,10 @@ fn setup_daemon(app: &mut tauri::App) -> tauri::Result<()> {
             return Ok(());
         }
         Err(error) => {
+            app.state::<DesktopState>()
+                .set_daemon_lifecycle(DaemonLifecycleState::Failed {
+                    reason: format!("invalid local daemon launch policy: {error}"),
+                });
             eprintln!("OpenSUI daemon autostart is disabled by invalid launch policy: {error}");
             return Ok(());
         }
@@ -343,13 +368,17 @@ fn setup_daemon(app: &mut tauri::App) -> tauri::Result<()> {
     let supervisor = match DaemonProcessSupervisor::new(plan) {
         Ok(supervisor) => Arc::new(supervisor),
         Err(error) => {
+            app.state::<DesktopState>()
+                .set_daemon_lifecycle(DaemonLifecycleState::Failed {
+                    reason: format!("unsafe local daemon bind: {error}"),
+                });
             eprintln!("OpenSUI daemon autostart refused an unsafe bind: {error}");
             return Ok(());
         }
     };
 
-    match supervisor.launch() {
-        Ok(pid) => {
+    match supervisor.launch_or_adopt() {
+        Ok(outcome) => {
             app.state::<DesktopState>()
                 .set_daemon_lifecycle(supervisor.lifecycle());
             app.manage(Arc::clone(&supervisor));
@@ -363,7 +392,14 @@ fn setup_daemon(app: &mut tauri::App) -> tauri::Result<()> {
                         .set_daemon_lifecycle(lifecycle);
                 },
             );
-            eprintln!("OpenSUI daemon autostart launched local child process pid {pid}");
+            match outcome {
+                DaemonAttachOutcome::Adopted => {
+                    eprintln!("OpenSUI daemon autostart adopted an already healthy local daemon");
+                }
+                DaemonAttachOutcome::Spawned(pid) => {
+                    eprintln!("OpenSUI daemon autostart launched local child process pid {pid}");
+                }
+            }
         }
         Err(error) => {
             app.state::<DesktopState>()
@@ -417,6 +453,13 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    fn test_binary_resolution() -> DaemonBinaryResolution {
+        DaemonBinaryResolution {
+            binary: "opensui".to_owned(),
+            source: DaemonBinarySource::Path,
+        }
+    }
+
     #[test]
     fn desktop_state_starts_hidden_on_safe_loopback_defaults() {
         let state = DesktopState::default();
@@ -462,11 +505,22 @@ mod tests {
             ("OPENSUI_DAEMON_URL", "http://127.0.0.2:4410"),
         ])
         .expect("loopback autostart config is valid");
-        let plan = daemon_launch_plan_for_config(&config)
+        let plan = daemon_launch_plan_for_config(&config, &test_binary_resolution())
             .expect("launch plan is valid")
             .expect("loopback autostart produces a launch plan");
         assert_eq!(plan.binary, "opensui");
-        assert_eq!(plan.args, ["serve", "--bind", "127.0.0.2:4410"]);
+        let data_dir = config.data_dir.to_string_lossy().into_owned();
+        assert_eq!(
+            plan.args,
+            [
+                "--data-dir".to_owned(),
+                data_dir.clone(),
+                "serve".to_owned(),
+                "--bind".to_owned(),
+                "127.0.0.2:4410".to_owned(),
+            ]
+        );
+        assert_eq!(plan.data_dir, config.data_dir);
         assert_eq!(
             plan.health_check_url.as_str(),
             "http://127.0.0.2:4410/health"
@@ -485,14 +539,16 @@ mod tests {
         ])
         .expect("explicit remote config is valid");
         assert_eq!(
-            daemon_launch_plan_for_config(&remote).expect("policy evaluates"),
+            daemon_launch_plan_for_config(&remote, &test_binary_resolution())
+                .expect("policy evaluates"),
             None
         );
 
         remote.autostart_daemon = false;
         remote.daemon_endpoint = config::DaemonEndpoint::default_local();
         assert_eq!(
-            daemon_launch_plan_for_config(&remote).expect("policy evaluates"),
+            daemon_launch_plan_for_config(&remote, &test_binary_resolution())
+                .expect("policy evaluates"),
             None
         );
     }

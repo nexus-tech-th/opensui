@@ -164,6 +164,94 @@ function validateCapabilityContract() {
   }
 }
 
+function pngInfo(iconPath) {
+  const bytes = fs.readFileSync(iconPath);
+  const pngMagic = bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (!pngMagic || bytes.length < 33 || bytes.toString('ascii', 12, 16) !== 'IHDR') {
+    return null;
+  }
+  return {
+    bytes,
+    width: bytes.readUInt32BE(16),
+    height: bytes.readUInt32BE(20),
+    bitDepth: bytes[24],
+    colorType: bytes[25],
+    interlace: bytes[28],
+  };
+}
+
+function validatePngIcon(relativeIcon, expectedSize) {
+  const iconPath = path.join(srcTauri, relativeIcon);
+  if (!fs.existsSync(iconPath)) {
+    fail(`required bundle icon ${relativeIcon} does not exist`);
+    return;
+  }
+  const info = pngInfo(iconPath);
+  if (!info) {
+    fail(`bundle icon ${relativeIcon} is not a valid PNG with an IHDR chunk`);
+    return;
+  }
+  if (info.width !== expectedSize || info.height !== expectedSize) {
+    fail(`bundle icon ${relativeIcon} must be ${expectedSize}x${expectedSize}px (received ${info.width}x${info.height})`);
+  }
+  if (info.bitDepth !== 8 || info.colorType !== 6 || info.interlace !== 0) {
+    fail(`bundle icon ${relativeIcon} must be non-interlaced 8-bit RGBA PNG`);
+  }
+}
+
+function validateIcoIcon(relativeIcon) {
+  const iconPath = path.join(srcTauri, relativeIcon);
+  if (!fs.existsSync(iconPath)) {
+    fail(`required bundle icon ${relativeIcon} does not exist`);
+    return;
+  }
+  const bytes = fs.readFileSync(iconPath);
+  if (bytes.length < 6 || bytes.readUInt16LE(0) !== 0 || bytes.readUInt16LE(2) !== 1) {
+    fail(`bundle icon ${relativeIcon} does not have a valid ICO header`);
+    return;
+  }
+  const count = bytes.readUInt16LE(4);
+  if (count === 0 || bytes.length < 6 + count * 16) {
+    fail(`bundle icon ${relativeIcon} has an invalid ICO directory`);
+    return;
+  }
+  const sizes = new Set();
+  for (let index = 0; index < count; index += 1) {
+    const entry = 6 + index * 16;
+    const width = bytes[entry] === 0 ? 256 : bytes[entry];
+    const height = bytes[entry + 1] === 0 ? 256 : bytes[entry + 1];
+    const payloadLength = bytes.readUInt32LE(entry + 8);
+    const payloadOffset = bytes.readUInt32LE(entry + 12);
+    if (width !== height) {
+      fail(`ICO entry ${index} is not square (${width}x${height})`);
+      continue;
+    }
+    if (payloadOffset + payloadLength > bytes.length || payloadLength < 8) {
+      fail(`ICO entry ${index} points outside the icon payload`);
+      continue;
+    }
+    const payload = bytes.subarray(payloadOffset, payloadOffset + payloadLength);
+    const isPng = payload.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const isBmp = payload.length >= 4 && payload.readUInt32LE(0) === 40;
+    if (!isPng && !isBmp) {
+      fail(`ICO entry ${index} is neither PNG-compressed nor a BMP DIB image`);
+      continue;
+    }
+    if (isPng) {
+      const pngWidth = payload.readUInt32BE(16);
+      const pngHeight = payload.readUInt32BE(20);
+      if (pngWidth !== width || pngHeight !== height) {
+        fail(`ICO entry ${index} directory size ${width}x${height} does not match PNG size ${pngWidth}x${pngHeight}`);
+        continue;
+      }
+    }
+    sizes.add(width);
+  }
+  for (const required of [16, 32, 48, 256]) {
+    if (!sizes.has(required)) fail(`icon.ico is missing required ${required}x${required} image`);
+  }
+}
+
 function validateIcons() {
   if (!config) return;
   const svgPath = path.join(srcTauri, 'icons', 'icon.svg');
@@ -177,27 +265,24 @@ function validateIcons() {
 
   const icons = config.bundle?.icon;
   if (!Array.isArray(icons) || icons.length === 0) {
-    fail('bundle.icon must contain at least one icon path');
+    fail('bundle.icon must contain the generated PNG and ICO icon paths');
     return;
   }
+  const requiredPngs = new Map([
+    ['icons/32x32.png', 32],
+    ['icons/128x128.png', 128],
+    ['icons/128x128@2x.png', 256],
+  ]);
+  for (const [relativeIcon, size] of requiredPngs) {
+    if (!icons.includes(relativeIcon)) fail(`bundle.icon does not include ${relativeIcon}`);
+    validatePngIcon(relativeIcon, size);
+  }
+  if (!icons.includes('icons/icon.ico')) fail('bundle.icon does not include icons/icon.ico');
+  validateIcoIcon('icons/icon.ico');
+
   for (const relativeIcon of icons) {
-    const iconPath = path.join(srcTauri, relativeIcon);
-    if (!fs.existsSync(iconPath)) {
-      fail(`bundle icon ${relativeIcon} does not exist`);
-      continue;
-    }
-    if (relativeIcon.endsWith('.png')) {
-      const bytes = fs.readFileSync(iconPath);
-      const pngMagic = bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-      if (!pngMagic || bytes.length < 33) {
-        fail(`bundle icon ${relativeIcon} is not a valid PNG`);
-        continue;
-      }
-      const width = bytes.readUInt32BE(16);
-      const height = bytes.readUInt32BE(20);
-      if (width !== height || width < 128) {
-        fail(`bundle icon ${relativeIcon} must be square and at least 128px (received ${width}x${height})`);
-      }
+    if (!requiredPngs.has(relativeIcon) && relativeIcon !== 'icons/icon.ico') {
+      fail(`unexpected bundle icon ${relativeIcon}; use only generated 32/128/256 PNG icons and icon.ico`);
     }
   }
 }

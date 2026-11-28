@@ -978,6 +978,67 @@ impl Database {
             attempts: 0,
             run_after: run_at,
             last_error: None,
+            idempotency_key: None,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Enqueue an outbox effect at most once for a stable caller-provided idempotency key.
+    /// If a crash or retry races the original insert, the existing durable effect is returned
+    /// instead of producing a second externally visible side effect.
+    pub async fn enqueue_outbox_idempotent(
+        &self,
+        kind: OutboxKind,
+        payload: serde_json::Value,
+        run_after: Option<DateTime<Utc>>,
+        idempotency_key: &str,
+    ) -> DbResult<OutboxEffect> {
+        if idempotency_key.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "outbox idempotency key must not be empty".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        let run_at = run_after.unwrap_or(now);
+        let id = format!("obx_{}", Uuid::new_v4().simple());
+        let payload_s = serde_json::to_string(&payload)?;
+
+        let result = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO outbox_effects (
+                id, kind, payload_json, status, attempts, run_after, created_at, updated_at, idempotency_key
+            ) VALUES (?, ?, ?, 'PENDING', 0, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(kind.as_str())
+        .bind(&payload_s)
+        .bind(run_at.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .bind(idempotency_key)
+        .execute(self.pool())
+        .await?;
+
+        if result.rows_affected() == 0 {
+            let row = sqlx::query("SELECT * FROM outbox_effects WHERE idempotency_key = ?")
+                .bind(idempotency_key)
+                .fetch_one(self.pool())
+                .await?;
+            return row_to_outbox(row);
+        }
+
+        Ok(OutboxEffect {
+            id,
+            kind,
+            payload,
+            status: "PENDING".to_string(),
+            attempts: 0,
+            run_after: run_at,
+            last_error: None,
+            idempotency_key: Some(idempotency_key.to_string()),
             created_at: now,
             updated_at: now,
         })
@@ -1049,6 +1110,209 @@ impl Database {
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    // =========================== RUNTIME SESSIONS & LOOP SAFETY ===========================
+
+    pub async fn create_browser_session(
+        &self,
+        expires_at: DateTime<Utc>,
+    ) -> DbResult<BrowserSession> {
+        let now = Utc::now();
+        if expires_at <= now {
+            return Err(DbError::InvalidInput(
+                "browser session expiry must be in the future".to_string(),
+            ));
+        }
+        let session = BrowserSession {
+            session_id: format!("bss_{}", Uuid::new_v4().simple()),
+            csrf_token: format!(
+                "csrf_{}{}",
+                Uuid::new_v4().simple(),
+                Uuid::new_v4().simple()
+            ),
+            created_at: now,
+            expires_at,
+            revoked_at: None,
+        };
+
+        sqlx::query(
+            "INSERT INTO browser_sessions (session_id, csrf_token, created_at, expires_at, revoked_at) VALUES (?, ?, ?, ?, NULL)",
+        )
+        .bind(&session.session_id)
+        .bind(&session.csrf_token)
+        .bind(session.created_at.to_rfc3339())
+        .bind(session.expires_at.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+        Ok(session)
+    }
+
+    async fn find_browser_session(&self, session_id: &str) -> DbResult<Option<BrowserSession>> {
+        let row = sqlx::query("SELECT * FROM browser_sessions WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_optional(self.pool())
+            .await?;
+        row.map(row_to_browser_session).transpose()
+    }
+
+    pub async fn validate_browser_session(
+        &self,
+        session_id: &str,
+    ) -> DbResult<Option<BrowserSession>> {
+        let Some(session) = self.find_browser_session(session_id).await? else {
+            return Ok(None);
+        };
+        Ok(session.is_active_at(Utc::now()).then_some(session))
+    }
+
+    pub async fn revoke_browser_session(&self, session_id: &str) -> DbResult<bool> {
+        let result = sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(session_id)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn purge_expired_browser_sessions(&self) -> DbResult<u64> {
+        let result = sqlx::query("DELETE FROM browser_sessions WHERE expires_at <= ?")
+            .bind(Utc::now().to_rfc3339())
+            .execute(self.pool())
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn upsert_notification_webhook(
+        &self,
+        id: &str,
+        kind: &str,
+        label: &str,
+        url_secret_ref: &str,
+        enabled: bool,
+    ) -> DbResult<NotificationWebhook> {
+        for (name, value) in [
+            ("id", id),
+            ("kind", kind),
+            ("label", label),
+            ("url_secret_ref", url_secret_ref),
+        ] {
+            if value.trim().is_empty() {
+                return Err(DbError::InvalidInput(format!(
+                    "notification webhook {name} must not be empty"
+                )));
+            }
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO notification_webhooks (id, kind, label, url_secret_ref, enabled, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                label = excluded.label,
+                url_secret_ref = excluded.url_secret_ref,
+                enabled = excluded.enabled
+            "#,
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(label)
+        .bind(url_secret_ref)
+        .bind(if enabled { 1i64 } else { 0i64 })
+        .bind(Utc::now().to_rfc3339())
+        .execute(self.pool())
+        .await?;
+
+        let row = sqlx::query("SELECT * FROM notification_webhooks WHERE id = ?")
+            .bind(id)
+            .fetch_one(self.pool())
+            .await?;
+        row_to_notification_webhook(row)
+    }
+
+    pub async fn list_enabled_notification_webhooks(&self) -> DbResult<Vec<NotificationWebhook>> {
+        let rows = sqlx::query(
+            "SELECT * FROM notification_webhooks WHERE enabled != 0 ORDER BY label ASC, id ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_notification_webhook).collect()
+    }
+
+    pub async fn delete_notification_webhook(&self, id: &str) -> DbResult<bool> {
+        let result = sqlx::query("DELETE FROM notification_webhooks WHERE id = ?")
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn mint_ics_feed_token(
+        &self,
+        agent_id: &str,
+        label: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> DbResult<IcsFeedToken> {
+        let now = Utc::now();
+        if expires_at.is_some_and(|expires| expires <= now) {
+            return Err(DbError::InvalidInput(
+                "ICS feed token expiry must be in the future".to_string(),
+            ));
+        }
+        let label = label
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let token = IcsFeedToken {
+            token: format!("ics_{}", Uuid::new_v4().simple()),
+            agent_id: agent_id.to_string(),
+            label,
+            expires_at,
+            revoked_at: None,
+            created_at: now,
+        };
+
+        sqlx::query(
+            "INSERT INTO ics_feed_tokens (token, agent_id, label, expires_at, revoked_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)",
+        )
+        .bind(&token.token)
+        .bind(&token.agent_id)
+        .bind(&token.label)
+        .bind(token.expires_at.map(|expires| expires.to_rfc3339()))
+        .bind(token.created_at.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+        Ok(token)
+    }
+
+    async fn find_ics_feed_token(&self, token: &str) -> DbResult<Option<IcsFeedToken>> {
+        let row = sqlx::query("SELECT * FROM ics_feed_tokens WHERE token = ?")
+            .bind(token)
+            .fetch_optional(self.pool())
+            .await?;
+        row.map(row_to_ics_feed_token).transpose()
+    }
+
+    pub async fn validate_ics_feed_token(&self, token: &str) -> DbResult<Option<IcsFeedToken>> {
+        let Some(token) = self.find_ics_feed_token(token).await? else {
+            return Ok(None);
+        };
+        Ok(token.is_active_at(Utc::now()).then_some(token))
+    }
+
+    pub async fn revoke_ics_feed_token(&self, token: &str) -> DbResult<bool> {
+        let result = sqlx::query(
+            "UPDATE ics_feed_tokens SET revoked_at = ? WHERE token = ? AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(token)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1365,6 +1629,38 @@ fn row_to_mailbox(row: sqlx::sqlite::SqliteRow) -> DbResult<MailboxMessage> {
     })
 }
 
+fn row_to_browser_session(row: sqlx::sqlite::SqliteRow) -> DbResult<BrowserSession> {
+    Ok(BrowserSession {
+        session_id: row.try_get("session_id")?,
+        csrf_token: row.try_get("csrf_token")?,
+        created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
+        expires_at: parse_dt(&row.try_get::<String, _>("expires_at")?)?,
+        revoked_at: parse_opt_dt(row.try_get("revoked_at")?)?,
+    })
+}
+
+fn row_to_notification_webhook(row: sqlx::sqlite::SqliteRow) -> DbResult<NotificationWebhook> {
+    Ok(NotificationWebhook {
+        id: row.try_get("id")?,
+        kind: row.try_get("kind")?,
+        label: row.try_get("label")?,
+        url_secret_ref: row.try_get("url_secret_ref")?,
+        enabled: row.try_get::<i64, _>("enabled")? != 0,
+        created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
+    })
+}
+
+fn row_to_ics_feed_token(row: sqlx::sqlite::SqliteRow) -> DbResult<IcsFeedToken> {
+    Ok(IcsFeedToken {
+        token: row.try_get("token")?,
+        agent_id: row.try_get("agent_id")?,
+        label: row.try_get("label")?,
+        expires_at: parse_opt_dt(row.try_get("expires_at")?)?,
+        revoked_at: parse_opt_dt(row.try_get("revoked_at")?)?,
+        created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
+    })
+}
+
 fn row_to_outbox(row: sqlx::sqlite::SqliteRow) -> DbResult<OutboxEffect> {
     let payload_s: String = row.try_get("payload_json")?;
     Ok(OutboxEffect {
@@ -1375,6 +1671,7 @@ fn row_to_outbox(row: sqlx::sqlite::SqliteRow) -> DbResult<OutboxEffect> {
         attempts: row.try_get::<i64, _>("attempts")? as u32,
         run_after: parse_dt(&row.try_get::<String, _>("run_after")?)?,
         last_error: row.try_get("last_error")?,
+        idempotency_key: row.try_get("idempotency_key")?,
         created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
         updated_at: parse_dt(&row.try_get::<String, _>("updated_at")?)?,
     })
@@ -1420,6 +1717,28 @@ fn row_to_audit(row: sqlx::sqlite::SqliteRow) -> DbResult<AuditEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn create_test_agent(db: &Database) -> Agent {
+        db.create_agent(CreateAgentRequest {
+            name: "Mizu Test".into(),
+            role_title: "Test Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: "/tmp/mizu-test".into(),
+            standing_instructions: "Be careful".into(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_model: "mock-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: DelegationPolicy::default(),
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 16_000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .expect("test agent is created")
+    }
 
     #[tokio::test]
     async fn sqlite_core_repos_and_mailbox_coalescing_work() {
@@ -1494,5 +1813,221 @@ mod tests {
         let popped = db.pop_next_mailbox(&thread.id).await.unwrap().unwrap();
         assert_eq!(popped.payload_text, "sync tick 2");
         assert!(db.pop_next_mailbox(&thread.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_sessions_validate_revoke_and_purge_without_daemon_token_cookies() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let expires = Utc::now() + chrono::Duration::hours(2);
+        let session = db.create_browser_session(expires).await.unwrap();
+        assert!(session.session_id.starts_with("bss_"));
+        assert!(session.csrf_token.starts_with("csrf_"));
+        assert!(session.csrf_token.len() > 40);
+
+        let validated = db
+            .validate_browser_session(&session.session_id)
+            .await
+            .unwrap()
+            .expect("fresh session is active");
+        assert_eq!(validated.csrf_token, session.csrf_token);
+
+        assert!(db
+            .revoke_browser_session(&session.session_id)
+            .await
+            .unwrap());
+        assert!(!db
+            .revoke_browser_session(&session.session_id)
+            .await
+            .unwrap());
+        assert!(db
+            .validate_browser_session(&session.session_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let expired_at = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO browser_sessions (session_id, csrf_token, created_at, expires_at) VALUES ('bss-expired-test', 'csrf-expired', ?, ?)",
+        )
+        .bind(&expired_at)
+        .bind(&expired_at)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(db.purge_expired_browser_sessions().await.unwrap(), 1);
+        assert!(db
+            .validate_browser_session("bss-expired-test")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn notification_webhook_upsert_list_and_delete_use_secret_references() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let first = db
+            .upsert_notification_webhook(
+                "webhook-main",
+                "slack",
+                "Operations",
+                "vault://notification/slack-operations",
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(first.enabled);
+        assert!(!first.url_secret_ref.starts_with("https://"));
+
+        let updated = db
+            .upsert_notification_webhook(
+                "webhook-main",
+                "discord",
+                "Operations",
+                "vault://notification/discord-operations",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.kind, "discord");
+        assert_eq!(updated.created_at, first.created_at);
+        assert!(db
+            .list_enabled_notification_webhooks()
+            .await
+            .unwrap()
+            .is_empty());
+
+        db.upsert_notification_webhook(
+            "webhook-main",
+            "discord",
+            "Operations",
+            "vault://notification/discord-operations",
+            true,
+        )
+        .await
+        .unwrap();
+        let enabled = db.list_enabled_notification_webhooks().await.unwrap();
+        assert_eq!(enabled.len(), 1);
+        assert!(db
+            .delete_notification_webhook("webhook-main")
+            .await
+            .unwrap());
+        assert!(!db
+            .delete_notification_webhook("webhook-main")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn ics_feed_tokens_mint_validate_expire_and_revoke() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        let token = db.mint_ics_feed_token(&agent.id, None, None).await.unwrap();
+        assert!(token.token.starts_with("ics_"));
+        assert_eq!(token.label, "default");
+        assert_eq!(
+            db.validate_ics_feed_token(&token.token)
+                .await
+                .unwrap()
+                .map(|row| row.agent_id),
+            Some(agent.id.clone())
+        );
+
+        assert!(db.revoke_ics_feed_token(&token.token).await.unwrap());
+        assert!(db
+            .validate_ics_feed_token(&token.token)
+            .await
+            .unwrap()
+            .is_none());
+
+        let expiring = db
+            .mint_ics_feed_token(
+                &agent.id,
+                Some("mobile"),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE ics_feed_tokens SET expires_at = ? WHERE token = ?")
+            .bind((Utc::now() - chrono::Duration::minutes(1)).to_rfc3339())
+            .bind(&expiring.token)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .validate_ics_feed_token(&expiring.token)
+            .await
+            .unwrap()
+            .is_none());
+
+        assert!(matches!(
+            db.mint_ics_feed_token(
+                &agent.id,
+                None,
+                Some(Utc::now() - chrono::Duration::minutes(1)),
+            )
+            .await,
+            Err(DbError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn idempotent_outbox_insert_returns_existing_effect_without_duplication() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let first = db
+            .enqueue_outbox_idempotent(
+                OutboxKind::SendNotify,
+                serde_json::json!({"attempt": 1}),
+                None,
+                "mission:mission-1:notify",
+            )
+            .await
+            .unwrap();
+        let replay = db
+            .enqueue_outbox_idempotent(
+                OutboxKind::SendNotify,
+                serde_json::json!({"attempt": 2}),
+                None,
+                "mission:mission-1:notify",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(replay.id, first.id);
+        assert_eq!(replay.payload, serde_json::json!({"attempt": 1}));
+        assert_eq!(
+            replay.idempotency_key.as_deref(),
+            Some("mission:mission-1:notify")
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbox_effects WHERE idempotency_key = 'mission:mission-1:notify'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+
+        db.enqueue_outbox(OutboxKind::SendNotify, serde_json::json!({}), None)
+            .await
+            .unwrap();
+        db.enqueue_outbox(OutboxKind::SendNotify, serde_json::json!({}), None)
+            .await
+            .unwrap();
+        let null_key_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM outbox_effects WHERE idempotency_key IS NULL")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(null_key_count, 2);
+
+        assert!(matches!(
+            db.enqueue_outbox_idempotent(
+                OutboxKind::SendNotify,
+                serde_json::json!({}),
+                None,
+                "  ",
+            )
+            .await,
+            Err(DbError::InvalidInput(_))
+        ));
     }
 }
