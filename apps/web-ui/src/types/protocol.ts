@@ -194,6 +194,12 @@ export interface Thread {
   last_background_wakeup_at: string | null;
   rate_limit_reset_at: string | null;
   settled_at: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+  unread?: boolean;
+  snoozed_until?: string | null;
+  interaction_mode?: 'default' | 'plan';
+  forked_from_thread_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1150,4 +1156,155 @@ export interface OAuthTunnelCallbackRequest {
   code?: string;
   error?: string;
   [key: string]: unknown;
+}
+
+export type ThreadOrganizeAction =
+  | 'pin'
+  | 'unpin'
+  | 'snooze'
+  | 'unsnooze'
+  | 'settle'
+  | 'unsettle'
+  | 'archive'
+  | 'unarchive'
+  | 'mark_unread'
+  | 'mark_read';
+
+export type InteractionMode = 'default' | 'plan';
+
+export interface ThreadOrganizeRequest {
+  action: ThreadOrganizeAction;
+  snoozed_until?: string | null;
+  interaction_mode?: InteractionMode;
+}
+
+export interface ThreadForkRequest {
+  title?: string;
+  agent_id?: string;
+  source_point?: string;
+}
+
+export interface ThreadSearchHitDto {
+  thread: Thread;
+  snippet?: string | null;
+  matched_in: string;
+}
+
+export interface QueuedMailboxMessageDto {
+  id: string;
+  thread_id: string;
+  coalesce_key?: string | null;
+  mode: string;
+  fresh_context: boolean;
+  created_by: string;
+  payload_text: string;
+  metadata?: unknown;
+  status: string;
+  queue_position: number;
+  created_at: string;
+  dispatched_at?: string | null;
+}
+
+export type SecretRequestStatus = 'PENDING' | 'FULFILLED' | 'CANCELLED' | 'EXPIRED';
+
+export interface SecretRequestDto {
+  id: string;
+  thread_id: string;
+  agent_id: string;
+  label: string;
+  reason: string;
+  status: SecretRequestStatus;
+  secret_ref?: string | null;
+  attention_item_id?: string | null;
+  created_at: string;
+  resolved_at?: string | null;
+  expires_at?: string | null;
+}
+
+export interface CreateSecretRequestInput {
+  thread_id: string;
+  label: string;
+  reason?: string;
+  agent_id?: string;
+  expires_in_seconds?: number;
+}
+
+export interface ChannelDto {
+  id: string;
+  name: string;
+  description: string;
+  lead_agent_id: string;
+  workspace_path?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChannelMemberDto {
+  channel_id: string;
+  agent_id: string;
+  role: string;
+  joined_at: string;
+}
+
+export interface ChannelSummaryDto {
+  channel: ChannelDto;
+  members: ChannelMemberDto[];
+}
+
+export interface CreateChannelRequest {
+  name: string;
+  description?: string;
+  lead_agent_id: string;
+  member_agent_ids?: string[];
+  workspace_path?: string;
+}
+
+export interface TeammateMessageDto {
+  id: string;
+  channel_id?: string | null;
+  from_agent_id?: string | null;
+  to_agent_id?: string | null;
+  thread_id?: string | null;
+  body: string;
+  reply_to_id?: string | null;
+  reply_required: boolean;
+  causation_id?: string | null;
+  hop_count: number;
+  status: 'PENDING' | 'QUEUED' | 'REJECTED' | 'CANCELLED';
+  created_at: string;
+}
+
+export interface PostChannelMessageRequest {
+  body: string;
+  from_agent_id?: string;
+  reply_to_id?: string;
+  reply_required?: boolean;
+  causation_id?: string;
+}
+
+export interface MemoryNoteDto {
+  id: string;
+  title: string;
+  content: string;
+  category: string;
+  pinned: boolean;
+  essential: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateMemoryNoteRequest {
+  title: string;
+  content: string;
+  category?: string;
+  pinned?: boolean;
+  essential?: boolean;
+}
+
+export interface PatchMemoryNoteRequest {
+  title?: string;
+  content?: string;
+  category?: string;
+  pinned?: boolean;
+  essential?: boolean;
 }

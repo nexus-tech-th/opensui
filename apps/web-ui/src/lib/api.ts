@@ -9,6 +9,7 @@ import type {
   AuthLogoutDto,
   AuthSessionDto,
   AuthSessionStatusDto,
+  ChannelSummaryDto,
   CleanupWorktreeRequest,
   ConnectDeviceDto,
   ConnectPairCompleteRequest,
@@ -19,11 +20,14 @@ import type {
   ContextPackRequest,
   ContextPackResultDto,
   CreateAgentRequest,
+  CreateChannelRequest,
   CreateIcsTokenRequest,
+  CreateMemoryNoteRequest,
   CreateMissionRequest,
   CreateNotificationWebhookRequest,
   CreatePlaybookRequest,
   CreateSecretRequest,
+  CreateSecretRequestInput,
   CreateSecretResponse,
   DelegateTaskRequest,
   DelegatedTask,
@@ -39,6 +43,7 @@ import type {
   KnowledgeDirectiveDto,
   KnowledgeScanRequest,
   KnowledgeScanResultDto,
+  MemoryNoteDto,
   MessageMode,
   MissionDagDto,
   MissionSummaryDto,
@@ -46,10 +51,13 @@ import type {
   NotificationWebhookDto,
   OAuthTunnelCallbackRequest,
   OAuthTunnelStartRequest,
+  PatchMemoryNoteRequest,
   PauseAllAgentsResponse,
   PlaybookRunResponseDto,
   PlaybookSummaryDto,
+  PostChannelMessageRequest,
   ProviderCapability,
+  QueuedMailboxMessageDto,
   QuotaCostsResponse,
   QuotaLimitsResponse,
   QuotaProbeResponseDto,
@@ -61,9 +69,14 @@ import type {
   RouterRouteRequest,
   RunPlaybookRequest,
   SandboxCapabilitiesDto,
+  SecretRequestDto,
   TakeoverResponseDto,
+  TeammateMessageDto,
   Thread,
+  ThreadForkRequest,
   ThreadMessage,
+  ThreadOrganizeRequest,
+  ThreadSearchHitDto,
   TrackForgePrRequest,
   TurnCheckpoint,
   UpdateAgentRequest,
@@ -496,7 +509,8 @@ export const api = {
   listThreads: () => request<Thread[]>('/api/threads'),
   createThread: (body: { agent_id: string; title: string; repo_path: string | null; parent_thread_id?: string }) =>
     post<Thread>('/api/threads', body),
-  forkThread: (threadId: string, body: { title?: string }) => post<Thread>(`/api/threads/${encodeId(threadId)}/fork`, body),
+  forkThread: (threadId: string, body: ThreadForkRequest = {}) =>
+    post<Thread>(`/api/threads/${encodeId(threadId)}/fork`, body),
   listMessages: (threadId: string) => request<ThreadMessage[]>(`/api/threads/${encodeId(threadId)}/messages`),
   /** Replies with the agent's message, or with a queue receipt (see `isQueuedReply`). */
   sendMessage: async (threadId: string, content: string, mode: MessageMode): Promise<ThreadMessage | { queued: true; mailbox_id?: string }> => {
@@ -638,6 +652,66 @@ export const api = {
   listConnectDevices: () => request<ConnectDeviceDto[]>('/api/connect/devices'),
   revokeConnectDevice: (deviceId: string) =>
     post<ConnectRevokeDeviceResponse>(`/api/connect/devices/${encodeId(deviceId)}/revoke`),
+
+  // Wave 4E W2 control-plane routes: queue control, organize/fork/search, secret requests, channels, memory.
+  listQueue: async (threadId: string): Promise<QueuedMailboxMessageDto[]> =>
+    unwrapArray<QueuedMailboxMessageDto>(await request<unknown>(`/api/threads/${encodeId(threadId)}/queue`), ['queue']),
+  editQueueMessage: (threadId: string, msgId: string, content: string) =>
+    patch<QueuedMailboxMessageDto>(`/api/threads/${encodeId(threadId)}/queue/${encodeId(msgId)}`, { content }),
+  cancelQueueMessage: (threadId: string, msgId: string) =>
+    del<QueuedMailboxMessageDto>(`/api/threads/${encodeId(threadId)}/queue/${encodeId(msgId)}`),
+  reorderQueueMessage: async (threadId: string, msgId: string, beforeMsgId?: string | null): Promise<QueuedMailboxMessageDto[]> =>
+    unwrapArray<QueuedMailboxMessageDto>(
+      await post<unknown>(`/api/threads/${encodeId(threadId)}/queue/reorder`, {
+        msg_id: msgId,
+        before_msg_id: beforeMsgId ?? null,
+      }),
+      ['queue'],
+    ),
+  promoteQueueMessage: (threadId: string, msgId: string) =>
+    post<{ mailbox: QueuedMailboxMessageDto; steering_message: unknown }>(
+      `/api/threads/${encodeId(threadId)}/queue/${encodeId(msgId)}/promote`,
+    ),
+
+  organizeThread: (threadId: string, body: ThreadOrganizeRequest) =>
+    patch<Thread>(`/api/threads/${encodeId(threadId)}/organize`, body),
+  searchThreads: async (q: string, limit = 20): Promise<ThreadSearchHitDto[]> =>
+    unwrapArray<ThreadSearchHitDto>(await request<unknown>(`/api/threads/search${query({ q, limit: String(limit) })}`), ['results']),
+
+  listSecretRequests: async (threadId?: string): Promise<SecretRequestDto[]> =>
+    unwrapArray<SecretRequestDto>(await request<unknown>(`/api/secrets/requests${query({ thread_id: threadId ?? null })}`), ['requests']),
+  createSecretRequest: (body: CreateSecretRequestInput) =>
+    post<SecretRequestDto>('/api/secrets/requests', body),
+  fulfillSecretRequest: async (requestId: string, value: string): Promise<SecretRequestDto> => {
+    try {
+      return await post<SecretRequestDto>(`/api/secrets/requests/${encodeId(requestId)}/fulfill`, { value });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Secret fulfillment failed';
+      const status = error instanceof ApiError ? error.status : 0;
+      throw new ApiError(scrubSecret(message, value), status);
+    }
+  },
+  cancelSecretRequest: (requestId: string) =>
+    post<SecretRequestDto>(`/api/secrets/requests/${encodeId(requestId)}/cancel`),
+
+  listChannels: async (): Promise<ChannelSummaryDto[]> =>
+    unwrapArray<ChannelSummaryDto>(await request<unknown>('/api/channels'), ['channels']),
+  createChannel: (body: CreateChannelRequest) => post<ChannelSummaryDto>('/api/channels', body),
+  listChannelMessages: async (channelId: string): Promise<TeammateMessageDto[]> =>
+    unwrapArray<TeammateMessageDto>(await request<unknown>(`/api/channels/${encodeId(channelId)}/messages`), ['messages']),
+  postChannelMessage: (channelId: string, body: PostChannelMessageRequest) =>
+    post<TeammateMessageDto>(`/api/channels/${encodeId(channelId)}/messages`, body),
+  listAgentMailbox: async (agentId: string): Promise<TeammateMessageDto[]> =>
+    unwrapArray<TeammateMessageDto>(await request<unknown>(`/api/agents/${encodeId(agentId)}/mailbox`), ['messages']),
+  postAgentMailbox: (agentId: string, body: PostChannelMessageRequest) =>
+    post<TeammateMessageDto>(`/api/agents/${encodeId(agentId)}/mailbox`, body),
+
+  listMemoryNotes: async (q?: string, category?: string): Promise<MemoryNoteDto[]> =>
+    unwrapArray<MemoryNoteDto>(await request<unknown>(`/api/memory${query({ q: q ?? null, category: category ?? null })}`), ['notes']),
+  createMemoryNote: (body: CreateMemoryNoteRequest) => post<MemoryNoteDto>('/api/memory', body),
+  patchMemoryNote: (memoryId: string, body: PatchMemoryNoteRequest) =>
+    patch<MemoryNoteDto>(`/api/memory/${encodeId(memoryId)}`, body),
+  deleteMemoryNote: (memoryId: string) => del<{ deleted: boolean }>(`/api/memory/${encodeId(memoryId)}`),
 };
 
 export function resetApiAuthForTests(): void {
