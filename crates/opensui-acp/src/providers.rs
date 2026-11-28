@@ -315,12 +315,22 @@ where
             return;
         }
         let mut lines = Vec::new();
+        let mut truncated = false;
         {
             let mut guard = buffer.lock().expect("jsonl delta buffer");
             guard.push_str(&String::from_utf8_lossy(bytes));
             while let Some(ix) = guard.find('\n') {
                 lines.push(guard[..ix].trim().to_string());
                 guard.drain(..=ix);
+            }
+            if guard.len() > 1024 * 1024 {
+                guard.clear();
+                truncated = true;
+            }
+        }
+        if truncated {
+            if let Some(callback) = &on_delta {
+                callback("[provider output line exceeded 1 MiB and was truncated]".into());
             }
         }
         if let Some(callback) = &on_delta {
@@ -539,6 +549,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             args.extend([
                 "--mcp-config".into(),
                 file.path.to_string_lossy().to_string(),
+                "--strict-mcp-config".into(),
             ]);
             Some(file)
         } else {
@@ -693,6 +704,7 @@ impl ProviderAdapter for CodexCliAdapter {
         if resume_session.is_some() {
             args.push("resume".into());
         }
+        args.extend(["--ignore-user-config".into(), "--ignore-rules".into()]);
         args.extend([
             "--json".into(),
             "--skip-git-repo-check".into(),
