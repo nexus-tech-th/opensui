@@ -1,8 +1,9 @@
 use opensui_db::Database;
 use opensui_knowledge::{
-    ConsumerRole, DirectiveRetriever, LearningCandidateInput, LearningCandidateKind,
-    LearningEventInput, LearningEventKind, LearningPipeline, MemoryDrive, RetrievalContext,
-    RiskLevel, ScopeLevel, SkillScanner,
+    CognitionTurnInjector, CognitionTurnInput, ConsumerRole, DirectiveRetriever,
+    DreamingConsolidator, LearningCandidateInput, LearningCandidateKind, LearningEventInput,
+    LearningEventKind, LearningPipeline, MemoryDrive, RetrievalContext, RiskLevel, ScopeLevel,
+    SkillScanner,
 };
 use opensui_vault::RedactionRegistry;
 use std::fs;
@@ -231,4 +232,175 @@ async fn memory_drive_learning_pipeline_and_sqlite_sync_reject_or_redact_secrets
         .await
         .expect_err("token-shaped candidate must be rejected");
     assert!(!secret_err.to_string().contains("sk-1234567890abcdefgh"));
+}
+
+
+#[test]
+fn memory_writes_and_dreaming_consolidation_create_secret_free_git_commits() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let drive = MemoryDrive::new(temp.path());
+    drive.initialize().expect("init");
+    let registry = RedactionRegistry::new();
+    registry.register_secret("commit-canary-secret");
+
+    let write = drive
+        .add_entry_result(
+            "repos/example",
+            "Use bounded SQLite batches for streamed output.",
+            "thr_memory_git",
+            &registry,
+        )
+        .expect("write with commit");
+    let first_sha = write.commit_sha.expect("first write commit");
+    assert_eq!(first_sha.len(), 40);
+    assert!(first_sha.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let duplicate = drive
+        .add_entry_result(
+            "repos/example",
+            "Use bounded SQLite batches for streamed output.",
+            "thr_memory_git",
+            &registry,
+        )
+        .expect("duplicate write");
+    assert_eq!(duplicate.commit_sha, None, "idempotent duplicate must not commit");
+
+    let log = std::process::Command::new("git")
+        .arg("-C")
+        .arg(temp.path())
+        .args(["log", "-1", "--format=%an|%ae|%cn|%ce|%s"])
+        .output()
+        .expect("git log");
+    assert!(log.status.success());
+    let log = String::from_utf8(log.stdout).unwrap();
+    assert!(log.starts_with("OpenSUI Cognition Bot|opensui-cognition@localhost|OpenSUI Cognition Bot|opensui-cognition@localhost|"));
+    assert!(log.contains("memory: update cognition entries"));
+    assert!(!log.contains("commit-canary-secret"));
+    assert!(!log.contains("thr_memory_git"));
+    assert!(!log.contains("bounded SQLite batches"));
+
+    let rejected = drive.add_entry_result(
+        "repos/example",
+        "token is commit-canary-secret",
+        "thr_bad",
+        &registry,
+    );
+    assert!(rejected.is_err());
+    assert!(drive.git_status_short().unwrap().trim().is_empty());
+
+    fs::create_dir_all(temp.path().join("memory/repos")).unwrap();
+    fs::write(
+        temp.path().join("memory/repos/example.md"),
+        "# Example\n\n- Use bounded SQLite batches for streamed output. [source: a; added: 2026-11-28]\n- Use bounded SQLite batches for streamed output. [source: b; added: 2026-11-28]\n",
+    )
+    .unwrap();
+    let report = DreamingConsolidator::default()
+        .consolidate_drive(&drive, &registry)
+        .expect("dreaming consolidation");
+    assert_eq!(report.removed_duplicate_count, 1);
+    assert!(report.git_commit_sha.is_some());
+    let message = std::process::Command::new("git")
+        .arg("-C")
+        .arg(temp.path())
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .expect("git log message");
+    let message = String::from_utf8(message.stdout).unwrap();
+    assert!(message.contains("memory: consolidate cognition entries"));
+    assert!(!message.contains("commit-canary-secret"));
+}
+
+#[tokio::test]
+async fn cognition_turn_bundle_combines_sources_and_enforces_hard_budget() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("repo");
+    let skill_dir = root.join(".agents/skills/sqlite-streams");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        skill(
+            "sqlite-streams",
+            "Batch streamed SQLite writes. Never commit per token delta. Preserve WAL discipline. Batch streamed SQLite writes with transaction boundaries. Never commit per token delta. Preserve WAL discipline under crash recovery. Batch streamed SQLite writes and checkpoint only at durable boundaries. Never commit per token delta.",
+            r#"  scope:
+    level: repository
+    repos: ["example/repo"]
+  sensitivity: PUBLIC
+  retrieval:
+    max_tokens: 260
+"#,
+        ),
+    )
+    .unwrap();
+    let scan = SkillScanner::new().scan(&root).expect("scan");
+
+    let db = Database::connect_in_memory().await.expect("db");
+    let repository = opensui_knowledge::KnowledgeRepository::new(db.clone());
+    repository
+        .sync_scan_report(&scan, "example/repo", Some("example/repo"))
+        .await
+        .expect("sync");
+    repository
+        .insert_learning_event(
+            "USER_CORRECTION",
+            None,
+            Some("mission_turn"),
+            Some("item_turn"),
+            r#"{"correction":"Never rerun the full repository scan when the cached index is fresh."}"#,
+            r#"["crates/opensui-index/src/indexer.rs"]"#,
+        )
+        .await
+        .expect("failure event");
+
+    let drive_root = temp.path().join("memory-drive");
+    let drive = MemoryDrive::new(drive_root);
+    drive.initialize().unwrap();
+    drive
+        .add_entry(
+            "repos/example",
+            "SQLite WAL batching reduces write amplification for streamed output.",
+            "thr_memory",
+            &RedactionRegistry::new(),
+        )
+        .unwrap();
+
+    let registry = RedactionRegistry::new();
+    let injector = CognitionTurnInjector::new(
+        repository.clone(),
+        Some(drive),
+        registry,
+    );
+    let mut retrieval = RetrievalContext::for_repo("example/repo", ConsumerRole::Worker);
+    retrieval.query = "SQLite WAL streamed output batching".to_string();
+    let mut input = CognitionTurnInput::new(retrieval.clone());
+    input.constraints = vec!["Do not expose secrets in prompts.".to_string()];
+    input.mission_id = Some("mission_turn".to_string());
+    input.mission_item_id = Some("item_turn".to_string());
+    input.token_budget = Some(700);
+
+    let bundle = injector.build(input).await.expect("build bundle");
+    assert!(bundle.total_tokens <= 700);
+    assert!(bundle.total_tokens <= ConsumerRole::Worker.token_budget());
+    assert!(bundle.rendered_markdown.contains("Do not expose secrets"));
+    assert!(bundle.directives.iter().any(|d| d.name == "sqlite-streams"));
+    assert!(bundle.failure_learnings.iter().any(|f| f.summary.contains("cached index")));
+    assert!(bundle.memory_entries.iter().any(|m| m.body.contains("write amplification")));
+    assert!(bundle.rendered_markdown.contains("## 2. Scoped SKILL.md directives"));
+    let usage_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM directive_usage")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(usage_count, 1);
+
+    let mut tight_input = CognitionTurnInput::new(retrieval);
+    tight_input.constraints = vec!["Keep all output inside the approved repository boundary.".to_string()];
+    tight_input.mission_id = Some("mission_turn".to_string());
+    tight_input.token_budget = Some(220);
+    tight_input.record_usage = false;
+    let tight = injector.build(tight_input).await.expect("tight bundle");
+    assert!(tight.total_tokens <= 220, "rendered bundle exceeded hard budget: {}", tight.total_tokens);
+    assert!(tight.rendered_markdown.contains("approved repository boundary"));
+    assert!(tight.memory_entries.is_empty());
+    assert!(tight.failure_learnings.is_empty());
+    assert!(!tight.directives.is_empty());
+    assert!(!tight.truncated_directive_ids.is_empty() || tight.directives.iter().map(|d| d.token_count).sum::<usize>() <= 100);
 }

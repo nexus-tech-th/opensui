@@ -1,8 +1,9 @@
 use opensui_db::Database;
 use opensui_index::{
     ContextCitation, ContextPackBuilder, ContextPackInput, ContextRole, IndexRepository,
-    RepoIndexer, VerifiedRecipe, WikiPageInput, WikiSourceInput,
+    RepoIndexer, VerifiedRecipe, WikiGenerator, WikiPageInput, WikiSourceInput,
 };
+use opensui_vault::RedactionRegistry;
 use std::fs;
 
 fn write_fixture_repo(root: &std::path::Path) {
@@ -236,4 +237,184 @@ async fn context_packs_persist_immutably_with_hash_and_sources() {
     assert!(stored
         .rendered_md
         .contains("CONSTRAINT: Do not edit generated files."));
+}
+
+#[tokio::test]
+async fn nested_gitignore_is_respected_and_chunks_are_redacted_before_sqlite() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    fs::create_dir_all(root.join("src/ignored/nested")).unwrap();
+    fs::write(root.join(".gitignore"), "root-ignored.rs\n").unwrap();
+    fs::write(root.join("src/.gitignore"), "ignored/\n").unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\nname = \"fixture\"\n").unwrap();
+    fs::write(root.join("root-ignored.rs"), "pub fn ignored_root() {}\n").unwrap();
+    fs::write(root.join("src/ignored/nested/ignored.rs"), "pub fn ignored() {}\n").unwrap();
+    fs::write(
+        root.join("src/kept.rs"),
+        "pub fn kept() -> u32 {\n    let _token = \"canary-secret-value\";\n    1\n}\n",
+    )
+    .unwrap();
+
+    let redaction = RedactionRegistry::new();
+    redaction.register_secret("canary-secret-value");
+    let db = Database::connect_in_memory().await.expect("db");
+    let repository = IndexRepository::new(db.clone());
+    let report = RepoIndexer::new()
+        .index_repo_redacted(&repository, root, Some("example/repo"), &redaction)
+        .await
+        .expect("redacted index");
+
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM repo_files WHERE repo_index_id = ? ORDER BY path",
+    )
+    .bind(&report.repo_index_id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert!(paths.contains(&"src/kept.rs".to_string()));
+    assert!(!paths.iter().any(|path| path == "root-ignored.rs"));
+    assert!(!paths
+        .iter()
+        .any(|path| path.starts_with("src/ignored/")));
+
+    let chunk_text = sqlx::query_scalar::<_, String>("SELECT text FROM repo_chunks WHERE repo_index_id = ?")
+        .bind(&report.repo_index_id)
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+        .join("\n");
+    assert!(!chunk_text.contains("canary-secret-value"));
+    assert!(chunk_text.contains("[REDACTED_SECRET]"));
+    let fts_text = sqlx::query_scalar::<_, String>("SELECT text FROM repo_chunks_fts")
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+        .join("\n");
+    assert!(!fts_text.contains("canary-secret-value"));
+    assert!(fts_text.contains("[REDACTED_SECRET]"));
+}
+
+#[tokio::test]
+async fn fresh_index_is_reused_from_sqlite_without_redundant_rescan() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    write_fixture_repo(root);
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["config", "user.name", "OpenSUI Test"],
+        vec!["config", "user.email", "opensui-test@localhost"],
+        vec!["add", "-A"],
+        vec!["commit", "--quiet", "-m", "fixture"],
+    ] {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("git fixture command");
+        assert!(output.status.success(), "git fixture failed: {:?}", output);
+    }
+    let redaction = RedactionRegistry::new();
+    let db = Database::connect_in_memory().await.expect("db");
+    let repository = IndexRepository::new(db.clone());
+    let indexer = RepoIndexer::new();
+
+    let first = indexer
+        .ensure_repository_index_redacted(&repository, root, Some("example/repo"), &redaction)
+        .await
+        .expect("first index");
+    assert!(!first.report.cache_hit);
+    assert_eq!(first.report.indexing_version, 1);
+
+    let second = indexer
+        .ensure_repository_index_redacted(&repository, root, Some("example/repo"), &redaction)
+        .await
+        .expect("second index");
+    assert!(second.report.cache_hit);
+    assert_eq!(second.report.head_sha, first.report.head_sha);
+    assert!(!second.report.head_sha.is_empty(), "real git HEAD must participate in freshness");
+    assert_eq!(second.report.repo_index_id, first.report.repo_index_id);
+    assert_eq!(second.report.indexing_version, first.report.indexing_version);
+    assert_eq!(second.snapshot.symbols.len(), first.snapshot.symbols.len());
+    assert!(second.snapshot.chunks.iter().any(|chunk| chunk.text.contains("alpha")));
+
+    let stored_version: i64 =
+        sqlx::query_scalar("SELECT indexing_version FROM repo_indexes WHERE id = ?")
+            .bind(&first.report.repo_index_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored_version, first.report.indexing_version);
+
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    fs::write(root.join("src/a.rs"), "pub fn alpha() -> u32 {\n    12345\n}\n").unwrap();
+    let third = indexer
+        .ensure_repository_index_redacted(&repository, root, Some("example/repo"), &redaction)
+        .await
+        .expect("changed index");
+    assert!(!third.report.cache_hit);
+    assert!(third.report.indexing_version > first.report.indexing_version);
+}
+
+#[tokio::test]
+async fn wiki_generator_persists_cited_mermaid_pages_and_reloads_them() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    write_fixture_repo(root);
+    let redaction = RedactionRegistry::new();
+    let db = Database::connect_in_memory().await.expect("db");
+    let repository = IndexRepository::new(db.clone());
+    let indexed = RepoIndexer::new()
+        .ensure_repository_index_redacted(&repository, root, Some("example/repo"), &redaction)
+        .await
+        .expect("index");
+
+    let generated = WikiGenerator::new()
+        .generate_and_persist(
+            &repository,
+            &indexed.report.repo_index_id,
+            root,
+            &indexed.snapshot,
+            &redaction,
+        )
+        .await
+        .expect("generate wiki");
+    assert!(generated.page_count >= 2);
+
+    let listed = repository
+        .list_wiki_pages(&indexed.report.repo_index_id)
+        .await
+        .expect("list wiki");
+    assert!(listed.iter().any(|page| page.page_key == "architecture-overview"));
+    assert!(listed.iter().any(|page| page.page_key == "module-src"));
+    assert!(listed.iter().all(|page| !page.stale));
+
+    let overview = repository
+        .get_wiki_page(&indexed.report.repo_index_id, "architecture-overview")
+        .await
+        .expect("overview page");
+    assert!(overview.body_md.contains("# Architecture Overview"));
+    assert!(overview.body_md.contains("```mermaid"));
+    assert!(overview.body_md.contains("src/a.rs:1"));
+    assert!(overview.body_md.contains("`alpha`"));
+    assert!(overview.body_md.contains("cargo test"));
+    assert!(overview
+        .diagram_mermaid
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("flowchart TD"));
+    assert!(overview.sources.iter().any(|source| {
+        source.file_path == "src/a.rs" && source.start_line == 1 && source.symbol_id.is_some()
+    }));
+
+    let module = repository
+        .get_wiki_page(&indexed.report.repo_index_id, "module-src")
+        .await
+        .expect("module page");
+    assert!(module.body_md.contains("src/b.rs"));
+    assert!(module
+        .diagram_mermaid
+        .as_deref()
+        .unwrap_or_default()
+        .contains("-->"));
 }

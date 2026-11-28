@@ -16,10 +16,13 @@ pub use scanner::{classify_language, is_ignored_path, unique_languages, RepoScan
 pub use symbols::SymbolExtractor;
 pub use types::{
     symbol_key, ExtractionResult, FileInventory, ImportRef, InvalidationReport, ModuleEdge,
-    RankedSymbol, Recipe, RecipeKind, RepoChunk, RepoScan, Symbol, SymbolKind,
+    RankedSymbol, Recipe, RecipeKind, RepoChunk, RepoFreshness, RepoScan, Symbol, SymbolKind,
 };
 
-pub use wiki::{WikiConfig, WikiPageConfig, WikiPagePlan, WikiPlanner, WikiSteeringConfig};
+pub use wiki::{
+    GeneratedWikiPage, WikiConfig, WikiGenerationReport, WikiGenerator, WikiPageConfig,
+    WikiPagePlan, WikiPlanner, WikiSteeringConfig,
+};
 
 pub use context_pack::{
     BudgetAllocation, ContextCitation, ContextPack, ContextPackBuilder, ContextPackInput,
@@ -27,8 +30,9 @@ pub use context_pack::{
 };
 
 pub use store::{
-    IndexRepository, RepoIndexHandle, SnapshotPersistInput, StoredContextPack, WikiPageInput,
-    WikiSourceInput,
+    IndexRepository, IndexSnapshotCounts, IndexStore, PersistedIndexSnapshot, RepoIndexHandle,
+    SnapshotPersistInput, StoredContextPack, StoredRepoIndex, StoredWikiPage, StoredWikiSource,
+    WikiPageInput, WikiPageSummary, WikiSourceInput,
 };
 
-pub use indexer::{IndexRunReport, IndexSnapshot, RepoIndexer};
+pub use indexer::{IndexRunReport, IndexSnapshot, IndexedRepositorySnapshot, RepoIndexer};

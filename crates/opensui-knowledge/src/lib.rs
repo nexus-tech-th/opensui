@@ -7,6 +7,7 @@ pub mod redaction;
 pub mod retrieval;
 pub mod scanner;
 pub mod store;
+pub mod turn_injector;
 
 pub use directive::{
     estimate_tokens, parse_skill_markdown, DirectiveDocument, DirectiveInput, DirectiveKind,
@@ -25,6 +26,10 @@ pub use redaction::{
     ensure_no_secret_material, redact_and_classify, RedactionOutcome, RedactionStatus,
 };
 
+pub use turn_injector::{
+    CognitionOmission, CognitionTurnBundle, CognitionTurnInjector, CognitionTurnInput,
+    InjectedFailureLearning, InjectedMemory,
+};
 pub use store::{
     DirectiveRecord, DirectiveUsageInput, KnowledgeRepository, LearningCandidateInsert,
 };

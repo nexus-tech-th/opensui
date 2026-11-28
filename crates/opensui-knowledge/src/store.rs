@@ -21,6 +21,15 @@ pub struct DirectiveUsageInput<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct LearningEventRecord {
+    pub id: String,
+    pub kind: String,
+    pub payload_json: String,
+    pub evidence_refs_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct LearningCandidateInsert<'a> {
     pub learning_event_id: Option<&'a str>,
     pub candidate_kind: &'a str,
@@ -352,6 +361,62 @@ impl KnowledgeRepository {
         .execute(self.db.pool())
         .await?;
         Ok(id)
+    }
+
+    /// Retrieve recent failure-shaped learning events. Mission-linked turns receive events for
+    /// that mission/item; unscoped turns receive only unscoped events so cross-mission evidence
+    /// does not silently leak across repositories.
+    pub async fn list_failure_learning_events(
+        &self,
+        mission_id: Option<&str>,
+        mission_item_id: Option<&str>,
+        limit: usize,
+    ) -> KnowledgeResult<Vec<LearningEventRecord>> {
+        let limit = limit.clamp(1, 50) as i64;
+        let rows = if mission_id.is_some() || mission_item_id.is_some() {
+            sqlx::query(
+                r#"
+                SELECT id, kind, payload_json, evidence_refs_json, created_at
+                FROM learning_events
+                WHERE kind IN ('USER_CORRECTION', 'PR_REVIEW_FEEDBACK', 'ROLLBACK', 'HUMAN_TAKEOVER', 'VERIFICATION_RECOVERY')
+                  AND ((? IS NOT NULL AND mission_id = ?) OR (? IS NOT NULL AND mission_item_id = ?))
+                ORDER BY created_at DESC
+                LIMIT ?
+                "#,
+            )
+            .bind(mission_id)
+            .bind(mission_id)
+            .bind(mission_item_id)
+            .bind(mission_item_id)
+            .bind(limit)
+            .fetch_all(self.db.pool())
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, kind, payload_json, evidence_refs_json, created_at
+                FROM learning_events
+                WHERE kind IN ('USER_CORRECTION', 'PR_REVIEW_FEEDBACK', 'ROLLBACK', 'HUMAN_TAKEOVER', 'VERIFICATION_RECOVERY')
+                  AND mission_id IS NULL AND mission_item_id IS NULL
+                ORDER BY created_at DESC
+                LIMIT ?
+                "#,
+            )
+            .bind(limit)
+            .fetch_all(self.db.pool())
+            .await?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(LearningEventRecord {
+                id: row.try_get("id")?,
+                kind: row.try_get("kind")?,
+                payload_json: row.try_get("payload_json")?,
+                evidence_refs_json: row.try_get("evidence_refs_json")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn upsert_memory_drive(
