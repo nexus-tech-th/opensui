@@ -1,10 +1,42 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 
-use crate::types::{ProbeEvidence, QuotaSnapshot, QuotaUnavailable, QuotaUnit, QuotaWindow, QuotaWindowKind};
+use crate::types::{
+    ProbeEvidence, QuotaSnapshot, QuotaUnavailable, QuotaUnit, QuotaWindow, QuotaWindowKind,
+};
 
 pub fn get<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     keys.iter().find_map(|key| value.get(*key))
+}
+
+/// Look up an environment-style key in probe input without forcing callers to
+/// duplicate lowercase internal keys and uppercase process-environment names.
+pub fn env_lookup<'a>(
+    environment: &'a BTreeMap<String, String>,
+    keys: &[&str],
+) -> Option<&'a String> {
+    keys.iter().find_map(|key| {
+        environment
+            .get(*key)
+            .or_else(|| {
+                let lowercase = key.to_ascii_lowercase();
+                environment.get(&lowercase)
+            })
+            .or_else(|| {
+                let uppercase = key.to_ascii_uppercase();
+                environment.get(&uppercase)
+            })
+    })
+}
+
+/// Resolve a non-secret process environment value, preferring the explicit probe
+/// input so tests and daemon workers never depend on global mutable environment state.
+pub fn env_value(environment: &BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
+    env_lookup(environment, keys)
+        .cloned()
+        .or_else(|| keys.iter().find_map(|key| std::env::var(key).ok()))
 }
 
 pub fn f64_at(value: &Value, keys: &[&str]) -> Option<f64> {
@@ -40,7 +72,11 @@ pub fn parse_datetime_value(value: &Value) -> Option<DateTime<Utc>> {
     match value {
         Value::String(text) => parse_datetime_str(text),
         Value::Number(number) => number.as_i64().and_then(|epoch| {
-            let millis = if epoch > 10_000_000_000 { epoch } else { epoch * 1000 };
+            let millis = if epoch > 10_000_000_000 {
+                epoch
+            } else {
+                epoch * 1000
+            };
             Utc.timestamp_millis_opt(millis).single()
         }),
         _ => None,
@@ -57,10 +93,16 @@ pub fn parse_datetime_str(text: &str) -> Option<DateTime<Utc>> {
                 .ok()
                 .map(|value| DateTime::<Utc>::from_naive_utc_and_offset(value, Utc))
         })
-        .or_else(|| trimmed.parse::<i64>().ok().and_then(|epoch| {
-            let millis = if epoch > 10_000_000_000 { epoch } else { epoch * 1000 };
-            Utc.timestamp_millis_opt(millis).single()
-        }))
+        .or_else(|| {
+            trimmed.parse::<i64>().ok().and_then(|epoch| {
+                let millis = if epoch > 10_000_000_000 {
+                    epoch
+                } else {
+                    epoch * 1000
+                };
+                Utc.timestamp_millis_opt(millis).single()
+            })
+        })
 }
 
 pub fn datetime_at(value: &Value, keys: &[&str]) -> Option<DateTime<Utc>> {
@@ -83,13 +125,28 @@ pub fn used_percent_at(value: &Value) -> Option<f64> {
     ) {
         return Some(used.clamp(0.0, 100.0));
     }
-    if let Some(remaining) = f64_at(value, &["remaining_percent", "remainingPercent", "remaining"]) {
+    if let Some(remaining) = f64_at(
+        value,
+        &["remaining_percent", "remainingPercent", "remaining"],
+    ) {
         return Some((100.0 - remaining).clamp(0.0, 100.0));
     }
     // Amount-based budgets (especially monthly spend) can be normalized without
     // provider-specific rounding assumptions.
-    let used_amount = f64_at(value, &["used_amount", "usedAmount", "used_credits", "usedCredits"]);
-    let limit_amount = f64_at(value, &["limit_amount", "limitAmount", "monthly_limit", "monthlyLimit", "limit"]);
+    let used_amount = f64_at(
+        value,
+        &["used_amount", "usedAmount", "used_credits", "usedCredits"],
+    );
+    let limit_amount = f64_at(
+        value,
+        &[
+            "limit_amount",
+            "limitAmount",
+            "monthly_limit",
+            "monthlyLimit",
+            "limit",
+        ],
+    );
     match (used_amount, limit_amount) {
         (Some(used), Some(limit)) if limit > 0.0 => Some((used / limit * 100.0).clamp(0.0, 100.0)),
         _ => None,
@@ -133,7 +190,10 @@ pub fn window_from_value(
     let (object, inline_percent) = match value {
         Value::Object(_) => (value.clone(), None),
         Value::Number(number) => (serde_json::json!({}), number.as_f64()),
-        Value::String(text) => (serde_json::json!({}), text.trim_end_matches('%').parse::<f64>().ok()),
+        Value::String(text) => (
+            serde_json::json!({}),
+            text.trim_end_matches('%').parse::<f64>().ok(),
+        ),
         _ => return None,
     };
     let used_percent = inline_percent.or_else(|| used_percent_at(&object))?;

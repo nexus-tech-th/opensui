@@ -1,14 +1,23 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::error::{QuotaError, QuotaResult};
+use crate::ledger::parse_claude_transcript_record;
+use crate::pricing::TokenUsage;
 use crate::probe::{
-    FailureClass, FailureClassification, ProviderFailure, ProviderQuotaProbe, ProviderStreamEvent,
-    QuotaProbeInput, QuotaProbeOutput, QuotaWindowUpdate,
+    merge_window_updates, FailureClass, FailureClassification, ProviderFailure, ProviderQuotaProbe,
+    ProviderStreamEvent, QuotaProbeInput, QuotaProbeOutput, QuotaWindowUpdate,
 };
 use crate::types::{ProbeEvidence, QuotaSnapshot, QuotaWindow};
 
+use super::transcript::{
+    add_usage_window_totals, expand_user_path, latest_datetime, recent_jsonl_files,
+    scan_diagnostics, staleness_seconds, token_usage_window, TranscriptScanBounds,
+};
 use super::util;
 
 /// Claude subscription quota probe. The transport-specific control IPC caller injects
@@ -30,6 +39,233 @@ fn spend_money_percent(value: &Value) -> Option<f64> {
         return None;
     }
     Some((used / limit * 100.0).clamp(0.0, 100.0))
+}
+
+#[derive(Debug, Default)]
+struct ClaudeTranscriptScan {
+    session_usage: TokenUsage,
+    weekly_usage: TokenUsage,
+    rate_windows: BTreeMap<String, (QuotaWindow, DateTime<Utc>)>,
+    scanned_files: usize,
+    skipped_files: usize,
+    malformed_records: usize,
+    usage_records: usize,
+    duplicate_usage_records: usize,
+    expired_rate_limit_windows: usize,
+    tail_truncated_files: usize,
+    latest_usage_at: Option<DateTime<Utc>>,
+    latest_rate_limit_at: Option<DateTime<Utc>>,
+}
+
+impl ClaudeTranscriptScan {
+    fn latest_evidence_at(&self) -> Option<DateTime<Utc>> {
+        latest_datetime(self.latest_usage_at, self.latest_rate_limit_at)
+    }
+
+    fn into_output(
+        self,
+        account_id: &str,
+        checked_at: DateTime<Utc>,
+        bounds: TranscriptScanBounds,
+    ) -> QuotaProbeOutput {
+        let mut windows: Vec<QuotaWindow> = self
+            .rate_windows
+            .values()
+            .map(|(window, _)| window.clone())
+            .collect();
+        if let Some(window) = token_usage_window(
+            "transcript_session_tokens",
+            "Transcript tokens · rolling 5h",
+            300,
+            &self.session_usage,
+        ) {
+            windows.push(window);
+        }
+        if let Some(window) = token_usage_window(
+            "transcript_weekly_tokens",
+            "Transcript tokens · rolling 7d",
+            10_080,
+            &self.weekly_usage,
+        ) {
+            windows.push(window);
+        }
+
+        let latest_evidence_at = self.latest_evidence_at();
+        let has_evidence = !windows.is_empty();
+        let staleness_seconds = staleness_seconds(checked_at, latest_evidence_at);
+        let snapshot = if has_evidence {
+            QuotaSnapshot {
+                provider_account_id: account_id.to_string(),
+                checked_at,
+                windows,
+                reset_credits: None,
+                zero_spend_cap: false,
+                evidence: ProbeEvidence::TranscriptDerived,
+                staleness_seconds,
+                unavailable: None,
+                raw_hash: None,
+            }
+        } else {
+            util::unavailable_snapshot(
+                account_id,
+                ProbeEvidence::Unavailable,
+                "no_local_transcripts",
+                Some("no recent Claude transcript usage or rate-limit records were found".into()),
+                checked_at,
+            )
+        };
+        let mut output = QuotaProbeOutput::new(snapshot);
+        output.diagnostics = scan_diagnostics(
+            self.scanned_files,
+            self.skipped_files,
+            self.malformed_records,
+            self.usage_records,
+            self.duplicate_usage_records,
+            latest_evidence_at,
+            bounds,
+            serde_json::json!({
+                "provider": "claude",
+                "rate_limit_window_count": self.rate_windows.len(),
+                "expired_rate_limit_windows": self.expired_rate_limit_windows,
+                "tail_truncated_files": self.tail_truncated_files,
+                "session_tokens": self.session_usage.total_billable_tokens(),
+                "weekly_tokens": self.weekly_usage.total_billable_tokens(),
+            }),
+        );
+        output
+    }
+}
+
+fn claude_projects_root(environment: &BTreeMap<String, String>) -> PathBuf {
+    if let Some(direct) = util::env_value(
+        environment,
+        &[
+            "CLAUDE_PROJECTS_DIR",
+            "claude_projects_dir",
+            "CLAUDE_TRANSCRIPT_DIR",
+            "claude_transcript_dir",
+        ],
+    ) {
+        return expand_user_path(&direct, environment);
+    }
+    if let Some(config) = util::env_value(environment, &["CLAUDE_CONFIG_DIR", "claude_config_dir"])
+    {
+        let config = expand_user_path(&config, environment);
+        return if config.file_name().and_then(|name| name.to_str()) == Some("projects") {
+            config
+        } else {
+            config.join("projects")
+        };
+    }
+    if let Some(home) = util::env_value(environment, &["HOME"]) {
+        return PathBuf::from(home).join(".claude").join("projects");
+    }
+    PathBuf::from("~/.claude/projects")
+}
+
+fn extract_rate_update(record: &Value) -> Option<QuotaWindowUpdate> {
+    if let Some(update) = ClaudeQuotaProbe::parse_rate_limit_payload(record) {
+        return Some(update);
+    }
+    for key in [
+        "payload",
+        "rate_limit_event",
+        "rateLimitEvent",
+        "rate_limit",
+        "rateLimit",
+    ] {
+        if let Some(nested) = record.get(key) {
+            if let Some(update) = ClaudeQuotaProbe::parse_rate_limit_payload(nested) {
+                return Some(update);
+            }
+        }
+    }
+    None
+}
+
+fn scan_claude_transcripts(
+    root: PathBuf,
+    checked_at: DateTime<Utc>,
+    bounds: TranscriptScanBounds,
+) -> QuotaResult<ClaudeTranscriptScan> {
+    let (files, mut skipped_files) = recent_jsonl_files(&root, bounds, checked_at);
+    let mut scan = ClaudeTranscriptScan {
+        skipped_files,
+        ..ClaudeTranscriptScan::default()
+    };
+    skipped_files = scan.skipped_files;
+    scan.scanned_files = files.len();
+    let mut dedupe_keys = BTreeSet::new();
+
+    for file in files {
+        let lines = match file.read_tail_lines(bounds.max_bytes_per_file) {
+            Ok(lines) => lines,
+            Err(_) => {
+                scan.skipped_files += 1;
+                continue;
+            }
+        };
+        if lines.truncated_to_tail {
+            scan.tail_truncated_files += 1;
+        }
+        for line in &lines.lines {
+            if !line.contains("\"usage\"")
+                && !line.contains("rate_limit")
+                && !line.contains("rateLimit")
+            {
+                continue;
+            }
+            let record: Value = match serde_json::from_str(line) {
+                Ok(record) => record,
+                Err(_) => {
+                    scan.malformed_records += 1;
+                    continue;
+                }
+            };
+            let observed_at = util::datetime_at(&record, &["timestamp", "created_at", "createdAt"])
+                .or(file.modified_at);
+
+            if let Some(update) = extract_rate_update(&record) {
+                if let Some(window) = merge_window_updates(&[], std::slice::from_ref(&update))
+                    .into_iter()
+                    .next()
+                {
+                    if window.resets_at.is_some_and(|reset| reset <= checked_at) {
+                        scan.expired_rate_limit_windows += 1;
+                    } else if let Some(observed_at) = observed_at {
+                        let replace = scan
+                            .rate_windows
+                            .get(&window.id)
+                            .is_none_or(|(_, previous_observed)| observed_at >= *previous_observed);
+                        if replace {
+                            scan.rate_windows
+                                .insert(window.id.clone(), (window, observed_at));
+                            scan.latest_rate_limit_at =
+                                latest_datetime(scan.latest_rate_limit_at, Some(observed_at));
+                        }
+                    }
+                }
+            }
+
+            if let Some(usage) = parse_claude_transcript_record(&record) {
+                scan.usage_records += 1;
+                if !dedupe_keys.insert(usage.dedupe_key.clone()) {
+                    scan.duplicate_usage_records += 1;
+                    continue;
+                }
+                scan.latest_usage_at = latest_datetime(scan.latest_usage_at, usage.occurred_at);
+                add_usage_window_totals(
+                    &mut scan.session_usage,
+                    &mut scan.weekly_usage,
+                    &usage.usage,
+                    usage.occurred_at,
+                    checked_at,
+                );
+            }
+        }
+    }
+    scan.skipped_files = skipped_files.max(scan.skipped_files);
+    Ok(scan)
 }
 
 impl ClaudeQuotaProbe {
@@ -56,7 +292,10 @@ impl ClaudeQuotaProbe {
         ] {
             if let Some(value) = payload.get(key) {
                 if let Some(window) = util::window_from_value(id, label, duration, value) {
-                    if !windows.iter().any(|existing: &QuotaWindow| existing.id == window.id) {
+                    if !windows
+                        .iter()
+                        .any(|existing: &QuotaWindow| existing.id == window.id)
+                    {
                         windows.push(window);
                     }
                 }
@@ -71,7 +310,10 @@ impl ClaudeQuotaProbe {
                 Value::Object(map) => {
                     for (model, value) in map {
                         if let Some(mut window) = util::window_from_value(
-                            &format!("seven_day_{}", crate::types::quota_scope_token(model.as_str())),
+                            &format!(
+                                "seven_day_{}",
+                                crate::types::quota_scope_token(model.as_str())
+                            ),
                             &format!("Weekly · {model}"),
                             Some(10_080),
                             value,
@@ -83,10 +325,22 @@ impl ClaudeQuotaProbe {
                 }
                 Value::Array(items) => {
                     for item in items {
-                        let model = util::string_at(item, &["display_name", "displayName", "model", "model_id", "modelId"])
-                            .unwrap_or_else(|| "unknown".to_string());
+                        let model = util::string_at(
+                            item,
+                            &[
+                                "display_name",
+                                "displayName",
+                                "model",
+                                "model_id",
+                                "modelId",
+                            ],
+                        )
+                        .unwrap_or_else(|| "unknown".to_string());
                         if let Some(mut window) = util::window_from_value(
-                            &format!("seven_day_{}", crate::types::quota_scope_token(model.as_str())),
+                            &format!(
+                                "seven_day_{}",
+                                crate::types::quota_scope_token(model.as_str())
+                            ),
                             &format!("Weekly · {model}"),
                             Some(10_080),
                             item,
@@ -103,7 +357,8 @@ impl ClaudeQuotaProbe {
         for key in ["extra_usage", "extraUsage", "spend"] {
             if let Some(value) = payload.get(key) {
                 let mut synthetic = value.clone();
-                if synthetic.get("used_percent").is_none() && synthetic.get("usedPercent").is_none() {
+                if synthetic.get("used_percent").is_none() && synthetic.get("usedPercent").is_none()
+                {
                     let amount_percent = match (
                         util::f64_at(value, &["used_credits", "usedCredits"]),
                         util::f64_at(value, &["monthly_limit", "monthlyLimit"]),
@@ -135,7 +390,9 @@ impl ClaudeQuotaProbe {
             .unwrap_or(false)
             || payload
                 .get("spend")
-                .and_then(|spend| util::f64_at(spend, &["remaining", "remaining_amount", "remainingAmount"]))
+                .and_then(|spend| {
+                    util::f64_at(spend, &["remaining", "remaining_amount", "remainingAmount"])
+                })
                 .is_some_and(|remaining| remaining <= 0.0);
 
         Ok(QuotaSnapshot {
@@ -169,7 +426,11 @@ impl ClaudeQuotaProbe {
         {
             let requested = util::string_at(nested, &["rateLimitType", "rate_limit_type", "type"]);
             let candidates: Vec<(&str, &Value)> = if let Some(requested) = requested.as_deref() {
-                unified.get(requested).map(|value| (requested, value)).into_iter().collect()
+                unified
+                    .get(requested)
+                    .map(|value| (requested, value))
+                    .into_iter()
+                    .collect()
             } else {
                 ["five_hour", "seven_day"]
                     .iter()
@@ -180,10 +441,21 @@ impl ClaudeQuotaProbe {
                 let ratio = util::f64_at(window, &["utilization"])?;
                 return Some(QuotaWindowUpdate {
                     window_id: window_id.to_string(),
-                    label: Some(if window_id == "seven_day" { "Weekly".into() } else { "Session".into() }),
+                    label: Some(if window_id == "seven_day" {
+                        "Weekly".into()
+                    } else {
+                        "Session".into()
+                    }),
                     used_percent: Some((ratio * 100.0).clamp(0.0, 100.0)),
-                    resets_at: util::datetime_at(window, &["resets_at", "resetsAt", "reset_at", "resetAt"]),
-                    window_duration_mins: Some(if window_id == "seven_day" { 10_080 } else { 300 }),
+                    resets_at: util::datetime_at(
+                        window,
+                        &["resets_at", "resetsAt", "reset_at", "resetAt"],
+                    ),
+                    window_duration_mins: Some(if window_id == "seven_day" {
+                        10_080
+                    } else {
+                        300
+                    }),
                     model_ids: None,
                     provider_ids: None,
                     used_amount: None,
@@ -194,8 +466,17 @@ impl ClaudeQuotaProbe {
             }
         }
 
-        let window_id = util::string_at(nested, &["rateLimitType", "rate_limit_type", "window_id", "windowId", "id"])
-            .unwrap_or_else(|| "five_hour".to_string());
+        let window_id = util::string_at(
+            nested,
+            &[
+                "rateLimitType",
+                "rate_limit_type",
+                "window_id",
+                "windowId",
+                "id",
+            ],
+        )
+        .unwrap_or_else(|| "five_hour".to_string());
         let stream_ratio = util::f64_at(nested, &["utilization"]);
         let used_percent = stream_ratio
             .map(|ratio| (ratio * 100.0).clamp(0.0, 100.0))
@@ -213,10 +494,7 @@ impl ClaudeQuotaProbe {
             window_id,
             label: util::string_at(nested, &["label"]),
             used_percent: Some(used_percent),
-            resets_at: util::datetime_at(
-                nested,
-                &["resets_at", "resetsAt", "reset_at", "resetAt"],
-            ),
+            resets_at: util::datetime_at(nested, &["resets_at", "resetsAt", "reset_at", "resetAt"]),
             window_duration_mins: util::duration_mins_at(nested),
             model_ids: util::string_list_at(nested, &["model_ids", "modelIds"]),
             provider_ids: None,
@@ -226,7 +504,6 @@ impl ClaudeQuotaProbe {
             exhausted: Some(used_percent >= 100.0),
         })
     }
-
 }
 
 #[async_trait]
@@ -254,16 +531,16 @@ impl ProviderQuotaProbe for ClaudeQuotaProbe {
                 checked_at,
             )?));
         }
-        Ok(QuotaProbeOutput::new(util::unavailable_snapshot(
-            &input.provider_account.id,
-            ProbeEvidence::Unavailable,
-            "unsupported",
-            Some(
-                "no local Claude control usage payload was supplied; OpenSUI never burns a model prompt to probe quota"
-                    .to_string(),
-            ),
-            checked_at,
-        )))
+
+        let bounds = TranscriptScanBounds::from_environment(&input.instance_environment);
+        let root = claude_projects_root(&input.instance_environment);
+        let scan =
+            tokio::task::spawn_blocking(move || scan_claude_transcripts(root, checked_at, bounds))
+                .await
+                .map_err(|error| {
+                    QuotaError::Probe(format!("Claude transcript scan failed to join: {error}"))
+                })??;
+        Ok(scan.into_output(&input.provider_account.id, checked_at, bounds))
     }
 
     fn parse_stream_event(&self, event: &ProviderStreamEvent) -> Option<QuotaWindowUpdate> {
@@ -360,7 +637,10 @@ mod tests {
         });
         let snapshot = ClaudeQuotaProbe::parse_usage_payload(&payload, "acct", now).unwrap();
         assert_eq!(snapshot.windows[0].used_percent, 2.0);
-        assert!(snapshot.windows.iter().any(|window| window.label == "Weekly · Sonnet"));
+        assert!(snapshot
+            .windows
+            .iter()
+            .any(|window| window.label == "Weekly · Sonnet"));
 
         let probe = ClaudeQuotaProbe::new();
         let event = ProviderStreamEvent {
@@ -378,5 +658,84 @@ mod tests {
         let update = probe.parse_stream_event(&event).unwrap();
         assert_eq!(update.used_percent, Some(49.0));
     }
+}
 
+#[cfg(test)]
+mod transcript_probe_tests {
+    use super::*;
+
+    fn transcript_account(provider: &str) -> crate::types::ProviderAccount {
+        let now = Utc::now();
+        crate::types::ProviderAccount {
+            id: format!("{provider}-test"),
+            provider: provider.into(),
+            environment_id: "local".into(),
+            label: None,
+            email: None,
+            workspace_id: None,
+            plan: None,
+            auth_kind: crate::types::AuthKind::SubscriptionOAuth,
+            credential_ref: None,
+            credential_fingerprint: None,
+            pool_strategy: crate::types::PoolStrategy::LeastLoaded,
+            interactive_reserve_percent: 20.0,
+            enabled: true,
+            health_state: crate::types::ProviderHealthState::Unknown,
+            health_message: None,
+            last_probe_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn scans_realistic_claude_project_transcripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("projects").join("workspace");
+        std::fs::create_dir_all(&project).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let reset = (Utc::now() + chrono::Duration::hours(2)).timestamp();
+        std::fs::write(
+            project.join("session.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({"type":"summary","summary":"noise"}),
+                serde_json::json!({
+                    "type":"assistant","timestamp":now,
+                    "message":{"id":"msg_1","model":"claude-opus-5-5","usage":{
+                        "input_tokens":100,"output_tokens":40,
+                        "cache_read_input_tokens":10,"cache_creation_input_tokens":5,
+                        "cache_creation":{"ephemeral_1h_input_tokens":5}
+                    }}
+                }),
+                serde_json::json!({
+                    "type":"rate_limit_event","timestamp":now,
+                    "payload":{"status":"rejected","rateLimitType":"five_hour","utilization":0.49,"resetsAt":reset}
+                })
+            ),
+        ).unwrap();
+        let mut environment = BTreeMap::new();
+        environment.insert(
+            "CLAUDE_PROJECTS_DIR".into(),
+            temp.path().join("projects").display().to_string(),
+        );
+        let input = QuotaProbeInput {
+            provider_account: transcript_account("claude-code"),
+            instance_environment: environment,
+            active_model: Some("claude-opus-5-5".into()),
+            probe_reason: crate::probe::ProbeReason::Periodic,
+            cheap_local_only: false,
+        };
+        let output = ClaudeQuotaProbe::new().probe(input).await.unwrap();
+        assert_eq!(output.snapshot.evidence, ProbeEvidence::TranscriptDerived);
+        assert!(output.snapshot.staleness_seconds <= 5);
+        let session = output
+            .snapshot
+            .windows
+            .iter()
+            .find(|w| w.id == "transcript_session_tokens")
+            .unwrap();
+        assert_eq!(session.used_amount, Some(160.0));
+        assert!(output.snapshot.windows.iter().any(|w| w.id == "five_hour"));
+    }
 }

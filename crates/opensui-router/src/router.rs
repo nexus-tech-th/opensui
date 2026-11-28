@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use opensui_quota::probe::canonical_provider_id;
 use opensui_quota::BudgetPolicy;
 use uuid::Uuid;
 
@@ -6,7 +7,7 @@ use crate::error::{RouterError, RouterResult};
 use crate::gate::{UsageLimitGate, UsageLimitKey};
 use crate::policy::BudgetGuardEvaluator;
 use crate::types::{
-    BackupTarget, CandidateEvaluation, GuardState, RouteCandidate, RouteDecision,
+    AdmitDecision, BackupTarget, CandidateEvaluation, GuardState, RouteCandidate, RouteDecision,
     RouteExplanation, RouteRequest, ScoreBreakdown, ScoringWeights, TaskRole,
 };
 
@@ -43,16 +44,125 @@ impl SmartModelRouter {
                 Some(candidate.account.id.clone()),
                 candidate.model.clone(),
             );
-            let state = gate.check_with_shared_group(
-                &key,
-                candidate.shared_quota_group.as_deref(),
-                now,
-            );
+            let state =
+                gate.check_with_shared_group(&key, candidate.shared_quota_group.as_deref(), now);
             if !state.is_open() {
                 candidate.known_failure_cooldown = true;
             }
         }
         self.route(request, &gated, policy)
+    }
+
+    /// Admit one turn for Wave 4B orchestration. Candidates are ordered by caller
+    /// preference: the first candidate is the preferred primary. If routing chooses
+    /// it, admission is `Allow`; if quota/reserve/health filtering selects another
+    /// healthy candidate, admission is `Failover`; if no candidate can run without
+    /// violating the human reserve, admission defers to the earliest known reset.
+    pub fn admit_turn(
+        &self,
+        request: &RouteRequest,
+        candidates: &[RouteCandidate],
+        policy: &BudgetPolicy,
+    ) -> RouterResult<AdmitDecision> {
+        self.admit_turn_with_preference(
+            request,
+            candidates,
+            policy,
+            candidates.first().map(|candidate| {
+                (
+                    candidate.provider.as_str(),
+                    candidate.account.id.as_str(),
+                    candidate.model.as_str(),
+                )
+            }),
+        )
+    }
+
+    /// Explicit-preference variant of `admit_turn` for callers whose candidate list
+    /// is not ordered by preference.
+    pub fn admit_turn_with_preference(
+        &self,
+        request: &RouteRequest,
+        candidates: &[RouteCandidate],
+        policy: &BudgetPolicy,
+        preferred: Option<(&str, &str, &str)>,
+    ) -> RouterResult<AdmitDecision> {
+        match self.route(request, candidates, policy) {
+            Ok(decision) => {
+                let preferred_matches = preferred.is_none_or(|(provider, account, model)| {
+                    canonical_provider_id(&decision.chosen_provider)
+                        == canonical_provider_id(provider)
+                        && decision.chosen_provider_account_id == account
+                        && decision.chosen_model == model
+                });
+                if preferred_matches {
+                    Ok(AdmitDecision::Allow(decision))
+                } else {
+                    Ok(AdmitDecision::Failover(decision))
+                }
+            }
+            Err(error) => {
+                if let Some(reset_at) = earliest_future_reset(candidates) {
+                    Ok(AdmitDecision::DeferUntilReset(reset_at))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Gate-aware admission variant. Operational usage-limit state is applied as a
+    /// cooldown before reserve-aware routing and failover classification.
+    pub fn admit_turn_with_gate(
+        &self,
+        request: &RouteRequest,
+        candidates: &[RouteCandidate],
+        policy: &BudgetPolicy,
+        gate: &mut UsageLimitGate,
+        now: DateTime<Utc>,
+    ) -> RouterResult<AdmitDecision> {
+        let mut gated = candidates.to_vec();
+        for candidate in &mut gated {
+            let key = UsageLimitKey::new(
+                candidate.provider.clone(),
+                Some(candidate.account.id.clone()),
+                candidate.model.clone(),
+            );
+            let state =
+                gate.check_with_shared_group(&key, candidate.shared_quota_group.as_deref(), now);
+            if !state.is_open() {
+                candidate.known_failure_cooldown = true;
+            }
+        }
+        match self.route(request, &gated, policy) {
+            Ok(decision) => {
+                let preferred = candidates.first().map(|candidate| {
+                    (
+                        candidate.provider.as_str(),
+                        candidate.account.id.as_str(),
+                        candidate.model.as_str(),
+                    )
+                });
+                let preferred_matches = preferred.is_none_or(|(provider, account, model)| {
+                    canonical_provider_id(&decision.chosen_provider)
+                        == canonical_provider_id(provider)
+                        && decision.chosen_provider_account_id == account
+                        && decision.chosen_model == model
+                });
+                if preferred_matches {
+                    Ok(AdmitDecision::Allow(decision))
+                } else {
+                    Ok(AdmitDecision::Failover(decision))
+                }
+            }
+            Err(error) => {
+                if let Some(reset_at) = earliest_future_reset(candidates) {
+                    Ok(AdmitDecision::DeferUntilReset(reset_at))
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     /// Choose a provider/account/model using hard filters followed by weighted,
@@ -94,19 +204,41 @@ impl SmartModelRouter {
             return Err(RouterError::NoViableRoute(explanation.summary));
         }
 
-        let cost_bounds = bounds(admitted.iter().filter_map(|(candidate, _)| candidate.expected_cost_usd));
-        let latency_bounds = bounds(admitted.iter().filter_map(|(candidate, _)| candidate.latency_ms.map(|v| v as f64)));
+        let cost_bounds = bounds(
+            admitted
+                .iter()
+                .filter_map(|(candidate, _)| candidate.expected_cost_usd),
+        );
+        let latency_bounds = bounds(
+            admitted
+                .iter()
+                .filter_map(|(candidate, _)| candidate.latency_ms.map(|v| v as f64)),
+        );
         let mut scored: Vec<(RouteCandidate, CandidateEvaluation)> = admitted
             .into_iter()
             .map(|(candidate, mut evaluation)| {
-                let score = self.score_candidate(request, &candidate, &evaluation, cost_bounds, latency_bounds);
+                let score = self.score_candidate(
+                    request,
+                    &candidate,
+                    &evaluation,
+                    cost_bounds,
+                    latency_bounds,
+                );
                 evaluation.score = Some(score);
                 (candidate, evaluation)
             })
             .collect();
         scored.sort_by(|(a, evaluation_a), (b, evaluation_b)| {
-            let score_a = evaluation_a.score.as_ref().map(|score| score.total).unwrap_or(0.0);
-            let score_b = evaluation_b.score.as_ref().map(|score| score.total).unwrap_or(0.0);
+            let score_a = evaluation_a
+                .score
+                .as_ref()
+                .map(|score| score.total)
+                .unwrap_or(0.0);
+            let score_b = evaluation_b
+                .score
+                .as_ref()
+                .map(|score| score.total)
+                .unwrap_or(0.0);
             score_b
                 .partial_cmp(&score_a)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -139,7 +271,11 @@ impl SmartModelRouter {
                 provider: candidate.provider.clone(),
                 provider_account_id: candidate.account.id.clone(),
                 model: candidate.model.clone(),
-                score: evaluation.score.as_ref().map(|score| score.total).unwrap_or(0.0),
+                score: evaluation
+                    .score
+                    .as_ref()
+                    .map(|score| score.total)
+                    .unwrap_or(0.0),
             })
             .collect::<Vec<_>>();
         let summary = format!(
@@ -217,7 +353,11 @@ impl SmartModelRouter {
             request.mission_critical_may_use_reserve,
         );
         if !guard.admit {
-            reject_reasons.push(format!("budget guard {}: {}", guard.state.as_db_str(), guard.reason));
+            reject_reasons.push(format!(
+                "budget guard {}: {}",
+                guard.state.as_db_str(),
+                guard.reason
+            ));
         }
 
         CandidateEvaluation {
@@ -244,13 +384,18 @@ impl SmartModelRouter {
             return;
         };
         let has_cross_provider_viable = evaluations.iter().any(|(candidate, evaluation)| {
-            evaluation.admitted && candidate.provider != implementation_provider
+            evaluation.admitted
+                && canonical_provider_id(&candidate.provider)
+                    != canonical_provider_id(implementation_provider)
         });
         if !has_cross_provider_viable {
             return;
         }
         for (candidate, evaluation) in evaluations.iter_mut() {
-            if evaluation.admitted && candidate.provider == implementation_provider {
+            if evaluation.admitted
+                && canonical_provider_id(&candidate.provider)
+                    == canonical_provider_id(implementation_provider)
+            {
                 evaluation.admitted = false;
                 evaluation.reject_reasons.push(
                     "adversarial review must use a different provider when a viable alternative exists"
@@ -268,8 +413,17 @@ impl SmartModelRouter {
         cost_bounds: Option<(f64, f64)>,
         latency_bounds: Option<(f64, f64)>,
     ) -> ScoreBreakdown {
-        let quality_fit = candidate.quality_fit.clamp(0.0, 1.0);
-        let used_percent = evaluation.guard.used_percent.unwrap_or(50.0).clamp(0.0, 100.0);
+        let quality_fit = effective_quality_fit(
+            request.task_role,
+            &candidate.provider,
+            &candidate.model,
+            candidate.quality_fit,
+        );
+        let used_percent = evaluation
+            .guard
+            .used_percent
+            .unwrap_or(50.0)
+            .clamp(0.0, 100.0);
         let quota_headroom = if evaluation.guard.state == GuardState::MissingEvidence {
             0.5
         } else {
@@ -299,7 +453,9 @@ impl SmartModelRouter {
             && request
                 .implementation_provider
                 .as_deref()
-                .is_some_and(|provider| provider != candidate.provider)
+                .is_some_and(|provider| {
+                    canonical_provider_id(provider) != canonical_provider_id(&candidate.provider)
+                })
         {
             penalties += CROSS_PROVIDER_HANDOFF_PENALTY;
         }
@@ -309,7 +465,12 @@ impl SmartModelRouter {
             penalties += SHARED_QUOTA_FALSE_FAILOVER_PENALTY;
         }
         if request.task_role == TaskRole::AdversarialReview
-            && request.implementation_provider.as_deref() == Some(candidate.provider.as_str())
+            && request
+                .implementation_provider
+                .as_deref()
+                .is_some_and(|provider| {
+                    canonical_provider_id(provider) == canonical_provider_id(&candidate.provider)
+                })
         {
             penalties += SAME_PROVIDER_REVIEW_PENALTY;
         }
@@ -337,6 +498,62 @@ impl SmartModelRouter {
             total,
         }
     }
+}
+
+fn earliest_future_reset(candidates: &[RouteCandidate]) -> Option<DateTime<Utc>> {
+    let now = Utc::now();
+    candidates
+        .iter()
+        .filter_map(|candidate| candidate.quota.as_ref())
+        .flat_map(|snapshot| snapshot.windows.iter())
+        .filter_map(|window| window.resets_at)
+        .filter(|reset| *reset > now)
+        .min()
+}
+
+fn is_high_cognition_role(role: TaskRole) -> bool {
+    matches!(
+        role,
+        TaskRole::Implementation | TaskRole::Architecture | TaskRole::AdversarialReview
+    )
+}
+
+fn flagship_model_fit(model: &str) -> Option<f64> {
+    let normalized = model.to_ascii_lowercase();
+    if normalized.starts_with("claude-opus-5-5") || normalized == "opus" {
+        Some(1.00)
+    } else if normalized.starts_with("gpt-6.2-sol") {
+        Some(0.99)
+    } else if normalized.starts_with("swe-2-1-medium") {
+        Some(0.98)
+    } else if normalized.starts_with("claude-sonnet-5-5") || normalized == "sonnet" {
+        Some(0.96)
+    } else if normalized.starts_with("gpt-6.2-astra") {
+        Some(0.94)
+    } else if normalized.starts_with("gemini-2.5-pro") {
+        Some(0.93)
+    } else {
+        None
+    }
+}
+
+/// Model-catalog-aware quality used inside the router. External callers may provide
+/// task-specific fit, but a generic provider fallback must not outrank flagship
+/// coding/reasoning models merely because the caller used a coarse substring heuristic.
+fn effective_quality_fit(role: TaskRole, provider: &str, model: &str, reported: f64) -> f64 {
+    let reported = reported.clamp(0.0, 1.0);
+    if !is_high_cognition_role(role) {
+        return reported;
+    }
+    let normalized_provider = canonical_provider_id(provider);
+    let normalized_model = model.to_ascii_lowercase();
+    if normalized_provider == "opencode" && normalized_model == "default" {
+        return reported.min(0.25);
+    }
+    if let Some(flagship) = flagship_model_fit(&normalized_model) {
+        return reported.max(flagship);
+    }
+    reported
 }
 
 fn bounds(values: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
@@ -453,7 +670,11 @@ mod tests {
             candidate("codex", "codex-a", "gpt-5-codex", 20.0, 0.8),
         ];
         let decision = router
-            .route(&RouteRequest::default(), &candidates, &BudgetPolicy::default())
+            .route(
+                &RouteRequest::default(),
+                &candidates,
+                &BudgetPolicy::default(),
+            )
             .unwrap();
         assert_eq!(decision.chosen_provider, "codex");
         assert!(decision
@@ -531,5 +752,169 @@ mod tests {
             .unwrap();
         assert_eq!(decision.chosen_provider, "codex");
     }
+}
 
+#[cfg(test)]
+mod admission_tests {
+    use chrono::Duration;
+    use opensui_quota::{
+        AuthKind, PoolStrategy, ProbeEvidence, ProviderAccount, ProviderHealthState, QuotaSnapshot,
+        QuotaUnit, QuotaWindow, QuotaWindowKind,
+    };
+
+    use super::*;
+    use crate::types::{AdmitDecision, PriorityClass};
+
+    fn account(id: &str, provider: &str) -> ProviderAccount {
+        let now = Utc::now();
+        ProviderAccount {
+            id: id.into(),
+            provider: provider.into(),
+            environment_id: "local".into(),
+            label: None,
+            email: None,
+            workspace_id: None,
+            plan: None,
+            auth_kind: AuthKind::SubscriptionOAuth,
+            credential_ref: None,
+            credential_fingerprint: None,
+            pool_strategy: PoolStrategy::LeastLoaded,
+            interactive_reserve_percent: 20.0,
+            enabled: true,
+            health_state: ProviderHealthState::Ok,
+            health_message: None,
+            last_probe_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn candidate(
+        provider: &str,
+        account_id: &str,
+        model: &str,
+        used: f64,
+        quality: f64,
+        reset: bool,
+    ) -> RouteCandidate {
+        RouteCandidate {
+            provider: provider.into(),
+            account: account(account_id, provider),
+            model: model.into(),
+            quality_fit: quality,
+            expected_cost_usd: Some(1.0),
+            latency_ms: Some(1_000),
+            cache_affinity: 0.5,
+            reliability: 0.95,
+            quota: Some(QuotaSnapshot {
+                provider_account_id: account_id.into(),
+                checked_at: Utc::now(),
+                windows: vec![QuotaWindow {
+                    id: "primary".into(),
+                    kind: QuotaWindowKind::Session,
+                    label: "Session".into(),
+                    used_percent: used,
+                    resets_at: reset.then(|| Utc::now() + Duration::hours(2)),
+                    window_duration_mins: Some(300),
+                    model_ids: None,
+                    provider_ids: None,
+                    unit: QuotaUnit::PercentOnly,
+                    used_amount: None,
+                    limit_amount: None,
+                }],
+                reset_credits: None,
+                zero_spend_cap: false,
+                evidence: ProbeEvidence::NativeExact,
+                staleness_seconds: 0,
+                unavailable: None,
+                raw_hash: None,
+            }),
+            installed: true,
+            authenticated: true,
+            permission_allowed: true,
+            supports_required_capabilities: true,
+            known_failure_cooldown: false,
+            manual_retry_allowed: false,
+            shared_quota_group: Some(format!("{account_id}-pool")),
+        }
+    }
+
+    #[test]
+    fn flagship_models_outrank_generic_opencode_default_for_implementation() {
+        let decision = SmartModelRouter::default()
+            .route(
+                &RouteRequest::default(),
+                &[
+                    candidate("opencode", "opencode-a", "default", 10.0, 1.0, true),
+                    candidate("claude", "claude-a", "claude-sonnet-5-5", 10.0, 0.4, true),
+                ],
+                &BudgetPolicy::default(),
+            )
+            .unwrap();
+        assert_eq!(decision.chosen_model, "claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn admit_turn_fails_over_when_primary_would_consume_human_reserve() {
+        let request = RouteRequest {
+            priority_class: PriorityClass::BackgroundRoutine,
+            ..RouteRequest::default()
+        };
+        let decision = SmartModelRouter::default()
+            .admit_turn(
+                &request,
+                &[
+                    candidate("claude", "claude-a", "claude-opus-5-5", 84.0, 1.0, true),
+                    candidate("codex", "codex-a", "gpt-6.2-sol", 20.0, 0.5, true),
+                ],
+                &BudgetPolicy::default(),
+            )
+            .unwrap();
+        match decision {
+            AdmitDecision::Failover(route) => assert_eq!(route.chosen_provider, "codex"),
+            other => panic!("expected failover, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn admit_turn_defers_until_reset_when_all_work_would_violate_reserve() {
+        let request = RouteRequest {
+            priority_class: PriorityClass::BackgroundRoutine,
+            ..RouteRequest::default()
+        };
+        let decision = SmartModelRouter::default()
+            .admit_turn(
+                &request,
+                &[candidate(
+                    "claude",
+                    "claude-a",
+                    "claude-opus-5-5",
+                    84.0,
+                    1.0,
+                    true,
+                )],
+                &BudgetPolicy::default(),
+            )
+            .unwrap();
+        assert!(matches!(decision, AdmitDecision::DeferUntilReset(reset) if reset > Utc::now()));
+    }
+
+    #[test]
+    fn admit_turn_allows_healthy_preferred_candidate() {
+        let decision = SmartModelRouter::default()
+            .admit_turn(
+                &RouteRequest::default(),
+                &[candidate(
+                    "claude",
+                    "claude-a",
+                    "claude-opus-5-5",
+                    10.0,
+                    1.0,
+                    true,
+                )],
+                &BudgetPolicy::default(),
+            )
+            .unwrap();
+        assert!(matches!(decision, AdmitDecision::Allow(_)));
+    }
 }

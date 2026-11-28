@@ -70,7 +70,6 @@ impl QuotaWindow {
     }
 }
 
-
 /// Normalize a model/display name into the stable suffix used by Claude-style
 /// model-scoped weekly quota windows.
 pub fn quota_scope_token(name: &str) -> String {
@@ -97,11 +96,19 @@ pub enum ProbeEvidence {
     StreamedEvent,
     OAuthEndpoint,
     TranscriptScan,
+    /// Token/rate-limit evidence derived from local provider transcript files.
+    /// This is intentionally distinct from a provider-exact control-plane response:
+    /// it is useful live evidence, but carries scan staleness/dedupe diagnostics.
+    TranscriptDerived,
     HttpExternal,
     InferredFromError,
     StaticDocumented,
     Unavailable,
 }
+
+/// Compatibility alias used by control-plane callers that describe probe provenance
+/// as evidence kind rather than evidence source.
+pub type EvidenceKind = ProbeEvidence;
 
 impl ProbeEvidence {
     pub fn as_db_str(self) -> &'static str {
@@ -110,6 +117,7 @@ impl ProbeEvidence {
             Self::StreamedEvent => "STREAMED_EVENT",
             Self::OAuthEndpoint => "OAUTH_ENDPOINT",
             Self::TranscriptScan => "TRANSCRIPT_SCAN",
+            Self::TranscriptDerived => "TRANSCRIPT_DERIVED",
             Self::HttpExternal => "HTTP_EXTERNAL",
             Self::InferredFromError => "INFERRED_FROM_ERROR",
             Self::StaticDocumented => "STATIC_DOCUMENTED",
@@ -123,6 +131,7 @@ impl ProbeEvidence {
             "STREAMED_EVENT" => Self::StreamedEvent,
             "OAUTH_ENDPOINT" => Self::OAuthEndpoint,
             "TRANSCRIPT_SCAN" => Self::TranscriptScan,
+            "TRANSCRIPT_DERIVED" => Self::TranscriptDerived,
             "HTTP_EXTERNAL" => Self::HttpExternal,
             "INFERRED_FROM_ERROR" => Self::InferredFromError,
             "STATIC_DOCUMENTED" => Self::StaticDocumented,

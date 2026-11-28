@@ -302,6 +302,27 @@ pub struct BackupTarget {
     pub score: f64,
 }
 
+/// Admission result for one orchestrated turn. `Allow` means the preferred
+/// candidate was selected; `Failover` means a healthy backup was selected after
+/// quota, reserve, health, permission, or capability filtering; `DeferUntilReset`
+/// means no healthy candidate may run without violating the human reserve.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdmitDecision {
+    Allow(RouteDecision),
+    Failover(RouteDecision),
+    DeferUntilReset(DateTime<Utc>),
+}
+
+impl AdmitDecision {
+    pub fn decision(&self) -> Option<&RouteDecision> {
+        match self {
+            Self::Allow(decision) | Self::Failover(decision) => Some(decision),
+            Self::DeferUntilReset(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDecision {
     pub id: Uuid,
