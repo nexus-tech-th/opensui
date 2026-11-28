@@ -376,14 +376,29 @@ impl OrchestratorEngine {
                 .execute(&mut *conn)
                 .await?;
             }
-            // Item repair is unconditional: a Delegated item whose attempt is terminal must
-            // transition even when the attempt row was finished by an earlier partial run.
-            sqlx::query("UPDATE mission_items SET status = ?, updated_at = ? WHERE id = ? AND status IN ('DELEGATED','RUNNING','READY','PENDING')")
-                .bind(item_status.as_str())
-                .bind(&now_s)
-                .bind(&item_id)
-                .execute(&mut *conn)
-                .await?;
+            // Item repair semantics differ by racer position. The FIRST racer
+            // (!already_terminal) authoritatively transitions the item, including crash
+            // repair of RUNNING/READY/PENDING stragglers. A DUPLICATE racer
+            // (already_terminal) must NEVER overwrite a valid non-stuck state: the item
+            // may already sit in READY because the first racer's retry budget logic put
+            // it there — recomputing the outcome against the incremented retry_count
+            // would wrongly overwrite READY back to FAILED. The duplicate only repairs an
+            // item still genuinely stuck in DELEGATED.
+            if already_terminal {
+                sqlx::query("UPDATE mission_items SET status = ?, updated_at = ? WHERE id = ? AND status = 'DELEGATED'")
+                    .bind(item_status.as_str())
+                    .bind(&now_s)
+                    .bind(&item_id)
+                    .execute(&mut *conn)
+                    .await?;
+            } else {
+                sqlx::query("UPDATE mission_items SET status = ?, updated_at = ? WHERE id = ? AND status IN ('DELEGATED','RUNNING','READY','PENDING')")
+                    .bind(item_status.as_str())
+                    .bind(&now_s)
+                    .bind(&item_id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
             sqlx::query(
                 "UPDATE target_path_locks SET status = 'RELEASED', released_at = ? WHERE owner_attempt_id = ? AND status = 'ACTIVE'",
             )
@@ -404,6 +419,13 @@ impl OrchestratorEngine {
                 return Err(err.into());
             }
         };
+        // The transaction connection MUST be returned to the pool before any further
+        // pool work: single-connection pools (in-memory SQLite) otherwise starve here —
+        // the next acquire blocks for the full 30s pool timeout and the broadcast is
+        // silently swallowed by the `if let Ok` below. Dropping early is also correct
+        // for multi-connection pools, where holding an idle connection across an await
+        // needlessly shrinks headroom for concurrent reconciliations.
+        drop(conn);
         let Some((mission_id, _item_id)) = committed else {
             // No attempt row is linked to this task (e.g. non-mission delegation): nothing
             // to reconcile, nothing to broadcast.
@@ -1315,4 +1337,187 @@ fn required_string<'a>(body: &'a Value, key: &str) -> EngineResult<&'a str> {
         .and_then(Value::as_str)
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| EngineError::InvalidState(format!("{key} is required")))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opensui_acp::{MockProviderAdapter, ProviderRegistry};
+    use opensui_db::Database;
+    use opensui_protocol::{
+        AccessPolicy, BusyMessageMode, CreateAgentRequest, ExecutionRole, IsolationMode,
+        RelationshipToParent, RuntimeInstructionsProfile, SuiDropletConfig,
+    };
+    use opensui_vault::RedactionRegistry;
+
+    /// P1 R3d regression: duplicate FAILED reconciliation after the retry increment must
+    /// NEVER overwrite the READY item back to FAILED. First racer at retry_count = 2
+    /// (max_retries = 3) transitions the item to READY and increments the counter to 3;
+    /// a duplicate terminal racer recomputing against the incremented count would derive
+    /// FAILED — the guarded repair must leave READY untouched.
+    #[tokio::test]
+    async fn duplicate_failed_reconciliation_preserves_ready_retry_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init"],
+            vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        let repo_path = repo.to_string_lossy().to_string();
+
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+        let db = Database::connect_in_memory().await.unwrap();
+        let engine = OrchestratorEngine::new(
+            db.clone(),
+            providers,
+            tmp.path().join("worktrees"),
+            RedactionRegistry::new(),
+            None,
+        );
+
+        let agent = engine
+            .create_agent(CreateAgentRequest {
+                name: "reconcile-test".into(),
+                role_title: "Orchestrator".into(),
+                execution_role: ExecutionRole::Orchestrator,
+                workspace_path: repo_path.clone(),
+                standing_instructions: String::new(),
+                droplet_config: SuiDropletConfig::default(),
+                primary_provider: "mock".into(),
+                primary_model: "mock-model".into(),
+                reasoning_effort: "high".into(),
+                backup_models: vec![],
+                delegation_policy: Default::default(),
+                access_policy: AccessPolicy::AskFirst,
+                busy_message_mode: BusyMessageMode::Queue,
+                handoff_token_cap: 8000,
+                auto_compact_threshold_pct: 75,
+            })
+            .await
+            .unwrap();
+        let parent = engine
+            .create_root_thread(&agent.id, "parent", Some(&repo_path))
+            .await
+            .unwrap();
+        let child = engine
+            .db()
+            .create_thread(
+                &agent.id,
+                Some(&parent.id),
+                RelationshipToParent::Subagent,
+                "child",
+                RuntimeInstructionsProfile::Worker,
+                AccessPolicy::AskFirst,
+                "mock",
+                "mock-model",
+                "high",
+                Some(&repo_path),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let task = engine
+            .db()
+            .create_delegated_task(
+                Some("reconcile-dupe-test"),
+                &parent.id,
+                &child.id,
+                opensui_protocol::DelegationRole::Implementation,
+                "dupe test",
+                "task prompt",
+                IsolationMode::Shared,
+                &["src/**".to_string()],
+                None,
+                3,
+                None,
+                "mock",
+                "mock-model",
+            )
+            .await
+            .unwrap();
+
+        // Seed mission + item (DELEGATED, retry_count = 2, max_retries = 3) + WORKING
+        // attempt linked to the task.
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO missions (id, kind, name, goal_prompt, owner_agent_id, orchestrator_thread_id, status, config_json, policy_json, target_repos_json, created_at, updated_at) VALUES ('msn_dupe', 'GREENFIELD_BUILD', 'dupe', 'goal', ?, ?, 'ACTIVE', '{}', '{}', '[]', ?, ?)",
+        )
+        .bind(&agent.id)
+        .bind(&parent.id)
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mission_items (id, mission_id, item_key, kind, title, status, priority, layer_rank, depends_on_json, input_json, source_paths_json, target_paths_json, acceptance_criteria_json, retry_count, created_at, updated_at) VALUES ('itm_dupe', 'msn_dupe', 'k1', 'FEATURE', 'item', 'DELEGATED', 0, 0, '[]', ?, '[]', '[]', '[]', 2, ?, ?)",
+        )
+        .bind(r#"{"max_retries":3}"#)
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mission_attempts (id, mission_item_id, delegated_task_id, provider, model, role, status, started_at) VALUES ('att_dupe', 'itm_dupe', ?, 'mock', 'mock-model', 'implementation', 'WORKING', ?)",
+        )
+        .bind(&task.id)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        // First reconciliation: retry budget remains (2 < 3) so the item returns to
+        // READY and the retry counter increments to 3.
+        engine
+            .reconcile_mission_for_task(&task.id, opensui_missions::AttemptStatus::Failed, "first failure")
+            .await
+            .unwrap();
+        let (status, retries): (String, i64) =
+            sqlx::query_as("SELECT status, retry_count FROM mission_items WHERE id = 'itm_dupe'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "READY", "first reconcile must retry to READY, got {status}");
+        assert_eq!(retries, 3, "retry counter must increment exactly once");
+
+        // Duplicate reconciliation (e.g. cascade cancellation racing the terminal
+        // finalizer): the attempt is already terminal. Recomputing against the
+        // incremented retry_count would derive FAILED — the guarded repair must NOT
+        // overwrite the valid READY state.
+        engine
+            .reconcile_mission_for_task(&task.id, opensui_missions::AttemptStatus::Failed, "duplicate failure")
+            .await
+            .unwrap();
+        let (status, retries): (String, i64) =
+            sqlx::query_as("SELECT status, retry_count FROM mission_items WHERE id = 'itm_dupe'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "READY",
+            "duplicate reconciliation overwrote READY with a recomputed outcome: {status}"
+        );
+        assert_eq!(retries, 3, "duplicate reconciliation double-incremented the retry counter");
+
+        // Terminal-event rows: exactly one, never duplicated by the second racer.
+        let events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mission_events WHERE mission_item_id = 'itm_dupe' AND event_type = 'mission.attempt_terminal'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(events, 1, "duplicate racer emitted a second terminal event");
+    }
 }

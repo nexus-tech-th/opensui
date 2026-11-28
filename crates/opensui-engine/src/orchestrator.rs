@@ -2026,11 +2026,17 @@ impl OrchestratorEngine {
                 Ok(task)
             }
             DelegationMode::Wait => {
-                // Same ownership handoff for the inline driver: the closed loop's
-                // finalizer releases the lock, so the guard disarms before it starts.
+                // P1 R3d: the guard stays ARMED across the inline closed loop. If the
+                // caller drops or cancels this Wait future mid-flight, RAII Drop
+                // automatically releases task.id's in-memory lock — the synchronous
+                // driver has no detached task whose finalizer could guarantee that.
+                // Once the loop finishes (its own finalizer has already released the
+                // lock; release is idempotent), the guard stands down.
+                let wait_result = self
+                    .run_delegated_child_closed_loop(&task.id, &repo_key)
+                    .await;
                 task_lock_guard.disarm();
-                self.run_delegated_child_closed_loop(&task.id, &repo_key)
-                    .await?;
+                wait_result?;
                 Ok(self.db.get_delegated_task(&task.id).await?)
             }
         }

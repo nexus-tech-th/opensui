@@ -180,14 +180,26 @@ impl StreamingRedactor {
         for introducer in CREDENTIAL_INTRODUCERS {
             hold = hold.max(prefix_suffix_suffix_len_ci(buf, introducer));
         }
-        // `<introducer><trailing_secret_alphabet_run>`: when the buffer ends with secret
-        // alphabet characters immediately preceded by a credential introducer, the
-        // introducer itself must be inside the holdback window too — otherwise the
-        // alphabet run is held but the introducer is emitted, and when the rest of the
-        // token arrives the regex can no longer match the introducer-less fragment.
+        // P0 R3d: whitespace-tolerant introducer-at-end holdback. `Bearer\s+` in the
+        // credential regex matches MULTIPLE spaces/tabs, so an exact trailing
+        // `"Bearer  "` (introducer + extra whitespace) must be held back whole —
+        // emitting it before the token chunk arrives strips the regex context and the
+        // token leaks raw. This covers the introducer stem, any `=`/`:` separator, and
+        // all intervening trailing ASCII whitespace.
+        hold = hold.max(whitespace_tolerant_introducer_holdback(buf));
+        // `<introducer><ws><trailing_secret_alphabet_run>`: when the buffer ends with
+        // secret alphabet characters immediately preceded by a credential introducer
+        // (with any amount of intervening whitespace), the introducer itself must be
+        // inside the holdback window too — otherwise the alphabet run is held but the
+        // introducer is emitted, and when the rest of the token arrives the regex can
+        // no longer match the introducer-less fragment.
         let alpha_run = trailing_secret_alphabet_run(buf);
         if alpha_run > 0 && alpha_run < buf.len() {
             let before = &buf[..buf.len() - alpha_run];
+            let introducer_span = whitespace_tolerant_introducer_holdback(before);
+            if introducer_span > 0 {
+                hold = hold.max(alpha_run + introducer_span);
+            }
             for introducer in CREDENTIAL_INTRODUCERS {
                 if ends_with_ci(before, introducer) {
                     hold = hold.max(alpha_run + introducer.len());
@@ -245,6 +257,54 @@ fn ends_with_ci(buf: &[u8], pat: &[u8]) -> bool {
             .iter()
             .zip(pat.iter())
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Credential introducer stems (without their trailing separator). The separator —
+/// whitespace for `bearer`/`authorization`, `=` for `token`/`api_key`/`apikey`/`secret`/
+/// `password`/`psk`, `:` for `authorization` — plus any amount of trailing ASCII
+/// whitespace is handled generically by `whitespace_tolerant_introducer_holdback`.
+const INTRODUCER_STEMS: &[&[u8]] = &[
+    b"bearer",
+    b"authorization",
+    b"token",
+    b"api_key",
+    b"apikey",
+    b"secret",
+    b"password",
+    b"psk",
+];
+
+/// Length of the trailing `<stem>[=:whitespace separators]<trailing whitespace>` span
+/// at the end of `buf` — zero if the buffer does not end with a credential introducer.
+/// Trailing ASCII whitespace (capped at 64 bytes) is stripped first, then an optional
+/// single `=`/`:` separator, then the stem itself is matched case-insensitively. The
+/// returned span covers stem + separator + ALL intervening whitespace so none of the
+/// introducer context can be emitted ahead of the token it introduces. Overholding
+/// (e.g. ordinary prose ending in the word "token") is safe: emission is merely
+/// delayed, never wrong.
+fn whitespace_tolerant_introducer_holdback(buf: &[u8]) -> usize {
+    let mut core_end = buf.len();
+    let mut stripped = 0usize;
+    while core_end > 0 && stripped < 64 && buf[core_end - 1].is_ascii_whitespace() {
+        core_end -= 1;
+        stripped += 1;
+    }
+    // Strip at most one explicit `=`/`:` separator sitting between stem and whitespace.
+    let mut stem_end = core_end;
+    if stem_end > 0 && matches!(buf[stem_end - 1], b'=' | b':') {
+        stem_end -= 1;
+        // A separator can itself be preceded by whitespace (`token =`): strip that too.
+        while stem_end > 0 && buf[stem_end - 1].is_ascii_whitespace() {
+            stem_end -= 1;
+        }
+    }
+    let core = &buf[..stem_end];
+    for stem in INTRODUCER_STEMS {
+        if ends_with_ci(core, stem) {
+            return buf.len() - (core.len() - stem.len());
+        }
+    }
+    0
 }
 
 /// Length of the longest suffix of `buf` that is a prefix of `pat` — INCLUDING the
@@ -435,6 +495,49 @@ mod tests {
         assert!(out.is_empty() || !out.contains("trailingtoken"));
         out.push_str(&redactor.finish());
         assert_eq!(out, "trailingtoken");
+    }
+
+    /// P0 R3d: `Bearer\s+` matches MULTIPLE whitespace characters, so the exact sequence
+    /// push("Bearer ") -> push(" ") -> push("abcdef1234567890") -> push(" ") must leak
+    /// ZERO raw token characters — and neither the introducer nor its whitespace may be
+    /// emitted ahead of the token. Also covers tab-padded `"Bearer\t  "`.
+    #[test]
+    fn streaming_redactor_multi_whitespace_bearer_never_leaks_token() {
+        let token = "abcdef1234567890";
+        for chunks in [
+            vec!["Bearer ", " ", token, " "],
+            vec!["Bearer\t  ", token, " "],
+            vec!["Bearer ", " ", "abcdef", "1234567890", " "],
+        ] {
+            let reg = RedactionRegistry::new();
+            let mut redactor = StreamingRedactor::new(reg);
+            let mut all = String::new();
+            for chunk in &chunks {
+                let emitted = redactor.push(chunk);
+                assert!(
+                    !emitted.contains(token),
+                    "raw token leaked in chunk {chunk:?}: {emitted:?}"
+                );
+                // Before the full token has arrived, no part of the introducer context
+                // may escape either — it is what the regex keys on.
+                all.push_str(&emitted);
+                if !all.contains(token) && !all.contains("[REDACTED_SECRET]") {
+                    assert!(
+                        !all.contains("Bearer") && !all.contains("bearer"),
+                        "introducer emitted ahead of token for chunks {chunks:?}: {all:?}"
+                    );
+                }
+            }
+            all.push_str(&redactor.finish());
+            assert!(
+                !all.contains(token),
+                "reassembled stream leaks raw token for chunks {chunks:?}: {all:?}"
+            );
+            assert!(
+                all.contains("[REDACTED_SECRET]"),
+                "multi-whitespace bearer token not redacted for chunks {chunks:?}: {all:?}"
+            );
+        }
     }
 
     /// P0-1 R3c: an exact trailing credential introducer must be held back whole, so the
