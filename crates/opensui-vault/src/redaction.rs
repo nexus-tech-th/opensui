@@ -129,6 +129,11 @@ const KEY_PREFIXES: &[&str] = &[
 pub struct StreamingRedactor {
     registry: RedactionRegistry,
     pending: String,
+    /// P0 R3g: after a suspect overflow drain, continuation bytes of the same secret
+    /// token must never be emitted raw. While set, leading non-whitespace characters of
+    /// each incoming chunk are discarded (they are conceptually inside the redacted
+    /// token) until a whitespace terminator arrives.
+    swallowing_secret_token: bool,
 }
 
 impl StreamingRedactor {
@@ -136,6 +141,7 @@ impl StreamingRedactor {
         Self {
             registry,
             pending: String::new(),
+            swallowing_secret_token: false,
         }
     }
 
@@ -154,80 +160,148 @@ impl StreamingRedactor {
         if chunk.is_empty() {
             return String::new();
         }
+        // P0 R3g swallow state machine: after a suspect overflow drain, the token's
+        // continuation bytes are conceptually inside the redaction marker. Discard
+        // leading non-whitespace until the whitespace terminator proves the token ended.
+        let mut chunk = chunk;
+        if self.swallowing_secret_token {
+            let skip: usize = chunk
+                .chars()
+                .take_while(|c| !c.is_whitespace())
+                .map(char::len_utf8)
+                .sum();
+            if skip == chunk.len() {
+                // Entire chunk is token continuation: swallow it completely and stay
+                // in the swallowing state for the next chunk.
+                return String::new();
+            }
+            self.swallowing_secret_token = false;
+            chunk = &chunk[skip..];
+            if chunk.is_empty() {
+                return String::new();
+            }
+        }
         self.pending.push_str(chunk);
         self.contain_unclosed_pem();
+        let mut out = String::new();
         let emit_end = self.emit_end();
-        if emit_end == 0 && self.pending.len() > MAX_PENDING_BYTES {
-            // P0 R3f: hard general memory bound. A giant unbroken non-whitespace blob or
-            // endless post-introducer whitespace would otherwise buffer without limit.
-            return self.overflow_drain();
+        if emit_end > 0 {
+            let prefix: String = self.pending.drain(..emit_end).collect();
+            out.push_str(&self.registry.redact_text(&prefix));
         }
-        if emit_end == 0 {
-            return String::new();
+        // P1 R3g: UNCONDITIONAL post-drain memory bound. The overflow drain runs after
+        // normal emission regardless of whether anything was emitted — a small benign
+        // prefix can otherwise ride out while a giant held-back tail overgrows the
+        // buffer (e.g. `safe ` + 100k token chars emits `safe ` then must still drain).
+        while self.pending.len() > MAX_PENDING_BYTES {
+            let before_len = self.pending.len();
+            let drained = self.overflow_drain();
+            out.push_str(&drained);
+            if self.pending.len() >= before_len {
+                // Progress guarantee: never spin if a future drain path fails to shrink.
+                break;
+            }
         }
-        let prefix: String = self.pending.drain(..emit_end).collect();
-        self.registry.redact_text(&prefix)
+        out
     }
 
-    /// Bounded fail-safe drain for an overlarge fully-held-back pending buffer. Three
-    /// cases, always preserving the trailing context a future secret completion needs:
+    /// Bounded fail-safe drain for an overlarge pending buffer (P0/P1 R3g). Three cases:
     ///
-    /// 1. Endless post-introducer whitespace (`Bearer` + 100k spaces): whitespace itself
-    ///    is never secret material, so the excess whitespace is emitted raw while the
-    ///    introducer sentinel (stem + a single whitespace) stays buffered — a subsequent
-    ///    token still completes the regex shape and is redacted whole.
-    /// 2. Suspect content (unclosed PEM, active introducer, builtin match, key-prefix or
-    ///    registered-literal presence): the overflow is collapsed into one
-    ///    `[REDACTED_SECRET]` marker — fail-safe collateral redaction beats a leak.
-    /// 3. Benign content (no secret-like context at all): the overflow prefix is emitted
-    ///    through `redact_text` exactly like a normal emission.
-    ///
-    /// In cases 2 and 3 the trailing `MAX_PENDING_BYTES / 2` bytes stay buffered so the
-    /// trailing non-whitespace run and any introducer context survive for completion.
+    /// 1. The ENTIRE buffer is exactly `<introducer><whitespace>` (no token chars yet):
+    ///    excess whitespace — never secret material — is emitted raw while a compressed
+    ///    introducer sentinel (stem + one whitespace char) stays buffered, so a
+    ///    subsequent token still completes the regex shape and redacts whole.
+    /// 2. Suspect content (unclosed PEM, active introducer at end-of-buffer or before
+    ///    the trailing non-whitespace run, builtin match, key-prefix, registered
+    ///    literal): ALL of pending is drained — zero raw suspect bytes retained, because
+    ///    a retained tail would later emit raw once its introducer context is gone. One
+    ///    `[REDACTED_SECRET]` marker is emitted, and when the buffer ended mid-token the
+    ///    `swallowing_secret_token` state machine discards continuation bytes.
+    /// 3. Benign content (no secret-like context anywhere): the overflow prefix is
+    ///    emitted through `redact_text` exactly like a normal emission, keeping only the
+    ///    trailing `MAX_PENDING_BYTES / 2` bytes buffered for completion.
     fn overflow_drain(&mut self) -> String {
         const TAIL_BYTES: usize = MAX_PENDING_BYTES / 2;
 
-        // Case 1: endless post-introducer whitespace compression.
-        let core_len = self.pending.trim_end().len();
-        if core_len < self.pending.len()
-            && whitespace_tolerant_introducer_holdback(&self.pending) > 0
-        {
-            let first_ws_len = self.pending[core_len..]
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(0);
-            let sentinel_len = core_len + first_ws_len;
-            if self.pending.len() - sentinel_len > 0 {
-                let excess: String = self.pending.drain(sentinel_len..).collect();
-                return self.registry.redact_text(&excess);
+        // Case 1: the ENTIRE buffer is exactly `<introducer><whitespace>` — no token
+        // characters have arrived yet. Whitespace itself is never secret material, so
+        // the excess whitespace is emitted raw while the compressed introducer sentinel
+        // (stem + exactly one whitespace char) stays buffered: a subsequent token still
+        // completes the regex shape and redacts whole. Any content before the
+        // introducer disqualifies this case — collateral compression of user text is
+        // only acceptable when the content is provably pure whitespace.
+        let introducer_span = whitespace_tolerant_introducer_holdback(&self.pending);
+        if introducer_span > 0 {
+            let introducer_start = self.pending.len() - introducer_span;
+            let before_introducer = &self.pending[..introducer_start];
+            if before_introducer.trim().is_empty() {
+                let core_len = self.pending.trim_end().len();
+                if core_len < self.pending.len() {
+                    let first_ws_len = self.pending[core_len..]
+                        .chars()
+                        .next()
+                        .map(char::len_utf8)
+                        .unwrap_or(0);
+                    let sentinel_len = core_len + first_ws_len;
+                    if self.pending.len() > sentinel_len {
+                        let excess: String = self.pending.drain(sentinel_len..).collect();
+                        return self.registry.redact_text(&excess);
+                    }
+                }
             }
         }
 
-        // Cases 2/3: keep a bounded trailing tail, drain the overflow prefix.
-        let tail_len = TAIL_BYTES.min(self.pending.len());
-        let mut drain_end = self.pending.len() - tail_len;
-        drain_end = floor_char_boundary(&self.pending, drain_end);
-        if drain_end == 0 {
-            return String::new();
-        }
+        // Suspect detection mirrors the holdback analysis: unclosed PEM, introducer at
+        // end-of-buffer or immediately before the trailing non-whitespace run (covers
+        // Unicode-token continuations the regex charset cannot see), any builtin regex
+        // match, builtin key-prefix, or registered literal presence.
+        let nonws_run = trailing_non_whitespace_run(&self.pending);
+        let introducer_before_run = nonws_run > 0
+            && nonws_run < self.pending.len()
+            && whitespace_tolerant_introducer_holdback(
+                &self.pending[..self.pending.len() - nonws_run],
+            ) > 0;
         let suspect = self.unclosed_pem_clamp().is_some()
-            || whitespace_tolerant_introducer_holdback(&self.pending) > 0
+            || introducer_span > 0
+            || introducer_before_run
             || builtin_regexes().iter().any(|re| re.is_match(&self.pending))
             || KEY_PREFIXES.iter().any(|prefix| self.pending.contains(prefix))
             || {
                 let guard = self.registry.patterns.read().expect("redaction lock");
                 guard.iter().any(|pat| !pat.is_empty() && self.pending.contains(pat.as_str()))
             };
-        let drained: String = self.pending.drain(..drain_end).collect();
+
         if suspect {
-            // Fail-safe: collapse the suspect overflow into a single marker. The drained
-            // text is discarded — never emitted, never logged.
-            let _ = drained;
-            "[REDACTED_SECRET]".to_string()
-        } else {
-            self.registry.redact_text(&drained)
+            // P0 R3g: drain ALL of pending — retaining even a 32 KiB tail would keep raw
+            // suspect bytes whose introducer context was in the drained prefix, and they
+            // would later emit raw. The entire buffer collapses into ONE marker. If the
+            // drained buffer ended mid-token (non-whitespace tail), the swallowing state
+            // machine discards the token's continuation bytes in subsequent chunks.
+            let ended_mid_token = self
+                .pending
+                .chars()
+                .last()
+                .map(|c| !c.is_whitespace())
+                .unwrap_or(false);
+            self.pending.clear();
+            if ended_mid_token {
+                self.swallowing_secret_token = true;
+            }
+            return "[REDACTED_SECRET]".to_string();
         }
+
+        // Benign content: no secret-like context anywhere, so the overflow prefix is
+        // emitted through redact_text exactly like a normal emission. The trailing
+        // TAIL_BYTES stay buffered so the trailing non-whitespace run can still
+        // complete — benign text is never destroyed.
+        let tail_len = TAIL_BYTES.min(self.pending.len());
+        let mut drain_end = self.pending.len() - tail_len;
+        drain_end = floor_char_boundary(&self.pending, drain_end);
+        if drain_end == 0 {
+            return String::new();
+        }
+        let drained: String = self.pending.drain(..drain_end).collect();
+        self.registry.redact_text(&drained)
     }
 
     /// Byte index up to which the raw pending buffer is provably safe to emit: every
@@ -662,6 +736,81 @@ mod tests {
         assert!(out.is_empty() || !out.contains("trailingtoken"));
         out.push_str(&redactor.finish());
         assert_eq!(out, "trailingtoken");
+    }
+
+    /// P0 R3g repro 1: `Bearer` + 100k spaces + token in ONE chunk overflows mid-token.
+    /// The suspect drain must consume ALL raw bytes, emit exactly one marker, and the
+    /// swallowing state machine must eat any continuation — zero raw token chars leak.
+    #[test]
+    fn overflow_single_chunk_spaced_bearer_token_never_leaks_tail() {
+        let token = "abcdef1234567890";
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let chunk = format!("Bearer{}{}", " ".repeat(100_000), token);
+        let mut all = redactor.push(&chunk);
+        assert!(
+            redactor.pending_len() <= MAX_PENDING_BYTES,
+            "pending overgrew bound: {}",
+            redactor.pending_len()
+        );
+        all.push_str(&redactor.push(" "));
+        all.push_str(&redactor.finish());
+        assert!(
+            !all.contains(token),
+            "raw token chars leaked: {all:?}"
+        );
+        // No tail fragment of the token may survive either.
+        for frag in ["abcdef", "1234567890", "cdef1234"] {
+            assert!(!all.contains(frag), "token fragment {frag} leaked: {all:?}");
+        }
+        assert!(
+            all.contains("[REDACTED_SECRET]"),
+            "suspect overflow must emit a redaction marker: {all:?}"
+        );
+    }
+
+    /// P0 R3g repro 2: `Bearer ` + 100k token chars overflows mid-token, and the NEXT
+    /// chunk is continuation material. The swallowing state machine must discard the
+    /// continuation until whitespace — zero raw x/y bytes leak.
+    #[test]
+    fn overflow_token_continuation_is_swallowed_until_whitespace() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let chunk = format!("Bearer {}", "x".repeat(100_000));
+        let mut all = redactor.push(&chunk);
+        assert!(redactor.pending_len() <= MAX_PENDING_BYTES);
+        all.push_str(&redactor.push("yyyy "));
+        all.push_str(&redactor.finish());
+        assert!(
+            !all.contains("xxxx") && !all.contains("yyyy"),
+            "raw token continuation leaked: {:?}",
+            &all[..all.len().min(200)]
+        );
+        assert!(
+            all.contains("[REDACTED_SECRET]"),
+            "suspect overflow must emit a redaction marker"
+        );
+        // Stream shape: exactly one marker followed by the terminating whitespace.
+        assert_eq!(all, "[REDACTED_SECRET] ", "unexpected stream shape: {all:?}");
+    }
+
+    /// P1 R3g: the post-drain memory bound is unconditional — even when a small benign
+    /// prefix emits normally, the giant held-back tail must drain in the same push.
+    #[test]
+    fn post_drain_memory_bound_applies_even_after_normal_emission() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let out = redactor.push(&format!("safe {}", "a".repeat(100_000)));
+        assert!(
+            out.starts_with("safe "),
+            "benign prefix must emit normally: {:?}",
+            &out[..out.len().min(40)]
+        );
+        assert!(
+            redactor.pending_len() <= MAX_PENDING_BYTES,
+            "pending exceeds hard bound after emission: {}",
+            redactor.pending_len()
+        );
     }
 
     /// P0 R3f probe 1: `psk=[^\s&]+` accepts punctuation, so the trailing holdback must
