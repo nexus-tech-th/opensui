@@ -1613,6 +1613,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "opensui-sandbox"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "chrono",
+ "opensui-db",
+ "opensui-protocol",
+ "opensui-vault",
+ "opensui-worktree",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "opensui-server"
 version = "0.1.0"
 dependencies = [
@@ -1641,6 +1662,26 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "opensui-verify"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chrono",
+ "opensui-db",
+ "opensui-protocol",
+ "opensui-sandbox",
+ "opensui-vault",
+ "opensui-worktree",
+ "serde",
+ "serde_json",
+ "sqlx",
  "tempfile",
  "thiserror",
  "tokio",

@@ -5,10 +5,12 @@ members = [
     "crates/opensui-db",
     "crates/opensui-vault",
     "crates/opensui-worktree",
+    "crates/opensui-sandbox",
     "crates/opensui-knowledge",
     "crates/opensui-index",
     "crates/opensui-acp",
     "crates/opensui-missions",
+    "crates/opensui-verify",
     "crates/opensui-mcp",
     "crates/opensui-engine",
     "crates/opensui-server",
@@ -58,10 +60,12 @@ opensui-protocol = { path = "crates/opensui-protocol" }
 opensui-db = { path = "crates/opensui-db" }
 opensui-vault = { path = "crates/opensui-vault" }
 opensui-worktree = { path = "crates/opensui-worktree" }
+opensui-sandbox = { path = "crates/opensui-sandbox" }
 opensui-knowledge = { path = "crates/opensui-knowledge" }
 opensui-index = { path = "crates/opensui-index" }
 opensui-acp = { path = "crates/opensui-acp" }
 opensui-missions = { path = "crates/opensui-missions" }
+opensui-verify = { path = "crates/opensui-verify" }
 opensui-mcp = { path = "crates/opensui-mcp" }
 opensui-engine = { path = "crates/opensui-engine" }
 opensui-server = { path = "crates/opensui-server" }
