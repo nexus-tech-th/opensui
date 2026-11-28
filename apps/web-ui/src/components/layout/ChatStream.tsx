@@ -1,7 +1,7 @@
-import { useMemo, useRef } from 'react';
-import { ArrowDown, CircleAlert, ExternalLink, ListChecks, MessageCircle, Plus, RefreshCw, X } from 'lucide-react';
+import { Fragment, useMemo, useRef, type CSSProperties } from 'react';
+import { ArrowDown, ArrowUpRight, CircleAlert, ExternalLink, Plus, RefreshCw, X } from 'lucide-react';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
-import { cx, hexToRgba, mixHex, timeAgo } from '../../lib/utils';
+import { cx, timeAgo } from '../../lib/utils';
 import { accessPolicyLabel } from '../../lib/wire';
 import { useWorkspace, type PendingSend } from '../../state/workspace';
 import type { Agent, ThreadMessage } from '../../types/protocol';
@@ -9,6 +9,7 @@ import { DelegatedTaskCard } from '../chat/DelegatedTaskCard';
 import { ReviewGuideCard } from '../chat/ReviewGuideCard';
 import { useDropletOccluder } from '../sui-droplet-3d';
 import { EmptyState } from '../ui/EmptyState';
+import { Markdown } from '../ui/Markdown';
 import { InlineError, PanelError } from '../ui/PanelError';
 import { sandboxBadge } from './ChatHeader';
 
@@ -16,26 +17,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function MentionRichText({ content, agents }: { content: string; agents: Agent[] }) {
-  const parts = content.split(/(@[A-Za-z][\w-]*)/g);
-  return (
-    <>
-      {parts.map((part, index) => {
-        if (!part.startsWith('@')) return <span key={index}>{part}</span>;
-        const agent = agents.find((item) => item.name.toLowerCase() === part.slice(1).toLowerCase());
-        if (!agent) return <span key={index}>{part}</span>;
-        return (
-          <span
-            key={index}
-            className="mx-0.5 inline-flex items-center rounded-full px-1.5 py-0.5 text-[0.9em] font-black"
-            style={{ background: hexToRgba(agent.droplet_config.primary_color, 0.24), color: mixHex(agent.droplet_config.primary_color, '#123047', 0.55) }}
-          >
-            {part}
-          </span>
-        );
-      })}
-    </>
-  );
+/** Turns `@Name` into a chip tinted with that teammate's colour. */
+export function mentionRenderer(agents: Agent[]) {
+  return (text: string, key: number) => {
+    const parts = text.split(/(@[A-Za-z][\w-]*)/g);
+    if (parts.length === 1) return text;
+    return (
+      <Fragment key={key}>
+        {parts.map((part, index) => {
+          const agent = part.startsWith('@') ? agents.find((item) => item.name.toLowerCase() === part.slice(1).toLowerCase()) : undefined;
+          if (!agent) return part;
+          return (
+            <span key={index} className="mention" style={{ '--agent': agent.droplet_config.primary_color } as CSSProperties}>
+              {part}
+            </span>
+          );
+        })}
+      </Fragment>
+    );
+  };
 }
 
 export function MessageBubble({ message, agent, agents }: { message: ThreadMessage; agent?: Agent; agents: Agent[] }) {
@@ -44,46 +44,58 @@ export function MessageBubble({ message, agent, agents }: { message: ThreadMessa
   const isUser = message.role === 'user' && message.created_by === 'user';
   const isSystem = !isUser && (message.role === 'system' || message.role === 'tool_summary' || message.role === 'user');
   const color = agent?.droplet_config.primary_color ?? '#5cc8ff';
+  const renderText = mentionRenderer(agents);
 
   if (isSystem) {
     return (
-      <div className="mx-auto max-w-2xl rounded-2xl border border-sky-100/70 bg-white/40 px-3 py-2 text-center text-xs font-bold break-words whitespace-pre-wrap text-slate-500 backdrop-blur">
-        <MentionRichText content={message.content} agents={agents} />
-        <div className="mt-0.5 text-[9px] font-black tracking-wide text-slate-400 uppercase">{message.created_by.replaceAll('_', ' ')} · not you</div>
+      <div className="mx-auto flex max-w-[620px] flex-col items-center gap-1 px-3 text-center">
+        <Markdown variant="chat" source={message.content} renderText={renderText} className="text-[12.5px] text-ink-3" />
+        <div className="font-mono text-[10px] tracking-[0.07em] text-ink-3 uppercase opacity-80">{message.created_by.replaceAll('_', ' ')} · not you</div>
       </div>
     );
   }
 
-  return (
-    <div className={cx('flex w-full', isUser ? 'justify-end' : 'justify-start')}>
-      <div
-        className={cx('max-w-[86%] min-w-0 rounded-[1.45rem] border px-4 py-3 shadow-md md:max-w-[74%]', isUser ? 'rounded-br-md border-sky-300/60 text-white' : 'rounded-bl-md text-slate-700')}
-        style={
-          isUser
-            ? { background: 'linear-gradient(135deg,#38bdf8,#4f8dff)' }
-            : {
-                background: `linear-gradient(145deg, ${hexToRgba(color, 0.24)}, rgba(255,255,255,0.76))`,
-                borderColor: hexToRgba(color, 0.34),
-                boxShadow: `0 10px 30px ${hexToRgba(color, 0.13)}`,
-              }
-        }
-      >
-        <div className={cx('mb-1 flex items-center gap-2 text-[10px] font-black tracking-wide uppercase', isUser ? 'text-sky-50/80' : 'text-slate-400')}>
-          <span>{isUser ? 'You' : agent?.name ?? 'Agent'}</span>
+  const streaming = metadata.streaming === true && (
+    <span className="typing-dots" aria-label="Still writing">
+      <i />
+      <i />
+      <i />
+    </span>
+  );
+
+  if (isUser) {
+    return (
+      <div className="flex w-full flex-col items-end gap-1">
+        <div className="user-bubble max-w-[86%] min-w-0 rounded-[14px] rounded-br-[5px] px-3.5 py-2.5 text-sm md:max-w-[76%]">
+          <Markdown variant="chat" source={message.content} renderText={renderText} />
+          {streaming}
+        </div>
+        <div className="flex gap-1.5 px-1 text-[11px] text-ink-3">
+          <span className="font-medium text-ink-2">You</span>
           <span aria-hidden>·</span>
           <span>{timeAgo(message.created_at)}</span>
         </div>
-        <div className="text-sm leading-relaxed font-semibold break-words whitespace-pre-wrap">
-          <MentionRichText content={message.content} agents={agents} />
-          {metadata.streaming === true && (
-            <span className="typing-dots" aria-label="Still writing">
-              <i />
-              <i />
-              <i />
-            </span>
-          )}
+      </div>
+    );
+  }
+
+  const wide = metadata.ui_card === 'review_guide';
+  return (
+    <div className="flex w-full justify-start">
+      <div
+        className={cx('agent-card max-w-full min-w-0 rounded-[14px] rounded-tl-[5px] px-3.5 py-3 md:max-w-[88%]', wide && 'w-full md:w-[88%]')}
+        style={{ '--agent': color } as CSSProperties}
+      >
+        <div className="mb-1 flex items-center gap-2">
+          <span className="size-2 shrink-0 rounded-full" style={{ background: color }} aria-hidden />
+          <span className="truncate text-xs font-semibold text-ink">{agent?.name ?? 'Agent'}</span>
+          <span className="shrink-0 text-[11px] text-ink-3">{timeAgo(message.created_at)}</span>
         </div>
-        {metadata.ui_card === 'review_guide' && <ReviewGuideCard metadata={metadata} />}
+        <div className="text-sm text-ink">
+          <Markdown variant="chat" source={message.content} renderText={renderText} />
+          {streaming}
+        </div>
+        {wide && <ReviewGuideCard metadata={metadata} />}
       </div>
     </div>
   );
@@ -95,25 +107,25 @@ function PendingBubble({ send }: { send: PendingSend }) {
   const queued = send.status === 'queued';
   return (
     <div className="flex w-full justify-end">
-      <div className={cx('max-w-[86%] rounded-[1.45rem] rounded-br-md border border-dashed px-4 py-3 md:max-w-[74%]', failed ? 'border-rose-300 bg-rose-50/90' : 'border-sky-300 bg-sky-50/80')}>
-        <div className={cx('mb-1 text-[10px] font-black tracking-wide uppercase', failed ? 'text-rose-600' : 'text-sky-600')}>
+      <div className={cx('max-w-[86%] min-w-0 rounded-[14px] rounded-br-[5px] border border-dashed px-3.5 py-2.5 md:max-w-[76%]', failed ? 'border-bad bg-bad-soft' : 'border-accent-line bg-accent-soft')}>
+        <div className={cx('eyebrow mb-1', failed ? 'text-bad!' : 'text-accent!')}>
           {failed ? 'Not delivered' : queued ? 'Queued on the daemon' : `Sending · ${send.mode}`}
         </div>
-        <div className="text-sm leading-relaxed font-semibold break-words whitespace-pre-wrap text-slate-700">{send.content}</div>
+        <div className="text-sm leading-[1.6] break-words whitespace-pre-wrap text-ink">{send.content}</div>
         {queued && (
-          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-sky-700">
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-2">
             <span>It runs when the agent is free, then joins the chat.</span>
-            <button type="button" onClick={() => dismissPendingSend(send.id)} className="underline" title="Hides this note only; the message stays queued">
+            <button type="button" onClick={() => dismissPendingSend(send.id)} className="underline underline-offset-2" title="Hides this note only; the message stays queued">
               Hide note
             </button>
           </div>
         )}
         {failed && (
           <div role="alert" className="mt-2">
-            <div className="text-xs font-bold text-rose-700">{send.error}</div>
+            <div className="text-xs text-bad">{send.error}</div>
             <div className="mt-2 flex flex-wrap gap-2">
-              <button type="button" onClick={() => void retryPendingSend(send.id)} className="icon-button h-8 rounded-full px-3 text-[11px] font-black">
-                <RefreshCw className="mr-1 size-3.5" /> Retry
+              <button type="button" onClick={() => void retryPendingSend(send.id)} className="icon-button h-8 px-3">
+                <RefreshCw className="size-3.5" /> Retry
               </button>
               <button
                 type="button"
@@ -121,7 +133,7 @@ function PendingBubble({ send }: { send: PendingSend }) {
                   seedComposer(send.content);
                   dismissPendingSend(send.id);
                 }}
-                className="icon-button h-8 rounded-full px-3 text-[11px] font-black"
+                className="icon-button h-8 px-3"
               >
                 Edit
               </button>
@@ -160,25 +172,22 @@ function FirstRunFitCard({ agent }: { agent: Agent }) {
     ['Access', accessPolicyLabel(agent.access_policy)],
   ];
   return (
-    <section className="soft-card mx-auto w-full max-w-xl rounded-3xl p-5 text-center">
-      <div className="mx-auto mb-3 grid size-12 place-items-center rounded-3xl bg-sky-100 text-sky-600">
-        <MessageCircle className="size-6" />
-      </div>
-      <h2 className="text-lg font-black text-slate-800">{agent.name} is ready to chat</h2>
-      <dl className="mt-3 grid gap-1.5 text-left text-xs font-bold">
+    <section className="card mx-auto w-full max-w-lg p-5">
+      <h2 className="page-title">{agent.name} is ready to chat</h2>
+      <dl className="mt-3 divide-y divide-line border-y border-line">
         {facts.map(([term, detail]) => (
-          <div key={term} className="flex gap-2 rounded-2xl bg-white/60 px-3 py-1.5">
-            <dt className="w-20 shrink-0 text-slate-400">{term}</dt>
-            <dd className="min-w-0 break-all text-slate-700">{detail}</dd>
+          <div key={term} className="flex gap-3 py-2 text-[13px]">
+            <dt className="w-20 shrink-0 text-ink-3">{term}</dt>
+            <dd className={cx('min-w-0 break-words text-ink', term === 'Workspace' && 'font-mono text-xs leading-5 break-all')}>{detail}</dd>
           </div>
         ))}
       </dl>
-      <p className="mt-4 text-xs font-bold text-slate-500">Pick a gentle first task — it lands in the composer for you to edit.</p>
-      <div className="mt-2 grid gap-2 text-left text-xs font-bold text-slate-600">
+      <p className="hint mt-4">Pick a gentle first task — it lands in the composer for you to edit.</p>
+      <div className="mt-2 flex flex-col gap-1.5">
         {FIRST_STEPS.map((item) => (
-          <button key={item} type="button" onClick={() => seedComposer(item)} className="flex items-center gap-2 rounded-2xl bg-white/60 p-2 text-left transition hover:-translate-y-0.5 hover:bg-white">
-            <ListChecks className="size-4 shrink-0 text-emerald-500" />
-            {item}
+          <button key={item} type="button" onClick={() => seedComposer(item)} className="icon-button h-auto min-h-10 justify-between gap-3 px-3 py-2 text-left whitespace-normal">
+            <span>{item}</span>
+            <ArrowUpRight className="size-4 shrink-0 text-ink-3" />
           </button>
         ))}
       </div>
@@ -190,7 +199,7 @@ function NewMessagesPill({ count, onJump }: { count: number; onJump: () => void 
   const ref = useRef<HTMLButtonElement>(null);
   useDropletOccluder(ref);
   return (
-    <button ref={ref} type="button" onClick={onJump} className="new-messages-pill cute-button absolute bottom-3 left-1/2 flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-black">
+    <button ref={ref} type="button" onClick={onJump} className="new-messages-pill cute-button absolute bottom-3 left-1/2 h-8 rounded-full px-3.5 text-xs shadow-pop">
       <ArrowDown className="size-3.5" />
       New messages ↓<span className="sr-only">: {count}</span>
     </button>
@@ -219,8 +228,8 @@ export function ChatStream() {
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={ref} onScroll={onScroll} onWheel={onUserScrollIntent} onTouchMove={onUserScrollIntent} className="chat-scroll h-full overflow-y-auto px-3 py-4 md:px-5">
-        <div className="mx-auto flex max-w-4xl flex-col gap-4">
+      <div ref={ref} onScroll={onScroll} onWheel={onUserScrollIntent} onTouchMove={onUserScrollIntent} className="chat-scroll h-full overflow-y-auto px-3 py-4 md:px-6 md:py-5">
+        <div className="mx-auto flex max-w-[780px] flex-col gap-4">
           {!agent && (state.panelErrors.agents ? (
             <PanelError panel="agents" />
           ) : (
@@ -228,12 +237,12 @@ export function ChatStream() {
               title="Summon your first droplet"
               mascot="welcome"
               action={
-                <button type="button" onClick={() => openStudio(null)} className="cute-button flex items-center gap-2 rounded-full px-4 py-2.5 text-sm font-black">
-                  <Plus className="size-4" /> Summon New Droplet
+                <button type="button" onClick={() => openStudio(null)} className="cute-button h-9 px-4">
+                  <Plus className="size-4" /> New Droplet
                 </button>
               }
             >
-              Each droplet is a persistent teammate with its own workspace, model, and permissions. 💧
+              Each droplet is a persistent teammate with its own workspace, model, and permissions.
             </EmptyState>
           ))}
           {agent && !thread && (state.panelErrors.threads ? (
@@ -243,7 +252,7 @@ export function ChatStream() {
               title={`${agent.name} has no chat yet`}
               mascot="curious"
               action={
-                <button type="button" onClick={() => void createSideThread('Main Chat')} className="cute-button rounded-full px-4 py-2.5 text-sm font-black">
+                <button type="button" onClick={() => void createSideThread('Main Chat')} className="cute-button h-9 px-4">
                   Start Main Chat
                 </button>
               }
@@ -253,8 +262,8 @@ export function ChatStream() {
           ))}
           {loadError && thread && <InlineError title="Couldn’t load this chat" detail={loadError} onRetry={() => void retryThread(thread.id)} />}
           {loading && (
-            <div role="status" className="soft-card mx-auto rounded-full px-4 py-2 text-xs font-black text-sky-700">
-              <span className="animate-pulse-soft inline-block">Gathering the conversation… 💧</span>
+            <div role="status" className="card mx-auto rounded-full px-4 py-2 text-xs text-ink-2">
+              <span className="animate-pulse-soft inline-block">Gathering the conversation…</span>
             </div>
           )}
           {/* Only claim a chat is empty once we know it is. */}
@@ -268,27 +277,29 @@ export function ChatStream() {
             ))}
           </div>
           {delegations.length > 0 && (
-            <section className="mt-2 space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-xs font-black tracking-wide text-sky-800/70 uppercase">Delegated subagents</h2>
-                  <div className="text-[11px] font-bold text-slate-500">Each card shows its own provider and isolation.</div>
+            <section className="mt-1">
+              <div className="mb-2 flex items-end justify-between gap-3 px-0.5">
+                <div className="min-w-0">
+                  <h2 className="eyebrow">Delegated subagents</h2>
+                  <div className="hint">Each card shows its own provider and isolation.</div>
                 </div>
-                <button type="button" disabled={Boolean(state.busy.delegate)} onClick={() => void delegateReviewer()} className="icon-button h-8 rounded-full px-2.5 text-[11px] font-black">
-                  <ExternalLink className="mr-1 size-3.5" />
+                <button type="button" disabled={Boolean(state.busy.delegate)} onClick={() => void delegateReviewer()} className="icon-button h-8 shrink-0 px-2.5 max-md:h-10">
+                  <ExternalLink className="size-3.5" />
                   {state.busy.delegate ? 'Delegating…' : 'Fresh review'}
                 </button>
               </div>
-              {delegations.map((task) => (
-                <DelegatedTaskCard key={task.id} task={task} parentAgent={agent} />
-              ))}
+              <div className="card divide-y divide-line overflow-hidden">
+                {delegations.map((task) => (
+                  <DelegatedTaskCard key={task.id} task={task} parentAgent={agent} />
+                ))}
+              </div>
             </section>
           )}
           {state.connectionMode === 'demo' && (
-            <div className="mx-auto flex items-center gap-2 rounded-full bg-white/35 px-3 py-1.5 text-[10px] font-black text-sky-700/70">
-              <CircleAlert className="size-3.5" />
+            <p className="hint mx-auto text-center text-balance">
+              <CircleAlert className="mr-1.5 inline size-3.5 align-[-2px]" />
               Demo mode: everything here is sample data, and nothing runs
-            </div>
+            </p>
           )}
         </div>
       </div>

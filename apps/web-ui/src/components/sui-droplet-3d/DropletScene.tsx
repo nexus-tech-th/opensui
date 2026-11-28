@@ -6,11 +6,11 @@ import { mixHex } from '../../lib/utils';
 import { DragonFeatures, DropletEyewearMesh, DropletHeadgearMesh } from './accessories';
 import { getStudioEnvironment } from './environment';
 import { DropletFace } from './expressions';
-import { getDropletGeometry, type DropletDetail } from './geometry';
+import { eyeExpression, eyeStyle, isWorkingStatus } from './eyes';
+import { getDropletGeometry, getFeltTexture, getSoftGlowTexture, type DropletDetail } from './geometry';
 import { DropletMotionContext, STILL_TIME, useDropletMotion, useMotionClock } from './motion';
 import {
   BubbleParticles,
-  DropletArms,
   NeedsYouAlert,
   OrbitMiniDroplets,
   SleepZzz,
@@ -18,6 +18,7 @@ import {
   SweatDrop,
 } from './particles';
 import { gazeAngles } from './pointer';
+import { profileBounds } from './profiles';
 import type { DropletRecord } from './viewRegistry';
 
 export interface DropletSceneProps {
@@ -34,11 +35,13 @@ export interface DropletSceneProps {
   orbitColors?: string[];
   /** Bump to give the droplet a springy poke. */
   nudge?: number;
+  /** Set when the surrounding UI already shows its own needs-you badge. */
+  hideAlert?: boolean;
 }
 
 /**
  * `lite` materials stay single-pass: any transmissive mesh makes three render the whole view
- * twice, which is wasted on a 44px avatar. Only hero droplets get real refraction.
+ * twice, which is wasted on a 40px avatar. Only hero droplets get real refraction.
  */
 function BodyMaterial({ config, detail }: { config: SuiDropletConfig; detail: DropletDetail }) {
   const full = detail === 'full';
@@ -48,17 +51,19 @@ function BodyMaterial({ config, detail }: { config: SuiDropletConfig; detail: Dr
         key={`jelly-${detail}`}
         color={config.primary_color}
         emissive={config.primary_color}
-        emissiveIntensity={full ? 0.08 : 0.18}
-        roughness={0.16}
-        transmission={full ? 0.34 : 0}
-        thickness={full ? 0.82 : 0}
+        emissiveIntensity={full ? 0.12 : 0.17}
+        roughness={0.2}
+        transmission={full ? 0.26 : 0}
+        thickness={full ? 0.9 : 0}
+        attenuationColor={config.primary_color}
+        attenuationDistance={1.2}
         transparent
-        opacity={full ? 0.88 : 0.95}
+        opacity={full ? 0.97 : 0.98}
         clearcoat={1}
-        clearcoatRoughness={0.1}
-        sheen={0.35}
+        clearcoatRoughness={0.07}
+        sheen={0.3}
         sheenColor={config.core_glow_color}
-        envMapIntensity={0.75}
+        envMapIntensity={0.7}
       />
     );
   }
@@ -67,13 +72,17 @@ function BodyMaterial({ config, detail }: { config: SuiDropletConfig; detail: Dr
       <meshPhysicalMaterial
         key="plush"
         color={config.primary_color}
-        roughness={0.96}
+        emissive={config.primary_color}
+        emissiveIntensity={0.1}
+        roughness={0.93}
         metalness={0}
-        // Sheen gives the soft velvet rim that reads as fuzzy felt.
-        sheen={1}
-        sheenRoughness={0.72}
-        sheenColor={mixHex(config.accent_color, '#ffffff', 0.55)}
-        envMapIntensity={0.34}
+        // Sheen gives the soft velvet rim; the speckle bump reads as woven fibre.
+        sheen={0.85}
+        sheenRoughness={0.5}
+        sheenColor={mixHex(config.primary_color, '#ffffff', 0.62)}
+        bumpMap={getFeltTexture()}
+        bumpScale={full ? 1.5 : 0.6}
+        envMapIntensity={0.3}
       />
     );
   }
@@ -82,15 +91,15 @@ function BodyMaterial({ config, detail }: { config: SuiDropletConfig; detail: Dr
       <meshPhysicalMaterial
         key={`mercury-${detail}`}
         color={config.primary_color}
-        emissive={config.accent_color}
-        emissiveIntensity={0.05}
-        metalness={0.94}
-        roughness={full ? 0.11 : 0.17}
+        emissive={config.primary_color}
+        emissiveIntensity={0.13}
+        metalness={0.74}
+        roughness={full ? 0.14 : 0.2}
         clearcoat={1}
         clearcoatRoughness={0.04}
-        iridescence={full ? 0.5 : 0.3}
-        iridescenceIOR={1.6}
-        envMapIntensity={1.35}
+        iridescence={full ? 0.42 : 0.28}
+        iridescenceIOR={1.55}
+        envMapIntensity={1.3}
       />
     );
   }
@@ -99,23 +108,92 @@ function BodyMaterial({ config, detail }: { config: SuiDropletConfig; detail: Dr
       key={`glass-${detail}`}
       color={config.primary_color}
       emissive={config.primary_color}
-      emissiveIntensity={full ? 0.07 : 0.2}
-      roughness={full ? 0.045 : 0.07}
-      metalness={full ? 0 : 0.04}
-      transmission={full ? 0.72 : 0}
-      thickness={full ? 1.18 : 0}
-      ior={1.36}
-      attenuationColor={config.core_glow_color}
-      attenuationDistance={2.4}
+      emissiveIntensity={full ? 0.12 : 0.18}
+      roughness={full ? 0.06 : 0.1}
+      metalness={0}
+      transmission={full ? 0.46 : 0}
+      thickness={full ? 1.3 : 0}
+      ior={1.34}
+      attenuationColor={config.primary_color}
+      attenuationDistance={1.35}
       transparent
-      opacity={full ? 0.88 : 0.93}
+      opacity={full ? 0.97 : 0.96}
       clearcoat={1}
-      clearcoatRoughness={0.04}
-      iridescence={0.12}
-      envMapIntensity={full ? 0.95 : 0.8}
+      clearcoatRoughness={0.03}
+      envMapIntensity={0.95}
     />
   );
 }
+
+const RIM_VERTEX = `
+  varying vec3 vNormalView;
+  varying vec3 vViewPosition;
+  void main() {
+    vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
+    vViewPosition = -viewPosition.xyz;
+    vNormalView = normalize(normalMatrix * normal);
+    gl_Position = projectionMatrix * viewPosition;
+  }
+`;
+
+// What makes water read as water: edges deepen toward the shoulders, light pools along the lower
+// crescent, and a hairline of brightness traces the whole silhouette.
+const RIM_FRAGMENT = `
+  uniform vec3 uColor;
+  uniform vec3 uDeep;
+  uniform float uStrength;
+  uniform float uDepth;
+  uniform float uPower;
+  varying vec3 vNormalView;
+  varying vec3 vViewPosition;
+  void main() {
+    vec3 normal = normalize(vNormalView);
+    float edge = 1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0);
+    float pool = smoothstep(0.1, -0.8, normal.y);
+    float deep = pow(edge, 1.45) * uDepth * (1.0 - 0.8 * pool);
+    float light = pow(edge, uPower) * uStrength * (0.18 + 1.2 * pool) + pow(edge, 5.0) * uStrength * 0.55;
+    float alpha = clamp(deep + light, 0.0, 1.0);
+    gl_FragColor = vec4((uDeep * deep + uColor * light) / max(deep + light, 0.0001), alpha);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
+const RIM: Record<SuiDropletConfig['material'], { strength: number; depth: number; power: number }> = {
+  aqua_glass: { strength: 1.05, depth: 0.82, power: 2.2 },
+  jelly_slime: { strength: 0.75, depth: 0.6, power: 2.4 },
+  plush_felt: { strength: 0.4, depth: 0.3, power: 2.1 },
+  cyber_mercury: { strength: 0.6, depth: 0.2, power: 3.1 },
+};
+
+function RimLight({ config, geometry }: { config: SuiDropletConfig; geometry: THREE.BufferGeometry }) {
+  const shader = useMemo(() => {
+    const { strength, depth, power } = RIM[config.material];
+    return {
+      uniforms: {
+        uColor: { value: new THREE.Color(mixHex(config.core_glow_color, '#ffffff', 0.3)) },
+        uDeep: { value: new THREE.Color(mixHex(config.accent_color, '#0b2a6b', 0.28)) },
+        uStrength: { value: strength },
+        uDepth: { value: depth },
+        uPower: { value: power },
+      },
+      vertexShader: RIM_VERTEX,
+      fragmentShader: RIM_FRAGMENT,
+    };
+  }, [config.material, config.core_glow_color, config.accent_color]);
+  return (
+    <mesh geometry={geometry} scale={1.004} renderOrder={2} dispose={null}>
+      <shaderMaterial key={`${config.material}-${config.core_glow_color}-${config.accent_color}`} args={[shader]} transparent depthWrite={false} />
+    </mesh>
+  );
+}
+
+const CORE_STRENGTH: Record<SuiDropletConfig['material'], number> = {
+  aqua_glass: 0.42,
+  jelly_slime: 0.26,
+  plush_felt: 0.07,
+  cyber_mercury: 0.2,
+};
 
 /** Attaches the shared studio lighting to this view's private scene. */
 function StudioEnvironment() {
@@ -125,7 +203,7 @@ function StudioEnvironment() {
     const environment = getStudioEnvironment(gl);
     if (!environment) return;
     scene.environment = environment;
-    scene.environmentIntensity = 0.72;
+    scene.environmentIntensity = 0.82;
     return () => {
       scene.environment = null;
     };
@@ -161,45 +239,25 @@ function ClipToDom({ record }: { record: DropletRecord }) {
 }
 
 
-function RoutineRadar({ color }: { color: string }) {
+/** A quiet water ripple beneath a droplet on its routine rounds. */
+function RoutineRipple({ color }: { color: string }) {
   const clock = useMotionClock();
   const group = useRef<THREE.Group>(null);
   useFrame((state) => {
     const time = clock(state.clock.elapsedTime);
     group.current?.children.forEach((child, index) => {
-      const phase = (time * 0.55 + index / 3) % 1;
-      child.scale.setScalar(0.55 + phase * 0.62);
-      child.position.y = -0.42 + phase * 0.18;
+      const phase = (time * 0.42 + index / 2) % 1;
+      child.scale.setScalar(0.62 + phase * 0.5);
+      const material = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
+      material.opacity = (1 - phase) * 0.5;
     });
   });
   return (
-    <group ref={group} rotation={[Math.PI / 2, 0, 0]}>
-      {[0, 1, 2].map((index) => (
+    <group ref={group} position={[0, -1.02, 0]} rotation={[Math.PI / 2 - 0.42, 0, 0]}>
+      {[0, 1].map((index) => (
         <mesh key={index}>
-          <torusGeometry args={[0.82, 0.012, 8, 48]} />
-          <meshBasicMaterial color={color} transparent opacity={0.24} />
-        </mesh>
-      ))}
-    </group>
-  );
-}
-
-function ThoughtBubbles({ color }: { color: string }) {
-  const clock = useMotionClock();
-  const group = useRef<THREE.Group>(null);
-  useFrame((state) => {
-    const time = clock(state.clock.elapsedTime);
-    group.current?.children.forEach((child, index) => {
-      child.position.y = 0.72 + index * 0.16 + Math.sin(time * 1.8 + index) * 0.025;
-      child.position.x = -0.52 - index * 0.1 + Math.cos(time * 1.2 + index) * 0.018;
-    });
-  });
-  return (
-    <group ref={group}>
-      {[0.052, 0.068, 0.086].map((size, index) => (
-        <mesh key={index} position={[-0.52 - index * 0.1, 0.72 + index * 0.16, 0.34]} scale={[size, size, size]}>
-          <sphereGeometry args={[1, 12, 8]} />
-          <meshBasicMaterial color={color} transparent opacity={0.52 - index * 0.08} />
+          <torusGeometry args={[0.98, 0.011, 8, 72]} />
+          <meshBasicMaterial color={color} transparent opacity={0.3} depthWrite={false} />
         </mesh>
       ))}
     </group>
@@ -211,18 +269,18 @@ function FailoverRing({ accentColor }: { accentColor: string }) {
   const ring = useRef<THREE.Mesh>(null);
   useFrame((state) => {
     if (!ring.current) return;
-    ring.current.rotation.y = clock(state.clock.elapsedTime) * 2.8;
+    ring.current.rotation.y = clock(state.clock.elapsedTime) * 2.4;
     ring.current.rotation.x = Math.PI / 2.7;
   });
   return (
     <group>
       <mesh ref={ring}>
-        <torusGeometry args={[0.88, 0.024, 8, 56]} />
-        <meshStandardMaterial color="#ff9f68" emissive="#ff9f68" emissiveIntensity={0.45} transparent opacity={0.82} />
+        <torusGeometry args={[1.1, 0.012, 8, 80]} />
+        <meshBasicMaterial color="#ff9f68" transparent opacity={0.8} />
       </mesh>
       <mesh rotation={[Math.PI / 2.7, 0.8, 0]}>
-        <torusGeometry args={[0.8, 0.015, 8, 56]} />
-        <meshStandardMaterial color={accentColor} emissive={accentColor} emissiveIntensity={0.35} transparent opacity={0.62} />
+        <torusGeometry args={[1.02, 0.008, 8, 80]} />
+        <meshBasicMaterial color={accentColor} transparent opacity={0.55} />
       </mesh>
     </group>
   );
@@ -237,7 +295,7 @@ function Hourglass({ color }: { color: string }) {
     group.current.rotation.z = Math.sin(clock(state.clock.elapsedTime) * 1.7) * 0.12;
   });
   return (
-    <group ref={group} position={[0.56, 0.34, 0.5]} scale={0.72}>
+    <group ref={group} position={[0.86, 0.56, 0.42]} scale={0.7}>
       <mesh position={[0, 0.09, 0]} rotation={[Math.PI, 0, 0]}>
         <coneGeometry args={[0.11, 0.2, 16]} />
         <meshPhysicalMaterial color={color} transparent opacity={0.58} roughness={0.08} clearcoat={1} transmission={glass} />
@@ -260,7 +318,7 @@ function TeammateLink({ color }: { color: string }) {
   useFrame((state) => {
     const time = clock(state.clock.elapsedTime);
     group.current?.children.forEach((child, index) => {
-      child.position.x = 0.62 + index * 0.14;
+      child.position.x = 1.02 + index * 0.13;
       child.position.y = 0.12 + Math.sin(time * 2.2 + index * 0.8) * 0.045;
       child.scale.setScalar(0.034 + index * 0.006);
     });
@@ -277,23 +335,6 @@ function TeammateLink({ color }: { color: string }) {
   );
 }
 
-function VerificationRing({ color }: { color: string }) {
-  const clock = useMotionClock();
-  const ref = useRef<THREE.Mesh>(null);
-  useFrame((state) => {
-    if (!ref.current) return;
-    const time = clock(state.clock.elapsedTime);
-    ref.current.rotation.z = time * 2.4;
-    ref.current.rotation.x = Math.PI / 2 + Math.sin(time * 1.4) * 0.12;
-  });
-  return (
-    <mesh ref={ref} position={[0, -0.02, 0]}>
-      <torusGeometry args={[0.86, 0.018, 8, 64]} />
-      <meshStandardMaterial color={color} emissive={color} emissiveIntensity={0.72} transparent opacity={0.78} />
-    </mesh>
-  );
-}
-
 export function DropletScene({
   config,
   status,
@@ -301,37 +342,41 @@ export function DropletScene({
   detail = 'lite',
   hovered = false,
   spin = false,
-  scale = 0.82,
+  scale = 1.04,
   reducedMotion = false,
   celebrating = false,
   orbitColors,
   nudge = 0,
+  hideAlert = false,
 }: DropletSceneProps) {
   const root = useRef<THREE.Group>(null);
   const core = useRef<THREE.Mesh>(null);
   const spring = useRef({ value: 0, velocity: 0 });
   const geometry = getDropletGeometry(config.shape, detail);
   const motion = useMemo(() => ({ reduced: reducedMotion, detail }), [reducedMotion, detail]);
+  const look = eyeExpression(config.resting_expression, status, celebrating);
+  const asleep = eyeStyle(config.resting_expression, status, celebrating).kind === 'sleep';
 
   // A damped spring supplies the squash-and-stretch whenever something grabs the droplet's attention.
   const wantsAttention = status === 'NEEDS_YOU' || status === 'NEEDS_REVIEW' || celebrating;
   useEffect(() => {
-    if (hovered) spring.current.velocity += 3.1;
+    if (hovered) spring.current.velocity += 2.6;
   }, [hovered]);
   useEffect(() => {
-    if (wantsAttention) spring.current.velocity += 4.2;
+    if (wantsAttention) spring.current.velocity += 3.6;
   }, [wantsAttention]);
   useEffect(() => {
-    if (nudge > 0) spring.current.velocity += 4.8;
+    if (nudge > 0) spring.current.velocity += 4.4;
   }, [nudge]);
 
   useFrame((state, delta) => {
     if (!root.current) return;
     const time = reducedMotion ? STILL_TIME : state.clock.elapsedTime;
-    const jelly = config.material === 'jelly_slime' ? 1.45 : 1;
-    const active = status === 'CODING' || status === 'VERIFYING' || status === 'SELF_HEALING' || status === 'NEEDS_REVIEW';
-    const frequency = status === 'PAUSED' ? 0.82 : active ? 4.1 : 1.55;
-    const amplitude = (status === 'PAUSED' ? 0.012 : active ? 0.047 : 0.026) * jelly * (hovered ? 1.35 : 1);
+    const jelly = config.material === 'jelly_slime' ? 1.4 : 1;
+    const active = isWorkingStatus(status) || status === 'SELF_HEALING' || status === 'NEEDS_REVIEW';
+    // Sleep and calm both breathe slowly and deeply.
+    const frequency = asleep ? 0.85 : active ? 3.2 : 1.45;
+    const amplitude = (asleep ? 0.02 : active ? 0.028 : 0.017) * jelly * (hovered ? 1.3 : 1);
     const breath = reducedMotion ? 0 : Math.sin(time * frequency);
 
     // Semi-implicit Euler; the step is capped so a long pause cannot fling the spring.
@@ -345,68 +390,81 @@ export function DropletScene({
       poke.value += poke.velocity * step;
     }
 
-    const squishX = 1 + breath * amplitude + poke.value * 0.1;
-    const squishY = 1 - breath * amplitude * 0.78 - poke.value * 0.12;
-    const squishZ = 1 + breath * amplitude * 0.62 + poke.value * 0.07;
+    const squishX = 1 + breath * amplitude + poke.value * 0.09;
+    const squishY = 1 - breath * amplitude * 0.8 - poke.value * 0.11;
+    const squishZ = 1 + breath * amplitude * 0.6 + poke.value * 0.06;
     const hopping = !reducedMotion && (status === 'NEEDS_REVIEW' || status === 'NEEDS_YOU' || celebrating);
-    const jump = hopping ? Math.abs(Math.sin(time * (celebrating ? 6.4 : 5.2))) * (status === 'NEEDS_YOU' ? 0.06 : 0.095) : 0;
-    const sleepyDrop = status === 'PAUSED' ? -0.08 : status === 'RATE_LIMIT_WAITING' ? -0.06 : 0;
-    const compactScale = status === 'COMPACTING' ? 0.88 + Math.sin(time * 3.2) * 0.025 : 1;
-    const takeoverStep = status === 'HUMAN_TAKEOVER' ? 0.16 : 0;
-    const healingShake = !reducedMotion && status === 'SELF_HEALING' ? Math.sin(time * 26) * 0.012 : 0;
-    const bob = reducedMotion ? 0 : Math.sin(time * (active ? 2.4 : 1.2)) * 0.025;
+    const jump = hopping ? Math.abs(Math.sin(time * (celebrating ? 6.2 : 4.4))) * (celebrating ? 0.1 : 0.06) : 0;
+    const proudBounce = !reducedMotion && look === 'proud' ? Math.max(0, Math.sin(time * 2.2)) ** 2 * 0.045 : 0;
+    const sleepyDrop = status === 'PAUSED' ? -0.05 : status === 'RATE_LIMIT_WAITING' ? -0.04 : 0;
+    const compactScale = status === 'COMPACTING' ? 0.9 + Math.sin(time * 3.2) * 0.02 : 1;
+    const takeoverStep = status === 'HUMAN_TAKEOVER' ? 0.14 : 0;
+    const healingShake = !reducedMotion && status === 'SELF_HEALING' ? Math.sin(time * 26) * 0.01 : 0;
+    const bob = reducedMotion ? 0 : Math.sin(time * (active ? 2.1 : 1.1)) * 0.022;
 
     root.current.scale.set(squishX * scale * compactScale, squishY * scale * compactScale, squishZ * scale * compactScale);
     root.current.position.x = healingShake + takeoverStep;
-    root.current.position.y = -0.08 + bob + jump + sleepyDrop;
+    root.current.position.y = -0.02 + bob + jump + proudBounce + sleepyDrop;
 
-    const following = !reducedMotion && status !== 'PAUSED';
-    const look = following ? gazeAngles(record.gaze) : { yaw: 0, pitch: 0 };
+    const following = !reducedMotion && !asleep;
+    const gaze = following ? gazeAngles(record.gaze) : { yaw: 0, pitch: 0 };
     // The studio preview shows off both sides by swaying, without ever turning its face away.
-    const idleSway = reducedMotion ? 0 : spin ? Math.sin(time * 0.7) * 0.55 : Math.sin(time * 0.42) * 0.035;
+    const idleSway = reducedMotion ? 0 : spin ? Math.sin(time * 0.62) * 0.17 : Math.sin(time * 0.42) * 0.03;
+    // Swaying and chasing the cursor at once would turn an eye round the side.
+    const follow = spin ? 0.4 : 1;
     // Frame-rate independent smoothing, so tracking feels the same at 28 and 90 fps.
     const ease = reducedMotion ? 1 : 1 - Math.exp(-Math.min(delta, 0.1) * 7);
-    root.current.rotation.y += (look.yaw + idleSway - root.current.rotation.y) * ease;
-    root.current.rotation.x += (look.pitch - root.current.rotation.x) * ease;
-    const lean = status === 'WAITING_TEAMMATE' ? 0.1 : 0;
-    root.current.rotation.z += (lean - root.current.rotation.z) * ease;
+    root.current.rotation.y += (gaze.yaw * follow + idleSway - root.current.rotation.y) * ease;
+    root.current.rotation.x += (gaze.pitch * follow - root.current.rotation.x) * ease;
+    const tilt = look === 'curious' ? -0.13 : status === 'WAITING_TEAMMATE' ? 0.1 : 0;
+    root.current.rotation.z += (tilt - root.current.rotation.z) * ease;
 
     if (core.current) {
-      const corePulse = reducedMotion ? 0 : status === 'PLANNING' || status === 'COMPACTING' ? 0.22 : 0.1;
-      core.current.scale.setScalar(1 + Math.sin(time * (status === 'SELF_HEALING' ? 8 : 2.6)) * corePulse);
+      const thinking = isWorkingStatus(status) || status === 'COMPACTING';
+      const pulse = reducedMotion ? 0 : thinking ? 0.16 : 0.05;
+      core.current.scale.setScalar(1 + Math.sin(time * (status === 'SELF_HEALING' ? 8 : thinking ? 2.8 : 1.4)) * pulse);
     }
   });
 
   const full = detail === 'full';
+  const working = isWorkingStatus(status);
   const delegating = (orbitColors?.length ?? 0) > 0 || status === 'WAITING_FOR_CHILDREN';
-  const showBubbles = config.particles === 'bubbles' || status === 'CODING';
-  const showSparkles = celebrating || config.particles === 'sparkles' || status === 'NEEDS_REVIEW';
-  const showOrbiters = config.particles === 'orbit_drops' || delegating;
+  const showOrbiters = config.particles === 'orbit_drops' || delegating || working;
+  const orbit = orbitColors?.length
+    ? orbitColors
+    : [config.accent_color, config.core_glow_color, mixHex(config.primary_color, '#ffffff', 0.35)];
   const healing = status === 'SELF_HEALING';
   const coreColor = healing ? '#ffb45f' : config.core_glow_color;
+  const coreStrength = CORE_STRENGTH[config.material] * (working || healing ? 1.35 : 1);
 
   return (
     <DropletMotionContext.Provider value={motion}>
       <ClipToDom record={record} />
       <StudioEnvironment />
-      <ambientLight intensity={0.34} />
-      <hemisphereLight args={['#f2fcff', '#7a9fc0', 0.55]} />
-      <directionalLight position={[2.8, 4.2, 3.5]} intensity={1.15} />
-      <pointLight position={[-2.2, 1.2, 2.4]} intensity={0.7} color={config.core_glow_color} />
+      <ambientLight intensity={0.3} />
+      <hemisphereLight args={['#f5faff', '#51648a', 0.6]} />
+      {/* Three-point studio light: crisp key, cool fill, and a back light that draws the edge. */}
+      <directionalLight position={[2.4, 5, 2.8]} intensity={1.35} />
+      <directionalLight position={[-3.4, 0.2, 2.2]} intensity={0.5} color={config.core_glow_color} />
+      <directionalLight position={[-1.6, 2.2, -3.2]} intensity={1.5} color={mixHex(config.accent_color, '#ffffff', 0.5)} />
       <group ref={root}>
         <mesh geometry={geometry} dispose={null}>
           <BodyMaterial config={config} detail={detail} />
         </mesh>
-        {config.material === 'plush_felt' && (
-          <mesh geometry={geometry} scale={[1.03, 1.03, 1.03]} dispose={null}>
-            <meshBasicMaterial color={config.accent_color} transparent opacity={0.17} side={THREE.BackSide} depthWrite={false} />
-          </mesh>
-        )}
-        <mesh ref={core} position={[0, -0.08, 0.03]}>
-          <sphereGeometry args={[0.31, full ? 24 : 16, full ? 16 : 12]} />
-          <meshBasicMaterial color={coreColor} transparent opacity={config.material === 'plush_felt' ? 0.13 : full ? 0.28 : 0.2} depthWrite={false} />
+        <RimLight config={config} geometry={geometry} />
+        {/* The luminous heart: a wide, soft pool low in the belly, well clear of the eyes. */}
+        <mesh ref={core} position={[0, profileBounds(config.shape).bottom + 0.34, 0]} renderOrder={1}>
+          <planeGeometry args={[2.05, 0.98]} />
+          <meshBasicMaterial
+            map={getSoftGlowTexture()}
+            color={coreColor}
+            transparent
+            opacity={coreStrength}
+            blending={THREE.AdditiveBlending}
+            depthTest={false}
+            depthWrite={false}
+          />
         </mesh>
-        <pointLight position={[0, -0.05, 0.1]} intensity={healing ? 1.3 : 0.55} color={coreColor} distance={2.2} />
         {config.shape === 'sui_dragon_chibi' && <DragonFeatures accentColor={config.accent_color} />}
         <DropletFace
           shape={config.shape}
@@ -414,39 +472,21 @@ export function DropletScene({
           status={status}
           accentColor={config.accent_color}
           gaze={record}
-          hovered={hovered}
           celebrating={celebrating}
         />
-        <DropletHeadgearMesh headgear={config.headgear} accentColor={config.accent_color} />
-        <DropletEyewearMesh shape={config.shape} eyewear={config.eyewear} accentColor={config.accent_color} />
-        <DropletArms color={config.primary_color} waving={status === 'NEEDS_YOU' || celebrating} />
-        {showBubbles && <BubbleParticles color={config.core_glow_color} count={full ? 9 : 5} />}
-        {showSparkles && (
-          <SparkleParticles
-            color={status === 'NEEDS_REVIEW' ? '#a7f3d0' : celebrating ? '#ffd76a' : config.accent_color}
-            jumping={status === 'NEEDS_REVIEW' || celebrating}
-            count={full ? 10 : 6}
-          />
+        <DropletHeadgearMesh shape={config.shape} headgear={config.headgear} accentColor={config.accent_color} />
+        <DropletEyewearMesh config={config} status={status} />
+        {full && config.particles === 'bubbles' && <BubbleParticles color={config.core_glow_color} count={7} />}
+        {(celebrating || (full && config.particles === 'sparkles')) && (
+          <SparkleParticles color={celebrating ? '#ffd76a' : config.accent_color} jumping={celebrating} count={full ? 9 : 5} />
         )}
-        {showOrbiters && (
-          <OrbitMiniDroplets active={delegating} colors={orbitColors?.length ? orbitColors : ['#ff9f68', '#7dd3fc', '#c4b5fd']} />
-        )}
-        {status === 'ROUTINE_CHECKING' && <RoutineRadar color={config.core_glow_color} />}
-        {status === 'PLANNING' && <ThoughtBubbles color={config.core_glow_color} />}
-        {status === 'VERIFYING' && <VerificationRing color={config.accent_color} />}
+        {showOrbiters && <OrbitMiniDroplets active={delegating || working} colors={orbit} />}
+        {status === 'ROUTINE_CHECKING' && <RoutineRipple color={config.accent_color} />}
         {status === 'FAILOVER_SWITCHING' && <FailoverRing accentColor={config.accent_color} />}
         {status === 'RATE_LIMIT_WAITING' && <Hourglass color={config.core_glow_color} />}
         {status === 'WAITING_TEAMMATE' && <TeammateLink color={config.accent_color} />}
-        {healing && (
-          <>
-            <SweatDrop />
-            <mesh position={[0, 0.05, 0]} scale={[1.05, 1.05, 1.05]}>
-              <sphereGeometry args={[1, 28, 18]} />
-              <meshBasicMaterial color="#ffb45f" transparent opacity={0.09} depthWrite={false} />
-            </mesh>
-          </>
-        )}
-        {status === 'NEEDS_YOU' && <NeedsYouAlert accentColor={config.accent_color} />}
+        {healing && <SweatDrop />}
+        {status === 'NEEDS_YOU' && !hideAlert && <NeedsYouAlert />}
       </group>
       {/* Outside the squashing body so the sleepy letters keep their shape as they float away. */}
       {status === 'PAUSED' && <SleepZzz />}

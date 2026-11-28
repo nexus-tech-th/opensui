@@ -311,7 +311,7 @@ describe('droplet studio', () => {
     expect((screen.getByRole('radio', { name: /Orchestrator/ }) as HTMLInputElement).checked).toBe(false);
     expect(field(/Workspace path/).value).toBe('');
 
-    const summon = screen.getByRole('button', { name: 'Summon New Droplet' }) as HTMLButtonElement;
+    const summon = screen.getByRole('button', { name: 'Summon Droplet' }) as HTMLButtonElement;
     fireEvent.change(field('Name'), { target: { value: 'Nami' } });
     fireEvent.change(field('Role title'), { target: { value: 'QA' } });
     fireEvent.change(field('Standing instructions'), { target: { value: 'Verify everything.' } });
@@ -351,7 +351,7 @@ describe('droplet studio', () => {
     expect(field(/Workspace path/).disabled).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: /Cyber Mercury/ }));
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
     });
     const [patch] = daemon.callsTo('PATCH', '/api/agents/live_agent');
     expect(Object.keys(patch.body as object)).toEqual(['droplet_config']);

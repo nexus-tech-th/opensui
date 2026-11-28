@@ -24,17 +24,17 @@ function Toast({ notice }: { notice: Notice }) {
       ref={ref}
       role={notice.tone === 'error' ? 'alert' : 'status'}
       data-tone={notice.tone}
-      className="toast pointer-events-auto flex items-start gap-2 rounded-3xl p-3 text-sm font-bold text-slate-700 shadow-2xl"
+      className="toast pointer-events-auto flex items-start gap-2.5 py-2.5 pr-2 pl-3 text-[13px] leading-snug text-ink"
     >
       <Icon
         aria-hidden
         className={cx(
           'mt-0.5 size-4 shrink-0',
-          notice.tone === 'error' ? 'text-rose-500' : notice.tone === 'success' ? 'text-emerald-500' : 'text-sky-500',
+          notice.tone === 'error' ? 'text-bad' : notice.tone === 'success' ? 'text-good' : 'text-accent',
         )}
       />
       <span className="min-w-0 flex-1 break-words">{notice.message}</span>
-      <button type="button" onClick={() => dismissNotice(notice.id)} className="icon-button size-6 shrink-0" aria-label="Dismiss notification">
+      <button type="button" onClick={() => dismissNotice(notice.id)} className="ghost-button -mt-0.5 size-6 shrink-0" aria-label="Dismiss notification">
         <X className="size-3.5" />
       </button>
     </div>
@@ -44,7 +44,7 @@ function Toast({ notice }: { notice: Notice }) {
 export function ToastStack() {
   const { state } = useWorkspace();
   return (
-    <div className="pointer-events-none fixed right-3 bottom-3 z-[58] flex w-[min(24rem,calc(100vw-1.5rem))] flex-col gap-2 md:right-5 md:bottom-5">
+    <div className="pointer-events-none fixed right-3 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-[58] flex w-[min(23rem,calc(100vw-1.5rem))] flex-col gap-2 md:right-5 md:bottom-5">
       {state.notices.map((notice) => (
         <Toast key={notice.id} notice={notice} />
       ))}

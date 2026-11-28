@@ -4,6 +4,7 @@
  */
 import type { ReactNode } from 'react';
 import { FileText } from 'lucide-react';
+import { cx } from '../../lib/utils';
 
 type Block =
   | { kind: 'heading'; level: number; text: string }
@@ -13,12 +14,13 @@ type Block =
   | { kind: 'code'; language: string; text: string }
   | { kind: 'rule' };
 
-export function parseMarkdown(source: string): Block[] {
+/** `lineBreak` is what joins the lines of a paragraph: a space for documents, a newline for chat. */
+export function parseMarkdown(source: string, lineBreak = ' '): Block[] {
   const lines = source.replace(/\r\n?/g, '\n').split('\n');
   const blocks: Block[] = [];
   let paragraph: string[] = [];
   const flush = () => {
-    if (paragraph.length) blocks.push({ kind: 'paragraph', text: paragraph.join(' ') });
+    if (paragraph.length) blocks.push({ kind: 'paragraph', text: paragraph.join(lineBreak) });
     paragraph = [];
   };
 
@@ -77,7 +79,10 @@ export function isSafeHref(href: string): boolean {
 }
 
 interface InlineOptions {
+  /** When set, file references become clickable badges; otherwise they are ordinary code chips. */
   onCitation?: (reference: string) => void;
+  /** Decorates plain text runs, for example to turn @mentions into chips. */
+  renderText?: (text: string, key: number) => ReactNode;
 }
 
 export function CitationBadge({ reference, onCitation }: { reference: string; onCitation?: (reference: string) => void }) {
@@ -89,14 +94,22 @@ export function CitationBadge({ reference, onCitation }: { reference: string; on
   );
 }
 
+function fileReference(reference: string, key: number, options: InlineOptions): ReactNode {
+  return options.onCitation ? (
+    <CitationBadge key={key} reference={reference} onCitation={options.onCitation} />
+  ) : (
+    <code key={key} className="md-inline-code">{reference}</code>
+  );
+}
+
 function renderInline(text: string, options: InlineOptions): ReactNode[] {
   return text.split(INLINE).map((part, index) => {
     if (!part) return null;
-    if (index % 2 === 0) return part;
+    if (index % 2 === 0) return options.renderText ? options.renderText(part, index) : part;
     if (part.startsWith('`')) {
       const code = part.slice(1, -1);
       return isFileReference(code) ? (
-        <CitationBadge key={index} reference={code} onCitation={options.onCitation} />
+        fileReference(code, index, options)
       ) : (
         <code key={index} className="md-inline-code">{code}</code>
       );
@@ -113,20 +126,27 @@ function renderInline(text: string, options: InlineOptions): ReactNode[] {
         );
       }
       return isFileReference(href) ? (
-        <CitationBadge key={index} reference={href} onCitation={options.onCitation} />
+        fileReference(href, index, options)
       ) : (
         <span key={index}>{label}</span>
       );
     }
-    return isFileReference(part) ? <CitationBadge key={index} reference={part} onCitation={options.onCitation} /> : part;
+    return isFileReference(part) ? fileReference(part, index, options) : part;
   });
 }
 
-export function Markdown({ source, onCitation }: { source: string; onCitation?: (reference: string) => void }) {
-  const options = { onCitation };
+interface MarkdownProps extends InlineOptions {
+  source: string;
+  /** `chat` keeps the author's line breaks. */
+  variant?: 'document' | 'chat';
+  className?: string;
+}
+
+export function Markdown({ source, onCitation, renderText, variant = 'document', className }: MarkdownProps) {
+  const options = { onCitation, renderText };
   return (
-    <div className="md-body">
-      {parseMarkdown(source).map((block, index) => {
+    <div className={cx('md-body', className)} data-variant={variant}>
+      {parseMarkdown(source, variant === 'chat' ? '\n' : ' ').map((block, index) => {
         switch (block.kind) {
           case 'heading': {
             // Offset so rendered documents sit below the page's own headings.

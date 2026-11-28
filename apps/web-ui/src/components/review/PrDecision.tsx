@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CheckCircle2, XCircle } from 'lucide-react';
+import { Check } from 'lucide-react';
 import { useWorkspace } from '../../state/workspace';
 import type { ForgePrSummaryDto } from '../../types/protocol';
 
@@ -20,14 +20,16 @@ export function PrDecision({ pr }: { pr: ForgePrSummaryDto }) {
   if (commenting) {
     return (
       <form
-        className="w-full rounded-3xl border border-rose-200 bg-rose-50/70 p-3"
+        className="w-full rounded-xl border border-line bg-bad-soft p-3"
         onSubmit={(event) => {
           event.preventDefault();
           void requestChanges();
         }}
       >
-        <label className="block text-xs font-black text-rose-800">
-          What should change on #{pr.number}? <span className="font-bold text-rose-500">(optional)</span>
+        <label className="field-label text-ink!">
+          <span>
+            What should change on #{pr.number}? <span className="font-normal text-ink-3">(optional)</span>
+          </span>
           <textarea
             autoFocus
             value={comment}
@@ -36,14 +38,14 @@ export function PrDecision({ pr }: { pr: ForgePrSummaryDto }) {
               if (event.key === 'Escape') setCommenting(false);
             }}
             rows={2}
-            className="mt-1 w-full resize-none rounded-2xl border border-rose-200 bg-white/80 px-3 py-2 text-sm font-semibold text-slate-700"
+            className="field resize-none"
           />
         </label>
         <div className="mt-2 flex flex-wrap gap-2">
-          <button type="submit" disabled={busy} className="rounded-full bg-rose-500 px-3 py-2 text-xs font-black text-white hover:bg-rose-600">
+          <button type="submit" disabled={busy} className="danger-solid">
             {busy ? 'Sending…' : 'Send change request'}
           </button>
-          <button type="button" onClick={() => setCommenting(false)} className="icon-button h-8 rounded-full px-3 text-xs font-black">
+          <button type="button" onClick={() => setCommenting(false)} className="outline-button">
             Back
           </button>
         </div>
@@ -53,21 +55,11 @@ export function PrDecision({ pr }: { pr: ForgePrSummaryDto }) {
 
   return (
     <>
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void reviewPullRequest(pr.id, 'approve')}
-        className="cute-button flex h-9 items-center rounded-full px-3 text-xs font-black"
-      >
-        <CheckCircle2 className="mr-1 size-4" /> {busy ? 'Sending…' : `Approve PR #${pr.number}`}
+      <button type="button" disabled={busy} onClick={() => void reviewPullRequest(pr.id, 'approve')} className="cute-button max-md:min-h-10">
+        <Check className="size-4" /> {busy ? 'Sending…' : `Approve PR #${pr.number}`}
       </button>
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => setCommenting(true)}
-        className="flex h-9 items-center rounded-full border border-rose-200 bg-rose-50 px-3 text-xs font-black text-rose-600 transition hover:bg-rose-100"
-      >
-        <XCircle className="mr-1 size-4" /> Request Changes
+      <button type="button" disabled={busy} onClick={() => setCommenting(true)} className="outline-button max-md:min-h-10" data-tone="bad">
+        Request Changes
       </button>
     </>
   );

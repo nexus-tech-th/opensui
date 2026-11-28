@@ -13,15 +13,15 @@ interface InlineErrorProps {
 
 export function InlineError({ title, detail, busy = false, onRetry, className }: InlineErrorProps) {
   return (
-    <div role="alert" className={cx('panel-error flex flex-wrap items-center gap-3 rounded-3xl p-3', className)}>
-      <CloudOff className="size-5 shrink-0 text-amber-600" aria-hidden />
+    <div role="alert" className={cx('panel-error flex flex-wrap items-center gap-3 p-3', className)}>
+      <CloudOff className="size-[18px] shrink-0 text-warn" aria-hidden />
       <div className="min-w-40 flex-1">
-        <div className="text-sm font-black text-slate-800">{title}</div>
-        {detail && <div className="text-xs font-semibold break-words text-slate-600">{detail}</div>}
+        <div className="text-[13px] font-semibold text-ink">{title}</div>
+        {detail && <div className="text-xs break-words text-ink-2">{detail}</div>}
       </div>
       {onRetry && (
-        <button type="button" onClick={onRetry} disabled={busy} className="icon-button h-8 rounded-full px-3 text-xs font-black">
-          <RefreshCw className={cx('mr-1 size-3.5', busy && 'animate-spin')} aria-hidden />
+        <button type="button" onClick={onRetry} disabled={busy} className="icon-button h-8 px-3">
+          <RefreshCw className={cx('size-3.5', busy && 'animate-spin')} aria-hidden />
           Retry
         </button>
       )}

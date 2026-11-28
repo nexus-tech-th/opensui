@@ -8,8 +8,8 @@ const DRAG_THRESHOLD_PX = 4;
 const PEEK_MS = 3_500;
 
 /**
- * The whole 180×180 floating window: one droplet on a transparent background, reacting to the
- * workspace. Drag it to move the desktop window; tap it for a one-line status peek.
+ * The whole 180×180 floating window: one sculptural droplet on a transparent background, reacting
+ * to the workspace. Drag it to move the desktop window; tap it for a one-line status peek.
  */
 export function DeskPetView() {
   const rootRef = useRef<HTMLElement>(null);
@@ -88,12 +88,15 @@ export function DeskPetView() {
           }
         }}
       >
+        <span className="droplet-floor" aria-hidden />
         <DropletView
           size="hero"
           config={pet.focus?.droplet_config ?? defaultDroplet}
           status={pet.status}
           celebrating={pet.mood === 'celebrating'}
-          scale={0.88}
+          scale={0.9}
+          // The count pill is the badge here; a second one in 3D would only crowd the pet.
+          hideAlert
           className="desk-pet-droplet"
           label={`Sui Droplet, ${pet.mood.replaceAll('_', ' ')}`}
         />

@@ -9,16 +9,15 @@ import {
   Link2,
   Monitor,
   QrCode,
-  Radio,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   Tablet,
   Timer,
-  XCircle,
 } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { PanelError } from '../../components/ui/PanelError';
+import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { cx, hexToRgba, timeAgo } from '../../lib/utils';
 import {
   activeSandboxTierLabel,
@@ -52,9 +51,10 @@ function PairingQrMatrix({ uri }: { uri: string }) {
 
   const outerSize = matrix.size + 4;
   return (
-    <svg viewBox={`-2 -2 ${outerSize} ${outerSize}`} role="img" aria-label="Scannable OpenSUI device pairing QR code" className="aspect-square w-full rounded-3xl bg-white p-2 shadow-inner">
-      <rect x="-2" y="-2" width={outerSize} height={outerSize} rx="3" fill="#ffffff" />
-      <path d={matrix.path} fill="#16456b" shapeRendering="crispEdges" />
+    // The code stays dark-on-white in both themes so cameras can read it.
+    <svg viewBox={`-2 -2 ${outerSize} ${outerSize}`} role="img" aria-label="Scannable OpenSUI device pairing QR code" className="aspect-square w-full rounded-xl border border-line bg-white p-1">
+      <rect x="-2" y="-2" width={outerSize} height={outerSize} rx="2" fill="#ffffff" />
+      <path d={matrix.path} fill="#0f172a" shapeRendering="crispEdges" />
     </svg>
   );
 }
@@ -74,47 +74,41 @@ function PlatformIcon({ platform }: { platform: string }) {
 function DeviceCard({ device }: { device: ConnectDeviceDto }) {
   const { state, revokeDevice } = useWorkspace();
   const [confirming, setConfirming] = useState(false);
-  const color = device.revoked ? '#94a3b8' : '#38bdf8';
   return (
-    <article className="soft-card rounded-3xl p-4" style={{ borderColor: hexToRgba(color, 0.3), opacity: device.revoked ? 0.72 : 1 }}>
-      <div className="flex flex-wrap items-start gap-3">
-        <div className="grid size-11 shrink-0 place-items-center rounded-2xl text-white shadow-md" style={{ background: color }}>
-          <PlatformIcon platform={device.platform} />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="truncate text-sm font-black text-slate-900">{device.name}</h3>
-            <span className={cx('rounded-full px-2 py-0.5 text-[10px] font-black uppercase', device.revoked ? 'bg-slate-100 text-slate-500' : 'bg-emerald-50 text-emerald-700')}>
-              {device.revoked ? 'revoked' : 'paired'}
-            </span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-2 text-[11px] font-bold text-slate-500">
-            <span className="rounded-full bg-white/60 px-2 py-0.5">{device.platform}</span>
-            <span className="rounded-full bg-sky-50 px-2 py-0.5 text-sky-700">{device.access_level.replaceAll('-', ' ')}</span>
-            <span>{device.last_seen_at ? `seen ${timeAgo(device.last_seen_at)}` : 'never seen'}</span>
-          </div>
-          <div className="mt-3 flex items-center gap-2 rounded-2xl bg-white/60 px-3 py-2 font-mono text-[11px] font-black text-slate-600">
-            <Fingerprint className="size-4 shrink-0 text-violet-500" />
-            <span className="truncate">{device.fingerprint}</span>
-          </div>
-        </div>
-        {!device.revoked &&
-          (confirming ? (
-            <div className="flex gap-1">
-              <button type="button" disabled={Boolean(state.busy[`device:${device.device_id}`])} onClick={() => void revokeDevice(device.device_id)} className="rounded-full bg-rose-500 px-3 py-2 text-xs font-black text-white">
-                Confirm revoke
-              </button>
-              <button type="button" onClick={() => setConfirming(false)} className="icon-button h-8 rounded-full px-3 text-xs font-black">
-                Keep
-              </button>
-            </div>
-          ) : (
-            <button type="button" onClick={() => setConfirming(true)} className="rounded-full border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-black text-rose-600 transition hover:bg-rose-100">
-              <XCircle className="mr-1 inline size-4" />
-              Revoke
-            </button>
-          ))}
+    <article className={cx('flex flex-wrap items-center gap-3 px-3.5 py-3', device.revoked && 'opacity-60')}>
+      <div className={cx('grid size-9 shrink-0 place-items-center rounded-lg', device.revoked ? 'bg-sunken text-ink-3' : 'bg-accent-soft text-accent')}>
+        <PlatformIcon platform={device.platform} />
       </div>
+      <div className="min-w-0 flex-1 basis-44">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <h3 className="truncate text-[13.5px] font-semibold text-ink">{device.name}</h3>
+          <span className="chip" data-tone={device.revoked ? undefined : 'good'}>{device.revoked ? 'revoked' : 'paired'}</span>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
+          <span>{device.platform}</span>
+          <span className="chip">{device.access_level.replaceAll('-', ' ')}</span>
+          <span>{device.last_seen_at ? `seen ${timeAgo(device.last_seen_at)}` : 'never seen'}</span>
+        </div>
+        <div className="mt-1.5 flex items-center gap-1.5 font-mono text-[11px] text-ink-2">
+          <Fingerprint className="size-3.5 shrink-0 text-iris" />
+          <span className="truncate">{device.fingerprint}</span>
+        </div>
+      </div>
+      {!device.revoked &&
+        (confirming ? (
+          <div className="ml-auto flex gap-1.5">
+            <button type="button" disabled={Boolean(state.busy[`device:${device.device_id}`])} onClick={() => void revokeDevice(device.device_id)} className="danger-solid max-md:min-h-10">
+              Confirm revoke
+            </button>
+            <button type="button" onClick={() => setConfirming(false)} className="outline-button max-md:min-h-10">
+              Keep
+            </button>
+          </div>
+        ) : (
+          <button type="button" onClick={() => setConfirming(true)} className="outline-button ml-auto max-md:min-h-10" data-tone="bad">
+            Revoke
+          </button>
+        ))}
     </article>
   );
 }
@@ -130,16 +124,16 @@ function CompletePairingForm({ pairing, deviceName }: { pairing: ConnectPairingS
 
   return (
     <form
-      className="mt-3 rounded-[1.4rem] border border-white/70 bg-white/60 p-3"
+      className="mt-3 border-t border-line pt-3"
       onSubmit={(event) => {
         event.preventDefault();
         if (ready) void completePairing({ shortCode: normalized, deviceName, platform });
       }}
     >
-      <div className="text-sm font-black text-slate-800">Complete the handshake</div>
-      <p className="text-xs font-semibold text-slate-500">After the other device joins, type the code it shows.</p>
-      <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_auto]">
-        <label className="text-xs font-black text-slate-600">
+      <div className="text-[13px] font-semibold text-ink">Complete the handshake</div>
+      <p className="hint">After the other device joins, type the code it shows.</p>
+      <div className="mt-2 grid gap-2.5 sm:grid-cols-[1fr_120px]">
+        <label className="field-label">
           Code on the paired device
           <input
             value={code}
@@ -147,20 +141,20 @@ function CompletePairingForm({ pairing, deviceName }: { pairing: ConnectPairingS
             placeholder="XXXX-XXXX-XXXX"
             autoComplete="off"
             spellCheck={false}
-            className="mt-1 w-full rounded-2xl border border-sky-100 bg-white px-3 py-2 font-mono text-sm tracking-wider uppercase"
+            className="field font-mono tracking-wider uppercase"
           />
         </label>
-        <label className="text-xs font-black text-slate-600">
+        <label className="field-label">
           Platform
-          <select value={platform} onChange={(event) => setPlatform(event.target.value)} className="mt-1 w-full rounded-2xl border border-sky-100 bg-white px-3 py-2 text-sm">
+          <select value={platform} onChange={(event) => setPlatform(event.target.value)} className="field">
             {PLATFORMS.map((item) => (
               <option key={item} value={item}>{item}</option>
             ))}
           </select>
         </label>
       </div>
-      {mismatch && <p className="mt-1 text-[11px] font-black text-amber-700">That differs from the code above — check for a typo.</p>}
-      <button type="submit" disabled={!ready || busy} className="cute-button mt-3 rounded-full px-4 py-2 text-xs font-black">
+      {mismatch && <p className="mt-1.5 text-xs text-warn">That differs from the code above — check for a typo.</p>}
+      <button type="submit" disabled={!ready || busy} className="cute-button mt-2.5 w-full max-md:min-h-11">
         {busy ? 'Verifying…' : 'Complete / Verify Pairing'}
       </button>
     </form>
@@ -172,20 +166,20 @@ function PairingResultCard() {
   const result = state.pairingResult;
   if (!result) return null;
   return (
-    <div role="status" className="mt-4 rounded-[1.6rem] border border-emerald-200 bg-emerald-50/80 p-4">
-      <div className="flex items-center gap-2 text-sm font-black text-emerald-800">
-        <CheckCircle2 className="size-5" /> Handshake complete with {result.device.name}
+    <div role="status" className="mt-3 rounded-xl border border-line bg-good-soft p-3.5">
+      <div className="flex items-center gap-2 text-[13px] font-semibold text-good">
+        <CheckCircle2 className="size-4" /> Handshake complete with {result.device.name}
       </div>
-      <div className="mt-3 text-[10px] font-black tracking-wide text-emerald-700 uppercase">Safety code (SAS)</div>
-      <div className="mt-1 rounded-2xl bg-white px-3 py-2 font-mono text-xl font-black tracking-wider break-all text-slate-900 shadow-inner">{result.sas_fingerprint}</div>
-      <p className="mt-2 text-xs font-bold text-slate-700">
+      <div className="eyebrow mt-3">Safety code (SAS)</div>
+      <div className="mt-1 rounded-lg border border-line bg-surface px-3 py-2 font-mono text-lg font-semibold tracking-wider break-all text-ink">{result.sas_fingerprint}</div>
+      <p className="mt-2 text-xs text-ink-2">
         Compare this with the paired device now. If the two differ, someone may be in the middle — revoke it.
       </p>
       <div className="mt-3 flex flex-wrap gap-2">
-        <button type="button" onClick={clearPairingResult} className="cute-button rounded-full px-4 py-2 text-xs font-black">
+        <button type="button" onClick={clearPairingResult} className="cute-button max-md:min-h-10">
           They match — done
         </button>
-        <button type="button" onClick={() => void revokeDevice(result.device.device_id)} className="rounded-full border border-rose-200 bg-white px-4 py-2 text-xs font-black text-rose-600">
+        <button type="button" onClick={() => void revokeDevice(result.device.device_id)} className="outline-button max-md:min-h-10" data-tone="bad">
           They differ — revoke
         </button>
       </div>
@@ -244,134 +238,132 @@ export function ConnectView() {
   const activeDevices = state.connectDevices.filter((device) => !device.revoked);
 
   return (
-    <div className="chat-scroll min-h-0 flex-1 overflow-y-auto p-3 md:p-5">
-      <div className="mx-auto max-w-6xl space-y-4">
-        <header className="glass-panel rounded-[1.8rem] p-5">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h1 className="flex items-center gap-2 text-2xl font-black text-slate-900"><Radio className="size-6 text-sky-500" /> OpenSUI Connect & Security</h1>
-              <p className="mt-1 max-w-2xl text-sm font-semibold text-slate-500">Pair your phone with a warm little QR ritual, then compare the safety code once the handshake completes.</p>
-            </div>
-            <div className="rounded-3xl bg-emerald-50 px-4 py-3 text-center">
-              <div className="text-3xl font-black text-emerald-600">{state.panelErrors.devices ? '?' : activeDevices.length}</div>
-              <div className="text-[10px] font-black text-emerald-500 uppercase">paired devices</div>
-            </div>
+    <Page>
+      <PageHeader
+        title="Connect & Security"
+        subtitle="Pair a phone with a short-lived QR code, then compare the safety code once the handshake completes."
+        actions={<Stat value={state.panelErrors.devices ? '?' : activeDevices.length} label="paired devices" tone="good" />}
+      />
+
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,500px)_minmax(0,1fr)]">
+        <section className="card p-4">
+          <h2 className="section-title flex items-center gap-2"><QrCode className="size-4 text-accent" /> Pair a companion device</h2>
+          <p className="hint mt-0.5">Creates a short-lived, single-use pairing session. Don’t screenshot or share the QR.</p>
+          <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
+            <label className="field-label">Device name
+              <input value={deviceName} onChange={(event) => setDeviceName(event.target.value)} className="field" />
+            </label>
+            <label className="field-label">
+              <span>Relay URL <span className="font-normal text-ink-3">(optional)</span></span>
+              <input value={relayUrl} onChange={(event) => setRelayUrl(event.target.value)} placeholder="wss://relay.example.com" className="field" />
+            </label>
           </div>
-        </header>
+          <button
+            type="button"
+            disabled={pairingBusy}
+            onClick={() => void startPairing()}
+            className={cx(pairing ? 'outline-button' : 'cute-button', 'mt-2.5 h-9 w-full max-md:h-11')}
+          >
+            {pairingBusy ? 'Summoning pairing ripples…' : pairing ? 'Start a new pairing session' : 'Pair Mobile / Companion Device'}
+          </button>
 
-        <div className="grid gap-4 xl:grid-cols-[420px_1fr]">
-          <section className="glass-panel rounded-[1.8rem] p-4">
-            <h2 className="flex items-center gap-2 text-lg font-black text-slate-900"><QrCode className="size-5 text-sky-500" /> Pair a companion device</h2>
-            <p className="mt-1 text-xs font-semibold text-slate-500">Creates a short-lived, single-use pairing session. Don’t screenshot or share the QR.</p>
-            <div className="mt-4 grid gap-3">
-              <label className="text-xs font-black text-slate-600">Device name
-                <input value={deviceName} onChange={(event) => setDeviceName(event.target.value)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 focus:border-sky-300" />
-              </label>
-              <label className="text-xs font-black text-slate-600">Relay URL <span className="font-bold text-slate-400">(optional)</span>
-                <input value={relayUrl} onChange={(event) => setRelayUrl(event.target.value)} placeholder="wss://relay.example.com" className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 focus:border-sky-300" />
-              </label>
-              <button type="button" disabled={pairingBusy} onClick={() => void startPairing()} className="cute-button rounded-full px-4 py-2.5 text-sm font-black">
-                {pairingBusy ? 'Summoning pairing ripples…' : pairing ? 'Start a new pairing session' : 'Pair Mobile / Companion Device'}
-              </button>
-            </div>
-
-            {pairing && secondsLeft > 0 ? (
-              <div className="mt-4 rounded-[1.6rem] border border-sky-100 bg-sky-50/60 p-4">
-                <div className="grid gap-4 sm:grid-cols-[170px_1fr]">
+          {pairing && secondsLeft > 0 ? (
+            <div className="mt-3 border-t border-line pt-3">
+              <div className="grid items-start gap-3.5 min-[420px]:grid-cols-[148px_minmax(0,1fr)]">
+                <div className="max-w-44 max-[419px]:mx-auto max-[419px]:w-44">
                   <PairingQrMatrix uri={pairing.qr_uri} />
-                  <div className="min-w-0">
-                    <div className="text-[10px] font-black tracking-wide text-sky-700 uppercase">12-character pairing code</div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2">
-                      <span data-testid="pairing-code" className="rounded-2xl bg-white px-3 py-2 font-mono text-lg font-black tracking-wider whitespace-nowrap text-slate-900 shadow-inner">{groupPairingCode(pairing.short_code)}</span>
-                      <button type="button" onClick={() => void copyCode()} className="icon-button size-9" aria-label="Copy pairing code">
-                        {copied ? <CheckCircle2 className="size-4 text-emerald-500" /> : <Copy className="size-4" />}
-                      </button>
-                    </div>
-                    <div className="mt-3 flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-black text-amber-800">
-                      <Hourglass className="mt-0.5 size-4 shrink-0" />
-                      <span>Safety code not verified yet. Compare SAS once paired device completes handshake.</span>
-                    </div>
-                    <div className="mt-3 flex items-center gap-2 text-xs font-black text-slate-500">
-                      <Timer className="size-4 text-sky-500" /> expires in {formatExpiry(secondsLeft)}
-                    </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="eyebrow">12-character pairing code</div>
+                  <div className="mt-1 flex items-center gap-1.5">
+                    <span data-testid="pairing-code" className="inset px-2.5 py-1.5 font-mono text-[17px] font-semibold tracking-wider whitespace-nowrap text-ink">{groupPairingCode(pairing.short_code)}</span>
+                    <button type="button" onClick={() => void copyCode()} className="icon-button size-9 shrink-0" aria-label="Copy pairing code">
+                      {copied ? <CheckCircle2 className="size-4 text-good" /> : <Copy className="size-4" />}
+                    </button>
+                  </div>
+                  <div className="mt-2 flex items-start gap-1.5 rounded-lg bg-warn-soft px-2.5 py-1.5 text-xs leading-snug text-warn">
+                    <Hourglass className="mt-px size-3.5 shrink-0" />
+                    <span>Safety code not verified yet. Compare SAS once paired device completes handshake.</span>
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5 text-xs text-ink-3 tabular-nums">
+                    <Timer className="size-3.5" /> expires in {formatExpiry(secondsLeft)}
                   </div>
                 </div>
-                <CompletePairingForm key={pairing.session_id} pairing={pairing} deviceName={deviceName} />
               </div>
-            ) : (
-              !state.pairingResult && (
-                <div className="mt-4 rounded-[1.6rem] border border-dashed border-sky-200 bg-white/45 p-5 text-center text-sm font-bold text-slate-500">
-                  {expired ? 'That pairing session expired. Start a new one when you’re ready. ⏳' : 'Your QR raindrop will appear here after you tap pair. 💧'}
+              <CompletePairingForm key={pairing.session_id} pairing={pairing} deviceName={deviceName} />
+            </div>
+          ) : (
+            !state.pairingResult && (
+              <div className="mt-3 flex flex-col items-center gap-2 rounded-xl border border-dashed border-line-strong px-4 py-8 text-center">
+                <QrCode className="size-7 text-ink-3 opacity-60" />
+                <div className="hint">
+                  {expired ? 'That pairing session expired. Start a new one when you’re ready.' : 'Your pairing QR code appears here after you tap pair.'}
                 </div>
-              )
+              </div>
+            )
+          )}
+          <PairingResultCard />
+        </section>
+
+        <div className="flex min-w-0 flex-col gap-4">
+          <section className="card overflow-hidden">
+            <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2.5">
+              <div>
+                <h2 className="section-title flex items-center gap-2"><Link2 className="size-4 text-accent" /> Paired Devices</h2>
+                <div className="hint mt-0.5">Scopes, fingerprints, and revocation.</div>
+              </div>
+              <button type="button" onClick={() => void retryPanel('devices')} className="ghost-button h-8 px-2.5">Refresh</button>
+            </div>
+            <PanelError panel="devices" className="mx-3.5 mb-3" />
+            <div className="divide-y divide-line border-t border-line">
+              {state.connectDevices.map((device) => <DeviceCard key={device.device_id} device={device} />)}
+            </div>
+            {state.connectDevices.length === 0 && !state.panelErrors.devices && (
+              <EmptyState title="No companions yet" mascot="cozy" className="m-3 shadow-none!">Pair your phone with the QR card and it will show up here.</EmptyState>
             )}
-            <PairingResultCard />
           </section>
 
-          <div className="space-y-4">
-            <section className="glass-panel rounded-[1.8rem] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="flex items-center gap-2 text-lg font-black text-slate-900"><Link2 className="size-5 text-sky-500" /> Paired Devices</h2>
-                  <div className="text-xs font-semibold text-slate-500">Scopes, fingerprints, and revocation.</div>
-                </div>
-                <button type="button" onClick={() => void retryPanel('devices')} className="icon-button h-8 rounded-full px-3 text-xs font-black">Refresh</button>
+          <section className="card p-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="section-title flex items-center gap-2"><ShieldCheck className="size-4 text-good" /> Sandbox & Trust Tier</h2>
+                <div className="hint mt-0.5">A capability probe of the daemon host.</div>
               </div>
-              <PanelError panel="devices" className="mt-3" />
-              <div className="mt-4 grid gap-3">
-                {state.connectDevices.map((device) => <DeviceCard key={device.device_id} device={device} />)}
-                {state.connectDevices.length === 0 && !state.panelErrors.devices && (
-                  <EmptyState title="No companions yet" mascot="cozy">Pair your phone with the QR card and it will show up here.</EmptyState>
-                )}
-              </div>
-            </section>
-
-            <section className="glass-panel rounded-[1.8rem] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="flex items-center gap-2 text-lg font-black text-slate-900"><ShieldCheck className="size-5 text-emerald-500" /> Sandbox & Trust Tier</h2>
-                  <div className="text-xs font-semibold text-slate-500">A capability probe of the daemon host.</div>
-                </div>
-                {sandbox && (
-                  <span className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-black text-emerald-700">
-                    {state.connectionMode === 'demo' ? 'demo sample' : `host: ${activeSandboxTierLabel(sandbox)}`}
-                  </span>
-                )}
-              </div>
-              <PanelError panel="sandbox" className="mt-3" />
-              {sandbox ? (
-                <>
-                  <div className="mt-4 grid gap-3 md:grid-cols-3">
-                    {sandbox.tiers.map((tier) => {
-                      const color = sandboxTierColor(tier.tier, tier.available);
-                      return (
-                        <div key={tier.tier} data-tier={normalizeSandboxTier(tier.tier)} className="rounded-3xl border-2 bg-white/55 p-4" style={{ borderColor: hexToRgba(color, 0.45) }}>
-                          <div className="flex items-center justify-between gap-2">
-                            {tier.available ? <ShieldCheck className="size-5" style={{ color }} /> : <ShieldAlert className="size-5 text-slate-400" />}
-                            <span className={cx('rounded-full px-2 py-0.5 text-[10px] font-black uppercase', tier.available ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500')}>
-                              {tier.available ? 'available' : 'unavailable'}
-                            </span>
-                          </div>
-                          <div className="mt-2 text-sm font-black text-slate-900">{tier.label}</div>
-                          <div className="mt-1 font-mono text-[10px] font-bold text-slate-400">{normalizeSandboxTier(tier.tier)}</div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div className="mt-4 grid gap-2 text-xs font-bold text-slate-600 sm:grid-cols-2">
-                    <div className="rounded-2xl bg-white/60 px-3 py-2">bubblewrap: <b className={sandbox.bwrap_available ? 'text-emerald-600' : 'text-rose-500'}>{sandbox.bwrap_available ? 'available' : 'missing'}</b></div>
-                    <div className="rounded-2xl bg-white/60 px-3 py-2">container runtime: <b className="text-sky-700">{sandbox.container_runtime ?? 'not detected'}</b></div>
-                  </div>
-                </>
-              ) : (
-                !state.panelErrors.sandbox && (
-                  <div className="mt-4 rounded-3xl border border-dashed border-sky-200 bg-white/45 p-5 text-sm font-bold text-slate-500">Sandbox capabilities have not been reported.</div>
-                )
+              {sandbox && (
+                <span className="chip" data-tone={state.connectionMode === 'demo' ? 'warn' : 'good'}>
+                  {state.connectionMode === 'demo' ? 'demo sample' : `host: ${activeSandboxTierLabel(sandbox)}`}
+                </span>
               )}
-            </section>
-          </div>
+            </div>
+            <PanelError panel="sandbox" className="mt-3" />
+            {sandbox ? (
+              <>
+                <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                  {sandbox.tiers.map((tier) => {
+                    const color = sandboxTierColor(tier.tier, tier.available);
+                    return (
+                      <div key={tier.tier} data-tier={normalizeSandboxTier(tier.tier)} className="rounded-[10px] border bg-surface p-2.5" style={{ borderColor: hexToRgba(color, 0.55) }}>
+                        <div className="flex items-center justify-between gap-2">
+                          {tier.available ? <ShieldCheck className="size-4" style={{ color }} /> : <ShieldAlert className="size-4 text-ink-3" />}
+                          <span className="chip" data-tone={tier.available ? 'good' : undefined}>{tier.available ? 'available' : 'unavailable'}</span>
+                        </div>
+                        <div className="mt-2 text-[12.5px] leading-snug font-semibold text-ink">{tier.label}</div>
+                        <div className="mt-0.5 font-mono text-[10.5px] text-ink-3">{normalizeSandboxTier(tier.tier)}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-2">
+                  <span>bubblewrap: <b className={cx('font-semibold', sandbox.bwrap_available ? 'text-good' : 'text-bad')}>{sandbox.bwrap_available ? 'available' : 'missing'}</b></span>
+                  <span>container runtime: <b className="font-semibold text-ink">{sandbox.container_runtime ?? 'not detected'}</b></span>
+                </div>
+              </>
+            ) : (
+              !state.panelErrors.sandbox && <div className="hint mt-3 rounded-[10px] border border-dashed border-line-strong p-4">Sandbox capabilities have not been reported.</div>
+            )}
+          </section>
         </div>
       </div>
-    </div>
+    </Page>
   );
 }

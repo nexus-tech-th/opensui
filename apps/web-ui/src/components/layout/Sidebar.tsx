@@ -1,13 +1,16 @@
-import { useMemo, useRef, useState } from 'react';
-import { Bell, ChevronDown, ChevronRight, Folder, Moon, Pin, PinOff, Plus, RefreshCw, Sparkles, X, Zap } from 'lucide-react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { BellRing, ChevronDown, ChevronRight, CirclePause, Folder, Pin, PinOff, Plus, RefreshCw, Settings, X } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { demoFolderTree } from '../../lib/demo-data';
-import { cx, hexToRgba, isActiveStatus, statusLabel, timeAgo } from '../../lib/utils';
+import { sortAttention } from '../../lib/status';
+import { cx, isActiveStatus, statusLabel, timeAgo } from '../../lib/utils';
 import { effectivePinnedIds, useWorkspace, type WorkspaceState } from '../../state/workspace';
 import type { Agent, AgentStatus } from '../../types/protocol';
 import { DropletView, useDropletOccluder } from '../sui-droplet-3d';
 import { PanelError } from '../ui/PanelError';
+import { StatusDot } from '../ui/primitives';
 import { deriveWorkspaceFolders, type FolderNode } from './folders';
+import { ThemeToggle } from './ThemeToggle';
 
 const BUSY_STATUSES: AgentStatus[] = [
   'ROUTINE_CHECKING',
@@ -18,85 +21,117 @@ const BUSY_STATUSES: AgentStatus[] = [
   'WAITING_TEAMMATE',
 ];
 
-function AgentRow({ agent, compact = false, pinned }: { agent: Agent; compact?: boolean; pinned: boolean }) {
-  const { state, selectAgent, togglePin } = useWorkspace();
-  const selected = state.selectedAgentId === agent.id;
+function isBusy(agent: Agent): boolean {
+  return isActiveStatus(agent.status) || BUSY_STATUSES.includes(agent.status);
+}
+
+function providerShortName(provider: string): string {
+  return provider.replace('claude-code', 'claude');
+}
+
+function PinButton({ agent, pinned, className }: { agent: Agent; pinned: boolean; className?: string }) {
+  const { togglePin } = useWorkspace();
   return (
-    <div className="group relative">
+    <button
+      type="button"
+      onClick={() => togglePin(agent.id)}
+      aria-label={`${pinned ? 'Unpin' : 'Pin'} ${agent.name}`}
+      aria-pressed={pinned}
+      title={`${pinned ? 'Unpin' : 'Pin'} ${agent.name}`}
+      className={cx(
+        'absolute grid size-6 place-items-center rounded-md border border-line bg-raised text-ink-3 opacity-0 shadow-sm transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:text-ink focus-visible:opacity-100',
+        className,
+      )}
+    >
+      {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+    </button>
+  );
+}
+
+const rowSkin = (selected: boolean) =>
+  selected ? 'border-line bg-surface shadow-[0_1px_2px_rgba(15,23,42,0.06)]' : 'border-transparent hover:bg-hover';
+
+/** A teammate: living droplet, name, one line of role, and a quiet status light. */
+function AgentRow({ agent }: { agent: Agent }) {
+  const { state, selectAgent } = useWorkspace();
+  const selected = state.selectedAgentId === agent.id && state.activeView === 'home';
+  return (
+    <div className="group relative" data-agent-row={agent.id}>
       <button
         type="button"
         onClick={() => selectAgent(agent.id)}
         aria-current={selected ? 'true' : undefined}
-        className={cx(
-          'flex w-full items-center gap-2.5 rounded-2xl border py-1.5 pr-8 pl-2 text-left transition-all hover:-translate-y-0.5 hover:bg-white/70',
-          selected ? 'border-sky-300 bg-white/80 shadow-md shadow-sky-200/40' : 'border-transparent bg-white/25',
-          compact && 'py-1',
-        )}
+        className={cx('flex h-[54px] w-full items-center gap-2.5 rounded-[10px] border pr-3 pl-1.5 text-left transition-colors', rowSkin(selected))}
       >
-        <span className="relative block size-11 shrink-0">
+        <span className="relative block size-10 shrink-0">
           <DropletView size="sm" config={agent.droplet_config} status={agent.status} className="absolute inset-0" label={`${agent.name} droplet`} />
-          <span
-            className={cx('absolute right-0 bottom-0 size-2.5 rounded-full ring-2 ring-white', isActiveStatus(agent.status) ? 'animate-pulse-soft bg-emerald-400' : 'bg-sky-300')}
-          />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="flex items-center gap-1.5">
-            <span className="truncate text-sm font-black text-slate-800">{agent.name}</span>
-            <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-black" style={{ background: hexToRgba(agent.droplet_config.primary_color, 0.18), color: '#27627f' }}>
-              {agent.primary_provider.replace('claude-code', 'claude')}
-            </span>
+          <span className="flex items-baseline gap-1.5">
+            <span className="truncate text-[13.5px] leading-tight font-semibold text-ink">{agent.name}</span>
+            <span className="shrink-0 font-mono text-[10px] text-ink-3">{providerShortName(agent.primary_provider)}</span>
           </span>
-          <span className="block truncate text-[11px] font-semibold text-slate-500">{compact ? statusLabel(agent.status) : agent.role_title}</span>
+          <span className="mt-0.5 block truncate text-xs leading-tight text-ink-3">{agent.role_title}</span>
+        </span>
+        <span className="flex shrink-0 items-center transition-opacity group-focus-within:opacity-0 group-hover:opacity-0">
+          <StatusDot status={agent.status} />
+          <span className="sr-only">{statusLabel(agent.status)}</span>
         </span>
       </button>
-      <button
-        type="button"
-        onClick={() => togglePin(agent.id)}
-        aria-label={`${pinned ? 'Unpin' : 'Pin'} ${agent.name}`}
-        aria-pressed={pinned}
-        className={cx(
-          'absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded-full text-sky-600 transition hover:bg-white focus-visible:opacity-100',
-          pinned ? 'opacity-70' : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100',
-        )}
-      >
-        {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-      </button>
+      <PinButton agent={agent} pinned={false} className="top-1/2 right-2 -translate-y-1/2" />
     </div>
   );
 }
 
-function SectionTitle({ icon: Icon, label, count }: { icon: typeof Bell; label: string; count?: number }) {
+/** Pinned teammates stay one tap away in a compact two-up grid. */
+function PinnedTile({ agent }: { agent: Agent }) {
+  const { state, selectAgent } = useWorkspace();
+  const selected = state.selectedAgentId === agent.id && state.activeView === 'home';
   return (
-    <h2 className="mt-4 mb-1.5 flex items-center gap-1.5 px-1 text-[11px] font-black tracking-[0.12em] text-sky-800/70 uppercase">
-      <Icon className="size-3.5" aria-hidden />
-      <span>{label}</span>
-      {typeof count === 'number' && count > 0 && <span className="rounded-full bg-rose-400 px-1.5 py-0.5 text-[10px] text-white">{count}</span>}
-    </h2>
+    <div className="group relative min-w-0" data-agent-row={agent.id}>
+      <button
+        type="button"
+        onClick={() => selectAgent(agent.id)}
+        aria-current={selected ? 'true' : undefined}
+        title={`${agent.name} · ${agent.role_title} · ${statusLabel(agent.status)}`}
+        className={cx(
+          'flex h-11 w-full items-center gap-1.5 rounded-[10px] border pr-2 pl-1 text-left transition-colors',
+          selected ? rowSkin(true) : 'border-line bg-surface/60 hover:bg-surface',
+        )}
+      >
+        <span className="relative block size-8 shrink-0">
+          <DropletView size="sm" config={agent.droplet_config} status={agent.status} className="absolute inset-0" label={`${agent.name} droplet`} />
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{agent.name}</span>
+        <StatusDot status={agent.status} />
+        <span className="sr-only">{statusLabel(agent.status)}</span>
+      </button>
+      <PinButton agent={agent} pinned className="-top-1.5 -right-1 size-5" />
+    </div>
   );
 }
 
-function Hint({ children }: { children: React.ReactNode }) {
-  return <div className="rounded-2xl bg-white/35 p-3 text-xs font-bold text-slate-500">{children}</div>;
+function SectionHeading({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
+  return (
+    <div className="mt-4 mb-1.5 flex items-center justify-between gap-2 px-1.5">
+      <h2 className="eyebrow">{children}</h2>
+      {aside}
+    </div>
+  );
 }
 
-function FolderNodeView({
-  node,
-  depth,
-  open,
-  toggle,
-  pinnedIds,
-}: {
-  node: FolderNode;
-  depth: number;
-  open: Record<string, boolean>;
-  toggle: (id: string, expanded: boolean) => void;
-  pinnedIds: string[];
-}) {
-  const { state } = useWorkspace();
-  const expanded = open[node.id] ?? depth < 2;
+function Hint({ children }: { children: ReactNode }) {
+  return <p className="hint px-1.5 py-1">{children}</p>;
+}
+
+function FolderNodeView({ node, depth, open, toggle }: { node: FolderNode; depth: number; open: Record<string, boolean>; toggle: (id: string, expanded: boolean) => void }) {
+  const { state, selectAgent } = useWorkspace();
+  // Only the top level starts open, so the tree stays a map rather than a second roster.
+  const expanded = open[node.id] ?? depth < 1;
   const agents = node.agentIds
     .map((id) => state.agents.find((agent) => agent.id === id))
     .filter((agent): agent is Agent => Boolean(agent));
+  const Chevron = expanded ? ChevronDown : ChevronRight;
 
   return (
     <div className="select-none">
@@ -104,20 +139,35 @@ function FolderNodeView({
         type="button"
         onClick={() => toggle(node.id, expanded)}
         aria-expanded={expanded}
-        className="flex w-full items-center gap-1.5 rounded-xl px-1.5 py-1 text-left text-xs font-black text-slate-600 transition hover:bg-white/55"
-        style={{ paddingLeft: `${depth * 12 + 6}px` }}
+        className="ghost-button h-7 w-full justify-start gap-1.5 pr-2 text-ink-2"
+        style={{ paddingLeft: `${depth * 14 + 6}px` }}
       >
-        {expanded ? <ChevronDown className="size-3.5 text-sky-500" /> : <ChevronRight className="size-3.5 text-sky-500" />}
-        <Folder className="size-3.5 text-sky-400" />
+        <Chevron className="size-3.5 shrink-0 text-ink-3" />
+        <Folder className="size-3.5 shrink-0 text-ink-3" />
         <span className="truncate">{node.name}</span>
+        {agents.length > 0 && (
+          <span className="ml-auto text-[10.5px] text-ink-3 tabular-nums" aria-hidden>
+            {agents.length}
+          </span>
+        )}
       </button>
       {expanded && (
-        <div className="space-y-1" style={{ marginLeft: `${depth * 8}px` }}>
+        <div>
           {agents.map((agent) => (
-            <AgentRow key={`${node.id}-${agent.id}`} agent={agent} compact pinned={pinnedIds.includes(agent.id)} />
+            <button
+              key={`${node.id}-${agent.id}`}
+              type="button"
+              onClick={() => selectAgent(agent.id)}
+              className="ghost-button h-7 w-full justify-start gap-2 pr-2 text-ink-2"
+              style={{ paddingLeft: `${depth * 14 + 28}px` }}
+            >
+              <span className="size-2 shrink-0 rounded-full" style={{ background: agent.droplet_config.primary_color }} aria-hidden />
+              <span className="truncate">{agent.name}</span>
+              <StatusDot status={agent.status} className="ml-auto" />
+            </button>
           ))}
           {node.children.map((child) => (
-            <FolderNodeView key={child.id} node={child} depth={depth + 1} open={open} toggle={toggle} pinnedIds={pinnedIds} />
+            <FolderNodeView key={child.id} node={child} depth={depth + 1} open={open} toggle={toggle} />
           ))}
         </div>
       )}
@@ -125,17 +175,15 @@ function FolderNodeView({
   );
 }
 
-function connectionChip(state: WorkspaceState): { label: string; detail: string; tone: string; dot: string } {
+function connectionChip(state: WorkspaceState): { label: string; detail: string; tone: 'good' | 'warn' | 'bad' | 'accent' } {
   if (state.connectionMode === 'live') {
-    if (!state.daemonReachable) return { label: 'Offline', detail: 'last known data', tone: 'bg-rose-100 text-rose-700', dot: 'bg-rose-500' };
-    if (state.liveSocket === 'reconnecting') {
-      return { label: 'Live', detail: 'reconnecting updates…', tone: 'bg-amber-100 text-amber-700', dot: 'bg-amber-500 animate-pulse-soft' };
-    }
-    return { label: 'Live', detail: 'daemon', tone: 'bg-emerald-100 text-emerald-700', dot: 'bg-emerald-500 animate-pulse-soft' };
+    if (!state.daemonReachable) return { label: 'Offline', detail: 'last known data', tone: 'bad' };
+    if (state.liveSocket === 'reconnecting') return { label: 'Live', detail: 'reconnecting updates…', tone: 'warn' };
+    return { label: 'Live', detail: 'daemon', tone: 'good' };
   }
-  if (state.connectionMode === 'demo') return { label: 'Demo', detail: 'rich offline', tone: 'bg-amber-100 text-amber-700', dot: 'bg-amber-500' };
-  if (state.connectionMode === 'locked') return { label: 'Locked', detail: 'token needed', tone: 'bg-rose-100 text-rose-700', dot: 'bg-rose-500' };
-  return { label: 'Linking', detail: 'connecting…', tone: 'bg-sky-100 text-sky-700', dot: 'bg-sky-500 animate-pulse-soft' };
+  if (state.connectionMode === 'demo') return { label: 'Demo', detail: 'offline sample', tone: 'warn' };
+  if (state.connectionMode === 'locked') return { label: 'Locked', detail: 'token needed', tone: 'bad' };
+  return { label: 'Linking', detail: 'connecting…', tone: 'accent' };
 }
 
 function PauseAllControl() {
@@ -151,7 +199,7 @@ function PauseAllControl() {
       <button
         ref={triggerRef}
         type="button"
-        className="icon-button size-8"
+        className="ghost-button size-8 max-md:size-10"
         onClick={() => setConfirming((value) => !value)}
         disabled={state.agents.length === 0 || Boolean(state.busy['pause-all'])}
         aria-expanded={confirming}
@@ -159,16 +207,16 @@ function PauseAllControl() {
         aria-label="Pause all agents"
         title="Pause all agents"
       >
-        <Moon className="size-4" />
+        <CirclePause className="size-4" />
       </button>
       {confirming && (
-        <div ref={panelRef} role="dialog" aria-label="Confirm pause all" className="popover-panel absolute top-14 right-3 left-3 z-50 rounded-3xl p-3">
-          <div className="text-sm font-black text-slate-800">Put every droplet down for a nap?</div>
-          <p className="mt-1 text-xs font-semibold text-slate-500">Asks the daemon to pause all active agents.</p>
-          <div className="mt-2 flex gap-2">
+        <div ref={panelRef} role="dialog" aria-label="Confirm pause all" className="popover-panel absolute top-12 right-2 left-2 z-50 p-3">
+          <div className="text-[13.5px] font-semibold">Put every droplet down for a nap?</div>
+          <p className="hint mt-1">Asks the daemon to pause all active agents.</p>
+          <div className="mt-2.5 flex gap-2">
             <button
               type="button"
-              className="cute-button rounded-full px-3 py-1.5 text-xs font-black"
+              className="cute-button"
               onClick={() => {
                 setConfirming(false);
                 void pauseAllAgents();
@@ -176,7 +224,7 @@ function PauseAllControl() {
             >
               Pause all
             </button>
-            <button type="button" className="icon-button h-8 rounded-full px-3 text-xs font-black" onClick={() => setConfirming(false)}>
+            <button type="button" className="outline-button" onClick={() => setConfirming(false)}>
               Keep working
             </button>
           </div>
@@ -186,31 +234,74 @@ function PauseAllControl() {
   );
 }
 
+function NeedsYouPill() {
+  const { state, setActiveView } = useWorkspace();
+  const open = sortAttention(state.attention.filter((item) => !item.resolved_at));
+  const unknown = Boolean(state.panelErrors.attention) && open.length === 0;
+  const waiting = open.length > 0 || unknown;
+  const current = state.activeView === 'attention';
+  return (
+    <button
+      type="button"
+      onClick={() => setActiveView('attention')}
+      aria-current={current ? 'true' : undefined}
+      className={cx(
+        'flex w-full items-center gap-2.5 rounded-[12px] border p-2 text-left transition-colors',
+        waiting
+          ? 'border-[color-mix(in_srgb,var(--bad-dot)_28%,transparent)] bg-[color-mix(in_srgb,var(--bad-dot)_6%,var(--surface))] hover:bg-[color-mix(in_srgb,var(--bad-dot)_10%,var(--surface))]'
+          : 'border-line bg-surface hover:bg-hover',
+        current && 'ring-2 ring-[color-mix(in_srgb,var(--bad-dot)_30%,transparent)]',
+      )}
+    >
+      <span className={cx('grid size-8 shrink-0 place-items-center rounded-lg', waiting ? 'bg-bad-soft text-bad' : 'bg-sunken text-ink-3')}>
+        <BellRing className="size-4" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5">
+          <span className="text-[13px] leading-tight font-semibold text-ink">Needs You</span>
+          {waiting && (
+            <span className="grid h-4 min-w-4 place-items-center rounded-full bg-[#f43f5e] px-1 text-[10px] leading-none font-semibold text-white tabular-nums">
+              {unknown ? '?' : open.length}
+            </span>
+          )}
+        </span>
+        <span className="mt-0.5 block truncate text-xs leading-tight text-ink-3">
+          {open[0]?.title ?? (unknown ? 'The inbox could not be loaded — it may not be empty.' : 'Nothing needs you right now.')}
+        </span>
+      </span>
+      <ChevronRight className="size-4 shrink-0 text-ink-3" />
+    </button>
+  );
+}
+
 export function Sidebar() {
   const { state, setActiveView, openStudio, setSidebarOpen, refreshWorkspace } = useWorkspace();
   const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({});
+  const [treeOpen, setTreeOpen] = useState(true);
   const asideRef = useRef<HTMLElement>(null);
   useDismissable(state.sidebarOpen, () => setSidebarOpen(false), asideRef);
   // On phones the sidebar slides over the stage, so droplets underneath must stand down.
   useDropletOccluder(asideRef, state.sidebarOpen);
 
-  const openAttention = state.attention.filter((item) => !item.resolved_at);
-  const workingAgents = state.agents.filter((agent) => isActiveStatus(agent.status) || BUSY_STATUSES.includes(agent.status));
   const pinnedIds = effectivePinnedIds(state);
   const pinnedAgents = state.agents.filter((agent) => pinnedIds.includes(agent.id));
+  // Every droplet appears exactly once: pinned above, everyone else here, busy ones first.
+  const teammates = state.agents
+    .filter((agent) => !pinnedIds.includes(agent.id))
+    .sort((a, b) => Number(isBusy(b)) - Number(isBusy(a)));
+  const working = state.agents.filter(isBusy).length;
   const folders = useMemo(
     () => (state.connectionMode === 'demo' ? demoFolderTree : deriveWorkspaceFolders(state.agents)),
     [state.connectionMode, state.agents],
   );
   const chip = connectionChip(state);
-  const attentionUnknown = Boolean(state.panelErrors.attention) && openAttention.length === 0;
-
+  const treeLabel = state.connectionMode === 'demo' ? 'Folders (demo)' : 'Workspaces';
   const toggle = (id: string, expanded: boolean) => setOpenFolders((current) => ({ ...current, [id]: !expanded }));
 
   return (
     <>
       <div
-        className={cx('fixed inset-0 z-40 bg-sky-950/25 backdrop-blur-sm transition-opacity md:hidden', state.sidebarOpen ? 'opacity-100' : 'pointer-events-none opacity-0')}
+        className={cx('fixed inset-0 z-40 bg-slate-950/40 transition-opacity md:hidden', state.sidebarOpen ? 'opacity-100' : 'pointer-events-none opacity-0')}
         onClick={() => setSidebarOpen(false)}
         aria-hidden
       />
@@ -218,29 +309,29 @@ export function Sidebar() {
         ref={asideRef}
         aria-label="Teammates"
         className={cx(
-          // `md:left-0` matters: without it the phone drawer's `left-14` shifts the desktop sidebar over the chat.
-          'glass-panel z-50 flex h-full w-[280px] shrink-0 flex-col overflow-hidden border-r border-white/50 transition-[transform,visibility] duration-300 md:visible md:relative md:left-0 md:z-20 md:translate-x-0',
-          'fixed inset-y-0 left-14 rounded-r-[1.5rem] md:rounded-none',
+          'z-50 flex h-full w-[min(300px,86vw)] shrink-0 flex-col overflow-hidden border-r border-line bg-shell transition-[transform,visibility] duration-300 md:visible md:relative md:z-20 md:w-[264px] md:translate-x-0',
+          // Phones have no rail, so the drawer starts at the very edge.
+          'fixed inset-y-0 left-0 max-md:shadow-pop',
           // Hidden, not merely off-screen, so a closed drawer drops out of the tab order.
-          state.sidebarOpen ? 'visible translate-x-0' : 'invisible -translate-x-[calc(100%+3.5rem)] md:translate-x-0',
+          state.sidebarOpen ? 'visible translate-x-0' : 'invisible -translate-x-full md:translate-x-0',
         )}
       >
-        <div className="relative flex items-center justify-between gap-1 border-b border-white/45 px-4 py-3">
+        <div className="relative flex h-14 shrink-0 items-center justify-between gap-1 border-b border-line pr-2 pl-3.5">
           <div className="min-w-0">
-            <div className="text-sm font-black text-slate-800">OpenSUI 水</div>
-            <div className="mt-1 flex items-center gap-1.5" role="status">
-              <span className={cx('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black uppercase', chip.tone)} title={state.connectionNote ?? 'Connection state'}>
-                <span className={cx('size-1.5 rounded-full', chip.dot)} />
-                {chip.label}
-              </span>
-              <span className="truncate text-[10px] font-bold text-sky-700/70">{chip.detail}</span>
+            <div className="text-[15px] leading-tight font-semibold tracking-[-0.02em] text-ink">
+              OpenSUI <span className="font-normal text-ink-3">水</span>
+            </div>
+            <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-tight" role="status" title={state.connectionNote ?? 'Connection state'}>
+              <span className="status-dot size-1.5!" data-tone={chip.tone} aria-hidden />
+              <span className="font-semibold text-ink-2">{chip.label}</span>
+              <span className="truncate text-ink-3">{chip.detail}</span>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-0.5">
             <PauseAllControl />
             <button
               type="button"
-              className="icon-button size-8"
+              className="ghost-button size-8 max-md:size-10"
               onClick={() => void refreshWorkspace()}
               disabled={state.refreshing}
               aria-label="Refresh workspace data"
@@ -248,71 +339,69 @@ export function Sidebar() {
             >
               <RefreshCw className={cx('size-4', state.refreshing && 'animate-spin')} />
             </button>
-            <button type="button" className="icon-button size-8 md:hidden" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar">
+            <button type="button" className="ghost-button size-10 md:hidden" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar">
               <X className="size-4" />
             </button>
           </div>
         </div>
-        <div className="sidebar-scroll min-h-0 flex-1 overflow-y-auto px-2.5 pb-3">
-          <SectionTitle icon={Bell} label="Needs You" count={openAttention.length} />
-          <PanelError panel="attention" className="mb-1.5" />
-          <button
-            type="button"
-            onClick={() => setActiveView('attention')}
-            className={cx(
-              'w-full rounded-2xl border p-2.5 text-left transition hover:-translate-y-0.5',
-              state.activeView === 'attention' ? 'border-rose-300 bg-rose-50/90 shadow-md shadow-rose-100' : 'border-rose-100 bg-white/45',
-            )}
-          >
-            <span className="flex items-center justify-between gap-2">
-              <span className="text-sm font-black text-slate-800">🔔 Attention inbox</span>
-              <span className="rounded-full bg-rose-400 px-2 py-0.5 text-xs font-black text-white">{attentionUnknown ? '?' : openAttention.length}</span>
-            </span>
-            <span className="mt-1 line-clamp-2 block text-xs font-semibold text-slate-500">
-              {openAttention[0]?.title ?? (attentionUnknown ? 'The inbox could not be loaded — it may not be empty.' : 'Nothing needs you right now.')}
-            </span>
-          </button>
+
+        <div className="sidebar-scroll min-h-0 flex-1 overflow-y-auto px-2.5 pt-2.5 pb-3">
+          <PanelError panel="attention" className="mb-2" />
+          <NeedsYouPill />
 
           <PanelError panel="agents" className="mt-3" />
           <PanelError panel="threads" className="mt-3" />
 
-          <SectionTitle icon={Zap} label="Working Now" />
-          <div className="space-y-1.5">
-            {workingAgents.map((agent) => (
-              <AgentRow key={`working-${agent.id}`} agent={agent} pinned={pinnedIds.includes(agent.id)} />
+          <SectionHeading>Pinned</SectionHeading>
+          {pinnedAgents.length > 0 ? (
+            <div className="grid grid-cols-2 gap-1.5">
+              {pinnedAgents.map((agent) => (
+                <PinnedTile key={agent.id} agent={agent} />
+              ))}
+            </div>
+          ) : (
+            <Hint>Hover a teammate and tap the pin to keep it close.</Hint>
+          )}
+
+          <SectionHeading aside={working > 0 ? <span className="text-[11px] text-ink-3 tabular-nums">{working} working</span> : undefined}>Teammates</SectionHeading>
+          <div className="flex flex-col gap-0.5">
+            {teammates.map((agent) => (
+              <AgentRow key={agent.id} agent={agent} />
             ))}
-            {workingAgents.length === 0 && !state.panelErrors.agents && (
-              <Hint>{state.agents.length === 0 ? 'No droplets yet — summon one below. 💧' : 'All droplets are resting.'}</Hint>
+            {teammates.length === 0 && !state.panelErrors.agents && (
+              <Hint>{state.agents.length === 0 ? 'No droplets yet — summon one below.' : 'Everyone is pinned above.'}</Hint>
             )}
           </div>
 
-          <SectionTitle icon={Pin} label="Pinned Teammates" />
-          <div className="space-y-1.5">
-            {pinnedAgents.map((agent) => (
-              <AgentRow key={`pinned-${agent.id}`} agent={agent} compact pinned />
-            ))}
-            {pinnedAgents.length === 0 && <Hint>Hover a droplet and tap the pin to keep it close. 📌</Hint>}
-          </div>
-
-          <SectionTitle icon={Folder} label={state.connectionMode === 'demo' ? 'Folders (demo)' : 'Workspaces'} />
-          <div className="space-y-0.5">
-            {folders.map((node) => (
-              <FolderNodeView key={node.id} node={node} depth={0} open={openFolders} toggle={toggle} pinnedIds={pinnedIds} />
-            ))}
-            {folders.length === 0 && <Hint>Folders appear from your droplets’ real workspace paths.</Hint>}
-          </div>
+          <button type="button" onClick={() => setTreeOpen((value) => !value)} aria-expanded={treeOpen} className="mt-4 mb-1 flex w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-left hover:bg-hover">
+            <span className="eyebrow">{treeLabel}</span>
+            {treeOpen ? <ChevronDown className="size-3 text-ink-3" /> : <ChevronRight className="size-3 text-ink-3" />}
+          </button>
+          {treeOpen && (
+            <div>
+              {folders.map((node) => (
+                <FolderNodeView key={node.id} node={node} depth={0} open={openFolders} toggle={toggle} />
+              ))}
+              {folders.length === 0 && <Hint>Folders appear from your droplets’ real workspace paths.</Hint>}
+            </div>
+          )}
         </div>
-        <div className="border-t border-white/45 p-3">
+
+        <div className="flex shrink-0 items-center gap-1.5 border-t border-line p-2.5 max-md:pb-[max(0.625rem,env(safe-area-inset-bottom))]">
           <button
             type="button"
             onClick={() => openStudio(null)}
             disabled={state.connectionMode === 'locked' || state.connectionMode === 'connecting'}
-            className="cute-button flex w-full items-center justify-center gap-2 px-3 py-2.5 text-sm font-black whitespace-nowrap"
+            className="outline-button h-9 flex-1 max-md:h-11"
           >
             <Plus className="size-4" />
-            Summon New Droplet
-            <Sparkles className="size-4" />
+            New Droplet
           </button>
+          {/* The phone tab bar has no room for these, so they live with the drawer. */}
+          <button type="button" onClick={() => setActiveView('settings')} className="icon-button size-11 md:hidden" aria-label="Open settings" title="Settings">
+            <Settings className="size-[18px]" />
+          </button>
+          <ThemeToggle className="size-11 border border-line md:hidden" />
         </div>
       </aside>
     </>

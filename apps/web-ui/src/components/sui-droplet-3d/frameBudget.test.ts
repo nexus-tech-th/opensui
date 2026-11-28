@@ -11,7 +11,9 @@ import {
 } from './frameBudget';
 import { gazeAngles, gazeFor, MAX_PITCH, MAX_YAW, setPointerForTests } from './pointer';
 import { computeClip, intersectBoxes, isCovered } from './viewRegistry';
-import { createDropletGeometry, faceDepths, frontSurfaceZ, getDropletGeometry, getMiniDropGeometry } from './geometry';
+import * as THREE from 'three';
+import { EYE_STYLES } from './eyes';
+import { createDropletGeometry, frontSurfaceZ, getDropletGeometry, getEyePlacement, getMiniDropGeometry } from './geometry';
 import { DROPLET_SHAPES } from '../../types/protocol';
 
 afterEach(() => {
@@ -145,15 +147,35 @@ describe('shared geometry', () => {
   });
 });
 
-describe('friendly faces', () => {
-  it.each(DROPLET_SHAPES)('rest on the surface of %s instead of being buried inside it', (shape) => {
-    const depth = faceDepths(shape);
-    // Face-group coordinates sit 0.1 above the body origin.
-    expect(depth.eye).toBeGreaterThan(frontSurfaceZ(shape, 0.28, 0.23));
-    expect(depth.mouth).toBeGreaterThan(frontSurfaceZ(shape, 0, -0.06));
-    expect(depth.blush).toBeGreaterThan(frontSurfaceZ(shape, 0.43, 0.06));
-    expect(depth.brow).toBeGreaterThan(frontSurfaceZ(shape, 0.27, 0.42));
-    // …but not floating off in front of it.
-    expect(depth.eye - frontSurfaceZ(shape, 0.28, 0.23)).toBeLessThan(0.05);
+describe('flush black eyes', () => {
+  /** Vertex layout of `createOvalEyeGeometry`: a centre point, 12 rings of 48, then a hidden skirt. */
+  const SEGMENTS = 48;
+  const OUTER_RING_START = 1 + 11 * SEGMENTS;
+
+  it.each(DROPLET_SHAPES)('rest on the surface of %s for every expression, never buried or floating', (shape) => {
+    for (const [expression, style] of Object.entries(EYE_STYLES)) {
+      for (const side of [-1, 1] as const) {
+        const { patch, geometry } = getEyePlacement(shape, style, side);
+        const positions = geometry.attributes.position as THREE.BufferAttribute;
+        const gap = (index: number) => {
+          const point = new THREE.Vector3().fromBufferAttribute(positions, index).applyQuaternion(patch.quaternion).add(patch.center);
+          return point.z - frontSurfaceZ(shape, point.x, point.y);
+        };
+        const where = `${expression} eye ${side} on ${shape}`;
+        if (style.kind === 'oval') {
+          // The dome stands proud in the middle…
+          expect(gap(0), where).toBeGreaterThan(0.025);
+          // …and its whole rim stays just above the body.
+          for (let index = OUTER_RING_START; index < OUTER_RING_START + SEGMENTS; index += 1) {
+            expect(gap(index), where).toBeGreaterThan(0);
+            expect(gap(index), where).toBeLessThan(0.05);
+          }
+        } else {
+          const gaps = Array.from({ length: positions.count }, (_, index) => gap(index));
+          expect(Math.max(...gaps), where).toBeGreaterThan(0.025);
+          expect(Math.max(...gaps), where).toBeLessThan(0.09);
+        }
+      }
+    }
   });
 });

@@ -39,7 +39,8 @@ describe('single shared canvas', () => {
   it('mounts one canvas for many droplets, on the default GPU, with a manual frame loop', async () => {
     installFakeDaemon().setOffline(true);
     render(<App />);
-    await waitFor(() => expect(screen.getAllByTestId('droplet-view-slot').length).toBeGreaterThan(5), { timeout: 5_000 });
+    // The demo's four teammates, once each in the sidebar, plus the chat header avatar.
+    await waitFor(() => expect(screen.getAllByTestId('droplet-view-slot').length).toBeGreaterThanOrEqual(5), { timeout: 5_000 });
     await waitFor(() => expect(screen.getAllByTestId('r3f-canvas')).toHaveLength(1));
     const props = canvasProps[canvasProps.length - 1];
     expect(props.frameloop).toBe('never');

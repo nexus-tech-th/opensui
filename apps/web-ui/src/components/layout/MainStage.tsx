@@ -1,4 +1,4 @@
-import { CloudOff, PanelLeftOpen, RefreshCw } from 'lucide-react';
+import { CloudOff, RefreshCw } from 'lucide-react';
 import { UnlockCard } from '../../features/auth/UnlockCard';
 import { ConnectView } from '../../features/connect/ConnectView';
 import { MissionsView, PlaybooksView } from '../../features/missions/MissionsView';
@@ -15,11 +15,11 @@ function OfflineBanner() {
   const { state, refreshWorkspace } = useWorkspace();
   if (state.connectionMode !== 'live' || state.daemonReachable) return null;
   return (
-    <div role="alert" className="panel-error z-20 m-2 flex flex-wrap items-center gap-2 rounded-2xl px-3 py-2 text-xs font-black text-slate-800">
-      <CloudOff className="size-4 text-amber-600" />
+    <div role="alert" className="panel-error z-20 m-2 flex flex-wrap items-center gap-2 px-3 py-2 text-[13px] font-medium text-ink">
+      <CloudOff className="size-4 text-warn" />
       <span className="min-w-0 flex-1">{state.connectionNote}. Actions may fail until it returns.</span>
-      <button type="button" disabled={state.refreshing} onClick={() => void refreshWorkspace()} className="icon-button h-8 rounded-full px-3">
-        <RefreshCw className="mr-1 size-3.5" /> Retry
+      <button type="button" disabled={state.refreshing} onClick={() => void refreshWorkspace()} className="icon-button h-8 px-3">
+        <RefreshCw className="size-3.5" /> Retry
       </button>
     </div>
   );
@@ -52,22 +52,17 @@ function ActiveView() {
 }
 
 export function MainStage() {
-  const { state, setSidebarOpen } = useWorkspace();
+  const { state } = useWorkspace();
   const gated = state.connectionMode === 'locked' || state.connectionMode === 'connecting';
   return (
     <main className="relative z-10 flex h-full min-w-0 flex-1 flex-col">
-      {(state.activeView !== 'home' || gated) && (
-        <button type="button" onClick={() => setSidebarOpen(true)} className="icon-button absolute top-3 right-3 z-30 size-9 md:hidden" aria-label="Open teammate sidebar">
-          <PanelLeftOpen className="size-5" />
-        </button>
-      )}
       <OfflineBanner />
       {state.connectionMode === 'locked' ? (
         <UnlockCard />
-      ) : state.connectionMode === 'connecting' ? (
+      ) : gated ? (
         <div className="grid flex-1 place-items-center p-4">
           <EmptyState title="Looking for your daemon…" mascot="welcome" mood="ROUTINE_CHECKING">
-            Just a little ripple while we connect. 💧
+            Just a little ripple while we connect.
           </EmptyState>
         </div>
       ) : (
