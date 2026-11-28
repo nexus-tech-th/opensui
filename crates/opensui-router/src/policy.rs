@@ -4,16 +4,15 @@ use crate::types::{GuardDecision, GuardState, PriorityClass};
 
 fn missing_evidence_decision(
     priority: PriorityClass,
+    mission_critical_may_use_reserve: bool,
     reserve_ceiling: f64,
     evidence: Option<ProbeEvidence>,
     window_id: Option<String>,
     used_percent: Option<f64>,
     reason: &str,
 ) -> GuardDecision {
-    let admit = matches!(
-        priority,
-        PriorityClass::InteractiveUser | PriorityClass::MissionCritical
-    );
+    let admit = priority == PriorityClass::InteractiveUser
+        || (priority == PriorityClass::MissionCritical && mission_critical_may_use_reserve);
     GuardDecision {
         state: GuardState::MissingEvidence,
         admit,
@@ -53,6 +52,7 @@ impl BudgetGuardEvaluator {
         let Some(snapshot) = snapshot else {
             return missing_evidence_decision(
                 priority,
+                mission_critical_may_use_reserve,
                 reserve_ceiling,
                 None,
                 None,
@@ -63,6 +63,7 @@ impl BudgetGuardEvaluator {
         if snapshot.staleness_seconds > 300 {
             return missing_evidence_decision(
                 priority,
+                mission_critical_may_use_reserve,
                 reserve_ceiling,
                 Some(snapshot.evidence),
                 None,
@@ -73,6 +74,7 @@ impl BudgetGuardEvaluator {
         let Some(window) = relevant_window(snapshot, model) else {
             return missing_evidence_decision(
                 priority,
+                mission_critical_may_use_reserve,
                 reserve_ceiling,
                 Some(snapshot.evidence),
                 None,
@@ -391,5 +393,29 @@ mod tests {
         );
         assert!(!decision.admit);
         assert_eq!(decision.state, GuardState::MissingEvidence);
+    }
+    #[test]
+    fn mission_critical_requires_reserve_permission_when_evidence_missing() {
+        let policy = BudgetPolicy::default();
+        let evaluator = BudgetGuardEvaluator;
+        let denied = evaluator.evaluate(
+            PriorityClass::MissionCritical,
+            &policy,
+            &account(),
+            None,
+            "model",
+            false,
+        );
+        assert!(!denied.admit);
+        assert_eq!(denied.state, GuardState::MissingEvidence);
+        let allowed = evaluator.evaluate(
+            PriorityClass::MissionCritical,
+            &policy,
+            &account(),
+            None,
+            "model",
+            true,
+        );
+        assert!(allowed.admit);
     }
 }

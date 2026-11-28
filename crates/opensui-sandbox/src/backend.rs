@@ -533,6 +533,11 @@ pub(crate) async fn execution_environment(
     let mut env = safe_inherited_env();
     env.extend(cache_pool.prepare_env().await?);
     env.extend(spec.env.clone());
+    // Caller-supplied spec entries must not reintroduce host container control-plane
+    // sockets into Tier 1/2 child environments. They are exclusively re-added to the
+    // outer trusted docker/podman launcher process in container_launcher_env().
+    env.remove("DOCKER_HOST");
+    env.remove("CONTAINER_HOST");
     Ok(env)
 }
 

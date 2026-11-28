@@ -848,6 +848,37 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[tokio::test]
+    async fn caller_supplied_container_host_variables_are_excluded_from_env_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = ExecSpec::new("true");
+        spec.env.insert(
+            "DOCKER_HOST".to_string(),
+            "unix:///host-control".to_string(),
+        );
+        spec.env.insert(
+            "CONTAINER_HOST".to_string(),
+            "unix:///host-control".to_string(),
+        );
+        let scrubbed = crate::backend::execution_environment(
+            &SharedToolchainCachePool::new(tmp.path().join("caches")),
+            &spec,
+        )
+        .await
+        .unwrap();
+        assert!(!scrubbed.contains_key("DOCKER_HOST"));
+        assert!(!scrubbed.contains_key("CONTAINER_HOST"));
+
+        let mut plan = plan(NetworkPolicy::disabled());
+        plan.env = scrubbed;
+        let invocation = build_container_invocation(&plan, "opensui-sbx-test").unwrap();
+        let env_file = invocation._env_file.as_ref().unwrap();
+        let contents = std::fs::read_to_string(&env_file.path).unwrap();
+        assert!(!contents.contains("DOCKER_HOST"));
+        assert!(!contents.contains("CONTAINER_HOST"));
+        assert!(!contents.contains("host-control"));
+    }
+
     #[test]
     fn invalid_environment_entries_are_rejected() {
         for (key, value) in [

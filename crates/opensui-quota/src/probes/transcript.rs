@@ -91,12 +91,15 @@ pub struct RecentJsonlFile {
 #[derive(Debug, Clone, Default)]
 pub struct JsonlFileLines {
     pub lines: Vec<String>,
+    /// Exact bytes read from the file before UTF-8 lossy conversion and before
+    /// discarding a leading partial line. Scanners charge this against total caps.
+    pub bytes_read: usize,
     pub truncated_to_tail: bool,
 }
 
 impl RecentJsonlFile {
     pub fn read_tail_lines(&self, max_bytes: u64) -> std::io::Result<JsonlFileLines> {
-        read_tail_lines(&self.path, max_bytes)
+        read_tail_lines_detailed(&self.path, max_bytes)
     }
 }
 
@@ -219,9 +222,15 @@ pub fn recent_jsonl_files(
     (candidates, skipped)
 }
 
-/// Read at most `max_bytes` from the tail of a JSONL file. When truncated, the
-/// first partial line is discarded so every returned line starts at a record boundary.
-pub fn read_tail_lines(path: &Path, max_bytes: u64) -> std::io::Result<JsonlFileLines> {
+/// Read at most `max_bytes` from the tail of a JSONL file. The returned byte count
+/// is the exact number of bytes read before UTF-8 lossy conversion and before any
+/// leading partial line is discarded.
+pub fn read_tail_lines(path: &Path, max_bytes: u64) -> std::io::Result<(Vec<String>, usize)> {
+    let detailed = read_tail_lines_detailed(path, max_bytes)?;
+    Ok((detailed.lines, detailed.bytes_read))
+}
+
+pub fn read_tail_lines_detailed(path: &Path, max_bytes: u64) -> std::io::Result<JsonlFileLines> {
     let metadata = std::fs::metadata(path)?;
     let length = metadata.len();
     let mut file = File::open(path)?;
@@ -232,6 +241,7 @@ pub fn read_tail_lines(path: &Path, max_bytes: u64) -> std::io::Result<JsonlFile
     let bytes_to_read = max_bytes.min(length);
     let mut bytes = Vec::with_capacity(bytes_to_read as usize);
     file.take(bytes_to_read).read_to_end(&mut bytes)?;
+    let bytes_read = bytes.len();
     let text = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     if truncated && !lines.is_empty() {
@@ -239,6 +249,7 @@ pub fn read_tail_lines(path: &Path, max_bytes: u64) -> std::io::Result<JsonlFile
     }
     Ok(JsonlFileLines {
         lines,
+        bytes_read,
         truncated_to_tail: truncated,
     })
 }
@@ -361,9 +372,12 @@ mod tests {
         let mut file = File::create(&path).unwrap();
         use std::io::Write;
         writeln!(file, "grown-after-open").unwrap();
-        let read = read_tail_lines(&path, 4).unwrap();
-        assert!(read.truncated_to_tail);
-        assert!(read.lines.concat().len() <= 4);
+        let (lines, bytes_read) = read_tail_lines(&path, 4).unwrap();
+        assert_eq!(bytes_read, 4);
+        assert!(lines.concat().len() <= 4);
+        let detailed = read_tail_lines_detailed(&path, 4).unwrap();
+        assert!(detailed.truncated_to_tail);
+        assert_eq!(detailed.bytes_read, 4);
     }
 
     #[test]

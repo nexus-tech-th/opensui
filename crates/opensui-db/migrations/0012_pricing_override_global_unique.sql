@@ -3,6 +3,11 @@
 -- Keep the newest global row per model, then enforce global uniqueness with a
 -- partial unique index. Provider-specific overrides retain the 0008 UNIQUE key.
 
+UPDATE usage_price_overrides
+SET provider = NULL
+WHERE provider IS NOT NULL
+  AND TRIM(provider) = '';
+
 DELETE FROM usage_price_overrides
 WHERE provider IS NULL
   AND rowid NOT IN (

@@ -498,16 +498,20 @@ mod tests {
             .unwrap();
         std::env::set_var("OPENSUI_UNALLOWED_HOST_MARKER", "must-not-enter-sandbox");
         let mut env_spec = ExecSpec::new(
-            "printf '%s|%s' \"${OPENSUI_TEST_TOKEN:-missing}\" \"${OPENSUI_UNALLOWED_HOST_MARKER:-}\"",
+            "printf '%s|%s|%s' \"${OPENSUI_TEST_TOKEN:-missing}\" \"${OPENSUI_UNALLOWED_HOST_MARKER:-}\" \"${DOCKER_HOST:-}\"",
         );
         env_spec.env.insert(
             "OPENSUI_TEST_TOKEN".to_string(),
             "injected-through-process-environment".to_string(),
         );
+        env_spec.env.insert(
+            "DOCKER_HOST".to_string(),
+            "unix:///host-control-must-not-enter".to_string(),
+        );
         let result = backend.exec(&lease, env_spec).await.unwrap();
         std::env::remove_var("OPENSUI_UNALLOWED_HOST_MARKER");
         assert!(result.success, "stderr: {}", result.stderr);
-        assert_eq!(result.stdout, "injected-through-process-environment|");
+        assert_eq!(result.stdout, "injected-through-process-environment||");
 
         tokio::fs::write(tmp.path().join("outside.txt"), b"outside-secret-content")
             .await

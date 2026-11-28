@@ -171,14 +171,24 @@ where
         Ok(Err(err)) => return Err(err.into()),
         Err(_) => {
             #[cfg(unix)]
+            let mut process_group_needs_fallback = true;
+            #[cfg(unix)]
             if let Some(pid) = child.id() {
                 // The child is spawned as a process-group leader. Kill the complete
                 // group so shell grandchildren cannot survive holding stdout/stderr open.
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                // Guard the conversion before negation; ESRCH simply means the process
+                // group already exited between timeout and cleanup.
+                if pid > 0 && pid <= libc::pid_t::MAX as u32 {
+                    let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+                    process_group_needs_fallback = result != 0
+                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
                 }
             }
-            child.start_kill().ok();
+            #[cfg(not(unix))]
+            let process_group_needs_fallback = true;
+            if process_group_needs_fallback {
+                child.start_kill().ok();
+            }
             let _ = child.wait().await;
             (None, true)
         }

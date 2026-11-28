@@ -110,3 +110,48 @@ async fn checkpoint_cleanup_refuses_dirty_env_but_force_with_approval_removes_it
     assert!(outcome.removed_worktree);
     assert!(!handle.worktree_path.exists());
 }
+
+#[tokio::test]
+async fn ignored_directory_secret_cleanup_is_refused() {
+    let tmp = init_repo();
+    let repo = tmp.path().join("repo");
+    std::fs::write(repo.join(".gitignore"), "secrets/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-m", "ignore secrets directory"]);
+    let manager = WorktreeManager::new(tmp.path().join("worktrees"));
+    let handle = manager
+        .create_worktree(&repo, "ignored-secret-cleanup", Some("HEAD"))
+        .await
+        .unwrap();
+    std::fs::create_dir_all(handle.worktree_path.join("secrets")).unwrap();
+    std::fs::write(handle.worktree_path.join("secrets/.env"), "SECRET=value").unwrap();
+
+    let err = manager
+        .cleanup_worktree_safely(&handle, WorktreeCleanupMode::CheckpointIfDirty)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("secrets/.env"), "{err}");
+    assert!(handle.worktree_path.join("secrets/.env").exists());
+}
+
+#[tokio::test]
+async fn legacy_remove_worktree_also_refuses_excluded_secret_files() {
+    let tmp = init_repo();
+    let repo = tmp.path().join("repo");
+    std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-m", "ignore env"]);
+    let manager = WorktreeManager::new(tmp.path().join("worktrees"));
+    let handle = manager
+        .create_worktree(&repo, "legacy-secret-cleanup", Some("HEAD"))
+        .await
+        .unwrap();
+    std::fs::write(handle.worktree_path.join(".env"), "SECRET=value").unwrap();
+
+    let err = manager.remove_worktree(&handle, false).await.unwrap_err();
+    assert!(err.to_string().contains(".env"));
+    assert!(handle.worktree_path.join(".env").exists());
+
+    manager.remove_worktree(&handle, true).await.unwrap();
+    assert!(!handle.worktree_path.exists());
+}

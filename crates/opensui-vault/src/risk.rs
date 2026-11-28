@@ -109,6 +109,45 @@ fn analyze_command(
         }
     }
 
+    // Dynamic command construction cannot be resolved deterministically. A substituted
+    // or variable command is therefore never merely "safe"; when the same command carries
+    // deletion flags or root/home targets it is treated as a catastrophic rm bypass.
+    for (ix, word) in words.iter().enumerate() {
+        if !word.command_position || !is_dynamic_command_word(&word.text) {
+            continue;
+        }
+        let args: Vec<&str> = words[ix + 1..]
+            .iter()
+            .take_while(|candidate| candidate.segment == word.segment)
+            .map(|candidate| candidate.text.as_str())
+            .collect();
+        let deletion_flags = args.iter().any(|arg| {
+            *arg == "--recursive"
+                || *arg == "--force"
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.chars().skip(1).any(|flag| matches!(flag, 'r' | 'f')))
+        });
+        let catastrophic_target = args.iter().any(|arg| {
+            matches!(*arg, "/" | "/*" | "~" | "~/" | "$home" | "${home}") || arg.starts_with("~/")
+        });
+        if deletion_flags || catastrophic_target {
+            set_risk(
+                &mut level,
+                RiskLevel::Deny,
+                &mut reasons,
+                "dynamic command construction with deletion flags or catastrophic target",
+            );
+        } else {
+            set_risk(
+                &mut level,
+                RiskLevel::RequireApproval,
+                &mut reasons,
+                "dynamic command construction in command position",
+            );
+        }
+    }
+
     let piped_shell = normalized.contains("|sh")
         || normalized.contains("| sh")
         || normalized.contains("|bash")
@@ -508,7 +547,17 @@ fn wrapped_command_index(words: &[ShellWord], index: usize) -> Option<usize> {
             words,
             index + 1,
             segment,
-            &["-C", "-S", "--chdir", "--split-string"],
+            &[
+                "-c",
+                "-s",
+                "-u",
+                "-C",
+                "-S",
+                "-U",
+                "--chdir",
+                "--unset",
+                "--split-string",
+            ],
             true,
         ),
         "command" | "builtin" | "exec" | "nohup" => {
@@ -603,6 +652,24 @@ fn nested_shell_payloads(words: &[ShellWord]) -> Vec<(&'static str, String)> {
                 }
             }
         }
+        if executable == "env" {
+            for offset in 1..=4 {
+                let Some(flag) = words.get(index + offset) else {
+                    break;
+                };
+                if flag.segment != word.segment {
+                    break;
+                }
+                if matches!(flag.text.as_str(), "-s" | "--split-string") {
+                    if let Some(payload) = words.get(index + offset + 1) {
+                        if payload.segment == word.segment && !payload.text.trim().is_empty() {
+                            payloads.push(("env split-string payload", payload.text.clone()));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         if executable == "eval" {
             let payload = words[index + 1..]
                 .iter()
@@ -616,6 +683,13 @@ fn nested_shell_payloads(words: &[ShellWord]) -> Vec<(&'static str, String)> {
         }
     }
     payloads
+}
+
+fn is_dynamic_command_word(word: &str) -> bool {
+    // Shell parameter expansion cannot be resolved by a deterministic static
+    // classifier. Treat positional/special parameters as dynamic too, not only
+    // alphabetic variable names.
+    word.contains('$') || word.contains('`')
 }
 
 fn command_token(words: &[ShellWord], needle: &str) -> bool {
@@ -859,5 +933,37 @@ mod tests {
             &reg,
         );
         assert_eq!(d.risk_level, RiskLevel::RequireApproval);
+    }
+    #[test]
+    fn dynamic_command_construction_in_command_position_fails_safe() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "$(printf 'rm') -rf \"$HOME\"",
+            "x=rm; $x -rf \"$HOME\"",
+            "x=rm; $x -rf ${HOME}",
+            "x=rm; $1 -rf /",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+        let dynamic = CommandRiskClassifier::classify(
+            "name=cargo; $name test",
+            SandboxTier::Tier1OsSandbox,
+            &reg,
+        );
+        assert_eq!(dynamic.risk_level, RiskLevel::RequireApproval);
+        for cmd in ["cargo test", "git status", "echo \"$HOME\""] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Allow, "{cmd}: {:?}", d.reasons);
+        }
+    }
+
+    #[test]
+    fn env_uppercase_and_split_string_wrappers_cannot_hide_rm() {
+        let reg = RedactionRegistry::new();
+        for cmd in ["env -C / rm -rf \"$HOME\"", "env -S 'rm -rf /'"] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
     }
 }

@@ -145,10 +145,11 @@ pub fn derive_notification_key(
 
 fn hmac_blake2s256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
+    let mut key_block = Zeroizing::new([0u8; BLOCK_SIZE]);
     if key.len() > BLOCK_SIZE {
-        let hashed = Blake2s256::digest(key);
-        key_block[..hashed.len()].copy_from_slice(&hashed);
+        let hashed_array: [u8; 32] = Blake2s256::digest(key).into();
+        let hashed = Zeroizing::new(hashed_array);
+        key_block[..hashed.len()].copy_from_slice(&hashed[..]);
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }

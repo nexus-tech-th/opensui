@@ -47,6 +47,7 @@ struct ClaudeTranscriptScan {
     weekly_usage: TokenUsage,
     rate_windows: BTreeMap<String, (QuotaWindow, DateTime<Utc>)>,
     scanned_files: usize,
+    bytes_scanned: u64,
     skipped_files: usize,
     malformed_records: usize,
     usage_records: usize,
@@ -128,6 +129,7 @@ impl ClaudeTranscriptScan {
                 "rate_limit_window_count": self.rate_windows.len(),
                 "expired_rate_limit_windows": self.expired_rate_limit_windows,
                 "tail_truncated_files": self.tail_truncated_files,
+                "bytes_scanned": self.bytes_scanned,
                 "session_tokens": self.session_usage.total_billable_tokens(),
                 "weekly_tokens": self.weekly_usage.total_billable_tokens(),
             }),
@@ -211,13 +213,8 @@ fn scan_claude_transcripts(
                 continue;
             }
         };
-        total_bytes_scanned = total_bytes_scanned.saturating_add(
-            lines
-                .lines
-                .iter()
-                .map(|line| line.len() as u64 + 1)
-                .sum::<u64>(),
-        );
+        total_bytes_scanned = total_bytes_scanned.saturating_add(lines.bytes_read as u64);
+        scan.bytes_scanned = total_bytes_scanned;
         if lines.truncated_to_tail {
             scan.tail_truncated_files += 1;
         }
@@ -750,5 +747,26 @@ mod transcript_probe_tests {
             .unwrap();
         assert_eq!(session.used_amount, Some(160.0));
         assert!(output.snapshot.windows.iter().any(|w| w.id == "five_hour"));
+    }
+    #[test]
+    fn cumulative_total_bytes_counts_partial_lines_strictly() {
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..3 {
+            std::fs::write(
+                temp.path().join(format!("large-{index}.jsonl")),
+                format!("{}\n", "x".repeat(512)),
+            )
+            .unwrap();
+        }
+        let bounds = TranscriptScanBounds {
+            max_files: 3,
+            max_bytes_per_file: 128,
+            max_file_age_days: 14,
+            max_total_bytes: 160,
+        };
+        let scan = scan_claude_transcripts(temp.path().to_path_buf(), Utc::now(), bounds).unwrap();
+        assert_eq!(scan.bytes_scanned, 160);
+        assert!(scan.bytes_scanned <= bounds.max_total_bytes);
+        assert_eq!(scan.skipped_files, 1);
     }
 }
