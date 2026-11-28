@@ -1,0 +1,321 @@
+use std::sync::Arc;
+
+use opensui_protocol::{DelegateTaskRequest, QueueMode};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use thiserror::Error;
+
+use crate::auth::{McpSessionRegistry, SessionClaims};
+use crate::backend::ControlPlaneBackend;
+
+#[derive(Debug, Error)]
+pub enum McpError {
+    #[error("unauthorized MCP session token")]
+    Unauthorized,
+    #[error("tool '{tool}' is not permitted for this session profile")]
+    ToolNotAllowed { tool: String },
+    #[error("invalid params: {0}")]
+    InvalidParams(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("schema validation failed: {0}")]
+    SchemaValidation(String),
+    #[error("internal control-plane error: {0}")]
+    Internal(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    pub id: Option<serde_json::Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    pub id: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<serde_json::Value>,
+}
+
+/// Built-in Control-Plane MCP Server (`opensui-mcp`) injected into every spawned CLI/ACP harness.
+#[derive(Clone)]
+pub struct McpServer {
+    sessions: McpSessionRegistry,
+    backend: Arc<dyn ControlPlaneBackend>,
+}
+
+impl McpServer {
+    pub fn new(sessions: McpSessionRegistry, backend: Arc<dyn ControlPlaneBackend>) -> Self {
+        Self { sessions, backend }
+    }
+
+    pub fn sessions(&self) -> &McpSessionRegistry {
+        &self.sessions
+    }
+
+    pub async fn handle_rpc(
+        &self,
+        bearer_token: &str,
+        req: JsonRpcRequest,
+    ) -> JsonRpcResponse {
+        let id = req.id.clone().unwrap_or(serde_json::Value::Null);
+        let Some(claims) = self.sessions.resolve(bearer_token) else {
+            return err_resp(id, -32001, "Unauthorized MCP session token");
+        };
+
+        match req.method.as_str() {
+            "initialize" => ok_resp(
+                id,
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "serverInfo": {
+                        "name": "opensui-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    }
+                }),
+            ),
+            "notifications/initialized" => ok_resp(id, json!({})),
+            "tools/list" => {
+                let tools: Vec<serde_json::Value> = catalog_definitions()
+                    .into_iter()
+                    .filter(|t| {
+                        t.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|name| claims.pinned_tools.iter().any(|p| p == name))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                ok_resp(id, json!({ "tools": tools }))
+            }
+            "tools/call" => {
+                let name = match req.params.get("name").and_then(|v| v.as_str()) {
+                    Some(n) => n,
+                    None => return err_resp(id, -32602, "Missing tool `name`"),
+                };
+                if !claims.pinned_tools.iter().any(|p| p == name) {
+                    return err_resp(
+                        id,
+                        -32003,
+                        &format!("Tool '{name}' is not allowed for this session profile"),
+                    );
+                }
+                let args = req
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+
+                match self.dispatch_tool(&claims, name, args).await {
+                    Ok(value) => ok_resp(
+                        id,
+                        json!({
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&value).unwrap_or_default()
+                            }],
+                            "structuredContent": value
+                        }),
+                    ),
+                    Err(e) => err_resp(id, -32010, &e.to_string()),
+                }
+            }
+            other => err_resp(id, -32601, &format!("Unknown MCP method: {other}")),
+        }
+    }
+
+    async fn dispatch_tool(
+        &self,
+        caller: &SessionClaims,
+        name: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        match name {
+            "orchestrator_capabilities" => self.backend.orchestrator_capabilities(caller).await,
+            "delegate_task" => {
+                let req: DelegateTaskRequest = serde_json::from_value(args)
+                    .map_err(|e| McpError::InvalidParams(e.to_string()))?;
+                self.backend.delegate_task(caller, req).await
+            }
+            "task_status" => {
+                let task_id = req_str(&args, "task_id")?;
+                self.backend.task_status(caller, task_id).await
+            }
+            "task_cancel" => {
+                let task_id = req_str(&args, "task_id")?;
+                let reason = args.get("reason").and_then(|v| v.as_str());
+                self.backend.task_cancel(caller, task_id, reason).await
+            }
+            "submit_output" => {
+                let output = args
+                    .get("output")
+                    .cloned()
+                    .ok_or_else(|| McpError::InvalidParams("missing `output`".into()))?;
+                self.backend.submit_output(caller, output).await
+            }
+            "thread_read" => {
+                let thread_id = req_str(&args, "thread_id")?;
+                let after_seq = args.get("after_seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50).min(100);
+                self.backend
+                    .thread_read(caller, thread_id, after_seq, limit)
+                    .await
+            }
+            "thread_send" => {
+                let thread_id = req_str(&args, "thread_id")?;
+                let message = req_str(&args, "message")?;
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(QueueMode::from_db)
+                    .unwrap_or(QueueMode::Queue);
+                let fresh = args
+                    .get("fresh_context")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.backend
+                    .thread_send(caller, thread_id, message, mode, fresh)
+                    .await
+            }
+            "thread_transfer" => {
+                let action = req_str(&args, "action")?;
+                let src = args.get("source_thread_id").and_then(|v| v.as_str());
+                let dst = args.get("target_thread_id").and_then(|v| v.as_str());
+                let title = args.get("title").and_then(|v| v.as_str());
+                self.backend
+                    .thread_transfer(caller, action, src, dst, title)
+                    .await
+            }
+            "ask_user" => {
+                let title = req_str(&args, "title")?;
+                let summary = req_str(&args, "summary")?;
+                let options: Vec<String> = args
+                    .get("options")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                self.backend.ask_user(caller, title, summary, options).await
+            }
+            "routine_no_update" => {
+                let note = args.get("note").and_then(|v| v.as_str());
+                self.backend.routine_no_update(caller, note).await
+            }
+            other => Err(McpError::ToolNotAllowed {
+                tool: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// Validates submitted JSON data against a required output JSON Schema.
+pub fn validate_output_against_schema(
+    schema: &serde_json::Value,
+    instance: &serde_json::Value,
+) -> Result<(), McpError> {
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|e| McpError::SchemaValidation(format!("invalid schema: {e}")))?;
+    if let Err(err) = validator.validate(instance) {
+        return Err(McpError::SchemaValidation(err.to_string()));
+    }
+    Ok(())
+}
+
+fn req_str<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, McpError> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| McpError::InvalidParams(format!("missing string field `{key}`")))
+}
+
+fn ok_resp(id: serde_json::Value, result: serde_json::Value) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: Some(result),
+        error: None,
+    }
+}
+
+fn err_resp(id: serde_json::Value, code: i32, message: &str) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id,
+        result: None,
+        error: Some(json!({ "code": code, "message": message })),
+    }
+}
+
+fn catalog_definitions() -> Vec<serde_json::Value> {
+    vec![
+        json!({
+            "name": "orchestrator_capabilities",
+            "description": "List available providers, models, and orchestration capabilities.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "delegate_task",
+            "description": "Spawn a full-session child thread across any provider/model with clean task prompt and optional isolated git worktree.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["title", "task"],
+                "properties": {
+                    "client_request_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "task": { "type": "string" },
+                    "role": { "type": "string" },
+                    "isolation": { "type": "string", "enum": ["shared", "worktree"] },
+                    "target_paths": { "type": "array", "items": { "type": "string" } },
+                    "verify_command": { "type": "string" },
+                    "output_schema": { "type": "object" },
+                    "mode": { "type": "string", "enum": ["async", "wait"] }
+                }
+            }
+        }),
+        json!({
+            "name": "task_status",
+            "description": "Read a delegated task's workState, concise summary, and structured output.",
+            "inputSchema": { "type": "object", "required": ["task_id"], "properties": { "task_id": { "type": "string" } } }
+        }),
+        json!({
+            "name": "task_cancel",
+            "description": "Cancel a delegated task and cascade-cancel all its descendants.",
+            "inputSchema": { "type": "object", "required": ["task_id"], "properties": { "task_id": { "type": "string" }, "reason": { "type": "string" } } }
+        }),
+        json!({
+            "name": "submit_output",
+            "description": "Submit schema-validated JSON output for a delegated task.",
+            "inputSchema": { "type": "object", "required": ["output"], "properties": { "output": {} } }
+        }),
+        json!({
+            "name": "thread_read",
+            "description": "Read paginated messages from a thread.",
+            "inputSchema": { "type": "object", "required": ["thread_id"], "properties": { "thread_id": { "type": "string" }, "after_seq": { "type": "integer" }, "limit": { "type": "integer" } } }
+        }),
+        json!({
+            "name": "thread_send",
+            "description": "Send a message to an existing thread (queue, steer, or restart).",
+            "inputSchema": { "type": "object", "required": ["thread_id", "message"], "properties": { "thread_id": { "type": "string" }, "message": { "type": "string" }, "mode": { "type": "string" }, "fresh_context": { "type": "boolean" } } }
+        }),
+        json!({
+            "name": "thread_transfer",
+            "description": "Fork a side thread or merge_back distilled delta findings into a parent thread.",
+            "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["fork", "merge_back"] }, "source_thread_id": { "type": "string" }, "target_thread_id": { "type": "string" }, "title": { "type": "string" } } }
+        }),
+        json!({
+            "name": "ask_user",
+            "description": "Surface a structured decision card in the Needs You inbox.",
+            "inputSchema": { "type": "object", "required": ["title", "summary"], "properties": { "title": { "type": "string" }, "summary": { "type": "string" }, "options": { "type": "array", "items": { "type": "string" } } } }
+        }),
+        json!({
+            "name": "routine_no_update",
+            "description": "End an ephemeral routine run silently when nothing requires attention.",
+            "inputSchema": { "type": "object", "properties": { "note": { "type": "string" } } }
+        }),
+    ]
+}

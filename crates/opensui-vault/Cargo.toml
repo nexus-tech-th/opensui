@@ -1,0 +1,22 @@
+[package]
+name = "opensui-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+chrono.workspace = true
+opensui-db.workspace = true
+opensui-protocol.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

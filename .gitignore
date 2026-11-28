@@ -1,0 +1,35 @@
+# Rust
+/target
+Cargo.lock.bak
+**/*.rs.bk
+
+# SQLite & Local Data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.opensui/local/
+
+# Node / Frontend / Tauri
+node_modules/
+dist/
+build/
+.vite/
+apps/web-ui/src/generated/ts-rs/
+crates/opensui-protocol/bindings/
+
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

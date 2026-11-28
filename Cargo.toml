@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/opensui-protocol",
+    "crates/opensui-db",
+    "crates/opensui-vault",
+    "crates/opensui-worktree",
+    "crates/opensui-acp",
+    "crates/opensui-mcp",
+    "crates/opensui-engine",
+    "crates/opensui-server",
+    "crates/opensui-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/nexus-tech-th/opensui"
+rust-version = "1.82"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json", "macros"] }
+base64 = "0.22"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hmac = "0.12"
+jsonschema = { version = "0.28", default-features = false }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate", "json"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ts-rs = { version = "10", features = ["chrono-impl", "serde-json-impl", "uuid-impl"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Internal workspace crates
+opensui-protocol = { path = "crates/opensui-protocol" }
+opensui-db = { path = "crates/opensui-db" }
+opensui-vault = { path = "crates/opensui-vault" }
+opensui-worktree = { path = "crates/opensui-worktree" }
+opensui-acp = { path = "crates/opensui-acp" }
+opensui-mcp = { path = "crates/opensui-mcp" }
+opensui-engine = { path = "crates/opensui-engine" }
+opensui-server = { path = "crates/opensui-server" }

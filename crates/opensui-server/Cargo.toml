@@ -1,0 +1,17 @@
+[package]
+name = "opensui-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+futures-util.workspace = true
+opensui-engine.workspace = true
+opensui-mcp.workspace = true
+opensui-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true

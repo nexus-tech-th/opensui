@@ -1,0 +1,80 @@
+use async_trait::async_trait;
+use opensui_protocol::{DelegateTaskRequest, QueueMode};
+
+use crate::auth::SessionClaims;
+use crate::server::McpError;
+
+/// Abstract control-plane backend implemented by `opensui-engine`, keeping `opensui-mcp`
+/// cleanly decoupled and acyclic.
+#[async_trait]
+pub trait ControlPlaneBackend: Send + Sync {
+    async fn orchestrator_capabilities(
+        &self,
+        caller: &SessionClaims,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn delegate_task(
+        &self,
+        caller: &SessionClaims,
+        request: DelegateTaskRequest,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn task_status(
+        &self,
+        caller: &SessionClaims,
+        task_id: &str,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn task_cancel(
+        &self,
+        caller: &SessionClaims,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn submit_output(
+        &self,
+        caller: &SessionClaims,
+        output: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn thread_read(
+        &self,
+        caller: &SessionClaims,
+        thread_id: &str,
+        after_seq: i64,
+        limit: i64,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn thread_send(
+        &self,
+        caller: &SessionClaims,
+        thread_id: &str,
+        message: &str,
+        mode: QueueMode,
+        fresh_context: bool,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn thread_transfer(
+        &self,
+        caller: &SessionClaims,
+        action: &str,
+        source_thread_id: Option<&str>,
+        target_thread_id: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn ask_user(
+        &self,
+        caller: &SessionClaims,
+        title: &str,
+        summary: &str,
+        options: Vec<String>,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn routine_no_update(
+        &self,
+        caller: &SessionClaims,
+        note: Option<&str>,
+    ) -> Result<serde_json::Value, McpError>;
+}
