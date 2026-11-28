@@ -772,74 +772,92 @@ impl AcpRegistryManager {
         &self,
         agent_id: &str,
     ) -> AcpRegistryResult<AcpAgentLaunch> {
-        let _registry_lock = self.lock_registry()?;
-        let effective = self.effective_registry()?;
-        let agent = effective
-            .document
-            .agents
-            .iter()
-            .find(|agent| agent.id == agent_id)
-            .cloned()
-            .ok_or_else(|| AcpRegistryError::AgentNotFound(agent_id.to_string()))?;
-        let override_entry = effective.overrides.get(agent_id);
-        if override_entry.map(|entry| entry.disabled).unwrap_or(false) {
-            return Err(AcpRegistryError::AgentDisabled(agent_id.to_string()));
-        }
-        if let Some(entry) = override_entry {
-            if let Some(pinned) = entry.pinned_or_version() {
-                if entry.distribution.is_none() {
-                    let upstream_version = self
-                        .read_cached_registry()?
-                        .agents
-                        .iter()
-                        .find(|candidate| candidate.id == agent_id)
-                        .map(|candidate| candidate.version.clone())
-                        .unwrap_or_else(|| agent.version.clone());
-                    if pinned != upstream_version {
-                        let already_installed = self
-                            .read_installed()?
-                            .get(agent_id)
-                            .map(|record| {
-                                record.active.version == pinned && launch_is_usable(&record.active)
-                            })
-                            .unwrap_or(false);
-                        if !already_installed {
-                            return Err(AcpRegistryError::InvalidRegistry(format!(
-                                "pinned_version '{pinned}' has no matching registry distribution or local installation for '{agent_id}'; refusing to relabel upstream '{upstream_version}'"
-                            )));
+        // Phase 1: short local read/validate under flock, released BEFORE any
+        // async network download so Tokio worker threads never block on flock
+        // across network I/O.
+        let (agent, override_entry) = {
+            let _registry_lock = self.lock_registry()?;
+            let effective = self.effective_registry()?;
+            let agent = effective
+                .document
+                .agents
+                .iter()
+                .find(|agent| agent.id == agent_id)
+                .cloned()
+                .ok_or_else(|| AcpRegistryError::AgentNotFound(agent_id.to_string()))?;
+            let override_entry = effective.overrides.get(agent_id).cloned();
+            if override_entry
+                .as_ref()
+                .map(|entry| entry.disabled)
+                .unwrap_or(false)
+            {
+                return Err(AcpRegistryError::AgentDisabled(agent_id.to_string()));
+            }
+            if let Some(entry) = override_entry.as_ref() {
+                if let Some(pinned) = entry.pinned_or_version() {
+                    if entry.distribution.is_none() {
+                        let upstream_version = self
+                            .read_cached_registry()?
+                            .agents
+                            .iter()
+                            .find(|candidate| candidate.id == agent_id)
+                            .map(|candidate| candidate.version.clone())
+                            .unwrap_or_else(|| agent.version.clone());
+                        if pinned != upstream_version {
+                            let already_installed = self
+                                .read_installed()?
+                                .get(agent_id)
+                                .map(|record| {
+                                    record.active.version == pinned
+                                        && launch_is_usable(&record.active)
+                                })
+                                .unwrap_or(false);
+                            if !already_installed {
+                                return Err(AcpRegistryError::InvalidRegistry(format!(
+                                    "pinned_version '{pinned}' has no matching registry distribution or local installation for '{agent_id}'; refusing to relabel upstream '{upstream_version}'"
+                                )));
+                            }
                         }
                     }
                 }
             }
-        }
 
-        let mut installed = self.read_installed()?;
-        let override_controls_launch = override_entry
-            .map(|entry| {
-                entry.command.is_some()
-                    || entry.distribution.is_some()
-                    || entry.args.is_some()
-                    || entry.env.is_some()
-            })
-            .unwrap_or(false);
-        if let Some(existing) = installed.get(agent_id) {
-            if !override_controls_launch
-                && existing.active.version == agent.version
-                && launch_is_usable(&existing.active)
-            {
-                return Ok(existing.active.clone());
+            let installed = self.read_installed()?;
+            let override_controls_launch = override_entry
+                .as_ref()
+                .map(|entry| {
+                    entry.command.is_some()
+                        || entry.distribution.is_some()
+                        || entry.args.is_some()
+                        || entry.env.is_some()
+                })
+                .unwrap_or(false);
+            if let Some(existing) = installed.get(agent_id) {
+                if !override_controls_launch
+                    && existing.active.version == agent.version
+                    && launch_is_usable(&existing.active)
+                {
+                    return Ok(existing.active.clone());
+                }
             }
-        }
+            (agent, override_entry)
+        };
 
-        let launch = if let Some(command) = override_entry.and_then(|entry| entry.command.clone()) {
+        // Phase 2: download/extract outside the synchronous flock.
+        let mut launch = if let Some(command) = override_entry
+            .as_ref()
+            .and_then(|entry| entry.command.clone())
+        {
             AcpAgentLaunch {
                 version: agent.version.clone(),
                 distribution_kind: AcpDistributionKind::Override,
                 program: command,
                 args: override_entry
+                    .as_ref()
                     .and_then(|entry| entry.args.clone())
                     .unwrap_or_default(),
                 env: override_entry
+                    .as_ref()
                     .and_then(|entry| entry.env.clone())
                     .unwrap_or_default(),
                 install_dir: None,
@@ -848,6 +866,7 @@ impl AcpRegistryManager {
             }
         } else {
             let distribution = override_entry
+                .as_ref()
                 .and_then(|entry| entry.distribution.clone())
                 .unwrap_or_else(|| agent.distribution.clone());
             match select_distribution(agent_id, &distribution)? {
@@ -864,7 +883,7 @@ impl AcpRegistryManager {
                         .collect(),
                     env: merge_env(
                         &package.env,
-                        override_entry.and_then(|entry| entry.env.clone()),
+                        override_entry.as_ref().and_then(|entry| entry.env.clone()),
                     ),
                     install_dir: None,
                     checksum_verified: false,
@@ -879,7 +898,7 @@ impl AcpRegistryManager {
                         .collect(),
                     env: merge_env(
                         &package.env,
-                        override_entry.and_then(|entry| entry.env.clone()),
+                        override_entry.as_ref().and_then(|entry| entry.env.clone()),
                     ),
                     install_dir: None,
                     checksum_verified: false,
@@ -888,8 +907,7 @@ impl AcpRegistryManager {
             }
         };
 
-        let mut launch = launch;
-        if let Some(entry) = override_entry {
+        if let Some(entry) = override_entry.as_ref() {
             if let Some(args) = &entry.args {
                 launch.args = args.clone();
             }
@@ -898,6 +916,10 @@ impl AcpRegistryManager {
             }
         }
 
+        // Phase 3: re-acquire flock strictly around atomic `installed.json`
+        // read-modify-write and final launch integrity verification.
+        let _registry_lock = self.lock_registry()?;
+        let mut installed = self.read_installed()?;
         let previous = installed.get(agent_id).map(|record| record.active.clone());
         installed.insert(
             agent_id.to_string(),

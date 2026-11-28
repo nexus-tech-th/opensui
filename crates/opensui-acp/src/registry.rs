@@ -139,34 +139,50 @@ impl ProviderAdapter for AcpRegistryAdapter {
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
-        let installed = self.manager.installed_launch(&self.agent_id).ok();
-        let installed_valid = installed
-            .as_ref()
-            .map(|launch| crate::acp_registry::verify_launch_integrity(launch).is_ok())
-            .unwrap_or(false);
-        let launch = match self.manager.install_or_update_agent(&self.agent_id).await {
-            Ok(launch) => launch,
-            Err(err) => {
-                if installed_valid {
-                    installed.expect("checked above")
-                } else {
-                    return Err(ProviderError::ExecutionFailed {
+        // Respect OPENSUI_ACP_AUTO_UPDATE=sync_only/disabled: normal turn execution
+        // uses an existing verified install as-is and never silently upgrades behind
+        // the operator's back. Only missing agents trigger first-time installation;
+        // corrupted installs fail closed.
+        let launch = match self.manager.installed_launch(&self.agent_id) {
+            Ok(existing) => {
+                crate::acp_registry::verify_launch_integrity(&existing).map_err(|reason| {
+                    ProviderError::ExecutionFailed {
                         provider: self.provider_id.into(),
                         message: format!(
-                            "failed to install/update ACP registry agent or existing install failed integrity validation: {err}"
+                            "ACP registry binary failed integrity validation and will not execute: {reason}"
                         ),
-                    });
-                }
+                    }
+                })?;
+                existing
+            }
+            Err(crate::acp_registry::AcpRegistryError::NotInstalled(_)) => {
+                let installed = self
+                    .manager
+                    .install_or_update_agent(&self.agent_id)
+                    .await
+                    .map_err(|err| ProviderError::ExecutionFailed {
+                        provider: self.provider_id.into(),
+                        message: format!(
+                            "failed to install ACP registry agent on first execution: {err}"
+                        ),
+                    })?;
+                crate::acp_registry::verify_launch_integrity(&installed).map_err(|reason| {
+                    ProviderError::ExecutionFailed {
+                        provider: self.provider_id.into(),
+                        message: format!(
+                            "ACP registry binary failed integrity validation and will not execute: {reason}"
+                        ),
+                    }
+                })?;
+                installed
+            }
+            Err(err) => {
+                return Err(ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!("failed to read installed ACP registry agent: {err}"),
+                });
             }
         };
-        crate::acp_registry::verify_launch_integrity(&launch).map_err(|reason| {
-            ProviderError::ExecutionFailed {
-                provider: self.provider_id.into(),
-                message: format!(
-                    "ACP registry binary failed integrity validation and will not execute: {reason}"
-                ),
-            }
-        })?;
         let spec = launch.command_spec();
         AcpProtocolClient::new()
             .execute_turn(&spec, req)
@@ -237,30 +253,25 @@ impl ProviderRegistry {
             prepared.push((metadata, adapter));
         }
 
-        // Refresh is authoritative for the dynamic `acp:` namespace: disabled or removed
-        // catalog entries disappear from future lookups while already-running turns keep
-        // their Arc adapters safely until completion. Hand-written non-ACP providers are
-        // never touched.
+        // Refresh is atomic and authoritative for the dynamic `acp:` namespace:
+        // upsert all active entries and prune stale entries under a single write
+        // lock so concurrent lookups never observe transient `UnknownProvider`
+        // gaps. Hand-written non-ACP providers are never touched.
         {
-            let mut guard = self.adapters.write().expect("provider registry lock");
-            guard.retain(|provider_id, _| {
-                !provider_id.starts_with("acp:") || active_provider_ids.contains(provider_id)
-            });
-        }
-        {
-            let mut guard = self
+            let mut metadata_guard = self
                 .acp_metadata
                 .write()
                 .expect("ACP metadata registry lock");
-            guard.retain(|provider_id, _| active_provider_ids.contains(provider_id));
-        }
-        for (metadata, adapter) in prepared {
-            let provider_id = metadata.provider_id.clone();
-            self.acp_metadata
-                .write()
-                .expect("ACP metadata registry lock")
-                .insert(provider_id, metadata);
-            self.register(Arc::new(adapter));
+            let mut adapter_guard = self.adapters.write().expect("provider registry lock");
+            for (metadata, adapter) in prepared {
+                let provider_id = metadata.provider_id.clone();
+                metadata_guard.insert(provider_id.clone(), metadata);
+                adapter_guard.insert(provider_id, Arc::new(adapter));
+            }
+            adapter_guard.retain(|provider_id, _| {
+                !provider_id.starts_with("acp:") || active_provider_ids.contains(provider_id)
+            });
+            metadata_guard.retain(|provider_id, _| active_provider_ids.contains(provider_id));
         }
     }
 
