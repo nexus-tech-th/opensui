@@ -34,18 +34,54 @@ impl RedactionRegistry {
     }
 
     pub fn redact_text(&self, input: &str) -> String {
-        let mut out = input.to_string();
+        // P0 R3f: interval-merged redaction with zero order hazard. Sequential
+        // replace-all was unsound: if the built-in `psk=[^\s&]+` regex fired before a
+        // registered literal that CONTAINS a psk fragment (`SECRETTOP!psk=abc!`), the
+        // regex destroyed the literal's context and the `SECRETTOP!` prefix leaked.
+        // Instead, ALL match byte-ranges from registered literals AND built-in regexes
+        // are collected against the ORIGINAL input, sorted, merged (overlapping AND
+        // adjacent spans unify into one), and each merged span is replaced exactly once.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         for regex in builtin_regexes() {
-            out = regex.replace_all(&out, "[REDACTED_SECRET]").into_owned();
-        }
-        let guard = self.patterns.read().expect("redaction lock");
-        let mut sorted: Vec<&String> = guard.iter().collect();
-        sorted.sort_by_key(|b| std::cmp::Reverse(b.len()));
-        for pat in sorted {
-            if out.contains(pat.as_str()) {
-                out = out.replace(pat.as_str(), "[REDACTED_SECRET]");
+            for m in regex.find_iter(input) {
+                if m.start() < m.end() {
+                    spans.push((m.start(), m.end()));
+                }
             }
         }
+        {
+            let guard = self.patterns.read().expect("redaction lock");
+            for pat in guard.iter() {
+                if pat.is_empty() {
+                    continue;
+                }
+                for (start, matched) in input.match_indices(pat.as_str()) {
+                    spans.push((start, start + matched.len()));
+                }
+            }
+        }
+        if spans.is_empty() {
+            return input.to_string();
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        for (start, end) in merged {
+            out.push_str(&input[cursor..start]);
+            out.push_str("[REDACTED_SECRET]");
+            cursor = end;
+        }
+        out.push_str(&input[cursor..]);
         out
     }
 
@@ -66,6 +102,18 @@ impl RedactionRegistry {
         }
     }
 }
+
+/// Hard general memory bound for the streaming holdback buffer. Secret material in the
+/// wild is at most a few KiB; anything forcing the buffer past 64 KiB is either a
+/// pathological non-secret flood (emitted through the benign path) or suspect material
+/// (collapsed into a redaction marker) — never a reason to grow memory without bound.
+pub(crate) const MAX_PENDING_BYTES: usize = 64 * 1024;
+
+/// Builtin key-shape prefixes whose presence in an overlarge buffer marks the content
+/// as suspect even before the full regex shape completes.
+const KEY_PREFIXES: &[&str] = &[
+    "sk-ant-", "sk-", "eyJ", "AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+];
 
 /// Incremental redactor for streamed text. Token deltas can split a secret across
 /// chunk boundaries (`sk-ab` then `cdef`), so redacting each chunk independently leaks
@@ -109,11 +157,77 @@ impl StreamingRedactor {
         self.pending.push_str(chunk);
         self.contain_unclosed_pem();
         let emit_end = self.emit_end();
+        if emit_end == 0 && self.pending.len() > MAX_PENDING_BYTES {
+            // P0 R3f: hard general memory bound. A giant unbroken non-whitespace blob or
+            // endless post-introducer whitespace would otherwise buffer without limit.
+            return self.overflow_drain();
+        }
         if emit_end == 0 {
             return String::new();
         }
         let prefix: String = self.pending.drain(..emit_end).collect();
         self.registry.redact_text(&prefix)
+    }
+
+    /// Bounded fail-safe drain for an overlarge fully-held-back pending buffer. Three
+    /// cases, always preserving the trailing context a future secret completion needs:
+    ///
+    /// 1. Endless post-introducer whitespace (`Bearer` + 100k spaces): whitespace itself
+    ///    is never secret material, so the excess whitespace is emitted raw while the
+    ///    introducer sentinel (stem + a single whitespace) stays buffered — a subsequent
+    ///    token still completes the regex shape and is redacted whole.
+    /// 2. Suspect content (unclosed PEM, active introducer, builtin match, key-prefix or
+    ///    registered-literal presence): the overflow is collapsed into one
+    ///    `[REDACTED_SECRET]` marker — fail-safe collateral redaction beats a leak.
+    /// 3. Benign content (no secret-like context at all): the overflow prefix is emitted
+    ///    through `redact_text` exactly like a normal emission.
+    ///
+    /// In cases 2 and 3 the trailing `MAX_PENDING_BYTES / 2` bytes stay buffered so the
+    /// trailing non-whitespace run and any introducer context survive for completion.
+    fn overflow_drain(&mut self) -> String {
+        const TAIL_BYTES: usize = MAX_PENDING_BYTES / 2;
+
+        // Case 1: endless post-introducer whitespace compression.
+        let core_len = self.pending.trim_end().len();
+        if core_len < self.pending.len()
+            && whitespace_tolerant_introducer_holdback(&self.pending) > 0
+        {
+            let first_ws_len = self.pending[core_len..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(0);
+            let sentinel_len = core_len + first_ws_len;
+            if self.pending.len() - sentinel_len > 0 {
+                let excess: String = self.pending.drain(sentinel_len..).collect();
+                return self.registry.redact_text(&excess);
+            }
+        }
+
+        // Cases 2/3: keep a bounded trailing tail, drain the overflow prefix.
+        let tail_len = TAIL_BYTES.min(self.pending.len());
+        let mut drain_end = self.pending.len() - tail_len;
+        drain_end = floor_char_boundary(&self.pending, drain_end);
+        if drain_end == 0 {
+            return String::new();
+        }
+        let suspect = self.unclosed_pem_clamp().is_some()
+            || whitespace_tolerant_introducer_holdback(&self.pending) > 0
+            || builtin_regexes().iter().any(|re| re.is_match(&self.pending))
+            || KEY_PREFIXES.iter().any(|prefix| self.pending.contains(prefix))
+            || {
+                let guard = self.registry.patterns.read().expect("redaction lock");
+                guard.iter().any(|pat| !pat.is_empty() && self.pending.contains(pat.as_str()))
+            };
+        let drained: String = self.pending.drain(..drain_end).collect();
+        if suspect {
+            // Fail-safe: collapse the suspect overflow into a single marker. The drained
+            // text is discarded — never emitted, never logged.
+            let _ = drained;
+            "[REDACTED_SECRET]".to_string()
+        } else {
+            self.registry.redact_text(&drained)
+        }
     }
 
     /// Byte index up to which the raw pending buffer is provably safe to emit: every
@@ -128,31 +242,39 @@ impl StreamingRedactor {
         }
         // Critical straddle guard: a COMPLETE secret occurrence straddling the emit
         // boundary would be split — its prefix emitted raw, its remainder contextless.
-        // Punctuation/Unicode secrets (`abc!def`) are exactly the cases the alphabet-run
-        // holdback cannot see, so clamp the boundary before the secret. The guard covers
-        // BOTH registered literal patterns and every built-in regex shape. PEM blocks are
-        // the motivating built-in case: the trailing alphabet run holds back the final
-        // `KEY-----` bytes (all alphabet characters), which would otherwise split the
-        // completed block and emit the key material raw.
-        {
-            let guard = self.registry.patterns.read().expect("redaction lock");
-            for pat in guard.iter() {
-                if pat.is_empty() {
-                    continue;
-                }
-                for (start, matched) in self.pending.match_indices(pat.as_str()) {
-                    let secret_end = start + matched.len();
-                    if start < end && secret_end > end {
-                        end = end.min(start);
+        // Punctuation/Unicode secrets (`abc!def`) are exactly the cases the
+        // non-whitespace holdback cannot see, so clamp the boundary before the secret.
+        // The guard covers BOTH registered literal patterns and every built-in regex
+        // shape, iterated to a FIXED POINT (P0 R3f): clamping `end` backward for a
+        // built-in match can move it inside an EARLIER registered-literal occurrence
+        // (or vice versa), so both scans repeat until `end` stops moving. Termination
+        // is guaranteed because `end` decreases strictly monotonically and is bounded
+        // below by zero.
+        loop {
+            let prev = end;
+            {
+                let guard = self.registry.patterns.read().expect("redaction lock");
+                for pat in guard.iter() {
+                    if pat.is_empty() {
+                        continue;
+                    }
+                    for (start, matched) in self.pending.match_indices(pat.as_str()) {
+                        let secret_end = start + matched.len();
+                        if start < end && secret_end > end {
+                            end = end.min(start);
+                        }
                     }
                 }
             }
-        }
-        for regex in builtin_regexes() {
-            for m in regex.find_iter(&self.pending) {
-                if m.start() < end && m.end() > end {
-                    end = end.min(m.start());
+            for regex in builtin_regexes() {
+                for m in regex.find_iter(&self.pending) {
+                    if m.start() < end && m.end() > end {
+                        end = end.min(m.start());
+                    }
                 }
+            }
+            if end == prev {
+                break;
             }
         }
         floor_char_boundary(&self.pending, end)
@@ -208,7 +330,13 @@ impl StreamingRedactor {
 
     fn holdback_len(&self) -> usize {
         let buf = self.pending.as_bytes();
-        let mut hold = trailing_secret_alphabet_run(buf);
+        // P0 R3f: the trailing holdback run is trailing NON-WHITESPACE, not a fixed
+        // credential alphabet. Built-in shapes like `psk=[^\s&]+` accept punctuation
+        // and Unicode, so an alphabet-only run split `psk=abc!` at the `!` and emitted
+        // it raw before the remainder arrived. Non-whitespace is also exactly the
+        // complement of what the credential regexes accept as terminators, so a token
+        // is only ever emitted once a whitespace boundary proves it complete.
+        let mut hold = trailing_non_whitespace_run(&self.pending);
 
         // A trailing fragment of a PEM BEGIN marker ("---", "-----BEGIN PRIVA...") can
         // still grow into a key block header, so hold back any proper-prefix suffix of it.
@@ -226,23 +354,25 @@ impl StreamingRedactor {
         // emitting it before the token chunk arrives strips the regex context and the
         // token leaks raw. This covers the introducer stem, any `=`/`:` separator, and
         // all intervening trailing ASCII whitespace.
-        hold = hold.max(whitespace_tolerant_introducer_holdback(buf));
+        hold = hold.max(whitespace_tolerant_introducer_holdback(&self.pending));
         // `<introducer><ws><trailing_secret_alphabet_run>`: when the buffer ends with
         // secret alphabet characters immediately preceded by a credential introducer
         // (with any amount of intervening whitespace), the introducer itself must be
         // inside the holdback window too — otherwise the alphabet run is held but the
         // introducer is emitted, and when the rest of the token arrives the regex can
         // no longer match the introducer-less fragment.
-        let alpha_run = trailing_secret_alphabet_run(buf);
-        if alpha_run > 0 && alpha_run < buf.len() {
-            let before = &buf[..buf.len() - alpha_run];
+        let nonws_run = trailing_non_whitespace_run(&self.pending);
+        if nonws_run > 0 && nonws_run < buf.len() {
+            // `nonws_run` is summed from char lengths, so this boundary is always a
+            // valid UTF-8 char boundary.
+            let before = &self.pending[..self.pending.len() - nonws_run];
             let introducer_span = whitespace_tolerant_introducer_holdback(before);
             if introducer_span > 0 {
-                hold = hold.max(alpha_run + introducer_span);
+                hold = hold.max(nonws_run + introducer_span);
             }
             for introducer in CREDENTIAL_INTRODUCERS {
-                if ends_with_ci(before, introducer) {
-                    hold = hold.max(alpha_run + introducer.len());
+                if ends_with_ci(before.as_bytes(), introducer) {
+                    hold = hold.max(nonws_run + introducer.len());
                 }
             }
         }
@@ -258,23 +388,20 @@ impl StreamingRedactor {
     }
 }
 
-/// Characters that credential material is typically composed of. A trailing run of
-/// these can still grow into a complete secret when the next delta arrives.
-fn is_secret_alphabet(b: u8) -> bool {
-    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9')
-        || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=' | b'.' | b'%' | b'~')
-}
-
-fn trailing_secret_alphabet_run(buf: &[u8]) -> usize {
-    let mut n = 0usize;
-    for &b in buf.iter().rev() {
-        if is_secret_alphabet(b) {
-            n += 1;
+/// Byte length of the trailing contiguous run of NON-WHITESPACE characters. Uses
+/// Unicode `char::is_whitespace` (matching the regex `\s` family, including vertical
+/// tab and NBSP): any trailing fragment not yet terminated by whitespace can still
+/// grow into a complete secret when the next delta arrives, so it stays buffered.
+fn trailing_non_whitespace_run(s: &str) -> usize {
+    let mut run = 0usize;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            run = 0;
         } else {
-            break;
+            run += c.len_utf8();
         }
     }
-    n
+    run
 }
 
 /// Built-in credential introducers whose presence immediately before token material is
@@ -322,28 +449,26 @@ const INTRODUCER_STEMS: &[&[u8]] = &[
 /// introducer context can be emitted ahead of the token it introduces. Overholding
 /// (e.g. ordinary prose ending in the word "token") is safe: emission is merely
 /// delayed, never wrong.
-fn whitespace_tolerant_introducer_holdback(buf: &[u8]) -> usize {
+fn whitespace_tolerant_introducer_holdback(s: &str) -> usize {
     // P0 R3e Bug B: NO fixed whitespace cutoff. `Bearer\s+` accepts any run of
     // whitespace, so every contiguous trailing whitespace byte back to the introducer
     // must be included in the holdback — the only bound is the buffer itself (and the
-    // 64 KiB PEM safety cap on total unbounded growth).
-    let mut core_end = buf.len();
-    while core_end > 0 && buf[core_end - 1].is_ascii_whitespace() {
-        core_end -= 1;
-    }
-    // Strip at most one explicit `=`/`:` separator sitting between stem and whitespace.
-    let mut stem_end = core_end;
-    if stem_end > 0 && matches!(buf[stem_end - 1], b'=' | b':') {
-        stem_end -= 1;
-        // A separator can itself be preceded by whitespace (`token =`): strip that too.
-        while stem_end > 0 && buf[stem_end - 1].is_ascii_whitespace() {
-            stem_end -= 1;
-        }
-    }
-    let core = &buf[..stem_end];
+    // hard 64 KiB pending memory bound on total unbounded growth).
+    // P0 R3f: whitespace classification uses Unicode `char::is_whitespace` (matching
+    // the regex `\s` family — vertical tab U+000B and NBSP U+00A0 included), so a
+    // token can never slip through an exotic whitespace the regex would accept.
+    let core = s.trim_end();
+    // Strip at most one explicit `=`/`:` separator sitting between stem and whitespace,
+    // plus any whitespace before that separator (`token = `).
+    let stem_region = if core.ends_with('=') || core.ends_with(':') {
+        core[..core.len() - 1].trim_end()
+    } else {
+        core
+    };
+    let stem_bytes = stem_region.as_bytes();
     for stem in INTRODUCER_STEMS {
-        if ends_with_ci(core, stem) {
-            return buf.len() - (core.len() - stem.len());
+        if ends_with_ci(stem_bytes, stem) {
+            return s.len() - (stem_region.len() - stem.len());
         }
     }
     0
@@ -537,6 +662,158 @@ mod tests {
         assert!(out.is_empty() || !out.contains("trailingtoken"));
         out.push_str(&redactor.finish());
         assert_eq!(out, "trailingtoken");
+    }
+
+    /// P0 R3f probe 1: `psk=[^\s&]+` accepts punctuation, so the trailing holdback must
+    /// be non-whitespace — not a fixed alphabet. `psk=abc!` + `def` + ` ` must hold the
+    /// punctuation-bearing fragment intact until the whitespace terminator arrives.
+    #[test]
+    fn streaming_redactor_psk_punctuation_never_prematurely_redacts_or_leaks() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let mut all = String::new();
+        for chunk in ["psk=abc!", "def", " "] {
+            let out = redactor.push(chunk);
+            assert!(
+                !out.contains("abc!") && !out.contains("def"),
+                "raw psk fragment emitted for chunk {chunk:?}: {out:?}"
+            );
+            all.push_str(&out);
+        }
+        all.push_str(&redactor.finish());
+        assert!(
+            !all.contains("abc!") && !all.contains("psk="),
+            "reassembled stream leaks psk material: {all:?}"
+        );
+        assert!(
+            all.contains("[REDACTED_SECRET]"),
+            "complete psk credential was not redacted: {all:?}"
+        );
+    }
+
+    /// P0 R3f probe 2: Unicode whitespace introducers. Rust regex `\s` accepts vertical
+    /// tab U+000B and NBSP U+00A0, so the introducer holdback must classify whitespace
+    /// with `char::is_whitespace` — ASCII-only scanning would emit the introducer and
+    /// leak the token that follows.
+    #[test]
+    fn streaming_redactor_unicode_whitespace_introducer_never_leaks_token() {
+        let token = "abcdef1234567890";
+        for introducer in ["Bearer\u{000b}", "Bearer\u{00a0}"] {
+            let reg = RedactionRegistry::new();
+            let mut redactor = StreamingRedactor::new(reg);
+            let mut all = String::new();
+            for chunk in [introducer, token, " "] {
+                let out = redactor.push(chunk);
+                assert!(
+                    !out.contains(token),
+                    "raw token emitted after {introducer:?}: {out:?}"
+                );
+                all.push_str(&out);
+                if !all.contains("[REDACTED_SECRET]") {
+                    assert!(
+                        !all.contains("Bearer"),
+                        "introducer emitted ahead of token for {introducer:?}: {all:?}"
+                    );
+                }
+            }
+            all.push_str(&redactor.finish());
+            assert!(
+                !all.contains(token),
+                "reassembled stream leaks token for {introducer:?}: {all:?}"
+            );
+            assert!(
+                all.contains("[REDACTED_SECRET]"),
+                "unicode-whitespace bearer token not redacted for {introducer:?}: {all:?}"
+            );
+        }
+    }
+
+    /// P0 R3f probe 3: interval-merged redaction. The registered secret CONTAINS a psk
+    /// fragment; regex-first ordering would destroy the literal's context and leak
+    /// `SECRETTOP!`. Both one-shot redact_text and the streaming path must merge the
+    /// overlapping spans into a single redaction with zero leak.
+    #[test]
+    fn interval_merged_redaction_eliminates_order_hazard() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("SECRETTOP!psk=abc!");
+        let text = "SECRETTOP!psk=abc!defghi ";
+        let redacted = reg.redact_text(text);
+        assert!(
+            !redacted.contains("SECRETTOP"),
+            "order hazard leaked the registered prefix: {redacted:?}"
+        );
+        assert!(
+            !redacted.contains("defghi"),
+            "psk tail leaked in one-shot redaction: {redacted:?}"
+        );
+        assert!(
+            redacted.starts_with("[REDACTED_SECRET]"),
+            "merged span must redact as one unit: {redacted:?}"
+        );
+
+        let mut redactor = StreamingRedactor::new(reg);
+        let mut all = String::new();
+        for chunk in ["SECRETTOP!psk=abc!defghi", " "] {
+            let out = redactor.push(chunk);
+            assert!(
+                !out.contains("SECRETTOP"),
+                "streaming leaked registered prefix: {out:?}"
+            );
+            all.push_str(&out);
+        }
+        all.push_str(&redactor.finish());
+        assert!(
+            !all.contains("SECRETTOP") && !all.contains("defghi"),
+            "streaming reassembly leaks: {all:?}"
+        );
+        assert!(all.contains("[REDACTED_SECRET]"), "{all:?}");
+    }
+
+    /// P0 R3f probe 4: hard 64 KiB memory bound. A 1 MiB benign alphabetic flood must be
+    /// emitted during push — never buffered whole — and endless post-Bearer whitespace
+    /// compresses to a sentinel while the eventual token still redacts whole.
+    #[test]
+    fn streaming_redactor_pending_is_hard_bounded_without_leaking() {
+        // Benign flood: emitted through the benign path, buffer stays bounded.
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg.clone());
+        let flood = "a".repeat(1024 * 1024);
+        let out = redactor.push(&flood);
+        assert!(
+            !out.is_empty(),
+            "benign flood was buffered instead of emitted"
+        );
+        assert!(
+            redactor.pending_len() <= MAX_PENDING_BYTES,
+            "pending exceeds hard bound: {}",
+            redactor.pending_len()
+        );
+        let mut all = out;
+        all.push_str(&redactor.finish());
+        assert_eq!(all, flood, "benign flood content must pass through exactly");
+
+        // Endless post-Bearer whitespace: compresses to sentinel, token still redacts.
+        let token = "abcdef1234567890";
+        let mut redactor = StreamingRedactor::new(reg);
+        let mut all = String::new();
+        all.push_str(&redactor.push("Bearer"));
+        all.push_str(&redactor.push(&" ".repeat(100_000)));
+        assert!(
+            redactor.pending_len() <= MAX_PENDING_BYTES,
+            "whitespace flood overgrew pending: {}",
+            redactor.pending_len()
+        );
+        all.push_str(&redactor.push(token));
+        all.push_str(&redactor.push(" "));
+        all.push_str(&redactor.finish());
+        assert!(
+            !all.contains(token),
+            "token leaked across compressed whitespace: {all:?}"
+        );
+        assert!(
+            all.contains("[REDACTED_SECRET]"),
+            "post-sentinel token was not redacted: {all:?}"
+        );
     }
 
     /// P0 R3e Bug A: redact-on-emit must never prematurely redact an incomplete token.
