@@ -575,7 +575,6 @@ async fn attention_push_is_sealed_durable_and_cancelled_when_answered_elsewhere(
     assert_eq!(status, "cancelled");
 }
 
-
 // ---------- Wave 4B remediation regression tests (R3) ----------
 
 /// P0-1: a secret split across multiple streaming deltas must never reach the websocket
@@ -701,7 +700,9 @@ async fn pop_next_mailbox_is_atomic_under_concurrency() {
     for _ in 0..8 {
         let db = db.clone();
         let tid = thread.id.clone();
-        handles.push(tokio::spawn(async move { db.pop_next_mailbox(&tid).await.unwrap() }));
+        handles.push(tokio::spawn(async move {
+            db.pop_next_mailbox(&tid).await.unwrap()
+        }));
     }
     let mut payloads = Vec::new();
     for h in handles {
@@ -726,7 +727,10 @@ async fn pop_next_mailbox_is_atomic_under_concurrency() {
     while let Some(msg) = db.pop_next_mailbox(&thread.id).await.unwrap() {
         drained.push(msg.payload_text);
     }
-    assert_eq!(drained, vec!["payload 0".to_string(), "payload 1".to_string()]);
+    assert_eq!(
+        drained,
+        vec!["payload 0".to_string(), "payload 1".to_string()]
+    );
     assert!(db.pop_next_mailbox(&thread.id).await.unwrap().is_none());
 }
 
@@ -740,7 +744,10 @@ async fn stale_running_outbox_rows_are_requeued() {
     )
     .bind(&stale).bind(&stale).bind(&stale)
     .execute(db.pool()).await.unwrap();
-    let requeued = db.requeue_stale_running_outbox(5 * 60 * 1000).await.unwrap();
+    let requeued = db
+        .requeue_stale_running_outbox(5 * 60 * 1000)
+        .await
+        .unwrap();
     assert_eq!(requeued, 1);
     let status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id = 'ob1'")
         .fetch_one(db.pool())
@@ -748,7 +755,6 @@ async fn stale_running_outbox_rows_are_requeued() {
         .unwrap();
     assert_eq!(status, "PENDING");
 }
-
 
 // ---------- R3b regression tests ----------
 
@@ -802,24 +808,29 @@ async fn multi_account_reserve_binds_to_the_concrete_execution_account() {
     );
     let (_agent, thread) = agent_and_thread(&engine, &repo_path).await;
 
-    let snap = |account: &str, used: f64| json!({"provider":"mock", "snapshot": {
-        "provider_account_id": account,
-        "checked_at": chrono::Utc::now(),
-        "windows": [{
-            "id": "session", "kind": "session", "label": "session",
-            "used_percent": used,
-            "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
-            "window_duration_mins": 300,
-            "model_ids": ["mock-model"], "provider_ids": null,
-            "unit": "percent_only", "used_amount": null, "limit_amount": null
-        }],
-        "reset_credits": null, "zero_spend_cap": false,
-        "evidence": "native_exact", "staleness_seconds": 0,
-        "unavailable": null, "raw_hash": null
-    }});
+    let snap = |account: &str, used: f64| {
+        json!({"provider":"mock", "snapshot": {
+            "provider_account_id": account,
+            "checked_at": chrono::Utc::now(),
+            "windows": [{
+                "id": "session", "kind": "session", "label": "session",
+                "used_percent": used,
+                "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
+                "window_duration_mins": 300,
+                "model_ids": ["mock-model"], "provider_ids": null,
+                "unit": "percent_only", "used_amount": null, "limit_amount": null
+            }],
+            "reset_credits": null, "zero_spend_cap": false,
+            "evidence": "native_exact", "staleness_seconds": 0,
+            "unavailable": null, "raw_hash": null
+        }})
+    };
 
     // Phase 1: only Account A exists (fresh) — a user turn executes and binds sticky to A.
-    engine.ingest_quota_snapshot(snap("acct-a", 50.0)).await.unwrap();
+    engine
+        .ingest_quota_snapshot(snap("acct-a", 50.0))
+        .await
+        .unwrap();
     engine
         .execute_turn(&thread.id, "bind me", CreatedBy::User, false)
         .await
@@ -831,11 +842,21 @@ async fn multi_account_reserve_binds_to_the_concrete_execution_account() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(bound.as_deref(), Some("acct-a"), "first turn must bind account A");
+    assert_eq!(
+        bound.as_deref(),
+        Some("acct-a"),
+        "first turn must bind account A"
+    );
 
     // Phase 2: A degrades to 90% used (10% remaining); fresh Account B appears at 20% used.
-    engine.ingest_quota_snapshot(snap("acct-a", 90.0)).await.unwrap();
-    engine.ingest_quota_snapshot(snap("acct-b", 20.0)).await.unwrap();
+    engine
+        .ingest_quota_snapshot(snap("acct-a", 90.0))
+        .await
+        .unwrap();
+    engine
+        .ingest_quota_snapshot(snap("acct-b", 20.0))
+        .await
+        .unwrap();
 
     // A background turn bound to A must defer DESPITE B having 80% headroom.
     let deferred = engine
@@ -904,7 +925,10 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(assistant_count, 0, "post-takeover assistant message committed");
+    assert_eq!(
+        assistant_count, 0,
+        "post-takeover assistant message committed"
+    );
     let usage_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ?")
             .bind(&thread.id)
@@ -961,7 +985,10 @@ async fn verification_error_finalizer_fails_task_releases_locks_and_wakes_parent
     let mut terminal = None;
     for _ in 0..100 {
         let t = engine.db().get_delegated_task(&task.id).await.unwrap();
-        if matches!(t.work_state, WorkState::Failed | WorkState::ResultAvailable | WorkState::Cancelled) {
+        if matches!(
+            t.work_state,
+            WorkState::Failed | WorkState::ResultAvailable | WorkState::Cancelled
+        ) {
             terminal = Some(t);
             break;
         }
@@ -1016,11 +1043,8 @@ async fn verification_error_finalizer_fails_task_releases_locks_and_wakes_parent
     );
 }
 
-
 /// Helper: engine with a structured-output-valid mock for mission child loops.
-async fn mission_engine(
-    tmp: &tempfile::TempDir,
-) -> (Arc<OrchestratorEngine>, Database, String) {
+async fn mission_engine(tmp: &tempfile::TempDir) -> (Arc<OrchestratorEngine>, Database, String) {
     let repo = tmp.path().join("repo");
     init_repo(&repo);
     let repo_path = repo.to_string_lossy().to_string();
@@ -1105,7 +1129,11 @@ async fn mission_reconcile_e2e_terminal_child_releases_locks_and_completes_item(
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(total > 0, "tick never created mission attempts: {}", serde_json::to_string_pretty(&dbg_ticks).unwrap());
+    assert!(
+        total > 0,
+        "tick never created mission attempts: {}",
+        serde_json::to_string_pretty(&dbg_ticks).unwrap()
+    );
     assert_eq!(
         terminal_rows, total,
         "not all attempts reconciled to terminal states ({terminal_rows}/{total})"
@@ -1129,15 +1157,17 @@ async fn mission_reconcile_e2e_terminal_child_releases_locks_and_completes_item(
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert!(done >= 1, "no mission item completed; reconcile outcome wrong");
+    assert!(
+        done >= 1,
+        "no mission item completed; reconcile outcome wrong"
+    );
 
     // Durable locks released.
-    let active_locks: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM target_path_locks WHERE status = 'ACTIVE'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let active_locks: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM target_path_locks WHERE status = 'ACTIVE'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     assert_eq!(active_locks, 0, "durable target path locks never released");
 }
 
@@ -1163,10 +1193,9 @@ async fn concurrent_mission_tick_never_double_dispatches_items() {
         let e2 = Arc::clone(&engine);
         let m1 = mission.id.clone();
         let m2 = mission.id.clone();
-        tokio::join!(
-            async move { e1.mission_tick(&m1).await },
-            async move { e2.mission_tick(&m2).await },
-        )
+        tokio::join!(async move { e1.mission_tick(&m1).await }, async move {
+            e2.mission_tick(&m2).await
+        },)
     };
     assert!(a.is_ok(), "first tick failed: {:?}", a.err());
     assert!(b.is_ok(), "second tick failed: {:?}", b.err());
@@ -1179,7 +1208,10 @@ async fn concurrent_mission_tick_never_double_dispatches_items() {
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(duplicates, 0, "concurrent ticks double-dispatched mission items");
+    assert_eq!(
+        duplicates, 0,
+        "concurrent ticks double-dispatched mission items"
+    );
 }
 
 /// P1-2/P1-3: cascading cancellation reconciles the mission and durably wakes the parent.
@@ -1334,6 +1366,7 @@ async fn mcp_cross_agent_negative_matrix_denies_takeover_quota_and_wiki_confusio
         agent_id: attacker_agent.id.clone(),
         profile: RuntimeInstructionsProfile::Worker,
         permission_ceiling: AccessPolicy::AskFirst,
+        interaction_mode: InteractionMode::Default,
         pinned_tools: vec![],
     };
 
@@ -1363,7 +1396,8 @@ async fn mcp_cross_agent_negative_matrix_denies_takeover_quota_and_wiki_confusio
     );
 
     // Bare listing must never enumerate the victim takeover for a worker.
-    let denied = ControlPlaneBackend::takeover_status(engine.as_ref(), &worker_claims(), json!({})).await;
+    let denied =
+        ControlPlaneBackend::takeover_status(engine.as_ref(), &worker_claims(), json!({})).await;
     assert!(
         matches!(denied, Err(McpError::PermissionDenied(_))),
         "unscoped takeover listing must be denied for workers, got {denied:?}"
@@ -1421,6 +1455,7 @@ async fn mcp_cross_agent_negative_matrix_denies_takeover_quota_and_wiki_confusio
         agent_id: victim_thread.agent_id.clone(),
         profile: RuntimeInstructionsProfile::Orchestrator,
         permission_ceiling: AccessPolicy::AskFirst,
+        interaction_mode: InteractionMode::Default,
         pinned_tools: vec![],
     };
     let allowed = ControlPlaneBackend::takeover_status(
@@ -1503,21 +1538,23 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
         .unwrap();
 
     // The backup provider has one metered account with fresh headroom.
-    let snap = |provider: &str, account: &str, used: f64| json!({"provider": provider, "snapshot": {
-        "provider_account_id": account,
-        "checked_at": chrono::Utc::now(),
-        "windows": [{
-            "id": "session", "kind": "session", "label": "session",
-            "used_percent": used,
-            "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
-            "window_duration_mins": 300,
-            "model_ids": ["mock-model"], "provider_ids": null,
-            "unit": "percent_only", "used_amount": null, "limit_amount": null
-        }],
-        "reset_credits": null, "zero_spend_cap": false,
-        "evidence": "native_exact", "staleness_seconds": 0,
-        "unavailable": null, "raw_hash": null
-    }});
+    let snap = |provider: &str, account: &str, used: f64| {
+        json!({"provider": provider, "snapshot": {
+            "provider_account_id": account,
+            "checked_at": chrono::Utc::now(),
+            "windows": [{
+                "id": "session", "kind": "session", "label": "session",
+                "used_percent": used,
+                "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
+                "window_duration_mins": 300,
+                "model_ids": ["mock-model"], "provider_ids": null,
+                "unit": "percent_only", "used_amount": null, "limit_amount": null
+            }],
+            "reset_credits": null, "zero_spend_cap": false,
+            "evidence": "native_exact", "staleness_seconds": 0,
+            "unavailable": null, "raw_hash": null
+        }})
+    };
     engine
         .ingest_quota_snapshot(snap("mock-backup", "backup-acct", 20.0))
         .await
@@ -1536,7 +1573,10 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(used_provider, "mock-backup", "usage row must record the executing backup provider");
+    assert_eq!(
+        used_provider, "mock-backup",
+        "usage row must record the executing backup provider"
+    );
     assert_eq!(
         attributed_account.as_deref(),
         Some("backup-acct"),
@@ -1548,10 +1588,12 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
     // hardcoded 80% — a background turn MUST defer if the configured value drives the
     // gate. Note: the primary binding path is what matters here, so test on a fresh
     // single-provider thread bound to the tightened account.
-    sqlx::query("UPDATE provider_accounts SET interactive_reserve_percent = 30.0 WHERE id = 'backup-acct'")
-        .execute(db.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE provider_accounts SET interactive_reserve_percent = 30.0 WHERE id = 'backup-acct'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
     engine
         .ingest_quota_snapshot(snap("mock-backup", "backup-acct", 75.0))
         .await

@@ -18,18 +18,24 @@ impl RedactionRegistry {
     }
 
     pub fn register_secret(&self, secret: &str) {
-        if secret.len() < 6 {
+        let trimmed = secret.trim();
+        if trimmed.len() < 6 {
             return;
         }
         let mut guard = self.patterns.write().expect("redaction lock");
-        guard.insert(secret.to_string());
-        let b64 = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
-        if b64.len() >= 8 {
-            guard.insert(b64);
-        }
-        let url_encoded = url_encode_minimal(secret);
-        if url_encoded != secret && url_encoded.len() >= 6 {
-            guard.insert(url_encoded);
+        for candidate in [secret, trimmed] {
+            if candidate.len() < 6 {
+                continue;
+            }
+            guard.insert(candidate.to_string());
+            let b64 = base64::engine::general_purpose::STANDARD.encode(candidate.as_bytes());
+            if b64.len() >= 8 {
+                guard.insert(b64);
+            }
+            let url_encoded = url_encode_minimal(candidate);
+            if url_encoded != candidate && url_encoded.len() >= 6 {
+                guard.insert(url_encoded);
+            }
         }
     }
 

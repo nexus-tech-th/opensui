@@ -64,6 +64,30 @@ pub trait ControlPlaneBackend: Send + Sync {
         title: Option<&str>,
     ) -> Result<serde_json::Value, McpError>;
 
+    async fn thread_organize(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn send_teammate_message(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn channel_post(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn request_secret(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
     async fn ask_user(
         &self,
         caller: &SessionClaims,

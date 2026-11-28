@@ -321,6 +321,220 @@ impl Database {
         Ok(())
     }
 
+    /// Apply one durable thread-organization action. Organization state is control-plane
+    /// metadata only: it never alters the thread's immutable permission ceiling.
+    pub async fn organize_thread(
+        &self,
+        thread_id: &str,
+        action: ThreadOrganizeAction,
+        snoozed_until: Option<DateTime<Utc>>,
+        interaction_mode: Option<InteractionMode>,
+    ) -> DbResult<Thread> {
+        self.get_thread(thread_id).await?;
+        let now = Utc::now().to_rfc3339();
+        match action {
+            ThreadOrganizeAction::Pin => {
+                sqlx::query("UPDATE threads SET pinned = 1, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::Unpin => {
+                sqlx::query("UPDATE threads SET pinned = 0, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::Snooze => {
+                let until = snoozed_until.ok_or_else(|| {
+                    DbError::InvalidInput("snooze requires snoozed_until".to_string())
+                })?;
+                sqlx::query("UPDATE threads SET snoozed_until = ?, updated_at = ? WHERE id = ?")
+                    .bind(until.to_rfc3339())
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::Unsnooze => {
+                sqlx::query("UPDATE threads SET snoozed_until = NULL, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::Settle => {
+                sqlx::query("UPDATE threads SET settled_at = ?, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::Unsettle => {
+                sqlx::query("UPDATE threads SET settled_at = NULL, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::Archive => {
+                sqlx::query("UPDATE threads SET archived = 1, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::Unarchive => {
+                sqlx::query("UPDATE threads SET archived = 0, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::MarkUnread => {
+                sqlx::query("UPDATE threads SET unread_count = 1, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+            ThreadOrganizeAction::MarkRead => {
+                sqlx::query("UPDATE threads SET unread_count = 0, updated_at = ? WHERE id = ?")
+                    .bind(&now)
+                    .bind(thread_id)
+                    .execute(self.pool())
+                    .await?
+            }
+        };
+        if let Some(mode) = interaction_mode {
+            sqlx::query("UPDATE threads SET interaction_mode = ?, updated_at = ? WHERE id = ?")
+                .bind(mode.as_str())
+                .bind(Utc::now().to_rfc3339())
+                .bind(thread_id)
+                .execute(self.pool())
+                .await?;
+        }
+        self.get_thread(thread_id).await
+    }
+
+    pub async fn set_thread_interaction_mode(
+        &self,
+        thread_id: &str,
+        interaction_mode: InteractionMode,
+    ) -> DbResult<Thread> {
+        let now = Utc::now().to_rfc3339();
+        let result =
+            sqlx::query("UPDATE threads SET interaction_mode = ?, updated_at = ? WHERE id = ?")
+                .bind(interaction_mode.as_str())
+                .bind(&now)
+                .bind(thread_id)
+                .execute(self.pool())
+                .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("thread {thread_id}")));
+        }
+        self.get_thread(thread_id).await
+    }
+
+    pub async fn set_thread_fork_origin(
+        &self,
+        thread_id: &str,
+        forked_from_thread_id: &str,
+        forked_from_message_id: Option<&str>,
+    ) -> DbResult<Thread> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE threads SET forked_from_thread_id = ?, forked_from_message_id = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(forked_from_thread_id)
+        .bind(forked_from_message_id)
+        .bind(&now)
+        .bind(thread_id)
+        .execute(self.pool())
+        .await?;
+        self.get_thread(thread_id).await
+    }
+
+    /// Bounded thread search across title, workspace/branch, and message text. User input is
+    /// parameterized and LIKE metacharacters are escaped with `!` so search cannot become a
+    /// pattern-injection or full-table wildcard accidentally.
+    pub async fn search_threads(
+        &self,
+        query_text: &str,
+        limit: i64,
+    ) -> DbResult<Vec<ThreadSearchHit>> {
+        let trimmed = query_text.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput(
+                "thread search query must not be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > 200 {
+            return Err(DbError::InvalidInput(
+                "thread search query is limited to 200 characters".to_string(),
+            ));
+        }
+        let limit = limit.clamp(1, 50);
+        let pattern = format!("%{}%", escape_like_pattern(trimmed));
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                t.*,
+                CASE
+                    WHEN t.title LIKE ? ESCAPE '!' THEN 'title'
+                    WHEN COALESCE(t.repo_path, '') LIKE ? ESCAPE '!'
+                      OR COALESCE(t.worktree_path, '') LIKE ? ESCAPE '!'
+                      OR COALESCE(t.worktree_branch, '') LIKE ? ESCAPE '!' THEN 'workspace'
+                    ELSE 'message'
+                END AS matched_in,
+                (
+                    SELECT m.content FROM thread_messages AS m
+                    WHERE m.thread_id = t.id AND m.content LIKE ? ESCAPE '!'
+                    ORDER BY m.seq DESC
+                    LIMIT 1
+                ) AS snippet
+            FROM threads AS t
+            WHERE t.title LIKE ? ESCAPE '!'
+               OR COALESCE(t.repo_path, '') LIKE ? ESCAPE '!'
+               OR COALESCE(t.worktree_path, '') LIKE ? ESCAPE '!'
+               OR COALESCE(t.worktree_branch, '') LIKE ? ESCAPE '!'
+               OR EXISTS (
+                    SELECT 1 FROM thread_messages AS m
+                    WHERE m.thread_id = t.id AND m.content LIKE ? ESCAPE '!'
+               )
+            ORDER BY t.pinned DESC, t.updated_at DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let snippet: Option<String> = row.try_get("snippet")?;
+                let matched_in: String = row.try_get("matched_in")?;
+                Ok(ThreadSearchHit {
+                    thread: row_to_thread(row)?,
+                    snippet,
+                    matched_in,
+                })
+            })
+            .collect()
+    }
+
     // =========================== MESSAGES ===========================
 
     pub async fn append_message(
@@ -424,6 +638,42 @@ impl Database {
             "#,
         )
         .bind(thread_id)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_message).collect()
+    }
+
+    /// Return a bounded chronological slice ending at a specific message id. Context forks
+    /// use this so `up_to_message_id` is explicit lineage rather than a silent latest-state copy.
+    pub async fn list_messages_through_id(
+        &self,
+        thread_id: &str,
+        up_to_message_id: &str,
+        limit: i64,
+    ) -> DbResult<Vec<ThreadMessage>> {
+        let limit = limit.clamp(1, 2_000);
+        let seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM thread_messages WHERE thread_id = ? AND id = ?")
+                .bind(thread_id)
+                .bind(up_to_message_id)
+                .fetch_optional(self.pool())
+                .await?
+                .ok_or_else(|| {
+                    DbError::NotFound(format!("message {up_to_message_id} in thread {thread_id}"))
+                })?;
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM (
+                SELECT * FROM thread_messages
+                WHERE thread_id = ? AND seq <= ?
+                ORDER BY seq DESC
+                LIMIT ?
+            ) ORDER BY seq ASC
+            "#,
+        )
+        .bind(thread_id)
+        .bind(seq)
         .bind(limit)
         .fetch_all(self.pool())
         .await?;
@@ -850,12 +1100,19 @@ impl Database {
         }
 
         let id = format!("mbx_{}", Uuid::new_v4().simple());
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let queue_position: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(queue_position), 0) + 1 FROM mailbox_messages WHERE thread_id = ?",
+        )
+        .bind(thread_id)
+        .fetch_one(&mut *tx)
+        .await?;
         sqlx::query(
             r#"
             INSERT INTO mailbox_messages (
                 id, thread_id, coalesce_key, mode, fresh_context, created_by,
-                payload_text, metadata_json, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                payload_text, metadata_json, status, queue_position, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
             "#,
         )
         .bind(&id)
@@ -866,9 +1123,11 @@ impl Database {
         .bind(created_by.as_str())
         .bind(payload_text)
         .bind(&meta_s)
+        .bind(queue_position)
         .bind(&now_s)
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(MailboxMessage {
             id,
@@ -880,6 +1139,7 @@ impl Database {
             payload_text: payload_text.to_string(),
             metadata,
             status: "PENDING".to_string(),
+            queue_position,
             created_at: now,
             dispatched_at: None,
         })
@@ -897,7 +1157,7 @@ impl Database {
             WHERE id = (
                 SELECT id FROM mailbox_messages
                 WHERE thread_id = ? AND status = 'PENDING'
-                ORDER BY created_at ASC, rowid ASC
+                ORDER BY queue_position ASC, created_at ASC, rowid ASC
                 LIMIT 1
             ) AND status = 'PENDING'
             RETURNING *
@@ -908,6 +1168,298 @@ impl Database {
         .fetch_optional(self.pool())
         .await?;
         row.map(row_to_mailbox).transpose()
+    }
+
+    pub async fn get_mailbox_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+    ) -> DbResult<MailboxMessage> {
+        let row = sqlx::query("SELECT * FROM mailbox_messages WHERE thread_id = ? AND id = ?")
+            .bind(thread_id)
+            .bind(msg_id)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("mailbox message {msg_id}")))?;
+        row_to_mailbox(row)
+    }
+
+    /// List the editable pending queue in the exact dispatch order used by `pop_next_mailbox`.
+    pub async fn list_queued_messages(&self, thread_id: &str) -> DbResult<Vec<MailboxMessage>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM mailbox_messages
+            WHERE thread_id = ? AND status = 'PENDING'
+            ORDER BY queue_position ASC, created_at ASC, rowid ASC
+            "#,
+        )
+        .bind(thread_id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_mailbox).collect()
+    }
+
+    /// Edit queue content only while it is still pending. A dispatched row is a conflict:
+    /// rewriting history after dispatch would make audit and provider execution diverge.
+    pub async fn edit_queued_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        new_content: &str,
+    ) -> DbResult<MailboxMessage> {
+        let row = sqlx::query(
+            r#"
+            UPDATE mailbox_messages
+            SET payload_text = ?
+            WHERE thread_id = ? AND id = ? AND status = 'PENDING'
+            RETURNING *
+            "#,
+        )
+        .bind(new_content)
+        .bind(thread_id)
+        .bind(msg_id)
+        .fetch_optional(self.pool())
+        .await?;
+        if let Some(row) = row {
+            return row_to_mailbox(row);
+        }
+        match self.get_mailbox_message(thread_id, msg_id).await {
+            Ok(existing) => Err(DbError::Conflict(format!(
+                "queued message {} is already {} and cannot be edited",
+                existing.id, existing.status
+            ))),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Atomically transition a pending queued message to CANCELLED exactly once.
+    pub async fn cancel_queued_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+    ) -> DbResult<MailboxMessage> {
+        let row = sqlx::query(
+            r#"
+            UPDATE mailbox_messages
+            SET status = 'CANCELLED'
+            WHERE thread_id = ? AND id = ? AND status = 'PENDING'
+            RETURNING *
+            "#,
+        )
+        .bind(thread_id)
+        .bind(msg_id)
+        .fetch_optional(self.pool())
+        .await?;
+        if let Some(row) = row {
+            return row_to_mailbox(row);
+        }
+        match self.get_mailbox_message(thread_id, msg_id).await {
+            Ok(existing) => Err(DbError::Conflict(format!(
+                "queued message {} is already {} and cannot be cancelled",
+                existing.id, existing.status
+            ))),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Deterministically reorder the pending queue inside one immediate write transaction.
+    /// Positions are resequenced densely (1..N), so crashes and concurrent writers cannot
+    /// leave fractional or duplicate ordering keys behind.
+    pub async fn reorder_queued_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        before_msg_id: Option<&str>,
+    ) -> DbResult<Vec<MailboxMessage>> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query(
+            r#"
+            SELECT id FROM mailbox_messages
+            WHERE thread_id = ? AND status = 'PENDING'
+            ORDER BY queue_position ASC, created_at ASC, rowid ASC
+            "#,
+        )
+        .bind(thread_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut ids: Vec<String> = rows
+            .into_iter()
+            .map(|row| row.try_get::<String, _>("id"))
+            .collect::<Result<_, _>>()?;
+        let Some(moving_index) = ids.iter().position(|id| id == msg_id) else {
+            return Err(DbError::NotFound(format!(
+                "pending queued message {msg_id}"
+            )));
+        };
+        let moving = ids.remove(moving_index);
+        let insert_index = match before_msg_id {
+            Some(before) if before == msg_id => moving_index.min(ids.len()),
+            Some(before) => ids
+                .iter()
+                .position(|id| id == before)
+                .ok_or_else(|| DbError::NotFound(format!("pending queued message {before}")))?,
+            None => ids.len(),
+        };
+        ids.insert(insert_index, moving);
+        for (index, id) in ids.iter().enumerate() {
+            sqlx::query(
+                "UPDATE mailbox_messages SET queue_position = ? WHERE thread_id = ? AND id = ? AND status = 'PENDING'",
+            )
+            .bind((index + 1) as i64)
+            .bind(thread_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM mailbox_messages
+            WHERE thread_id = ? AND status = 'PENDING'
+            ORDER BY queue_position ASC, created_at ASC, rowid ASC
+            "#,
+        )
+        .bind(thread_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let messages = rows
+            .into_iter()
+            .map(row_to_mailbox)
+            .collect::<DbResult<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(messages)
+    }
+
+    /// Promote a queued message and durably inject its steering wake in one immediate
+    /// transaction. The state transition, historical steering note, orchestration event,
+    /// and idempotent START_TURN outbox effect commit or roll back together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_queued_message_to_steer(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        steering_prompt: &str,
+        steering_role: MessageRole,
+        steering_created_by: CreatedBy,
+        steering_metadata: serde_json::Value,
+    ) -> DbResult<(MailboxMessage, ThreadMessage)> {
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mailbox_row = sqlx::query(
+            r#"
+            UPDATE mailbox_messages
+            SET status = 'DISPATCHED', dispatched_at = ?
+            WHERE thread_id = ? AND id = ? AND status = 'PENDING'
+            RETURNING *
+            "#,
+        )
+        .bind(&now_s)
+        .bind(thread_id)
+        .bind(msg_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(mailbox_row) = mailbox_row else {
+            let exists: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM mailbox_messages WHERE thread_id = ? AND id = ?",
+            )
+            .bind(thread_id)
+            .bind(msg_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            return match exists {
+                Some(status) => Err(DbError::Conflict(format!(
+                    "queued message {msg_id} is already {status} and cannot be promoted"
+                ))),
+                None => Err(DbError::NotFound(format!(
+                    "pending queued message {msg_id}"
+                ))),
+            };
+        };
+        let mailbox = row_to_mailbox(mailbox_row)?;
+
+        let session_epoch: i64 =
+            sqlx::query_scalar("SELECT session_epoch FROM threads WHERE id = ?")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))?;
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM thread_messages WHERE thread_id = ?",
+        )
+        .bind(thread_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let steering_id = format!("msg_{}", Uuid::new_v4().simple());
+        let metadata_s = serde_json::to_string(&steering_metadata)?;
+        sqlx::query(
+            r#"
+            INSERT INTO thread_messages (
+                id, thread_id, seq, session_epoch, role, created_by, content, metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&steering_id)
+        .bind(thread_id)
+        .bind(next_seq)
+        .bind(session_epoch)
+        .bind(steering_role.as_str())
+        .bind(steering_created_by.as_str())
+        .bind(steering_prompt)
+        .bind(&metadata_s)
+        .bind(&now_s)
+        .execute(&mut *tx)
+        .await?;
+
+        let outbox_id = format!("obx_{}", Uuid::new_v4().simple());
+        let outbox_payload = serde_json::json!({
+            "thread_id": thread_id,
+            "prompt": steering_prompt,
+            "created_by": steering_created_by.as_str(),
+            "steering_mailbox_id": msg_id,
+        });
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO outbox_effects (
+                id, kind, payload_json, status, attempts, run_after, created_at, updated_at, idempotency_key
+            ) VALUES (?, ?, ?, 'PENDING', 0, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&outbox_id)
+        .bind(OutboxKind::StartTurn.as_str())
+        .bind(serde_json::to_string(&outbox_payload)?)
+        .bind(&now_s)
+        .bind(&now_s)
+        .bind(&now_s)
+        .bind(format!("promote-steer:{msg_id}"))
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO orchestration_events (thread_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(thread_id)
+        .bind("queue.promoted_to_steer")
+        .bind(serde_json::to_string(&serde_json::json!({
+            "mailbox_id": msg_id,
+            "steering_message_id": steering_id,
+        }))?)
+        .bind(&now_s)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        let steering = ThreadMessage {
+            id: steering_id,
+            thread_id: thread_id.to_string(),
+            seq: next_seq,
+            session_epoch: session_epoch as u32,
+            role: steering_role,
+            created_by: steering_created_by,
+            content: steering_prompt.to_string(),
+            metadata: steering_metadata,
+            created_at: now,
+        };
+        Ok((mailbox, steering))
     }
 
     // =========================== EVENTS, OUTBOX & ATTENTION ===========================
@@ -1317,6 +1869,16 @@ impl Database {
         Ok(token.is_active_at(Utc::now()).then_some(token))
     }
 
+    /// List every ICS feed token row for management UIs. Callers must treat the raw
+    /// `token` value as secret material: this exists so the HTTP layer can project the
+    /// rows down to non-sensitive metadata (a keyed fingerprint plus label/timestamps).
+    pub async fn list_ics_feed_tokens(&self) -> DbResult<Vec<IcsFeedToken>> {
+        let rows = sqlx::query("SELECT * FROM ics_feed_tokens ORDER BY created_at DESC")
+            .fetch_all(self.pool())
+            .await?;
+        rows.into_iter().map(row_to_ics_feed_token).collect()
+    }
+
     pub async fn revoke_ics_feed_token(&self, token: &str) -> DbResult<bool> {
         let result = sqlx::query(
             "UPDATE ics_feed_tokens SET revoked_at = ? WHERE token = ? AND revoked_at IS NULL",
@@ -1419,6 +1981,380 @@ impl Database {
         .execute(self.pool())
         .await?;
         self.get_attention_item(attention_id).await
+    }
+
+    // =========================== SECRET REQUESTS (METADATA ONLY) ===========================
+
+    pub async fn create_secret_request(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+        label: &str,
+        reason: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> DbResult<SecretRequest> {
+        if label.trim().is_empty() || reason.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "secret request label and reason must not be empty".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let id = format!("srq_{}", Uuid::new_v4().simple());
+        let scope = serde_json::json!({
+            "thread_id": thread_id,
+            "agent_id": agent_id,
+            "label": label,
+        });
+        sqlx::query(
+            r#"
+            INSERT INTO secret_requests (
+                id, thread_id, requester_agent_id, label, reason, delivery, scope_json,
+                status, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'private_card', ?, 'PENDING', ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(thread_id)
+        .bind(agent_id)
+        .bind(label)
+        .bind(reason)
+        .bind(serde_json::to_string(&scope)?)
+        .bind(expires_at.map(|value| value.to_rfc3339()))
+        .bind(now.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+        self.get_secret_request(&id).await
+    }
+
+    pub async fn attach_secret_request_attention(
+        &self,
+        request_id: &str,
+        attention_item_id: &str,
+    ) -> DbResult<SecretRequest> {
+        sqlx::query("UPDATE secret_requests SET attention_item_id = ? WHERE id = ?")
+            .bind(attention_item_id)
+            .bind(request_id)
+            .execute(self.pool())
+            .await?;
+        self.get_secret_request(request_id).await
+    }
+
+    pub async fn get_secret_request(&self, request_id: &str) -> DbResult<SecretRequest> {
+        let row = sqlx::query("SELECT * FROM secret_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("secret request {request_id}")))?;
+        row_to_secret_request(row)
+    }
+
+    pub async fn list_secret_requests(
+        &self,
+        thread_id: Option<&str>,
+    ) -> DbResult<Vec<SecretRequest>> {
+        let rows = match thread_id {
+            Some(thread_id) => {
+                sqlx::query(
+                    "SELECT * FROM secret_requests WHERE thread_id = ? ORDER BY created_at DESC LIMIT 200",
+                )
+                .bind(thread_id)
+                .fetch_all(self.pool())
+                .await?
+            }
+            None => {
+                sqlx::query("SELECT * FROM secret_requests ORDER BY created_at DESC LIMIT 200")
+                    .fetch_all(self.pool())
+                    .await?
+            }
+        };
+        rows.into_iter().map(row_to_secret_request).collect()
+    }
+
+    /// Fulfill exactly once. The opaque vault handle is the only value accepted here;
+    /// plaintext is confined to opensui-vault memory/ciphertext and never enters SQLite.
+    pub async fn fulfill_secret_request(
+        &self,
+        request_id: &str,
+        secret_ref: &str,
+    ) -> DbResult<SecretRequest> {
+        let now = Utc::now().to_rfc3339();
+        let row = sqlx::query(
+            r#"
+            UPDATE secret_requests
+            SET status = 'FULFILLED', secret_ref = ?, resolved_at = ?
+            WHERE id = ? AND status = 'PENDING'
+              AND (expires_at IS NULL OR expires_at > ?)
+            RETURNING *
+            "#,
+        )
+        .bind(secret_ref)
+        .bind(&now)
+        .bind(request_id)
+        .bind(&now)
+        .fetch_optional(self.pool())
+        .await?;
+        if let Some(row) = row {
+            return row_to_secret_request(row);
+        }
+        let existing = self.get_secret_request(request_id).await?;
+        if existing.status == opensui_protocol::SecretRequestStatus::Pending
+            && existing
+                .expires_at
+                .map(|expires| expires <= Utc::now())
+                .unwrap_or(false)
+        {
+            return Err(DbError::InvalidInput(format!(
+                "secret request {request_id} has expired"
+            )));
+        }
+        Err(DbError::Conflict(format!(
+            "secret request {request_id} is already {}",
+            existing.status.as_str()
+        )))
+    }
+
+    pub async fn cancel_secret_request(&self, request_id: &str) -> DbResult<SecretRequest> {
+        let now = Utc::now().to_rfc3339();
+        let row = sqlx::query(
+            r#"
+            UPDATE secret_requests
+            SET status = 'CANCELLED', resolved_at = ?
+            WHERE id = ? AND status = 'PENDING'
+            RETURNING *
+            "#,
+        )
+        .bind(&now)
+        .bind(request_id)
+        .fetch_optional(self.pool())
+        .await?;
+        if let Some(row) = row {
+            return row_to_secret_request(row);
+        }
+        let existing = self.get_secret_request(request_id).await?;
+        Err(DbError::Conflict(format!(
+            "secret request {request_id} is already {}",
+            existing.status.as_str()
+        )))
+    }
+
+    // =========================== CHANNELS & TEAMMATE MESSAGES ===========================
+
+    pub async fn create_channel(
+        &self,
+        name: &str,
+        description: &str,
+        lead_agent_id: &str,
+        member_agent_ids: &[String],
+        workspace_path: Option<&str>,
+    ) -> DbResult<ChannelSummary> {
+        if name.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "channel name must not be empty".to_string(),
+            ));
+        }
+        self.get_agent(lead_agent_id).await?;
+        let now = Utc::now().to_rfc3339();
+        let id = format!("chn_{}", Uuid::new_v4().simple());
+        let mut members = member_agent_ids.to_vec();
+        if !members.iter().any(|member| member == lead_agent_id) {
+            members.push(lead_agent_id.to_string());
+        }
+        members.sort();
+        members.dedup();
+        for member in &members {
+            self.get_agent(member).await?;
+        }
+
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            r#"
+            INSERT INTO channels (id, name, description, lead_agent_id, workspace_path, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(name.trim())
+        .bind(description)
+        .bind(lead_agent_id)
+        .bind(workspace_path)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        for member in &members {
+            let role = if member == lead_agent_id {
+                "lead"
+            } else {
+                "member"
+            };
+            sqlx::query(
+                "INSERT INTO channel_members (channel_id, agent_id, role, joined_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(member)
+            .bind(role)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.get_channel_summary(&id).await
+    }
+
+    pub async fn get_channel(&self, channel_id: &str) -> DbResult<Channel> {
+        let row = sqlx::query("SELECT * FROM channels WHERE id = ?")
+            .bind(channel_id)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("channel {channel_id}")))?;
+        row_to_channel(row)
+    }
+
+    pub async fn get_channel_summary(&self, channel_id: &str) -> DbResult<ChannelSummary> {
+        let channel = self.get_channel(channel_id).await?;
+        let rows = sqlx::query(
+            "SELECT * FROM channel_members WHERE channel_id = ? ORDER BY joined_at ASC, agent_id ASC",
+        )
+        .bind(channel_id)
+        .fetch_all(self.pool())
+        .await?;
+        let members = rows
+            .into_iter()
+            .map(row_to_channel_member)
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(ChannelSummary { channel, members })
+    }
+
+    pub async fn list_channels(&self) -> DbResult<Vec<ChannelSummary>> {
+        let rows = sqlx::query("SELECT * FROM channels ORDER BY updated_at DESC, name ASC")
+            .fetch_all(self.pool())
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let channel = row_to_channel(row)?;
+            out.push(self.get_channel_summary(&channel.id).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn is_channel_member(&self, channel_id: &str, agent_id: &str) -> DbResult<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM channel_members WHERE channel_id = ? AND agent_id = ?",
+        )
+        .bind(channel_id)
+        .bind(agent_id)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(count > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_teammate_message(
+        &self,
+        channel_id: Option<&str>,
+        from_agent_id: Option<&str>,
+        to_agent_id: Option<&str>,
+        thread_id: Option<&str>,
+        body: &str,
+        reply_to_id: Option<&str>,
+        reply_required: bool,
+        causation_id: Option<&str>,
+        hop_count: u32,
+        status: TeammateMessageStatus,
+    ) -> DbResult<TeammateMessage> {
+        if body.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "teammate message body must not be empty".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let id = format!("tmm_{}", Uuid::new_v4().simple());
+        sqlx::query(
+            r#"
+            INSERT INTO teammate_messages (
+                id, channel_id, from_agent_id, to_agent_id, thread_id, body,
+                reply_to_id, reply_required, causation_id, hop_count, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(channel_id)
+        .bind(from_agent_id)
+        .bind(to_agent_id)
+        .bind(thread_id)
+        .bind(body)
+        .bind(reply_to_id)
+        .bind(if reply_required { 1i64 } else { 0i64 })
+        .bind(causation_id)
+        .bind(hop_count as i64)
+        .bind(status.as_str())
+        .bind(now.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+        self.get_teammate_message(&id).await
+    }
+
+    pub async fn get_teammate_message(&self, message_id: &str) -> DbResult<TeammateMessage> {
+        let row = sqlx::query("SELECT * FROM teammate_messages WHERE id = ?")
+            .bind(message_id)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("teammate message {message_id}")))?;
+        row_to_teammate_message(row)
+    }
+
+    pub async fn list_channel_messages(
+        &self,
+        channel_id: &str,
+        limit: i64,
+    ) -> DbResult<Vec<TeammateMessage>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM (
+                SELECT rowid AS rid, * FROM teammate_messages WHERE channel_id = ?
+                ORDER BY created_at DESC, rowid DESC LIMIT ?
+            ) ORDER BY created_at ASC, rid ASC
+            "#,
+        )
+        .bind(channel_id)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_teammate_message).collect()
+    }
+
+    pub async fn list_agent_teammate_mailbox(
+        &self,
+        agent_id: &str,
+        limit: i64,
+    ) -> DbResult<Vec<TeammateMessage>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM teammate_messages
+            WHERE to_agent_id = ? OR from_agent_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(agent_id)
+        .bind(agent_id)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_teammate_message).collect()
+    }
+
+    pub async fn update_teammate_message_status(
+        &self,
+        message_id: &str,
+        status: TeammateMessageStatus,
+    ) -> DbResult<TeammateMessage> {
+        sqlx::query("UPDATE teammate_messages SET status = ? WHERE id = ?")
+            .bind(status.as_str())
+            .bind(message_id)
+            .execute(self.pool())
+            .await?;
+        self.get_teammate_message(message_id).await
     }
 
     // =========================== HASH-CHAINED AUDIT LOG ===========================
@@ -1543,6 +2479,13 @@ fn row_to_thread(row: sqlx::sqlite::SqliteRow) -> DbResult<Thread> {
         last_background_wakeup_at: parse_opt_dt(row.try_get("last_background_wakeup_at")?)?,
         rate_limit_reset_at: parse_opt_dt(row.try_get("rate_limit_reset_at")?)?,
         settled_at: parse_opt_dt(row.try_get("settled_at")?)?,
+        pinned: row.try_get::<i64, _>("pinned")? != 0,
+        snoozed_until: parse_opt_dt(row.try_get("snoozed_until")?)?,
+        archived: row.try_get::<i64, _>("archived")? != 0,
+        unread_count: row.try_get::<i64, _>("unread_count")? as u32,
+        interaction_mode: InteractionMode::from_db(&row.try_get::<String, _>("interaction_mode")?),
+        forked_from_thread_id: row.try_get("forked_from_thread_id")?,
+        forked_from_message_id: row.try_get("forked_from_message_id")?,
         created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
         updated_at: parse_dt(&row.try_get::<String, _>("updated_at")?)?,
     })
@@ -1637,6 +2580,7 @@ fn row_to_mailbox(row: sqlx::sqlite::SqliteRow) -> DbResult<MailboxMessage> {
         payload_text: row.try_get("payload_text")?,
         metadata: serde_json::from_str(&meta_s)?,
         status: row.try_get("status")?,
+        queue_position: row.try_get("queue_position")?,
         created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
         dispatched_at: parse_opt_dt(row.try_get("dispatched_at")?)?,
     })
@@ -1706,6 +2650,67 @@ fn row_to_attention(row: sqlx::sqlite::SqliteRow) -> DbResult<AttentionItem> {
         resolution_payload: res_s.as_deref().map(serde_json::from_str).transpose()?,
         created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
     })
+}
+
+fn row_to_secret_request(row: sqlx::sqlite::SqliteRow) -> DbResult<SecretRequest> {
+    Ok(SecretRequest {
+        id: row.try_get("id")?,
+        thread_id: row.try_get("thread_id")?,
+        agent_id: row.try_get("requester_agent_id")?,
+        label: row.try_get("label")?,
+        reason: row.try_get("reason")?,
+        status: SecretRequestStatus::from_db(&row.try_get::<String, _>("status")?),
+        secret_ref: row.try_get("secret_ref")?,
+        attention_item_id: row.try_get("attention_item_id")?,
+        created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
+        resolved_at: parse_opt_dt(row.try_get("resolved_at")?)?,
+        expires_at: parse_opt_dt(row.try_get("expires_at")?)?,
+    })
+}
+
+fn row_to_channel(row: sqlx::sqlite::SqliteRow) -> DbResult<Channel> {
+    Ok(Channel {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        description: row.try_get("description")?,
+        lead_agent_id: row.try_get("lead_agent_id")?,
+        workspace_path: row.try_get("workspace_path")?,
+        created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
+        updated_at: parse_dt(&row.try_get::<String, _>("updated_at")?)?,
+    })
+}
+
+fn row_to_channel_member(row: sqlx::sqlite::SqliteRow) -> DbResult<ChannelMember> {
+    Ok(ChannelMember {
+        channel_id: row.try_get("channel_id")?,
+        agent_id: row.try_get("agent_id")?,
+        role: row.try_get("role")?,
+        joined_at: parse_dt(&row.try_get::<String, _>("joined_at")?)?,
+    })
+}
+
+fn row_to_teammate_message(row: sqlx::sqlite::SqliteRow) -> DbResult<TeammateMessage> {
+    Ok(TeammateMessage {
+        id: row.try_get("id")?,
+        channel_id: row.try_get("channel_id")?,
+        from_agent_id: row.try_get("from_agent_id")?,
+        to_agent_id: row.try_get("to_agent_id")?,
+        thread_id: row.try_get("thread_id")?,
+        body: row.try_get("body")?,
+        reply_to_id: row.try_get("reply_to_id")?,
+        reply_required: row.try_get::<i64, _>("reply_required")? != 0,
+        causation_id: row.try_get("causation_id")?,
+        hop_count: row.try_get::<i64, _>("hop_count")? as u32,
+        status: TeammateMessageStatus::from_db(&row.try_get::<String, _>("status")?),
+        created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
+    })
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    input
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
 }
 
 fn row_to_audit(row: sqlx::sqlite::SqliteRow) -> DbResult<AuditEvent> {

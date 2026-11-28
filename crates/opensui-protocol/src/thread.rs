@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::agent::AccessPolicy;
+use crate::prompt::InteractionMode;
 use crate::security::SandboxTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -214,6 +215,13 @@ pub struct Thread {
     pub last_background_wakeup_at: Option<DateTime<Utc>>,
     pub rate_limit_reset_at: Option<DateTime<Utc>>,
     pub settled_at: Option<DateTime<Utc>>,
+    pub pinned: bool,
+    pub snoozed_until: Option<DateTime<Utc>>,
+    pub archived: bool,
+    pub unread_count: u32,
+    pub interaction_mode: InteractionMode,
+    pub forked_from_thread_id: Option<String>,
+    pub forked_from_message_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -332,6 +340,7 @@ pub struct MailboxMessage {
     pub payload_text: String,
     pub metadata: serde_json::Value,
     pub status: String,
+    pub queue_position: i64,
     pub created_at: DateTime<Utc>,
     pub dispatched_at: Option<DateTime<Utc>>,
 }

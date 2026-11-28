@@ -232,6 +232,24 @@ impl SecretBroker {
         })
     }
 
+    /// Best-effort removal of a freshly stored secret when the durable control-plane
+    /// write that was meant to reference it failed (for example an expired or already
+    /// fulfilled secret request). This prevents orphan ciphertext entries whose handle
+    /// was never recorded anywhere. Redaction registration is intentionally retained:
+    /// the plaintext was genuinely sensitive and must stay scrubbed.
+    pub fn drop_secret(&self, secret_id: &str) -> bool {
+        let removed = self
+            .entries
+            .write()
+            .expect("vault lock")
+            .remove(secret_id)
+            .is_some();
+        if removed {
+            self.persist_entries();
+        }
+        removed
+    }
+
     /// Resolve a secret strictly for the matching scope. Consumes one-use references atomically.
     pub fn resolve_secret(
         &self,
