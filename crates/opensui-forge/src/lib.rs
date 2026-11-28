@@ -1,6 +1,8 @@
 pub mod cache;
 pub mod ci_healer;
+pub mod coordinator;
 pub mod error;
+pub mod guide_engine;
 pub mod intake;
 pub mod merge_governor;
 pub mod provider;
@@ -21,7 +23,16 @@ pub use ci_healer::{
     build_failure_packet, classify_failure, evaluate_auto_heal_action, failure_signature,
     strip_ansi, wrap_untrusted_ci_log,
 };
+pub use coordinator::{
+    ForgeActionIntent, ForgeWatchCoordinator, ForgeWatchSyncError, ForgeWatchTickReport,
+    ForgeWatchWake,
+};
 pub use error::{ForgeError, ForgeResult};
+pub use guide_engine::{
+    parse_numstat, parse_unified_diff, DiffHunkSummary, DiffKeyLine, FileRiskClassification,
+    GeneratedReviewGuide, GitDiffEvidence, GuideRisk, ParsedFileDiff, ParsedUnifiedDiff,
+    ReviewGuideEngine, ReviewGuideInput,
+};
 pub use intake::{
     CoalescePolicy, DeliveryOutcome, IntakeGuardInput, IntakeSkipReason, IntakeVerdict,
     PayloadCoalesce, coalesce_payload, default_coalesce_key, evaluate_intake_guard,
@@ -64,7 +75,8 @@ pub use watch::{
     evaluate_watch_transition, is_actionable_remark, next_poll_delay_seconds,
 };
 pub use webhook::{
-    DEFAULT_BODY_LIMIT_BYTES, DEFAULT_CLOCK_SKEW_SECONDS, SignatureScheme, VerifiedScheme,
+    DEFAULT_BODY_LIMIT_BYTES, DEFAULT_CLOCK_SKEW_SECONDS, DEFAULT_MAX_AGE_SECONDS, SignatureScheme,
+    VerifiedScheme,
     VerifiedWebhook, WebhookRequest, WebhookVerifier, constant_time_eq, github_signature_hex,
-    validate_delivery_id, validate_timestamp, wrap_untrusted_event_data,
+    require_delivery_id, validate_delivery_id, validate_timestamp, wrap_untrusted_event_data,
 };

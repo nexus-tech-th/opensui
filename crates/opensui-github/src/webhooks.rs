@@ -22,6 +22,22 @@ pub fn verify_github_webhook(
     )
 }
 
+/// Header-oriented verification entrypoint. Missing `X-GitHub-Delivery` is rejected;
+/// callers must not substitute random UUIDs because that would defeat replay dedupe.
+pub fn verify_github_webhook_headers(
+    secret: &str,
+    delivery_id: Option<&str>,
+    signature: Option<&str>,
+    timestamp: Option<&str>,
+    body: &[u8],
+    now: DateTime<Utc>,
+) -> ForgeResult<VerifiedWebhook> {
+    WebhookVerifier::github(secret)?.verify(
+        &WebhookRequest::from_headers(delivery_id, signature, timestamp, body)?,
+        now,
+    )
+}
+
 pub fn verify_github_webhook_allowing_missing_timestamp(
     secret: &str,
     delivery_id: &str,
