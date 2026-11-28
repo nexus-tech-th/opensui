@@ -97,15 +97,33 @@ impl StreamBatcher {
         let mut out = Vec::with_capacity(due_keys.len());
         for k in due_keys {
             if let Some(taken) = guard.remove(&k) {
-                out.push(FlushedChunk {
-                    thread_id: taken.thread_id,
-                    message_id: taken.message_id,
-                    content: taken.content,
-                    coalesced_deltas: taken.delta_count,
-                });
+                out.push(flushed_chunk(taken));
             }
         }
         out
+    }
+
+    /// Flush every buffered message, preserving each thread/message boundary. Engine
+    /// shutdown and turn-finalization paths use this so no token tail is stranded in memory.
+    pub async fn flush_all(&self) -> Vec<FlushedChunk> {
+        let mut guard = self.buffers.lock().await;
+        guard
+            .drain()
+            .map(|(_, taken)| flushed_chunk(taken))
+            .collect()
+    }
+
+    pub async fn pending_message_count(&self) -> usize {
+        self.buffers.lock().await.len()
+    }
+}
+
+fn flushed_chunk(taken: BufferedDelta) -> FlushedChunk {
+    FlushedChunk {
+        thread_id: taken.thread_id,
+        message_id: taken.message_id,
+        content: taken.content,
+        coalesced_deltas: taken.delta_count,
     }
 }
 
@@ -123,5 +141,22 @@ mod tests {
         let flushed = batcher.flush_message("t1", "m1").await.expect("chunk");
         assert_eq!(flushed.content, "Hello OpenSUI 水!");
         assert_eq!(flushed.coalesced_deltas, 3);
+    }
+
+    #[tokio::test]
+    async fn flush_all_drains_every_message_boundary_for_engine_shutdown() {
+        let batcher = StreamBatcher::new(Duration::from_secs(60), 1024);
+        batcher.push("t1", "m1", "alpha").await;
+        batcher.push("t1", "m1", "-one").await;
+        batcher.push("t2", "m2", "beta").await;
+        assert_eq!(batcher.pending_message_count().await, 2);
+
+        let mut chunks = batcher.flush_all().await;
+        chunks.sort_by(|a, b| a.message_id.cmp(&b.message_id));
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].content, "alpha-one");
+        assert_eq!(chunks[0].coalesced_deltas, 2);
+        assert_eq!(chunks[1].content, "beta");
+        assert_eq!(batcher.pending_message_count().await, 0);
     }
 }

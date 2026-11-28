@@ -58,6 +58,8 @@ pub struct OutboxEffect {
     pub attempts: u32,
     pub run_after: DateTime<Utc>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
