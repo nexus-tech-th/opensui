@@ -10,6 +10,8 @@ members = [
     "crates/opensui-index",
     "crates/opensui-acp",
     "crates/opensui-missions",
+    "crates/opensui-forge",
+    "crates/opensui-github",
     "crates/opensui-verify",
     "crates/opensui-mcp",
     "crates/opensui-engine",
@@ -65,6 +67,8 @@ opensui-knowledge = { path = "crates/opensui-knowledge" }
 opensui-index = { path = "crates/opensui-index" }
 opensui-acp = { path = "crates/opensui-acp" }
 opensui-missions = { path = "crates/opensui-missions" }
+opensui-forge = { path = "crates/opensui-forge" }
+opensui-github = { path = "crates/opensui-github" }
 opensui-verify = { path = "crates/opensui-verify" }
 opensui-mcp = { path = "crates/opensui-mcp" }
 opensui-engine = { path = "crates/opensui-engine" }
