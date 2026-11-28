@@ -507,3 +507,199 @@ async fn forge_webhook_rejects_missing_delivery_id_and_stale_timestamp() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+
+// ---------- R3 remediation regression tests ----------
+
+/// Desktop adoption proof: unauthenticated loopback HMAC challenge, exact deterministic
+/// HMAC-SHA256 keyed by the daemon token, nonce validation, and no token echo.
+#[tokio::test]
+async fn adoption_proof_is_loopback_hmac_challenge_without_token_echo() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+    let host = [("host", "127.0.0.1:4310".to_string())];
+
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let nonce = "abcdEFGH1234_-zz".repeat(2);
+    let mut mac = HmacSha256::new_from_slice(TOKEN.as_bytes()).unwrap();
+    mac.update(format!("opensui-adoption-v1:{nonce}").as_bytes());
+    let expected = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+
+    // Works without any Authorization header.
+    let (status, text, _) = request(
+        &router,
+        Method::POST,
+        "/api/auth/adoption-proof",
+        &host,
+        Some(json!({ "nonce": nonce })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["service"], "opensui-server");
+    assert_eq!(body["nonce"], nonce);
+    assert_eq!(body["proof"], expected, "proof must be exact HMAC-SHA256");
+    assert!(!text.contains(TOKEN), "daemon token must never be echoed");
+
+    // Bad nonces: too short, too long, illegal characters.
+    for bad in ["short", &"x".repeat(200), "bad nonce!!"] {
+        let (status, _, _) = request(
+            &router,
+            Method::POST,
+            "/api/auth/adoption-proof",
+            &host,
+            Some(json!({ "nonce": bad })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "nonce {bad:?} must be rejected");
+    }
+}
+
+/// P2-3: query-string tokens never authenticate normal /api/* endpoints.
+#[tokio::test]
+async fn query_string_token_is_rejected_on_api_endpoints() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+    let host = [("host", "127.0.0.1:4310".to_string())];
+    let (status, _, _) = request(
+        &router,
+        Method::GET,
+        &format!("/api/agents?token={TOKEN}"),
+        &host,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// P1-9: self-asserted remote_noise enrollment is rejected — a caller-computed transcript
+/// hash plus self-derived SAS can never enroll a device over HTTP.
+#[tokio::test]
+async fn self_asserted_remote_noise_pairing_is_rejected() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+
+    let (status, text, _) = request(
+        &router,
+        Method::POST,
+        "/api/connect/pair",
+        &bearer(),
+        Some(json!({ "device_label": "attacker" })),
+    )
+    .await;
+    if status != StatusCode::OK && status != StatusCode::CREATED {
+        panic!("pairing start failed: {status} {text}");
+    }
+    let started: Value = serde_json::from_str(&text).unwrap();
+    let session_id = started["pairing_session_id"]
+        .as_str()
+        .or_else(|| started["session_id"].as_str())
+        .expect("pairing session id");
+
+    let transcript = "a]self-computed-transcript-hash";
+    let sas = "self-derived-sas-1234";
+    let (status, text, _) = request(
+        &router,
+        Method::POST,
+        "/api/connect/pair/complete",
+        &bearer(),
+        Some(json!({
+            "pairing_session_id": session_id,
+            "remote_noise": {
+                "device": {
+                    "device_label": "attacker-laptop",
+                    "device_static_key": "self-asserted-key",
+                    "proof_signature": "self-signed",
+                    "identity_public_key": "self-asserted"
+                },
+                "transcript_hash": transcript,
+                "handshake_sas": sas,
+                "host_approved_sas": sas
+            }
+        })),
+    )
+    .await;
+    assert!(
+        status == StatusCode::BAD_REQUEST
+            || status == StatusCode::FORBIDDEN
+            || status == StatusCode::INTERNAL_SERVER_ERROR && text.contains("self-asserted"),
+        "self-asserted remote_noise must be rejected, got {status}: {text}"
+    );
+    assert!(
+        !text.contains("noise_verified"),
+        "noise_verified must never result from self-asserted enrollment: {text}"
+    );
+}
+
+/// P1-10/P2-4/P2-7: real GitHub-style webhooks (no timestamp header) succeed,
+/// duplicates replay cleanly, and X-GitHub-Event is preserved as the event type.
+#[tokio::test]
+async fn real_github_webhook_without_timestamp_succeeds_and_replays_cleanly() {
+    let fixture = fixture().await;
+    let router = fixture.router;
+    let secret = "wave4b-webhook-secret";
+    let secret_ref = fixture.engine.store_webhook_signing_secret(secret).unwrap();
+    let trigger_id = fixture
+        .engine
+        .create_forge_webhook_trigger("github-real", secret_ref)
+        .await
+        .unwrap();
+    let body = br#"{"action":"opened","number":7}"#;
+    let sig = opensui_forge::github_signature_hex(secret.as_bytes(), body).unwrap();
+
+    let send = |delivery: &str| {
+        let router = router.clone();
+        let trigger_id = trigger_id.clone();
+        let sig = sig.clone();
+        let delivery = delivery.to_string();
+        async move {
+            let builder = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/forge/webhooks/{trigger_id}"))
+                .header("host", "127.0.0.1:4310")
+                .header("x-github-delivery", delivery)
+                .header("x-hub-signature-256", sig)
+                .header("x-github-event", "pull_request");
+            let response = router
+                .oneshot(builder.body(axum::body::Body::from(body.to_vec())).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = String::from_utf8(
+                to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+            )
+            .unwrap();
+            (status, text)
+        }
+    };
+
+    let (status, text) = send("delivery-real-1").await;
+    assert_eq!(status, StatusCode::OK, "real GitHub webhook without timestamp must succeed: {text}");
+
+    // Duplicate delivery: clean replay, never a 500.
+    let (status, text) = send("delivery-real-1").await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::CONFLICT,
+        "duplicate delivery must replay cleanly, got {status}: {text}"
+    );
+    assert!(
+        text.contains("eplay") || text.contains("duplicate") || text.contains("exists"),
+        "replay outcome expected: {text}"
+    );
+
+    // X-GitHub-Event preserved as the semantic event type.
+    let event_type: Option<String> = sqlx::query_scalar(
+        "SELECT event_type FROM webhook_deliveries WHERE delivery_id = 'delivery-real-1'",
+    )
+    .fetch_optional(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(event_type.as_deref(), Some("pull_request"));
+}

@@ -559,3 +559,177 @@ async fn attention_push_is_sealed_durable_and_cancelled_when_answered_elsewhere(
             .unwrap();
     assert_eq!(status, "cancelled");
 }
+
+
+// ---------- Wave 4B remediation regression tests (R3) ----------
+
+/// P0-1: a secret split across multiple streaming deltas must never reach the websocket
+/// token stream or the persisted assistant message in raw form.
+#[tokio::test]
+async fn streaming_redactor_never_leaks_secret_split_across_deltas() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let canary = "sk-splitsecret-abcdef1234567890";
+    let redaction = RedactionRegistry::new();
+    redaction.register_secret(canary);
+
+    let providers = ProviderRegistry::new();
+    let secret = canary.to_string();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            if let Some(delta) = &req.on_delta {
+                // Split the secret across tiny deltas — no single chunk matches.
+                let pieces: Vec<String> = secret
+                    .chars()
+                    .collect::<Vec<_>>()
+                    .chunks(3)
+                    .map(|c| c.iter().collect())
+                    .collect();
+                delta("prefix ".into());
+                for piece in pieces {
+                    delta(piece);
+                }
+                delta(" suffix".into());
+            }
+            Ok(response(&req, "done"))
+        }),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("daemon").join("worktrees"),
+        redaction,
+        None,
+    );
+    let (_agent, thread) = agent_and_thread(&engine, &repo_path).await;
+    let mut ws = engine.subscribe_ws();
+
+    engine
+        .execute_turn(&thread.id, "go", CreatedBy::User, false)
+        .await
+        .unwrap();
+
+    let mut assembled = String::new();
+    for _ in 0..200 {
+        match tokio::time::timeout(std::time::Duration::from_millis(300), ws.recv()).await {
+            Ok(Ok(WsServerEvent::TokenDelta { delta, .. })) => {
+                assert!(
+                    !delta.contains(canary),
+                    "raw secret fragment sequence leaked in a single TokenDelta: {delta:?}"
+                );
+                assembled.push_str(&delta);
+            }
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        !assembled.contains(canary),
+        "reassembled websocket stream contains the raw secret"
+    );
+
+    let stored: String = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT content FROM thread_messages WHERE thread_id = ? AND role = 'assistant' ORDER BY created_at DESC LIMIT 1), '')",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(
+        !stored.contains(canary),
+        "persisted assistant message contains raw secret"
+    );
+}
+
+/// P1-1: concurrent pops of the same mailbox row resolve atomically — exactly one winner,
+/// and two queued messages dispatch strictly one at a time.
+#[tokio::test]
+async fn pop_next_mailbox_is_atomic_under_concurrency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("daemon").join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (_agent, thread) = agent_and_thread(&engine, &repo_path).await;
+
+    let now = chrono::Utc::now().to_rfc3339();
+    for ix in 0..2 {
+        sqlx::query(
+            "INSERT INTO mailbox_messages (id, thread_id, created_by, payload_text, status, created_at) VALUES (?, ?, 'user', ?, 'PENDING', ?)",
+        )
+        .bind(format!("mb{ix}"))
+        .bind(&thread.id)
+        .bind(format!("payload {ix}"))
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    // Race eight concurrent poppers for the same thread: exactly one wins each row.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let db = db.clone();
+        let tid = thread.id.clone();
+        handles.push(tokio::spawn(async move { db.pop_next_mailbox(&tid).await.unwrap() }));
+    }
+    let mut payloads = Vec::new();
+    for h in handles {
+        if let Some(msg) = h.await.unwrap() {
+            payloads.push(msg.payload_text);
+        }
+    }
+    assert!(
+        !payloads.is_empty() && payloads.len() <= 2,
+        "winners must be bounded by row count, got {payloads:?}"
+    );
+    let unique: std::collections::HashSet<_> = payloads.iter().collect();
+    assert_eq!(
+        unique.len(),
+        payloads.len(),
+        "no row may be popped twice concurrently: {payloads:?}"
+    );
+    assert_eq!(payloads[0], "payload 0", "oldest message dispatches first");
+
+    // Drain any remainder: strict FIFO order is preserved across the whole sequence.
+    let mut drained = payloads.clone();
+    while let Some(msg) = db.pop_next_mailbox(&thread.id).await.unwrap() {
+        drained.push(msg.payload_text);
+    }
+    assert_eq!(drained, vec!["payload 0".to_string(), "payload 1".to_string()]);
+    assert!(db.pop_next_mailbox(&thread.id).await.unwrap().is_none());
+}
+
+/// P1-12: stale RUNNING outbox rows are requeued by the crash-recovery reaper.
+#[tokio::test]
+async fn stale_running_outbox_rows_are_requeued() {
+    let db = Database::connect_in_memory().await.unwrap();
+    let stale = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+    sqlx::query(
+        "INSERT INTO outbox_effects (id, kind, payload_json, status, attempts, run_after, created_at, updated_at) VALUES ('ob1', 'parent-thread-wakeup', '{}', 'RUNNING', 1, ?, ?, ?)",
+    )
+    .bind(&stale).bind(&stale).bind(&stale)
+    .execute(db.pool()).await.unwrap();
+    let requeued = db.requeue_stale_running_outbox(5 * 60 * 1000).await.unwrap();
+    assert_eq!(requeued, 1);
+    let status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id = 'ob1'")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "PENDING");
+}

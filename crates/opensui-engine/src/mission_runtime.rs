@@ -250,9 +250,104 @@ impl OrchestratorEngine {
         }))
     }
 
+    /// Reconcile a terminal delegated-task outcome back into the mission DAG. Every
+    /// terminal path (success, verification failure, spawn/verification error, timeout,
+    /// cancellation) must pass through here exactly once; the helper is idempotent for
+    /// attempts that already reached a terminal state. It transactionally marks the
+    /// mission attempt terminal, transitions the mission item out of DELEGATED, releases
+    /// durable SQLite target-path locks, and broadcasts a MissionUpdated projection.
+    pub(crate) async fn reconcile_mission_for_task(
+        &self,
+        delegated_task_id: &str,
+        outcome: opensui_missions::AttemptStatus,
+        summary: &str,
+    ) -> EngineResult<()> {
+        let row = sqlx::query(
+            "SELECT id, mission_item_id, status FROM mission_attempts WHERE delegated_task_id = ? ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(delegated_task_id)
+        .fetch_optional(self.db().pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        use sqlx::Row;
+        let attempt_id: String = row.get("id");
+        let item_id: String = row.get("mission_item_id");
+        let prior_status: String = row.get("status");
+        if matches!(prior_status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let safe_summary = self.redaction().redact_text(summary);
+        self.mission_repo
+            .finish_mission_attempt(
+                &attempt_id,
+                outcome,
+                Some(json!({"summary": safe_summary})),
+                now,
+            )
+            .await?;
+
+        let item = self.mission_repo.get_mission_item(&item_id).await?;
+        let item_status = match outcome {
+            opensui_missions::AttemptStatus::Completed => MissionItemStatus::Done,
+            opensui_missions::AttemptStatus::Cancelled => MissionItemStatus::Cancelled,
+            _ => {
+                // Retryable failure: return the item to READY with an incremented retry
+                // counter while budget remains; otherwise fail it terminally.
+                let max_retries = item
+                    .input
+                    .get("max_retries")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3);
+                if (item.retry_count as u64) < max_retries {
+                    sqlx::query("UPDATE mission_items SET retry_count = retry_count + 1 WHERE id = ?")
+                        .bind(&item_id)
+                        .execute(self.db().pool())
+                        .await?;
+                    MissionItemStatus::Ready
+                } else {
+                    MissionItemStatus::Failed
+                }
+            }
+        };
+        self.mission_repo
+            .update_mission_item_status(&item_id, item_status, now)
+            .await?;
+        self.mission_repo
+            .release_locks_for_attempt(&attempt_id, now)
+            .await?;
+        self.mission_repo
+            .record_mission_event(
+                &item.mission_id,
+                Some(&item_id),
+                "mission.attempt_terminal",
+                json!({
+                    "attempt_id": attempt_id,
+                    "delegated_task_id": delegated_task_id,
+                    "outcome": outcome.as_str(),
+                    "item_status": item_status.as_str(),
+                }),
+                "system",
+                now,
+            )
+            .await?;
+        if let Ok(mission) = self.mission_repo.get_mission(&item.mission_id).await {
+            self.broadcast_ws(WsServerEvent::MissionUpdated {
+                mission: serde_json::to_value(&mission)?,
+            });
+        }
+        Ok(())
+    }
+
     /// Run one deterministic mission scheduler tick. This method is shared by the
     /// background loop and `POST /api/missions/{id}/tick`, making it directly testable.
     pub async fn mission_tick(self: &Arc<Self>, mission_id: &str) -> EngineResult<Value> {
+        // P1-4: serialize concurrent ticks (background loop + manual POST) per mission so
+        // two ticks can never select and double-dispatch the same ready item.
+        let tick_lock = self.mission_tick_lock(mission_id);
+        let _tick_guard = tick_lock.lock().await;
         let mut mission = self.mission_repo.get_mission(mission_id).await?;
         if mission.status.is_terminal() || mission.status == MissionStatus::Paused {
             return Ok(
@@ -388,20 +483,55 @@ impl OrchestratorEngine {
                 repo_key.as_str()
             };
             let attempt_id = opensui_missions::new_id("atm");
+
+            // P1-4: atomically claim the item BEFORE spawning anything. The guarded
+            // status transition makes concurrent/re-entrant dispatch impossible even if
+            // the per-mission tick mutex is ever bypassed.
+            let claimed = sqlx::query(
+                "UPDATE mission_items SET status = 'DELEGATED', updated_at = ? WHERE id = ? AND status IN ('READY','OUT_OF_SYNC')",
+            )
+            .bind(now.to_rfc3339())
+            .bind(&item.id)
+            .execute(self.db().pool())
+            .await?
+            .rows_affected()
+                == 1;
+            if !claimed {
+                continue;
+            }
+
+            // P1-4: empty target_paths on a mutable item must still serialize against
+            // every other item in the repo — acquire an explicit repo-wide lock instead
+            // of silently bypassing conflict detection.
+            let lock_paths: Vec<String> = if item.target_paths.is_empty() {
+                // `.` is the canonical repo-wide glob in opensui-missions conflict
+                // detection: it overlaps every other path in the repository.
+                vec![".".to_string()]
+            } else {
+                item.target_paths.clone()
+            };
             if let Err(err) = self
                 .mission_repo
                 .acquire_target_path_locks(
                     repo_for_lock,
                     &item.id,
                     Some(&attempt_id),
-                    &item.target_paths,
+                    &lock_paths,
                     LockMode::Exclusive,
                     None,
                     now,
                 )
                 .await
             {
-                dispatch_errors.push(json!({"item_key": item.item_key, "error": err.to_string()}));
+                // Compensation: lock acquisition failed after the atomic claim — restore
+                // the item so a later tick can retry.
+                let _ = self
+                    .mission_repo
+                    .update_mission_item_status(&item.id, MissionItemStatus::Ready, now)
+                    .await;
+                // P2-6: redact lock acquisition errors before they enter logs/events.
+                let safe = self.redaction().redact_text(&err.to_string());
+                dispatch_errors.push(json!({"item_key": item.item_key, "error": safe}));
                 continue;
             }
 
@@ -465,9 +595,16 @@ impl OrchestratorEngine {
                     dispatched.push(json!({"item_key": item.item_key, "attempt_id": attempt_id, "delegated_task_id": task.id}));
                 }
                 Err(err) => {
+                    // P1-4 compensation: the item was atomically claimed and durable locks
+                    // were acquired before the spawn failed — unwind both so no item is
+                    // ever stuck DELEGATED with locks held and no underlying work running.
                     let _ = self
                         .mission_repo
                         .release_locks_for_attempt(&attempt_id, now)
+                        .await;
+                    let _ = self
+                        .mission_repo
+                        .update_mission_item_status(&item.id, MissionItemStatus::Ready, now)
                         .await;
                     dispatch_errors.push(json!({"item_key": item.item_key, "error": self.redaction().redact_text(&err.to_string())}));
                 }
@@ -584,11 +721,16 @@ impl OrchestratorEngine {
             .and_then(Value::as_str)
             .map(|v| self.redaction().redact_text(v));
         self.mission_repo.insert_human_takeover(&takeover).await?;
+        // P1-11: interrupt any in-flight provider turn on this thread immediately. The
+        // cancellation token fires inside `execute_turn`'s select; the post-execution
+        // takeover re-check additionally guarantees zero post-takeover commits even when
+        // the provider future had already finished.
+        let cancelled = self.cancel_active_turn(thread_id);
         self.db()
             .append_event(
                 Some(thread_id),
                 "takeover.started",
-                json!({"takeover_id": takeover.id}),
+                json!({"takeover_id": takeover.id, "in_flight_turn_cancelled": cancelled}),
             )
             .await?;
         Ok(json!({"takeover": takeover, "lease": machine.lease}))

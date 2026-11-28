@@ -54,6 +54,7 @@ pub fn build_router_with_web_dist(
 
     let mut router = Router::new()
         .route("/health", get(health))
+        .route("/api/auth/adoption-proof", post(auth_adoption_proof))
         .route("/api/auth/session", post(create_auth_session))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/status", get(auth_status))
@@ -111,8 +112,12 @@ pub fn build_router_with_web_dist(
         .route("/api/knowledge/directives", get(list_knowledge_directives))
         .route("/api/knowledge/scan", post(scan_knowledge_directives))
         .route("/api/index/context-pack", post(build_context_pack))
+        .route("/api/index/scan", post(scan_repo_index))
         .route("/api/index/wiki", get(list_wiki))
+        .route("/api/wiki/pages", get(list_wiki))
         .route("/api/index/wiki/regenerate", post(regenerate_wiki))
+        .route("/api/index/wiki/refresh", post(regenerate_wiki))
+        .route("/api/wiki/refresh", post(regenerate_wiki))
         .route("/api/index/wiki/{page_id}", get(get_wiki_page))
         .route("/api/forge/prs", get(list_forge_prs).post(track_forge_pr))
         .route("/api/forge/prs/{pr_id}/guide", get(read_pr_guide))
@@ -222,8 +227,9 @@ async fn loopback_security_middleware(
         }
     }
 
-    let auth = authenticate_request(&state, &headers, &query).await;
-    let status_or_logout_public = path == "/api/auth/status";
+    let auth = authenticate_request(&state, &headers, &query, &path).await;
+    let status_or_logout_public =
+        path == "/api/auth/status" || path == "/api/auth/adoption-proof";
     let ics_public_feed = method == Method::GET && path.starts_with("/routines/");
     let forge_hmac_webhook = method == Method::POST && path.starts_with("/api/forge/webhooks/");
     let auth_required = (path.starts_with("/api/") || path == "/ws")
@@ -244,7 +250,7 @@ async fn loopback_security_middleware(
                     .get("x-opensui-csrf")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
-                if !constant_time_eq(csrf.as_bytes(), session.csrf_token.as_bytes()) {
+                if !constant_time_token_eq(csrf, &session.csrf_token) {
                     return json_error(StatusCode::FORBIDDEN, "csrf_required");
                 }
             }
@@ -276,22 +282,26 @@ async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
     query: &str,
+    path: &str,
 ) -> Option<AuthMode> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     let x_token = headers.get("x-opensui-token").and_then(|v| v.to_str().ok());
-    let query_token = query.split('&').find_map(|part| {
-        let (k, v) = part.split_once('=')?;
-        (k == "token").then_some(v)
+    // P2-3: query-string tokens are only ever valid for the websocket upgrade path.
+    // Normal /api/* HTTP endpoints must use Authorization or X-OpenSUI-Token headers so
+    // bearer material never leaks into URLs, browser history, or access logs.
+    let query_token = (path == "/ws").then(|| {
+        query.split('&').find_map(|part| {
+            let (k, v) = part.split_once('=')?;
+            (k == "token").then_some(v)
+        })
     });
-    if [bearer, x_token, query_token]
+    if [bearer, x_token, query_token.flatten()]
         .into_iter()
         .flatten()
-        .any(|candidate| {
-            constant_time_eq(candidate.as_bytes(), state.engine.daemon_token().as_bytes())
-        })
+        .any(|candidate| constant_time_token_eq(candidate, state.engine.daemon_token()))
     {
         return Some(AuthMode::Bearer);
     }
@@ -364,7 +374,7 @@ fn tauri_preflight_response(origin: &str) -> Response {
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        header::HeaderValue::from_static("authorization, content-type, x-opensui-token"),
+        header::HeaderValue::from_static("authorization, content-type, x-opensui-token, x-opensui-csrf"),
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_MAX_AGE,
@@ -387,11 +397,16 @@ fn valid_loopback_origin(origin: &str) -> bool {
     valid_loopback_host(Some(hostport))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// Constant-time token comparison without any length-dependent early return: both inputs
+/// are hashed to fixed-size digests first, so neither length nor content timing leaks.
+fn constant_time_token_eq(a: &str, b: &str) -> bool {
+    let ha = blake3::hash(a.as_bytes());
+    let hb = blake3::hash(b.as_bytes());
+    ha.as_bytes()
+        .iter()
+        .zip(hb.as_bytes().iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 fn web_dist_dir() -> Option<PathBuf> {
@@ -882,6 +897,52 @@ async fn resolve_attention(
 
 type ApiResult<T> = Result<T, (StatusCode, String)>;
 
+/// Unauthenticated loopback HMAC proof used by the Desktop app to verify that the daemon
+/// it adopted really is the OpenSUI control plane holding the configured daemon token.
+/// The endpoint never echoes the token; it only returns a keyed HMAC over the caller's
+/// nonce. Exempt from bearer/session auth but still inside the loopback Host/Origin boundary.
+async fn auth_adoption_proof(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let Ok(Json(body)) = body else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_nonce");
+    };
+    let nonce = body.get("nonce").and_then(Value::as_str).unwrap_or("");
+    let valid_nonce = (16..=128).contains(&nonce.len())
+        && nonce.is_ascii()
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid_nonce {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_nonce");
+    }
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = match HmacSha256::new_from_slice(state.engine.daemon_token().as_bytes()) {
+        Ok(mac) => mac,
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "hmac_failure"),
+    };
+    mac.update(format!("opensui-adoption-v1:{nonce}").as_bytes());
+    let proof = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "service": "opensui-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "nonce": nonce,
+            "proof": proof,
+        })),
+    )
+        .into_response()
+}
+
 async fn create_auth_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -891,7 +952,13 @@ async fn create_auth_session(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     let x_token = headers.get("x-opensui-token").and_then(|v| v.to_str().ok());
-    if bearer != Some(state.engine.daemon_token()) && x_token != Some(state.engine.daemon_token()) {
+    let bearer_ok = bearer
+        .map(|candidate| constant_time_token_eq(candidate, state.engine.daemon_token()))
+        .unwrap_or(false);
+    let x_token_ok = x_token
+        .map(|candidate| constant_time_token_eq(candidate, state.engine.daemon_token()))
+        .unwrap_or(false);
+    if !bearer_ok && !x_token_ok {
         return Err((
             StatusCode::UNAUTHORIZED,
             "browser sessions can only be minted with the direct daemon bearer token".into(),
@@ -941,7 +1008,7 @@ async fn auth_status(
         .get("token")
         .map(|t| format!("token={t}"))
         .unwrap_or_default();
-    let mode = match authenticate_request(&state, &headers, &query_string).await {
+    let mode = match authenticate_request(&state, &headers, &query_string, "/api/auth/status").await {
         Some(AuthMode::Bearer) => "bearer",
         Some(AuthMode::Session(_)) => "session",
         None => "none",
@@ -1060,6 +1127,22 @@ async fn list_wiki(
         .await
         .map(Json)
         .map_err(|e| api_err(&state, e))
+}
+
+async fn scan_repo_index(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let repo_path = body
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .ok_or((StatusCode::BAD_REQUEST, "repo_path is required".to_string()))?;
+    let value = state
+        .engine
+        .scan_repo_index(repo_path)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(value))
 }
 
 async fn regenerate_wiki(
@@ -1413,6 +1496,8 @@ async fn ingest_forge_webhook(
     };
     let signature = header_str(&["x-hub-signature-256", "x-hub-signature"]);
     let timestamp = header_str(&["x-github-timestamp", "x-timestamp"]);
+    // P2-7: X-GitHub-Event carries the semantic event type for real GitHub webhooks.
+    let github_event = header_str(&["x-github-event"]);
     state
         .engine
         .ingest_forge_webhook(
@@ -1421,6 +1506,7 @@ async fn ingest_forge_webhook(
             signature.as_deref(),
             timestamp.as_deref(),
             &body,
+            github_event.as_deref(),
         )
         .await
         .map(Json)

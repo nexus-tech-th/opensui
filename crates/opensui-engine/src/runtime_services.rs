@@ -238,6 +238,26 @@ impl OrchestratorEngine {
         Ok(payload)
     }
 
+    /// Trigger a deterministic zero-LLM repository index scan and return the structured
+    /// index summary. Used by the CLI-compatible `POST /api/index/scan` route.
+    pub async fn scan_repo_index(&self, repo_path: &str) -> EngineResult<Value> {
+        let root = canonical_existing_dir(repo_path)?;
+        let indexer = RepoIndexer::new();
+        let indexed = indexer
+            .ensure_repository_index_redacted(&self.index_repo, &root, None, self.redaction())
+            .await?;
+        Ok(json!({
+            "repo_index_id": indexed.report.repo_index_id,
+            "head_sha": indexed.report.head_sha,
+            "file_count": indexed.report.file_count,
+            "symbol_count": indexed.report.symbol_count,
+            "edge_count": indexed.report.edge_count,
+            "chunk_count": indexed.report.chunk_count,
+            "recipe_count": indexed.report.recipe_count,
+            "cache_hit": indexed.report.cache_hit,
+        }))
+    }
+
     pub async fn regenerate_wiki(&self, repo_path: &str) -> EngineResult<Value> {
         let root = canonical_existing_dir(repo_path)?;
         let indexer = RepoIndexer::new();

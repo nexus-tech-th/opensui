@@ -1990,8 +1990,10 @@ name = "opensui-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "chrono",
  "futures-util",
+ "hmac",
  "opensui-acp",
  "opensui-connect",
  "opensui-db",
@@ -2003,6 +2005,7 @@ dependencies = [
  "opensui-vault",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",

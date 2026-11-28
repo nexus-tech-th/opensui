@@ -81,22 +81,12 @@ impl<'a> ForgeRepository<'a> {
         &self,
         input: &DeliveryRecordInput,
     ) -> ForgeResult<DeliveryInsertOutcome> {
-        let mut tx = self.db.pool().begin().await?;
-        let existing = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM webhook_deliveries WHERE trigger_id = ? AND delivery_id = ?",
-        )
-        .bind(&input.trigger_id)
-        .bind(&input.delivery_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(id) = existing {
-            tx.commit().await?;
-            return Ok(DeliveryInsertOutcome::Replay { existing_id: id });
-        }
-
+        // P2-4: replay dedupe is atomic — a single INSERT ... ON CONFLICT DO NOTHING.
+        // Concurrent duplicate deliveries can never both insert nor error as a 500; the
+        // loser of the race observes rows_affected == 0 and resolves to a clean Replay.
         let id = new_forge_id("whd");
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
+        let insert_result = sqlx::query(
             r#"
             INSERT INTO webhook_deliveries (
                 id, trigger_id, delivery_id, semantic_event_key, event_type, provider,
@@ -105,6 +95,7 @@ impl<'a> ForgeRepository<'a> {
                 received_at, outcome, skip_reason, coalesce_key, run_thread_id, error,
                 created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trigger_id, delivery_id) DO NOTHING
             "#,
         )
         .bind(&id)
@@ -130,10 +121,20 @@ impl<'a> ForgeRepository<'a> {
         .bind(&input.error)
         .bind(&now)
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(self.db.pool())
         .await?;
-        tx.commit().await?;
-        Ok(DeliveryInsertOutcome::Inserted { id })
+    if insert_result.rows_affected() == 0 {
+        let existing = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM webhook_deliveries WHERE trigger_id = ? AND delivery_id = ?",
+        )
+        .bind(&input.trigger_id)
+        .bind(&input.delivery_id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .unwrap_or_else(|| "unknown".to_string());
+        return Ok(DeliveryInsertOutcome::Replay { existing_id: existing });
+    }
+    Ok(DeliveryInsertOutcome::Inserted { id })
     }
 
     /// Merge a new event into the newest waiting delivery for a busy object.
@@ -780,9 +781,29 @@ impl<'a> ForgeRepository<'a> {
         guide: &ReviewGuide,
         coverage_complete: bool,
     ) -> ForgeResult<String> {
+        self.insert_review_guide_with_status(pull_request_id, guide, coverage_complete, true)
+            .await
+    }
+
+    /// P1-14: `ready` requires BOTH real parsed diff evidence and complete exact-once
+    /// coverage. Guides without diff evidence or with incomplete coverage are stored as
+    /// `degraded` so reviewers never mistake them for evidence-grounded walkthroughs.
+    pub async fn insert_review_guide_with_status(
+        &self,
+        pull_request_id: &str,
+        guide: &ReviewGuide,
+        coverage_complete: bool,
+        has_diff_evidence: bool,
+    ) -> ForgeResult<String> {
         let id = new_forge_id("prg");
         let now = Utc::now().to_rfc3339();
-        let status = if guide.stale { "stale" } else { "ready" };
+        let status = if guide.stale {
+            "stale"
+        } else if coverage_complete && has_diff_evidence {
+            "ready"
+        } else {
+            "degraded"
+        };
         sqlx::query(
             r#"
             INSERT INTO pr_review_guides (
@@ -844,7 +865,7 @@ impl<'a> ForgeRepository<'a> {
             r#"
             UPDATE pr_review_guides
             SET status = 'stale', updated_at = ?
-            WHERE pull_request_id = ? AND head_sha != ? AND status = 'ready'
+            WHERE pull_request_id = ? AND head_sha != ? AND status IN ('ready','degraded')
             "#,
         )
         .bind(Utc::now().to_rfc3339())

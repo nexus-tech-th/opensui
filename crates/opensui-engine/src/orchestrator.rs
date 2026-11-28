@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,6 +40,16 @@ use crate::verifier::ClosedLoopVerifier;
 /// - 6-layer session continuity (durable threads, Portable Handoff, compaction, hidden checkpoints)
 /// - Closed-loop verification + self-healing retry loop
 /// - Strict permission ceilings, target-path locks, redaction & hash-chained audit logs
+///
+/// Per-thread active-turn lease and cancellation state. The async `lease` mutex serializes
+/// every turn execution on a thread (mailbox dispatch, user turns, subagent wakeups), while
+/// `cancel` lives outside the lease so a human takeover can interrupt an in-flight provider
+/// turn without waiting for the lease itself.
+pub(crate) struct TurnSlot {
+    pub lease: Arc<tokio::sync::Mutex<()>>,
+    pub cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+}
+
 pub struct OrchestratorEngine {
     db: Database,
     providers: ProviderRegistry,
@@ -64,6 +75,37 @@ pub struct OrchestratorEngine {
     pub(crate) environment_id: String,
     pub(crate) cognition_root: PathBuf,
     daemon_token: String,
+    pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
+    pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// RAII cleanup for a turn's cancellation registration: once the turn ends (for any
+/// reason, including cancellation or provider error) the slot no longer accepts cancel
+/// signals for the finished turn.
+struct TurnCancelRegistration {
+    slot: Arc<TurnSlot>,
+}
+
+impl Drop for TurnCancelRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.cancel.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Wait until a turn cancellation watch fires. If the sender is dropped without a cancel
+/// signal (turn finished normally), park forever so `tokio::select!` resolves the other branch.
+async fn wait_turn_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
 }
 
 impl OrchestratorEngine {
@@ -178,6 +220,8 @@ impl OrchestratorEngine {
             mcp_sessions: McpSessionRegistry::new(),
             ws_tx,
             mcp_endpoint_url,
+            turn_slots: std::sync::Mutex::new(HashMap::new()),
+            mission_tick_locks: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -226,6 +270,49 @@ impl OrchestratorEngine {
 
     pub fn subscribe_ws(&self) -> broadcast::Receiver<WsServerEvent> {
         self.ws_tx.subscribe()
+    }
+
+    /// Get-or-create the per-thread turn slot used for turn serialization and cancellation.
+    pub(crate) fn turn_slot(&self, thread_id: &str) -> Arc<TurnSlot> {
+        let mut map = self.turn_slots.lock().expect("turn slots lock");
+        map.entry(thread_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(TurnSlot {
+                    lease: Arc::new(tokio::sync::Mutex::new(())),
+                    cancel: std::sync::Mutex::new(None),
+                })
+            })
+            .clone()
+    }
+
+    /// Fire the cancellation signal for any in-flight provider turn on this thread.
+    /// Returns true when a running turn was actually signalled.
+    pub(crate) fn cancel_active_turn(&self, thread_id: &str) -> bool {
+        let slot = {
+            let map = self.turn_slots.lock().expect("turn slots lock");
+            map.get(thread_id).cloned()
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let sender = slot
+            .cancel
+            .lock()
+            .expect("turn cancel lock")
+            .clone();
+        if let Some(tx) = sender {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.mission_tick_locks.lock().expect("mission tick locks");
+        map.entry(mission_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn emit_ws(&self, ev: WsServerEvent) {
@@ -315,9 +402,14 @@ impl OrchestratorEngine {
 
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            // P1-12 crash recovery: rows left RUNNING by a previous crashed process are
+            // immediately requeued at startup, then the visibility timeout reaper runs on
+            // every loop pass for workers stuck mid-execution.
+            let _ = engine.db.requeue_stale_running_outbox(0).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
             loop {
                 interval.tick().await;
+                let _ = engine.db.requeue_stale_running_outbox(5 * 60 * 1_000).await;
                 let effects = match engine.db.claim_due_outbox(16).await {
                     Ok(v) => v,
                     Err(err) => {
@@ -399,17 +491,29 @@ impl OrchestratorEngine {
                 interval.tick().await;
                 if let Ok(threads) = engine.db.list_threads(None).await {
                     for thread in threads {
+                        // P1-1: never pop or spawn a second turn while one is in flight for
+                        // this thread. `try_lock_owned` failing means either a turn is
+                        // actively running or another dispatcher pass already claimed the
+                        // lease; queued messages stay PENDING until the turn completes.
+                        let slot = engine.turn_slot(&thread.id);
+                        let Ok(guard) = slot.lease.clone().try_lock_owned() else {
+                            continue;
+                        };
                         match engine.db.pop_next_mailbox(&thread.id).await {
                             Ok(Some(msg)) => {
                                 let engine = Arc::clone(&engine);
+                                let slot = Arc::clone(&slot);
+                                let thread_id = thread.id.clone();
                                 tokio::spawn(async move {
                                     let created = msg.created_by;
                                     let _ = engine
-                                        .execute_turn(
-                                            &thread.id,
+                                        .execute_turn_with_lease(
+                                            &thread_id,
                                             &msg.payload_text,
                                             created,
                                             msg.fresh_context,
+                                            slot,
+                                            guard,
                                         )
                                         .await;
                                 });
@@ -795,6 +899,10 @@ impl OrchestratorEngine {
 
     /// Execute a user or system turn on a durable thread with automatic pre-send compaction,
     /// resume-first + Portable Handoff fallback, backup-chain failover, and hidden Git checkpointing.
+    ///
+    /// Every turn on a thread is serialized through the thread's turn lease: concurrent
+    /// turns never interleave writes, streaming, or checkpoints. Callers that already hold
+    /// the lease (the mailbox dispatcher) use `execute_turn_with_lease`.
     pub async fn execute_turn(
         self: &Arc<Self>,
         thread_id: &str,
@@ -802,13 +910,37 @@ impl OrchestratorEngine {
         created_by: CreatedBy,
         fresh_context: bool,
     ) -> EngineResult<ThreadMessage> {
+        let slot = self.turn_slot(thread_id);
+        let guard = slot.lease.clone().lock_owned().await;
+        self.execute_turn_with_lease(thread_id, prompt, created_by, fresh_context, slot, guard)
+            .await
+    }
+
+    /// Lease-holding variant of `execute_turn`. The caller proves exclusive turn ownership
+    /// by passing the owned lease guard; the guard is held for the whole turn duration.
+    pub(crate) async fn execute_turn_with_lease(
+        self: &Arc<Self>,
+        thread_id: &str,
+        prompt: &str,
+        created_by: CreatedBy,
+        fresh_context: bool,
+        slot: Arc<TurnSlot>,
+        _lease_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> EngineResult<ThreadMessage> {
+        // Register cancellation capability for the duration of this turn. A human takeover
+        // can fire the watch sender at any moment; the RAII registration clears it on exit.
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        *slot.cancel.lock().expect("turn cancel lock") = Some(cancel_tx);
+        let _cancel_registration = TurnCancelRegistration {
+            slot: Arc::clone(&slot),
+        };
         let mut thread = self.db.get_thread(thread_id).await?;
         let agent = self.db.get_agent(&thread.agent_id).await?;
 
         // Human takeover is a hard Rust-enforced write lock. While the lease is in
         // HUMAN_CONTROL neither user-triggered nor system-triggered agent turns may write.
         let active_takeover: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM human_takeovers WHERE thread_id = ? AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_PENDING') LIMIT 1",
+            "SELECT id FROM human_takeovers WHERE thread_id = ? AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION') LIMIT 1",
         )
         .bind(thread_id)
         .fetch_optional(self.db.pool())
@@ -822,30 +954,61 @@ impl OrchestratorEngine {
         let redacted_prompt = self.vault.redaction().redact_text(prompt);
 
         // Autonomous/background work must preserve at least the configured 20% human
-        // interactive reserve. If every enabled account for this provider is already inside
-        // that reserve, do not execute the turn: enqueue an idempotent crash-safe retry for
-        // the reset-aware recovery worker instead.
-        if !matches!(created_by, CreatedBy::User) {
+        // interactive reserve. The reserve is evaluated against the CONCRETE execution
+        // account the turn is bound to — never against "any account with headroom", which
+        // would let a turn silently drain an already-exhausted account just because a
+        // sibling account is fresh. Binding resolution: (1) sticky continuity binding from
+        // this thread's own attributed usage-ledger history, (2) router selection of the
+        // enabled account with the most remaining headroom.
+        let mut bound_account_id: Option<String> = None;
+        {
             let accounts = self
                 .quota_repo
                 .list_provider_accounts(Some(&thread.provider), true)
                 .await?;
-            let mut snapshots = Vec::new();
+            let mut pairs = Vec::new();
             for account in &accounts {
                 if let Some(stored) = self.quota_repo.latest_snapshot(&account.id).await? {
-                    snapshots.push(stored.snapshot);
+                    pairs.push((account.clone(), stored.snapshot));
                 }
             }
-            if !snapshots.is_empty() {
-                let mut has_headroom = false;
-                for snap in &snapshots {
-                    if snap
+            if !pairs.is_empty() {
+                let sticky: Option<String> = sqlx::query_scalar(
+                    "SELECT provider_account_id FROM usage_ledger WHERE thread_id = ? AND provider = ? AND provider_account_id IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
+                )
+                .bind(&thread.id)
+                .bind(&thread.provider)
+                .fetch_optional(self.db.pool())
+                .await?
+                .flatten();
+                let chosen = if let Some(bound) = sticky {
+                    pairs.iter().find(|(a, _)| a.id == bound).or_else(|| {
+                        pairs.iter().max_by(|(_, sa), (_, sb)| {
+                            let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                            let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                            ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    })
+                } else {
+                    pairs.iter().max_by(|(_, sa), (_, sb)| {
+                        let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                        let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                };
+                let mut has_headroom = true;
+                if let Some((account, snap)) = chosen {
+                    bound_account_id = Some(account.id.clone());
+                    has_headroom = snap
                         .worst_window()
                         .map(|w| w.used_percent <= 80.0)
-                        .unwrap_or(true)
-                    {
-                        has_headroom = true;
-                    }
+                        .unwrap_or(true);
+                }
+                // Interactive user turns are the very workload the reserve protects: they are
+                // NEVER deferred. Autonomous/background turns fail closed when their concrete
+                // bound account lacks fresh headroom.
+                if !has_headroom && matches!(created_by, CreatedBy::User) {
+                    has_headroom = true;
                 }
                 if !has_headroom {
                     // Ask the real SmartModelRouter for a reserve-aware backup before deferring.
@@ -1101,19 +1264,50 @@ impl OrchestratorEngine {
             }
             chunks
         });
+        // P0-1: stream redaction is boundary-aware. A registered or built-in secret split
+        // across token deltas can never leak because `StreamingRedactor` holds back any
+        // suffix that could still complete into a secret, emitting only provably safe text.
+        let stream_redactor = Arc::new(std::sync::Mutex::new(
+            opensui_vault::StreamingRedactor::new(self.redaction().clone()),
+        ));
         let ws_tx = self.ws_tx.clone();
         let ws_thread = thread.id.clone();
         let ws_message = stream_message_id.clone();
-        let delta_redaction = self.redaction().clone();
+        let flush_tx = delta_tx.clone();
+        let redactor_for_closure = Arc::clone(&stream_redactor);
         let on_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |delta| {
-            let safe_delta = delta_redaction.redact_text(&delta);
+            let emitted = redactor_for_closure
+                .lock()
+                .expect("stream redactor lock")
+                .push(&delta);
+            if emitted.is_empty() {
+                return;
+            }
             let _ = ws_tx.send(WsServerEvent::TokenDelta {
                 thread_id: ws_thread.clone(),
                 message_id: ws_message.clone(),
-                delta: safe_delta.clone(),
+                delta: emitted.clone(),
             });
-            let _ = delta_tx.send(safe_delta);
+            let _ = delta_tx.send(emitted);
         });
+        let flush_ws_tx = self.ws_tx.clone();
+        let flush_thread = thread.id.clone();
+        let flush_message = stream_message_id.clone();
+        let flush_redactor = Arc::clone(&stream_redactor);
+        let flush_streaming = move || {
+            let remaining = flush_redactor
+                .lock()
+                .expect("stream redactor lock")
+                .finish();
+            if !remaining.is_empty() {
+                let _ = flush_ws_tx.send(WsServerEvent::TokenDelta {
+                    thread_id: flush_thread.clone(),
+                    message_id: flush_message.clone(),
+                    delta: remaining.clone(),
+                });
+                let _ = flush_tx.send(remaining);
+            }
+        };
 
         let req = ProviderTurnRequest {
             thread_id: thread.id.clone(),
@@ -1134,14 +1328,72 @@ impl OrchestratorEngine {
             on_delta: Some(on_delta),
         };
 
-        let result = self
+        let execution = self
             .providers
             .execute_with_failover(req, &agent.backup_models, || {
                 handoff_svc
                     .build_handoff(&thread_title, profile, &messages, &work_steps)
                     .rendered_context
-            })
-            .await;
+            });
+        tokio::pin!(execution);
+        // P1-11: a human takeover cancels the in-flight provider turn. Dropping the
+        // execution future aborts the adapter's awaited work; regardless of adapter
+        // cleanup, the takeover re-check below guarantees no post-takeover commits.
+        let cancelled = tokio::select! {
+            res = &mut execution => {
+                Some(res)
+            }
+            _ = wait_turn_cancelled(&mut cancel_rx) => {
+                None
+            }
+        };
+        // P0-1: flush any redaction holdback before the batcher collector closes, on BOTH
+        // the success and error/cancellation paths.
+        flush_streaming();
+        drop(flush_streaming);
+
+        if cancelled.is_none() {
+            self.mcp_sessions.revoke(&mcp_token);
+            self.db
+                .update_thread_state(&thread.id, WorkState::Idle)
+                .await?;
+            let _ = self
+                .db
+                .append_event(
+                    Some(&thread.id),
+                    "turn.cancelled",
+                    json!({"reason": "human_takeover", "thread_id": thread.id}),
+                )
+                .await;
+            return Err(EngineError::PermissionDenied(
+                "turn cancelled: human takeover interrupted provider execution".into(),
+            ));
+        }
+        let result = cancelled.expect("cancelled checked above");
+
+        // P1-11: even when the provider future completed, a takeover that landed during
+        // execution must prevent ANY post-takeover writes: no assistant message, no
+        // checkpoint, no usage ledger, no outbox effects.
+        let post_takeover: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM human_takeovers WHERE thread_id = ? AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION') LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some(takeover_id) = post_takeover {
+            self.mcp_sessions.revoke(&mcp_token);
+            let _ = self
+                .db
+                .append_event(
+                    Some(&thread.id),
+                    "turn.preempted",
+                    json!({"takeover_id": takeover_id}),
+                )
+                .await;
+            return Err(EngineError::PermissionDenied(format!(
+                "turn preempted by human takeover {takeover_id}; discarding uncommitted output"
+            )));
+        }
 
         self.mcp_sessions.revoke(&mcp_token);
         let streamed_chunks = stream_collector.await.unwrap_or(0);
@@ -1227,6 +1479,12 @@ impl OrchestratorEngine {
                 } else {
                     UsageScope::MainAgent
                 };
+                // Attribute the concrete execution account when it matches the provider
+                // that actually served the turn (failover to another provider invalidates
+                // the original binding).
+                if used_provider == thread.provider {
+                    usage_entry.provider_account_id = bound_account_id.clone();
+                }
                 usage_entry.dedupe_key =
                     Some(format!("engine-turn:{}:{}", thread.id, assistant_msg.seq));
                 usage_entry.metadata = self.vault.redaction().redact_json(&json!({
@@ -1642,7 +1900,98 @@ impl OrchestratorEngine {
 
     /// Runs a full-session child task with Closed-Loop Verification & Self-Healing Retries,
     /// then finalizes and automatically wakes the parent orchestrator (Zero-Polling!).
+    ///
+    /// P1-3: this wrapper is the guaranteed terminal failure boundary. ANY error escaping
+    /// the inner closed loop — verifier unavailability, schema validation, evidence
+    /// persistence, exact-tier failures — is routed to a terminal finalizer that never
+    /// leaves the task stuck in Working with locks held.
     pub async fn run_delegated_child_closed_loop(
+        self: &Arc<Self>,
+        task_id: &str,
+        repo_key: &str,
+    ) -> EngineResult<()> {
+        match self.run_closed_loop_inner(task_id, repo_key).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let safe = self.redaction().redact_text(&err.to_string());
+                tracing::error!(task_id = %task_id, error = %safe, "delegated child closed loop error; routing to terminal failure");
+                self.fail_delegated_task_terminally(task_id, repo_key, &safe)
+                    .await
+            }
+        }
+    }
+
+    /// Guaranteed terminal failure finalizer: marks the delegated task Failed, reconciles
+    /// the mission attempt/item, releases ALL in-memory and durable SQLite path locks,
+    /// persists redacted failure evidence, raises a Needs You attention item, and wakes
+    /// the parent. It never propagates secondary errors — a failure of the failure path
+    /// must still leave the task terminal.
+    async fn fail_delegated_task_terminally(
+        self: &Arc<Self>,
+        task_id: &str,
+        repo_key: &str,
+        safe_error: &str,
+    ) -> EngineResult<()> {
+        self.path_locks.release(repo_key, task_id);
+        let task = self.db.get_delegated_task(task_id).await?;
+        if matches!(
+            task.work_state,
+            WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
+        ) {
+            self.reconcile_mission_for_task(
+                task_id,
+                opensui_missions::AttemptStatus::Failed,
+                safe_error,
+            )
+            .await?;
+            return Ok(());
+        }
+        let summary = format!("Delegated task failed terminally: {safe_error}");
+        let failed = self
+            .db
+            .update_delegated_task_result(task_id, WorkState::Failed, Some(&summary), None, None)
+            .await?;
+        self.db
+            .update_thread_state(&failed.child_thread_id, WorkState::Failed)
+            .await?;
+        let _ = self
+            .db
+            .append_event(
+                Some(&failed.child_thread_id),
+                "delegated.terminal_failure",
+                json!({"task_id": task_id, "error": safe_error}),
+            )
+            .await;
+        if let Ok(child_thread) = self.db.get_thread(&failed.child_thread_id).await {
+            if let Ok(att) = self
+                .db
+                .create_attention_item(
+                    &child_thread.agent_id,
+                    Some(&failed.child_thread_id),
+                    Some(task_id),
+                    AttentionKind::BuildBlocker,
+                    &format!("Delegated task failed: {}", failed.title),
+                    &summary,
+                    &["Inspect failure".into(), "Retry task".into(), "Cancel".into()],
+                )
+                .await
+            {
+                self.emit_ws(WsServerEvent::AttentionRaised { item: att.clone() });
+                self.queue_attention_notifications(&att).await;
+            }
+        }
+        self.reconcile_mission_for_task(
+            task_id,
+            opensui_missions::AttemptStatus::Failed,
+            &summary,
+        )
+        .await?;
+        self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
+        self.maybe_wake_parent(&task.parent_thread_id).await?;
+        Ok(())
+    }
+
+    async fn run_closed_loop_inner(
         self: &Arc<Self>,
         task_id: &str,
         repo_key: &str,
@@ -1666,6 +2015,12 @@ impl OrchestratorEngine {
             task = self.db.get_delegated_task(task_id).await?;
             if task.work_state == WorkState::Cancelled {
                 self.path_locks.release(repo_key, task_id);
+                self.reconcile_mission_for_task(
+                    task_id,
+                    opensui_missions::AttemptStatus::Cancelled,
+                    "task cancelled",
+                )
+                .await?;
                 return Ok(());
             }
 
@@ -1687,6 +2042,12 @@ impl OrchestratorEngine {
                             Some(attempt),
                         )
                         .await?;
+                    self.reconcile_mission_for_task(
+                        task_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        &err_summary,
+                    )
+                    .await?;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.maybe_wake_parent(&task.parent_thread_id).await?;
                     return Ok(());
@@ -1865,6 +2226,12 @@ Reasons: {}",
                         .await?;
                     self.emit_ws(WsServerEvent::AttentionRaised { item: att.clone() });
                     self.queue_attention_notifications(&att).await;
+                    self.reconcile_mission_for_task(
+                        task_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        &summary,
+                    )
+                    .await?;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
                         .await?;
@@ -1950,6 +2317,12 @@ Reasons: {}",
         self.emit_ws(WsServerEvent::DelegationUpdated {
             task: updated.clone(),
         });
+        self.reconcile_mission_for_task(
+            task_id,
+            opensui_missions::AttemptStatus::Completed,
+            summary,
+        )
+        .await?;
 
         self.maybe_wake_parent(&updated.parent_thread_id).await?;
         Ok(())
@@ -2106,6 +2479,13 @@ Reasons: {}",
             self.db
                 .update_thread_state(&task.child_thread_id, WorkState::Cancelled)
                 .await?;
+            let _ = self
+                .reconcile_mission_for_task(
+                    &task.id,
+                    opensui_missions::AttemptStatus::Cancelled,
+                    &msg,
+                )
+                .await;
             self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
             cancelled_ids.push(task.id);
             Ok(cancelled_ids)
@@ -2472,14 +2852,47 @@ impl ControlPlaneBackend for OrchestratorEngine {
 
     async fn mission_status(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        if let Some(mission_id) = args.get("mission_id").and_then(|v| v.as_str()) {
+            self.mcp_authorize_mission(caller, mission_id).await?;
+            let value = self
+                .mcp_mission_status(args)
+                .await
+                .map_err(|e| McpError::Internal(e.to_string()))?;
+            return Ok(self.redaction().redact_json(&value));
+        }
+        // Strict listing: only missions owned by the caller's agent/subtree are visible.
         let value = self
             .mcp_mission_status(args)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
-        Ok(self.redaction().redact_json(&value))
+        let mut filtered = self.redaction().redact_json(&value);
+        if let Some(missions) = filtered
+            .get_mut("missions")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let mut keep = Vec::new();
+            for entry in missions.iter() {
+                let id = entry
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let visible = match id {
+                    Some(id) => self.mcp_authorize_mission(caller, &id).await.is_ok(),
+                    None => false,
+                };
+                keep.push(visible);
+            }
+            let mut idx = 0usize;
+            missions.retain(|_| {
+                let visible = keep[idx];
+                idx += 1;
+                visible
+            });
+        }
+        Ok(filtered)
     }
 
     async fn context_pack_get(
@@ -2523,21 +2936,61 @@ impl ControlPlaneBackend for OrchestratorEngine {
 
     async fn forge_pr_status(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        if let Some(pr_id) = args.get("pr_id").and_then(|v| v.as_str()) {
+            if !self.caller_can_access_pr(caller, pr_id).await? {
+                return Err(McpError::PermissionDenied(
+                    "pull request is outside caller thread lineage".into(),
+                ));
+            }
+            let value = self
+                .mcp_forge_pr_status(args)
+                .await
+                .map_err(|e| McpError::Internal(e.to_string()))?;
+            return Ok(self.redaction().redact_json(&value));
+        }
+        // Listing: filter strictly to PRs linked into the caller's authorized scope.
         let value = self
             .mcp_forge_pr_status(args)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
-        Ok(self.redaction().redact_json(&value))
+        let mut redacted = self.redaction().redact_json(&value);
+        if let Some(arr) = redacted.as_array_mut() {
+            let mut flags = Vec::new();
+            for entry in arr.iter() {
+                let pr_id = entry.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                let visible = match pr_id {
+                    Some(id) => self.caller_can_access_pr(caller, &id).await.unwrap_or(false),
+                    None => false,
+                };
+                flags.push(visible);
+            }
+            let mut idx = 0usize;
+            arr.retain(|_| {
+                let visible = flags[idx];
+                idx += 1;
+                visible
+            });
+        }
+        Ok(redacted)
     }
 
     async fn forge_read_pr_guide(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        let pr_id = args
+            .get("pr_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("pr_id is required".into()))?;
+        if !self.caller_can_access_pr(caller, pr_id).await? {
+            return Err(McpError::PermissionDenied(
+                "pull request guide is outside caller thread lineage".into(),
+            ));
+        }
         let value = self
             .mcp_forge_read_pr_guide(args)
             .await
@@ -2824,14 +3277,119 @@ impl OrchestratorEngine {
             .get_mission(mission_id)
             .await
             .map_err(|_| McpError::PermissionDenied("mission is outside caller scope".into()))?;
-        if let Some(thread_id) = mission.orchestrator_thread_id.as_deref() {
-            self.authorize_thread_access(caller, thread_id).await?;
-        } else if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+        // P1-6 strict object lineage: callers may only read a mission when their thread IS
+        // the mission orchestrator thread or a descendant delegated thread of it. When the
+        // mission has no orchestrator thread yet, ownership falls back to the owning agent.
+        // Orchestrator-profile callers within the owning agent act as that agent's control
+        // plane; workers/routines never gain cross-mission visibility through agent sharing.
+        let mut allowed = false;
+        if let Some(orch_thread) = mission.orchestrator_thread_id.as_deref() {
+            if caller.thread_id == orch_thread
+                || self
+                    .thread_is_descendant_of(&caller.thread_id, orch_thread)
+                    .await
+                    .unwrap_or(false)
+            {
+                allowed = true;
+            }
+            if !allowed
+                && caller.profile == RuntimeInstructionsProfile::Orchestrator
+                && caller.agent_id == mission.owner_agent_id
+            {
+                allowed = true;
+            }
+        } else if caller.agent_id == mission.owner_agent_id {
+            allowed = true;
+        }
+        if !allowed {
             return Err(McpError::PermissionDenied(
-                "mission object access denied".into(),
+                "mission object access denied: outside caller thread lineage".into(),
             ));
         }
         Ok(())
+    }
+
+    /// PR object lineage: visibility requires a durable thread link (`thread_pull_requests`
+    /// or `pr_watches`) into the caller's authorized scope. Unlinked PRs have no ownership
+    /// evidence and are denied for every MCP caller profile.
+    async fn caller_can_access_pr(
+        &self,
+        caller: &SessionClaims,
+        pr_id: &str,
+    ) -> Result<bool, McpError> {
+        let linked: Vec<String> = sqlx::query_scalar(
+            "SELECT thread_id FROM thread_pull_requests WHERE pull_request_id = ? UNION SELECT thread_id FROM pr_watches WHERE pull_request_id = ?",
+        )
+        .bind(pr_id)
+        .bind(pr_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(|e| McpError::Internal(e.to_string()))?;
+        if linked.is_empty() {
+            return Ok(false);
+        }
+        for tid in linked {
+            let thread = match self.db.get_thread(&tid).await {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let visible = match caller.profile {
+                RuntimeInstructionsProfile::Orchestrator => {
+                    thread.agent_id == caller.agent_id
+                        || self
+                            .thread_is_descendant_of(&thread.id, &caller.thread_id)
+                            .await
+                            .unwrap_or(false)
+                        || thread.id == caller.thread_id
+                }
+                RuntimeInstructionsProfile::Worker | RuntimeInstructionsProfile::Routine => {
+                    thread.id == caller.thread_id
+                        || self
+                            .thread_is_descendant_of(&caller.thread_id, &thread.id)
+                            .await
+                            .unwrap_or(false)
+                }
+            };
+            if visible {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Canonical workspace containment check shared by wiki/context-pack object access.
+    async fn authorize_workspace_path(
+        &self,
+        caller: &SessionClaims,
+        repo_path: &str,
+    ) -> Result<std::path::PathBuf, McpError> {
+        let thread = self
+            .db
+            .get_thread(&caller.thread_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let agent = self
+            .db
+            .get_agent(&thread.agent_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let allowed_raw = thread
+            .repo_path
+            .clone()
+            .or(thread.worktree_path.clone())
+            .unwrap_or(agent.workspace_path.clone());
+        let allowed = std::fs::canonicalize(&allowed_raw).map_err(|_| {
+            McpError::PermissionDenied("caller workspace cannot be canonicalized".into())
+        })?;
+        let requested = std::fs::canonicalize(repo_path).map_err(|_| {
+            McpError::PermissionDenied("requested repo path cannot be canonicalized".into())
+        })?;
+        if !requested.starts_with(&allowed) {
+            return Err(McpError::PermissionDenied(
+                "repo path escapes the caller thread workspace".into(),
+            ));
+        }
+        Ok(requested)
     }
 
     async fn mcp_mission_dag_impl(
@@ -2858,12 +3416,28 @@ impl OrchestratorEngine {
         let takeover_id = args.get("takeover_id").and_then(|v| v.as_str());
         if let Some(thread_id) = thread_id {
             self.authorize_thread_access(caller, thread_id).await?;
-        } else if takeover_id.is_none()
-            && caller.profile != RuntimeInstructionsProfile::Orchestrator
-        {
-            return Err(McpError::PermissionDenied(
-                "global takeover listing denied".into(),
-            ));
+        } else if let Some(takeover_id) = takeover_id {
+            // P1-7: a bare takeover id is not authority — load the record first and run
+            // full thread lineage authorization against its owning thread.
+            let takeover = self
+                .mission_repo
+                .get_human_takeover(takeover_id)
+                .await
+                .map_err(|_| {
+                    McpError::PermissionDenied("takeover is outside caller scope".into())
+                })?;
+            self.authorize_thread_access(caller, &takeover.thread_id)
+                .await?;
+        } else {
+            // Scoped listing only: never enumerate takeovers across unrelated threads.
+            match caller.profile {
+                RuntimeInstructionsProfile::Orchestrator => {}
+                _ => {
+                    return Err(McpError::PermissionDenied(
+                        "takeover listing requires an explicit in-scope thread or takeover id".into(),
+                    ));
+                }
+            }
         }
         self.takeover_status(thread_id, takeover_id)
             .await
@@ -2872,14 +3446,15 @@ impl OrchestratorEngine {
 
     async fn mcp_wiki_list_impl(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         let repo_path = args
             .get("repo_path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| McpError::InvalidParams("repo_path is required".into()))?;
-        self.list_wiki(repo_path)
+        let canonical = self.authorize_workspace_path(caller, repo_path).await?;
+        self.list_wiki(&canonical.to_string_lossy())
             .await
             .map_err(|e| McpError::Internal(e.to_string()))
     }
@@ -2894,17 +3469,19 @@ impl OrchestratorEngine {
                 "pull request watch is orchestrator-scoped".into(),
             ));
         }
-        let mut sql = "SELECT * FROM pr_watches WHERE state = 'watching'".to_string();
-        let mut binds = Vec::new();
+        // Strict lineage: join through threads so watches are only visible when their
+        // owning thread belongs to the caller's agent — never across unrelated agents.
+        let mut sql = "SELECT w.* FROM pr_watches w JOIN threads t ON t.id = w.thread_id WHERE w.state = 'watching' AND t.agent_id = ?".to_string();
+        let mut binds = vec![caller.agent_id.clone()];
         if let Some(pr_id) = args.get("pr_id").and_then(|v| v.as_str()) {
-            sql.push_str(" AND pull_request_id = ?");
+            sql.push_str(" AND w.pull_request_id = ?");
             binds.push(pr_id.to_string());
         }
         if let Some(watch_id) = args.get("watch_id").and_then(|v| v.as_str()) {
-            sql.push_str(" AND id = ?");
+            sql.push_str(" AND w.id = ?");
             binds.push(watch_id.to_string());
         }
-        sql.push_str(" ORDER BY started_at DESC LIMIT 50");
+        sql.push_str(" ORDER BY w.started_at DESC LIMIT 50");
         let mut query = sqlx::query(&sql);
         for bind in binds {
             query = query.bind(bind);

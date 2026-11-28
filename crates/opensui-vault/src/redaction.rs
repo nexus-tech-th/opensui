@@ -67,6 +67,108 @@ impl RedactionRegistry {
     }
 }
 
+/// Incremental redactor for streamed text. Token deltas can split a secret across
+/// chunk boundaries (`sk-ab` then `cdef`), so redacting each chunk independently leaks
+/// secret material. This redactor buffers input, emits only the longest prefix that
+/// cannot still grow into a registered or built-in secret, and holds back:
+///
+/// 1. the longest suffix that is a proper prefix of any registered secret pattern, and
+/// 2. the trailing contiguous run of secret-alphabet characters, which could still be
+///    the incomplete middle of a built-in credential shape (API keys, tokens, JWTs).
+///
+/// `finish()` redacts and flushes any remaining holdback at end-of-stream.
+#[derive(Debug, Clone)]
+pub struct StreamingRedactor {
+    registry: RedactionRegistry,
+    pending: String,
+}
+
+impl StreamingRedactor {
+    pub fn new(registry: RedactionRegistry) -> Self {
+        Self {
+            registry,
+            pending: String::new(),
+        }
+    }
+
+    /// Append one streamed chunk and return the redacted text that is provably safe to
+    /// emit now. May return an empty string when everything is still held back.
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.pending.push_str(chunk);
+        let hold = self.holdback_len();
+        let split = floor_char_boundary(&self.pending, self.pending.len() - hold);
+        if split == 0 {
+            return String::new();
+        }
+        let emit_raw: String = self.pending.drain(..split).collect();
+        self.registry.redact_text(&emit_raw)
+    }
+
+    /// Redact and flush all remaining held-back bytes at end-of-stream.
+    pub fn finish(&mut self) -> String {
+        let rest = std::mem::take(&mut self.pending);
+        self.registry.redact_text(&rest)
+    }
+
+    /// Bytes currently held back for potential secret completion. Exposed for tests.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn holdback_len(&self) -> usize {
+        let buf = self.pending.as_bytes();
+        let mut hold = trailing_secret_alphabet_run(buf);
+
+        // Registered secrets may contain characters outside the token alphabet, so scan
+        // every registered pattern for a proper-prefix suffix match as a second layer.
+        let guard = self.registry.patterns.read().expect("redaction lock");
+        for pat in guard.iter() {
+            let pat = pat.as_bytes();
+            if pat.len() < 2 {
+                continue;
+            }
+            let max_k = pat.len().min(buf.len()).min(pat.len() - 1);
+            for k in (1..=max_k).rev() {
+                if buf.len() >= k && buf[buf.len() - k..] == pat[..k] {
+                    hold = hold.max(k);
+                    break;
+                }
+            }
+        }
+        hold.min(buf.len())
+    }
+}
+
+/// Characters that credential material is typically composed of. A trailing run of
+/// these can still grow into a complete secret when the next delta arrives.
+fn is_secret_alphabet(b: u8) -> bool {
+    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9')
+        || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=' | b'.' | b'%' | b'~')
+}
+
+fn trailing_secret_alphabet_run(buf: &[u8]) -> usize {
+    let mut n = 0usize;
+    for &b in buf.iter().rev() {
+        if is_secret_alphabet(b) {
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 fn builtin_regexes() -> &'static [Regex] {
     static RE: OnceLock<Vec<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
@@ -133,5 +235,83 @@ mod tests {
         assert!(!redacted.contains("abcdef1234567890"));
         assert!(!redacted.contains("deadbeef"));
         assert!(!redacted.contains("eyJhbGci"));
+    }
+
+    fn streamed_output(reg: &RedactionRegistry, input: &str, chunk_size: usize) -> String {
+        let mut redactor = StreamingRedactor::new(reg.clone());
+        let mut out = String::new();
+        let bytes = input.as_bytes();
+        for slice in bytes.chunks(chunk_size) {
+            out.push_str(&redactor.push(std::str::from_utf8(slice).unwrap()));
+        }
+        out.push_str(&redactor.finish());
+        out
+    }
+
+    #[test]
+    fn streaming_redactor_never_leaks_registered_secret_split_across_deltas() {
+        for chunk_size in [1usize, 2, 3, 5] {
+            let reg = RedactionRegistry::new();
+            let secret = "sk-live-canary-99887766xyz";
+            reg.register_secret(secret);
+            let input = format!("prefix text {secret} suffix text ");
+            let out = streamed_output(&reg, &input, chunk_size);
+            assert!(
+                !out.contains(secret),
+                "chunk size {chunk_size} leaked secret: {out}"
+            );
+            assert!(out.contains("[REDACTED_SECRET]"), "chunk size {chunk_size}: {out}");
+            assert!(out.contains("prefix text"), "{out}");
+            assert!(out.contains("suffix text"), "{out}");
+        }
+    }
+
+    #[test]
+    fn streaming_redactor_never_leaks_builtin_key_split_one_char_at_a_time() {
+        let reg = RedactionRegistry::new();
+        let key = "sk-ant-api03-abcdef1234567890";
+        let input = format!("the key is {key} done ");
+        let out = streamed_output(&reg, &input, 1);
+        assert!(!out.contains(key), "leaked builtin key: {out}");
+        assert!(!out.contains("abcdef1234567890"), "partial key material leaked: {out}");
+        assert!(out.contains("[REDACTED_SECRET]"), "{out}");
+    }
+
+    #[test]
+    fn streaming_redactor_holds_partial_then_emits_safe_prefix() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("mysecretvalue");
+        let mut redactor = StreamingRedactor::new(reg);
+        // "mys" is a proper prefix of the registered secret: nothing may be emitted
+        // because the next chunk could complete the secret.
+        let emitted = redactor.push("tell mys");
+        assert!(!emitted.contains("mys"), "partial secret prefix emitted: {emitted}");
+        assert!(redactor.pending_len() >= 3);
+        let mut out = emitted;
+        out.push_str(&redactor.push("ecretvalue and more "));
+        out.push_str(&redactor.finish());
+        assert!(!out.contains("mysecretvalue"));
+        assert!(out.contains("[REDACTED_SECRET]"), "{out}");
+    }
+
+    #[test]
+    fn streaming_redactor_emits_non_secret_text_promptly() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("mysecretvalue");
+        let mut redactor = StreamingRedactor::new(reg);
+        // Words broken by whitespace cannot still be part of an alphabet-only secret,
+        // and they are not a prefix of the registered secret, so they flush quickly.
+        let emitted = redactor.push("hello world, this is plain prose. ");
+        assert!(emitted.contains("hello world"), "{emitted}");
+    }
+
+    #[test]
+    fn streaming_redactor_finish_flushes_remaining_holdback() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let mut out = redactor.push("trailingtoken");
+        assert!(out.is_empty() || !out.contains("trailingtoken"));
+        out.push_str(&redactor.finish());
+        assert_eq!(out, "trailingtoken");
     }
 }

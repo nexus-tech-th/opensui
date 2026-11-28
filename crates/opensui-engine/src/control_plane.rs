@@ -1453,18 +1453,29 @@ impl OrchestratorEngine {
             .get("unified_diff")
             .and_then(Value::as_str)
             .map(str::to_string);
+        // P1-14: `ready` is reserved for guides grounded in real parsed diff evidence
+        // with complete coverage; everything else degrades honestly.
+        let has_diff_evidence = unified_diff
+            .as_deref()
+            .map(|d| !d.trim().is_empty())
+            .unwrap_or(false);
         let generated =
             opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
                 opensui_forge::ReviewGuideInput::from_detail(detail, unified_diff),
             )?;
         Ok(ForgeRepository::new(self.db())
-            .insert_review_guide(pr_id, &generated.guide, generated.coverage_complete)
+            .insert_review_guide_with_status(
+                pr_id,
+                &generated.guide,
+                generated.coverage_complete,
+                has_diff_evidence,
+            )
             .await?)
     }
 
     pub async fn read_pr_guide(&self, pr_id: &str) -> EngineResult<Value> {
         let row = sqlx::query(
-            "SELECT * FROM pr_review_guides WHERE pull_request_id = ? AND status = 'ready' ORDER BY generated_at DESC LIMIT 1",
+            "SELECT * FROM pr_review_guides WHERE pull_request_id = ? AND status IN ('ready','degraded') ORDER BY generated_at DESC LIMIT 1",
         ).bind(pr_id).fetch_optional(self.db().pool()).await?
         .ok_or_else(|| EngineError::InvalidState(format!("review guide not found for PR {pr_id}")))?;
         let decision: Value = serde_json::from_str(&row.get::<String, _>("decision_summary_json"))?;
@@ -1483,12 +1494,24 @@ impl OrchestratorEngine {
             "explanation": stop.get("summary").and_then(Value::as_str).unwrap_or(""),
             "risk_note": stop.get("attention").and_then(|a| a.get("note")).and_then(Value::as_str),
         })).collect::<Vec<_>>();
+        let status = row.get::<String, _>("status");
+        let coverage_complete = row.get::<i64, _>("coverage_complete") != 0;
+        // P1-14: evidence state is explicit — reviewers must see whether this guide is
+        // grounded in real parsed diff evidence or degraded.
+        let evidence_state = if status == "ready" && coverage_complete {
+            "diff_grounded"
+        } else {
+            "insufficient_diff_evidence"
+        };
         let out = json!({
             "pr_id": pr_id,
             "summary": decision.get("one_liner").and_then(Value::as_str).unwrap_or("Review this pull request"),
             "risk_level": risk,
             "estimated_review_seconds": decision.get("estimated_review_seconds").and_then(Value::as_u64).unwrap_or(60),
             "walkthrough_steps": steps,
+            "status": status,
+            "coverage_complete": coverage_complete,
+            "evidence_state": evidence_state,
         });
         Ok(self.redaction().redact_json(&out))
     }
@@ -1541,6 +1564,7 @@ impl OrchestratorEngine {
         signature: Option<&str>,
         timestamp: Option<&str>,
         body: &[u8],
+        github_event: Option<&str>,
     ) -> EngineResult<Value> {
         let row = sqlx::query("SELECT signing_secret_ref, signing_scheme, source_kind FROM webhook_triggers WHERE id = ? AND enabled = 1")
             .bind(trigger_id).fetch_optional(self.db().pool()).await?
@@ -1558,7 +1582,9 @@ impl OrchestratorEngine {
             .map_err(|e| {
                 EngineError::InvalidState(format!("webhook signing secret unavailable: {e}"))
             })?;
-        let verifier = WebhookVerifier::github(secret)?;
+        // Real GitHub webhooks carry X-Hub-Signature-256/X-GitHub-Delivery/X-GitHub-Event
+        // but no timestamp header. Timestamps are still validated whenever present.
+        let verifier = WebhookVerifier::github(secret)?.allow_missing_timestamp();
         let verified = verifier
             .verify(
                 &WebhookRequest::new(delivery_id, signature, timestamp, body),
@@ -1568,11 +1594,17 @@ impl OrchestratorEngine {
         let payload: Value =
             serde_json::from_slice(body).unwrap_or_else(|_| json!({"raw":"unparseable"}));
         let payload = self.redaction().redact_json(&payload);
-        let event_type = payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("webhook")
-            .to_string();
+        // P2-7: the X-GitHub-Event header is the semantic event type; the payload
+        // `action` is a subtype/metadata field, not the event identity.
+        let event_type = github_event
+            .map(str::to_string)
+            .or_else(|| {
+                payload
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "webhook".to_string());
         let repository = payload
             .get("repository")
             .and_then(|r| r.get("full_name"))
@@ -1798,12 +1830,26 @@ impl OrchestratorEngine {
                 "pairing short code does not match session".into(),
             ));
         }
-        // Host-side pair completion must never manufacture deterministic device keys.
-        // Real remote devices are enrolled by the Noise_XXpsk3 relay/client handshake. This
-        // HTTP endpoint accepts only the real handshake evidence produced by that flow.
-        let remote = body.get("remote_noise").ok_or_else(|| {
+        // P1-9: caller-asserted `remote_noise` payloads (self-computed transcript hashes
+        // and self-derived SAS strings) prove NOTHING about a real Noise_XXpsk3 handshake.
+        // The only admissible HTTP enrollment is an explicit operator local-TOFU flow that
+        // is never labelled noise-verified. Daemon-verified Noise enrollment happens only
+        // inside the relay/transport Noise path where the daemon itself computes and binds
+        // the transcript hash.
+        if body.get("remote_noise").is_some() {
+            return Err(EngineError::PermissionDenied(
+                "self-asserted remote_noise enrollment is rejected: use explicit mode=local_tofu or a daemon-verified Noise handshake".into(),
+            ));
+        }
+        let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
+        if mode != "local_tofu" {
+            return Err(EngineError::InvalidState(
+                "pair completion requires explicit mode=local_tofu or a daemon-verified Noise handshake".into(),
+            ));
+        }
+        let remote = body.get("local_tofu").ok_or_else(|| {
             EngineError::InvalidState(
-                "remote_noise enrollment evidence from a completed Noise_XXpsk3 handshake is required; keys are never fabricated".into(),
+                "local_tofu enrollment requires a local_tofu device evidence object".into(),
             )
         })?;
         let device_value = remote
@@ -1866,6 +1912,10 @@ impl OrchestratorEngine {
         let _ = self.connect_repo.consume_pairing_session(session_id).await;
         Ok(json!({
             "device": device,
+            "device_id": device.id,
+            "name": device.label,
+            "access_level": "operator_tofu",
+            "verification_state": "operator_tofu",
             "sas_fingerprint": sas,
             "verified": true,
         }))
