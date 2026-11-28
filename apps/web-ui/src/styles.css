@@ -1,0 +1,263 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: Inter, ui-rounded, "SF Pro Rounded", "Segoe UI", system-ui, sans-serif;
+  --color-water-50: #effbff;
+  --color-water-100: #d9f5ff;
+  --color-water-300: #83ddff;
+  --color-water-500: #38bdf8;
+  --color-water-700: #1776b6;
+  --color-ink-900: #17324a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  font-family: var(--font-sans);
+  color: #17324a;
+  background: #eaf9ff;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.58;
+}
+
+.app-shell {
+  position: relative;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 16% 8%, rgba(255, 255, 255, 0.9), transparent 28%),
+    linear-gradient(135deg, #effbff 0%, #d9f5ff 42%, #f6fbff 100%);
+}
+
+.app-shell[data-theme="onsen"] {
+  color: #f6edff;
+  background:
+    radial-gradient(circle at 20% 0%, rgba(132, 92, 255, 0.2), transparent 31%),
+    linear-gradient(145deg, #161c38 0%, #17253f 45%, #241d3d 100%);
+}
+
+.app-shell[data-theme="clean"] {
+  background: linear-gradient(145deg, #f8fcff 0%, #edf6fb 100%);
+}
+
+.water-backdrop {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.water-backdrop::before,
+.water-backdrop::after {
+  content: "";
+  position: absolute;
+  inset: -28%;
+  opacity: 0.48;
+  transform: translateZ(0);
+}
+
+.water-backdrop[data-backdrop="caustics"]::before {
+  background:
+    radial-gradient(ellipse at 22% 28%, rgba(255, 255, 255, 0.72) 0 5%, transparent 18%),
+    radial-gradient(ellipse at 74% 18%, rgba(130, 225, 255, 0.58) 0 4%, transparent 17%),
+    radial-gradient(ellipse at 58% 72%, rgba(117, 205, 255, 0.5) 0 6%, transparent 22%),
+    repeating-radial-gradient(ellipse at 45% 45%, transparent 0 36px, rgba(111, 210, 255, 0.15) 42px, transparent 56px);
+  filter: blur(10px) saturate(1.2);
+  animation: caustics-drift 24s ease-in-out infinite alternate;
+}
+
+.water-backdrop[data-backdrop="caustics"]::after {
+  background: linear-gradient(110deg, transparent 24%, rgba(255, 255, 255, 0.28) 38%, transparent 52%, rgba(125, 218, 255, 0.18) 67%, transparent 80%);
+  mix-blend-mode: soft-light;
+  animation: light-sway 15s ease-in-out infinite alternate;
+}
+
+.water-backdrop[data-backdrop="onsen"]::before {
+  background:
+    radial-gradient(circle at 18% 78%, rgba(104, 211, 255, 0.28), transparent 28%),
+    radial-gradient(circle at 82% 18%, rgba(255, 170, 214, 0.18), transparent 24%),
+    radial-gradient(ellipse at 50% 108%, rgba(122, 92, 255, 0.24), transparent 52%);
+  filter: blur(18px);
+  animation: onsen-steam 20s ease-in-out infinite alternate;
+}
+
+.water-backdrop[data-backdrop="onsen"]::after {
+  background-image:
+    radial-gradient(circle, rgba(255, 255, 255, 0.36) 0 1px, transparent 2px),
+    radial-gradient(circle, rgba(150, 230, 255, 0.34) 0 1.5px, transparent 2.5px);
+  background-size: 130px 130px, 190px 190px;
+  opacity: 0.35;
+  animation: bubbles-rise 30s linear infinite;
+}
+
+.water-backdrop[data-backdrop="clean"]::before,
+.water-backdrop[data-backdrop="clean"]::after {
+  opacity: 0;
+}
+
+.glass-panel {
+  border: 1px solid rgba(255, 255, 255, 0.64);
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.42));
+  box-shadow: 0 18px 55px rgba(51, 139, 190, 0.15), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  backdrop-filter: blur(20px) saturate(1.2);
+}
+
+.app-shell[data-theme="onsen"] .glass-panel {
+  border-color: rgba(225, 244, 255, 0.42);
+  background: linear-gradient(145deg, rgba(244, 251, 255, 0.78), rgba(222, 239, 255, 0.54));
+  box-shadow: 0 18px 55px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.52);
+}
+
+.soft-card {
+  border: 1px solid rgba(113, 190, 230, 0.2);
+  background: rgba(255, 255, 255, 0.66);
+  box-shadow: 0 10px 30px rgba(48, 139, 193, 0.11);
+  backdrop-filter: blur(14px);
+}
+
+.app-shell[data-theme="onsen"] .soft-card {
+  border-color: rgba(202, 234, 255, 0.32);
+  background: rgba(238, 249, 255, 0.68);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+}
+
+.cute-button {
+  border: 0;
+  border-radius: 999px;
+  color: white;
+  background: linear-gradient(135deg, #38bdf8, #4f8dff);
+  box-shadow: 0 8px 20px rgba(56, 189, 248, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transition: transform 160ms ease, box-shadow 160ms ease, filter 160ms ease;
+}
+
+.cute-button:hover {
+  transform: translateY(-1px) scale(1.02);
+  filter: brightness(1.04);
+  box-shadow: 0 12px 26px rgba(56, 189, 248, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+
+.cute-button:active {
+  transform: translateY(0) scale(0.98);
+}
+
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(94, 177, 220, 0.22);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.55);
+  color: #32779f;
+  transition: transform 150ms ease, background 150ms ease, color 150ms ease;
+}
+
+.app-shell[data-theme="onsen"] .icon-button {
+  border-color: rgba(202, 234, 255, 0.34);
+  background: rgba(238, 249, 255, 0.66);
+  color: #5c9dc5;
+}
+
+.icon-button:hover {
+  transform: translateY(-1px);
+  background: rgba(255, 255, 255, 0.82);
+}
+
+.app-shell[data-theme="onsen"] .icon-button:hover {
+  background: rgba(255, 255, 255, 0.86);
+}
+
+.chat-scroll,
+.sidebar-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(56, 169, 225, 0.35) transparent;
+}
+
+.chat-scroll::-webkit-scrollbar,
+.sidebar-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+
+.chat-scroll::-webkit-scrollbar-thumb,
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(56, 169, 225, 0.28);
+}
+
+@keyframes caustics-drift {
+  0% { transform: translate3d(-2%, -1%, 0) rotate(-2deg) scale(1); }
+  100% { transform: translate3d(2%, 3%, 0) rotate(2deg) scale(1.06); }
+}
+
+@keyframes light-sway {
+  0% { transform: translateX(-8%) skewX(-8deg); }
+  100% { transform: translateX(8%) skewX(8deg); }
+}
+
+@keyframes onsen-steam {
+  0% { transform: translateY(4%) scale(1); opacity: 0.38; }
+  100% { transform: translateY(-4%) scale(1.05); opacity: 0.58; }
+}
+
+@keyframes bubbles-rise {
+  0% { transform: translateY(7%); }
+  100% { transform: translateY(-7%); }
+}
+
+@keyframes floaty {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
+}
+
+@keyframes pulse-soft {
+  0%, 100% { opacity: 0.65; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.04); }
+}
+
+.animate-floaty {
+  animation: floaty 4s ease-in-out infinite;
+}
+
+.animate-pulse-soft {
+  animation: pulse-soft 2.6s ease-in-out infinite;
+}
+
+.sui-droplet-view {
+  pointer-events: auto;
+}
+
+@media (max-width: 767px) {
+  body {
+    overflow: hidden;
+  }
+
+  .mobile-safe-bottom {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  }
+}

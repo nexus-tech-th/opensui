@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="g" x1="24" y1="14" x2="104" y2="116" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#a9f2ff"/>
+      <stop offset=".52" stop-color="#57c9ff"/>
+      <stop offset="1" stop-color="#377dff"/>
+    </linearGradient>
+    <radialGradient id="core" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(67 74) rotate(90) scale(31)">
+      <stop stop-color="#fff" stop-opacity=".96"/>
+      <stop offset="1" stop-color="#95f2ff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="128" height="128" rx="34" fill="#e8faff"/>
+  <path d="M64 12C47 36 31 56 31 80c0 20 14 35 33 35s33-15 33-35C97 56 81 36 64 12Z" fill="url(#g)"/>
+  <ellipse cx="64" cy="78" rx="27" ry="31" fill="url(#core)" opacity=".75"/>
+  <circle cx="52" cy="72" r="5" fill="#16324f"/>
+  <circle cx="76" cy="72" r="5" fill="#16324f"/>
+  <path d="M53 85c6 6 16 6 22 0" fill="none" stroke="#16324f" stroke-width="5" stroke-linecap="round"/>
+  <ellipse cx="47" cy="48" rx="9" ry="16" fill="#fff" opacity=".45" transform="rotate(24 47 48)"/>
+</svg>
