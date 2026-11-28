@@ -66,8 +66,11 @@ describe('workspace live-to-demo fallback and state transitions', () => {
         roleTitle: 'Mobile QA Specialist',
         prompt: 'Verify mobile UI parity with evidence.',
         config: defaultDroplet,
-        provider: 'mock',
-        model: 'Demo Droplet',
+        provider: 'claude-code',
+        model: 'claude-sonnet-5-5',
+        executionRole: 'SPECIALIST',
+        workspacePath: '/workspace/demo/nami',
+        accessPolicy: 'ASK_FIRST',
       });
     });
     expect(harness.value().state.agents.length).toBe(agentCount + 1);
@@ -80,7 +83,7 @@ describe('workspace live-to-demo fallback and state transitions', () => {
       missionId = mission?.id ?? '';
     });
     expect(missionId).not.toBe('');
-    expect(harness.value().state.missions.find((mission) => mission.id === missionId)?.status).toBe('DRAFT');
+    expect(harness.value().state.missions.find((mission) => mission.id === missionId)?.status).toBe('ACTIVE');
 
     await act(async () => {
       await harness.value().pauseMission(missionId);
@@ -90,7 +93,7 @@ describe('workspace live-to-demo fallback and state transitions', () => {
     await act(async () => {
       await harness.value().resumeMission(missionId);
     });
-    expect(harness.value().state.missions.find((mission) => mission.id === missionId)?.status).toBe('EXECUTING');
+    expect(harness.value().state.missions.find((mission) => mission.id === missionId)?.status).toBe('ACTIVE');
 
     const attention = harness.value().state.attention[0];
     await act(async () => {
@@ -101,7 +104,7 @@ describe('workspace live-to-demo fallback and state transitions', () => {
     await act(async () => {
       await harness.value().pairDevice({ device_name: 'Test Phone' });
     });
-    expect(harness.value().state.activePairing?.short_code).toMatch(/^[0-9A-HJKMNP-TV-Z]{8}$/);
+    expect(harness.value().state.activePairing?.short_code).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
 
     const device = harness.value().state.connectDevices.find((item) => !item.revoked);
     expect(device).toBeDefined();

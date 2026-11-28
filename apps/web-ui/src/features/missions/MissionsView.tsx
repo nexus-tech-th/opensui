@@ -1,8 +1,18 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent, type RefObject } from 'react';
 import { ArrowRight, CheckCircle2, CircleAlert, CirclePlay, GitBranch, Layers3, PauseCircle, Plus, RefreshCw, ShieldCheck, Workflow } from 'lucide-react';
-import { cx, hexToRgba, timeAgo } from '../../lib/utils';
+import { EmptyState } from '../../components/ui/EmptyState';
+import { PanelError } from '../../components/ui/PanelError';
+import { buildPlaybookMarkdown } from '../../lib/playbook-template';
+import { cx, hexToRgba, slugify, timeAgo } from '../../lib/utils';
+import {
+  isAbsoluteWorkspacePath,
+  isTerminalMissionStatus,
+  MISSION_KIND_LABELS,
+  missionKindLabel,
+  missionStatusLabel,
+} from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
-import type { MissionSummaryDto, PlaybookSummaryDto } from '../../types/protocol';
+import { MISSION_KINDS, type MissionKind, type MissionSummaryDto, type PlaybookSummaryDto } from '../../types/protocol';
 
 interface LayerNode {
   id: string;
@@ -71,15 +81,6 @@ const playbookNodes = [
   { id: 'human', title: 'Human Approval Gate', type: 'approval', input: 'evidence_report', output: 'approval|changes', detail: '60-second mobile guide', x: 'md:col-start-3', color: '#f9a8d4' },
 ];
 
-const missionModes = [
-  'CROSS_PLATFORM_PARITY_SYNC',
-  'AUTONOMOUS_SDLC',
-  'PR_WATCH',
-  'REPO_MAINTENANCE',
-  'ZERO_TOKEN_WATCH',
-  'CUSTOM',
-];
-
 function statusIcon(status: LayerNode['status']) {
   if (status === 'complete') return <CheckCircle2 className="size-4 text-emerald-500" />;
   if (status === 'blocked') return <CircleAlert className="size-4 text-rose-500" />;
@@ -88,16 +89,12 @@ function statusIcon(status: LayerNode['status']) {
 }
 
 function missionColor(status: MissionSummaryDto['status']): string {
-  if (status === 'COMPLETE') return '#34d399';
-  if (status === 'FAILED' || status === 'BLOCKED_NEEDS_HUMAN') return '#fb7185';
-  if (status === 'PAUSED') return '#94a3b8';
-  if (status === 'VERIFYING' || status === 'REVIEWING') return '#8b5cf6';
-  if (status === 'WATCHING') return '#63e6be';
-  return '#38bdf8';
-}
-
-function missionLabel(status: MissionSummaryDto['status']): string {
-  return status.toLowerCase().replaceAll('_', ' ');
+  if (status === 'COMPLETE') return '#059669';
+  if (status === 'FAILED' || status === 'BLOCKED_NEEDS_HUMAN') return '#e11d48';
+  if (status === 'PAUSED' || status === 'CANCELLED' || status === 'UNKNOWN') return '#64748b';
+  if (status === 'VERIFYING' || status === 'REVIEWING' || status === 'REPLANNING') return '#7c3aed';
+  if (status === 'WATCHING') return '#0d9488';
+  return '#0284c7';
 }
 
 function LayerCard({ node, index }: { node: LayerNode; index: number }) {
@@ -129,31 +126,21 @@ function LayerCard({ node, index }: { node: LayerNode; index: number }) {
 }
 
 function MissionCard({ mission }: { mission: MissionSummaryDto }) {
-  const { pauseMission, resumeMission } = useWorkspace();
-  const [busy, setBusy] = useState(false);
+  const { state, pauseMission, resumeMission } = useWorkspace();
+  const busy = Boolean(state.busy[`mission:${mission.id}`]);
   const color = missionColor(mission.status);
   const paused = mission.status === 'PAUSED';
-  const terminal = mission.status === 'COMPLETE' || mission.status === 'FAILED';
-
-  const toggle = async () => {
-    setBusy(true);
-    try {
-      if (paused) await resumeMission(mission.id);
-      else await pauseMission(mission.id);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const terminal = isTerminalMissionStatus(mission.status);
 
   return (
-    <article className="soft-card rounded-[1.6rem] p-4" style={{ borderColor: hexToRgba(color, 0.34) }}>
+    <article className="soft-card rounded-[1.6rem] p-4" style={{ borderColor: hexToRgba(color, 0.34) }} aria-label={mission.title}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-full px-2 py-0.5 text-[10px] font-black uppercase" style={{ background: hexToRgba(color, 0.15), color }}>
-              {missionLabel(mission.status)}
+              {missionStatusLabel(mission.status)}
             </span>
-            <span className="rounded-full bg-white/60 px-2 py-0.5 font-mono text-[10px] font-black text-slate-500">{mission.mode}</span>
+            <span className="rounded-full bg-white/60 px-2 py-0.5 text-[10px] font-black text-slate-500" title={mission.mode}>{missionKindLabel(mission.mode)}</span>
             <span className="text-[11px] font-bold text-slate-400">updated {timeAgo(mission.updated_at)}</span>
           </div>
           <h3 className="mt-1 truncate text-base font-black text-slate-900">{mission.title}</h3>
@@ -162,7 +149,7 @@ function MissionCard({ mission }: { mission: MissionSummaryDto }) {
           <button
             type="button"
             disabled={busy}
-            onClick={() => void toggle()}
+            onClick={() => void (paused ? resumeMission(mission.id) : pauseMission(mission.id))}
             className={cx(
               'rounded-full px-3 py-2 text-xs font-black transition',
               paused ? 'cute-button' : 'border border-white/60 bg-white/60 text-slate-600 hover:bg-white/85',
@@ -186,17 +173,22 @@ function MissionCard({ mission }: { mission: MissionSummaryDto }) {
   );
 }
 
-function NewMissionCard() {
-  const { createMission } = useWorkspace();
+function NewMissionCard({ titleRef }: { titleRef: RefObject<HTMLInputElement | null> }) {
+  const { state, createMission } = useWorkspace();
+  const selectedPath = state.agents.find((agent) => agent.id === state.selectedAgentId)?.workspace_path ?? '';
   const [title, setTitle] = useState('');
-  const [mode, setMode] = useState(missionModes[0]);
-  const [repoPath, setRepoPath] = useState('/workspace/opensui-mobile');
+  const [mode, setMode] = useState<MissionKind>('GREENFIELD_BUILD');
+  // `null` follows the selected droplet's real workspace until the viewer types their own.
+  const [typedPath, setTypedPath] = useState<string | null>(null);
   const [goal, setGoal] = useState('');
   const [busy, setBusy] = useState(false);
+  const repoPath = typedPath ?? selectedPath;
+  const knownPaths = Array.from(new Set(state.agents.map((agent) => agent.workspace_path).filter(Boolean)));
+  const badPath = repoPath.trim().length > 0 && !isAbsoluteWorkspacePath(repoPath);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!title.trim()) return;
+    if (!title.trim() || badPath) return;
     setBusy(true);
     try {
       const created = await createMission({
@@ -215,35 +207,73 @@ function NewMissionCard() {
   };
 
   return (
-    <form onSubmit={(event) => void submit(event)} className="soft-card rounded-[1.6rem] p-4">
-      <div className="flex items-center gap-2 text-sm font-black text-slate-900"><Plus className="size-4 text-sky-500" /> Start a new mission</div>
-      <div className="mt-3 grid gap-3 md:grid-cols-[1.4fr_1fr]">
+    <form onSubmit={(event) => void submit(event)} className="soft-card self-start rounded-[1.6rem] p-4">
+      <h2 className="flex items-center gap-2 text-sm font-black text-slate-900"><Plus className="size-4 text-sky-500" /> Start a new mission</h2>
+      <div className="mt-3 grid gap-3">
         <label className="text-xs font-black text-slate-600">Mission title
-          <input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Port the settings parity slice" className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 outline-none focus:border-sky-300" />
+          <input ref={titleRef} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Port the settings parity slice" className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 focus:border-sky-300" />
         </label>
         <label className="text-xs font-black text-slate-600">Mode
-          <select value={mode} onChange={(event) => setMode(event.target.value)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 outline-none focus:border-sky-300">
-            {missionModes.map((item) => <option key={item} value={item}>{item}</option>)}
+          <select value={mode} onChange={(event) => setMode(event.target.value as MissionKind)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 focus:border-sky-300">
+            {MISSION_KINDS.map((item) => <option key={item} value={item}>{MISSION_KIND_LABELS[item].label}</option>)}
           </select>
+          <span className="mt-1 block text-[11px] font-bold text-slate-400">{MISSION_KIND_LABELS[mode].hint}</span>
         </label>
         <label className="text-xs font-black text-slate-600">Repo path <span className="font-bold text-slate-400">(optional)</span>
-          <input value={repoPath} onChange={(event) => setRepoPath(event.target.value)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 font-mono text-xs outline-none focus:border-sky-300" />
+          <input value={repoPath} onChange={(event) => setTypedPath(event.target.value)} list="mission-repo-paths" placeholder="/absolute/path/to/repo" aria-invalid={badPath} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 font-mono text-xs focus:border-sky-300" />
+          <datalist id="mission-repo-paths">
+            {knownPaths.map((path) => <option key={path} value={path} />)}
+          </datalist>
+          {badPath && <span className="mt-1 block text-[11px] font-black text-rose-600">Use an absolute path.</span>}
         </label>
         <label className="text-xs font-black text-slate-600">Goal <span className="font-bold text-slate-400">(optional)</span>
-          <input value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="Evidence-backed outcome" className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 outline-none focus:border-sky-300" />
+          <input value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="Evidence-backed outcome" className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 focus:border-sky-300" />
         </label>
       </div>
-      <button type="submit" disabled={busy || !title.trim()} className="cute-button mt-4 rounded-full px-4 py-2 text-xs font-black">
+      <button type="submit" disabled={busy || !title.trim() || badPath} className="cute-button mt-4 rounded-full px-4 py-2 text-xs font-black">
         {busy ? 'Creating…' : 'Create mission'}
       </button>
     </form>
   );
 }
 
+/** Sample data for the offline demo. A live daemon has no parity-matrix endpoint, so it shows none. */
+function DemoParityBlueprint() {
+  return (
+    <>
+      <section className="glass-panel rounded-[1.8rem] p-4">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-lg font-black text-slate-900">iOS ➔ Android Parity Matrix <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-800 uppercase">demo sample</span></h2>
+            <div className="text-xs font-bold text-slate-500">An illustration of bottom-up ordering. The numbers are not real.</div>
+          </div>
+        </div>
+        <div className="flex flex-col gap-4 lg:flex-row lg:gap-9">
+          {layers.map((node, index) => <LayerCard key={node.id} node={node} index={index} />)}
+        </div>
+      </section>
+      <section className="grid gap-3 md:grid-cols-3">
+        {[
+          { icon: GitBranch, title: 'Parallel worktrees', text: 'Feature screens can fan out without sharing target paths.' },
+          { icon: ShieldCheck, title: 'Verification evidence', text: 'A model’s claim alone should never mark an item verified.' },
+          { icon: RefreshCw, title: 'Delta sync watcher', text: 'A cheap SHA check comes before any model call.' },
+        ].map((item) => (
+          <div key={item.title} className="soft-card rounded-3xl p-4">
+            <item.icon className="size-5 text-sky-500" />
+            <div className="mt-2 text-sm font-black text-slate-800">{item.title}</div>
+            <div className="mt-1 text-xs font-semibold text-slate-500">{item.text}</div>
+          </div>
+        ))}
+      </section>
+    </>
+  );
+}
+
 export function MissionsView() {
   const { state } = useWorkspace();
+  const titleRef = useRef<HTMLInputElement>(null);
   const missions = state.missions;
-  const aggregateProgress = missions.length ? Math.round(missions.reduce((sum, mission) => sum + mission.progress_pct, 0) / missions.length) : 0;
+  const aggregateProgress = missions.length ? Math.round(missions.reduce((sum, mission) => sum + mission.progress_pct, 0) / missions.length) : null;
   const activeItems = missions.reduce((sum, mission) => sum + mission.active_items, 0);
   const completedItems = missions.reduce((sum, mission) => sum + mission.completed_items, 0);
   const blockedItems = missions.reduce((sum, mission) => sum + mission.blocked_items, 0);
@@ -254,11 +284,11 @@ export function MissionsView() {
         <header className="glass-panel rounded-[1.8rem] p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div className="flex items-center gap-2 text-2xl font-black text-slate-900"><Layers3 className="size-6 text-sky-500" /> Missions & Tasks</div>
-              <p className="mt-1 max-w-2xl text-sm font-semibold text-slate-500">Live mission outcomes with bottom-up ordering, explicit file-pair ledgers, parallel worktree fan-out, and deterministic verification gates.</p>
+              <h1 className="flex items-center gap-2 text-2xl font-black text-slate-900"><Layers3 className="size-6 text-sky-500" /> Missions & Tasks</h1>
+              <p className="mt-1 max-w-2xl text-sm font-semibold text-slate-500">Longer outcomes your droplets keep working toward, with progress you can pause at any time.</p>
             </div>
             <div className="rounded-3xl bg-sky-50 px-4 py-2 text-center">
-              <div className="text-2xl font-black text-sky-600">{aggregateProgress}%</div>
+              <div className="text-2xl font-black text-sky-600">{aggregateProgress === null ? '—' : `${aggregateProgress}%`}</div>
               <div className="text-[10px] font-black text-sky-500 uppercase">average progress</div>
             </div>
           </div>
@@ -270,43 +300,29 @@ export function MissionsView() {
           </div>
         </header>
 
+        <PanelError panel="missions" />
         <div className="grid gap-4 xl:grid-cols-[390px_1fr]">
-          <NewMissionCard />
+          <NewMissionCard titleRef={titleRef} />
           <section className="space-y-3">
             {missions.map((mission) => <MissionCard key={mission.id} mission={mission} />)}
-            {missions.length === 0 && <div className="soft-card rounded-[1.6rem] p-6 text-center text-sm font-bold text-slate-500">No missions returned yet. Create the first tiny outcome above. 💧</div>}
+            {missions.length === 0 && !state.panelErrors.missions && (
+              <EmptyState
+                title="No missions yet"
+                mascot="curious"
+                mood="PLANNING"
+                action={
+                  <button type="button" onClick={() => titleRef.current?.focus()} className="cute-button rounded-full px-4 py-2 text-xs font-black">
+                    Create your first mission
+                  </button>
+                }
+              >
+                Start with one tiny outcome. Your droplet will happily take it from there. 💧
+              </EmptyState>
+            )}
           </section>
         </div>
 
-        <section className="glass-panel rounded-[1.8rem] p-4">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="text-lg font-black text-slate-900">iOS ➔ Android Parity Matrix Blueprint</div>
-              <div className="text-xs font-bold text-slate-500">Layer 0–2 must stabilize before feature-screen parallel fan-out.</div>
-            </div>
-            <div className="flex gap-2 text-[11px] font-black">
-              <span className="rounded-full bg-emerald-50 px-2 py-1 text-emerald-700">27 complete</span>
-              <span className="rounded-full bg-sky-50 px-2 py-1 text-sky-700">12 active</span>
-              <span className="rounded-full bg-amber-50 px-2 py-1 text-amber-700">4 waiting</span>
-            </div>
-          </div>
-          <div className="flex flex-col gap-4 lg:flex-row lg:gap-9">
-            {layers.map((node, index) => <LayerCard key={node.id} node={node} index={index} />)}
-          </div>
-        </section>
-        <section className="grid gap-3 md:grid-cols-3">
-          {[
-            { icon: GitBranch, title: 'Parallel worktrees', text: 'Layer 3 screens fan out without stepping on target paths.' },
-            { icon: ShieldCheck, title: 'Verification evidence', text: 'No item becomes verified from a model claim alone.' },
-            { icon: RefreshCw, title: 'Delta sync watcher', text: 'Zero-LLM SHA pre-check, targeted diff prompts only.' },
-          ].map((item) => (
-            <div key={item.title} className="soft-card rounded-3xl p-4">
-              <item.icon className="size-5 text-sky-500" />
-              <div className="mt-2 text-sm font-black text-slate-800">{item.title}</div>
-              <div className="mt-1 text-xs font-semibold text-slate-500">{item.text}</div>
-            </div>
-          ))}
-        </section>
+        {state.connectionMode === 'demo' && <DemoParityBlueprint />}
       </div>
     </div>
   );
@@ -330,12 +346,16 @@ function PlaybookCard({ playbook }: { playbook: PlaybookSummaryDto }) {
   );
 }
 
-function NewPlaybookCard() {
+const DEFAULT_PLAYBOOK = { slug: 'pr-review-splash', title: 'PR Review Splash' };
+
+function NewPlaybookCard({ slugRef }: { slugRef: RefObject<HTMLInputElement | null> }) {
   const { createPlaybook } = useWorkspace();
-  const [slug, setSlug] = useState('pr-review-splash');
-  const [title, setTitle] = useState('PR Review Splash');
-  const [markdown, setMarkdown] = useState('# PR Review Splash\n\n## Watch PR\n## Build Review Guide\n## Ask Human');
+  const [slug, setSlug] = useState(DEFAULT_PLAYBOOK.slug);
+  const [title, setTitle] = useState(DEFAULT_PLAYBOOK.title);
+  // `null` keeps the generated template in step with slug and title until it is hand-edited.
+  const [edited, setEdited] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const markdown = edited ?? buildPlaybookMarkdown(slugify(slug, DEFAULT_PLAYBOOK.slug), title.trim() || DEFAULT_PLAYBOOK.title);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -349,45 +369,69 @@ function NewPlaybookCard() {
   };
 
   return (
-    <form onSubmit={(event) => void submit(event)} className="soft-card rounded-[1.6rem] p-4">
-      <div className="flex items-center gap-2 text-sm font-black text-slate-900"><Plus className="size-4 text-violet-500" /> Create playbook</div>
-      <div className="mt-3 grid gap-3 md:grid-cols-2">
+    <form onSubmit={(event) => void submit(event)} className="soft-card self-start rounded-[1.6rem] p-4">
+      <h2 className="flex items-center gap-2 text-sm font-black text-slate-900"><Plus className="size-4 text-violet-500" /> Create playbook</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
         <label className="text-xs font-black text-slate-600">Slug
-          <input value={slug} onChange={(event) => setSlug(event.target.value)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 font-mono text-xs outline-none focus:border-violet-300" />
+          <input ref={slugRef} value={slug} onChange={(event) => setSlug(event.target.value)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 font-mono text-xs focus:border-violet-300" />
         </label>
         <label className="text-xs font-black text-slate-600">Title
-          <input value={title} onChange={(event) => setTitle(event.target.value)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 outline-none focus:border-violet-300" />
+          <input value={title} onChange={(event) => setTitle(event.target.value)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/65 px-3 py-2 focus:border-violet-300" />
         </label>
       </div>
-      <label className="mt-3 block text-xs font-black text-slate-600">Markdown workflow
-        <textarea value={markdown} onChange={(event) => setMarkdown(event.target.value)} rows={4} className="mt-1 w-full resize-none rounded-2xl border border-white/60 bg-white/65 px-3 py-2 font-mono text-xs outline-none focus:border-violet-300" />
+      <label className="mt-3 block text-xs font-black text-slate-600">PLAYBOOK.md
+        <textarea value={markdown} onChange={(event) => setEdited(event.target.value)} rows={10} spellCheck={false} className="mt-1 w-full resize-y rounded-2xl border border-white/60 bg-white/65 px-3 py-2 font-mono text-[11px] leading-relaxed focus:border-violet-300" />
       </label>
-      <button type="submit" disabled={busy || !slug.trim() || !title.trim() || !markdown.trim()} className="cute-button mt-3 rounded-full px-4 py-2 text-xs font-black">
-        {busy ? 'Saving…' : 'Save playbook'}
-      </button>
+      <p className="mt-1 text-[11px] font-bold text-slate-400">The workflow itself is the <span className="font-mono">json opensui-pir</span> block.</p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button type="submit" disabled={busy || !slug.trim() || !title.trim() || !markdown.trim()} className="cute-button rounded-full px-4 py-2 text-xs font-black">
+          {busy ? 'Saving…' : 'Save playbook'}
+        </button>
+        {edited !== null && (
+          <button type="button" onClick={() => setEdited(null)} className="icon-button h-8 rounded-full px-3 text-xs font-black">
+            Reset to template
+          </button>
+        )}
+      </div>
     </form>
   );
 }
 
 export function PlaybooksView() {
   const { state } = useWorkspace();
+  const slugRef = useRef<HTMLInputElement>(null);
   return (
     <div className="chat-scroll min-h-0 flex-1 overflow-y-auto p-3 md:p-5">
       <div className="mx-auto max-w-5xl space-y-4">
         <header className="glass-panel rounded-[1.8rem] p-5">
-          <div className="flex items-center gap-2 text-2xl font-black text-slate-900"><Workflow className="size-6 text-violet-500" /> Playbook Runtime (PIR)</div>
-          <p className="mt-1 max-w-2xl text-sm font-semibold text-slate-500">Typed DAG ports (<span className="font-mono">text/json/diff/report/file/ref</span>), loops, retries, parallel fan-out, human approval gates, per-node sandbox tiers, and deterministic checkpointed replay.</p>
+          <h1 className="flex items-center gap-2 text-2xl font-black text-slate-900"><Workflow className="size-6 text-violet-500" /> Playbook Runtime (PIR)</h1>
+          <p className="mt-1 max-w-2xl text-sm font-semibold text-slate-500">Reusable workflows as typed graphs, with ports of type <span className="font-mono">text/json/diff/report/file/ref</span>. The daemon validates each one when you save it.</p>
         </header>
 
-        <div className="grid gap-4 lg:grid-cols-[390px_1fr]">
-          <NewPlaybookCard />
+        <PanelError panel="playbooks" />
+        <div className="grid gap-4 lg:grid-cols-[430px_1fr]">
+          <NewPlaybookCard slugRef={slugRef} />
           <section className="space-y-3">
             {state.playbooks.map((playbook) => <PlaybookCard key={playbook.id} playbook={playbook} />)}
-            {state.playbooks.length === 0 && <div className="soft-card rounded-[1.6rem] p-6 text-center text-sm font-bold text-slate-500">No playbooks yet — compile one from Markdown to begin.</div>}
+            {state.playbooks.length === 0 && !state.panelErrors.playbooks && (
+              <EmptyState
+                title="No playbooks yet"
+                mascot="cozy"
+                action={
+                  <button type="button" onClick={() => slugRef.current?.focus()} className="cute-button rounded-full px-4 py-2 text-xs font-black">
+                    Start from the template
+                  </button>
+                }
+              >
+                The starter playbook is ready on the form — name it and save.
+              </EmptyState>
+            )}
           </section>
         </div>
 
+        {state.connectionMode === 'demo' && (
         <section className="glass-panel overflow-hidden rounded-[1.8rem] p-4">
+          <h2 className="mb-3 text-sm font-black text-slate-800">Example pipeline <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-800 uppercase">demo sample</span></h2>
           <div className="grid gap-4 md:grid-cols-3">
             {playbookNodes.map((node, index) => (
               <div key={node.id} className={cx('relative', node.x)}>
@@ -408,9 +452,10 @@ export function PlaybooksView() {
             ))}
           </div>
           <div className="mt-5 rounded-3xl border border-dashed border-sky-200 bg-sky-50/50 p-3 text-xs font-bold text-slate-600">
-            Retry loop: verify failure → self-heal worker (max 3) → verify again; deterministic stuck escalation raises a Needs You card instead of burning quota forever.
+            Retry loop: verify failure → self-heal worker (max 3) → verify again, then ask a human instead of looping forever.
           </div>
         </section>
+        )}
       </div>
     </div>
   );

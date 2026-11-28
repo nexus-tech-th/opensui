@@ -1,4 +1,5 @@
-import type { DropletEyewear, DropletHeadgear } from '../../types/protocol';
+import type { DropletEyewear, DropletHeadgear, DropletShape } from '../../types/protocol';
+import { DRAGON_MUZZLE, dragonMuzzleZ, frontSurfaceZ } from './geometry';
 
 export function DropletHeadgearMesh({ headgear, accentColor }: { headgear: DropletHeadgear; accentColor: string }) {
   if (headgear === 'none') return null;
@@ -99,12 +100,14 @@ export function DropletHeadgearMesh({ headgear, accentColor }: { headgear: Dropl
   );
 }
 
-export function DropletEyewearMesh({ eyewear, accentColor }: { eyewear: DropletEyewear; accentColor: string }) {
+export function DropletEyewearMesh({ shape, eyewear, accentColor }: { shape: DropletShape; eyewear: DropletEyewear; accentColor: string }) {
   if (eyewear === 'none') return null;
+  // Just in front of the eyes, which themselves rest on the body.
+  const depth = Math.max(frontSurfaceZ(shape, 0.28, 0.23), frontSurfaceZ(shape, 0, 0.25) - 0.04) + 0.09;
 
   if (eyewear === 'nerd_glasses') {
     return (
-      <group position={[0, 0.24, 0.86]}>
+      <group position={[0, 0.24, depth]}>
         {[-0.28, 0.28].map((x) => (
           <mesh key={x} position={[x, 0, 0]}>
             <torusGeometry args={[0.17, 0.018, 8, 28]} />
@@ -121,7 +124,7 @@ export function DropletEyewearMesh({ eyewear, accentColor }: { eyewear: DropletE
 
   if (eyewear === 'pixel_shades') {
     return (
-      <group position={[0, 0.25, 0.86]}>
+      <group position={[0, 0.25, depth]}>
         {[-0.25, 0.25].map((x) => (
           <group key={x} position={[x, 0, 0]}>
             <mesh>
@@ -143,7 +146,7 @@ export function DropletEyewearMesh({ eyewear, accentColor }: { eyewear: DropletE
   }
 
   return (
-    <group position={[0, 0.25, 0.87]}>
+    <group position={[0, 0.25, depth + 0.01]}>
       <mesh scale={[1, 0.58, 0.28]}>
         <boxGeometry args={[0.74, 0.28, 0.12]} />
         <meshPhysicalMaterial
@@ -165,6 +168,7 @@ export function DropletEyewearMesh({ eyewear, accentColor }: { eyewear: DropletE
 }
 
 export function DragonFeatures({ accentColor }: { accentColor: string }) {
+  const muzzle = dragonMuzzleZ();
   return (
     <group>
       {[-0.3, 0.3].map((x) => (
@@ -173,12 +177,12 @@ export function DragonFeatures({ accentColor }: { accentColor: string }) {
           <meshStandardMaterial color={accentColor} roughness={0.35} />
         </mesh>
       ))}
-      <mesh position={[0, -0.03, 0.83]} scale={[0.25, 0.16, 0.15]}>
+      <mesh position={[0, DRAGON_MUZZLE.y, muzzle]} scale={[0.25, 0.16, DRAGON_MUZZLE.halfDepth]}>
         <sphereGeometry args={[1, 20, 12]} />
         <meshStandardMaterial color={accentColor} roughness={0.42} transparent opacity={0.74} />
       </mesh>
       {[-0.07, 0.07].map((x) => (
-        <mesh key={x} position={[x, -0.02, 0.96]} scale={[0.018, 0.012, 0.01]}>
+        <mesh key={x} position={[x, 0.05, muzzle + DRAGON_MUZZLE.halfDepth * 0.86]} scale={[0.018, 0.012, 0.01]}>
           <sphereGeometry args={[1, 8, 6]} />
           <meshBasicMaterial color="#263449" />
         </mesh>

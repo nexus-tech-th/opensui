@@ -1,36 +1,99 @@
 import { useEffect, type RefObject } from 'react';
-import { Canvas, useThree } from '@react-three/fiber';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { View } from '@react-three/drei/web/View';
-import { adaptiveFrameIntervalMs } from './frameBudget';
+import { NeutralToneMapping } from 'three';
+import { useReducedMotion } from '../../hooks/useReducedMotion';
+import {
+  adaptiveFrameIntervalMs,
+  boostFrameBudget,
+  setFrameBudgetReducedMotion,
+  shouldRenderDroplets,
+  subscribeFrameBudget,
+} from './frameBudget';
+import { trackPointer } from './pointer';
+import { sweepDroplets } from './viewRegistry';
 
-function AdaptiveFrameAdvance() {
+/** Drives `frameloop="never"`: draws at the budgeted rate and stops dead when nothing is visible. */
+function FrameDriver() {
   const advance = useThree((state) => state.advance);
 
   useEffect(() => {
     let frame = 0;
+    let running = false;
     let last = Number.NEGATIVE_INFINITY;
+
     const loop = (timestamp: number) => {
-      if (timestamp - last >= adaptiveFrameIntervalMs()) {
+      if (!shouldRenderDroplets(document.hidden)) {
+        // One final pass so the last droplet does not linger on the overlay, then go quiet.
+        advance(timestamp / 1000, true);
+        running = false;
+        return;
+      }
+      // Half a millisecond of slack keeps 60fps from degrading to 30 on timestamp jitter.
+      if (timestamp - last >= adaptiveFrameIntervalMs(timestamp) - 0.5) {
         last = timestamp;
         advance(timestamp / 1000, true);
       }
       frame = window.requestAnimationFrame(loop);
     };
-    frame = window.requestAnimationFrame(loop);
-    return () => window.cancelAnimationFrame(frame);
+    const wake = () => {
+      if (running) return;
+      running = true;
+      frame = window.requestAnimationFrame(loop);
+    };
+    const follow = () => boostFrameBudget();
+
+    const unsubscribe = subscribeFrameBudget(wake);
+    const untrack = trackPointer();
+    document.addEventListener('visibilitychange', wake);
+    document.addEventListener('transitionend', follow, true);
+    window.addEventListener('scroll', follow, { capture: true, passive: true });
+    window.addEventListener('resize', follow, { passive: true });
+    wake();
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      unsubscribe();
+      untrack();
+      document.removeEventListener('visibilitychange', wake);
+      document.removeEventListener('transitionend', follow, true);
+      window.removeEventListener('scroll', follow, { capture: true });
+      window.removeEventListener('resize', follow);
+    };
   }, [advance]);
 
   return null;
 }
 
+/**
+ * Views draw with `autoClear` off, so the overlay is wiped once per frame before any of them.
+ * The priority sits below drei's views (1) and also disables R3F's own default render.
+ */
+function SweepAndClear() {
+  useFrame(({ gl }) => {
+    sweepDroplets();
+    gl.setScissorTest(false);
+    gl.clear(true, true, true);
+  }, 0.5);
+  return null;
+}
+
 export default function SharedDropletCanvasImpl({ eventSource }: { eventSource: RefObject<HTMLElement> }) {
+  const reducedMotion = useReducedMotion();
+  useEffect(() => setFrameBudgetReducedMotion(reducedMotion), [reducedMotion]);
+
   return (
     <Canvas
       frameloop="never"
       eventSource={eventSource}
       camera={{ position: [0, 0, 4.25], fov: 38, near: 0.1, far: 40 }}
       dpr={[1, 1.8]}
-      gl={{ alpha: true, antialias: true, powerPreference: 'high-performance' }}
+      // `default` lets laptops stay on the integrated GPU.
+      gl={{ alpha: true, antialias: true, powerPreference: 'default' }}
+      // Neutral keeps each agent's own colour; the default filmic curve washed pastels out.
+      onCreated={({ gl }) => {
+        gl.toneMapping = NeutralToneMapping;
+      }}
       style={{
         position: 'fixed',
         inset: 0,
@@ -39,8 +102,10 @@ export default function SharedDropletCanvasImpl({ eventSource }: { eventSource: 
         zIndex: 60,
         pointerEvents: 'none',
       }}
+      aria-hidden
     >
-      <AdaptiveFrameAdvance />
+      <FrameDriver />
+      <SweepAndClear />
       <View.Port />
     </Canvas>
   );

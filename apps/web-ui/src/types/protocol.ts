@@ -166,7 +166,8 @@ export type WorkState =
 export type RuntimeInstructionsProfile = 'orchestrator' | 'worker' | 'routine';
 export type MessageRole = 'user' | 'assistant' | 'system' | 'subagent_result' | 'tool_summary';
 export type CreatedBy = 'user' | 'agent' | 'system' | 'routine' | 'subagent_wakeup';
-export type QueueMode = 'QUEUE' | 'STEER' | 'RESTART';
+/** Wire value for `POST /api/threads/{id}/messages` `mode` (lowercase on the wire). */
+export type MessageMode = 'queue' | 'steer' | 'restart';
 
 export interface Thread {
   id: string;
@@ -243,6 +244,9 @@ export interface DelegatedTask {
   max_retries: number;
   retry_count: number;
   output_schema: unknown | null;
+  /** Provider/model that actually runs the child. Absent on daemons older than the Wave 3 contract. */
+  provider?: string | null;
+  model?: string | null;
   work_state: WorkState;
   summary: string | null;
   output_json: unknown | null;
@@ -251,7 +255,13 @@ export interface DelegatedTask {
   updated_at: string;
 }
 
-export type AttentionKind = 'DIFF_APPROVAL' | 'ARCHITECTURE_QUESTION' | 'SECRET_REQUEST' | 'BUILD_BLOCKER';
+export type AttentionKind =
+  | 'DIFF_APPROVAL'
+  | 'ARCHITECTURE_QUESTION'
+  | 'SECRET_REQUEST'
+  | 'BUILD_BLOCKER'
+  /** Raised when a verify command needs explicit human approval before it may run. */
+  | 'COMMAND_APPROVAL';
 
 export interface AttentionItem {
   id: string;
@@ -297,39 +307,61 @@ export type WsServerEvent =
   | { type: 'attention_raised'; item: AttentionItem }
   | { type: 'attention_resolved'; attention_id: string };
 
-export type SandboxTier = 'Tier0LocalTrusted' | 'Tier1OsSandbox' | 'Tier2RootlessContainer' | 'Tier3MicroVm';
+/** Lowercase tier ids as returned by `GET /api/sandbox/capabilities`. */
+export type SandboxTierId = 'tier0' | 'tier1' | 'tier2';
 
+/** `GET /api/providers` */
 export interface ProviderCapability {
-  id?: string;
-  provider?: string;
-  display_name?: string;
-  models?: string[];
-  available?: boolean;
-  [key: string]: unknown;
+  provider_id: string;
+  display_name: string;
+  binary_available: boolean;
+  models: string[];
+  supports_mcp: boolean;
+  supports_resume: boolean;
+  supports_native_compact?: boolean;
 }
 
-export type MissionStatus =
-  | 'DRAFT'
-  | 'SCOPING'
-  | 'NEEDS_INPUT'
-  | 'PLAN_READY'
-  | 'AWAITING_APPROVAL'
-  | 'EXECUTING'
-  | 'WAITING_FOR_WORKERS'
-  | 'VERIFYING'
-  | 'REVIEWING'
-  | 'LEARNING'
-  | 'WATCHING'
-  | 'BLOCKED_NEEDS_HUMAN'
-  | 'PAUSED'
-  | 'COMPLETING'
-  | 'COMPLETE'
-  | 'FAILED';
+export const MISSION_KINDS = [
+  'GREENFIELD_BUILD',
+  'PARITY_SYNC',
+  'BACKLOG_SWEEP',
+  'PR_WATCH',
+  'DEPENDENCY_UPGRADE',
+  'CUSTOM',
+] as const;
+
+export type MissionKind = (typeof MISSION_KINDS)[number];
+
+export const MISSION_STATUSES = [
+  'DRAFT',
+  'SCOPING',
+  'NEEDS_INPUT',
+  'PLAN_READY',
+  'AWAITING_APPROVAL',
+  'ACTIVE',
+  'EXECUTING',
+  'WAITING_FOR_WORKERS',
+  'VERIFYING',
+  'REVIEWING',
+  'LEARNING',
+  'WATCHING',
+  'BLOCKED_NEEDS_HUMAN',
+  'PAUSED',
+  'REPLANNING',
+  'COMPLETING',
+  'COMPLETE',
+  'FAILED',
+  'CANCELLED',
+] as const;
+
+/** `UNKNOWN` is a client-only sentinel so an unrecognised status is never relabelled as something else. */
+export type MissionStatus = (typeof MISSION_STATUSES)[number] | 'UNKNOWN';
 
 export interface MissionSummaryDto {
   id: string;
   title: string;
-  mode: string;
+  /** Canonical `MissionKind`; kept as a string so unknown daemon values are shown honestly. */
+  mode: MissionKind | (string & {});
   status: MissionStatus;
   progress_pct: number;
   active_items: number;
@@ -340,7 +372,7 @@ export interface MissionSummaryDto {
 
 export interface CreateMissionRequest {
   title: string;
-  mode: string;
+  mode: MissionKind;
   repo_path?: string;
   goal?: string;
 }
@@ -363,6 +395,8 @@ export interface CreatePlaybookRequest {
 
 export interface QuotaProviderLimitDto {
   provider_id: string;
+  /** Distinguishes pooled accounts of the same provider. */
+  account_id?: string | null;
   label: string;
   account_email?: string | null;
   used_pct: number;
@@ -474,7 +508,7 @@ export interface ForgePrGuideDto {
 }
 
 export interface SandboxTierCapabilityDto {
-  tier: string;
+  tier: SandboxTierId | (string & {});
   available: boolean;
   label: string;
 }
@@ -493,10 +527,28 @@ export interface ConnectPairRequest {
 
 export interface ConnectPairingSessionDto {
   session_id: string;
+  /** Contains the one-time pre-shared key. Encode into a QR matrix only — never render as text. */
   qr_uri: string;
+  /** 12-character Crockford code, `XXXX-XXXX-XXXX`. */
   short_code: string;
+  /** Pre-handshake value. It is NOT a verified SAS and must not be presented as one. */
   sas_fingerprint: string;
+  sas_verified?: boolean;
   expires_at: string;
+}
+
+export interface ConnectPairCompleteRequest {
+  session_id: string;
+  short_code: string;
+  device_name?: string;
+  platform?: string;
+}
+
+export interface ConnectPairCompleteResponse {
+  device: ConnectDeviceDto;
+  /** SAS derived from the completed Noise transcript. */
+  sas_fingerprint: string;
+  verified: boolean;
 }
 
 export interface ConnectDeviceDto {
@@ -512,4 +564,45 @@ export interface ConnectDeviceDto {
 export interface ConnectRevokeDeviceResponse {
   device_id: string;
   revoked: true;
+}
+
+/** `POST /api/secrets`. The raw `value` is sent once and never retained by this client. */
+export interface CreateSecretRequest {
+  name: string;
+  value: string;
+  scope_thread_id?: string;
+}
+
+export interface CreateSecretResponse {
+  /** Opaque reference. Safe to hold in memory and forward; it is not the secret. */
+  secret_ref: string | Record<string, unknown>;
+  name: string;
+}
+
+export type ForgeReviewDecision = 'approve' | 'request_changes';
+
+export interface ForgeReviewRequest {
+  decision: ForgeReviewDecision;
+  comment?: string;
+}
+
+export interface ForgeReviewResponse {
+  pr_id: string;
+  decision: ForgeReviewDecision;
+  status: string;
+}
+
+export interface UpdateAgentRequest {
+  name?: string;
+  role_title?: string;
+  droplet_config?: SuiDropletConfig;
+  primary_provider?: string;
+  primary_model?: string;
+  reasoning_effort?: string;
+  access_policy?: AccessPolicy;
+  status?: AgentStatus;
+}
+
+export interface PauseAllAgentsResponse {
+  paused_count: number;
 }

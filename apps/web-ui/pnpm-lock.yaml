@@ -14,6 +14,9 @@ importers:
       '@react-three/fiber':
         specifier: 9.1.2
         version: 9.1.2(@types/react@19.1.6)(react-dom@19.1.0(react@19.1.0))(react@19.1.0)(three@0.176.0)
+      '@tauri-apps/api':
+        specifier: 2.12.4
+        version: 2.12.4
       lucide-react:
         specifier: 0.511.0
         version: 0.511.0(react@19.1.0)
@@ -653,6 +656,9 @@ packages:
     resolution: {integrity: sha512-tYa2fO3zDe41I7WqijyVbRd8oWT0aEID1Eokz5hMT6wShLIHj3yvwj9XbfuloHP9glZ6H+aG2AN/+ZrxJ1Y5RQ==}
     peerDependencies:
       vite: ^5.2.0 || ^6
+
+  '@tauri-apps/api@2.12.4':
+    resolution: {integrity: sha512-pVmfis+4zT8H0Qhp3xPZx9Ju7kpzvA6rr/PSJPyuwfvucTQ8sVt61NYU9KMkK703UFlYadFmjKA4HhybOtN0gg==}
 
   '@testing-library/dom@10.4.0':
     resolution: {integrity: sha512-pemlzrSESWbdAloYml3bAJMEfNh1Z7EduzqPKprCH5S341frlpYnUEW0H72dLxa6IsYr+mPno20GiSm+h9dEdQ==}
@@ -2224,6 +2230,8 @@ snapshots:
       '@tailwindcss/oxide': 4.1.7
       tailwindcss: 4.1.7
       vite: 6.3.5(@types/node@26.6.11)(jiti@2.7.0)(lightningcss@1.30.1)
+
+  '@tauri-apps/api@2.12.4': {}
 
   '@testing-library/dom@10.4.0':
     dependencies:

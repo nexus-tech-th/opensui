@@ -52,6 +52,13 @@ describe('rich offline demo workspace integrity', () => {
     expect(demo.attention.length).toBeGreaterThan(0);
   });
 
+  it('carries no real-looking personal data in an MIT-licensed repo', () => {
+    const seeded = JSON.stringify(createDemoWorkspace());
+    // Only reserved example addresses, and no "<someone>'s iPhone" device names.
+    expect(seeded).not.toMatch(/[\w.+-]+@(?!example\.com)[\w-]+\.[a-z]{2,}/i);
+    expect(seeded).not.toMatch(/\p{L}+['\u2019]s (iPhone|iPad|MacBook)/u);
+  });
+
   it('seeds all Wave 2 demo datasets and valid droplet vocabularies', () => {
     const demo = createDemoWorkspace();
     expect(demo.missions.length).toBeGreaterThan(0);
@@ -73,9 +80,12 @@ describe('rich offline demo workspace integrity', () => {
 
   it('creates coherent pairing sessions and mobile PR guides', () => {
     const pairing = createDemoPairingSession('Test Phone');
-    expect(pairing.short_code).toMatch(/^[0-9A-HJKMNP-TV-Z]{8}$/);
-    expect(pairing.qr_uri).toContain('opensui://connect/pair');
-    expect(pairing.sas_fingerprint).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/);
+    expect(pairing.short_code).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
+    expect(pairing.qr_uri).toContain('opensui://pair?');
+    expect(pairing.qr_uri).not.toContain('psk=');
+    // No SAS exists until a handshake completes, and the demo must not pretend otherwise.
+    expect(pairing.sas_fingerprint).toBe('');
+    expect(pairing.sas_verified).toBe(false);
     expect(new Date(pairing.expires_at).getTime()).toBeGreaterThan(Date.now());
 
     const guide = createDemoForgePrGuide('pr_login_parity');
