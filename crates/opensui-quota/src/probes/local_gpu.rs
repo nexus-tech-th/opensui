@@ -17,7 +17,9 @@ pub struct LocalGpuProbe {
 
 impl std::fmt::Debug for LocalGpuProbe {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("LocalGpuProbe").finish_non_exhaustive()
+        formatter
+            .debug_struct("LocalGpuProbe")
+            .finish_non_exhaustive()
     }
 }
 
@@ -58,7 +60,12 @@ impl LocalGpuProbe {
         let total = total_memory_bytes.or_else(|| {
             util::f64_at(
                 payload,
-                &["total_memory_bytes", "totalMemoryBytes", "total_vram_bytes", "totalVramBytes"],
+                &[
+                    "total_memory_bytes",
+                    "totalMemoryBytes",
+                    "total_vram_bytes",
+                    "totalVramBytes",
+                ],
             )
         });
         let memory_percent = total
@@ -126,12 +133,20 @@ impl LocalGpuProbe {
         .clamp(0.0, 100.0);
         let running = first_metric(
             &values,
-            &["vllm:num_requests_running", "vllm_num_requests_running", "num_requests_running"],
+            &[
+                "vllm:num_requests_running",
+                "vllm_num_requests_running",
+                "num_requests_running",
+            ],
         )
         .unwrap_or(0.0);
         let waiting = first_metric(
             &values,
-            &["vllm:num_requests_waiting", "vllm_num_requests_waiting", "num_requests_waiting"],
+            &[
+                "vllm:num_requests_waiting",
+                "vllm_num_requests_waiting",
+                "num_requests_waiting",
+            ],
         )
         .unwrap_or(0.0);
         let queue_pressure = if waiting <= 0.0 {
@@ -233,7 +248,20 @@ impl ProviderQuotaProbe for LocalGpuProbe {
                 checked_at,
             )));
         }
-        if let Some(url) = input.instance_environment.get("ollama_url") {
+        if let Some(url) = util::env_value(
+            &input.instance_environment,
+            &[
+                "ollama_url",
+                "OLLAMA_URL",
+                "OPENSUI_OLLAMA_URL",
+                "OLLAMA_HOST",
+            ],
+        ) {
+            let url = if url.starts_with("http://") || url.starts_with("https://") {
+                url
+            } else {
+                format!("http://{url}")
+            };
             let payload = self
                 .client
                 .get(format!("{}/api/ps", url.trim_end_matches('/')))
@@ -254,7 +282,10 @@ impl ProviderQuotaProbe for LocalGpuProbe {
                 total_memory,
             )));
         }
-        if let Some(url) = input.instance_environment.get("vllm_metrics_url") {
+        if let Some(url) = util::env_value(
+            &input.instance_environment,
+            &["vllm_metrics_url", "VLLM_METRICS_URL"],
+        ) {
             let metrics = self
                 .client
                 .get(url)
@@ -298,7 +329,8 @@ mod tests {
     #[test]
     fn parses_ollama_memory_pressure() {
         let payload = serde_json::json!({"models":[{"name":"qwen", "size_vram": 4_000_000_000.0}]});
-        let snapshot = LocalGpuProbe::parse_ollama_ps(&payload, "local", Utc::now(), Some(8_000_000_000.0));
+        let snapshot =
+            LocalGpuProbe::parse_ollama_ps(&payload, "local", Utc::now(), Some(8_000_000_000.0));
         assert_eq!(snapshot.windows[0].used_percent, 50.0);
     }
 }

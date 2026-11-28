@@ -8,6 +8,33 @@ use serde::{Deserialize, Serialize};
 use crate::error::QuotaResult;
 use crate::types::{ProbeEvidence, ProviderAccount, QuotaSnapshot, QuotaWindow};
 
+/// Canonicalize provider spellings across the ACP surface (`claude-code`, `local`)
+/// and quota-probe implementations (`claude`, `local-gpu`/`local_gpu`). Unknown
+/// providers are preserved in lowercase hyphenated form rather than rejected so
+/// externally registered probes remain extensible.
+pub fn canonical_provider_id(provider: &str) -> String {
+    let trimmed = provider.trim().to_ascii_lowercase();
+    let compact: String = trimmed
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    match compact.as_str() {
+        "claude" | "claudecode" | "claudecli" | "claudeagent" => "claude-code".to_string(),
+        "local" | "localgpu" | "localmodel" | "localserver" | "ollama" | "vllm" => {
+            "local".to_string()
+        }
+        "codex" | "codexcli" | "openaicodex" => "codex".to_string(),
+        "opencode" | "opencodecli" | "opencodego" | "opencodev2" => "opencode".to_string(),
+        "gemini" | "geminicli" => "gemini".to_string(),
+        "devin" | "devincli" | "acpregistrydevin" => "devin".to_string(),
+        _ => trimmed.replace('_', "-"),
+    }
+}
+
+pub fn provider_ids_match(left: &str, right: &str) -> bool {
+    canonical_provider_id(left) == canonical_provider_id(right)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeReason {
@@ -219,7 +246,10 @@ pub fn merge_window_updates(
 ) -> Vec<QuotaWindow> {
     let mut merged = previous.to_vec();
     for update in updates {
-        if let Some(existing) = merged.iter_mut().find(|window| window.id == update.window_id) {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|window| window.id == update.window_id)
+        {
             apply_window_update(existing, update);
         } else if update.used_percent.is_some() || update.label.is_some() {
             let duration = update.window_duration_mins;
@@ -255,17 +285,21 @@ impl ProbeRegistry {
     }
 
     pub fn register(&mut self, provider: impl Into<String>, probe: Arc<dyn ProviderQuotaProbe>) {
-        self.probes.insert(provider.into(), probe);
+        let provider = canonical_provider_id(&provider.into());
+        self.probes.insert(provider, probe);
     }
 
     pub fn probe_for(&self, provider: &str) -> Option<Arc<dyn ProviderQuotaProbe>> {
-        self.probes.get(provider).cloned()
+        self.probes.get(&canonical_provider_id(provider)).cloned()
     }
 
     pub async fn probe(&self, input: QuotaProbeInput) -> QuotaResult<QuotaProbeOutput> {
         let provider = input.provider_account.provider.clone();
+        let canonical = canonical_provider_id(&provider);
         let probe = self.probe_for(&provider).ok_or_else(|| {
-            crate::error::QuotaError::Unavailable(format!("no quota probe registered for {provider}"))
+            crate::error::QuotaError::Unavailable(format!(
+                "no quota probe registered for {provider} (canonical {canonical})"
+            ))
         })?;
         probe.probe(input).await
     }
@@ -273,5 +307,59 @@ impl ProbeRegistry {
     pub fn parse_stream_event(&self, event: &ProviderStreamEvent) -> Option<QuotaWindowUpdate> {
         self.probe_for(&event.provider)
             .and_then(|probe| probe.parse_stream_event(event))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_provider_ids_cover_surface_and_probe_spellings() {
+        assert_eq!(
+            canonical_provider_id("claude"),
+            canonical_provider_id("claude-code")
+        );
+        assert_eq!(
+            canonical_provider_id("claude_code"),
+            canonical_provider_id("claude-code")
+        );
+        assert_eq!(
+            canonical_provider_id("local"),
+            canonical_provider_id("local_gpu")
+        );
+        assert_eq!(
+            canonical_provider_id("local-gpu"),
+            canonical_provider_id("local")
+        );
+        assert_eq!(
+            canonical_provider_id("ollama"),
+            canonical_provider_id("local")
+        );
+        assert_eq!(
+            canonical_provider_id("vllm"),
+            canonical_provider_id("local")
+        );
+        assert_eq!(
+            canonical_provider_id("acpRegistry_devin"),
+            canonical_provider_id("devin")
+        );
+        assert_eq!(canonical_provider_id("Custom_Provider"), "custom-provider");
+        assert!(provider_ids_match("claude", "claude-code"));
+    }
+
+    #[test]
+    fn registry_resolves_aliases_in_both_directions() {
+        let probe = Arc::new(crate::probes::MockQuotaProbe::failing("claude", "stop"));
+        let mut registry = ProbeRegistry::new();
+        registry.register("claude", probe);
+        assert!(registry.probe_for("claude-code").is_some());
+        assert!(registry.probe_for("claude").is_some());
+
+        let local = Arc::new(crate::probes::MockQuotaProbe::failing("local-gpu", "stop"));
+        let mut local_registry = ProbeRegistry::new();
+        local_registry.register("local-gpu", local);
+        assert!(local_registry.probe_for("local").is_some());
+        assert!(local_registry.probe_for("local_gpu").is_some());
     }
 }
