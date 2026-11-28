@@ -92,9 +92,9 @@ function validateDesktopContract() {
   expectEqual(config.version, '0.1.0', 'version');
 
   expectEqual(config.build?.beforeDevCommand, 'pnpm --dir ../web-ui dev', 'build.beforeDevCommand');
-  expectEqual(config.build?.devUrl, 'http://localhost:5173', 'build.devUrl');
+  expectEqual(config.build?.devUrl, 'http://127.0.0.1:5173', 'build.devUrl');
   expectEqual(config.build?.beforeBuildCommand, 'pnpm --dir ../web-ui build', 'build.beforeBuildCommand');
-  expectEqual(config.build?.frontendDist, '../web-ui/dist', 'build.frontendDist');
+  expectEqual(config.build?.frontendDist, '../../web-ui/dist', 'build.frontendDist');
 
   const windows = config.app?.windows;
   if (!Array.isArray(windows)) {
@@ -130,7 +130,7 @@ function validateDesktopContract() {
   const csp = config.app?.security?.csp;
   expectType(csp, 'string', 'app.security.csp');
   if (typeof csp === 'string') {
-    for (const required of ['http://127.0.0.1:4310', 'ws://127.0.0.1:4310', 'ipc:', 'http://ipc.localhost']) {
+    for (const required of ['http://127.0.0.1:4310', 'ws://127.0.0.1:4310', 'http://127.0.0.1:5173', 'ws://127.0.0.1:5173', 'ipc:', 'http://ipc.localhost']) {
       if (!csp.includes(required)) fail(`app.security.csp does not allow required daemon/IPC source ${required}`);
     }
   }
@@ -202,42 +202,30 @@ function validateIcons() {
   }
 }
 
-function validateWebUiPathShim() {
+function validateWebUiDistPath() {
   if (!config) return;
-  const shim = path.join(desktopRoot, 'web-ui');
-  const expectedTarget = path.resolve(desktopRoot, '..', 'web-ui');
-  if (!fs.existsSync(shim)) {
-    fail('missing apps/desktop/web-ui symlink required by the intentionally stable ../web-ui Tauri paths');
-    return;
+  const legacyShim = path.join(desktopRoot, 'web-ui');
+  if (fs.existsSync(legacyShim)) {
+    fail('apps/desktop/web-ui must be removed; frontendDist now uses the cross-platform ../../web-ui/dist path');
   }
-  try {
-    const stat = fs.lstatSync(shim);
-    if (!stat.isSymbolicLink()) {
-      fail('apps/desktop/web-ui must be a symlink to ../web-ui');
-    } else {
-      const target = path.resolve(desktopRoot, fs.readlinkSync(shim));
-      if (target !== expectedTarget) {
-        fail(`apps/desktop/web-ui points to ${target}, expected ${expectedTarget}`);
-      }
-    }
-    if (!fs.existsSync(path.join(expectedTarget, 'package.json'))) {
-      fail('apps/web-ui/package.json is missing; the desktop wrapper cannot start the Vite frontend');
-    }
-    const resolvedDist = path.resolve(srcTauri, config.build.frontendDist);
-    const expectedDist = path.join(shim, 'dist');
-    if (resolvedDist !== expectedDist) {
-      fail(`frontendDist resolves to ${resolvedDist}, expected ${expectedDist}`);
-    }
-    note('frontendDist path shim resolves through apps/desktop/web-ui to apps/web-ui/dist after the web UI build');
-  } catch (error) {
-    fail(`unable to validate apps/desktop/web-ui symlink: ${error.message}`);
+
+  const webUiRoot = path.resolve(desktopRoot, '..', 'web-ui');
+  if (!fs.existsSync(path.join(webUiRoot, 'package.json'))) {
+    fail('apps/web-ui/package.json is missing; the desktop wrapper cannot start the Vite frontend');
+  }
+  const resolvedDist = path.resolve(srcTauri, config.build.frontendDist);
+  const expectedDist = path.join(webUiRoot, 'dist');
+  if (resolvedDist !== expectedDist) {
+    fail(`frontendDist resolves to ${resolvedDist}, expected ${expectedDist}`);
+  } else {
+    note('frontendDist uses the cross-platform ../../web-ui/dist path directly from src-tauri');
   }
 }
 
 validateDesktopContract();
 validateCapabilityContract();
 validateIcons();
-validateWebUiPathShim();
+validateWebUiDistPath();
 await schemaValidate();
 
 for (const message of notes) console.log(`ok: ${message}`);

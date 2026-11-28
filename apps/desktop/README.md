@@ -4,11 +4,11 @@
 
 ## What it wraps
 
-- **Development:** `tauri dev` loads `http://localhost:5173`. The configured `beforeDevCommand` runs `pnpm --dir ../web-ui dev` from `apps/desktop`, starting the Vite UI and its proxy to the daemon.
-- **Production:** `tauri build` runs `pnpm --dir ../web-ui build` and embeds the configured `../web-ui/dist` frontend.
+- **Development:** `tauri dev` loads `http://127.0.0.1:5173`. The configured `beforeDevCommand` runs `pnpm --dir ../web-ui dev` from `apps/desktop`, starting the Vite UI and its proxy to the daemon.
+- **Production:** `tauri build` runs `pnpm --dir ../web-ui build` and embeds the configured `../../web-ui/dist` frontend.
 - **Daemon:** the desktop control plane expects the local Rust daemon from `opensui serve` at `http://127.0.0.1:4310` by default. The health probe is `GET /health`; realtime traffic uses `/ws`. The Rust desktop state model refuses accidental non-loopback daemon binds unless remote access is explicitly enabled.
 
-Tauri resolves `build.frontendDist` relative to `src-tauri/tauri.conf.json`. Because the specification keeps the stable path string `../web-ui/dist`, this directory contains the committed symlink `apps/desktop/web-ui -> ../web-ui`. Through that shim, `src-tauri/../web-ui/dist` resolves to the real `apps/web-ui/dist` without copying or editing the web UI. The same shim also makes the configured hook commands unambiguous if they are ever invoked from `src-tauri`.
+Tauri resolves `build.frontendDist` relative to `src-tauri/tauri.conf.json`. The direct `../../web-ui/dist` path resolves to the real `apps/web-ui/dist` identically on Linux, macOS, and Windows; no Unix-only symlink or copied frontend is required.
 
 ## Commands
 
@@ -21,15 +21,23 @@ pnpm dev
 pnpm build
 ```
 
-- `pnpm check` parses `tauri.conf.json` and `capabilities/default.json`, validates them against the pinned Tauri v2 JSON schema shipped by `@tauri-apps/cli`, checks the exact OpenSUI window contract, verifies least-privilege capability constraints, and validates the SVG/PNG icons plus the `web-ui` path shim.
+- `pnpm check` parses `tauri.conf.json` and `capabilities/default.json`, validates them against the pinned Tauri v2 JSON schema shipped by `@tauri-apps/cli`, checks the exact OpenSUI window contract, verifies least-privilege capability constraints, and validates the SVG/PNG icons plus the cross-platform `../../web-ui/dist` frontend path.
 - `pnpm dev` runs the same check, starts the web UI dev server, and launches the native shell.
 - `pnpm build` runs the same check, builds the web UI, compiles the Rust host, and creates platform bundles.
 
-The daemon is started separately during this scaffold phase:
+Daemon lifecycle is supervised by the desktop host when explicitly enabled:
+
+```bash
+OPENSUI_AUTOSTART_DAEMON=true pnpm dev
+```
+
+In that mode the Tauri host spawns `opensui serve --bind 127.0.0.1:4310` (or the configured loopback `OPENSUI_DAEMON_URL` port), polls `GET /health` only over loopback, and terminates then reaps the child during application exit, falling back to a force kill after the grace period. The `opensui` binary must be on `PATH`. To run the daemon manually instead, leave autostart unset and use:
 
 ```bash
 cargo run -p opensui-cli -- serve --bind 127.0.0.1:4310
 ```
+
+The renderer obtains its connection through the audited `get_daemon_connection` IPC command, which returns `{ base_url, ws_url, token }`. The optional bearer token is read at invocation time from `<OPENSUI_DATA_DIR or ~/.opensui>/daemon.token`, trimmed, and never written to desktop logs or persistent Rust state. A missing or empty token file is represented as `null` so first-run development remains possible before the daemon creates its per-install token.
 
 ## Windows and desk pet contract
 
@@ -45,6 +53,7 @@ Rust IPC commands exposed by the scaffold:
 - `toggle_desk_pet`
 - `set_desk_pet_mood`
 - `get_daemon_endpoint`
+- `get_daemon_connection`
 - `get_desktop_status`
 
 The system tray model contains exactly the primary actions `Show OpenSUI`, `Toggle Floating Desk Pet`, `Needs You Inbox`, `Pause All Agents`, and `Quit`.
@@ -57,10 +66,11 @@ This host was checked before finalizing the crate: `webkit2gtk-4.1`, `javascript
 
 The pure state and policy modules are separated from GUI work:
 
-- `config.rs` — daemon endpoint validation and `DeskPetState` / `DeskPetPosition` / `DeskPetMood` models.
-- `daemon.rs` — launch plan, loopback bind validation, health URL construction, lifecycle transitions, graceful shutdown plan.
-- `tray.rs` — tray menu definition and pure action-to-effect dispatch.
-- `lib.rs` / `main.rs` — Tauri builder, IPC commands, tray wiring, and native window effects.
+- `config.rs` — daemon endpoint validation, data-dir/token resolution, redacted connection DTO, and `DeskPetState` / `DeskPetPosition` / `DeskPetMood` models.
+- `daemon.rs` — loopback-only launch policy, real child-process supervision, health polling, lifecycle transitions, and graceful/force shutdown.
+- `loopback_http.rs` — dependency-free bounded HTTP requests restricted to loopback hosts, with bearer-header injection protection.
+- `tray.rs` — tray menu definition, pure action-to-effect dispatch, and the loopback pause-all daemon API call.
+- `lib.rs` / `main.rs` — Tauri builder, IPC commands, daemon autostart/exit supervision, tray wiring, and native window effects.
 
 Verify the host crate directly with:
 
