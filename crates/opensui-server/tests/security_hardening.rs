@@ -269,3 +269,76 @@ async fn spa_fallback_still_enforces_host_cookie_and_api_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("not_found"));
 }
+
+#[tokio::test]
+async fn tauri_origin_cors_preflight_allowed_while_foreign_origin_blocked() {
+    let (_engine, router) = fixture().await;
+    let auth = loopback();
+
+    // Tauri bundled desktop preflight must return 204 with exact Origin echo (no auth required on OPTIONS).
+    let preflight = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/agents")
+                .header("host", "127.0.0.1:4310")
+                .header("origin", "tauri://localhost")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("tauri://localhost")
+    );
+
+    // Authenticated GET from Tauri origin receives echoed Access-Control-Allow-Origin.
+    let tauri_get = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/api/agents")
+                .header("host", "127.0.0.1:4310")
+                .header("origin", "tauri://localhost")
+                .header("authorization", auth[1].1)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tauri_get.status(), StatusCode::OK);
+    assert_eq!(
+        tauri_get
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("tauri://localhost")
+    );
+
+    // Foreign preflight MUST be rejected 403 with zero CORS headers.
+    let evil_preflight = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/agents")
+                .header("host", "127.0.0.1:4310")
+                .header("origin", "https://evil.example")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evil_preflight.status(), StatusCode::FORBIDDEN);
+    assert!(evil_preflight
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+}

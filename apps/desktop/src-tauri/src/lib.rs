@@ -201,6 +201,11 @@ fn get_desktop_status(state: tauri::State<'_, DesktopState>) -> DesktopStatus {
     state.status()
 }
 
+#[tauri::command]
+fn open_main_window(app: AppHandle) {
+    show_main_window(&app);
+}
+
 fn emit_desk_pet_state(app: &AppHandle, state: &DeskPetState) {
     if let Err(error) = app.emit(EVENT_DESK_PET_STATE, state) {
         eprintln!("failed to emit desk pet state: {error}");
@@ -391,6 +396,7 @@ pub fn run() {
             get_daemon_endpoint,
             get_daemon_connection,
             get_desktop_status,
+            open_main_window,
         ])
         .setup(|app| {
             setup_tray(app)?;

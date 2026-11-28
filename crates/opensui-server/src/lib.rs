@@ -152,29 +152,52 @@ async fn loopback_security_middleware(
         return json_error(StatusCode::FORBIDDEN, "forbidden_host");
     }
 
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let tauri_origin = origin.as_deref().filter(|o| is_tauri_origin(o));
+
     let origin_sensitive = path.starts_with("/api/")
         || path == "/ws"
         || path == "/mcp"
-        || path.starts_with("/routines/");
+        || path.starts_with("/routines/")
+        || path == "/health";
     if origin_sensitive {
-        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            if !valid_loopback_origin(origin) {
+        if let Some(orig) = origin.as_deref() {
+            if !valid_loopback_origin(orig) {
                 return json_error(StatusCode::FORBIDDEN, "forbidden_origin");
             }
+        }
+        if method == Method::OPTIONS {
+            return match tauri_origin {
+                Some(orig) => tauri_preflight_response(orig),
+                None => json_error(StatusCode::FORBIDDEN, "forbidden_origin"),
+            };
         }
     }
 
     let auth_required =
         path.starts_with("/api/") || path == "/ws" || path.starts_with("/routines/");
     if auth_required && !has_valid_daemon_auth(&headers, &query, state.engine.daemon_token()) {
-        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+        let mut resp = json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+        if let Some(orig) = tauri_origin {
+            attach_tauri_cors_headers(&mut resp, orig);
+        }
+        return resp;
     }
 
     let mut response = next.run(req).await;
 
     // Unknown API paths must be machine-readable 404s, never the SPA shell with status 200.
     if path.starts_with("/api/") && response.status() == StatusCode::NOT_FOUND {
-        return json_error(StatusCode::NOT_FOUND, "not_found");
+        response = json_error(StatusCode::NOT_FOUND, "not_found");
+    }
+
+    if origin_sensitive {
+        if let Some(orig) = tauri_origin {
+            attach_tauri_cors_headers(&mut response, orig);
+        }
     }
 
     // The same-origin loopback PWA receives an HttpOnly SameSite cookie. This keeps browser UX
@@ -216,11 +239,42 @@ fn valid_loopback_host(host: Option<&str>) -> bool {
     false
 }
 
-fn valid_loopback_origin(origin: &str) -> bool {
-    if matches!(
+fn is_tauri_origin(origin: &str) -> bool {
+    matches!(
         origin,
         "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
-    ) {
+    )
+}
+
+fn attach_tauri_cors_headers(resp: &mut Response, origin: &str) {
+    if let Ok(val) = origin.parse() {
+        resp.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    }
+    resp.headers_mut()
+        .insert(header::VARY, header::HeaderValue::from_static("Origin"));
+}
+
+fn tauri_preflight_response(origin: &str) -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    attach_tauri_cors_headers(&mut resp, origin);
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+    );
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static("authorization, content-type, x-opensui-token"),
+    );
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        header::HeaderValue::from_static("600"),
+    );
+    resp
+}
+
+fn valid_loopback_origin(origin: &str) -> bool {
+    if is_tauri_origin(origin) {
         return true;
     }
     let Some(rest) = origin

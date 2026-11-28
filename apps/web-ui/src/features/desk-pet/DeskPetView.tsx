@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
 import { DropletView, SharedDropletCanvas } from '../../components/sui-droplet-3d';
 import { defaultDroplet } from '../../lib/demo-data';
-import { isTauriRuntime, startWindowDrag } from '../../lib/tauri';
+import { invokeTauri, isTauriRuntime, startWindowDrag } from '../../lib/tauri';
 import { useDeskPetStatus } from './useDeskPetStatus';
 
 const DRAG_THRESHOLD_PX = 4;
@@ -79,6 +79,13 @@ export function DeskPetView() {
           // A drag ends in a click event too; only a real tap should peek.
           if (dragged.current) dragged.current = false;
           else setPeek((open) => !open);
+        }}
+        onDoubleClick={() => {
+          if (isTauriRuntime()) {
+            invokeTauri('open_main_window').catch((error: unknown) =>
+              console.warn('OpenSUI desk pet could not open main window', error),
+            );
+          }
         }}
       >
         <DropletView
