@@ -564,8 +564,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&data_dir).expect("temporary data directory is created");
-        std::fs::write(data_dir.join("daemon.token"), " state-test-token\n")
-            .expect("token file is written");
+        config::write_test_daemon_token(&data_dir.join("daemon.token"), " state-test-token\n");
 
         let config = DesktopConfig {
             data_dir: data_dir.clone(),

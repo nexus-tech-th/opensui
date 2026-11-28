@@ -1,9 +1,10 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::{Host, Url};
 
-pub const LOOPBACK_HTTP_TIMEOUT: Duration = Duration::from_millis(750);
+pub const LOOPBACK_HTTP_TIMEOUT: Duration = Duration::from_millis(1500);
+const LOOPBACK_HTTP_PER_OPERATION_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -20,6 +21,8 @@ pub enum LoopbackHttpError {
     NoLoopbackAddress(String),
     #[error("failed to connect to loopback HTTP service: {0}")]
     Connect(#[source] io::Error),
+    #[error("loopback HTTP request exceeded its wall-clock deadline")]
+    DeadlineExceeded,
     #[error("failed to resolve loopback HTTP host: {0}")]
     Resolve(#[source] io::Error),
     #[error("loopback HTTP I/O failed: {0}")]
@@ -63,16 +66,42 @@ pub fn request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<LoopbackHttpResponse, LoopbackHttpError> {
+    request_with_response_limit(method, url, bearer_token, body, timeout, MAX_RESPONSE_BYTES)
+}
+
+pub fn request_with_response_limit(
+    method: &str,
+    url: &Url,
+    bearer_token: Option<&str>,
+    body: Option<&[u8]>,
+    timeout: Duration,
+    max_response_bytes: u64,
+) -> Result<LoopbackHttpResponse, LoopbackHttpError> {
     validate_method(method)?;
     if let Some(token) = bearer_token {
         validate_bearer_token(token)?;
     }
 
+    let deadline = WallClockDeadline::new(timeout);
     let addresses = loopback_socket_addrs(url)?;
     let mut last_connect_error = None;
     for address in addresses {
-        match TcpStream::connect_timeout(&address, timeout) {
-            Ok(stream) => return exchange(stream, method, url, bearer_token, body, timeout),
+        let connect_timeout = deadline.operation_timeout()?;
+        match TcpStream::connect_timeout(&address, connect_timeout) {
+            Ok(stream) => {
+                return exchange(
+                    stream,
+                    method,
+                    url,
+                    bearer_token,
+                    body,
+                    &deadline,
+                    max_response_bytes,
+                );
+            }
+            Err(error) if is_timeout_error(&error) => {
+                return Err(LoopbackHttpError::DeadlineExceeded);
+            }
             Err(error) => last_connect_error = Some(error),
         }
     }
@@ -82,6 +111,47 @@ pub fn request(
             io::Error::new(io::ErrorKind::NotFound, "no loopback address was available")
         }),
     ))
+}
+
+struct WallClockDeadline {
+    deadline: Instant,
+}
+
+impl WallClockDeadline {
+    fn new(total_timeout: Duration) -> Self {
+        let started = Instant::now();
+        Self {
+            deadline: started.checked_add(total_timeout).unwrap_or(started),
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration, LoopbackHttpError> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(LoopbackHttpError::DeadlineExceeded)
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    fn operation_timeout(&self) -> Result<Duration, LoopbackHttpError> {
+        Ok(self.remaining()?.min(LOOPBACK_HTTP_PER_OPERATION_TIMEOUT))
+    }
+}
+
+fn is_timeout_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn map_io_error(error: io::Error) -> LoopbackHttpError {
+    if is_timeout_error(&error) {
+        LoopbackHttpError::DeadlineExceeded
+    } else {
+        LoopbackHttpError::Io(error)
+    }
 }
 
 fn validate_method(method: &str) -> Result<(), LoopbackHttpError> {
@@ -153,10 +223,9 @@ fn exchange(
     url: &Url,
     bearer_token: Option<&str>,
     body: Option<&[u8]>,
-    timeout: Duration,
+    deadline: &WallClockDeadline,
+    max_response_bytes: u64,
 ) -> Result<LoopbackHttpResponse, LoopbackHttpError> {
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
     stream.set_nodelay(true)?;
 
     let body = body.unwrap_or(&[]);
@@ -177,37 +246,71 @@ fn exchange(
     }
     request.push_str("\r\n");
 
-    stream.write_all(request.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
+    write_all_with_deadline(&mut stream, request.as_bytes(), deadline)?;
+    write_all_with_deadline(&mut stream, body, deadline)?;
+    stream.flush().map_err(map_io_error)?;
 
-    let response_bytes = read_response_bytes(&mut stream)?;
+    let response_bytes = read_response_bytes(&mut stream, deadline, max_response_bytes)?;
     parse_response(&response_bytes)
 }
 
-fn read_response_bytes(stream: &mut TcpStream) -> Result<Vec<u8>, LoopbackHttpError> {
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    deadline: &WallClockDeadline,
+) -> Result<(), LoopbackHttpError> {
+    let mut written = 0;
+    while written < bytes.len() {
+        stream.set_write_timeout(Some(deadline.operation_timeout()?))?;
+        match stream.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(LoopbackHttpError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "loopback HTTP connection closed while writing",
+                )));
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(map_io_error(error)),
+        }
+    }
+    Ok(())
+}
+
+fn read_response_bytes(
+    stream: &mut TcpStream,
+    deadline: &WallClockDeadline,
+    max_response_bytes: u64,
+) -> Result<Vec<u8>, LoopbackHttpError> {
     let mut bytes = Vec::new();
     let mut buffer = [0_u8; 8192];
     loop {
         if let Some((header_end, Some(content_length))) = response_header_info(&bytes) {
-            let expected_len = header_end + 4 + content_length;
-            if expected_len as u64 > MAX_RESPONSE_BYTES {
-                return Err(response_too_large());
+            let expected_len = header_end
+                .checked_add(4)
+                .and_then(|end| end.checked_add(content_length));
+            let Some(expected_len) = expected_len else {
+                return Err(response_too_large(max_response_bytes));
+            };
+            if expected_len as u64 > max_response_bytes {
+                return Err(response_too_large(max_response_bytes));
             }
             if bytes.len() >= expected_len {
                 bytes.truncate(expected_len);
                 break;
             }
         }
-        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(response_too_large());
+        if bytes.len() as u64 > max_response_bytes {
+            return Err(response_too_large(max_response_bytes));
         }
 
-        let read = stream.read(&mut buffer)?;
-        if read == 0 {
-            break;
+        stream.set_read_timeout(Some(deadline.operation_timeout()?))?;
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(map_io_error(error)),
         }
-        bytes.extend_from_slice(&buffer[..read]);
     }
     Ok(bytes)
 }
@@ -225,10 +328,10 @@ fn response_header_info(bytes: &[u8]) -> Option<(usize, Option<usize>)> {
     Some((header_end, content_length))
 }
 
-fn response_too_large() -> LoopbackHttpError {
-    LoopbackHttpError::InvalidResponse(
-        "response exceeded the 1 MiB loopback safety limit".to_owned(),
-    )
+fn response_too_large(max_response_bytes: u64) -> LoopbackHttpError {
+    LoopbackHttpError::InvalidResponse(format!(
+        "response exceeded the {max_response_bytes} byte loopback safety limit"
+    ))
 }
 
 fn request_target(url: &Url) -> String {
@@ -407,5 +510,73 @@ mod tests {
             .expect_err("header injection must be rejected");
         assert!(matches!(error, LoopbackHttpError::InvalidBearerToken));
         assert!(!error.to_string().contains("X-Injected"));
+    }
+    #[test]
+    fn slowloris_response_is_aborted_by_wall_clock_deadline() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("slowloris test listener binds");
+        let port = listener
+            .local_addr()
+            .expect("listener address is available")
+            .port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("slowloris server accepts");
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/health")).expect("URL parses");
+        let started = Instant::now();
+        let error = get(&url, Duration::from_millis(250))
+            .expect_err("slowloris response must hit the wall-clock deadline");
+        let elapsed = started.elapsed();
+        assert!(matches!(error, LoopbackHttpError::DeadlineExceeded));
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "slowloris request stalled for {elapsed:?}"
+        );
+        server.join().expect("slowloris test server exits");
+    }
+
+    #[test]
+    fn response_limit_rejects_oversized_content_length_before_body_completes() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("oversized response test listener binds");
+        let port = listener
+            .local_addr()
+            .expect("listener address is available")
+            .port();
+        let max_response_bytes = 16 * 1024_u64;
+        let oversized = max_response_bytes + 1;
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("oversized server accepts");
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/api/auth/adoption-proof"))
+            .expect("URL parses");
+        let error = request_with_response_limit(
+            "GET",
+            &url,
+            None,
+            None,
+            Duration::from_millis(500),
+            max_response_bytes,
+        )
+        .expect_err("oversized response must be rejected by the caller cap");
+        assert!(matches!(
+            error,
+            LoopbackHttpError::InvalidResponse(ref message) if message.contains("16384")
+        ));
+        server.join().expect("oversized response test server exits");
     }
 }
