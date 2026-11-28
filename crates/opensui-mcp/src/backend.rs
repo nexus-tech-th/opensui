@@ -77,4 +77,46 @@ pub trait ControlPlaneBackend: Send + Sync {
         caller: &SessionClaims,
         note: Option<&str>,
     ) -> Result<serde_json::Value, McpError>;
+
+    async fn mission_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn context_pack_get(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn directive_search(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn quota_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn forge_pr_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn forge_read_pr_guide(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn sandbox_capabilities(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
 }

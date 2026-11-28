@@ -59,11 +59,7 @@ impl McpServer {
         &self.sessions
     }
 
-    pub async fn handle_rpc(
-        &self,
-        bearer_token: &str,
-        req: JsonRpcRequest,
-    ) -> JsonRpcResponse {
+    pub async fn handle_rpc(&self, bearer_token: &str, req: JsonRpcRequest) -> JsonRpcResponse {
         let id = req.id.clone().unwrap_or(serde_json::Value::Null);
         let Some(claims) = self.sessions.resolve(bearer_token) else {
             return err_resp(id, -32001, "Unauthorized MCP session token");
@@ -164,7 +160,11 @@ impl McpServer {
             "thread_read" => {
                 let thread_id = req_str(&args, "thread_id")?;
                 let after_seq = args.get("after_seq").and_then(|v| v.as_i64()).unwrap_or(0);
-                let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50).min(100);
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(50)
+                    .min(100);
                 self.backend
                     .thread_read(caller, thread_id, after_seq, limit)
                     .await
@@ -207,6 +207,13 @@ impl McpServer {
                 let note = args.get("note").and_then(|v| v.as_str());
                 self.backend.routine_no_update(caller, note).await
             }
+            "mission_status" => self.backend.mission_status(caller, args).await,
+            "context_pack_get" => self.backend.context_pack_get(caller, args).await,
+            "directive_search" => self.backend.directive_search(caller, args).await,
+            "quota_status" => self.backend.quota_status(caller, args).await,
+            "forge_pr_status" => self.backend.forge_pr_status(caller, args).await,
+            "forge_read_pr_guide" => self.backend.forge_read_pr_guide(caller, args).await,
+            "sandbox_capabilities" => self.backend.sandbox_capabilities(caller, args).await,
             other => Err(McpError::ToolNotAllowed {
                 tool: other.to_string(),
             }),
@@ -316,6 +323,41 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
             "name": "routine_no_update",
             "description": "End an ephemeral routine run silently when nothing requires attention.",
             "inputSchema": { "type": "object", "properties": { "note": { "type": "string" } } }
+        }),
+        json!({
+            "name": "mission_status",
+            "description": "List active missions or inspect one mission with item counts and progress.",
+            "inputSchema": { "type": "object", "properties": { "mission_id": { "type": "string" } } }
+        }),
+        json!({
+            "name": "context_pack_get",
+            "description": "Build and persist a token-budgeted repository context pack with citations.",
+            "inputSchema": { "type": "object", "required": ["repo_path", "query"], "properties": { "repo_path": { "type": "string" }, "query": { "type": "string" }, "token_budget": { "type": "integer" } } }
+        }),
+        json!({
+            "name": "directive_search",
+            "description": "Retrieve scoped SKILL.md directives relevant to a repository, paths, and query.",
+            "inputSchema": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string" }, "repo_id": { "type": "string" }, "repo_path": { "type": "string" }, "target_paths": { "type": "array", "items": { "type": "string" } } } }
+        }),
+        json!({
+            "name": "quota_status",
+            "description": "Inspect provider quota windows, burn rate, 20% human reserve headroom, and the recommended route.",
+            "inputSchema": { "type": "object", "properties": { "provider_id": { "type": "string" }, "task_kind": { "type": "string" } } }
+        }),
+        json!({
+            "name": "forge_pr_status",
+            "description": "List tracked pull requests or inspect one pull request projection.",
+            "inputSchema": { "type": "object", "properties": { "pr_id": { "type": "string" } } }
+        }),
+        json!({
+            "name": "forge_read_pr_guide",
+            "description": "Read the 60-second mobile review guide for a tracked pull request.",
+            "inputSchema": { "type": "object", "required": ["pr_id"], "properties": { "pr_id": { "type": "string" } } }
+        }),
+        json!({
+            "name": "sandbox_capabilities",
+            "description": "Report honest Tier 0/1/2 sandbox availability probed on the host.",
+            "inputSchema": { "type": "object", "properties": {} }
         }),
     ]
 }

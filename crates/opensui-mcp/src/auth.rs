@@ -50,7 +50,11 @@ impl McpSessionRegistry {
     }
 
     pub fn resolve(&self, token: &str) -> Option<SessionClaims> {
-        self.tokens.read().expect("mcp token lock").get(token).cloned()
+        self.tokens
+            .read()
+            .expect("mcp token lock")
+            .get(token)
+            .cloned()
     }
 
     pub fn revoke(&self, token: &str) {
@@ -69,9 +73,35 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "thread_send",
             "thread_transfer",
             "ask_user",
+            "mission_status",
+            "context_pack_get",
+            "directive_search",
+            "quota_status",
+            "forge_pr_status",
+            "forge_read_pr_guide",
+            "sandbox_capabilities",
         ],
-        RuntimeInstructionsProfile::Worker => vec!["submit_output", "thread_read", "ask_user"],
-        RuntimeInstructionsProfile::Routine => vec!["routine_no_update", "thread_read", "ask_user"],
+        RuntimeInstructionsProfile::Worker => vec![
+            "submit_output",
+            "thread_read",
+            "ask_user",
+            "context_pack_get",
+            "directive_search",
+            "quota_status",
+            "forge_pr_status",
+            "forge_read_pr_guide",
+            "sandbox_capabilities",
+        ],
+        RuntimeInstructionsProfile::Routine => vec![
+            "routine_no_update",
+            "thread_read",
+            "ask_user",
+            "mission_status",
+            "context_pack_get",
+            "directive_search",
+            "quota_status",
+            "sandbox_capabilities",
+        ],
     }
     .into_iter()
     .map(str::to_string)

@@ -30,8 +30,12 @@ async fn init_temp_git_repo(dir: &Path) {
             .unwrap();
         assert!(out.status.success(), "git {:?} failed", args);
     }
-    tokio::fs::create_dir_all(dir.join("src/auth")).await.unwrap();
-    tokio::fs::create_dir_all(dir.join("src/home")).await.unwrap();
+    tokio::fs::create_dir_all(dir.join("src/auth"))
+        .await
+        .unwrap();
+    tokio::fs::create_dir_all(dir.join("src/home"))
+        .await
+        .unwrap();
     tokio::fs::write(dir.join("src/auth/mod.txt"), "initial auth\n")
         .await
         .unwrap();
@@ -108,7 +112,10 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
                     });
                 } else {
                     // Self-heal retry should reuse the same provider_session_id!
-                    assert_eq!(req.resume_session_id.as_deref(), Some("claude_child_sess_1"));
+                    assert_eq!(
+                        req.resume_session_id.as_deref(),
+                        Some("claude_child_sess_1")
+                    );
                     std::fs::write(&target, "PASSING_AUTH\n").unwrap();
                     return Ok(ProviderTurnResponse {
                         provider_session_id: "claude_child_sess_1".into(),
@@ -130,7 +137,10 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
                 provider_session_id: req
                     .resume_session_id
                     .unwrap_or_else(|| "claude_orch_sess_1".into()),
-                assistant_text: format!("Orchestrator acknowledged: {}", req.prompt.lines().next().unwrap_or("")),
+                assistant_text: format!(
+                    "Orchestrator acknowledged: {}",
+                    req.prompt.lines().next().unwrap_or("")
+                ),
                 usage: TokenUsage {
                     uncached_input_tokens: 200,
                     cached_input_tokens: 50,
@@ -465,12 +475,18 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
     assert!(c1_checkpoints.iter().any(|c| c.verify_passed == Some(true)));
     let c1_msgs = db.list_messages(&t1.child_thread_id, 0, 50).await.unwrap();
     for m in &c1_msgs {
-        assert!(!m.content.contains(canary), "Canary leaked in child transcript!");
+        assert!(
+            !m.content.contains(canary),
+            "Canary leaked in child transcript!"
+        );
     }
 
     // Verify separated timestamps: SubagentWakeup updated `last_background_wakeup_at` WITHOUT touching `last_user_activity_at`!
     let parent_after_wake = db.get_thread(&parent_thread.id).await.unwrap();
-    assert_eq!(parent_after_wake.last_user_activity_at, user_activity_before);
+    assert_eq!(
+        parent_after_wake.last_user_activity_at,
+        user_activity_before
+    );
     assert!(parent_after_wake.last_background_wakeup_at.is_some());
 
     // 6. Test Cross-Provider Failover + Deterministic Budgeted Portable Handoff!
@@ -483,7 +499,9 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
         )
         .await
         .unwrap();
-    assert!(failover_reply.content.contains("Codex took over seamlessly"));
+    assert!(failover_reply
+        .content
+        .contains("Codex took over seamlessly"));
     assert_eq!(codex_received_handoff.load(Ordering::SeqCst), 1);
 
     // 7. Test Fork & Merge-Back Side-Chat Transfer!

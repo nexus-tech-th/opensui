@@ -4,17 +4,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use opensui_acp::{
-    ContextHandoffService, InstructionBuilder, ProviderError, ProviderRegistry,
-    ProviderTurnRequest,
+    ContextHandoffService, InstructionBuilder, ProviderError, ProviderRegistry, ProviderTurnRequest,
 };
+use opensui_connect::{ConnectRepository, IdentityKeypair, OAuthTunnelManager, PairingEngine};
 use opensui_db::Database;
+use opensui_index::IndexRepository;
+use opensui_knowledge::KnowledgeRepository;
 use opensui_mcp::server::validate_output_against_schema;
 use opensui_mcp::{ControlPlaneBackend, McpError, McpSessionRegistry, SessionClaims};
+use opensui_missions::MissionRepository;
 use opensui_protocol::*;
+use opensui_quota::{PricingEngine, QuotaRepository, UsageLedgerEntry, UsageScope};
+use opensui_router::RouterRepository;
 use opensui_vault::{AuditLogger, RedactionRegistry, SecretBroker};
-use opensui_worktree::{
-    CheckpointManager, DiffLedger, TargetPathLockRegistry, WorktreeManager,
-};
+use opensui_worktree::{CheckpointManager, DiffLedger, TargetPathLockRegistry, WorktreeManager};
 use serde_json::json;
 use tokio::sync::broadcast;
 
@@ -26,7 +29,6 @@ use crate::verifier::ClosedLoopVerifier;
 /// - 6-layer session continuity (durable threads, Portable Handoff, compaction, hidden checkpoints)
 /// - Closed-loop verification + self-healing retry loop
 /// - Strict permission ceilings, target-path locks, redaction & hash-chained audit logs
-#[derive(Clone)]
 pub struct OrchestratorEngine {
     db: Database,
     providers: ProviderRegistry,
@@ -38,6 +40,16 @@ pub struct OrchestratorEngine {
     mcp_sessions: McpSessionRegistry,
     ws_tx: broadcast::Sender<WsServerEvent>,
     mcp_endpoint_url: Option<String>,
+    pub(crate) mission_repo: MissionRepository,
+    pub(crate) quota_repo: QuotaRepository,
+    pub(crate) router_repo: RouterRepository,
+    pub(crate) knowledge_repo: KnowledgeRepository,
+    pub(crate) index_repo: IndexRepository,
+    pub(crate) connect_repo: ConnectRepository,
+    pub(crate) pairing_engine: PairingEngine,
+    pub(crate) oauth_tunnels: OAuthTunnelManager,
+    pub(crate) connect_identity: IdentityKeypair,
+    pub(crate) environment_id: String,
 }
 
 impl OrchestratorEngine {
@@ -49,11 +61,52 @@ impl OrchestratorEngine {
         redaction: RedactionRegistry,
         mcp_endpoint_url: Option<String>,
     ) -> Arc<Self> {
+        Self::new_with_connect_identity(
+            db,
+            providers,
+            worktrees_dir,
+            redaction,
+            mcp_endpoint_url,
+            None,
+            None,
+        )
+    }
+
+    /// Construct the engine with a persistent Connect identity. The original `new`
+    /// constructor remains source-compatible and uses an ephemeral in-memory identity,
+    /// while the CLI/daemon uses this variant so pairing fingerprints and signed
+    /// revocations survive restarts without placing private keys in SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_connect_identity(
+        db: Database,
+        providers: ProviderRegistry,
+        worktrees_dir: impl Into<PathBuf>,
+        redaction: RedactionRegistry,
+        mcp_endpoint_url: Option<String>,
+        connect_identity: Option<IdentityKeypair>,
+        environment_id: Option<String>,
+    ) -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel(512);
         let vault = SecretBroker::new(redaction.clone());
         let audit = AuditLogger::new(db.clone(), redaction.clone(), "local");
         let handoff = ContextHandoffService::from_env(redaction);
+        let connect_identity = connect_identity.unwrap_or_else(IdentityKeypair::generate);
+        let environment_id = environment_id.unwrap_or_else(|| {
+            let fp = connect_identity.noise_fingerprint(true);
+            let body = fp.split(':').nth(1).unwrap_or("local");
+            format!("env-{}", &body[..body.len().min(16)])
+        });
         Arc::new(Self {
+            mission_repo: MissionRepository::from_database(&db),
+            quota_repo: QuotaRepository::new(db.clone()),
+            router_repo: RouterRepository::new(db.clone()),
+            knowledge_repo: KnowledgeRepository::new(db.clone()),
+            index_repo: IndexRepository::new(db.clone()),
+            connect_repo: ConnectRepository::new(db.clone()),
+            pairing_engine: PairingEngine::new(),
+            oauth_tunnels: OAuthTunnelManager::new(),
+            connect_identity,
+            environment_id,
             db,
             providers,
             worktrees: WorktreeManager::new(worktrees_dir),
@@ -77,6 +130,18 @@ impl OrchestratorEngine {
 
     pub fn vault(&self) -> &SecretBroker {
         &self.vault
+    }
+
+    pub fn redaction(&self) -> &RedactionRegistry {
+        self.vault.redaction()
+    }
+
+    pub fn connect_identity(&self) -> &IdentityKeypair {
+        &self.connect_identity
+    }
+
+    pub fn environment_id(&self) -> &str {
+        &self.environment_id
     }
 
     pub fn audit(&self) -> &AuditLogger {
@@ -190,9 +255,18 @@ impl OrchestratorEngine {
         if fresh_context {
             thread = self
                 .db
-                .update_thread_session(&thread.id, &thread.provider, &thread.model, None, true, Some(0))
+                .update_thread_session(
+                    &thread.id,
+                    &thread.provider,
+                    &thread.model,
+                    None,
+                    true,
+                    Some(0),
+                )
                 .await?;
-        } else if util_pct >= agent.auto_compact_threshold_pct && thread.provider_session_id.is_some() {
+        } else if util_pct >= agent.auto_compact_threshold_pct
+            && thread.provider_session_id.is_some()
+        {
             let bundle = self.compact_thread(&thread.id).await?;
             portable_handoff = Some(bundle.rendered_context);
             thread = self.db.get_thread(&thread.id).await?;
@@ -210,7 +284,11 @@ impl OrchestratorEngine {
         let thread_title = thread.title.clone();
         let profile = thread.runtime_instructions_profile;
 
-        if thread.provider_session_id.is_none() && !fresh_context && messages.len() > 1 && portable_handoff.is_none() {
+        if thread.provider_session_id.is_none()
+            && !fresh_context
+            && messages.len() > 1
+            && portable_handoff.is_none()
+        {
             let bundle = handoff_svc.build_handoff(&thread_title, profile, &messages, &work_steps);
             portable_handoff = Some(bundle.rendered_context);
         }
@@ -321,6 +399,37 @@ impl OrchestratorEngine {
                 self.emit_ws(WsServerEvent::MessageAppended {
                     message: assistant_msg.clone(),
                 });
+
+                // Exact per-turn usage ledger. Provider-reported cost remains authoritative when
+                // adapters supply it; otherwise public/model pricing is applied only as an explicit
+                // model-priced estimate. Token counts are exact adapter-reported usage either way.
+                let mut usage_entry =
+                    UsageLedgerEntry::new(&agent.id, &thread.id, &used_provider, &thread.model);
+                usage_entry.turn_seq = Some(assistant_msg.seq);
+                usage_entry.delegated_task_id = child_task.as_ref().map(|task| task.id.clone());
+                usage_entry.provider_session_id = Some(resp.provider_session_id.clone());
+                usage_entry.native_session_id = Some(resp.provider_session_id.clone());
+                usage_entry.executed_model = Some(used_model.clone());
+                usage_entry.reasoning_effort = Some(thread.reasoning_effort.clone());
+                usage_entry.uncached_input_tokens = resp.usage.uncached_input_tokens as i64;
+                usage_entry.cached_input_tokens = resp.usage.cached_input_tokens as i64;
+                usage_entry.output_tokens = resp.usage.output_tokens as i64;
+                usage_entry.reasoning_tokens = resp.usage.reasoning_tokens as i64;
+                usage_entry.usage_scope = if child_task.is_some() {
+                    UsageScope::NativeSubagents
+                } else {
+                    UsageScope::MainAgent
+                };
+                usage_entry.dedupe_key =
+                    Some(format!("engine-turn:{}:{}", thread.id, assistant_msg.seq));
+                usage_entry.metadata = self.vault.redaction().redact_json(&json!({
+                    "failed_over": failed_over,
+                    "resumed_existing_session": resp.resumed_existing_session,
+                }));
+                PricingEngine::default().price_entry(&mut usage_entry);
+                self.quota_repo
+                    .insert_usage_ledger_entry(&usage_entry)
+                    .await?;
 
                 // Capture hidden Git checkpoint + Diff Ledger if inside a Git checkout.
                 if working_dir.join(".git").exists() {
@@ -517,7 +626,9 @@ impl OrchestratorEngine {
         let agent = self.db.get_agent(&parent.agent_id).await?;
 
         // Enforce strict permission ceiling: child NEVER exceeds parent.
-        let child_ceiling = req.requested_access_policy.unwrap_or(parent.permission_ceiling);
+        let child_ceiling = req
+            .requested_access_policy
+            .unwrap_or(parent.permission_ceiling);
         if !parent.permission_ceiling.permits(child_ceiling) {
             return Err(EngineError::PermissionDenied(format!(
                 "requested access policy {:?} exceeds parent ceiling {:?}",
@@ -554,7 +665,11 @@ impl OrchestratorEngine {
                     "worktree isolation requested on a thread without repo_path".into(),
                 )
             })?;
-            let slug = format!("{}-{}", req.role.as_str(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            let slug = format!(
+                "{}-{}",
+                req.role.as_str(),
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
             match self
                 .worktrees
                 .create_worktree(repo_path, &slug, req.base_ref.as_deref())
@@ -807,7 +922,9 @@ impl OrchestratorEngine {
                                             "insertions": diff.insertions,
                                             "deletions": diff.deletions,
                                         }),
-                                        Some(&self.vault.redaction().redact_text(&diff.unified_diff)),
+                                        Some(
+                                            &self.vault.redaction().redact_text(&diff.unified_diff),
+                                        ),
                                         Some(true),
                                     )
                                     .await;
@@ -948,7 +1065,10 @@ impl OrchestratorEngine {
     /// Zero-polling reactive parent wakeup: once all active children of a parent thread have reached
     /// terminal states, deliver a single concise batch summary back to the parent orchestrator.
     async fn maybe_wake_parent(self: &Arc<Self>, parent_thread_id: &str) -> EngineResult<()> {
-        let remaining = self.db.count_active_child_delegations(parent_thread_id).await?;
+        let remaining = self
+            .db
+            .count_active_child_delegations(parent_thread_id)
+            .await?;
         if remaining > 0 {
             return Ok(());
         }
@@ -1032,15 +1152,21 @@ impl OrchestratorEngine {
         &'a self,
         task_id: &'a str,
         reason: Option<&'a str>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = EngineResult<Vec<String>>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = EngineResult<Vec<String>>> + Send + 'a>>
+    {
         Box::pin(async move {
             let task = self.db.get_delegated_task(task_id).await?;
             let mut cancelled_ids = Vec::new();
 
             // Cascade to grandchildren first.
-            let descendants = self.db.list_child_delegations(&task.child_thread_id).await?;
+            let descendants = self
+                .db
+                .list_child_delegations(&task.child_thread_id)
+                .await?;
             for child in descendants {
-                let mut sub = self.cancel_delegated_task_cascade(&child.id, reason).await?;
+                let mut sub = self
+                    .cancel_delegated_task_cascade(&child.id, reason)
+                    .await?;
                 cancelled_ids.append(&mut sub);
             }
 
@@ -1049,7 +1175,10 @@ impl OrchestratorEngine {
                 self.path_locks.release(repo_key, &task.id);
             }
 
-            let msg = format!("Cancelled: {}", reason.unwrap_or("requested by orchestrator"));
+            let msg = format!(
+                "Cancelled: {}",
+                reason.unwrap_or("requested by orchestrator")
+            );
             let updated = self
                 .db
                 .update_delegated_task_result(
@@ -1349,6 +1478,93 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .map_err(|e| McpError::Internal(e.to_string()))?;
         Ok(json!({ "quiet": true }))
     }
+
+    async fn mission_status(
+        &self,
+        _caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let value = self
+            .mcp_mission_status(args)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(self.redaction().redact_json(&value))
+    }
+
+    async fn context_pack_get(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let value = self
+            .mcp_context_pack_get(args, caller.permission_ceiling, &caller.thread_id)
+            .await
+            .map_err(|e| match e {
+                EngineError::PermissionDenied(m) => McpError::PermissionDenied(m),
+                other => McpError::Internal(other.to_string()),
+            })?;
+        Ok(self.redaction().redact_json(&value))
+    }
+
+    async fn directive_search(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let value = self
+            .mcp_directive_search(args, caller.profile)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(self.redaction().redact_json(&value))
+    }
+
+    async fn quota_status(
+        &self,
+        _caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let value = self
+            .mcp_quota_status(args)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(self.redaction().redact_json(&value))
+    }
+
+    async fn forge_pr_status(
+        &self,
+        _caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let value = self
+            .mcp_forge_pr_status(args)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(self.redaction().redact_json(&value))
+    }
+
+    async fn forge_read_pr_guide(
+        &self,
+        _caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let value = self
+            .mcp_forge_read_pr_guide(args)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(self.redaction().redact_json(&value))
+    }
+
+    async fn sandbox_capabilities(
+        &self,
+        _caller: &SessionClaims,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let value = self
+            .mcp_sandbox_capabilities()
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(self.redaction().redact_json(&value))
+    }
 }
 
 /// Newtype wrapper enabling `Arc<OrchestratorEngine>` to implement `ControlPlaneBackend`
@@ -1466,5 +1682,61 @@ impl ControlPlaneBackend for EngineMcpBackend {
         note: Option<&str>,
     ) -> Result<serde_json::Value, McpError> {
         self.0.routine_no_update(caller, note).await
+    }
+
+    async fn mission_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::mission_status(self.0.as_ref(), caller, args).await
+    }
+
+    async fn context_pack_get(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::context_pack_get(self.0.as_ref(), caller, args).await
+    }
+
+    async fn directive_search(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::directive_search(self.0.as_ref(), caller, args).await
+    }
+
+    async fn quota_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::quota_status(self.0.as_ref(), caller, args).await
+    }
+
+    async fn forge_pr_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::forge_pr_status(self.0.as_ref(), caller, args).await
+    }
+
+    async fn forge_read_pr_guide(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::forge_read_pr_guide(self.0.as_ref(), caller, args).await
+    }
+
+    async fn sandbox_capabilities(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::sandbox_capabilities(self.0.as_ref(), caller, args).await
     }
 }
