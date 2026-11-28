@@ -248,7 +248,7 @@ async fn wave2_full_stack_flow_and_zero_secret_leakage_canary() {
         )
         .await
         .unwrap();
-    assert_eq!(mission.status, "active");
+    assert_eq!(mission.status, "ACTIVE");
     assert!(mission.progress_pct == 0);
 
     // 5-6. Parallel disjoint worktree delegation passes deterministic verification gates.

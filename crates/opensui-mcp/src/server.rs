@@ -60,13 +60,33 @@ impl McpServer {
     }
 
     pub async fn handle_rpc(&self, bearer_token: &str, req: JsonRpcRequest) -> JsonRpcResponse {
+        // Compatibility wrapper for older in-process callers. Transport code must use
+        // handle_rpc_optional so JSON-RPC notifications truly receive no response message.
+        self.handle_rpc_optional(bearer_token, req.clone())
+            .await
+            .unwrap_or_else(|| JsonRpcResponse {
+                jsonrpc: "2.0".into(),
+                id: req.id.clone().unwrap_or(serde_json::Value::Null),
+                result: Some(json!({})),
+                error: None,
+            })
+    }
+
+    pub async fn handle_rpc_optional(
+        &self,
+        bearer_token: &str,
+        req: JsonRpcRequest,
+    ) -> Option<JsonRpcResponse> {
+        if req.id.is_none() && req.method.starts_with("notifications/") {
+            return None;
+        }
         let id = req.id.clone().unwrap_or(serde_json::Value::Null);
         let Some(claims) = self.sessions.resolve(bearer_token) else {
-            return err_resp(id, -32001, "Unauthorized MCP session token");
+            return Some(err_resp(id, -32001, "Unauthorized MCP session token"));
         };
 
         match req.method.as_str() {
-            "initialize" => ok_resp(
+            "initialize" => Some(ok_resp(
                 id,
                 json!({
                     "protocolVersion": "2024-11-05",
@@ -78,8 +98,8 @@ impl McpServer {
                         "tools": { "listChanged": false }
                     }
                 }),
-            ),
-            "notifications/initialized" => ok_resp(id, json!({})),
+            )),
+            "notifications/initialized" => Some(ok_resp(id, json!({}))),
             "tools/list" => {
                 let tools: Vec<serde_json::Value> = catalog_definitions()
                     .into_iter()
@@ -90,19 +110,19 @@ impl McpServer {
                             .unwrap_or(false)
                     })
                     .collect();
-                ok_resp(id, json!({ "tools": tools }))
+                Some(ok_resp(id, json!({ "tools": tools })))
             }
             "tools/call" => {
                 let name = match req.params.get("name").and_then(|v| v.as_str()) {
                     Some(n) => n,
-                    None => return err_resp(id, -32602, "Missing tool `name`"),
+                    None => return Some(err_resp(id, -32602, "Missing tool `name`")),
                 };
                 if !claims.pinned_tools.iter().any(|p| p == name) {
-                    return err_resp(
+                    return Some(err_resp(
                         id,
                         -32003,
                         &format!("Tool '{name}' is not allowed for this session profile"),
-                    );
+                    ));
                 }
                 let args = req
                     .params
@@ -111,7 +131,7 @@ impl McpServer {
                     .unwrap_or_else(|| json!({}));
 
                 match self.dispatch_tool(&claims, name, args).await {
-                    Ok(value) => ok_resp(
+                    Ok(value) => Some(ok_resp(
                         id,
                         json!({
                             "content": [{
@@ -120,11 +140,24 @@ impl McpServer {
                             }],
                             "structuredContent": value
                         }),
-                    ),
-                    Err(e) => err_resp(id, -32010, &e.to_string()),
+                    )),
+                    Err(e) => Some(ok_resp(
+                        id,
+                        json!({
+                            "content": [{
+                                "type": "text",
+                                "text": e.to_string(),
+                            }],
+                            "isError": true
+                        }),
+                    )),
                 }
             }
-            other => err_resp(id, -32601, &format!("Unknown MCP method: {other}")),
+            other => Some(err_resp(
+                id,
+                -32601,
+                &format!("Unknown MCP method: {other}"),
+            )),
         }
     }
 
@@ -276,6 +309,10 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
                     "title": { "type": "string" },
                     "task": { "type": "string" },
                     "role": { "type": "string" },
+                    "target": { "type": "object" },
+                    "requested_access_policy": { "type": "string" },
+                    "base_ref": { "type": "string" },
+                    "max_retries": { "type": "integer" },
                     "isolation": { "type": "string", "enum": ["shared", "worktree"] },
                     "target_paths": { "type": "array", "items": { "type": "string" } },
                     "verify_command": { "type": "string" },

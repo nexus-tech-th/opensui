@@ -31,16 +31,29 @@ impl CheckpointManager {
         let tmp_index = tmp_dir.path().join("index");
         let tmp_index_s = tmp_index.to_string_lossy().to_string();
 
-        run_git_with_env(cwd, &["read-tree", "HEAD"], &[("GIT_INDEX_FILE", &tmp_index_s)]).await?;
-        run_git_with_env(cwd, &["add", "-A"], &[("GIT_INDEX_FILE", &tmp_index_s)]).await?;
-        let tree_sha = run_git_with_env(
+        run_git_with_env(
             cwd,
-            &["write-tree"],
+            &["read-tree", "HEAD"],
             &[("GIT_INDEX_FILE", &tmp_index_s)],
         )
-        .await?
-        .trim()
-        .to_string();
+        .await?;
+        run_git_with_env(
+            cwd,
+            &[
+                "add",
+                "-A",
+                "--",
+                ".",
+                ":(exclude).env",
+                ":(exclude)**/.env",
+            ],
+            &[("GIT_INDEX_FILE", &tmp_index_s)],
+        )
+        .await?;
+        let tree_sha = run_git_with_env(cwd, &["write-tree"], &[("GIT_INDEX_FILE", &tmp_index_s)])
+            .await?
+            .trim()
+            .to_string();
 
         let msg = format!("opensui checkpoint thread={thread_id} turn={turn_seq}");
         let commit_sha = run_git_with_env(

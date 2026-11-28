@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::agent::AccessPolicy;
+use crate::security::SandboxTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -99,9 +100,10 @@ impl RuntimeInstructionsProfile {
 
     pub fn from_db(s: &str) -> Self {
         match s {
-            "worker" => Self::Worker,
+            "orchestrator" => Self::Orchestrator,
             "routine" => Self::Routine,
-            _ => Self::Orchestrator,
+            // Fail closed: unknown profiles get the least-privileged worker catalog.
+            _ => Self::Worker,
         }
     }
 }
@@ -164,11 +166,12 @@ impl CreatedBy {
 
     pub fn from_db(s: &str) -> Self {
         match s {
+            "user" => Self::User,
             "agent" => Self::Agent,
-            "system" => Self::System,
             "routine" => Self::Routine,
             "subagent_wakeup" => Self::SubagentWakeup,
-            _ => Self::User,
+            // Fail closed and never fabricate user provenance for unknown values.
+            _ => Self::System,
         }
     }
 }
@@ -194,6 +197,7 @@ pub struct Thread {
     pub work_state: WorkState,
     pub runtime_instructions_profile: RuntimeInstructionsProfile,
     pub permission_ceiling: AccessPolicy,
+    pub sandbox_tier: SandboxTier,
     pub provider: String,
     pub model: String,
     pub reasoning_effort: String,

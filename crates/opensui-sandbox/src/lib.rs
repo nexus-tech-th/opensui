@@ -15,7 +15,7 @@ pub use backend::{
     RecordingHandle, ResourceLimits, SandboxBackend, SandboxBackendKind, SandboxCapabilities,
     SandboxLease, SandboxSpec,
 };
-pub use bwrap::{build_bwrap_args, BwrapExecPlan, BwrapOsRoot, Tier1LinuxBwrapBackend};
+pub use bwrap::{build_bwrap_args, detect_os_roots, BwrapExecPlan, BwrapOsRoot, Tier1LinuxBwrapBackend};
 pub use container::{
     build_container_args, probe_container_runtime, ContainerExecPlan, ContainerRuntimeKind,
     ContainerRuntimeProbe, Tier2RootlessContainerBackend,

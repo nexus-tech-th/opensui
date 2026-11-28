@@ -65,6 +65,10 @@ async fn fixture() -> (
     .unwrap();
     std::fs::write(dist.join("assets/app.js"), "window.opensuiTestPwa=true;").unwrap();
     std::env::set_var("OPENSUI_WEB_DIST", &dist);
+    std::env::set_var(
+        "OPENSUI_DAEMON_TOKEN",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
     let db = Database::connect_file(tmp.path().join("state.sqlite"))
         .await
         .unwrap();
@@ -91,7 +95,14 @@ async fn request(
     path: &str,
     body: Option<Value>,
 ) -> (StatusCode, String, Value) {
-    let mut builder = axum::http::Request::builder().method(method).uri(path);
+    let mut builder = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "127.0.0.1:4310")
+        .header(
+            "authorization",
+            "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
     if body.is_some() {
         builder = builder.header("content-type", "application/json");
     }
@@ -117,7 +128,12 @@ async fn request_raw(
 ) -> (StatusCode, String) {
     let mut builder = axum::http::Request::builder()
         .method(Method::POST)
-        .uri(path);
+        .uri(path)
+        .header("host", "127.0.0.1:4310")
+        .header(
+            "authorization",
+            "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
     for (k, v) in headers {
         builder = builder.header(*k, v);
     }
@@ -238,7 +254,7 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
         StatusCode::CREATED
     );
     assert!(mission["id"].as_str().unwrap().starts_with("mis_"));
-    assert!(mission["mode"].as_str().unwrap().contains("greenfield"));
+    assert_eq!(mission["mode"], "GREENFIELD_BUILD");
     let mission_id = mission["id"].as_str().unwrap().to_string();
     let listed = api!(Method::GET, "/api/missions", None, StatusCode::OK);
     assert!(listed
@@ -252,14 +268,14 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
         None,
         StatusCode::OK
     );
-    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["status"], "PAUSED");
     let resumed = api!(
         Method::POST,
         &format!("/api/missions/{mission_id}/resume"),
         None,
         StatusCode::OK
     );
-    assert_eq!(resumed["status"], "running");
+    assert_eq!(resumed["status"], "ACTIVE");
 
     // Knowledge scan/list and immutable repository context pack.
     let scan = api!(
@@ -489,10 +505,12 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
     // Private RFC 5545 feed.
     sqlx::query("INSERT INTO routines (id, agent_id, name, trigger_kind, trigger_config_json, prompt_template, enabled, created_at) VALUES ('routine-feed-test', ?, 'Nightly verification', 'cron', '{\"duration_minutes\":30}', 'redacted prompt', 1, '2026-01-01T00:00:00.000Z')")
         .bind(&agent_id).execute(engine.db().pool()).await.unwrap();
+    sqlx::query("INSERT INTO ics_feed_tokens (token, agent_id, created_at) VALUES ('ics-test-opaque-token', ?, '2026-01-01T00:00:00.000Z')")
+        .bind(&agent_id).execute(engine.db().pool()).await.unwrap();
     let (status, ics, _) = request(
         &router,
         Method::GET,
-        "/routines/routine-feed-test.ics",
+        "/routines/ics-test-opaque-token.ics",
         None,
     )
     .await;
@@ -515,6 +533,7 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
     let req = axum::http::Request::builder()
         .method(Method::POST)
         .uri("/mcp")
+        .header("host", "127.0.0.1:4310")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {token}"))
         .body(axum::body::Body::from(
@@ -536,6 +555,7 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
     api_texts.push(text);
 
     let req = axum::http::Request::builder().method(Method::POST).uri("/mcp")
+        .header("host", "127.0.0.1:4310")
         .header("content-type","application/json").header("authorization",format!("Bearer {token}"))
         .body(axum::body::Body::from(serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"quota_status","arguments":{}}})).unwrap())).unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();

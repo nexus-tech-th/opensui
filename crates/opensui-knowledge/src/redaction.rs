@@ -32,6 +32,16 @@ pub struct RedactionOutcome {
 /// Redact registered vault secrets and independently reject common unregistered secret shapes.
 /// Error messages intentionally contain only the classifier reason, never the matched text.
 pub fn redact_and_classify(input: &str, registry: &RedactionRegistry) -> RedactionOutcome {
+    // Classify the original text before vault redaction. Otherwise a built-in vault
+    // detector would replace the token first and the memory pipeline could mistake the
+    // resulting marker for benign long-lived prose.
+    if let Some(reason) = secret_like_reason(input) {
+        return RedactionOutcome {
+            text: registry.redact_text(input),
+            status: RedactionStatus::Blocked,
+            block_reason: Some(reason.to_string()),
+        };
+    }
     let redacted = registry.redact_text(input);
     if let Some(reason) = secret_like_reason(&redacted) {
         return RedactionOutcome {

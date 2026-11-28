@@ -120,6 +120,9 @@ pub struct DelegatedTask {
     pub role: DelegationRole,
     pub title: String,
     pub task_prompt: String,
+    /// Concrete provider/model selected for the child turn (contract A12).
+    pub provider: String,
+    pub model: String,
     pub isolation: IsolationMode,
     pub target_paths: Vec<String>,
     pub verify_command: Option<String>,
@@ -142,6 +145,7 @@ pub enum AttentionKind {
     ArchitectureQuestion,
     SecretRequest,
     BuildBlocker,
+    CommandApproval,
 }
 
 impl AttentionKind {
@@ -151,6 +155,7 @@ impl AttentionKind {
             Self::ArchitectureQuestion => "ARCHITECTURE_QUESTION",
             Self::SecretRequest => "SECRET_REQUEST",
             Self::BuildBlocker => "BUILD_BLOCKER",
+            Self::CommandApproval => "COMMAND_APPROVAL",
         }
     }
 
@@ -159,6 +164,7 @@ impl AttentionKind {
             "DIFF_APPROVAL" => Self::DiffApproval,
             "ARCHITECTURE_QUESTION" => Self::ArchitectureQuestion,
             "SECRET_REQUEST" => Self::SecretRequest,
+            "COMMAND_APPROVAL" => Self::CommandApproval,
             _ => Self::BuildBlocker,
         }
     }

@@ -115,10 +115,11 @@ impl AccessPolicy {
 
     pub fn from_db(s: &str) -> Self {
         match s {
-            "WORKSPACE_ONLY" => Self::WorkspaceOnly,
             "ASK_FIRST" => Self::AskFirst,
+            "AUTONOMOUS_PR" => Self::AutonomousPr,
             "FULL_AUTO_MERGE" => Self::FullAutoMerge,
-            _ => Self::AutonomousPr,
+            // Fail closed: unknown legacy/corrupt values must never widen permissions.
+            _ => Self::WorkspaceOnly,
         }
     }
 

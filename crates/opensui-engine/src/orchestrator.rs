@@ -22,6 +22,13 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 use crate::error::{EngineError, EngineResult};
+
+fn generate_daemon_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 use crate::verifier::ClosedLoopVerifier;
 
 /// Pure-core + Outbox Orchestrator Engine implementing:
@@ -50,6 +57,7 @@ pub struct OrchestratorEngine {
     pub(crate) oauth_tunnels: OAuthTunnelManager,
     pub(crate) connect_identity: IdentityKeypair,
     pub(crate) environment_id: String,
+    daemon_token: String,
 }
 
 impl OrchestratorEngine {
@@ -86,8 +94,36 @@ impl OrchestratorEngine {
         connect_identity: Option<IdentityKeypair>,
         environment_id: Option<String>,
     ) -> Arc<Self> {
+        Self::new_with_security(
+            db,
+            providers,
+            worktrees_dir,
+            redaction,
+            mcp_endpoint_url,
+            connect_identity,
+            environment_id,
+            None,
+            None,
+        )
+    }
+
+    /// Full daemon constructor used by `opensui serve` and security tests. It permits
+    /// explicit injection of a persistent vault broker and daemon token while retaining
+    /// secure random defaults for in-memory deployments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_security(
+        db: Database,
+        providers: ProviderRegistry,
+        worktrees_dir: impl Into<PathBuf>,
+        redaction: RedactionRegistry,
+        mcp_endpoint_url: Option<String>,
+        connect_identity: Option<IdentityKeypair>,
+        environment_id: Option<String>,
+        vault: Option<SecretBroker>,
+        daemon_token: Option<String>,
+    ) -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel(512);
-        let vault = SecretBroker::new(redaction.clone());
+        let vault = vault.unwrap_or_else(|| SecretBroker::new(redaction.clone()));
         let audit = AuditLogger::new(db.clone(), redaction.clone(), "local");
         let handoff = ContextHandoffService::from_env(redaction);
         let connect_identity = connect_identity.unwrap_or_else(IdentityKeypair::generate);
@@ -107,6 +143,14 @@ impl OrchestratorEngine {
             oauth_tunnels: OAuthTunnelManager::new(),
             connect_identity,
             environment_id,
+            daemon_token: daemon_token
+                .filter(|v| v.len() >= 32)
+                .or_else(|| {
+                    std::env::var("OPENSUI_DAEMON_TOKEN")
+                        .ok()
+                        .filter(|v| v.len() >= 32)
+                })
+                .unwrap_or_else(generate_daemon_token),
             db,
             providers,
             worktrees: WorktreeManager::new(worktrees_dir),
@@ -144,6 +188,13 @@ impl OrchestratorEngine {
         &self.environment_id
     }
 
+    /// Local daemon bearer token. Never log or print this value; callers may compare it
+    /// for loopback HTTP/WebSocket authentication and tests may inject it through
+    /// OPENSUI_DAEMON_TOKEN before constructing the engine.
+    pub fn daemon_token(&self) -> &str {
+        &self.daemon_token
+    }
+
     pub fn audit(&self) -> &AuditLogger {
         &self.audit
     }
@@ -158,6 +209,125 @@ impl OrchestratorEngine {
 
     fn emit_ws(&self, ev: WsServerEvent) {
         let _ = self.ws_tx.send(ev);
+    }
+
+    /// Broadcast a first-party HTTP control-plane mutation using the same locked event
+    /// envelope as engine-originated changes.
+    pub fn broadcast_ws(&self, ev: WsServerEvent) {
+        self.emit_ws(ev);
+    }
+
+    /// Start durable runtime hygiene workers for the real daemon. Tests can simply not call
+    /// this; production `opensui serve` invokes it exactly once after constructing the engine.
+    pub fn start_background_workers(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
+            loop {
+                interval.tick().await;
+                let effects = match engine.db.claim_due_outbox(16).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "outbox claim failed");
+                        continue;
+                    }
+                };
+                for effect in effects {
+                    let engine = Arc::clone(&engine);
+                    tokio::spawn(async move {
+                        let result = match effect.kind {
+                            OutboxKind::StartTurn | OutboxKind::RetryRateLimit => {
+                                let thread_id = effect
+                                    .payload
+                                    .get("thread_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let prompt = effect
+                                    .payload
+                                    .get("prompt")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Continue where you left off.");
+                                if thread_id.is_empty() {
+                                    Err(EngineError::InvalidState(
+                                        "outbox turn missing thread_id".into(),
+                                    ))
+                                } else {
+                                    engine
+                                        .execute_turn(thread_id, prompt, CreatedBy::System, false)
+                                        .await
+                                        .map(|_| ())
+                                }
+                            }
+                            OutboxKind::WakeParent => {
+                                if let Some(thread_id) =
+                                    effect.payload.get("thread_id").and_then(|v| v.as_str())
+                                {
+                                    engine.maybe_wake_parent(thread_id).await
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                            _ => Ok(()),
+                        };
+                        match result {
+                            Ok(()) => {
+                                let _ = engine.db.complete_outbox(&effect.id).await;
+                            }
+                            Err(err) => {
+                                let safe = engine.redaction().redact_text(&err.to_string());
+                                let retry = (effect.attempts < 5)
+                                    .then(|| Utc::now() + Duration::seconds(15));
+                                let _ = engine.db.fail_outbox(&effect.id, &safe, retry).await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(1_000));
+            loop {
+                interval.tick().await;
+                if let Ok(threads) = engine.db.list_threads(None).await {
+                    for thread in threads {
+                        match engine.db.pop_next_mailbox(&thread.id).await {
+                            Ok(Some(msg)) => {
+                                let engine = Arc::clone(&engine);
+                                tokio::spawn(async move {
+                                    let created = msg.created_by;
+                                    let _ = engine
+                                        .execute_turn(
+                                            &thread.id,
+                                            &msg.payload_text,
+                                            created,
+                                            msg.fresh_context,
+                                        )
+                                        .await;
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "mailbox pop failed")
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                let removed = engine.pairing_engine.purge_expired();
+                if removed > 0 {
+                    tracing::debug!(removed, "expired pairing sessions purged");
+                }
+            }
+        });
     }
 
     pub async fn create_agent(&self, req: CreateAgentRequest) -> EngineResult<Agent> {
@@ -236,6 +406,7 @@ impl OrchestratorEngine {
         let role = match created_by {
             CreatedBy::SubagentWakeup => MessageRole::SubagentResult,
             CreatedBy::System | CreatedBy::Routine => MessageRole::System,
+            CreatedBy::Agent => MessageRole::Assistant,
             _ => MessageRole::User,
         };
         let user_msg = self
@@ -278,7 +449,7 @@ impl OrchestratorEngine {
         self.set_agent_status(&agent.id, AgentStatus::Coding, &thread.id)
             .await?;
 
-        let messages = self.db.list_messages(&thread.id, 0, 500).await?;
+        let messages = self.db.list_latest_messages(&thread.id, 500).await?;
         let work_steps = self.db.list_recent_work_steps(&thread.id, 60).await?;
         let handoff_svc = self.handoff.clone();
         let thread_title = thread.title.clone();
@@ -336,6 +507,8 @@ impl OrchestratorEngine {
             prompt: redacted_prompt,
             mcp_endpoint_url: self.mcp_endpoint_url.clone(),
             mcp_session_token: Some(mcp_token.clone()),
+            permission_ceiling: thread.permission_ceiling,
+            sandbox_tier: thread.sandbox_tier,
         };
 
         let result = self
@@ -571,7 +744,7 @@ impl OrchestratorEngine {
         self.set_agent_status(&agent.id, AgentStatus::Compacting, thread_id)
             .await?;
 
-        let messages = self.db.list_messages(thread_id, 0, 1000).await?;
+        let messages = self.db.list_latest_messages(thread_id, 1000).await?;
         let work_steps = self.db.list_recent_work_steps(thread_id, 60).await?;
         let svc = ContextHandoffService::new(
             agent.handoff_token_cap as usize,
@@ -617,13 +790,43 @@ impl OrchestratorEngine {
     ) -> EngineResult<DelegatedTask> {
         // Idempotent replay check.
         if let Some(cid) = &req.client_request_id {
-            if let Some(existing) = self.db.find_delegated_task_by_client_id(cid).await? {
+            if let Some(existing) = self
+                .db
+                .find_delegated_task_by_request_id(parent_thread_id, cid)
+                .await?
+            {
                 return Ok(existing);
             }
         }
 
         let parent = self.db.get_thread(parent_thread_id).await?;
         let agent = self.db.get_agent(&parent.agent_id).await?;
+
+        if let Some(target_req) = &req.target {
+            if !agent.delegation_policy.allowed_providers.is_empty()
+                && !agent
+                    .delegation_policy
+                    .allowed_providers
+                    .iter()
+                    .any(|p| p == &target_req.provider)
+            {
+                return Err(EngineError::PermissionDenied(format!(
+                    "provider {} is outside delegation policy allowed_providers",
+                    target_req.provider
+                )));
+            }
+        }
+        if agent.delegation_policy.enforce_cross_provider_review
+            && req.role == DelegationRole::Review
+        {
+            if let Some(target_req) = &req.target {
+                if target_req.provider == parent.provider {
+                    return Err(EngineError::PermissionDenied(
+                        "cross-provider review policy forbids same-provider reviewer".into(),
+                    ));
+                }
+            }
+        }
 
         // Enforce strict permission ceiling: child NEVER exceeds parent.
         let child_ceiling = req
@@ -720,12 +923,17 @@ impl OrchestratorEngine {
                 &child_thread.id,
                 req.role,
                 &req.title,
-                &req.task,
+                &self.vault.redaction().redact_text(&req.task),
                 req.isolation,
                 &req.target_paths,
-                req.verify_command.as_deref(),
+                req.verify_command
+                    .as_deref()
+                    .map(|v| self.vault.redaction().redact_text(v))
+                    .as_deref(),
                 req.max_retries,
                 req.output_schema.as_ref(),
+                &target.provider,
+                &target.model,
             )
             .await?;
 
@@ -875,10 +1083,47 @@ impl OrchestratorEngine {
             if let Some(verify_cmd) = &task.verify_command {
                 self.set_agent_status(&agent.id, AgentStatus::Verifying, &child_thread.id)
                     .await?;
+                let requested_tier = child_thread.sandbox_tier;
+                let risk = ClosedLoopVerifier::risk_decision(
+                    verify_cmd,
+                    requested_tier,
+                    self.vault.redaction(),
+                )
+                .await;
+                if risk.risk_level == RiskLevel::RequireApproval
+                    || risk.risk_level == RiskLevel::RequireTierUpgrade
+                {
+                    let summary = format!(
+                        "Verification command blocked pending human approval: `{}`
+Reasons: {}",
+                        risk.command_redacted,
+                        risk.reasons.join("; ")
+                    );
+                    let att = self
+                        .db
+                        .create_attention_item(
+                            &agent.id,
+                            Some(&child_thread.id),
+                            Some(task_id),
+                            AttentionKind::CommandApproval,
+                            &format!("Approve verification command: {}", task.title),
+                            &summary,
+                            &[
+                                "Approve and run".into(),
+                                "Edit command".into(),
+                                "Cancel task".into(),
+                            ],
+                        )
+                        .await?;
+                    self.emit_ws(WsServerEvent::AttentionRaised { item: att });
+                    self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
+                        .await?;
+                    return Ok(());
+                }
                 let outcome = ClosedLoopVerifier::run(
                     &working_dir,
                     verify_cmd,
-                    SandboxTier::Tier0LocalTrusted,
+                    requested_tier,
                     self.vault.redaction(),
                     4000,
                 )
@@ -897,6 +1142,7 @@ impl OrchestratorEngine {
                             "exit_code": outcome.exit_code,
                             "duration_ms": outcome.duration_ms,
                             "tail": outcome.output_tail,
+                            "actual_tier": outcome.actual_tier.as_str(),
                         }),
                     )
                     .await?;
@@ -1014,6 +1260,9 @@ impl OrchestratorEngine {
         retries: u32,
     ) -> EngineResult<()> {
         let current = self.db.get_delegated_task(task_id).await?;
+        if current.work_state == WorkState::Cancelled {
+            return Ok(());
+        }
         // Ensure required output schema was satisfied if configured.
         if let Some(schema) = &current.output_schema {
             match &current.output_json {
@@ -1170,10 +1419,15 @@ impl OrchestratorEngine {
                 cancelled_ids.append(&mut sub);
             }
 
-            let child_thread = self.db.get_thread(&task.child_thread_id).await?;
-            if let Some(repo_key) = child_thread.repo_path.as_deref() {
-                self.path_locks.release(repo_key, &task.id);
-            }
+            // Locks were acquired against the parent repository key (falling back to the
+            // agent workspace), not necessarily the child thread repo. Release the exact key.
+            let parent_thread = self.db.get_thread(&task.parent_thread_id).await?;
+            let agent = self.db.get_agent(&parent_thread.agent_id).await?;
+            let repo_key = parent_thread
+                .repo_path
+                .clone()
+                .unwrap_or(agent.workspace_path.clone());
+            self.path_locks.release(&repo_key, &task.id);
 
             let msg = format!(
                 "Cancelled: {}",
@@ -1209,7 +1463,7 @@ impl OrchestratorEngine {
         let src = self.db.get_thread(source_thread_id).await?;
         match action {
             "fork" => {
-                let messages = self.db.list_messages(&src.id, 0, 500).await?;
+                let messages = self.db.list_latest_messages(&src.id, 500).await?;
                 let steps = self.db.list_recent_work_steps(&src.id, 60).await?;
                 let bundle = self.handoff.build_handoff(
                     &src.title,
@@ -1257,7 +1511,7 @@ impl OrchestratorEngine {
                             "merge_back requires target_thread_id or a parent thread".into(),
                         )
                     })?;
-                let src_msgs = self.db.list_messages(&src.id, 0, 500).await?;
+                let src_msgs = self.db.list_latest_messages(&src.id, 500).await?;
                 let latest = src_msgs
                     .iter()
                     .rev()
@@ -1310,6 +1564,74 @@ impl OrchestratorEngine {
     }
 }
 
+impl OrchestratorEngine {
+    async fn thread_is_descendant_of(
+        &self,
+        thread_id: &str,
+        ancestor_id: &str,
+    ) -> EngineResult<bool> {
+        let mut current = self.db.get_thread(thread_id).await?;
+        for _ in 0..128 {
+            if current.id == ancestor_id {
+                return Ok(true);
+            }
+            let Some(parent) = current.parent_thread_id.clone() else {
+                return Ok(false);
+            };
+            current = self.db.get_thread(&parent).await?;
+        }
+        Ok(false)
+    }
+
+    /// Object-level MCP authorization. Session possession alone is never authority:
+    /// workers/routines are confined to their own thread, while orchestrators may act only
+    /// within their agent or the delegated subtree rooted at their own thread.
+    async fn authorize_thread_access(
+        &self,
+        caller: &SessionClaims,
+        thread_id: &str,
+    ) -> Result<opensui_protocol::Thread, McpError> {
+        let target = self
+            .db
+            .get_thread(thread_id)
+            .await
+            .map_err(|_| McpError::PermissionDenied("thread is outside caller scope".into()))?;
+        let allowed = match caller.profile {
+            RuntimeInstructionsProfile::Worker | RuntimeInstructionsProfile::Routine => {
+                target.id == caller.thread_id
+            }
+            RuntimeInstructionsProfile::Orchestrator => {
+                target.agent_id == caller.agent_id
+                    || self
+                        .thread_is_descendant_of(&target.id, &caller.thread_id)
+                        .await
+                        .unwrap_or(false)
+            }
+        };
+        if !allowed {
+            return Err(McpError::PermissionDenied(
+                "cross-agent or cross-subtree thread access denied".into(),
+            ));
+        }
+        Ok(target)
+    }
+
+    async fn authorize_task_access(
+        &self,
+        caller: &SessionClaims,
+        task_id: &str,
+    ) -> Result<DelegatedTask, McpError> {
+        let task = self
+            .db
+            .get_delegated_task(task_id)
+            .await
+            .map_err(|_| McpError::PermissionDenied("task is outside caller scope".into()))?;
+        self.authorize_thread_access(caller, &task.parent_thread_id)
+            .await?;
+        Ok(task)
+    }
+}
+
 #[async_trait]
 impl ControlPlaneBackend for OrchestratorEngine {
     async fn orchestrator_capabilities(
@@ -1336,9 +1658,10 @@ impl ControlPlaneBackend for OrchestratorEngine {
 
     async fn task_status(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         task_id: &str,
     ) -> Result<serde_json::Value, McpError> {
+        self.authorize_task_access(caller, task_id).await?;
         let task = self
             .db
             .get_delegated_task(task_id)
@@ -1352,10 +1675,11 @@ impl ControlPlaneBackend for OrchestratorEngine {
 
     async fn task_cancel(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         task_id: &str,
         reason: Option<&str>,
     ) -> Result<serde_json::Value, McpError> {
+        self.authorize_task_access(caller, task_id).await?;
         let cancelled = self
             .cancel_delegated_task_cascade(task_id, reason)
             .await
@@ -1388,11 +1712,12 @@ impl ControlPlaneBackend for OrchestratorEngine {
 
     async fn thread_read(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         thread_id: &str,
         after_seq: i64,
         limit: i64,
     ) -> Result<serde_json::Value, McpError> {
+        self.authorize_thread_access(caller, thread_id).await?;
         let msgs = self
             .db
             .list_messages(thread_id, after_seq, limit)
@@ -1409,6 +1734,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
         mode: QueueMode,
         fresh_context: bool,
     ) -> Result<serde_json::Value, McpError> {
+        self.authorize_thread_access(caller, thread_id).await?;
         let mbx = self
             .db
             .enqueue_mailbox(
@@ -1417,7 +1743,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
                 mode,
                 fresh_context,
                 CreatedBy::Agent,
-                message,
+                &self.vault.redaction().redact_text(message),
                 json!({"sender_thread_id": caller.thread_id}),
             )
             .await
@@ -1434,6 +1760,10 @@ impl ControlPlaneBackend for OrchestratorEngine {
         title: Option<&str>,
     ) -> Result<serde_json::Value, McpError> {
         let src = source_thread_id.unwrap_or(&caller.thread_id);
+        self.authorize_thread_access(caller, src).await?;
+        if let Some(target) = target_thread_id {
+            self.authorize_thread_access(caller, target).await?;
+        }
         self.transfer_thread(action, src, target_thread_id, title)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))

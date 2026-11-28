@@ -75,9 +75,10 @@ impl Database {
     }
 
     pub async fn list_agents(&self) -> DbResult<Vec<Agent>> {
-        let rows = sqlx::query("SELECT * FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC")
-            .fetch_all(self.pool())
-            .await?;
+        let rows =
+            sqlx::query("SELECT * FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC")
+                .fetch_all(self.pool())
+                .await?;
         rows.into_iter().map(row_to_agent).collect()
     }
 
@@ -90,6 +91,61 @@ impl Database {
             .execute(self.pool())
             .await?;
         Ok(())
+    }
+
+    /// Apply a first-party agent patch. JSON columns are re-serialized atomically;
+    /// callers intentionally cannot patch hidden/deleted identity fields through this method.
+    pub async fn update_agent(&self, agent_id: &str, patch: &serde_json::Value) -> DbResult<Agent> {
+        let current = self.get_agent(agent_id).await?;
+        let string_field = |key: &str, fallback: &str| {
+            patch
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        let name = string_field("name", &current.name);
+        let role_title = string_field("role_title", &current.role_title);
+        let primary_provider = string_field("primary_provider", &current.primary_provider);
+        let primary_model = string_field("primary_model", &current.primary_model);
+        let reasoning_effort = string_field("reasoning_effort", &current.reasoning_effort);
+        let droplet_config = patch
+            .get("droplet_config")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or(current.droplet_config);
+        let access_policy = patch
+            .get("access_policy")
+            .and_then(|v| v.as_str())
+            .map(AccessPolicy::from_db)
+            .unwrap_or(current.access_policy);
+        let status = patch
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(AgentStatus::from_db)
+            .unwrap_or(current.status);
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE agents SET name = ?, role_title = ?, status = ?, droplet_config_json = ?,
+                primary_provider = ?, primary_model = ?, reasoning_effort = ?, access_policy = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(name)
+        .bind(role_title)
+        .bind(status.as_str())
+        .bind(serde_json::to_string(&droplet_config)?)
+        .bind(primary_provider)
+        .bind(primary_model)
+        .bind(reasoning_effort)
+        .bind(access_policy.as_str())
+        .bind(&now)
+        .bind(agent_id)
+        .execute(self.pool())
+        .await?;
+        self.get_agent(agent_id).await
     }
 
     // =========================== THREADS ===========================
@@ -276,11 +332,14 @@ impl Database {
         metadata: serde_json::Value,
     ) -> DbResult<ThreadMessage> {
         let thread = self.get_thread(thread_id).await?;
+        let turn_lock = self.turn_lock(thread_id);
+        let _turn_guard = turn_lock.lock().await;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let next_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM thread_messages WHERE thread_id = ?",
         )
         .bind(thread_id)
-        .fetch_one(self.pool())
+        .fetch_one(&mut *tx)
         .await?;
 
         let now = Utc::now();
@@ -304,8 +363,9 @@ impl Database {
         .bind(content)
         .bind(&meta_s)
         .bind(&now_s)
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         if created_by == CreatedBy::User {
             self.touch_user_activity(thread_id).await?;
@@ -348,6 +408,76 @@ impl Database {
         rows.into_iter().map(row_to_message).collect()
     }
 
+    /// Return the newest N messages in chronological order. This is the correct source
+    /// for Portable Handoff and merge-back; offset pagination must never silently use
+    /// only the oldest turns.
+    pub async fn list_latest_messages(
+        &self,
+        thread_id: &str,
+        limit: i64,
+    ) -> DbResult<Vec<ThreadMessage>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM (
+                SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY seq DESC LIMIT ?
+            ) ORDER BY seq ASC
+            "#,
+        )
+        .bind(thread_id)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_message).collect()
+    }
+
+    /// Locked HTTP pagination contract: `after_seq` pages forward, `before_seq` pages
+    /// backward, and the default is the latest 200 messages in chronological order.
+    pub async fn list_messages_window(
+        &self,
+        thread_id: &str,
+        after_seq: Option<i64>,
+        before_seq: Option<i64>,
+        limit: i64,
+    ) -> DbResult<Vec<ThreadMessage>> {
+        let limit = limit.clamp(1, 500);
+        let rows = if let Some(after) = after_seq {
+            sqlx::query(
+                "SELECT * FROM thread_messages WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+            )
+            .bind(thread_id)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await?
+        } else if let Some(before) = before_seq {
+            sqlx::query(
+                r#"
+                SELECT * FROM (
+                    SELECT * FROM thread_messages WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?
+                ) ORDER BY seq ASC
+                "#,
+            )
+            .bind(thread_id)
+            .bind(before)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT * FROM (
+                    SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY seq DESC LIMIT ?
+                ) ORDER BY seq ASC
+                "#,
+            )
+            .bind(thread_id)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await?
+        };
+        rows.into_iter().map(row_to_message).collect()
+    }
+
     // =========================== DELEGATIONS ===========================
 
     #[allow(clippy::too_many_arguments)]
@@ -364,26 +494,29 @@ impl Database {
         verify_command: Option<&str>,
         max_retries: u32,
         output_schema: Option<&serde_json::Value>,
+        provider: &str,
+        model: &str,
     ) -> DbResult<DelegatedTask> {
         if let Some(cid) = client_request_id {
-            if let Some(existing) = self.find_delegated_task_by_client_id(cid).await? {
+            if let Some(existing) = self
+                .find_delegated_task_by_request_id(parent_thread_id, cid)
+                .await?
+            {
                 return Ok(existing);
             }
         }
         let now = Utc::now().to_rfc3339();
         let id = format!("tsk_{}", Uuid::new_v4().simple());
         let paths_json = serde_json::to_string(target_paths)?;
-        let schema_json = output_schema
-            .map(serde_json::to_string)
-            .transpose()?;
+        let schema_json = output_schema.map(serde_json::to_string).transpose()?;
 
         sqlx::query(
             r#"
             INSERT INTO delegated_tasks (
                 id, client_request_id, parent_thread_id, child_thread_id, role, title,
-                task_prompt, isolation, target_paths_json, verify_command, max_retries,
+                task_prompt, provider, model, isolation, target_paths_json, verify_command, max_retries,
                 retry_count, output_schema_json, work_state, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'working', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'working', ?, ?)
             "#,
         )
         .bind(&id)
@@ -393,6 +526,8 @@ impl Database {
         .bind(role.as_str())
         .bind(title)
         .bind(task_prompt)
+        .bind(provider)
+        .bind(model)
         .bind(isolation.as_str())
         .bind(&paths_json)
         .bind(verify_command)
@@ -404,6 +539,21 @@ impl Database {
         .await?;
 
         self.get_delegated_task(&id).await
+    }
+
+    pub async fn find_delegated_task_by_request_id(
+        &self,
+        parent_thread_id: &str,
+        client_request_id: &str,
+    ) -> DbResult<Option<DelegatedTask>> {
+        let row = sqlx::query(
+            "SELECT * FROM delegated_tasks WHERE parent_thread_id = ? AND client_request_id = ?",
+        )
+        .bind(parent_thread_id)
+        .bind(client_request_id)
+        .fetch_optional(self.pool())
+        .await?;
+        row.map(row_to_delegated_task).transpose()
     }
 
     pub async fn find_delegated_task_by_client_id(
@@ -583,12 +733,11 @@ impl Database {
     }
 
     pub async fn list_checkpoints(&self, thread_id: &str) -> DbResult<Vec<TurnCheckpoint>> {
-        let rows = sqlx::query(
-            "SELECT * FROM turn_checkpoints WHERE thread_id = ? ORDER BY turn_seq ASC",
-        )
-        .bind(thread_id)
-        .fetch_all(self.pool())
-        .await?;
+        let rows =
+            sqlx::query("SELECT * FROM turn_checkpoints WHERE thread_id = ? ORDER BY turn_seq ASC")
+                .bind(thread_id)
+                .fetch_all(self.pool())
+                .await?;
         rows.into_iter().map(row_to_checkpoint).collect()
     }
 
@@ -836,6 +985,9 @@ impl Database {
 
     pub async fn claim_due_outbox(&self, limit: i64) -> DbResult<Vec<OutboxEffect>> {
         let now = Utc::now().to_rfc3339();
+        // Claim selection and RUNNING transition are one immediate transaction. Competing
+        // workers can therefore never select the same effect and mark it running twice.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let rows = sqlx::query(
             r#"
             SELECT * FROM outbox_effects
@@ -846,21 +998,22 @@ impl Database {
         )
         .bind(&now)
         .bind(limit)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *tx)
         .await?;
 
         let mut effects = Vec::with_capacity(rows.len());
         for row in rows {
             let eff = row_to_outbox(row)?;
             sqlx::query(
-                "UPDATE outbox_effects SET status = 'RUNNING', attempts = attempts + 1, updated_at = ? WHERE id = ?",
+                "UPDATE outbox_effects SET status = 'RUNNING', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'PENDING'",
             )
             .bind(&now)
             .bind(&eff.id)
-            .execute(self.pool())
+            .execute(&mut *tx)
             .await?;
             effects.push(eff);
         }
+        tx.commit().await?;
         Ok(effects)
     }
 
@@ -874,7 +1027,12 @@ impl Database {
         Ok(())
     }
 
-    pub async fn fail_outbox(&self, id: &str, err: &str, retry_at: Option<DateTime<Utc>>) -> DbResult<()> {
+    pub async fn fail_outbox(
+        &self,
+        id: &str,
+        err: &str,
+        retry_at: Option<DateTime<Utc>>,
+    ) -> DbResult<()> {
         let now = Utc::now().to_rfc3339();
         let (status, run_after) = match retry_at {
             Some(dt) => ("PENDING", dt.to_rfc3339()),
@@ -951,32 +1109,48 @@ impl Database {
         rows.into_iter().map(row_to_attention).collect()
     }
 
+    pub async fn get_attention_item(&self, attention_id: &str) -> DbResult<AttentionItem> {
+        let row = sqlx::query("SELECT * FROM attention_items WHERE id = ?")
+            .bind(attention_id)
+            .fetch_optional(self.pool())
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("attention_item {attention_id}")))?;
+        row_to_attention(row)
+    }
+
+    /// Resolve exactly once. Missing rows are 404-able and already-resolved rows are
+    /// 409-able rather than being silently overwritten.
     pub async fn resolve_attention_item(
         &self,
         attention_id: &str,
         resolution: serde_json::Value,
-    ) -> DbResult<()> {
+    ) -> DbResult<AttentionItem> {
+        let existing = self.get_attention_item(attention_id).await?;
+        if existing.resolved_at.is_some() {
+            return Err(DbError::InvalidTimestamp(format!(
+                "attention item {attention_id} is already resolved"
+            )));
+        }
         let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
         sqlx::query(
-            "UPDATE attention_items SET resolved_at = ?, resolution_payload = ? WHERE id = ?",
+            "UPDATE attention_items SET resolved_at = ?, resolution_payload = ? WHERE id = ? AND resolved_at IS NULL",
         )
         .bind(&now)
         .bind(&res_s)
         .bind(attention_id)
         .execute(self.pool())
         .await?;
-        Ok(())
+        self.get_attention_item(attention_id).await
     }
 
     // =========================== HASH-CHAINED AUDIT LOG ===========================
 
     pub async fn latest_audit_hash(&self) -> DbResult<Option<String>> {
-        let hash: Option<String> = sqlx::query_scalar(
-            "SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1",
-        )
-        .fetch_optional(self.pool())
-        .await?;
+        let hash: Option<String> =
+            sqlx::query_scalar("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1")
+                .fetch_optional(self.pool())
+                .await?;
         Ok(hash)
     }
 
@@ -1074,9 +1248,9 @@ fn row_to_thread(row: sqlx::sqlite::SqliteRow) -> DbResult<Thread> {
         runtime_instructions_profile: RuntimeInstructionsProfile::from_db(
             &row.try_get::<String, _>("runtime_instructions_profile")?,
         ),
-        permission_ceiling: AccessPolicy::from_db(
-            &row.try_get::<String, _>("permission_ceiling")?,
-        ),
+        permission_ceiling: AccessPolicy::from_db(&row.try_get::<String, _>("permission_ceiling")?),
+        sandbox_tier: SandboxTier::from_i64(row.try_get::<i64, _>("sandbox_tier")?)
+            .unwrap_or(SandboxTier::Tier1OsSandbox),
         provider: row.try_get("provider")?,
         model: row.try_get("model")?,
         reasoning_effort: row.try_get("reasoning_effort")?,
@@ -1124,6 +1298,8 @@ fn row_to_delegated_task(row: sqlx::sqlite::SqliteRow) -> DbResult<DelegatedTask
         role: DelegationRole::from_db(&row.try_get::<String, _>("role")?),
         title: row.try_get("title")?,
         task_prompt: row.try_get("task_prompt")?,
+        provider: row.try_get("provider")?,
+        model: row.try_get("model")?,
         isolation: IsolationMode::from_db(&row.try_get::<String, _>("isolation")?),
         target_paths: serde_json::from_str(&paths_s)?,
         verify_command: row.try_get("verify_command")?,

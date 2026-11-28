@@ -297,6 +297,14 @@ impl PairingEngine {
         Ok(())
     }
 
+    pub fn purge_expired(&self) -> usize {
+        let now = Utc::now();
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let before = guard.len();
+        guard.retain(|_, session| !session.expired(now) && session.consumed_at.is_none());
+        before - guard.len()
+    }
+
     pub fn environment_id(&self, session_id: &str) -> ConnectResult<String> {
         let guard = self.sessions.lock().expect("pairing sessions lock");
         guard

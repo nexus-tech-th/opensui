@@ -66,6 +66,7 @@ impl WorktreeManager {
                 &branch,
                 worktree_path.to_str().unwrap_or_default(),
                 &base,
+                "--",
             ],
         )
         .await?;
