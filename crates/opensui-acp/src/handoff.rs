@@ -54,8 +54,9 @@ impl ContextHandoffService {
         // Approximate 1 token ≈ 4 UTF-8 chars conservatively.
         let char_budget = self.token_cap * 4;
         let mut out = String::new();
+        let safe_title = self.redaction.redact_text(thread_title);
         out.push_str(&format!(
-            "# OpenSUI Portable Context Handoff\nThread: {thread_title} | Profile: {}\n\n",
+            "# OpenSUI Portable Context Handoff\nThread: {safe_title} | Profile: {}\n\n",
             profile.as_str()
         ));
 

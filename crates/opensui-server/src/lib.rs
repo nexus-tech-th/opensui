@@ -55,7 +55,10 @@ pub fn build_router_with_web_dist(
     let mut router = Router::new()
         .route("/health", get(health))
         .route("/api/auth/adoption-proof", post(auth_adoption_proof))
-        .route("/api/auth/session", post(create_auth_session))
+        .route(
+            "/api/auth/session",
+            post(create_auth_session).get(get_auth_session),
+        )
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/status", get(auth_status))
         .route("/api/providers", get(list_providers))
@@ -134,6 +137,11 @@ pub fn build_router_with_web_dist(
             "/api/takeovers/{takeover_id}/resume",
             post(resume_thread_takeover),
         )
+        .route("/api/takeovers", get(list_takeovers))
+        .route(
+            "/api/takeovers/{takeover_id}/release",
+            post(resume_thread_takeover),
+        )
         .route("/api/worktrees/cleanup", post(cleanup_worktree))
         .route("/api/attention", get(list_attention))
         .route(
@@ -208,7 +216,10 @@ pub fn build_router_with_web_dist(
             "/api/acp/registry/{agent_id}/rollback",
             post(rollback_acp_agent),
         )
-        .route("/api/routines/tokens", post(create_routine_token))
+        .route(
+            "/api/routines/tokens",
+            post(create_routine_token).get(list_routine_tokens),
+        )
         .route("/api/routines/tokens/{token}", delete(revoke_routine_token))
         .route("/api/{*rest}", any(api_not_found))
         .route("/routines/{filename}", get(routine_ics_feed))
@@ -371,6 +382,29 @@ async fn authenticate_request(
         .ok()
         .flatten()
         .map(AuthMode::Session)
+}
+
+/// Detect HTTPS requests either directly (forwarded-proto) or through a non-loopback
+/// https Origin header, so session cookies can conditionally carry the Secure attribute.
+fn request_is_https(headers: &HeaderMap) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|proto| proto.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|origin| {
+            origin.starts_with("https://")
+                && !origin.starts_with("https://127.")
+                && !origin.starts_with("https://localhost")
+                && !origin.starts_with("https://[::1]")
+        })
+        .unwrap_or(false)
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -1086,8 +1120,13 @@ async fn create_auth_session(
         "expires_at": session.expires_at,
     }))
     .into_response();
+    // `Secure` is only attached when the request actually arrived over HTTPS (directly
+    // or via a trusted proxy header / non-loopback https origin). Plain loopback
+    // http://127.0.0.1 development keeps working because browsers reject Secure
+    // cookies over insecure http.
+    let secure_attr = if request_is_https(&headers) { "; Secure" } else { "" };
     let cookie = format!(
-        "opensui_browser_session={}; HttpOnly; SameSite=Strict; Path=/",
+        "opensui_browser_session={}; HttpOnly; SameSite=Strict; Path=/{secure_attr}",
         session.session_id
     );
     if let Ok(value) = cookie.parse() {
@@ -1570,6 +1609,13 @@ async fn fulfill_secret_request(
         .get("value")
         .and_then(Value::as_str)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `value`".to_string()))?;
+    if value.len() < 6 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "secret value must be at least 6 bytes so redaction protection can safely guard it without false positives"
+                .to_string(),
+        ));
+    }
     // The raw value flows directly into the vault inside the engine; it is never
     // written to SQLite, events, attention items, or logs.
     let request = state
@@ -1633,16 +1679,22 @@ async fn create_channel(
                 .collect()
         })
         .unwrap_or_default();
-    let workspace_path = body.get("workspace_path").and_then(Value::as_str);
+    let redaction = state.engine.redaction();
+    let safe_name = redaction.redact_text(name);
+    let safe_description = redaction.redact_text(description);
+    let workspace_path = body
+        .get("workspace_path")
+        .and_then(Value::as_str)
+        .map(|path| redaction.redact_text(path));
     let summary = state
         .engine
         .db()
         .create_channel(
-            name,
-            description,
+            &safe_name,
+            &safe_description,
             lead_agent_id,
             &member_agent_ids,
-            workspace_path,
+            workspace_path.as_deref(),
         )
         .await
         .map_err(|e| api_err(&state, e))?;
@@ -1682,9 +1734,7 @@ async fn post_channel_message(
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             body.get("causation_id").and_then(Value::as_str),
-            body.get("hop_count")
-                .and_then(Value::as_u64)
-                .map(|v| v as u32),
+            None,
         )
         .await
         .map_err(|e| api_err(&state, e))?;
@@ -1731,9 +1781,7 @@ async fn post_agent_mailbox(
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             body.get("causation_id").and_then(Value::as_str),
-            body.get("hop_count")
-                .and_then(Value::as_u64)
-                .map(|v| v as u32),
+            None,
         )
         .await
         .map_err(|e| api_err(&state, e))?;
@@ -1821,6 +1869,84 @@ async fn delete_memory_note(
     } else {
         Err((StatusCode::NOT_FOUND, "memory note not found".to_string()))
     }
+}
+
+
+/// `GET /api/auth/session`: lets a reloaded browser page recover its in-memory CSRF
+/// token from the valid `opensui_browser_session` cookie without ever persisting the
+/// daemon bearer token in browser storage. Bearer-only callers (CLI/scripts) receive
+/// their mode but no CSRF material; unauthenticated requests never reach here because
+/// the middleware rejects them with 401.
+async fn get_auth_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    match authenticate_request(&state, &headers, "", "/api/auth/session").await {
+        Some(AuthMode::Session(session)) => Ok(Json(json!({
+            "authenticated": true,
+            "mode": "session",
+            "session_id": session.session_id,
+            "csrf_token": session.csrf_token,
+            "expires_at": session.expires_at,
+        }))
+        .into_response()),
+        Some(AuthMode::Bearer) => Ok(Json(json!({
+            "authenticated": true,
+            "mode": "bearer",
+        }))
+        .into_response()),
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            "no valid browser session or bearer token".into(),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct TakeoverListQuery {
+    thread_id: Option<String>,
+}
+
+async fn list_takeovers(
+    State(state): State<AppState>,
+    Query(query): Query<TakeoverListQuery>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .takeover_status(query.thread_id.as_deref(), None)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+/// `GET /api/routines/tokens`: metadata-only projection of ICS feed tokens. The raw
+/// opaque token string is never returned after creation; `id` is a stable keyed
+/// fingerprint (truncated blake3) suitable for list-keying without being usable as a
+/// credential.
+async fn list_routine_tokens(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    let tokens = state
+        .engine
+        .db()
+        .list_ics_feed_tokens()
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    let projected: Vec<Value> = tokens
+        .iter()
+        .map(|token| {
+            let fingerprint = blake3::hash(token.token.as_bytes()).to_hex().as_str()
+                [..16]
+                .to_string();
+            json!({
+                "id": fingerprint,
+                "agent_id": token.agent_id,
+                "label": token.label,
+                "created_at": token.created_at,
+                "expires_at": token.expires_at,
+                "revoked_at": token.revoked_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "tokens": projected })))
 }
 
 fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String) {

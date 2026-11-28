@@ -1869,6 +1869,16 @@ impl Database {
         Ok(token.is_active_at(Utc::now()).then_some(token))
     }
 
+    /// List every ICS feed token row for management UIs. Callers must treat the raw
+    /// `token` value as secret material: this exists so the HTTP layer can project the
+    /// rows down to non-sensitive metadata (a keyed fingerprint plus label/timestamps).
+    pub async fn list_ics_feed_tokens(&self) -> DbResult<Vec<IcsFeedToken>> {
+        let rows = sqlx::query("SELECT * FROM ics_feed_tokens ORDER BY created_at DESC")
+            .fetch_all(self.pool())
+            .await?;
+        rows.into_iter().map(row_to_ics_feed_token).collect()
+    }
+
     pub async fn revoke_ics_feed_token(&self, token: &str) -> DbResult<bool> {
         let result = sqlx::query(
             "UPDATE ics_feed_tokens SET revoked_at = ? WHERE token = ? AND revoked_at IS NULL",
@@ -2073,18 +2083,30 @@ impl Database {
             UPDATE secret_requests
             SET status = 'FULFILLED', secret_ref = ?, resolved_at = ?
             WHERE id = ? AND status = 'PENDING'
+              AND (expires_at IS NULL OR expires_at > ?)
             RETURNING *
             "#,
         )
         .bind(secret_ref)
         .bind(&now)
         .bind(request_id)
+        .bind(&now)
         .fetch_optional(self.pool())
         .await?;
         if let Some(row) = row {
             return row_to_secret_request(row);
         }
         let existing = self.get_secret_request(request_id).await?;
+        if existing.status == opensui_protocol::SecretRequestStatus::Pending
+            && existing
+                .expires_at
+                .map(|expires| expires <= Utc::now())
+                .unwrap_or(false)
+        {
+            return Err(DbError::InvalidInput(format!(
+                "secret request {request_id} has expired"
+            )));
+        }
         Err(DbError::Conflict(format!(
             "secret request {request_id} is already {}",
             existing.status.as_str()

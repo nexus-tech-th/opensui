@@ -515,21 +515,25 @@ async fn teammate_mailbox_and_channel_routing_halt_at_hop_count_four() {
             None,
             false,
             Some(&first.id),
-            Some(0), // even a lying caller hint cannot lower the server-derived hop
+            None,
         )
         .await
         .unwrap();
     assert_eq!(second.hop_count, 1);
 
-    // Build the chain to hop 3, then prove hop 4 is deterministically halted.
+    // Build the chain to hop 3 with correctly alternating replies (each reply is sent
+    // by the addressee of its causation parent), then prove hop 4 is deterministically
+    // halted. `second` was beta -> alpha, so alpha replies next.
     let mut parent = second;
+    let mut sender = alpha.id.clone();
+    let mut recipient = beta.id.clone();
     for i in 2..4u32 {
         parent = h
             .engine
             .send_teammate_message(
                 None,
-                Some(&alpha.id),
-                &beta.id,
+                Some(&sender),
+                &recipient,
                 None,
                 &format!("chain link {i}"),
                 None,
@@ -541,13 +545,16 @@ async fn teammate_mailbox_and_channel_routing_halt_at_hop_count_four() {
             .unwrap();
         assert_eq!(parent.hop_count, i);
         assert_eq!(parent.status, TeammateMessageStatus::Queued);
+        std::mem::swap(&mut sender, &mut recipient);
     }
+    // `parent` was sent by `recipient` (after the final swap `sender` is the addressee),
+    // so the next reply correctly comes from the parent's addressee.
     let halted = h
         .engine
         .send_teammate_message(
             None,
-            Some(&beta.id),
-            &alpha.id,
+            Some(&sender),
+            &recipient,
             None,
             "one hop too far",
             None,
@@ -739,4 +746,587 @@ async fn memory_api_create_search_pin_update_delete_and_reject_secrets() {
         .await
         .unwrap();
     assert!(hits.is_empty());
+}
+
+// ---------- R7 P0-1: server-bound teammate anti-loop regression tests ----------
+
+/// Worker A → B → A → B → A where every agent reply omits `causation_id`. The
+/// server-bound executing-turn causation context must still thread the chain, so hop 4
+/// is deterministically halted in Rust instead of looping forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn teammate_chain_without_causation_id_still_halts_at_hop_four() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    // The provider callback performs the agent's reply during its own turn, exactly as
+    // a real agent would through MCP. `block_in_place`+`block_on` is safe because this
+    // test runs a multi-threaded runtime and the nested send never touches the turn lease.
+    let engine_slot: Arc<Mutex<Option<Arc<OrchestratorEngine>>>> = Arc::new(Mutex::new(None));
+    type AgentIds = (String, String, String, String);
+    let ids_slot: Arc<Mutex<Option<AgentIds>>> = Arc::new(Mutex::new(None));
+    let nested_results: Arc<Mutex<Vec<(u32, TeammateMessageStatus)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    let engine_slot_cb = Arc::clone(&engine_slot);
+    let ids_slot_cb = Arc::clone(&ids_slot);
+    let nested_cb = Arc::clone(&nested_results);
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            let prompt = req.prompt.clone();
+            if prompt.contains("Teammate message from") {
+                let engine = engine_slot_cb.lock().unwrap().clone();
+                let ids = ids_slot_cb.lock().unwrap().clone();
+                if let (Some(engine), Some((alpha, beta, t_alpha, t_beta))) = (engine, ids) {
+                    let (target, executing) = if prompt.contains("from Alpha") {
+                        (alpha.clone(), t_beta.clone())
+                    } else {
+                        (beta.clone(), t_alpha.clone())
+                    };
+                    let from = if prompt.contains("from Alpha") {
+                        beta.clone()
+                    } else {
+                        alpha.clone()
+                    };
+                    let nested = Arc::clone(&nested_cb);
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(async move {
+                            // Deliberately omit causation_id: the server-bound turn
+                            // context must carry the chain depth on its own.
+                            let record = engine
+                                .send_teammate_message(
+                                    None,
+                                    Some(&from),
+                                    &target,
+                                    None,
+                                    "reply without causation",
+                                    None,
+                                    false,
+                                    None,
+                                    Some(&executing),
+                                )
+                                .await
+                                .unwrap();
+                            nested.lock().unwrap().push((record.hop_count, record.status));
+                        });
+                    });
+                }
+            }
+            Ok(response("done"))
+        }),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("daemon").join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    *engine_slot.lock().unwrap() = Some(Arc::clone(&engine));
+
+    let (alpha, t_alpha) = agent_and_thread(&engine, &repo_path, "Alpha").await;
+    let (beta, t_beta) = agent_and_thread(&engine, &repo_path, "Beta").await;
+    *ids_slot.lock().unwrap() = Some((alpha.id.clone(), beta.id.clone(), t_alpha.id.clone(), t_beta.id.clone()));
+
+    // Operator-level initiation: hop 0 wake queued into Beta's mailbox.
+    let first = engine
+        .send_teammate_message(
+            None,
+            Some(&alpha.id),
+            &beta.id,
+            None,
+            "initial peer ping",
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.hop_count, 0);
+
+    engine.start_background_workers();
+
+    // Wait until the chain reaches the hard ceiling (each dispatcher tick is 1s).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let halted = loop {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT hop_count, status FROM teammate_messages ORDER BY created_at ASC",
+        )
+        .fetch_all(engine.db().pool())
+        .await
+        .unwrap();
+        if rows
+            .iter()
+            .any(|(hop, status)| *hop >= 4 && status == "REJECTED")
+        {
+            break rows;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "teammate chain never reached the hop-4 halt; rows: {rows:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    };
+
+    // Exactly one halted message at hop 4, and hops monotonically increased despite
+    // every reply omitting causation_id.
+    let rejected: Vec<_> = halted.iter().filter(|(_, s)| s == "REJECTED").collect();
+    assert_eq!(rejected.len(), 1, "exactly one deterministic halt: {halted:?}");
+    assert_eq!(rejected[0].0, 4);
+    let hops: Vec<i64> = halted.iter().map(|(h, _)| *h).collect();
+    assert!(
+        hops.windows(2).all(|w| w[1] >= w[0]),
+        "hop count must never reset to zero mid-chain: {hops:?}"
+    );
+
+    // The halt surfaced a NeedsYou notice instead of queueing another wakeup.
+    let attention = engine.db().list_open_attention_items().await.unwrap();
+    assert!(attention.iter().any(|item| item.title.contains("loop halted")));
+
+    // Nested sends recorded the strictly increasing chain 1,2,3 and the halt at 4.
+    let nested = nested_results.lock().unwrap().clone();
+    assert!(
+        nested.iter().any(|(hop, _)| *hop == 4),
+        "hop-4 reply must have been attempted and halted: {nested:?}"
+    );
+    assert!(
+        nested
+            .iter()
+            .take_while(|(_hop, status)| *status != TeammateMessageStatus::Rejected)
+            .all(|(_, status)| *status == TeammateMessageStatus::Queued),
+        "pre-ceiling replies must queue normally: {nested:?}"
+    );
+}
+
+#[tokio::test]
+async fn forged_or_foreign_causation_id_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let h = harness(&tmp).await;
+    let repo_path = repo.to_string_lossy().to_string();
+    let (alpha, _ta) = agent_and_thread(&h.engine, &repo_path, "Alpha").await;
+    let (beta, _tb) = agent_and_thread(&h.engine, &repo_path, "Beta").await;
+    let (gamma, _tg) = agent_and_thread(&h.engine, &repo_path, "Gamma").await;
+
+    // A message addressed to Beta only.
+    let to_beta = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&gamma.id),
+            &beta.id,
+            None,
+            "for beta's eyes",
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Alpha tries to use it as a causation parent: not addressed to Alpha -> rejected.
+    let forged = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&alpha.id),
+            &gamma.id,
+            None,
+            "forged lineage",
+            None,
+            false,
+            Some(&to_beta.id),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(forged, Err(opensui_engine::EngineError::PermissionDenied(_))),
+        "foreign causation must be rejected: {forged:?}"
+    );
+
+    // A message genuinely addressed to Alpha is a valid causation parent.
+    let to_alpha = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&beta.id),
+            &alpha.id,
+            None,
+            "legitimate ping",
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let valid = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&alpha.id),
+            &beta.id,
+            None,
+            "legitimate reply",
+            None,
+            false,
+            Some(&to_alpha.id),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid.hop_count, 1);
+    assert_eq!(valid.status, TeammateMessageStatus::Queued);
+
+    // A nonexistent causation id errors rather than silently resetting the chain.
+    let missing = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&alpha.id),
+            &beta.id,
+            None,
+            "phantom parent",
+            None,
+            false,
+            Some("tmm_does_not_exist"),
+            None,
+        )
+        .await;
+    assert!(missing.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_memory_posts_and_patches_never_lose_updates_or_lock_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = harness(&tmp).await;
+
+    let note = h
+        .engine
+        .create_memory_note(
+            "contended note".into(),
+            "initial content".into(),
+            Some("engineering".into()),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // 8 concurrent PATCHes against the same note plus 8 concurrent POSTs of new notes.
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let engine = Arc::clone(&h.engine);
+        let id = note.id.clone();
+        handles.push(tokio::spawn(async move {
+            engine
+                .patch_memory_note(&id, json!({"content": format!("patched content {i}")}))
+                .await
+                .map(|_| ())
+        }));
+        let engine = Arc::clone(&h.engine);
+        handles.push(tokio::spawn(async move {
+            engine
+                .create_memory_note(
+                    format!("concurrent note {i}"),
+                    format!("concurrent body {i}"),
+                    Some("engineering".into()),
+                    false,
+                    false,
+                )
+                .await
+                .map(|_| ())
+        }));
+    }
+    let mut failures = Vec::new();
+    for handle in handles {
+        match handle.await.unwrap() {
+            Ok(()) => {}
+            Err(err) => failures.push(err.to_string()),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "concurrent memory writes must never fail with lost updates or index locks: {failures:?}"
+    );
+    for failure in &failures {
+        assert!(!failure.contains("index.lock"));
+        assert!(!failure.contains("unrelated paths are already staged"));
+    }
+
+    // Every concurrent POST is durably visible; nothing was lost.
+    let notes = h
+        .engine
+        .list_memory_notes(None, Some("engineering".into()))
+        .await
+        .unwrap();
+    for i in 0..8usize {
+        assert!(
+            notes.iter().any(|n| n.title == format!("concurrent note {i}")),
+            "missing concurrent note {i}"
+        );
+    }
+    // The contended note survived with one of the patched contents (serialized, never blank).
+    let contended = notes.iter().find(|n| n.id == note.id).unwrap();
+    assert!(contended.content.starts_with("patched content"));
+}
+
+// ---------- R7 P1-2/P1-3/P2-1/P2-2 regression tests ----------
+
+#[tokio::test]
+async fn short_secrets_are_rejected_at_fulfill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let h = harness(&tmp).await;
+    let (agent, thread) = agent_and_thread(&h.engine, &repo.to_string_lossy(), "Wave4E").await;
+
+    let request = h
+        .engine
+        .create_secret_request(&thread.id, &agent.id, "tiny-secret", "short secret test", None)
+        .await
+        .unwrap();
+    // A 5-byte secret must be rejected: redaction protection cannot safely guard tiny
+    // strings without false positives.
+    let err = h
+        .engine
+        .fulfill_secret_request(&request.id, "12345")
+        .await;
+    assert!(err.is_err(), "5-byte secret must be rejected");
+    assert!(
+        err.unwrap_err().to_string().contains("at least 6 bytes"),
+        "rejection must explain the redaction rationale"
+    );
+    // The request stays pending so the user can retry with a real secret.
+    let still = h.engine.db().get_secret_request(&request.id).await.unwrap();
+    assert_eq!(still.status, SecretRequestStatus::Pending);
+
+    // A 6+ byte secret fulfills normally.
+    let ok = h
+        .engine
+        .fulfill_secret_request(&request.id, "123456")
+        .await
+        .unwrap();
+    assert_eq!(ok.status, SecretRequestStatus::Fulfilled);
+}
+
+#[tokio::test]
+async fn expired_secret_requests_cannot_be_fulfilled_and_leave_no_orphan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let h = harness(&tmp).await;
+    let (agent, thread) = agent_and_thread(&h.engine, &repo.to_string_lossy(), "Wave4E").await;
+
+    let request = h
+        .engine
+        .create_secret_request(&thread.id, &agent.id, "expiring", "expiry race test", Some(60))
+        .await
+        .unwrap();
+    // Force expiry directly in SQL, simulating the race where the request expires
+    // between the engine pre-check and the atomic update.
+    sqlx::query("UPDATE secret_requests SET expires_at = ? WHERE id = ?")
+        .bind((chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339())
+        .bind(&request.id)
+        .execute(h.engine.db().pool())
+        .await
+        .unwrap();
+    let err = h
+        .engine
+        .fulfill_secret_request(&request.id, "valid-length-secret")
+        .await;
+    assert!(err.is_err(), "expired request must not fulfill");
+    // The row is still pending-expired, never fulfilled, and carries no secret_ref.
+    let row = h.engine.db().get_secret_request(&request.id).await.unwrap();
+    assert_eq!(row.status, SecretRequestStatus::Pending);
+    assert!(row.secret_ref.is_none());
+}
+
+#[tokio::test]
+async fn fork_redacts_registered_secret_in_source_thread_title() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let h = harness(&tmp).await;
+    let canary = "sk-fork-title-canary-never-copy";
+    h.engine.redaction().register_secret(canary);
+    let (agent, _t) = agent_and_thread(&h.engine, &repo.to_string_lossy(), "Wave4E").await;
+    let source = h
+        .engine
+        .create_root_thread(
+            &agent.id,
+            &format!("deploy with {canary}"),
+            Some(&repo.to_string_lossy()),
+        )
+        .await
+        .unwrap();
+    h.engine
+        .db()
+        .append_message(
+            &source.id,
+            MessageRole::User,
+            CreatedBy::User,
+            "work on the deployment",
+            json!({}),
+        )
+        .await
+        .unwrap();
+
+    let forked = h
+        .engine
+        .fork_thread_context(&source.id, None, None)
+        .await
+        .unwrap();
+    assert!(
+        !forked.title.contains(canary),
+        "forked thread title must not carry the registered secret: {}",
+        forked.title
+    );
+    let messages = h.engine.db().list_messages(&forked.id, 0, 10).await.unwrap();
+    let snapshot = &messages[0].content;
+    assert!(
+        !snapshot.contains(canary),
+        "handoff snapshot must redact the secret-bearing thread title"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_mode_mcp_denies_request_secret_and_task_status_is_read_only() {
+    use opensui_engine::orchestrator::EngineMcpBackend;
+    use opensui_mcp::{JsonRpcRequest, McpServer};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let h = harness(&tmp).await;
+    let (agent, thread) = agent_and_thread(&h.engine, &repo.to_string_lossy(), "Wave4E").await;
+    let mcp = McpServer::new(
+        h.engine.mcp_sessions().clone(),
+        Arc::new(EngineMcpBackend(Arc::clone(&h.engine))),
+    );
+
+    // Plan-mode session token.
+    let plan_token = h.engine.mcp_sessions().issue_token_with_mode(
+        &thread.id,
+        &agent.id,
+        RuntimeInstructionsProfile::Orchestrator,
+        AccessPolicy::WorkspaceOnly,
+        InteractionMode::Plan,
+    );
+    let call = |token: &str, name: &str, args: serde_json::Value| {
+        let mcp = mcp.clone();
+        let token = token.to_string();
+        let name = name.to_string();
+        async move {
+            mcp.handle_rpc(
+                &token,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "tools/call".into(),
+                    params: json!({"name": name, "arguments": args}),
+                },
+            )
+            .await
+        }
+    };
+
+    // request_secret is rejected in Plan mode.
+    let resp = call(
+        &plan_token,
+        "request_secret",
+        json!({"label": "plan-secret", "reason": "should be denied"}),
+    )
+    .await;
+    let result = resp.result.clone().unwrap_or_default();
+    assert_eq!(
+        result["isError"], true,
+        "plan-mode request_secret must fail: {result}"
+    );
+    let text = result["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("Plan mode"),
+        "error must explain the plan-mode restriction: {text}"
+    );
+    // And no durable secret request row was created.
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secret_requests")
+        .fetch_one(h.engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    // task_status in Plan mode must not mutate delivered_at.
+    let child = h
+        .engine
+        .create_root_thread(&agent.id, "child", Some(&repo.to_string_lossy()))
+        .await
+        .unwrap();
+    let task = h
+        .engine
+        .db()
+        .create_delegated_task(
+            None,
+            &thread.id,
+            &child.id,
+            DelegationRole::Implementation,
+            "delegated work",
+            "do the work",
+            IsolationMode::Shared,
+            &[],
+            None,
+            0,
+            None,
+            "mock",
+            "mock-model",
+        )
+        .await
+        .unwrap();
+    h.engine
+        .db()
+        .update_delegated_task_result(
+            &task.id,
+            WorkState::ResultAvailable,
+            Some("finished"),
+            Some(&json!({"ok": true})),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let resp = call(&plan_token, "task_status", json!({"task_id": task.id})).await;
+    let result = resp.result.clone().unwrap_or_default();
+    assert!(
+        result["isError"].is_null() || result["isError"] == false,
+        "read-only task_status must succeed in plan mode: {result}"
+    );
+    let after_plan = h.engine.db().get_delegated_task(&task.id).await.unwrap();
+    assert!(
+        after_plan.delivered_at.is_none(),
+        "plan-mode task_status must not consume the delivery cursor"
+    );
+
+    // Default-mode sessions still mark delivery as before.
+    let default_token = h.engine.mcp_sessions().issue_token_with_mode(
+        &thread.id,
+        &agent.id,
+        RuntimeInstructionsProfile::Orchestrator,
+        AccessPolicy::WorkspaceOnly,
+        InteractionMode::Default,
+    );
+    let resp = call(&default_token, "task_status", json!({"task_id": task.id})).await;
+    assert!(resp.error.is_none());
+    let after_default = h.engine.db().get_delegated_task(&task.id).await.unwrap();
+    assert!(
+        after_default.delivered_at.is_some(),
+        "default-mode task_status must retain the original delivery semantics"
+    );
 }

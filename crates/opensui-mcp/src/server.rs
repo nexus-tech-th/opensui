@@ -316,6 +316,7 @@ fn plan_mode_denies_tool(name: &str) -> bool {
             | "thread_organize"
             | "send_teammate_message"
             | "channel_post"
+            | "request_secret"
             | "pull_request_watch"
             | "quota_probe"
     )
@@ -389,12 +390,12 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
         json!({
             "name": "send_teammate_message",
             "description": "Send a direct teammate message with causation lineage. Rust enforces the hard four-hop anti-loop ceiling and never permits self-loops.",
-            "inputSchema": { "type": "object", "required": ["to_agent_id", "body"], "properties": { "to_agent_id": { "type": "string" }, "body": { "type": "string" }, "thread_id": { "type": "string" }, "reply_to_id": { "type": "string" }, "reply_required": { "type": "boolean" }, "causation_id": { "type": "string" }, "hop_count": { "type": "integer" } } }
+            "inputSchema": { "type": "object", "required": ["to_agent_id", "body"], "properties": { "to_agent_id": { "type": "string" }, "body": { "type": "string" }, "thread_id": { "type": "string" }, "reply_to_id": { "type": "string" }, "reply_required": { "type": "boolean" }, "causation_id": { "type": "string" } } }
         }),
         json!({
             "name": "channel_post",
             "description": "Post to a Sui channel as the calling member agent. @Agent mentions route to that member; otherwise the channel lead is notified.",
-            "inputSchema": { "type": "object", "required": ["channel_id", "body"], "properties": { "channel_id": { "type": "string" }, "body": { "type": "string" }, "reply_to_id": { "type": "string" }, "reply_required": { "type": "boolean" }, "causation_id": { "type": "string" }, "hop_count": { "type": "integer" } } }
+            "inputSchema": { "type": "object", "required": ["channel_id", "body"], "properties": { "channel_id": { "type": "string" }, "body": { "type": "string" }, "reply_to_id": { "type": "string" }, "reply_required": { "type": "boolean" }, "causation_id": { "type": "string" } } }
         }),
         json!({
             "name": "request_secret",

@@ -112,6 +112,16 @@ pub struct OrchestratorEngine {
     daemon_token: String,
     pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
     pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Server-side teammate causation binding: while a turn triggered by a teammate or
+    /// channel wakeup executes, this map records `(wake_message_id, wake_hop_count)` for
+    /// the executing thread. Agent-originated replies derive their hop count from this
+    /// binding, so omitting `causation_id` can never reset a chain back to zero.
+    pub(crate) active_teammate_context:
+        Arc<std::sync::Mutex<HashMap<String, (String, u32)>>>,
+    /// Serializes the entire memory note read-modify-write + Git commit critical section
+    /// so concurrent POST/PATCH/DELETE requests can never lose updates or race the
+    /// repository index lock.
+    pub(crate) memory_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// RAII cleanup for a turn's cancellation registration: once the turn ends (for any
@@ -125,6 +135,22 @@ impl Drop for TurnCancelRegistration {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.slot.cancel.lock() {
             *guard = None;
+        }
+    }
+}
+
+/// RAII cleanup for the server-bound teammate causation context of an executing turn.
+/// When the turn finishes for any reason the binding is removed, so a later non-teammate
+/// turn on the same thread never inherits a stale hop chain.
+struct TeammateContextGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, (String, u32)>>>,
+    thread_id: String,
+}
+
+impl Drop for TeammateContextGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.thread_id);
         }
     }
 }
@@ -258,6 +284,8 @@ impl OrchestratorEngine {
             mcp_endpoint_url,
             turn_slots: std::sync::Mutex::new(HashMap::new()),
             mission_tick_locks: std::sync::Mutex::new(HashMap::new()),
+            active_teammate_context: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            memory_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -557,6 +585,19 @@ impl OrchestratorEngine {
                                 let thread_id = thread.id.clone();
                                 tokio::spawn(async move {
                                     let created = msg.created_by;
+                                    let teammate_wake = msg
+                                        .metadata
+                                        .get("teammate_message_id")
+                                        .and_then(|v| v.as_str())
+                                        .map(|wake_id| {
+                                            let hop = msg
+                                                .metadata
+                                                .get("hop_count")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0)
+                                                as u32;
+                                            (wake_id.to_string(), hop)
+                                        });
                                     let _ = engine
                                         .execute_turn_with_lease(
                                             &thread_id,
@@ -565,6 +606,7 @@ impl OrchestratorEngine {
                                             msg.fresh_context,
                                             slot,
                                             guard,
+                                            teammate_wake,
                                         )
                                         .await;
                                 });
@@ -998,12 +1040,13 @@ impl OrchestratorEngine {
     ) -> EngineResult<ThreadMessage> {
         let slot = self.turn_slot(thread_id);
         let guard = slot.lease.clone().lock_owned().await;
-        self.execute_turn_with_lease(thread_id, prompt, created_by, fresh_context, slot, guard)
+        self.execute_turn_with_lease(thread_id, prompt, created_by, fresh_context, slot, guard, None)
             .await
     }
 
     /// Lease-holding variant of `execute_turn`. The caller proves exclusive turn ownership
     /// by passing the owned lease guard; the guard is held for the whole turn duration.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_turn_with_lease(
         self: &Arc<Self>,
         thread_id: &str,
@@ -1012,7 +1055,21 @@ impl OrchestratorEngine {
         fresh_context: bool,
         slot: Arc<TurnSlot>,
         _lease_guard: tokio::sync::OwnedMutexGuard<()>,
+        teammate_wake: Option<(String, u32)>,
     ) -> EngineResult<ThreadMessage> {
+        // Bind teammate causation context server-side for the full duration of this turn.
+        // Any teammate/channel message the agent sends while executing inherits the chain
+        // depth through this binding, even when the agent omits `causation_id`.
+        let _teammate_context_guard = teammate_wake.map(|wake| {
+            self.active_teammate_context
+                .lock()
+                .expect("teammate context lock")
+                .insert(thread_id.to_string(), wake);
+            TeammateContextGuard {
+                map: Arc::clone(&self.active_teammate_context),
+                thread_id: thread_id.to_string(),
+            }
+        });
         // Register cancellation capability for the duration of this turn. A human takeover
         // can fire the watch sender at any moment; the RAII registration clears it on exit.
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -3120,7 +3177,10 @@ impl OrchestratorEngine {
                 &src.agent_id,
                 Some(&src.id),
                 RelationshipToParent::Fork,
-                title.unwrap_or(&format!("Fork: {}", src.title)),
+                title.unwrap_or(&format!(
+                    "Fork: {}",
+                    self.redaction().redact_text(&src.title)
+                )),
                 src.runtime_instructions_profile,
                 src.permission_ceiling,
                 &src.provider,
@@ -3257,9 +3317,10 @@ impl OrchestratorEngine {
         request_id: &str,
         value: &str,
     ) -> EngineResult<SecretRequest> {
-        if value.is_empty() || value.len() > 16_384 {
+        if value.len() < 6 || value.len() > 16_384 {
             return Err(EngineError::InvalidState(
-                "secret value must be non-empty and at most 16 KiB".into(),
+                "secret value must be at least 6 bytes so redaction protection can safely guard it without false positives"
+                    .into(),
             ));
         }
         let pending = self.db.get_secret_request(request_id).await?;
@@ -3292,10 +3353,19 @@ impl OrchestratorEngine {
             .store_secret(scope.clone(), value, ttl, false)
             .map_err(EngineError::Vault)?;
         let secret_ref_json = serde_json::to_string(&secret_ref)?;
-        let fulfilled = self
+        let fulfilled = match self
             .db
             .fulfill_secret_request(request_id, &secret_ref_json)
-            .await?;
+            .await
+        {
+            Ok(fulfilled) => fulfilled,
+            Err(err) => {
+                // The durable claim failed (expired or concurrently fulfilled): drop the
+                // just-stored vault entry so no orphan ciphertext without a handle remains.
+                self.vault.drop_secret(&secret_ref.id);
+                return Err(EngineError::Db(err));
+            }
+        };
         if let Some(attention_id) = &fulfilled.attention_item_id {
             if let Ok(item) = self
                 .db
@@ -3383,16 +3453,53 @@ impl OrchestratorEngine {
         .await
     }
 
+    /// Derive the effective hop count entirely server-side. Two independent inputs are
+    /// combined with `max` so neither can lower the chain depth:
+    /// 1. `causation_id` (when supplied) must reference a parent message actually
+    ///    addressed to the sending agent (directly, or via a channel the sender belongs
+    ///    to); foreign/forge causation references are rejected.
+    /// 2. The server-bound executing-turn context: when the caller's current turn was
+    ///    itself triggered by a teammate/channel wakeup, every message sent during that
+    ///    turn descends from the wake, even if `causation_id` is omitted.
+    ///
+    /// Caller-supplied hop counts are never accepted.
     async fn derive_teammate_hop_count(
         &self,
+        from_agent_id: Option<&str>,
+        executing_thread_id: Option<&str>,
         causation_id: Option<&str>,
-        supplied_hop_count: Option<u32>,
     ) -> EngineResult<u32> {
+        let mut effective: Option<u32> = None;
         if let Some(causation_id) = causation_id {
             let parent = self.db.get_teammate_message(causation_id).await?;
-            return Ok(parent.hop_count.saturating_add(1));
+            if let Some(sender) = from_agent_id {
+                let addressed = parent.to_agent_id.as_deref() == Some(sender)
+                    || match parent.channel_id.as_deref() {
+                        Some(channel) => self.db.is_channel_member(channel, sender).await?,
+                        None => false,
+                    };
+                if !addressed {
+                    return Err(EngineError::PermissionDenied(
+                        "causation parent message was not addressed to the calling agent"
+                            .into(),
+                    ));
+                }
+            }
+            effective = Some(parent.hop_count.saturating_add(1));
         }
-        Ok(supplied_hop_count.unwrap_or(0))
+        if let Some(thread_id) = executing_thread_id {
+            let bound = self
+                .active_teammate_context
+                .lock()
+                .expect("teammate context lock")
+                .get(thread_id)
+                .cloned();
+            if let Some((_wake_id, wake_hop)) = bound {
+                let turn_derived = wake_hop.saturating_add(1);
+                effective = Some(effective.map_or(turn_derived, |hop| hop.max(turn_derived)));
+            }
+        }
+        Ok(effective.unwrap_or(0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3406,12 +3513,12 @@ impl OrchestratorEngine {
         reply_to_id: Option<&str>,
         reply_required: bool,
         causation_id: Option<&str>,
-        supplied_hop_count: Option<u32>,
+        executing_thread_id: Option<&str>,
     ) -> EngineResult<TeammateMessage> {
         let target_agent = self.db.get_agent(to_agent_id).await?;
         let safe_body = self.redaction().redact_text(body);
         let hop_count = self
-            .derive_teammate_hop_count(causation_id, supplied_hop_count)
+            .derive_teammate_hop_count(from_agent_id, executing_thread_id, causation_id)
             .await?;
         let self_loop = from_agent_id == Some(to_agent_id);
         let loop_halt = self_loop || hop_count >= MAX_TEAMMATE_HOP_COUNT;
@@ -3513,7 +3620,7 @@ impl OrchestratorEngine {
         reply_to_id: Option<&str>,
         reply_required: bool,
         causation_id: Option<&str>,
-        supplied_hop_count: Option<u32>,
+        executing_thread_id: Option<&str>,
     ) -> EngineResult<TeammateMessage> {
         let summary = self.db.get_channel_summary(channel_id).await?;
         if let Some(sender) = from_agent_id {
@@ -3547,7 +3654,7 @@ impl OrchestratorEngine {
             reply_to_id,
             reply_required,
             causation_id,
-            supplied_hop_count,
+            executing_thread_id,
         )
         .await
     }
@@ -3573,6 +3680,9 @@ impl OrchestratorEngine {
         pinned: bool,
         essential: bool,
     ) -> EngineResult<MemoryNote> {
+        // Serialize the entire read-merge-scan-write + Git commit critical section so
+        // concurrent writers can never lose updates or race the repository index lock.
+        let _guard = self.memory_write_lock.lock().await;
         let root = self.cognition_root.clone();
         let redaction = self.redaction().clone();
         tokio::task::spawn_blocking(move || {
@@ -3590,6 +3700,7 @@ impl OrchestratorEngine {
         id: &str,
         patch: serde_json::Value,
     ) -> EngineResult<MemoryNote> {
+        let _guard = self.memory_write_lock.lock().await;
         let root = self.cognition_root.clone();
         let redaction = self.redaction().clone();
         let id = id.to_string();
@@ -3600,6 +3711,7 @@ impl OrchestratorEngine {
     }
 
     pub async fn delete_memory_note(&self, id: &str) -> EngineResult<bool> {
+        let _guard = self.memory_write_lock.lock().await;
         let root = self.cognition_root.clone();
         let id = id.to_string();
         tokio::task::spawn_blocking(move || memory_delete_sync(&root, &id))
@@ -3885,7 +3997,12 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .get_delegated_task(task_id)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
-        if task.work_state == WorkState::ResultAvailable {
+        // Plan-mode sessions are strictly read-only: observing a result must not mutate
+        // the durable delivery cursor, or a read-only planning pass would consume the
+        // parent's undelivered-result signal.
+        if task.work_state == WorkState::ResultAvailable
+            && caller.interaction_mode != InteractionMode::Plan
+        {
             let _ = self.db.mark_delegated_task_delivered(task_id).await;
         }
         serde_json::to_value(task).map_err(|e| McpError::Internal(e.to_string()))
@@ -4054,6 +4171,16 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .get("body")
             .and_then(|v| v.as_str())
             .ok_or_else(|| McpError::InvalidParams("missing `body`".into()))?;
+        if args.get("hop_count").is_some() {
+            return Err(McpError::InvalidParams(
+                "hop_count is derived server-side from causation lineage and may not be supplied"
+                    .into(),
+            ));
+        }
+        let executing_thread = args
+            .get("thread_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&caller.thread_id);
         let record = self
             .send_teammate_message(
                 None,
@@ -4066,9 +4193,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 args.get("causation_id").and_then(|v| v.as_str()),
-                args.get("hop_count")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32),
+                Some(executing_thread),
             )
             .await
             .map_err(|e| match e {
@@ -4091,6 +4216,12 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .get("body")
             .and_then(|v| v.as_str())
             .ok_or_else(|| McpError::InvalidParams("missing `body`".into()))?;
+        if args.get("hop_count").is_some() {
+            return Err(McpError::InvalidParams(
+                "hop_count is derived server-side from causation lineage and may not be supplied"
+                    .into(),
+            ));
+        }
         let record = self
             .post_channel_message(
                 channel_id,
@@ -4101,9 +4232,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 args.get("causation_id").and_then(|v| v.as_str()),
-                args.get("hop_count")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32),
+                Some(&caller.thread_id),
             )
             .await
             .map_err(|e| match e {

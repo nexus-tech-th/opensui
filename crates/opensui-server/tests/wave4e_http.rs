@@ -470,16 +470,20 @@ async fn channels_mailbox_anti_loop_and_memory_http_endpoints() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Chain replies with correctly alternating senders: each reply comes from the
+    // addressee of its causation parent, exactly like real peer agents.
     let mut parent: Value = serde_json::from_str(&body).unwrap();
     let mut causation = parent["id"].as_str().unwrap().to_string();
+    let mut sender = beta.id.clone();
+    let mut recipient = fx.agent_id.clone();
     for _ in 0..3 {
         let (status, body) = request(
             r,
             Method::POST,
-            &format!("/api/agents/{}/mailbox", fx.agent_id),
+            &format!("/api/agents/{}/mailbox", recipient),
             Some(json!({
                 "body": "chain",
-                "from_agent_id": beta.id,
+                "from_agent_id": sender,
                 "causation_id": causation,
             })),
         )
@@ -487,15 +491,16 @@ async fn channels_mailbox_anti_loop_and_memory_http_endpoints() {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         parent = serde_json::from_str(&body).unwrap();
         causation = parent["id"].as_str().unwrap().to_string();
+        std::mem::swap(&mut sender, &mut recipient);
     }
     // The fifth hop in the chain hits hop_count = 4 and is halted with conflict.
     let (status, body) = request(
         r,
         Method::POST,
-        &format!("/api/agents/{}/mailbox", beta.id),
+        &format!("/api/agents/{}/mailbox", recipient),
         Some(json!({
             "body": "too many hops",
-            "from_agent_id": fx.agent_id,
+            "from_agent_id": sender,
             "causation_id": causation,
         })),
     )
@@ -557,4 +562,262 @@ async fn channels_mailbox_anti_loop_and_memory_http_endpoints() {
     assert_eq!(status, StatusCode::OK);
     let (_, body) = request(r, Method::GET, "/api/memory?q=clippy", None).await;
     assert!(!body.contains(&note_id));
+}
+
+// ---------- R7 remediation + Wave 5A alignment endpoint tests ----------
+
+fn cookie_request_builder(method: Method, path: &str, cookie: &str) -> axum::http::Request<axum::body::Body> {
+    axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "127.0.0.1:4310")
+        .header("cookie", cookie)
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn auth_session_recovers_csrf_across_reloads_and_secure_cookie_is_conditional() {
+    let fx = fixture().await;
+
+    // Plain loopback HTTP minting: no Secure attribute so local dev keeps working.
+    let (status, body, headers) = {
+        let mut builder = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/session");
+        for (key, value) in bearer() {
+            builder = builder.header(key, value);
+        }
+        let response = fx
+            .router
+            .clone()
+            .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let text = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+        )
+        .unwrap();
+        (status, text, headers)
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let set_cookie = headers.get("set-cookie").unwrap().to_str().unwrap().to_string();
+    assert!(set_cookie.contains("opensui_browser_session="));
+    assert!(
+        !set_cookie.contains("Secure"),
+        "loopback http minting must not attach Secure: {set_cookie}"
+    );
+    let minted: Value = serde_json::from_str(&body).unwrap();
+    let csrf = minted["csrf_token"].as_str().unwrap().to_string();
+    let session_cookie = set_cookie.split(';').next().unwrap().to_string();
+
+    // Simulated page reload: cookie-only GET recovers the same csrf_token.
+    let response = fx
+        .router
+        .clone()
+        .oneshot(cookie_request_builder(Method::GET, "/api/auth/session", &session_cookie))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    let recovered: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(recovered["authenticated"], true);
+    assert_eq!(recovered["csrf_token"], json!(csrf));
+    assert_eq!(recovered["session_id"], minted["session_id"]);
+    assert!(recovered["expires_at"].is_string());
+
+    // HTTPS-indicating minting attaches Secure.
+    let mut builder = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/session");
+    for (key, value) in bearer() {
+        builder = builder.header(key, value);
+    }
+    builder = builder.header("x-forwarded-proto", "https");
+    let response = fx
+        .router
+        .clone()
+        .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let secure_cookie = response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        secure_cookie.contains("Secure"),
+        "https minting must attach Secure: {secure_cookie}"
+    );
+}
+
+#[tokio::test]
+async fn takeovers_list_and_release_alias_work() {
+    let fx = fixture().await;
+    let r = &fx.router;
+
+    // Create a takeover on the fixture thread.
+    let (status, body) = request(
+        r,
+        Method::POST,
+        &format!("/api/threads/{}/takeovers", fx.thread_id),
+        Some(json!({"user_note": "human stepping in"})),
+    )
+    .await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::CREATED,
+        "{body}"
+    );
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let takeover_id = created["takeover"]["id"]
+        .as_str()
+        .or_else(|| created["id"].as_str())
+        .expect("takeover id in response")
+        .to_string();
+
+    // GET /api/takeovers lists it, optionally filtered by thread.
+    let (status, body) = request(r, Method::GET, "/api/takeovers", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(&takeover_id));
+    let (status, body) = request(
+        r,
+        Method::GET,
+        &format!("/api/takeovers?thread_id={}", fx.thread_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(&takeover_id));
+    let (status, body) = request(r, Method::GET, "/api/takeovers?thread_id=thr_nonexistent", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&takeover_id));
+
+    // The /release alias behaves like /resume.
+    let (status, body) = request(
+        r,
+        Method::POST,
+        &format!("/api/takeovers/{takeover_id}/release"),
+        Some(json!({"user_note": "done reviewing"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "release alias failed: {body}");
+}
+
+#[tokio::test]
+async fn routine_tokens_listing_never_echoes_raw_token() {
+    let fx = fixture().await;
+    let r = &fx.router;
+
+    let (status, body) = request(
+        r,
+        Method::POST,
+        "/api/routines/tokens",
+        Some(json!({"agent_id": fx.agent_id, "label": "nightly-feed"})),
+    )
+    .await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::CREATED,
+        "{body}"
+    );
+    let minted: Value = serde_json::from_str(&body).unwrap();
+    let raw_token = minted["token"]
+        .as_str()
+        .or_else(|| minted["ics_token"]["token"].as_str())
+        .expect("mint response must contain the raw token exactly once")
+        .to_string();
+    assert!(raw_token.starts_with("ics_"));
+
+    let (status, body) = request(r, Method::GET, "/api/routines/tokens", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let tokens = listed["tokens"].as_array().unwrap();
+    assert!(!tokens.is_empty());
+    let entry = tokens.iter().find(|t| t["label"] == "nightly-feed").unwrap();
+    assert!(entry["id"].is_string());
+    assert!(entry["created_at"].is_string());
+    // The raw token is never echoed anywhere in the listing response.
+    assert!(
+        !body.contains(&raw_token),
+        "routine token listing must never echo the raw token: {body}"
+    );
+}
+
+#[tokio::test]
+async fn short_secret_fulfill_returns_400() {
+    let fx = fixture().await;
+    let r = &fx.router;
+
+    let (status, body) = request(
+        r,
+        Method::POST,
+        "/api/secrets/requests",
+        Some(json!({
+            "thread_id": fx.thread_id,
+            "label": "shorty",
+            "reason": "short secret 400 test",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let request_id = created["id"].as_str().unwrap().to_string();
+
+    let (status, body) = request(
+        r,
+        Method::POST,
+        &format!("/api/secrets/requests/{request_id}/fulfill"),
+        Some(json!({"value": "12345"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "5-byte secret must be 400: {body}");
+    assert!(body.contains("at least 6 bytes"));
+
+    // The request remains pending so the user can retry.
+    let (_, body) = request(
+        r,
+        Method::GET,
+        &format!("/api/secrets/requests?thread_id={}", fx.thread_id),
+        None,
+    )
+    .await;
+    assert!(body.contains("PENDING"));
+}
+
+#[tokio::test]
+async fn channel_creation_redacts_secret_shaped_description() {
+    let fx = fixture().await;
+    let r = &fx.router;
+
+    let (status, body) = request(
+        r,
+        Method::POST,
+        "/api/channels",
+        Some(json!({
+            "name": "ops",
+            "description": "deploy with key AKIAIOSFODNN7EXAMPLE inside",
+            "lead_agent_id": fx.agent_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(
+        !body.contains("AKIAIOSFODNN7EXAMPLE"),
+        "channel response must not echo secret-shaped material: {body}"
+    );
+    // Durable row is redacted too.
+    let stored: String = sqlx::query_scalar("SELECT description FROM channels")
+        .fetch_one(fx.engine.db().pool())
+        .await
+        .unwrap();
+    assert!(
+        !stored.contains("AKIAIOSFODNN7EXAMPLE"),
+        "channel description must be redacted before insert: {stored}"
+    );
 }
