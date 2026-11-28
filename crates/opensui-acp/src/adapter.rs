@@ -1,4 +1,6 @@
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -52,7 +54,7 @@ impl TokenUsage {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderTurnRequest {
     pub thread_id: String,
     pub agent_id: String,
@@ -75,6 +77,35 @@ pub struct ProviderTurnRequest {
     pub permission_ceiling: AccessPolicy,
     /// Minimum/honest execution sandbox tier requested by the control plane.
     pub sandbox_tier: SandboxTier,
+    /// Optional incremental assistant-text observer. Providers emit truthful text
+    /// deltas parsed from their JSONL/event streams; this is never raw stdout noise.
+    pub on_delta: Option<Arc<dyn Fn(String) + Send + Sync>>,
+}
+
+impl fmt::Debug for ProviderTurnRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderTurnRequest")
+            .field("thread_id", &self.thread_id)
+            .field("agent_id", &self.agent_id)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("working_dir", &self.working_dir)
+            .field("system_instructions", &self.system_instructions)
+            .field("profile", &self.profile)
+            .field("resume_session_id", &self.resume_session_id)
+            .field("portable_handoff", &self.portable_handoff)
+            .field("prompt", &self.prompt)
+            .field("mcp_endpoint_url", &self.mcp_endpoint_url)
+            .field(
+                "mcp_session_token",
+                &self.mcp_session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("permission_ceiling", &self.permission_ceiling)
+            .field("sandbox_tier", &self.sandbox_tier)
+            .field("on_delta", &self.on_delta.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

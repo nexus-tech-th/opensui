@@ -50,6 +50,7 @@ globset = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
 jsonschema = { version = "0.28", default-features = false }
+libc = "0.2"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

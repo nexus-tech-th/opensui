@@ -1,12 +1,17 @@
-use std::collections::HashMap;
-use std::process::Stdio;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use opensui_protocol::AccessPolicy;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use opensui_protocol::{AccessPolicy, SandboxTier};
+use opensui_sandbox::{
+    ExecSpec, NetworkPolicy, SandboxBackend, SandboxError, SandboxSpec, SandboxStream,
+    Tier0LocalBackend, Tier1LinuxBwrapBackend, Tier2RootlessContainerBackend,
+};
+use opensui_vault::RedactionRegistry;
+use opensui_worktree::SharedToolchainCachePool;
 use uuid::Uuid;
 
 use crate::adapter::{
@@ -101,7 +106,10 @@ impl ProviderAdapter for MockProviderAdapter {
 fn binary_exists(bin: &str) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().expect("provider probe cache").get(bin) {
+    // Keying by PATH as well as the binary name prevents a host probe from poisoning
+    // tests that install temporary fake provider CLIs in a PATH override.
+    let key = format!("{bin}\0{}", std::env::var("PATH").unwrap_or_default());
+    if let Some(hit) = cache.lock().expect("provider probe cache").get(&key) {
         return *hit;
     }
     let found = std::process::Command::new("which")
@@ -112,32 +120,8 @@ fn binary_exists(bin: &str) -> bool {
     cache
         .lock()
         .expect("provider probe cache")
-        .insert(bin.to_string(), found);
+        .insert(key, found);
     found
-}
-
-async fn run_cli_with_stdin(
-    mut cmd: Command,
-    stdin_text: &str,
-    provider: &'static str,
-    timeout: Duration,
-) -> Result<std::process::Output, ProviderError> {
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_text.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(result) => Ok(result?),
-        Err(_) => Err(ProviderError::ExecutionFailed {
-            provider: provider.into(),
-            message: format!("provider CLI timed out after {} seconds", timeout.as_secs()),
-        }),
-    }
 }
 
 fn cli_timeout() -> Duration {
@@ -160,7 +144,343 @@ fn compose_cli_prompt(req: &ProviderTurnRequest) -> String {
     prompt
 }
 
-/// Real Claude Code CLI adapter (`claude -p ... --output-format json`) with `kill_on_drop(true)`.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn toml_basic_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn command_string(program: &str, args: &[String]) -> String {
+    std::iter::once(shell_quote(program))
+        .chain(args.iter().map(|arg| shell_quote(arg)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn provider_cache_pool() -> SharedToolchainCachePool {
+    if let Ok(root) = std::env::var("OPENSUI_SHARED_CACHE_ROOT") {
+        return SharedToolchainCachePool::new(root);
+    }
+    SharedToolchainCachePool::default_home()
+}
+
+fn sandbox_exec_error(provider: &str, err: SandboxError) -> ProviderError {
+    ProviderError::ExecutionFailed {
+        provider: provider.into(),
+        message: format!("requested sandbox tier unavailable or refused execution: {err}"),
+    }
+}
+
+struct CliRunOutput {
+    stdout: String,
+    stderr: String,
+    exit_code: Option<i32>,
+    timed_out: bool,
+}
+
+/// Execute a provider CLI through the exact requested sandbox tier. Tier 1/2 are
+/// fail-closed: this helper never silently falls back to Tier 0.
+async fn execute_provider_cli<F>(
+    req: &ProviderTurnRequest,
+    provider: &'static str,
+    program: &str,
+    args: Vec<String>,
+    stdin_text: Option<String>,
+    extra_env: BTreeMap<String, String>,
+    on_output: F,
+) -> Result<CliRunOutput, ProviderError>
+where
+    F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
+{
+    let cache_pool = provider_cache_pool();
+    let redaction = RedactionRegistry::new();
+    let mut spec = SandboxSpec::new(
+        format!("provider-{provider}-{}", Uuid::new_v4().simple()),
+        &req.working_dir,
+        req.sandbox_tier,
+    );
+    spec.network_policy = NetworkPolicy::unrestricted();
+    spec.container_image = std::env::var("OPENSUI_PROVIDER_CONTAINER_IMAGE").ok();
+    spec.shared_cache_root = Some(cache_pool.root_dir().to_path_buf());
+
+    let mut exec = ExecSpec::new(command_string(program, &args));
+    exec.timeout = cli_timeout();
+    exec.stdin_text = stdin_text;
+    exec.env = extra_env;
+
+    macro_rules! run_backend {
+        ($backend:expr) => {{
+            let backend = $backend;
+            let lease = backend
+                .prepare(spec)
+                .await
+                .map_err(|err| sandbox_exec_error(provider, err))?;
+            backend
+                .exec_streaming(&lease, exec, on_output)
+                .await
+                .map_err(|err| sandbox_exec_error(provider, err))?
+        }};
+    }
+
+    let result = match req.sandbox_tier {
+        SandboxTier::Tier0LocalTrusted => {
+            run_backend!(Tier0LocalBackend::new(cache_pool, redaction))
+        }
+        SandboxTier::Tier1OsSandbox => {
+            let backend = Tier1LinuxBwrapBackend::detect(cache_pool, redaction)
+                .await
+                .map_err(|err| sandbox_exec_error(provider, err))?;
+            run_backend!(backend)
+        }
+        SandboxTier::Tier2RootlessContainer => {
+            let backend = Tier2RootlessContainerBackend::detect(cache_pool, redaction)
+                .await
+                .map_err(|err| sandbox_exec_error(provider, err))?;
+            run_backend!(backend)
+        }
+        SandboxTier::Tier3MicroVm => return Err(ProviderError::ExecutionFailed {
+            provider: provider.into(),
+            message:
+                "Tier 3 microVM provider execution is not implemented; refusing silent downgrade"
+                    .into(),
+        }),
+    };
+
+    Ok(CliRunOutput {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exit_code: Some(result.exit_code),
+        timed_out: result.timed_out,
+    })
+}
+
+fn check_cli_status(
+    provider: &'static str,
+    output: &CliRunOutput,
+    resume_session_id: Option<&str>,
+) -> Result<(), ProviderError> {
+    let lower = format!("{} {}", output.stdout, output.stderr).to_lowercase();
+    if lower.contains("rate limit")
+        || lower.contains("usage limit")
+        || lower.contains("429")
+        || lower.contains("quota")
+    {
+        return Err(ProviderError::UsageLimitExceeded {
+            provider: provider.into(),
+            resets_at: None,
+            message: output.stderr.trim().to_string(),
+        });
+    }
+    if output.timed_out {
+        return Err(ProviderError::ExecutionFailed {
+            provider: provider.into(),
+            message: format!(
+                "provider CLI timed out after {} seconds",
+                cli_timeout().as_secs()
+            ),
+        });
+    }
+    if output.exit_code != Some(0) {
+        if resume_session_id.is_some() && lower.contains("session") {
+            return Err(ProviderError::SessionExpired {
+                provider: provider.into(),
+                session_id: resume_session_id.unwrap_or_default().to_string(),
+            });
+        }
+        return Err(ProviderError::ExecutionFailed {
+            provider: provider.into(),
+            message: if output.stderr.is_empty() {
+                output.stdout.clone()
+            } else {
+                output.stderr.clone()
+            },
+        });
+    }
+    Ok(())
+}
+
+/// Forward newline-delimited stdout events into truthful assistant-text deltas.
+fn jsonl_delta_forwarder<P>(
+    on_delta: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    parser: P,
+) -> impl Fn(SandboxStream, &[u8]) + Send + Sync + 'static
+where
+    P: Fn(&str) -> Vec<String> + Send + Sync + 'static,
+{
+    let buffer = Arc::new(Mutex::new(String::new()));
+    move |stream, bytes| {
+        if stream != SandboxStream::Stdout {
+            return;
+        }
+        let mut lines = Vec::new();
+        {
+            let mut guard = buffer.lock().expect("jsonl delta buffer");
+            guard.push_str(&String::from_utf8_lossy(bytes));
+            while let Some(ix) = guard.find('\n') {
+                lines.push(guard[..ix].trim().to_string());
+                guard.drain(..=ix);
+            }
+        }
+        if let Some(callback) = &on_delta {
+            for line in lines {
+                for delta in parser(&line) {
+                    if !delta.is_empty() {
+                        callback(delta);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn json_lines(stdout: &str) -> impl Iterator<Item = serde_json::Value> + '_ {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+}
+
+fn numeric_field(value: &serde_json::Value, keys: &[&str]) -> u64 {
+    match value {
+        serde_json::Value::Object(map) => {
+            for key in keys {
+                if let Some(n) = map.get(*key).and_then(|v| v.as_u64()) {
+                    return n;
+                }
+            }
+            map.values().map(|v| numeric_field(v, keys)).sum()
+        }
+        serde_json::Value::Array(values) => values.iter().map(|v| numeric_field(v, keys)).sum(),
+        _ => 0,
+    }
+}
+
+fn usage_from_keys(value: &serde_json::Value) -> TokenUsage {
+    TokenUsage {
+        uncached_input_tokens: numeric_field(
+            value,
+            &["input_tokens", "uncached_input_tokens", "prompt_tokens"],
+        ),
+        cached_input_tokens: numeric_field(
+            value,
+            &[
+                "cache_read_input_tokens",
+                "cached_input_tokens",
+                "cached_tokens",
+            ],
+        ),
+        output_tokens: numeric_field(value, &["output_tokens", "completion_tokens"]),
+        reasoning_tokens: numeric_field(value, &["reasoning_tokens"]),
+    }
+}
+
+/// RAII guard for provider MCP/config files. Files are `0600`, create-new, and
+/// `O_NOFOLLOW` on Unix, and are unlinked even when a turn errors or is cancelled.
+struct SecureTempFile {
+    path: PathBuf,
+}
+
+impl SecureTempFile {
+    fn write_json(
+        json: &serde_json::Value,
+        prefix: &str,
+        directory: &Path,
+    ) -> Result<Self, ProviderError> {
+        // Keep turn-scoped config inside the workspace so Tier 1/2 sandbox mounts can
+        // present exactly the same path to the provider; the RAII guard removes it.
+        let path = directory.join(format!(".{prefix}-{}.json", Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(
+            serde_json::to_string_pretty(json)
+                .expect("temp config JSON serializes")
+                .as_bytes(),
+        )?;
+        file.sync_all()?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for SecureTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn bridge_program() -> String {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "opensui".to_string())
+}
+
+fn mcp_env(req: &ProviderTurnRequest) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if let Some(url) = &req.mcp_endpoint_url {
+        env.insert("OPENSUI_MCP_URL".into(), url.clone());
+    }
+    if let Some(token) = &req.mcp_session_token {
+        env.insert("OPENSUI_MCP_TOKEN".into(), token.clone());
+    }
+    env
+}
+
+fn claude_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
+    let last = Arc::new(Mutex::new(String::new()));
+    move |line| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Vec::new();
+        };
+        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+            return Vec::new();
+        }
+        let text = v
+            .pointer("/message/content")
+            .and_then(|c| c.as_array())
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut last = last.lock().expect("claude delta state");
+        if text.len() > last.len() && text.starts_with(last.as_str()) {
+            let delta = text[last.len()..].to_string();
+            *last = text;
+            vec![delta]
+        } else if text != *last {
+            *last = text.clone();
+            vec![text]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn permission_args(policy: AccessPolicy) -> (&'static str, Option<&'static str>) {
+    match policy {
+        AccessPolicy::WorkspaceOnly => ("plan", Some("Read,Grep,Glob,mcp__opensui__*")),
+        AccessPolicy::AskFirst => ("plan", Some("Read,Grep,Glob,mcp__opensui__*")),
+        AccessPolicy::AutonomousPr => (
+            "acceptEdits",
+            Some("Read,Grep,Glob,Edit,Write,mcp__opensui__*"),
+        ),
+        AccessPolicy::FullAutoMerge => ("bypassPermissions", None),
+    }
+}
+
+/// Real Claude Code CLI adapter using `claude -p --output-format stream-json --verbose`.
 #[derive(Debug, Default, Clone)]
 pub struct ClaudeCliAdapter;
 
@@ -172,12 +492,12 @@ impl ProviderAdapter for ClaudeCliAdapter {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            provider_id: "claude-code".to_string(),
-            display_name: "Claude Code".to_string(),
+            provider_id: "claude-code".into(),
+            display_name: "Claude Code".into(),
             models: vec![
-                "claude-opus-5-5".to_string(),
-                "claude-sonnet-5-5".to_string(),
-                "claude-haiku-5-5".to_string(),
+                "claude-opus-5-5".into(),
+                "claude-sonnet-5-5".into(),
+                "claude-haiku-5-5".into(),
             ],
             supports_resume: true,
             supports_native_compact: true,
@@ -191,133 +511,149 @@ impl ProviderAdapter for ClaudeCliAdapter {
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
         let prompt = compose_cli_prompt(&req);
-        let mut cmd = Command::new("claude");
-        cmd.current_dir(&req.working_dir)
-            .kill_on_drop(true)
-            .arg("-p")
-            .arg("--output-format")
-            .arg("json")
-            .arg("--model")
-            .arg(&req.model)
-            .arg("--append-system-prompt")
-            .arg(&req.system_instructions);
-
-        match req.permission_ceiling {
-            AccessPolicy::WorkspaceOnly => {
-                cmd.arg("--permission-mode")
-                    .arg("workspace-only")
-                    .arg("--allowedTools")
-                    .arg("Read,Grep,Glob,Edit,Write");
-            }
-            AccessPolicy::AskFirst => {
-                cmd.arg("--permission-mode").arg("default");
-            }
-            AccessPolicy::AutonomousPr => {
-                cmd.arg("--permission-mode").arg("acceptEdits");
-            }
-            AccessPolicy::FullAutoMerge => {
-                cmd.arg("--permission-mode").arg("bypassPermissions");
-            }
+        let mut args = vec![
+            "-p".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--model".into(),
+            req.model.clone(),
+            "--append-system-prompt".into(),
+            req.system_instructions.clone(),
+        ];
+        let (mode, tools) = permission_args(req.permission_ceiling);
+        args.extend(["--permission-mode".into(), mode.into()]);
+        if let Some(tools) = tools {
+            args.extend(["--allowedTools".into(), tools.into()]);
         }
-
         if let Some(sid) = &req.resume_session_id {
-            cmd.arg("--resume").arg(sid);
+            args.extend(["--resume".into(), sid.clone()]);
         }
-        if let (Some(url), Some(tok)) = (&req.mcp_endpoint_url, &req.mcp_session_token) {
+
+        let env = mcp_env(&req);
+        let _mcp_guard = if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
             let bridge = serde_json::json!({
-                "mcpServers": {
-                    "opensui": {
-                        "command": "opensui",
-                        "args": ["mcp-bridge", "--url", url, "--token", tok]
-                    }
-                }
+                "mcpServers": {"opensui": {"command": bridge_program(), "args": ["mcp-bridge"]}}
             });
-            let mut path = std::env::temp_dir();
-            path.push(format!("opensui-mcp-{}.json", Uuid::new_v4().simple()));
-            if tokio::fs::write(
-                &path,
-                serde_json::to_vec_pretty(&bridge).unwrap_or_default(),
-            )
-            .await
-            .is_ok()
-            {
-                cmd.arg("--mcp-config").arg(&path);
-            }
-            cmd.env("OPENSUI_MCP_URL", url);
-            cmd.env("OPENSUI_MCP_TOKEN", tok);
-        }
+            let file = SecureTempFile::write_json(&bridge, "opensui-claude-mcp", &req.working_dir)?;
+            args.extend([
+                "--mcp-config".into(),
+                file.path.to_string_lossy().to_string(),
+            ]);
+            Some(file)
+        } else {
+            None
+        };
 
-        let output = run_cli_with_stdin(cmd, &prompt, "claude-code", cli_timeout()).await?;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        if !output.status.success() {
-            let lower = format!("{stdout} {stderr}").to_lowercase();
-            if lower.contains("rate limit")
-                || lower.contains("usage limit")
-                || lower.contains("429")
-            {
-                return Err(ProviderError::UsageLimitExceeded {
-                    provider: "claude-code".into(),
-                    resets_at: None,
-                    message: stderr.trim().to_string(),
-                });
-            }
-            if req.resume_session_id.is_some() && lower.contains("session") {
-                return Err(ProviderError::SessionExpired {
-                    provider: "claude-code".into(),
-                    session_id: req.resume_session_id.unwrap_or_default(),
-                });
-            }
-            return Err(ProviderError::ExecutionFailed {
-                provider: "claude-code".into(),
-                message: if stderr.is_empty() { stdout } else { stderr },
-            });
-        }
+        let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), claude_delta_parser());
+        let output = execute_provider_cli(
+            &req,
+            "claude-code",
+            "claude",
+            args,
+            Some(prompt),
+            env.clone(),
+            forwarder,
+        )
+        .await?;
+        check_cli_status("claude-code", &output, req.resume_session_id.as_deref())?;
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(&stdout).unwrap_or_else(|_| serde_json::json!({"result": stdout}));
-        let session_id = parsed
-            .get("session_id")
+        let mut final_event = None;
+        let mut session_id = None;
+        let mut usage = TokenUsage::default();
+        for event in json_lines(&output.stdout) {
+            if session_id.is_none() {
+                session_id = event
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+            if event.get("type").and_then(|v| v.as_str()) == Some("result") {
+                usage = usage_from_keys(&event);
+                final_event = Some(event);
+            }
+        }
+        let stdout_fallback = output.stdout.clone();
+        let text = final_event
+            .as_ref()
+            .and_then(|v| v.get("result").or_else(|| v.get("text")))
             .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .or(req.resume_session_id.clone())
-            .unwrap_or_else(|| format!("claude_{}", Uuid::new_v4().simple()));
-        let text = parsed
-            .get("result")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&stdout)
+            .unwrap_or(&stdout_fallback)
             .to_string();
-
         Ok(ProviderTurnResponse {
-            provider_session_id: session_id,
+            provider_session_id: session_id
+                .or_else(|| {
+                    final_event
+                        .as_ref()
+                        .and_then(|v| v.get("session_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .or(req.resume_session_id.clone())
+                .unwrap_or_else(|| format!("claude_{}", Uuid::new_v4().simple())),
             assistant_text: text,
-            usage: parse_claude_usage(&parsed),
+            usage,
             resumed_existing_session: req.resume_session_id.is_some(),
             structured_output: None,
-            metadata: parsed,
+            metadata: final_event
+                .unwrap_or_else(|| serde_json::json!({"stdout_tail": output.stdout})),
         })
     }
 }
 
-fn parse_claude_usage(parsed: &serde_json::Value) -> TokenUsage {
-    let usage = parsed
-        .get("usage")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let get = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|k| usage.get(*k).and_then(|v| v.as_u64()))
-            .unwrap_or(0)
-    };
-    TokenUsage {
-        uncached_input_tokens: get(&["input_tokens", "uncached_input_tokens"]),
-        cached_input_tokens: get(&["cache_read_input_tokens", "cached_input_tokens"]),
-        output_tokens: get(&["output_tokens"]),
-        reasoning_tokens: get(&["reasoning_tokens"]),
+fn codex_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
+    move |line| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Vec::new();
+        };
+        if let Some(delta) = v.get("delta").and_then(|v| v.as_str()) {
+            return vec![delta.to_string()];
+        }
+        if v.get("type").and_then(|v| v.as_str()) == Some("response.output_text.delta") {
+            if let Some(delta) = v.get("delta").and_then(|v| v.as_str()) {
+                return vec![delta.into()];
+            }
+        }
+        if v.pointer("/item/type").and_then(|v| v.as_str()) == Some("agent_message") {
+            if let Some(text) = v.pointer("/item/text").and_then(|v| v.as_str()) {
+                return vec![text.into()];
+            }
+        }
+        Vec::new()
     }
 }
 
-/// Real Codex CLI adapter (`codex exec ...`) with `kill_on_drop(true)`.
+fn parse_codex_result(stdout: &str) -> (Option<String>, String, TokenUsage, serde_json::Value) {
+    let mut session = None;
+    let mut texts = Vec::new();
+    let mut usage = TokenUsage::default();
+    let mut last = serde_json::json!({});
+    for event in json_lines(stdout) {
+        if session.is_none() {
+            session = event
+                .get("thread_id")
+                .or_else(|| event.get("session_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+        if let Some(delta) = event.get("delta").and_then(|v| v.as_str()) {
+            texts.push(delta.to_string());
+        }
+        if event.pointer("/item/type").and_then(|v| v.as_str()) == Some("agent_message") {
+            if let Some(text) = event.pointer("/item/text").and_then(|v| v.as_str()) {
+                texts.push(text.to_string());
+            }
+        }
+        let parsed_usage = usage_from_keys(&event);
+        if parsed_usage.total_context_tokens() > 0 {
+            usage = parsed_usage;
+        }
+        last = event;
+    }
+    (session, texts.concat(), usage, last)
+}
+
+/// Real Codex CLI adapter using `codex exec --json` with stdin prompt delivery.
 #[derive(Debug, Default, Clone)]
 pub struct CodexCliAdapter;
 
@@ -329,12 +665,12 @@ impl ProviderAdapter for CodexCliAdapter {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            provider_id: "codex".to_string(),
-            display_name: "Codex".to_string(),
+            provider_id: "codex".into(),
+            display_name: "Codex".into(),
             models: vec![
-                "gpt-6.2-sol".to_string(),
-                "gpt-6.2-astra".to_string(),
-                "gpt-6.1-terra".to_string(),
+                "gpt-6.2-sol".into(),
+                "gpt-6.2-astra".into(),
+                "gpt-6.1-terra".into(),
             ],
             supports_resume: true,
             supports_native_compact: true,
@@ -352,60 +688,86 @@ impl ProviderAdapter for CodexCliAdapter {
             req.system_instructions,
             compose_cli_prompt(&req)
         );
-        let mut cmd = Command::new("codex");
-        cmd.current_dir(&req.working_dir)
-            .kill_on_drop(true)
-            .arg("exec")
-            .arg("--model")
-            .arg(&req.model)
-            .arg("--sandbox")
-            .arg(match req.permission_ceiling {
-                AccessPolicy::WorkspaceOnly => "read-only",
-                _ => "workspace-write",
-            });
-        if let Some(url) = &req.mcp_endpoint_url {
-            cmd.env("OPENSUI_MCP_URL", url);
+        let mut args = vec!["exec".into()];
+        let resume_session = req.resume_session_id.clone();
+        if resume_session.is_some() {
+            args.push("resume".into());
         }
-        if let Some(tok) = &req.mcp_session_token {
-            cmd.env("OPENSUI_MCP_TOKEN", tok);
+        args.extend([
+            "--json".into(),
+            "--skip-git-repo-check".into(),
+            "--model".into(),
+            req.model.clone(),
+        ]);
+        if resume_session.is_none() {
+            args.extend([
+                "--sandbox".into(),
+                match req.permission_ceiling {
+                    AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => "read-only",
+                    _ => "workspace-write",
+                }
+                .into(),
+            ]);
         }
-
-        let output = run_cli_with_stdin(cmd, &prompt, "codex", cli_timeout()).await?;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        if !output.status.success() {
-            let lower = format!("{stdout} {stderr}").to_lowercase();
-            if lower.contains("usage limit")
-                || lower.contains("rate limit")
-                || lower.contains("429")
-            {
-                return Err(ProviderError::UsageLimitExceeded {
-                    provider: "codex".into(),
-                    resets_at: None,
-                    message: stderr.trim().to_string(),
-                });
-            }
-            return Err(ProviderError::ExecutionFailed {
-                provider: "codex".into(),
-                message: if stderr.is_empty() { stdout } else { stderr },
-            });
+        let mut env = mcp_env(&req);
+        if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
+            args.extend([
+                "-c".into(),
+                format!(
+                    "mcp_servers.opensui.command={}",
+                    toml_basic_string(&bridge_program())
+                ),
+                "-c".into(),
+                "mcp_servers.opensui.args=[\"mcp-bridge\"]".into(),
+                "-c".into(),
+                "mcp_servers.opensui.env_vars=[\"OPENSUI_MCP_URL\",\"OPENSUI_MCP_TOKEN\"]".into(),
+            ]);
         }
-
+        if let Some(sid) = resume_session {
+            args.push(sid);
+        }
+        args.push("-".into());
+        let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), codex_delta_parser());
+        let output = execute_provider_cli(
+            &req,
+            "codex",
+            "codex",
+            args,
+            Some(prompt),
+            std::mem::take(&mut env),
+            forwarder,
+        )
+        .await?;
+        check_cli_status("codex", &output, req.resume_session_id.as_deref())?;
+        let (session, text, usage, metadata) = parse_codex_result(&output.stdout);
         Ok(ProviderTurnResponse {
-            provider_session_id: req
-                .resume_session_id
-                .clone()
+            provider_session_id: session
+                .or(req.resume_session_id.clone())
                 .unwrap_or_else(|| format!("codex_{}", Uuid::new_v4().simple())),
-            assistant_text: stdout,
-            usage: TokenUsage::default(),
-            resumed_existing_session: false,
+            assistant_text: if text.is_empty() { output.stdout } else { text },
+            usage,
+            resumed_existing_session: req.resume_session_id.is_some(),
             structured_output: None,
-            metadata: serde_json::json!({}),
+            metadata,
         })
     }
 }
 
-/// Real OpenCode adapter (`opencode run ...` / ACP-capable) with `kill_on_drop(true)`.
+fn opencode_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
+    move |line| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Vec::new();
+        };
+        for ptr in ["/part/text", "/text", "/delta", "/content"] {
+            if let Some(text) = v.pointer(ptr).and_then(|v| v.as_str()) {
+                return vec![text.to_string()];
+            }
+        }
+        Vec::new()
+    }
+}
+
+/// Real OpenCode adapter using verified `opencode run --format json` flags.
 #[derive(Debug, Default, Clone)]
 pub struct OpenCodeAcpAdapter;
 
@@ -417,9 +779,9 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            provider_id: "opencode".to_string(),
-            display_name: "OpenCode (ACP)".to_string(),
-            models: vec!["default".to_string()],
+            provider_id: "opencode".into(),
+            display_name: "OpenCode (ACP)".into(),
+            models: vec!["default".into()],
             supports_resume: true,
             supports_native_compact: false,
             supports_mcp: true,
@@ -436,41 +798,110 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
             req.system_instructions,
             compose_cli_prompt(&req)
         );
-        let mut cmd = Command::new("opencode");
-        cmd.current_dir(&req.working_dir)
-            .kill_on_drop(true)
-            .arg("run");
-        if let Some(url) = &req.mcp_endpoint_url {
-            cmd.env("OPENSUI_MCP_URL", url);
+        let mut args = vec![
+            "run".into(),
+            "--format".into(),
+            "json".into(),
+            "--model".into(),
+            req.model.clone(),
+        ];
+        if matches!(
+            req.permission_ceiling,
+            AccessPolicy::AutonomousPr | AccessPolicy::FullAutoMerge
+        ) {
+            args.push("--auto".into());
         }
-        if let Some(tok) = &req.mcp_session_token {
-            cmd.env("OPENSUI_MCP_TOKEN", tok);
+        if let Some(sid) = &req.resume_session_id {
+            args.extend(["--session".into(), sid.clone()]);
         }
-
-        let output = run_cli_with_stdin(cmd, &prompt, "opencode", cli_timeout()).await?;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        if !output.status.success() {
-            return Err(ProviderError::ExecutionFailed {
-                provider: "opencode".into(),
-                message: if stderr.is_empty() { stdout } else { stderr },
-            });
+        let mut env = mcp_env(&req);
+        let _config_guard = if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
+            let config = serde_json::json!({"mcp": {"servers": {"opensui": {
+                "type": "local",
+                "command": [bridge_program(), "mcp-bridge"],
+                "environment": {"OPENSUI_MCP_URL": req.mcp_endpoint_url, "OPENSUI_MCP_TOKEN": "<set-via-environment>"}
+            }}}});
+            // Do not write the token into the config file; OpenCode merges the process
+            // environment and the bridge itself reads OPENSUI_MCP_* from env.
+            let mut config = config;
+            if let Some(v) = config.pointer_mut("/mcp/servers/opensui/environment") {
+                *v = serde_json::json!({});
+            }
+            let file = SecureTempFile::write_json(&config, "opensui-opencode", &req.working_dir)?;
+            env.insert(
+                "OPENCODE_CONFIG".into(),
+                file.path.to_string_lossy().to_string(),
+            );
+            Some(file)
+        } else {
+            None
+        };
+        args.extend([
+            "--dir".into(),
+            req.working_dir.to_string_lossy().to_string(),
+            prompt,
+        ]);
+        let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), opencode_delta_parser());
+        let output =
+            execute_provider_cli(&req, "opencode", "opencode", args, None, env, forwarder).await?;
+        check_cli_status("opencode", &output, req.resume_session_id.as_deref())?;
+        let mut session = None;
+        let mut texts = Vec::new();
+        let mut usage = TokenUsage::default();
+        let mut last = serde_json::json!({});
+        for event in json_lines(&output.stdout) {
+            if session.is_none() {
+                session = event
+                    .get("sessionID")
+                    .or_else(|| event.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+            for delta in opencode_delta_parser()(&serde_json::to_string(&event).unwrap_or_default())
+            {
+                texts.push(delta);
+            }
+            let u = usage_from_keys(&event);
+            if u.total_context_tokens() > 0 {
+                usage = u;
+            }
+            last = event;
         }
         Ok(ProviderTurnResponse {
-            provider_session_id: req
-                .resume_session_id
-                .clone()
+            provider_session_id: session
+                .or(req.resume_session_id.clone())
                 .unwrap_or_else(|| format!("opencode_{}", Uuid::new_v4().simple())),
-            assistant_text: stdout,
-            usage: TokenUsage::default(),
-            resumed_existing_session: false,
+            assistant_text: if texts.concat().is_empty() {
+                output.stdout
+            } else {
+                texts.concat()
+            },
+            usage,
+            resumed_existing_session: req.resume_session_id.is_some(),
             structured_output: None,
-            metadata: serde_json::json!({}),
+            metadata: last,
         })
     }
 }
 
-/// Real Gemini CLI adapter (`gemini -p ...` / ACP-capable) with `kill_on_drop(true)`.
+fn gemini_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
+    move |line| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Vec::new();
+        };
+        if v.get("type").and_then(|v| v.as_str()) == Some("message")
+            && v.get("role").and_then(|v| v.as_str()) == Some("assistant")
+        {
+            if let Some(content) = v.get("content").and_then(|v| v.as_str()) {
+                return vec![content.into()];
+            }
+        }
+        Vec::new()
+    }
+}
+
+/// Real Gemini CLI adapter using stream-json. MCP support is intentionally truthful:
+/// config injection is implemented, but this adapter does not claim native compactness.
 #[derive(Debug, Default, Clone)]
 pub struct GeminiCliAdapter;
 
@@ -482,9 +913,9 @@ impl ProviderAdapter for GeminiCliAdapter {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            provider_id: "gemini".to_string(),
-            display_name: "Gemini CLI (ACP)".to_string(),
-            models: vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()],
+            provider_id: "gemini".into(),
+            display_name: "Gemini CLI".into(),
+            models: vec!["gemini-3-pro".into(), "gemini-3-flash".into()],
             supports_resume: true,
             supports_native_compact: false,
             supports_mcp: true,
@@ -501,46 +932,78 @@ impl ProviderAdapter for GeminiCliAdapter {
             req.system_instructions,
             compose_cli_prompt(&req)
         );
-        let mut cmd = Command::new("gemini");
-        cmd.current_dir(&req.working_dir)
-            .kill_on_drop(true)
-            .arg("-m")
-            .arg(&req.model)
-            .arg("-p");
-        if let Some(url) = &req.mcp_endpoint_url {
-            cmd.env("OPENSUI_MCP_URL", url);
+        let mut args = vec![
+            "-m".into(),
+            req.model.clone(),
+            "--output-format".into(),
+            "stream-json".into(),
+        ];
+        if let Some(sid) = &req.resume_session_id {
+            args.extend(["--resume".into(), sid.clone()]);
         }
-        if let Some(tok) = &req.mcp_session_token {
-            cmd.env("OPENSUI_MCP_TOKEN", tok);
-        }
-
-        let output = run_cli_with_stdin(cmd, &prompt, "gemini", cli_timeout()).await?;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        if !output.status.success() {
-            let lower = format!("{stdout} {stderr}").to_lowercase();
-            if lower.contains("quota") || lower.contains("rate limit") || lower.contains("429") {
-                return Err(ProviderError::UsageLimitExceeded {
-                    provider: "gemini".into(),
-                    resets_at: None,
-                    message: stderr.trim().to_string(),
-                });
+        args.extend(["-p".into(), prompt]);
+        let mut env = mcp_env(&req);
+        let _settings_guard = if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
+            let settings = serde_json::json!({"mcpServers": {"opensui": {
+                "command": bridge_program(), "args": ["mcp-bridge"],
+                "env": {"OPENSUI_MCP_URL": req.mcp_endpoint_url, "OPENSUI_MCP_TOKEN": "<environment>"}
+            }}});
+            let mut settings = settings;
+            if let Some(env_obj) = settings.pointer_mut("/mcpServers/opensui/env") {
+                *env_obj = serde_json::json!({"OPENSUI_MCP_URL": req.mcp_endpoint_url});
             }
-            return Err(ProviderError::ExecutionFailed {
-                provider: "gemini".into(),
-                message: if stderr.is_empty() { stdout } else { stderr },
-            });
+            let file =
+                SecureTempFile::write_json(&settings, "opensui-gemini-settings", &req.working_dir)?;
+            env.insert(
+                "GEMINI_CLI_SYSTEM_SETTINGS_PATH".into(),
+                file.path.to_string_lossy().to_string(),
+            );
+            Some(file)
+        } else {
+            None
+        };
+        let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), gemini_delta_parser());
+        let output =
+            execute_provider_cli(&req, "gemini", "gemini", args, None, env, forwarder).await?;
+        check_cli_status("gemini", &output, req.resume_session_id.as_deref())?;
+        let mut session = None;
+        let mut text = String::new();
+        let mut usage = TokenUsage::default();
+        let mut last = serde_json::json!({});
+        for event in json_lines(&output.stdout) {
+            match event.get("type").and_then(|v| v.as_str()) {
+                Some("init") => {
+                    session = event
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                }
+                Some("message")
+                    if event.get("role").and_then(|v| v.as_str()) == Some("assistant") =>
+                {
+                    if let Some(part) = event.get("content").and_then(|v| v.as_str()) {
+                        text.push_str(part);
+                    }
+                }
+                Some("result") => {
+                    if let Some(response) = event.get("response").and_then(|v| v.as_str()) {
+                        text = response.into();
+                    }
+                    usage = usage_from_keys(&event);
+                }
+                _ => {}
+            }
+            last = event;
         }
         Ok(ProviderTurnResponse {
-            provider_session_id: req
-                .resume_session_id
-                .clone()
+            provider_session_id: session
+                .or(req.resume_session_id.clone())
                 .unwrap_or_else(|| format!("gemini_{}", Uuid::new_v4().simple())),
-            assistant_text: stdout,
-            usage: TokenUsage::default(),
-            resumed_existing_session: false,
+            assistant_text: if text.is_empty() { output.stdout } else { text },
+            usage,
+            resumed_existing_session: req.resume_session_id.is_some(),
             structured_output: None,
-            metadata: serde_json::json!({}),
+            metadata: last,
         })
     }
 }
@@ -555,11 +1018,8 @@ pub struct LocalOpenAiAdapter {
 impl Default for LocalOpenAiAdapter {
     fn default() -> Self {
         let base_url = std::env::var("OPENSUI_LOCAL_OPENAI_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".to_string());
-        Self {
-            base_url,
-            client: reqwest::Client::new(),
-        }
+            .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".into());
+        Self::with_base_url(base_url)
     }
 }
 
@@ -567,7 +1027,10 @@ impl LocalOpenAiAdapter {
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(180))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }
@@ -580,12 +1043,9 @@ impl ProviderAdapter for LocalOpenAiAdapter {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            provider_id: "local".to_string(),
-            display_name: "Local LLM (Ollama / vLLM)".to_string(),
-            models: vec![
-                "qwen2.5-coder:32b".to_string(),
-                "deepseek-r1:32b".to_string(),
-            ],
+            provider_id: "local".into(),
+            display_name: "Local LLM (Ollama / vLLM)".into(),
+            models: vec!["qwen2.5-coder:32b".into(), "deepseek-r1:32b".into()],
             supports_resume: false,
             supports_native_compact: false,
             supports_mcp: false,
@@ -599,16 +1059,15 @@ impl ProviderAdapter for LocalOpenAiAdapter {
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let user_content = compose_cli_prompt(&req);
         let body = serde_json::json!({
             "model": req.model,
+            "stream": true,
             "messages": [
-                { "role": "system", "content": req.system_instructions },
-                { "role": "user", "content": user_content }
+                {"role":"system","content":req.system_instructions},
+                {"role":"user","content":compose_cli_prompt(&req)}
             ]
         });
-
-        let resp = self
+        let mut resp = self
             .client
             .post(&url)
             .json(&body)
@@ -618,46 +1077,83 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                 provider: "local".into(),
                 message: e.to_string(),
             })?;
-
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ProviderError::ExecutionFailed {
+        if status.as_u16() == 429 {
+            return Err(ProviderError::UsageLimitExceeded {
                 provider: "local".into(),
-                message: e.to_string(),
-            })?;
+                resets_at: None,
+                message: "HTTP 429 rate limited".into(),
+            });
+        }
         if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
             return Err(ProviderError::ExecutionFailed {
                 provider: "local".into(),
                 message: format!("HTTP {status}: {text}"),
             });
         }
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| ProviderError::ExecutionFailed {
+        let mut assistant = String::new();
+        let mut usage = TokenUsage::default();
+        let mut buffered = String::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| ProviderError::ExecutionFailed {
                 provider: "local".into(),
-                message: format!("invalid JSON response: {e}"),
-            })?;
-        let assistant_text = parsed["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let prompt_tokens = parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-        let completion_tokens = parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-
+                message: e.to_string(),
+            })?
+        {
+            buffered.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(ix) = buffered.find('\n') {
+                let line = buffered[..ix].trim().to_string();
+                buffered.drain(..=ix);
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+                    continue;
+                };
+                if let Some(delta) = v
+                    .pointer("/choices/0/delta/content")
+                    .and_then(|v| v.as_str())
+                {
+                    assistant.push_str(delta);
+                    if let Some(callback) = &req.on_delta {
+                        callback(delta.to_string())
+                    }
+                }
+                if let Some(u) = v.get("usage") {
+                    usage = TokenUsage {
+                        uncached_input_tokens: u
+                            .get("prompt_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        cached_input_tokens: u
+                            .pointer("/prompt_tokens_details/cached_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        output_tokens: u
+                            .get("completion_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        reasoning_tokens: u
+                            .pointer("/completion_tokens_details/reasoning_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                    };
+                }
+            }
+        }
         Ok(ProviderTurnResponse {
             provider_session_id: format!("local_{}", Uuid::new_v4().simple()),
-            assistant_text,
-            usage: TokenUsage {
-                uncached_input_tokens: prompt_tokens,
-                cached_input_tokens: 0,
-                output_tokens: completion_tokens,
-                reasoning_tokens: 0,
-            },
+            assistant_text: assistant,
+            usage,
             resumed_existing_session: false,
             structured_output: None,
-            metadata: serde_json::json!({ "endpoint": url }),
+            metadata: serde_json::json!({"base_url": self.base_url}),
         })
     }
 }

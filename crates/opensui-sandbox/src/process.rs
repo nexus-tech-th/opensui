@@ -3,12 +3,19 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::error::SandboxResult;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxStream {
+    Stdout,
+    Stderr,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct CapturedOutput {
@@ -70,6 +77,38 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_process_streaming(
+        program,
+        args,
+        cwd,
+        env,
+        timeout_duration,
+        max_output_bytes,
+        None,
+        |_, _| {},
+    )
+    .await
+}
+
+/// Spawn a bounded-output child process, optionally feeding stdin and invoking
+/// `on_output` for every stdout/stderr chunk as soon as it arrives. The retained
+/// output remains bounded even though streaming observers see the live chunks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_process_streaming<I, S, F>(
+    program: &Path,
+    args: I,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_duration: Duration,
+    max_output_bytes: usize,
+    stdin_bytes: Option<Vec<u8>>,
+    on_output: F,
+) -> SandboxResult<RawProcessOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+    F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
+{
     let started = Instant::now();
     let mut command = Command::new(program);
     command
@@ -77,6 +116,7 @@ where
         .current_dir(cwd)
         .env_clear()
         .envs(env)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -89,8 +129,28 @@ where
         io::Error::new(io::ErrorKind::BrokenPipe, "child stderr pipe unavailable")
     })?;
 
-    let stdout_task = tokio::spawn(read_bounded(stdout, max_output_bytes));
-    let stderr_task = tokio::spawn(read_bounded(stderr, max_output_bytes));
+    let on_output = Arc::new(on_output);
+    let stdout_task = tokio::spawn(read_bounded_streaming(
+        stdout,
+        max_output_bytes,
+        SandboxStream::Stdout,
+        Arc::clone(&on_output),
+    ));
+    let stderr_task = tokio::spawn(read_bounded_streaming(
+        stderr,
+        max_output_bytes,
+        SandboxStream::Stderr,
+        on_output,
+    ));
+
+    let stdin_task = child.stdin.take().map(|mut stdin| {
+        tokio::spawn(async move {
+            if let Some(bytes) = stdin_bytes {
+                stdin.write_all(&bytes).await?;
+            }
+            stdin.shutdown().await
+        })
+    });
 
     let wait_result = tokio::time::timeout(timeout_duration, child.wait()).await;
     let (exit_code, timed_out) = match wait_result {
@@ -105,6 +165,16 @@ where
 
     let stdout = join_capture(stdout_task).await?;
     let stderr = join_capture(stderr_task).await?;
+    if let Some(task) = stdin_task {
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
+            Ok(Err(err)) => return Err(err.into()),
+            Err(err) => {
+                return Err(io::Error::other(format!("stdin writer task failed: {err}")).into())
+            }
+        }
+    }
 
     Ok(RawProcessOutput {
         exit_code,
@@ -115,9 +185,15 @@ where
     })
 }
 
-async fn read_bounded<R>(mut reader: R, max_bytes: usize) -> io::Result<CapturedOutput>
+async fn read_bounded_streaming<R, F>(
+    mut reader: R,
+    max_bytes: usize,
+    stream: SandboxStream,
+    on_output: Arc<F>,
+) -> io::Result<CapturedOutput>
 where
     R: AsyncRead + Unpin,
+    F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
 {
     let mut captured = CapturedOutput::default();
     let mut buf = [0_u8; 8192];
@@ -126,6 +202,7 @@ where
         if read == 0 {
             break;
         }
+        on_output(stream, &buf[..read]);
         let remaining = max_bytes.saturating_sub(captured.bytes.len());
         if remaining > 0 {
             let keep = remaining.min(read);
@@ -156,7 +233,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let output = run_process(
             Path::new("/bin/sh"),
-            [OsStr::new("-c"), OsStr::new("printf 'abcdefghijklmnopqrstuvwxyz'")],
+            [
+                OsStr::new("-c"),
+                OsStr::new("printf 'abcdefghijklmnopqrstuvwxyz'"),
+            ],
             tmp.path(),
             &BTreeMap::new(),
             Duration::from_secs(5),
@@ -186,5 +266,35 @@ mod tests {
 
         assert!(output.timed_out);
         assert_eq!(output.exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn streams_stdout_chunks_and_delivers_stdin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let output = run_process_streaming(
+            Path::new("/bin/sh"),
+            [OsStr::new("-c"), OsStr::new("cat; printf done")],
+            tmp.path(),
+            &BTreeMap::new(),
+            Duration::from_secs(5),
+            1024,
+            Some(b"stdin-payload\n".to_vec()),
+            move |stream, bytes| {
+                if stream == SandboxStream::Stdout {
+                    seen_clone
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(bytes).to_string());
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output.exit_code, Some(0));
+        assert!(String::from_utf8_lossy(&output.stdout.bytes).contains("stdin-payload"));
+        assert!(seen.lock().unwrap().join("").contains("stdin-payload"));
     }
 }

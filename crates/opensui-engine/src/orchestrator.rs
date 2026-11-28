@@ -509,6 +509,7 @@ impl OrchestratorEngine {
             mcp_session_token: Some(mcp_token.clone()),
             permission_ceiling: thread.permission_ceiling,
             sandbox_tier: thread.sandbox_tier,
+            on_delta: None,
         };
 
         let result = self

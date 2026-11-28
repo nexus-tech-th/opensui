@@ -29,6 +29,7 @@ impl SharedToolchainCachePool {
     /// and JS/TS (`pnpm_config_store_dir`, `npm_config_cache`, `BUN_INSTALL_CACHE_DIR`).
     pub async fn prepare_env(&self) -> Result<BTreeMap<String, String>, std::io::Error> {
         let cargo_dir = self.root_dir.join("cargo");
+        let cargo_target_dir = self.root_dir.join("cargo-target");
         let sccache_dir = self.root_dir.join("sccache");
         let gradle_dir = self.root_dir.join("gradle");
         let pnpm_dir = self.root_dir.join("pnpm-store");
@@ -37,6 +38,7 @@ impl SharedToolchainCachePool {
 
         for dir in [
             &cargo_dir,
+            &cargo_target_dir,
             &sccache_dir,
             &gradle_dir,
             &pnpm_dir,
@@ -52,6 +54,10 @@ impl SharedToolchainCachePool {
             cargo_dir.to_string_lossy().to_string(),
         );
         env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            cargo_target_dir.to_string_lossy().to_string(),
+        );
+        env.insert(
             "SCCACHE_DIR".to_string(),
             sccache_dir.to_string_lossy().to_string(),
         );
@@ -62,14 +68,12 @@ impl SharedToolchainCachePool {
             "GRADLE_USER_HOME".to_string(),
             gradle_dir.to_string_lossy().to_string(),
         );
-        env.insert(
-            "pnpm_config_store_dir".to_string(),
-            pnpm_dir.to_string_lossy().to_string(),
-        );
-        env.insert(
-            "npm_config_cache".to_string(),
-            npm_dir.to_string_lossy().to_string(),
-        );
+        let pnpm_value = pnpm_dir.to_string_lossy().to_string();
+        env.insert("PNPM_STORE_DIR".to_string(), pnpm_value.clone());
+        env.insert("pnpm_config_store_dir".to_string(), pnpm_value);
+        let npm_value = npm_dir.to_string_lossy().to_string();
+        env.insert("NPM_CONFIG_CACHE".to_string(), npm_value.clone());
+        env.insert("npm_config_cache".to_string(), npm_value);
         env.insert(
             "BUN_INSTALL_CACHE_DIR".to_string(),
             bun_dir.to_string_lossy().to_string(),
@@ -97,7 +101,10 @@ mod tests {
         let env = pool.prepare_env().await.unwrap();
 
         assert!(env.contains_key("CARGO_HOME"));
+        assert!(env.contains_key("CARGO_TARGET_DIR"));
         assert!(env.contains_key("GRADLE_USER_HOME"));
+        assert!(env.contains_key("PNPM_STORE_DIR"));
+        assert!(env.contains_key("NPM_CONFIG_CACHE"));
         assert!(env.contains_key("pnpm_config_store_dir"));
         assert!(env.contains_key("BUN_INSTALL_CACHE_DIR"));
         assert!(tmp.path().join("caches/cargo").exists());
