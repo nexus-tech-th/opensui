@@ -43,15 +43,16 @@ function minutesFromNow(minutes: number): string {
   return new Date(Date.now() + minutes * 60_000).toISOString();
 }
 
+/** A new droplet is pure water and two eyes. Props and particles are opt-in from the Studio. */
 export const defaultDroplet: SuiDropletConfig = {
   shape: 'classic_tear',
   material: 'aqua_glass',
-  primary_color: '#5CC8FF',
-  core_glow_color: '#A8F0FF',
-  accent_color: '#38BDF8',
-  particles: 'bubbles',
+  primary_color: '#46B8FA',
+  core_glow_color: '#BFF3FF',
+  accent_color: '#1D8FE8',
+  particles: 'none',
   resting_expression: 'cheerful',
-  headgear: 'lotus_leaf',
+  headgear: 'none',
   eyewear: 'none',
 };
 
@@ -653,12 +654,10 @@ export function createDemoWorkspace(): DemoWorkspace {
       config: {
         shape: 'classic_tear',
         material: 'aqua_glass',
-        primary_color: '#54c8ff',
-        core_glow_color: '#b7f5ff',
-        accent_color: '#2f9df5',
-        particles: 'orbit_drops',
+        primary_color: '#3fb2f9',
+        core_glow_color: '#c4f4ff',
+        accent_color: '#1785e6',
         resting_expression: 'cheerful',
-        headgear: 'lotus_leaf',
       },
     }),
     makeAgent({
@@ -672,13 +671,10 @@ export function createDemoWorkspace(): DemoWorkspace {
       config: {
         shape: 'chubby_mochi',
         material: 'jelly_slime',
-        primary_color: '#63e6be',
-        core_glow_color: '#c2ffe9',
-        accent_color: '#20c997',
-        particles: 'bubbles',
+        primary_color: '#34d3a6',
+        core_glow_color: '#ccfbea',
+        accent_color: '#0f9f77',
         resting_expression: 'attentive',
-        headgear: 'dev_headphones',
-        eyewear: 'nerd_glasses',
       },
     }),
     makeAgent({
@@ -690,14 +686,12 @@ export function createDemoWorkspace(): DemoWorkspace {
       model: 'Gemini 2.5 Pro',
       instructions: 'Watch iOS source diffs quietly and produce tiny delta sync tickets only when SHA changes.',
       config: {
-        shape: 'aqua_jellyfish',
+        shape: 'rain_spirit',
         material: 'plush_felt',
-        primary_color: '#b69cff',
-        core_glow_color: '#eee7ff',
-        accent_color: '#8f75f4',
-        particles: 'sparkles',
+        primary_color: '#a996fb',
+        core_glow_color: '#ede9fe',
+        accent_color: '#7c66ea',
         resting_expression: 'calm_zen',
-        headgear: 'bot_antenna',
       },
     }),
     makeAgent({
@@ -709,15 +703,12 @@ export function createDemoWorkspace(): DemoWorkspace {
       model: 'OpenCode Sonnet',
       instructions: 'Perform fresh adversarial review, summarize risks honestly, and prepare mobile review guides.',
       config: {
-        shape: 'sui_dragon_chibi',
+        shape: 'chubby_mochi',
         material: 'cyber_mercury',
-        primary_color: '#ff8bc7',
-        core_glow_color: '#ffe0ef',
+        primary_color: '#f58cc0',
+        core_glow_color: '#ffe3f0',
         accent_color: '#9b7bff',
-        particles: 'sparkles',
         resting_expression: 'cool',
-        eyewear: 'cyber_visor',
-        headgear: 'ice_crown',
       },
     }),
   ];
@@ -735,7 +726,7 @@ export function createDemoWorkspace(): DemoWorkspace {
     makeThread({
       id: 'thr_kori_auth',
       agentId: 'agent_kori',
-      title: '🧵 Port Auth #1',
+      title: 'Port Auth #1',
       parent: 'thr_kori_main',
       relationship: 'fork',
       workState: 'working',
@@ -747,7 +738,7 @@ export function createDemoWorkspace(): DemoWorkspace {
     makeThread({
       id: 'thr_kori_ci',
       agentId: 'agent_kori',
-      title: '🧵 Fix CI',
+      title: 'Fix CI',
       parent: 'thr_kori_main',
       relationship: 'fork',
       workState: 'rate_limit_waiting',
@@ -816,7 +807,7 @@ export function createDemoWorkspace(): DemoWorkspace {
         threadId: 'thr_kori_main',
         seq: 4,
         role: 'assistant',
-        content: '✨ LoginScreen.kt port is ready for a 60-second human review. Diff: +210/-12 across 4 files, with hidden checkpoint `refs/opensui/checkpoints/thr_kori_main/18`.',
+        content: '`LoginScreen.kt` port is ready for a **60-second human review**. Diff: +210/-12 across 4 files, with hidden checkpoint `refs/opensui/checkpoints/thr_kori_main/18`.',
         metadata: {
           ui_card: 'review_guide',
           pr_id: 'pr_login_parity',
@@ -1012,6 +1003,23 @@ export function createDemoWorkspace(): DemoWorkspace {
       resolved_at: null,
       resolution_payload: null,
       created_at: minutesAgo(22),
+    },
+    {
+      id: 'att_command',
+      agent_id: 'agent_mizu',
+      thread_id: 'thr_mizu_main',
+      delegated_task_id: null,
+      kind: 'COMMAND_APPROVAL',
+      title: 'Allow the device smoke matrix to run with sudo?',
+      summary: [
+        'Verification command held pending human approval:',
+        '$ sudo udevadm control --reload-rules && ./gradlew :app:connectedDebugAndroidTest',
+        'Reasons: privilege escalation',
+      ].join('\n'),
+      options: ['Approve and run', 'Deny'],
+      resolved_at: null,
+      resolution_payload: null,
+      created_at: minutesAgo(4),
     },
   ];
 

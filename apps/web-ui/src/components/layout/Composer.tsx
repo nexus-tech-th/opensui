@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { AtSign, AudioLines, CornerDownRight, ListOrdered, Mic, MicOff, RotateCcw, SendHorizonal } from 'lucide-react';
+import { ArrowUp, AtSign, AudioLines, CornerDownRight, ListOrdered, Mic, MicOff, RotateCcw } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
-import { cx, hexToRgba } from '../../lib/utils';
+import { cx } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type { MessageMode } from '../../types/protocol';
 import { useDropletOccluder } from '../sui-droplet-3d';
@@ -46,14 +46,14 @@ function MentionMenu({ onPick, panelRef }: { onPick: (name: string) => void; pan
   const { state } = useWorkspace();
   useDropletOccluder(panelRef);
   return (
-    <div ref={panelRef} role="menu" aria-label="Mention a droplet" className="popover-panel absolute bottom-12 left-0 z-40 max-h-64 w-60 overflow-y-auto rounded-3xl p-2">
-      <div className="px-2 py-1 text-[10px] font-black tracking-wide text-sky-700 uppercase">Quick mention</div>
-      {state.agents.length === 0 && <div className="px-2 py-2 text-xs font-bold text-slate-500">No droplets to mention yet.</div>}
+    <div ref={panelRef} role="menu" aria-label="Mention a droplet" className="popover-panel absolute bottom-11 left-0 z-40 max-h-64 w-64 overflow-y-auto p-1.5">
+      <div className="eyebrow px-2 py-1">Mention a teammate</div>
+      {state.agents.length === 0 && <div className="hint px-2 py-2">No droplets to mention yet.</div>}
       {state.agents.map((item) => (
-        <button key={item.id} role="menuitem" type="button" onClick={() => onPick(item.name)} className="flex w-full items-center gap-2 rounded-2xl px-2 py-2 text-left text-sm font-bold text-slate-700 transition hover:bg-sky-50">
-          <span className="size-3 shrink-0 rounded-full" style={{ background: item.droplet_config.primary_color, boxShadow: `0 0 0 4px ${hexToRgba(item.droplet_config.primary_color, 0.16)}` }} />
+        <button key={item.id} role="menuitem" type="button" onClick={() => onPick(item.name)} className="ghost-button h-9 w-full justify-start gap-2 px-2 text-[13px] text-ink max-md:h-11">
+          <span className="size-2.5 shrink-0 rounded-full" style={{ background: item.droplet_config.primary_color }} />
           @{item.name}
-          <span className="ml-auto truncate text-[10px] text-slate-400">{item.role_title}</span>
+          <span className="ml-auto truncate pl-2 text-[11px] font-normal text-ink-3">{item.role_title}</span>
         </button>
       ))}
     </div>
@@ -140,91 +140,79 @@ export function Composer() {
   const activeMode = modes.find((item) => item.key === mode) ?? modes[0];
   const voiceTitle = voiceSupported ? 'Voice-to-Draft only; nothing is sent until you press Send' : VOICE_UNAVAILABLE;
 
+  const statusLine =
+    inFlight > 0
+      ? `${inFlight} message${inFlight === 1 ? '' : 's'} in flight — you can still queue or steer.`
+      : turnRunning
+        ? 'A turn is running — queue behind it or steer it.'
+        : 'Voice drafts always wait for your review.';
+
   return (
-    <footer className="mobile-safe-bottom z-20 shrink-0 px-3 pt-2 pb-3 md:px-5">
-      <div className="glass-panel relative mx-auto max-w-4xl rounded-[1.65rem] p-2.5">
-        <div className="flex flex-wrap items-end gap-2 sm:flex-nowrap">
+    <footer className="z-20 shrink-0 px-3 pt-1 pb-2 md:px-6 md:pb-3">
+      <div className="composer-shell card relative mx-auto max-w-[780px] rounded-2xl border-line-strong p-2 shadow-pop transition-[border-color,box-shadow]">
+        <textarea
+          ref={textareaRef}
+          value={content}
+          onChange={(event) => setContent(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+              event.preventDefault();
+              submit();
+            }
+          }}
+          rows={1}
+          aria-label="Message"
+          placeholder={agent ? `พิมพ์สั่งงาน หรือ @เรียกหยดน้ำ เช่น @${agent.name}…` : 'Summon a droplet first…'}
+          // Grows with the draft where the browser can; elsewhere it stays two lines and scrolls.
+          className="block max-h-36 min-h-11 w-full resize-none bg-transparent px-2 pt-1 text-sm leading-[1.6] text-ink [field-sizing:content] placeholder:text-ink-3 md:min-h-[52px]"
+        />
+        <div className="flex items-center gap-1">
           <div className="relative">
             <button
               ref={mentionTriggerRef}
               type="button"
               onClick={() => setMentionsOpen((open) => !open)}
-              className="icon-button size-10"
+              className="ghost-button size-8 max-md:size-10"
               aria-label="Mention a droplet"
               aria-haspopup="menu"
               aria-expanded={mentionsOpen}
               title="Mention a droplet"
             >
-              <AtSign className="size-5" />
+              <AtSign className="size-[17px]" />
             </button>
             {mentionsOpen && <MentionMenu onPick={insertMention} panelRef={mentionPanelRef} />}
           </div>
-          <textarea
-            ref={textareaRef}
-            value={content}
-            onChange={(event) => setContent(event.target.value)}
-            onKeyDown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-                event.preventDefault();
-                submit();
-              }
-            }}
-            rows={2}
-            aria-label="Message"
-            placeholder={agent ? `พิมพ์สั่งงาน หรือ @เรียกหยดน้ำ เช่น @${agent.name}…` : 'Summon a droplet first…'}
-            className="order-first max-h-36 min-h-12 w-full basis-full resize-none rounded-3xl border border-white/60 bg-white/55 px-4 py-3 text-sm font-semibold text-slate-700 shadow-inner transition placeholder:text-slate-400 focus:border-sky-300 focus:bg-white/80 sm:order-none sm:w-auto sm:flex-1 sm:basis-0"
-          />
           <span title={voiceTitle}>
             <button
               type="button"
               onClick={toggleVoice}
               disabled={!voiceSupported}
-              className={cx('icon-button size-10', listening && 'animate-pulse-soft border-rose-300 bg-rose-100 text-rose-500')}
+              className={cx('ghost-button size-8 max-md:size-10', listening && 'animate-pulse-soft bg-bad-soft text-bad')}
               aria-label={voiceSupported ? (listening ? 'Stop voice drafting' : 'Start voice drafting') : VOICE_UNAVAILABLE}
               aria-pressed={voiceSupported ? listening : undefined}
             >
-              {!voiceSupported ? <MicOff className="size-5" /> : listening ? <AudioLines className="size-5" /> : <Mic className="size-5" />}
+              {!voiceSupported ? <MicOff className="size-[17px]" /> : listening ? <AudioLines className="size-[17px]" /> : <Mic className="size-[17px]" />}
             </button>
           </span>
-          <div className="hidden items-center rounded-full border border-white/60 bg-white/45 p-1 sm:flex" role="group" aria-label="Message mode">
+          <div className="segmented ml-1" role="group" aria-label="Message mode">
             {modes.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setMode(item.key)}
-                aria-pressed={mode === item.key}
-                title={item.hint}
-                className={cx('flex h-8 items-center gap-1 rounded-full px-2.5 text-[11px] font-black transition', mode === item.key ? 'bg-sky-500 text-white shadow' : 'text-slate-500 hover:bg-white/70')}
-              >
-                <item.icon className="size-3.5" />
+              <button key={item.key} type="button" onClick={() => setMode(item.key)} aria-pressed={mode === item.key} title={item.hint} className="max-md:h-8! max-md:px-2.5!">
+                <item.icon className="size-3.5 max-[419px]:hidden" />
                 {item.label}
               </button>
             ))}
           </div>
-          <select
-            value={mode}
-            onChange={(event) => setMode(event.target.value as MessageMode)}
-            className="ml-auto h-10 rounded-full border border-white/60 bg-white/55 px-2 text-xs font-black text-slate-600 sm:hidden"
-            aria-label="Message mode"
-          >
-            {modes.map((item) => (
-              <option key={item.key} value={item.key}>{item.label}</option>
-            ))}
-          </select>
-          <button type="button" onClick={submit} disabled={!content.trim() || !thread} className="cute-button flex size-11 items-center justify-center" aria-label="Send message" title="Send (Ctrl/Cmd+Enter)">
-            <SendHorizonal className="size-5" />
+          <span className="ml-auto hidden min-w-0 truncate pr-1.5 text-[11px] text-ink-3 lg:block">⌘/Ctrl ↵ to send</span>
+          <button type="button" onClick={submit} disabled={!content.trim() || !thread} className="cute-button size-8 shrink-0 px-0! max-lg:ml-auto max-md:size-10" aria-label="Send message" title="Send (Ctrl/Cmd+Enter)">
+            <ArrowUp className="size-[18px]" strokeWidth={2.4} />
           </button>
         </div>
-        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-2 text-[10px] font-bold text-slate-400">
-          <span role="status">
-            {inFlight > 0
-              ? `${inFlight} message${inFlight === 1 ? '' : 's'} in flight — you can still queue or steer.`
-              : turnRunning
-                ? 'A turn is running — queue behind it or steer it.'
-                : 'Voice drafts always wait for your review.'}
-          </span>
-          <span>{activeMode.hint}</span>
-        </div>
+      </div>
+      <div className="mx-auto mt-1.5 flex max-w-[780px] items-center justify-between gap-3 px-2 text-[11px] text-ink-3">
+        <span role="status" className="min-w-0 truncate">
+          {statusLine}
+        </span>
+        <span className="hidden shrink-0 sm:inline">{activeMode.hint}</span>
       </div>
     </footer>
   );

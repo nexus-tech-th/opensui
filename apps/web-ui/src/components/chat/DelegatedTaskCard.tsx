@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bot, ChevronDown, ChevronUp, Clock3, GitBranch, SendHorizonal, XCircle } from 'lucide-react';
+import { ChevronRight, Clock3, GitBranch, SendHorizonal, X } from 'lucide-react';
 import { api } from '../../lib/api';
-import { cx, formatDurationSince, hexToRgba, mixHex, timeAgo } from '../../lib/utils';
+import { cx, formatDurationSince, timeAgo } from '../../lib/utils';
 import { providerColor } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type { Agent, DelegatedTask, ThreadMessage } from '../../types/protocol';
+import { Markdown } from '../ui/Markdown';
+
+function workTone(state: DelegatedTask['work_state'], running: boolean): 'accent' | 'good' | 'bad' | 'warn' | undefined {
+  if (state === 'rate_limit_waiting') return 'warn';
+  if (running) return 'accent';
+  if (state === 'result_available') return 'good';
+  if (state === 'failed') return 'bad';
+  return undefined;
+}
 
 const RUNNING_STATES: DelegatedTask['work_state'][] = ['working', 'waiting_for_children', 'compacting', 'rate_limit_waiting'];
 
@@ -14,7 +23,7 @@ function SteerBar({ task, onDone }: { task: DelegatedTask; onDone: () => void })
   const busy = Boolean(state.busy[`delegation:${task.id}`]);
   return (
     <form
-      className="flex items-center gap-2 border-t border-sky-100/70 bg-sky-50/60 p-2"
+      className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken px-3 py-2"
       onSubmit={(event) => {
         event.preventDefault();
         void steerDelegation(task, note).then((sent) => {
@@ -31,12 +40,12 @@ function SteerBar({ task, onDone }: { task: DelegatedTask; onDone: () => void })
         }}
         aria-label={`Steer note for ${task.title}`}
         placeholder="Steer this worker — e.g. focus on verification evidence first"
-        className="min-w-0 flex-1 rounded-full border border-sky-200 bg-white/85 px-3 py-2 text-xs font-semibold text-slate-700"
+        className="field h-8 min-w-40 flex-1"
       />
-      <button type="submit" disabled={busy || !note.trim()} className="cute-button flex h-8 items-center gap-1 rounded-full px-3 text-[11px] font-black">
+      <button type="submit" disabled={busy || !note.trim()} className="cute-button">
         <SendHorizonal className="size-3.5" /> {busy ? 'Sending…' : 'Send steer'}
       </button>
-      <button type="button" onClick={onDone} className="icon-button h-8 rounded-full px-2.5 text-[11px] font-black">
+      <button type="button" onClick={onDone} className="ghost-button h-8 px-2.5">
         Close
       </button>
     </form>
@@ -49,7 +58,7 @@ function CancelBar({ task, onDone }: { task: DelegatedTask; onDone: () => void }
   const busy = Boolean(state.busy[`delegation:${task.id}`]);
   return (
     <form
-      className="flex flex-wrap items-center gap-2 border-t border-rose-100 bg-rose-50/70 p-2"
+      className="flex flex-wrap items-center gap-2 border-t border-line bg-bad-soft px-3 py-2"
       onSubmit={(event) => {
         event.preventDefault();
         void cancelDelegation(task, reason).then((cancelled) => {
@@ -57,7 +66,7 @@ function CancelBar({ task, onDone }: { task: DelegatedTask; onDone: () => void }
         });
       }}
     >
-      <span className="text-xs font-black text-rose-800">Cancel this worker?</span>
+      <span className="text-[13px] font-semibold text-bad">Cancel this worker?</span>
       <input
         autoFocus
         value={reason}
@@ -67,12 +76,12 @@ function CancelBar({ task, onDone }: { task: DelegatedTask; onDone: () => void }
         }}
         aria-label="Cancellation reason"
         placeholder="Reason (optional)"
-        className="min-w-32 flex-1 rounded-full border border-rose-200 bg-white/85 px-3 py-2 text-xs font-semibold text-slate-700"
+        className="field h-8 min-w-32 flex-1"
       />
-      <button type="submit" disabled={busy} className="h-8 rounded-full bg-rose-500 px-3 text-[11px] font-black text-white hover:bg-rose-600">
+      <button type="submit" disabled={busy} className="danger-solid">
         {busy ? 'Cancelling…' : 'Yes, cancel'}
       </button>
-      <button type="button" onClick={onDone} className="icon-button h-8 rounded-full px-2.5 text-[11px] font-black">
+      <button type="button" onClick={onDone} className="ghost-button h-8 px-2.5">
         Keep running
       </button>
     </form>
@@ -123,48 +132,56 @@ export function DelegatedTaskCard({ task, parentAgent }: { task: DelegatedTask; 
   const providerName = state.providers.find((item) => item.provider_id === provider)?.display_name ?? provider;
   const color = providerColor(provider);
 
+  const tone = workTone(task.work_state, running);
+
   return (
-    <article className="soft-card overflow-hidden rounded-3xl" style={{ borderColor: hexToRgba(color, 0.35) }}>
-      <div className="flex flex-wrap items-center gap-3 p-3">
-        <div className="grid size-10 place-items-center rounded-2xl text-white shadow-md" style={{ background: color }}>
-          <Bot className="size-5" />
-        </div>
+    <article>
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-2.5 py-2.5">
+        <button
+          type="button"
+          className="ghost-button size-7 shrink-0 self-start max-md:size-9"
+          onClick={() => setExpanded((value) => !value)}
+          aria-expanded={expanded}
+          aria-label={`${expanded ? 'Hide' : 'Show'} details for ${task.title}`}
+        >
+          <ChevronRight className={cx('size-4 transition-transform', expanded && 'rotate-90')} />
+        </button>
         {/* The basis makes the status and controls wrap on phones instead of crushing this column. */}
-        <div className="min-w-0 flex-1 basis-52">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="min-w-0 text-sm font-black break-words text-slate-800">{task.title}</span>
-            <span className="rounded-full px-2 py-0.5 text-[10px] font-black" style={{ background: hexToRgba(color, 0.2), color: mixHex(color, '#16324f', 0.55) }}>
+        <div className="min-w-0 flex-1 basis-56">
+          <div className="flex items-center gap-2">
+            <span className={cx('size-2 shrink-0 rounded-[3px]', running && 'animate-pulse-soft')} style={{ background: color }} aria-hidden />
+            <span className="min-w-0 text-[13px] leading-snug font-semibold break-words text-ink md:truncate">{task.title}</span>
+          </div>
+          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
+            <span className="chip font-mono text-[10.5px]!">
               {providerName ?? 'provider not reported'}
               {model ? ` · ${model}` : ''}
             </span>
-            <span className="rounded-full bg-white/60 px-2 py-0.5 text-[10px] font-black text-slate-500">{task.role}</span>
-          </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] font-bold text-slate-500">
-            <span className="inline-flex items-center gap-1">
+            <span className="max-md:hidden">{task.role}</span>
+            <span className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums">
               <Clock3 className="size-3" />
               {running ? formatDurationSince(task.created_at) : timeAgo(task.delivered_at ?? task.updated_at)}
             </span>
-            <span className="inline-flex items-center gap-1">
+            <span className="inline-flex items-center gap-1 max-md:hidden">
               <GitBranch className="size-3" />
               {task.isolation}
             </span>
-            <span className="min-w-0 break-all">{task.target_paths.length ? task.target_paths.join(', ') : 'no target paths'}</span>
+            <span className="min-w-0 truncate font-mono text-[10.5px] max-md:hidden" title={task.target_paths.join(', ')}>
+              {task.target_paths.length ? task.target_paths.join(', ') : 'no target paths'}
+            </span>
           </div>
         </div>
-        <div className={cx('ml-auto rounded-full px-2 py-1 text-[10px] font-black uppercase', running ? 'animate-pulse-soft bg-sky-100 text-sky-700' : task.work_state === 'result_available' ? 'bg-emerald-100 text-emerald-700' : task.work_state === 'failed' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-500')}>
-          {task.work_state.replaceAll('_', ' ')}
-        </div>
-        <div className="flex items-center gap-1">
-          <button type="button" className="icon-button size-8" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded} aria-label={`${expanded ? 'Hide' : 'Show'} details for ${task.title}`}>
-            {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-          </button>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          <span className="chip capitalize" data-tone={tone}>
+            {task.work_state.replaceAll('_', ' ')}
+          </span>
           {running && (
             <>
-              <button type="button" className="icon-button h-8 rounded-full px-2.5 text-[11px] font-black" aria-expanded={bar === 'steer'} onClick={() => setBar(bar === 'steer' ? null : 'steer')}>
+              <button type="button" className="ghost-button h-7 px-2 max-md:h-9" aria-expanded={bar === 'steer'} onClick={() => setBar(bar === 'steer' ? null : 'steer')}>
                 Steer
               </button>
-              <button type="button" className="icon-button size-8 text-rose-500" aria-expanded={bar === 'cancel'} onClick={() => setBar(bar === 'cancel' ? null : 'cancel')} aria-label={`Cancel ${task.title}`} title="Cancel subagent">
-                <XCircle className="size-4" />
+              <button type="button" className="ghost-button size-7 hover:text-bad! max-md:size-9" aria-expanded={bar === 'cancel'} onClick={() => setBar(bar === 'cancel' ? null : 'cancel')} aria-label={`Cancel ${task.title}`} title="Cancel subagent">
+                <X className="size-4" />
               </button>
             </>
           )}
@@ -173,25 +190,36 @@ export function DelegatedTaskCard({ task, parentAgent }: { task: DelegatedTask; 
       {bar === 'steer' && <SteerBar task={task} onDone={() => setBar(null)} />}
       {bar === 'cancel' && <CancelBar task={task} onDone={() => setBar(null)} />}
       {expanded && (
-        <div className="border-t border-sky-100/70 bg-white/45 p-3 text-xs font-semibold text-slate-600">
-          <div className="mb-2 font-black text-slate-800">Clean child brief</div>
-          <div className="break-words whitespace-pre-wrap">{task.task_prompt}</div>
-          {task.verify_command && <div className="mt-2 rounded-xl bg-sky-50 px-2 py-1 font-mono text-[11px] break-all text-sky-800">verify: {task.verify_command}</div>}
-          {task.summary && <div className="mt-2 rounded-xl bg-emerald-50 px-2 py-1 break-words whitespace-pre-wrap text-emerald-800">{task.summary}</div>}
+        <div className="border-t border-line bg-sunken px-3 py-3 text-[13px] text-ink-2 md:pl-12">
+          <p className="mb-2.5 text-xs break-words text-ink-3 md:hidden">
+            {task.role} · {task.isolation} · {task.target_paths.length ? task.target_paths.join(', ') : 'no target paths'}
+          </p>
+          <div className="eyebrow mb-1">Clean child brief</div>
+          <Markdown variant="chat" source={task.task_prompt} />
+          {task.verify_command && (
+            <div className="terminal mt-2.5">
+              <div className="terminal-body break-all">verify: {task.verify_command}</div>
+            </div>
+          )}
+          {task.summary && (
+            <div className="mt-2.5 rounded-lg bg-good-soft px-3 py-2 text-ink">
+              <Markdown variant="chat" source={task.summary} />
+            </div>
+          )}
           {transcriptError && (
-            <div role="alert" className="mt-3 flex items-center gap-2 rounded-xl bg-amber-50 px-2 py-1 font-bold text-amber-800">
+            <div role="alert" className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-warn-soft px-3 py-2 text-warn">
               The worker transcript could not be loaded.
-              <button type="button" className="underline" onClick={loadTranscript}>Retry</button>
+              <button type="button" className="underline underline-offset-2" onClick={loadTranscript}>Retry</button>
             </div>
           )}
           {transcript.length > 0 && (
-            <div className="mt-3 space-y-1 rounded-xl bg-white/60 p-2">
+            <div className="mt-3 space-y-1 border-l-2 border-line pl-3 text-xs">
               {transcript.slice(-4).map((message) => (
-                <div key={message.id} className="line-clamp-2"><b>{message.role}:</b> {message.content}</div>
+                <div key={message.id} className="line-clamp-2"><span className="font-mono text-[10.5px] text-ink-3">{message.role}:</span> {message.content}</div>
               ))}
             </div>
           )}
-          {parentAgent && <div className="mt-2 text-[10px] text-slate-400">Parent: {parentAgent.name} · retries {task.retry_count}/{task.max_retries}</div>}
+          {parentAgent && <div className="mt-2.5 text-[11px] text-ink-3">Parent: {parentAgent.name} · retries {task.retry_count}/{task.max_retries}</div>}
         </div>
       )}
     </article>

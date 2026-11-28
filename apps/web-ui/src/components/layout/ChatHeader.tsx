@@ -1,23 +1,27 @@
-import { Menu, Plus, ShieldCheck, ShieldQuestion, Shrink, Sparkles, Sunrise } from 'lucide-react';
+import { GitBranch, Menu, Plus, ShieldCheck, ShieldQuestion, Shrink, Sunrise, Wand2 } from 'lucide-react';
 import { cx, percent, statusLabel } from '../../lib/utils';
 import { accessPolicyLabel, ACCESS_POLICY_LABELS, activeSandboxTierLabel, providerColor, sandboxTierShortName } from '../../lib/wire';
 import { useWorkspace, type WorkspaceState } from '../../state/workspace';
 import type { DelegatedTask, Thread } from '../../types/protocol';
 import { DropletView } from '../sui-droplet-3d';
+import { StatusDot } from '../ui/primitives';
 
 const RUNNING_STATES: DelegatedTask['work_state'][] = ['working', 'waiting_for_children', 'compacting', 'rate_limit_waiting'];
 
-/** What we actually know: a probe of the daemon host, not a per-turn guarantee. */
-export function sandboxBadge(state: Pick<WorkspaceState, 'connectionMode' | 'sandboxCapabilities'>): { text: string; title: string; known: boolean } {
+/** What we actually know: a probe of the daemon host, not a per-turn guarantee. `short` fits a phone. */
+export function sandboxBadge(
+  state: Pick<WorkspaceState, 'connectionMode' | 'sandboxCapabilities'>,
+): { text: string; short: string; title: string; known: boolean } {
   if (state.connectionMode === 'demo') {
-    return { text: 'Demo · no real sandbox', title: 'The offline demo runs nothing, so nothing is sandboxed.', known: false };
+    return { text: 'Demo · no real sandbox', short: 'No sandbox', title: 'The offline demo runs nothing, so nothing is sandboxed.', known: false };
   }
   const capabilities = state.sandboxCapabilities;
   if (!capabilities) {
-    return { text: 'Sandbox: unknown', title: 'The daemon has not reported its sandbox capabilities.', known: false };
+    return { text: 'Sandbox: unknown', short: 'Sandbox ?', title: 'The daemon has not reported its sandbox capabilities.', known: false };
   }
   return {
     text: `Host sandbox: ${sandboxTierShortName(capabilities.active_tier)}`,
+    short: `Host ${sandboxTierShortName(capabilities.active_tier)}`,
     title: `${activeSandboxTierLabel(capabilities)}. This is the daemon host’s capability probe; it does not prove which tier a given turn runs in.`,
     known: true,
   };
@@ -41,13 +45,17 @@ export function ChatHeader() {
   const { state, selectThread, createSideThread, compactThread, openStudio, setSidebarOpen, updateAgent } = useWorkspace();
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
 
+  const menu = (
+    <button type="button" className="ghost-button -ml-1.5 size-10 shrink-0 md:hidden" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
+      <Menu className="size-5" />
+    </button>
+  );
+
   if (!agent) {
     return (
-      <header className="glass-panel z-20 flex min-h-20 items-center gap-3 rounded-b-[1.6rem] px-4">
-        <button type="button" className="icon-button size-9 md:hidden" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
-          <Menu className="size-5" />
-        </button>
-        <div className="text-sm font-bold text-slate-500">Your team lives here once you summon a droplet.</div>
+      <header className="z-20 flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line px-3 md:h-14 md:px-4">
+        {menu}
+        <div className="truncate text-[13px] text-ink-3">Your team lives here once you summon a droplet.</div>
       </header>
     );
   }
@@ -60,15 +68,13 @@ export function ChatHeader() {
   const widest = agent.access_policy === 'FULL_AUTO_MERGE';
 
   return (
-    <header className="glass-panel z-20 shrink-0 rounded-b-[1.6rem] px-3 py-2.5 md:px-4">
-      <div className="flex items-center gap-3">
-        <button type="button" className="icon-button size-9 md:hidden" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
-          <Menu className="size-5" />
-        </button>
+    <header className="z-20 shrink-0 border-b border-line">
+      <div className="flex h-[52px] items-center gap-2.5 px-3 md:h-14 md:px-4">
+        {menu}
         <button
           type="button"
           onClick={() => openStudio(agent.id)}
-          className="relative size-14 shrink-0 rounded-3xl transition hover:scale-[1.03]"
+          className="relative size-10 shrink-0 rounded-xl hover:bg-hover"
           aria-label={`Customize ${agent.name} in the 3D Droplet Studio`}
           title="Open 3D Droplet Studio"
         >
@@ -82,104 +88,100 @@ export function ChatHeader() {
           />
         </button>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <h1 className="truncate text-lg font-black tracking-tight text-slate-900">{agent.name}</h1>
-            <span className="text-sm font-bold text-slate-500">{agent.role_title}</span>
-            <span className="rounded-full border border-sky-200 bg-sky-50/80 px-2 py-0.5 text-[11px] font-black text-sky-700">{agent.primary_model}</span>
-            <span
-              className={cx(
-                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-black',
-                sandbox.known ? 'border-sky-200 bg-white/70 text-sky-800' : 'border-slate-200 bg-slate-50/80 text-slate-500',
-              )}
-              title={sandbox.title}
-            >
-              {sandbox.known ? <ShieldCheck className="size-3.5" /> : <ShieldQuestion className="size-3.5" />}
-              {sandbox.text}
-            </span>
+          <div className="flex min-w-0 items-baseline gap-2">
+            <h1 className="shrink-0 text-[15px] leading-tight font-semibold tracking-[-0.01em] text-ink">{agent.name}</h1>
+            <span className="truncate text-[13px] leading-tight text-ink-3">{agent.role_title}</span>
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] font-bold text-slate-500">
-            <span className="inline-flex items-center gap-1">
-              <span className={cx('size-2 rounded-full', agent.status === 'PAUSED' ? 'bg-slate-300' : 'animate-pulse-soft bg-emerald-400')} />
-              {statusLabel(agent.status)}
-            </span>
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11.5px] leading-tight whitespace-nowrap text-ink-3">
+            <StatusDot status={agent.status} />
+            <span className="text-ink-2">{statusLabel(agent.status)}</span>
             <span aria-hidden>·</span>
-            <span
-              className={cx(widest && 'rounded-full bg-amber-100 px-2 py-0.5 font-black text-amber-800')}
-              title={ACCESS_POLICY_LABELS[agent.access_policy]?.hint}
-            >
-              Access: {accessPolicyLabel(agent.access_policy)}
-            </span>
+            <span className="truncate font-mono text-[11px] max-md:hidden">{agent.primary_model}</span>
+            {/* On a phone the access ceiling matters more than the model name. */}
+            <span className={cx('truncate md:hidden', widest && 'font-semibold text-warn')}>{accessPolicyLabel(agent.access_policy)}</span>
             {agent.status === 'PAUSED' && (
               <button
                 type="button"
                 disabled={Boolean(state.busy[`agent:${agent.id}`])}
                 onClick={() => void updateAgent(agent.id, { status: 'IDLE' })}
-                className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 font-black text-sky-800 hover:bg-sky-200"
+                className="chip shrink-0 cursor-pointer"
+                data-tone="accent"
               >
                 <Sunrise className="size-3" /> Wake
               </button>
             )}
           </div>
         </div>
-        <div className="hidden min-w-40 items-center gap-2 md:flex">
-          <div className="min-w-0 flex-1">
-            <div className="mb-1 flex items-center justify-between gap-2 text-[10px] font-black text-slate-500 uppercase">
-              <span>Context</span>
-              <span>{utilization}%</span>
-            </div>
-            <div className="h-2.5 overflow-hidden rounded-full bg-white/70 shadow-inner" role="progressbar" aria-label="Context window used" aria-valuenow={utilization} aria-valuemin={0} aria-valuemax={100}>
-              <div
-                className={cx('h-full rounded-full transition-all', utilization > 75 ? 'bg-gradient-to-r from-amber-300 to-rose-400' : 'bg-gradient-to-r from-sky-300 to-cyan-400')}
-                style={{ width: `${utilization}%` }}
-              />
-            </div>
+        <div className="hidden shrink-0 items-center gap-2 md:flex" title="How full the model’s context window is">
+          <span className="eyebrow hidden lg:inline">Context</span>
+          <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-sunken ring-1 ring-line ring-inset lg:block" role="progressbar" aria-label="Context window used" aria-valuenow={utilization} aria-valuemin={0} aria-valuemax={100}>
+            <div className={cx('h-full rounded-full transition-all', utilization > 75 ? 'bg-[var(--warn-dot)]' : 'bg-accent-bright')} style={{ width: `${utilization}%` }} />
           </div>
+          <span className="font-mono text-[11.5px] text-ink-2 tabular-nums lg:w-8">
+            {utilization}%<span className="sr-only"> of context used</span>
+          </span>
           <button
             type="button"
             onClick={() => void compactThread()}
             disabled={!thread || Boolean(state.busy.compact)}
-            className="icon-button h-8 rounded-full px-2.5 text-[11px] font-black"
+            className="icon-button h-8 min-w-8 px-2 lg:px-2.5"
             title="Compact provider context while preserving human-visible history"
           >
-            <Shrink className="mr-1 size-3.5" />
-            {state.busy.compact ? 'Compacting…' : 'Compact Now'}
+            <Shrink className="size-3.5" />
+            <span className="max-lg:sr-only">{state.busy.compact ? 'Compacting…' : 'Compact'}</span>
           </button>
         </div>
+        <button type="button" onClick={() => openStudio(agent.id)} className="ghost-button size-8 shrink-0 max-md:hidden" aria-label="Customize droplet" title="Customize droplet">
+          <Wand2 className="size-4" />
+        </button>
       </div>
-      <div className="mt-2 flex items-center gap-1 overflow-x-auto px-0.5 py-0.5">
-        <nav className="flex items-center gap-1" aria-label={`${agent.name} threads`}>
-          {tabs.map((tab) => (
-            <button
-              key={tab.thread.id}
-              type="button"
-              onClick={() => selectThread(tab.thread.id)}
-              aria-current={tab.thread.id === thread?.id ? 'page' : undefined}
-              title={tab.thread.worktree_branch ?? tab.label}
-              className={cx(
-                'max-w-44 shrink-0 truncate rounded-full border px-3 py-1.5 text-xs font-black transition',
-                tab.thread.id === thread?.id
-                  ? 'border-sky-300 bg-sky-100 text-sky-800 shadow-sm'
-                  : 'border-white/60 bg-white/35 text-slate-500 hover:bg-white/70',
-              )}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </nav>
-        <button
-          type="button"
-          onClick={() => void createSideThread()}
-          disabled={Boolean(state.busy.fork)}
-          className="icon-button size-8 shrink-0"
-          aria-label="Branch a side thread"
-          title="Branch a side thread from this chat"
-        >
-          <Plus className="size-4" />
-        </button>
-        <button type="button" onClick={() => openStudio(agent.id)} className="ml-auto hidden shrink-0 items-center gap-1 rounded-full bg-white/35 px-2.5 py-1 text-[11px] font-black text-sky-700 transition hover:bg-white/70 sm:flex">
-          <Sparkles className="size-3.5" />
-          Customize droplet
-        </button>
+
+      <div className="flex h-10 items-stretch gap-2 px-3 md:h-9 md:px-4">
+        <div className="tab-strip flex min-w-0 flex-1 items-stretch gap-1 overflow-x-auto">
+          <nav className="flex shrink-0 items-stretch gap-1" aria-label={`${agent.name} threads`}>
+            {tabs.map((tab) => {
+              const selected = tab.thread.id === thread?.id;
+              return (
+                <button
+                  key={tab.thread.id}
+                  type="button"
+                  onClick={() => selectThread(tab.thread.id)}
+                  aria-current={selected ? 'page' : undefined}
+                  title={tab.thread.worktree_branch ?? tab.label}
+                  className={cx(
+                    'relative flex max-w-48 shrink-0 items-center gap-1.5 px-2 text-[12.5px] transition-colors',
+                    selected ? 'font-semibold text-ink' : 'font-medium text-ink-3 hover:text-ink',
+                  )}
+                >
+                  {tab.thread.relationship_to_parent === 'fork' && <GitBranch className="size-3 shrink-0 text-ink-3" aria-hidden />}
+                  <span className="truncate">{tab.label}</span>
+                  {selected && <span className="absolute inset-x-1 bottom-0 h-0.5 rounded-full bg-accent-bright" aria-hidden />}
+                </button>
+              );
+            })}
+          </nav>
+          <button
+            type="button"
+            onClick={() => void createSideThread()}
+            disabled={Boolean(state.busy.fork)}
+            className="ghost-button my-auto size-7 shrink-0 max-md:size-9"
+            aria-label="Branch a side thread"
+            title="Branch a side thread from this chat"
+          >
+            <Plus className="size-4" />
+          </button>
+        </div>
+        {/* Outside the scrolling strip, so the trust badge can never be swiped or clipped away. */}
+        <div className="my-auto flex shrink-0 items-center gap-1.5">
+          <span className="chip whitespace-nowrap" data-tone={sandbox.known ? 'accent' : undefined} title={sandbox.title}>
+            {sandbox.known ? <ShieldCheck className="size-3" /> : <ShieldQuestion className="size-3" />}
+            <span className="max-lg:sr-only">{sandbox.text}</span>
+            <span className="lg:hidden" aria-hidden>{sandbox.short}</span>
+          </span>
+          <span className="chip whitespace-nowrap max-md:hidden" data-tone={widest ? 'warn' : undefined} title={ACCESS_POLICY_LABELS[agent.access_policy]?.hint}>
+            Access: {accessPolicyLabel(agent.access_policy)}
+          </span>
+        </div>
       </div>
     </header>
   );

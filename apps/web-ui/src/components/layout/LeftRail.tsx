@@ -1,112 +1,116 @@
 import { useRef, useState } from 'react';
-import { BarChart3, ClipboardList, Droplets, Palette, Settings, Smartphone, Waves, Workflow } from 'lucide-react';
+import { BarChart3, Check, Inbox, MessageCircle, Palette, Settings, Smartphone, Target } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace, type BackdropKey, type ThemeKey, type ViewKey } from '../../state/workspace';
 import { useDropletOccluder } from '../sui-droplet-3d';
+import { BrandMark } from '../ui/primitives';
+import { ThemeToggle } from './ThemeToggle';
 
-const navItems: Array<{ key: ViewKey; label: string; icon: typeof Droplets }> = [
-  { key: 'home', label: 'Home / Chats', icon: Droplets },
-  { key: 'missions', label: 'Missions / Tasks', icon: ClipboardList },
-  { key: 'playbooks', label: 'Playbooks / Flows', icon: Workflow },
-  { key: 'quota', label: 'Quota & Usage', icon: BarChart3 },
-  { key: 'connect', label: 'Connect & Security', icon: Smartphone },
-  { key: 'settings', label: 'Settings / Setup', icon: Settings },
+export interface NavItem {
+  key: ViewKey;
+  label: string;
+  /** Short form for the phone tab bar. */
+  short: string;
+  icon: typeof Inbox;
+  /** Other views that keep this item highlighted. */
+  also?: ViewKey[];
+  mobile: boolean;
+}
+
+export const NAV_ITEMS: NavItem[] = [
+  { key: 'home', label: 'Chats', short: 'Chat', icon: MessageCircle, mobile: true },
+  { key: 'attention', label: 'Needs You', short: 'Needs You', icon: Inbox, mobile: true },
+  { key: 'missions', label: 'Missions & Playbooks', short: 'Missions', icon: Target, also: ['playbooks'], mobile: true },
+  { key: 'quota', label: 'Quota & Usage', short: 'Quota', icon: BarChart3, mobile: true },
+  { key: 'connect', label: 'Connect & Security', short: 'Connect', icon: Smartphone, mobile: true },
+  { key: 'settings', label: 'Settings', short: 'Settings', icon: Settings, mobile: false },
 ];
 
+export function isNavActive(item: NavItem, view: ViewKey): boolean {
+  return item.key === view || Boolean(item.also?.includes(view));
+}
+
 export const THEME_OPTIONS: Array<{ key: ThemeKey; label: string; swatch: string }> = [
-  { key: 'day', label: 'Soft Pastel Day Water', swatch: 'linear-gradient(135deg,#aeeaff,#fff6cf)' },
-  { key: 'onsen', label: 'Cozy Night Onsen', swatch: 'linear-gradient(135deg,#17253f,#8f75f4)' },
-  { key: 'clean', label: 'Minimal Clean', swatch: 'linear-gradient(135deg,#ffffff,#dff3fa)' },
+  { key: 'day', label: 'Pure Mist · light', swatch: 'linear-gradient(135deg,#ffffff 55%,#bfe9ff)' },
+  { key: 'onsen', label: 'Obsidian Aqua · dark', swatch: 'linear-gradient(135deg,#0b0e14 55%,#1d6f93)' },
+  { key: 'clean', label: 'Paper · plain light', swatch: 'linear-gradient(135deg,#ffffff,#e4e4e7)' },
 ];
 
 export const BACKDROP_OPTIONS: Array<{ key: BackdropKey; label: string }> = [
-  { key: 'caustics', label: 'Caustics Ripple' },
-  { key: 'onsen', label: 'Night Onsen' },
-  { key: 'clean', label: 'Clean Solid' },
+  { key: 'caustics', label: 'Water caustics' },
+  { key: 'onsen', label: 'Dusk glow' },
+  { key: 'clean', label: 'Still' },
 ];
 
-function ThemePopover({ id, panelRef }: { id: string; panelRef: React.RefObject<HTMLDivElement | null> }) {
+function AppearancePopover({ id, panelRef }: { id: string; panelRef: React.RefObject<HTMLDivElement | null> }) {
   const { state, setTheme, setBackdrop } = useWorkspace();
   useDropletOccluder(panelRef);
   return (
-    <div ref={panelRef} id={id} role="dialog" aria-label="Theme and water backdrop" className="popover-panel absolute bottom-0 left-12 z-50 w-64 rounded-3xl p-3 text-slate-700">
-      <div className="mb-2 text-xs font-black tracking-wide text-sky-700 uppercase">Theme</div>
-      <div className="space-y-2">
-        {THEME_OPTIONS.map((theme) => (
-          <button
-            key={theme.key}
-            type="button"
-            aria-pressed={state.theme === theme.key}
-            onClick={() => setTheme(theme.key)}
-            className={cx(
-              'flex w-full items-center gap-3 rounded-2xl border p-2 text-left text-sm font-bold transition hover:bg-white/60',
-              state.theme === theme.key ? 'border-sky-300 bg-sky-50' : 'border-transparent bg-white/30',
-            )}
-          >
-            <span className="size-8 rounded-xl border border-white/70 shadow-inner" style={{ background: theme.swatch }} />
-            <span>{theme.label}</span>
-          </button>
-        ))}
-      </div>
-      <div className="mt-3 mb-2 text-xs font-black tracking-wide text-sky-700 uppercase">Water Backdrop</div>
-      <div className="grid grid-cols-1 gap-1">
-        {BACKDROP_OPTIONS.map((backdrop) => (
-          <button
-            key={backdrop.key}
-            type="button"
-            aria-pressed={state.backdrop === backdrop.key}
-            onClick={() => setBackdrop(backdrop.key)}
-            className={cx(
-              'rounded-xl px-3 py-2 text-left text-xs font-bold transition',
-              state.backdrop === backdrop.key ? 'bg-sky-500 text-white shadow' : 'bg-white/35 hover:bg-white/70',
-            )}
-          >
-            {backdrop.label}
-          </button>
-        ))}
-      </div>
+    <div ref={panelRef} id={id} role="dialog" aria-label="Theme and water backdrop" className="popover-panel absolute bottom-0 left-12 z-50 w-60 p-1.5">
+      <div className="eyebrow px-2 pt-1.5 pb-1">Theme</div>
+      {THEME_OPTIONS.map((theme) => (
+        <button
+          key={theme.key}
+          type="button"
+          aria-pressed={state.theme === theme.key}
+          onClick={() => setTheme(theme.key)}
+          className="ghost-button h-9 w-full justify-start gap-2.5 px-2 text-ink-2 aria-pressed:text-ink"
+        >
+          <span className="size-5 rounded-md border border-line-strong" style={{ background: theme.swatch }} />
+          <span>{theme.label}</span>
+          {state.theme === theme.key && <Check className="ml-auto size-3.5 text-accent" />}
+        </button>
+      ))}
+      <div className="eyebrow mt-1.5 border-t border-line px-2 pt-2.5 pb-1">Water backdrop</div>
+      {BACKDROP_OPTIONS.map((backdrop) => (
+        <button
+          key={backdrop.key}
+          type="button"
+          aria-pressed={state.backdrop === backdrop.key}
+          onClick={() => setBackdrop(backdrop.key)}
+          className="ghost-button h-8 w-full justify-start px-2 text-ink-2 aria-pressed:text-ink"
+        >
+          {backdrop.label}
+          {state.backdrop === backdrop.key && <Check className="ml-auto size-3.5 text-accent" />}
+        </button>
+      ))}
     </div>
   );
 }
 
 export function LeftRail() {
-  const { state, setActiveView, setBackdrop } = useWorkspace();
-  const [themeOpen, setThemeOpen] = useState(false);
+  const { state, setActiveView } = useWorkspace();
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  useDismissable(themeOpen, () => setThemeOpen(false), panelRef, triggerRef);
+  useDismissable(appearanceOpen, () => setAppearanceOpen(false), panelRef, triggerRef);
 
   const openAttention = state.attention.filter((item) => !item.resolved_at).length;
-  const backdropIndex = BACKDROP_OPTIONS.findIndex((option) => option.key === state.backdrop);
-  const nextBackdrop = BACKDROP_OPTIONS[(backdropIndex + 1) % BACKDROP_OPTIONS.length];
 
   return (
-    <nav className="glass-panel relative z-40 flex h-full w-14 shrink-0 flex-col items-center rounded-r-[1.4rem] py-3" aria-label="Primary navigation">
-      <div className="mb-3 grid size-10 place-items-center rounded-2xl bg-gradient-to-br from-sky-300 to-blue-500 text-xl shadow-lg shadow-sky-300/40" aria-hidden>
-        💧
-      </div>
-      <div className="flex flex-1 flex-col items-center gap-2">
-        {navItems.map((item) => {
+    // Phones use the bottom tab bar instead, so the rail only exists from `md` up.
+    <nav className="relative z-40 hidden h-full w-14 shrink-0 flex-col items-center border-r border-line bg-shell py-3 md:flex" aria-label="Primary navigation">
+      <BrandMark className="mb-3 size-9" />
+      <div className="flex flex-1 flex-col items-center gap-1">
+        {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
-          const active = state.activeView === item.key || (item.key === 'home' && state.activeView === 'attention');
-          const badge = item.key === 'home' ? openAttention : 0;
+          const active = isNavActive(item, state.activeView);
+          const badge = item.key === 'attention' ? openAttention : 0;
           return (
             <button
               key={item.key}
               type="button"
               title={item.label}
-              aria-label={badge ? `${item.label} (${badge} need you)` : item.label}
+              aria-label={badge ? `${item.label} (${badge} waiting)` : item.label}
               aria-current={active ? 'page' : undefined}
               onClick={() => setActiveView(item.key)}
-              className={cx(
-                'icon-button relative size-10 rounded-2xl transition-all',
-                active && 'border-sky-300 bg-sky-100 text-sky-700 shadow-md shadow-sky-200/50',
-              )}
+              className={cx('ghost-button relative size-10 rounded-[10px]', active && 'bg-accent-soft text-accent hover:bg-accent-soft! hover:text-accent!')}
             >
-              <Icon className="size-5" strokeWidth={2.3} />
+              {active && <span className="absolute top-2.5 bottom-2.5 -left-2 w-[3px] rounded-r-full bg-accent-bright" aria-hidden />}
+              <Icon className="size-[19px]" strokeWidth={active ? 2.2 : 1.8} />
               {badge > 0 && (
-                <span className="absolute -top-1 -right-1 grid min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[9px] font-black text-white" aria-hidden>
+                <span className="absolute top-1 right-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-[#f43f5e] px-1 text-[10px] leading-none font-semibold text-white tabular-nums ring-2 ring-shell" aria-hidden>
                   {badge}
                 </span>
               )}
@@ -114,30 +118,22 @@ export function LeftRail() {
           );
         })}
       </div>
-      <div className="relative flex flex-col items-center gap-2">
+      <div className="relative flex flex-col items-center gap-1">
+        <ThemeToggle className="size-10 rounded-[10px]" />
         <button
           ref={triggerRef}
           type="button"
-          title="Theme & animated water backdrop"
+          title="Appearance"
           aria-label="Theme and backdrop switcher"
           aria-haspopup="dialog"
-          aria-expanded={themeOpen}
+          aria-expanded={appearanceOpen}
           aria-controls="theme-popover"
-          onClick={() => setThemeOpen((open) => !open)}
-          className={cx('icon-button size-10 rounded-2xl', themeOpen && 'bg-sky-100 text-sky-700')}
+          onClick={() => setAppearanceOpen((open) => !open)}
+          className={cx('ghost-button size-10 rounded-[10px]', appearanceOpen && 'bg-hover text-ink')}
         >
-          <Palette className="size-5" />
+          <Palette className="size-[18px]" />
         </button>
-        <button
-          type="button"
-          className="icon-button size-10 rounded-2xl"
-          title={`Next water backdrop: ${nextBackdrop.label}`}
-          aria-label={`Switch water backdrop to ${nextBackdrop.label}`}
-          onClick={() => setBackdrop(nextBackdrop.key)}
-        >
-          <Waves className="size-5" />
-        </button>
-        {themeOpen && <ThemePopover id="theme-popover" panelRef={panelRef} />}
+        {appearanceOpen && <AppearancePopover id="theme-popover" panelRef={panelRef} />}
       </div>
     </nav>
   );

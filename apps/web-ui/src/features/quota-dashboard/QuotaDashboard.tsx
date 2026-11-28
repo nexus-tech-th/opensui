@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { BatteryCharging, Clock3, Coins, Cpu, Gauge, HeartHandshake, TimerReset, Zap } from 'lucide-react';
+import { BatteryCharging, Clock3, Coins, Cpu, HeartHandshake, TimerReset } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { PanelError } from '../../components/ui/PanelError';
-import { formatCompactNumber, formatPct, formatUsd, hexToRgba } from '../../lib/utils';
+import { Page, PageHeader, Stat } from '../../components/ui/primitives';
+import { cx, formatCompactNumber, formatPct, formatUsd } from '../../lib/utils';
 import { providerColor } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type { QuotaProviderLimitDto, RouterDecisionDto } from '../../types/protocol';
@@ -16,12 +17,6 @@ function countdownReset(iso: string | null | undefined, now: number): string {
   const s = totalSeconds % 60;
   if (h > 0) return `resets in ${h}h ${m}m`;
   return `resets in ${m}m ${s}s`;
-}
-
-function mixColor(used: number): string {
-  if (used >= 85) return '#e11d48';
-  if (used >= 70) return '#d97706';
-  return '#0891b2';
 }
 
 function burnProjection(quota: QuotaProviderLimitDto): string {
@@ -43,33 +38,38 @@ function QuotaBar({ quota, now }: { quota: QuotaProviderLimitDto; now: number })
   const used = Math.max(0, Math.min(100, quota.used_pct));
   const autonomousUsed = Math.min(used, autonomousCap);
   const reserveUsed = Math.max(0, used - autonomousCap);
+  const level = used >= autonomousCap ? 'bad' : used >= autonomousCap - 10 ? 'warn' : 'good';
 
   return (
-    <div className="soft-card rounded-[1.7rem] p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="grid size-11 place-items-center rounded-2xl text-white shadow-md" style={{ background: color }}>
-            <Gauge className="size-5" />
+    <div className="card p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="size-2.5 shrink-0 rounded-[3px]" style={{ background: color }} aria-hidden />
+            <h2 className="truncate text-sm font-semibold text-ink">{quota.label}</h2>
+            <span className="chip capitalize" data-tone={measured ? level : undefined}>
+              {quota.status.replaceAll('_', ' ')}
+            </span>
           </div>
-          <div>
-            <div className="text-base font-black text-slate-900">{quota.label}</div>
-            <div className="text-xs font-bold break-all text-slate-500">{quota.active_model}{quota.account_email ? ` · ${quota.account_email}` : ''}</div>
+          <div className="mt-1 font-mono text-[11px] break-words text-ink-3">
+            {quota.active_model}
+            {quota.account_email ? ` · ${quota.account_email}` : ''}
           </div>
         </div>
-        <div className="text-right">
+        <div className="shrink-0 text-right">
           {measured ? (
             <>
-              <div className="text-xl font-black" style={{ color: mixColor(used) }}>{formatPct(used)} used</div>
-              <div className="text-xs font-bold text-slate-500">{formatPct(quota.remaining_pct)} remaining</div>
+              <div className={cx('font-mono text-lg leading-tight font-semibold tabular-nums', level === 'bad' ? 'text-bad' : level === 'warn' ? 'text-warn' : 'text-ink')}>{formatPct(used)} used</div>
+              <div className="font-mono text-[11px] text-ink-3 tabular-nums">{formatPct(quota.remaining_pct)} remaining</div>
             </>
           ) : (
-            <div className="text-sm font-black text-slate-500">not measured yet</div>
+            <div className="text-[13px] font-medium text-ink-3">not measured yet</div>
           )}
         </div>
       </div>
-      <div className="mt-4">
+      <div className="mt-3.5">
         <div
-          className="relative h-5 overflow-hidden rounded-full bg-white/70 shadow-inner"
+          className="relative h-3 overflow-hidden rounded-full bg-sunken ring-1 ring-line ring-inset"
           role="progressbar"
           aria-label={`${quota.label} quota used`}
           aria-valuemin={0}
@@ -77,24 +77,30 @@ function QuotaBar({ quota, now }: { quota: QuotaProviderLimitDto; now: number })
           aria-valuenow={measured ? Math.round(used) : undefined}
           aria-valuetext={measured ? `${formatPct(used)} used` : 'not measured yet'}
         >
-          <div className="absolute inset-y-0 left-0 rounded-l-full" style={{ width: `${autonomousUsed}%`, background: `linear-gradient(90deg, ${color}, ${hexToRgba(color, 0.72)})` }} />
-          {reserveUsed > 0 && <div className="absolute inset-y-0 bg-rose-400/80" style={{ left: `${autonomousCap}%`, width: `${Math.min(reservePct, reserveUsed)}%` }} />}
-          <div className="absolute inset-y-0 right-0 border-l-2 border-dashed border-white/90 bg-[repeating-linear-gradient(135deg,rgba(56,189,248,0.12)_0_7px,rgba(255,255,255,0.42)_7px_14px)]" style={{ width: `${reservePct}%` }} />
-          <div className="absolute inset-y-0 w-0.5 bg-sky-700/50" style={{ left: `${autonomousCap}%` }} />
+          <div className="reserve-stripes absolute inset-y-0 right-0" style={{ width: `${reservePct}%` }} />
+          <div className="absolute inset-y-0 left-0 rounded-full" style={{ width: `${autonomousUsed}%`, background: color }} />
+          {reserveUsed > 0 && <div className="absolute inset-y-0 bg-[var(--bad-dot)]" style={{ left: `${autonomousCap}%`, width: `${Math.min(reservePct, reserveUsed)}%` }} />}
+          <div className="absolute inset-y-0 w-0.5 bg-accent-bright" style={{ left: `${autonomousCap}%` }} />
         </div>
-        <div className="mt-1 flex justify-between text-[10px] font-black text-slate-400 uppercase">
+        <div className="mt-1.5 flex justify-between gap-2 text-[10.5px] font-medium tracking-[0.05em] text-ink-3 uppercase">
           <span>autonomous budget {formatPct(autonomousCap)}</span>
-          <span className="text-sky-600">striped {formatPct(reservePct)} human reserve</span>
+          <span className="text-right text-accent">striped {formatPct(reservePct)} human reserve</span>
         </div>
       </div>
-      <div className="mt-4 grid gap-2 text-xs font-bold text-slate-600 sm:grid-cols-3">
-        <div className="flex items-center gap-2 rounded-2xl bg-white/55 p-2"><Clock3 className="size-4 shrink-0 text-sky-500" />{countdownReset(quota.reset_at, now)}</div>
-        <div className="flex items-center gap-2 rounded-2xl bg-white/55 p-2"><TimerReset className="size-4 shrink-0 text-violet-500" />{measured ? burnProjection(quota) : 'No projection yet'}</div>
-        <div className="flex items-center gap-2 rounded-2xl bg-white/55 p-2"><BatteryCharging className="size-4 shrink-0 text-emerald-500" />{formatPct(quota.burn_rate_pct_per_hour)}/h burn</div>
-      </div>
-      <div className="mt-2 text-[11px] font-black uppercase" style={{ color: used >= autonomousCap ? '#e11d48' : used >= autonomousCap - 10 ? '#d97706' : '#059669' }}>
-        status: {quota.status.replaceAll('_', ' ')}
-      </div>
+      <dl className="mt-3 grid gap-x-4 gap-y-1.5 border-t border-line pt-3 text-xs text-ink-2 sm:grid-cols-[auto_1fr_auto]">
+        <div className="flex items-center gap-1.5 tabular-nums">
+          <Clock3 className="size-3.5 shrink-0 text-ink-3" />
+          {countdownReset(quota.reset_at, now)}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <TimerReset className="size-3.5 shrink-0 text-ink-3" />
+          {measured ? burnProjection(quota) : 'No projection yet'}
+        </div>
+        <div className="flex items-center gap-1.5 font-mono text-[11.5px] tabular-nums">
+          <BatteryCharging className="size-3.5 shrink-0 text-ink-3" />
+          {formatPct(quota.burn_rate_pct_per_hour)}/h burn
+        </div>
+      </dl>
     </div>
   );
 }
@@ -117,53 +123,53 @@ function SmartRouterSimulator() {
   };
 
   return (
-    <section className="glass-panel rounded-[1.8rem] p-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <section className="card p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2 text-lg font-black text-slate-900"><Cpu className="size-5 text-violet-500" /> Smart Router Simulator</div>
-          <div className="text-xs font-semibold text-slate-500">See which provider the router would pick. Nothing is sent to a model.</div>
+          <h2 className="section-title flex items-center gap-2"><Cpu className="size-4 text-iris" /> Smart Router Simulator</h2>
+          <div className="hint mt-0.5">See which provider the router would pick. Nothing is sent to a model.</div>
         </div>
-        <span className="rounded-full bg-violet-50 px-3 py-1 text-xs font-black text-violet-700">{state.connectionMode === 'live' ? 'live route preview' : 'demo route preview'}</span>
+        <span className="chip" data-tone="iris">{state.connectionMode === 'live' ? 'live route preview' : 'demo route preview'}</span>
       </div>
-      <div className="mt-4 grid gap-3 lg:grid-cols-[1fr_1fr]">
-        <div className="rounded-3xl border border-violet-100 bg-white/55 p-4">
+      <div className="mt-3 grid gap-3 lg:grid-cols-2">
+        <div>
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="text-xs font-black text-slate-600">Task kind
-              <select value={taskKind} onChange={(event) => setTaskKind(event.target.value)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/70 px-3 py-2 outline-none focus:border-violet-300">
+            <label className="field-label">Task kind
+              <select value={taskKind} onChange={(event) => setTaskKind(event.target.value)} className="field">
                 {['implementation', 'review', 'research', 'verification', 'architecture', 'routine'].map((item) => <option key={item} value={item}>{item}</option>)}
               </select>
             </label>
-            <label className="text-xs font-black text-slate-600">Prompt tokens
-              <input type="number" min={0} step={1000} value={promptTokens} onChange={(event) => setPromptTokens(Number(event.target.value) || 0)} className="mt-1 w-full rounded-2xl border border-white/60 bg-white/70 px-3 py-2 outline-none focus:border-violet-300" />
+            <label className="field-label">Prompt tokens
+              <input type="number" min={0} step={1000} value={promptTokens} onChange={(event) => setPromptTokens(Number(event.target.value) || 0)} className="field font-mono tabular-nums" />
             </label>
           </div>
-          <label className="mt-3 flex items-center gap-2 rounded-2xl bg-white/55 px-3 py-2 text-xs font-black text-slate-600">
-            <input type="checkbox" checked={requireReasoning} onChange={(event) => setRequireReasoning(event.target.checked)} className="size-4 accent-violet-500" />
+          <label className="mt-3 flex items-center gap-2 text-[13px] text-ink-2">
+            <input type="checkbox" checked={requireReasoning} onChange={(event) => setRequireReasoning(event.target.checked)} className="size-4 accent-violet-600" />
             require deep reasoning
           </label>
-          <button type="button" disabled={busy} onClick={() => void runPreview()} className="cute-button mt-4 rounded-full px-4 py-2 text-xs font-black">
+          <button type="button" disabled={busy} onClick={() => void runPreview()} className="cute-button mt-3 max-md:min-h-10">
             {busy ? 'Routing…' : 'Preview smart route'}
           </button>
         </div>
-        <div className="rounded-3xl border border-sky-100 bg-sky-50/55 p-4">
+        <div className="inset p-3.5">
           {decision ? (
             <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded-full bg-white px-3 py-1 text-sm font-black text-sky-700 shadow-sm">{decision.provider_id}</span>
-                <span className="rounded-full bg-violet-100 px-3 py-1 text-sm font-black text-violet-700">{decision.model_id}</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="chip bg-surface! font-mono text-ink!">{decision.provider_id}</span>
+                <span className="chip font-mono" data-tone="iris">{decision.model_id}</span>
               </div>
-              <p className="mt-3 text-sm leading-relaxed font-semibold text-slate-600">{decision.reason}</p>
-              <div className="mt-3 flex flex-wrap gap-1.5">
+              <p className="mt-2.5 text-[13px] leading-relaxed text-ink-2">{decision.reason}</p>
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
                 {(decision.fallback_chain ?? []).map((provider, index) => (
-                  <span key={provider} className="rounded-full bg-white/70 px-2 py-1 text-[10px] font-black text-slate-500">fallback {index + 1}: {provider}</span>
+                  <span key={provider} className="chip font-mono text-[10.5px]!">fallback {index + 1}: {provider}</span>
                 ))}
               </div>
-              <div className="mt-4 rounded-2xl border border-dashed border-sky-300 bg-white/70 px-3 py-2 text-xs font-black text-sky-700">
+              <div className="mt-3 border-t border-line pt-2.5 text-xs font-medium text-accent">
                 {formatPct(decision.reserved_human_headroom_pct)} human headroom kept in reserve.
               </div>
             </div>
           ) : (
-            <div className="grid h-full min-h-44 place-items-center text-sm font-bold text-slate-500">Route preview will appear here.</div>
+            <div className="hint grid h-full min-h-32 place-items-center">Route preview will appear here.</div>
           )}
         </div>
       </div>
@@ -186,83 +192,77 @@ export function QuotaDashboard() {
   const costs = state.quotaCosts;
 
   return (
-    <div className="chat-scroll min-h-0 flex-1 overflow-y-auto p-3 md:p-5">
-      <div className="mx-auto max-w-5xl space-y-4">
-        <header className="glass-panel rounded-[1.8rem] p-5">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h1 className="flex items-center gap-2 text-2xl font-black text-slate-900"><Gauge className="size-6 text-sky-500" /> Quota & Cost Studio</h1>
-              <p className="mt-1 max-w-2xl text-sm font-semibold text-slate-500">Subscription limits, reset times, and spend — with a slice kept back for your own chats.</p>
-            </div>
-            <div className="rounded-3xl bg-sky-50 px-4 py-3 text-center">
-              <div className="text-3xl font-black text-sky-600">{formatPct(averageUse)}</div>
-              <div className="text-[10px] font-black text-sky-500 uppercase">average use</div>
-            </div>
-          </div>
-          <div className="mt-4 flex flex-wrap gap-2 text-[11px] font-black">
-            {reservePct !== null && <span className="rounded-full bg-sky-50 px-3 py-1 text-sky-700">{formatPct(reservePct)} human reserve (striped)</span>}
-            <span className="rounded-full bg-violet-50 px-3 py-1 text-violet-700">
-              {state.connectionMode === 'demo' ? 'demo telemetry' : `${providers.length} account limit${providers.length === 1 ? '' : 's'} reported`}
-            </span>
-          </div>
-        </header>
+    <Page>
+      <PageHeader
+        title="Quota & Cost"
+        subtitle="Subscription limits, reset times, and spend — with a slice kept back for your own chats."
+        actions={
+          <>
+            <Stat value={formatPct(averageUse)} label="average use" />
+            {reservePct !== null && <Stat value={formatPct(reservePct)} label="human reserve" tone="accent" />}
+          </>
+        }
+      >
+        <div className="hint mt-2">
+          {state.connectionMode === 'demo' ? 'Demo telemetry.' : `${providers.length} account limit${providers.length === 1 ? '' : 's'} reported.`}
+          {reservePct !== null && ` The striped end of each bar is the ${formatPct(reservePct)} reserve for your own turns.`}
+        </div>
+      </PageHeader>
 
-        <PanelError panel="quotaLimits" />
-        <div className="grid gap-4 lg:grid-cols-2">
+      <PanelError panel="quotaLimits" />
+      {providers.length > 0 && (
+        <div className="grid gap-3 xl:grid-cols-2">
           {providers.map((quota) => <QuotaBar key={quota.account_id ?? quota.provider_id} quota={quota} now={now} />)}
         </div>
-        {providers.length === 0 && !state.panelErrors.quotaLimits && (
-          <EmptyState title="No quota telemetry yet" mascot="curious" mood="ROUTINE_CHECKING">
-            Limits appear once the daemon has a provider account to measure.
-          </EmptyState>
-        )}
+      )}
+      {providers.length === 0 && !state.panelErrors.quotaLimits && (
+        <EmptyState title="No quota telemetry yet" mascot="curious" mood="ROUTINE_CHECKING">
+          Limits appear once the daemon has a provider account to measure.
+        </EmptyState>
+      )}
 
-        <SmartRouterSimulator />
+      <SmartRouterSimulator />
 
-        <section className="glass-panel rounded-[1.8rem] p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="flex items-center gap-2 text-lg font-black text-slate-900"><Coins className="size-5 text-amber-500" /> Cost Summary</h2>
-              <div className="text-xs font-semibold text-slate-500">Today, this month, token mix, and cost per provider.</div>
-            </div>
-            <div className="flex gap-2">
-              <div className="rounded-2xl bg-amber-50 px-4 py-2 text-center"><div className="text-xl font-black text-amber-600">{formatUsd(costs?.total_usd_today)}</div><div className="text-[10px] font-black text-amber-500 uppercase">today</div></div>
-              <div className="rounded-2xl bg-emerald-50 px-4 py-2 text-center"><div className="text-xl font-black text-emerald-600">{formatUsd(costs?.total_usd_month)}</div><div className="text-[10px] font-black text-emerald-500 uppercase">month</div></div>
-            </div>
+      <section>
+        <div className="mb-2.5 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="section-title flex items-center gap-2"><Coins className="size-4 text-warn" /> Cost Summary</h2>
+            <div className="hint mt-0.5">Today, this month, token mix, and cost per provider.</div>
           </div>
-          <PanelError panel="quotaCosts" className="mt-3" />
-          <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-            {(costs?.by_provider ?? []).map((card) => {
-              const color = providerColor(card.provider_id);
-              return (
-                <div key={card.provider_id} className="rounded-3xl border bg-white/55 p-4" style={{ borderColor: hexToRgba(color, 0.28) }}>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-sm font-black text-slate-800">{card.provider_id}</div>
-                    <Zap className="size-4" style={{ color }} />
-                  </div>
-                  <div className="mt-3 text-3xl font-black" style={{ color }}>{formatUsd(card.cost_usd)}</div>
-                  <div className="mt-2 grid gap-1 text-[11px] font-bold text-slate-500">
-                    <span>in {formatCompactNumber(card.input_tokens)} · out {formatCompactNumber(card.output_tokens)}</span>
-                    <span>cached {formatCompactNumber(card.cached_tokens)} tokens</span>
-                  </div>
+          <div className="flex gap-2">
+            <Stat value={formatUsd(costs?.total_usd_today)} label="today" />
+            <Stat value={formatUsd(costs?.total_usd_month)} label="month" />
+          </div>
+        </div>
+        <PanelError panel="quotaCosts" className="mb-3" />
+        {costs && costs.by_provider.length > 0 && (
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {costs.by_provider.map((card) => (
+              <div key={card.provider_id} className="card p-3.5">
+                <div className="flex items-center gap-2">
+                  <span className="size-2.5 rounded-[3px]" style={{ background: providerColor(card.provider_id) }} aria-hidden />
+                  <div className="truncate text-[13px] font-semibold text-ink">{card.provider_id}</div>
                 </div>
-              );
-            })}
-          </div>
-          {costs && costs.by_provider.length === 0 && <div className="mt-4 rounded-3xl bg-white/45 p-5 text-center text-sm font-bold text-slate-500">No spend recorded this month.</div>}
-        </section>
-
-        {reservePct !== null && (
-          <section className="soft-card rounded-[1.8rem] p-4">
-            <div className="flex items-start gap-3">
-              <HeartHandshake className="mt-1 size-5 shrink-0 text-sky-500" />
-              <div className="text-sm font-semibold text-slate-600">
-                <b className="text-slate-800">Interactive reserve policy:</b> autonomous work is meant to stop at {formatPct(100 - reservePct)}, keeping the striped final {formatPct(reservePct)} for your own turns.
+                <div className="mt-2 font-mono text-[22px] leading-tight font-semibold text-ink tabular-nums">{formatUsd(card.cost_usd)}</div>
+                <div className="mt-1.5 font-mono text-[11px] leading-5 text-ink-3 tabular-nums">
+                  <div>in {formatCompactNumber(card.input_tokens)} · out {formatCompactNumber(card.output_tokens)}</div>
+                  <div>cached {formatCompactNumber(card.cached_tokens)} tokens</div>
+                </div>
               </div>
-            </div>
-          </section>
+            ))}
+          </div>
         )}
-      </div>
-    </div>
+        {costs && costs.by_provider.length === 0 && <div className="card hint p-5 text-center">No spend recorded this month.</div>}
+      </section>
+
+      {reservePct !== null && (
+        <p className="hint flex items-start gap-1.5">
+          <HeartHandshake className="mt-0.5 size-3.5 shrink-0" />
+          <span>
+            <b className="font-semibold text-ink-2">Interactive reserve policy:</b> autonomous work is meant to stop at {formatPct(100 - reservePct)}, keeping the striped final {formatPct(reservePct)} for your own turns.
+          </span>
+        </p>
+      )}
+    </Page>
   );
 }

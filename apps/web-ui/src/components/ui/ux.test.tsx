@@ -147,9 +147,13 @@ describe('layout regressions that only a real browser can see', () => {
     expect(css).not.toMatch(/^button,[\s\S]{0,60}font: inherit/m);
   });
 
-  it('cancels the phone drawer offset on desktop (it shifted the sidebar over the chat)', () => {
+  it('hides the rail on phones, so the drawer needs no offset that could shift the desktop sidebar', () => {
+    // The old `left-14` drawer offset once leaked onto desktop and slid the sidebar over the chat.
     const sidebar = source('Sidebar.tsx');
-    expect(sidebar).toContain('left-14');
-    expect(sidebar).toContain('md:left-0');
+    expect(sidebar).toContain('fixed inset-y-0 left-0');
+    expect(sidebar).toContain('md:relative');
+    expect(sidebar).not.toMatch(/\bleft-14\b/);
+    expect(source('LeftRail.tsx')).toMatch(/\bhidden\b[^"']*\bmd:flex\b/);
+    expect(source('MobileNav.tsx')).toMatch(/\bmd:hidden\b/);
   });
 });

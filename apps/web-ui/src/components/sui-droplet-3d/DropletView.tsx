@@ -20,12 +20,14 @@ export interface DropletViewProps {
   size?: 'sm' | 'md' | 'hero';
   celebrating?: boolean;
   orbitColors?: string[];
+  /** Hides the 3D needs-you droplet where the surrounding UI already shows a badge. */
+  hideAlert?: boolean;
 }
 
-function FlatDroplet({ config, status, className, style, label }: DropletViewProps) {
+function FlatDroplet({ config, status, className, style, label, celebrating }: DropletViewProps) {
   return (
     <div className={cx('sui-droplet-view', className)} style={style} role="img" aria-label={label ?? 'Sui Droplet'}>
-      <CssDroplet config={config} status={status} />
+      <CssDroplet config={config} status={status} celebrating={celebrating} />
     </div>
   );
 }

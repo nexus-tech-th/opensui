@@ -42,78 +42,66 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
   const reject = binding.kind === 'attention' ? changesOption(binding.item) : null;
 
   return (
-    <div className="mt-3 overflow-hidden rounded-3xl border border-emerald-200/80 bg-gradient-to-br from-emerald-50/95 to-cyan-50/90 shadow-lg shadow-emerald-100/60">
-      <div className="p-4">
-        <div className="flex items-start gap-3">
-          <div className="grid size-11 shrink-0 place-items-center rounded-2xl bg-emerald-400/90 text-white shadow-md shadow-emerald-200">
-            <FileDiff className="size-5" />
+    <div className="mt-3 overflow-hidden rounded-xl border border-line bg-surface">
+      <div className="flex items-start gap-3 p-3">
+        <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-good-soft text-good">
+          <FileDiff className="size-[18px]" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[13.5px] leading-snug font-semibold text-ink">{typeof metadata.title === 'string' ? metadata.title : 'Needs Review'}</div>
+          {subtitle && <div className="mt-0.5 text-xs text-ink-2 tabular-nums">{subtitle}</div>}
+          <div className="mt-1 flex items-start gap-1 text-[11.5px] text-accent">
+            <Link2 className="mt-0.5 size-3 shrink-0" aria-hidden />
+            <span className="min-w-0 break-words">
+              {binding.kind === 'attention' && `Linked request: ${binding.item.title}`}
+              {binding.kind === 'pr' && `Linked: ${binding.pr.repo} #${binding.pr.number} · ${binding.pr.title}`}
+              {binding.kind === 'settled' && binding.label}
+              {binding.kind === 'unbound' && 'Not linked to a specific approval — decide from Needs You.'}
+            </span>
           </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-black text-slate-900">{typeof metadata.title === 'string' ? metadata.title : 'Needs Review'}</div>
-            {subtitle && <div className="mt-1 text-xs font-bold text-slate-600">{subtitle}</div>}
-            <div className="mt-1 flex items-center gap-1 text-[11px] font-black text-sky-700">
-              <Link2 className="size-3 shrink-0" aria-hidden />
-              <span className="min-w-0 break-words">
-                {binding.kind === 'attention' && `Linked request: ${binding.item.title}`}
-                {binding.kind === 'pr' && `Linked: ${binding.pr.repo} #${binding.pr.number} · ${binding.pr.title}`}
-                {binding.kind === 'settled' && binding.label}
-                {binding.kind === 'unbound' && 'Not linked to a specific approval — decide from Needs You.'}
-              </span>
+        </div>
+      </div>
+
+      {expanded && (
+        <div className="mx-3 mb-3 border-t border-line pt-3 text-[13px] text-ink-2">
+          {loadingGuide && <div>Fetching the review guide…</div>}
+          {guide && <PrGuide guide={guide} prRisk={binding.kind === 'pr' ? binding.pr.risk_level : undefined} />}
+          {evidence.length > 0 ? (
+            <div className={guide ? 'mt-3' : undefined}>
+              <div className="font-semibold text-ink">Evidence attached to this message</div>
+              <ul className="mt-1 list-disc pl-5">
+                {evidence.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
             </div>
-          </div>
+          ) : (
+            !guide && !loadingGuide && <div>No verification evidence is attached to this card. Check the diff before deciding.</div>
+          )}
         </div>
+      )}
 
-        {expanded && (
-          <div className="mt-4 rounded-2xl bg-white/65 p-3 text-xs font-semibold text-slate-600">
-            {loadingGuide && <div>Fetching the review guide…</div>}
-            {guide && <PrGuide guide={guide} />}
-            {evidence.length > 0 ? (
-              <div className={guide ? 'mt-3' : undefined}>
-                <div className="font-black text-slate-800">Evidence attached to this message</div>
-                <ul className="mt-1 list-disc pl-5">
-                  {evidence.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
-              </div>
-            ) : (
-              !guide && !loadingGuide && <div>No verification evidence is attached to this card. Check the diff before deciding.</div>
-            )}
-          </div>
-        )}
-
-        <div className="mt-3 flex flex-wrap gap-2">
-          <button type="button" onClick={() => void toggle()} aria-expanded={expanded} className="icon-button h-9 rounded-full px-3 text-xs font-black">
-            {expanded ? <ChevronUp className="mr-1 size-4" /> : <Play className="mr-1 size-4" />}
-            ดู 60s Review Guide
+      <div className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken/60 px-3 py-2.5">
+        <button type="button" onClick={() => void toggle()} aria-expanded={expanded} className="outline-button max-md:min-h-10">
+          {expanded ? <ChevronUp className="size-4" /> : <Play className="size-3.5" />}
+          ดู 60s Review Guide
+        </button>
+        {binding.kind === 'pr' && <PrDecision pr={binding.pr} />}
+        {binding.kind === 'attention' && approve && (
+          <button type="button" disabled={attentionBusy} onClick={() => void resolveAttention(binding.item, approve)} className="cute-button max-md:min-h-10">
+            {attentionBusy ? 'Sending…' : approve}
           </button>
-          {binding.kind === 'pr' && <PrDecision pr={binding.pr} />}
-          {binding.kind === 'attention' && approve && (
-            <button
-              type="button"
-              disabled={attentionBusy}
-              onClick={() => void resolveAttention(binding.item, approve)}
-              className="cute-button flex h-9 items-center rounded-full px-3 text-xs font-black"
-            >
-              {attentionBusy ? 'Sending…' : approve}
-            </button>
-          )}
-          {binding.kind === 'attention' && reject && (
-            <button
-              type="button"
-              disabled={attentionBusy}
-              onClick={() => void resolveAttention(binding.item, reject)}
-              className="flex h-9 items-center rounded-full border border-rose-200 bg-rose-50 px-3 text-xs font-black text-rose-600 hover:bg-rose-100"
-            >
-              {reject}
-            </button>
-          )}
-          {(binding.kind === 'unbound' || (binding.kind === 'attention' && !approve && !reject)) && (
-            <button type="button" onClick={() => setActiveView('attention')} className="icon-button h-9 rounded-full px-3 text-xs font-black">
-              <Bell className="mr-1 size-4" /> Open Needs You
-            </button>
-          )}
-        </div>
+        )}
+        {binding.kind === 'attention' && reject && (
+          <button type="button" disabled={attentionBusy} onClick={() => void resolveAttention(binding.item, reject)} className="outline-button max-md:min-h-10" data-tone="bad">
+            {reject}
+          </button>
+        )}
+        {(binding.kind === 'unbound' || (binding.kind === 'attention' && !approve && !reject)) && (
+          <button type="button" onClick={() => setActiveView('attention')} className="outline-button max-md:min-h-10">
+            <Bell className="size-4" /> Open Needs You
+          </button>
+        )}
       </div>
     </div>
   );

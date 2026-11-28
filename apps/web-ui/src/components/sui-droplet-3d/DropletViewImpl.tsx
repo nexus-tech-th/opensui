@@ -15,12 +15,13 @@ export default function DropletViewImpl({
   className,
   style,
   spin = false,
-  scale = 0.82,
+  scale = 1.04,
   label,
   modal = false,
   size = 'sm',
   celebrating = false,
   orbitColors,
+  hideAlert = false,
 }: DropletViewProps) {
   const suspended = useContext(DropletSuspendContext);
   const reducedMotion = useReducedMotion();
@@ -81,8 +82,7 @@ export default function DropletViewImpl({
       aria-label={label ?? 'Living 3D Sui Droplet'}
       role="img"
     >
-      <div className="sui-droplet-glow" style={{ background: config.core_glow_color }} />
-      {!(painted && drawing) && <CssDroplet config={config} status={status} />}
+      {!(painted && drawing) && <CssDroplet config={config} status={status} celebrating={celebrating} />}
       <View className="absolute inset-0" frames={Infinity} visible={drawing}>
         <DropletScene
           config={config}
@@ -96,6 +96,7 @@ export default function DropletViewImpl({
           celebrating={celebrating}
           orbitColors={orbitColors}
           nudge={nudge}
+          hideAlert={hideAlert}
         />
       </View>
     </div>

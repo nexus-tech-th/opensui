@@ -1,13 +1,13 @@
 {
   "name": "OpenSUI 水",
   "short_name": "OpenSUI",
-  "description": "Warm 3D control plane for persistent autonomous software organizations.",
+  "description": "A calm, secure control plane for persistent autonomous software organizations.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#eaf9ff",
-  "theme_color": "#65cfff",
+  "background_color": "#f7f8fa",
+  "theme_color": "#f7f8fa",
   "icons": [
     {
       "src": "/icon.svg",
