@@ -92,5 +92,8 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
         return s.to_string();
     }
     let skip = count - max_chars;
-    format!("... [truncated]\n{}", s.chars().skip(skip).collect::<String>())
+    format!(
+        "... [truncated]\n{}",
+        s.chars().skip(skip).collect::<String>()
+    )
 }

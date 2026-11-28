@@ -1,6 +1,14 @@
 use opensui_acp::ProviderError;
+use opensui_connect::ConnectError;
 use opensui_db::DbError;
+use opensui_forge::ForgeError;
+use opensui_index::IndexError;
+use opensui_knowledge::KnowledgeError;
 use opensui_mcp::McpError;
+use opensui_missions::MissionError;
+use opensui_notify::NotifyError;
+use opensui_quota::QuotaError;
+use opensui_router::RouterError;
 use opensui_vault::VaultError;
 use opensui_worktree::{LockConflict, WorktreeError};
 use thiserror::Error;
@@ -19,6 +27,26 @@ pub enum EngineError {
     Vault(#[from] VaultError),
     #[error("mcp error: {0}")]
     Mcp(#[from] McpError),
+    #[error("mission error: {0}")]
+    Mission(#[from] MissionError),
+    #[error("quota error: {0}")]
+    Quota(#[from] QuotaError),
+    #[error("router error: {0}")]
+    Router(#[from] RouterError),
+    #[error("knowledge error: {0}")]
+    Knowledge(#[from] KnowledgeError),
+    #[error("index error: {0}")]
+    Index(#[from] IndexError),
+    #[error("forge error: {0}")]
+    Forge(#[from] ForgeError),
+    #[error("connect error: {0}")]
+    Connect(#[from] ConnectError),
+    #[error("notify error: {0}")]
+    Notify(#[from] NotifyError),
+    #[error("sqlite error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("permission ceiling exceeded: {0}")]
     PermissionDenied(String),
     #[error("concurrency limit reached: {0}")]
