@@ -6,6 +6,8 @@ members = [
     "crates/opensui-vault",
     "crates/opensui-worktree",
     "crates/opensui-acp",
+    "crates/opensui-quota",
+    "crates/opensui-router",
     "crates/opensui-mcp",
     "crates/opensui-engine",
     "crates/opensui-server",
@@ -27,6 +29,7 @@ base64 = "0.22"
 blake3 = "1"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10.4"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 hmac = "0.12"
@@ -52,6 +55,8 @@ opensui-db = { path = "crates/opensui-db" }
 opensui-vault = { path = "crates/opensui-vault" }
 opensui-worktree = { path = "crates/opensui-worktree" }
 opensui-acp = { path = "crates/opensui-acp" }
+opensui-quota = { path = "crates/opensui-quota" }
+opensui-router = { path = "crates/opensui-router" }
 opensui-mcp = { path = "crates/opensui-mcp" }
 opensui-engine = { path = "crates/opensui-engine" }
 opensui-server = { path = "crates/opensui-server" }
