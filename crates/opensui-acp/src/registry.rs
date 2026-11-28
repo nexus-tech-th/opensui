@@ -1,7 +1,11 @@
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock, RwLock};
 
+use async_trait::async_trait;
 use opensui_protocol::ModelTarget;
+
+use crate::acp_protocol::AcpProtocolClient;
+use crate::acp_registry::{host_target_key, AcpRegistryAgent, AcpRegistryManager};
 
 use crate::adapter::{
     ProviderAdapter, ProviderCapabilities, ProviderError, ProviderTurnRequest, ProviderTurnResponse,
@@ -10,10 +14,168 @@ use crate::providers::{
     ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter, LocalOpenAiAdapter, OpenCodeAcpAdapter,
 };
 
+fn intern_acp_provider_id(value: String) -> &'static str {
+    static IDS: OnceLock<RwLock<HashMap<String, &'static str>>> = OnceLock::new();
+    let ids = IDS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(existing) = ids.read().expect("ACP provider intern lock").get(&value) {
+        return existing;
+    }
+    let mut guard = ids.write().expect("ACP provider intern lock");
+    if let Some(existing) = guard.get(&value) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(value.clone().into_boxed_str());
+    guard.insert(value, leaked);
+    leaked
+}
+
+/// Dynamic catalog metadata exposed alongside the intentionally stable
+/// `ProviderCapabilities` API. Keeping this side-channel separate preserves
+/// backwards compatibility while letting OpenSUI display registry version,
+/// icon, description, installability, and distribution kind.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AcpRegistryProviderMetadata {
+    pub provider_id: String,
+    pub agent_id: String,
+    pub display_name: String,
+    pub version: String,
+    pub description: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    pub distribution_type: String,
+    pub installable: bool,
+    pub installed: bool,
+}
+
+/// Universal adapter that exposes any official ACP registry agent through the
+/// same OpenSUI provider interface. Registry IDs are canonicalized as
+/// `acp:<id>` so they cannot silently replace the hand-written local adapters.
+pub struct AcpRegistryAdapter {
+    provider_id: &'static str,
+    agent_id: String,
+    display_name: String,
+    version: String,
+    description: String,
+    icon: Option<String>,
+    distribution_available: bool,
+    manager: AcpRegistryManager,
+}
+
+impl AcpRegistryAdapter {
+    pub fn new(manager: AcpRegistryManager, agent: AcpRegistryAgent) -> Self {
+        let canonical = format!("acp:{}", agent.id);
+        let provider_id = intern_acp_provider_id(canonical);
+        let distribution_available = agent
+            .distribution
+            .binary
+            .as_ref()
+            .map(|binary| binary.contains_key(host_target_key()))
+            .unwrap_or(false)
+            || agent.distribution.npx.is_some()
+            || agent.distribution.uvx.is_some();
+        Self {
+            provider_id,
+            agent_id: agent.id,
+            display_name: agent.name,
+            version: agent.version,
+            description: agent.description,
+            icon: agent.icon,
+            distribution_available,
+            manager,
+        }
+    }
+
+    pub fn catalog_metadata(&self) -> AcpRegistryProviderMetadata {
+        AcpRegistryProviderMetadata {
+            provider_id: self.provider_id.to_string(),
+            agent_id: self.agent_id.clone(),
+            display_name: self.display_name.clone(),
+            version: self.version.clone(),
+            description: self.description.clone(),
+            icon: self.icon.clone(),
+            distribution_type: "resolved".to_string(),
+            installable: self.distribution_available,
+            installed: self.manager.installed_launch(&self.agent_id).is_ok(),
+        }
+    }
+
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    pub fn registry_version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn registry_description(&self) -> &str {
+        &self.description
+    }
+
+    pub fn registry_icon(&self) -> Option<&str> {
+        self.icon.as_deref()
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for AcpRegistryAdapter {
+    fn provider_id(&self) -> &'static str {
+        self.provider_id
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            provider_id: self.provider_id.to_string(),
+            display_name: self.display_name.clone(),
+            models: vec!["default".to_string()],
+            supports_resume: true,
+            supports_native_compact: false,
+            supports_mcp: true,
+            binary_available: self.distribution_available
+                || self.manager.installed_launch(&self.agent_id).is_ok(),
+        }
+    }
+
+    async fn execute_turn(
+        &self,
+        req: ProviderTurnRequest,
+    ) -> Result<ProviderTurnResponse, ProviderError> {
+        let launch = match self.manager.installed_launch(&self.agent_id) {
+            Ok(launch) => {
+                // `install_or_update_agent` is still consulted so a newly synced
+                // catalog version replaces an older installed launch on demand.
+                self.manager
+                    .install_or_update_agent(&self.agent_id)
+                    .await
+                    .unwrap_or(launch)
+            }
+            Err(_) => self
+                .manager
+                .install_or_update_agent(&self.agent_id)
+                .await
+                .map_err(|err| ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message: format!("failed to install/update ACP registry agent: {err}"),
+                })?,
+        };
+        let spec = launch.command_spec();
+        AcpProtocolClient::new()
+            .execute_turn(&spec, req)
+            .await
+            .map_err(|err| match err {
+                ProviderError::ExecutionFailed { message, .. } => ProviderError::ExecutionFailed {
+                    provider: self.provider_id.into(),
+                    message,
+                },
+                other => other,
+            })
+    }
+}
+
 /// Registry of live provider adapters with automatic resume-fallback and backup-chain failover.
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
     adapters: Arc<RwLock<HashMap<String, Arc<dyn ProviderAdapter>>>>,
+    acp_metadata: Arc<RwLock<BTreeMap<String, AcpRegistryProviderMetadata>>>,
 }
 
 impl ProviderRegistry {
@@ -32,6 +194,51 @@ impl ProviderRegistry {
         reg
     }
 
+    /// Register every currently cached official ACP registry agent as a
+    /// universal `acp:<id>` provider. Entries absent because the registry has
+    /// not synced yet are simply skipped; callers can invoke this again after
+    /// `AcpRegistryManager::sync_registry`.
+    pub fn register_acp_registry_agents(&self, manager: &AcpRegistryManager) {
+        let Ok(agents) = manager.list_agents() else {
+            return;
+        };
+        for agent in agents {
+            let distribution_type = if agent
+                .distribution
+                .binary
+                .as_ref()
+                .map(|binary| binary.contains_key(host_target_key()))
+                .unwrap_or(false)
+            {
+                "binary"
+            } else if agent.distribution.npx.is_some() {
+                "npx"
+            } else if agent.distribution.uvx.is_some() {
+                "uvx"
+            } else {
+                "unavailable"
+            };
+            let adapter = AcpRegistryAdapter::new(manager.clone(), agent);
+            let mut metadata = adapter.catalog_metadata();
+            metadata.distribution_type = distribution_type.to_string();
+            let provider_id = metadata.provider_id.clone();
+            self.acp_metadata
+                .write()
+                .expect("ACP metadata registry lock")
+                .insert(provider_id, metadata);
+            self.register(Arc::new(adapter));
+        }
+    }
+
+    /// Construct the normal local provider registry and dynamically layer all
+    /// cached official ACP registry agents on top without replacing existing
+    /// `claude-code`, `codex`, `opencode`, `gemini`, `local`, or `mock` entries.
+    pub fn with_acp_registry(manager: &AcpRegistryManager) -> Self {
+        let registry = Self::with_default_local_providers();
+        registry.register_acp_registry_agents(manager);
+        registry
+    }
+
     pub fn register(&self, adapter: Arc<dyn ProviderAdapter>) {
         let mut guard = self.adapters.write().expect("provider registry lock");
         guard.insert(adapter.provider_id().to_string(), adapter);
@@ -39,12 +246,27 @@ impl ProviderRegistry {
 
     pub fn get(&self, provider_id: &str) -> Result<Arc<dyn ProviderAdapter>, ProviderError> {
         let guard = self.adapters.read().expect("provider registry lock");
-        guard
-            .get(provider_id)
+        if let Some(adapter) = guard.get(provider_id) {
+            return Ok(Arc::clone(adapter));
+        }
+        if !provider_id.starts_with("acp:") {
+            if let Some(adapter) = guard.get(&format!("acp:{provider_id}")) {
+                return Ok(Arc::clone(adapter));
+            }
+        }
+        Err(ProviderError::UnknownProvider {
+            provider: provider_id.to_string(),
+        })
+    }
+
+    /// Metadata for dynamically registered official ACP catalog providers.
+    pub fn acp_registry_metadata(&self) -> Vec<AcpRegistryProviderMetadata> {
+        self.acp_metadata
+            .read()
+            .expect("ACP metadata registry lock")
+            .values()
             .cloned()
-            .ok_or_else(|| ProviderError::UnknownProvider {
-                provider: provider_id.to_string(),
-            })
+            .collect()
     }
 
     pub fn list_capabilities(&self) -> Vec<ProviderCapabilities> {
