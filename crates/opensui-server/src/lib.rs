@@ -68,6 +68,50 @@ pub fn build_router_with_web_dist(
             get(list_messages).post(send_message),
         )
         .route("/api/threads/{thread_id}/fork", post(fork_thread))
+        .route("/api/threads/search", get(search_threads))
+        .route("/api/threads/{thread_id}/organize", patch(organize_thread))
+        .route("/api/threads/{thread_id}/queue", get(list_queue))
+        .route(
+            "/api/threads/{thread_id}/queue/{msg_id}",
+            patch(edit_queue_message).delete(cancel_queue_message),
+        )
+        .route(
+            "/api/threads/{thread_id}/queue/reorder",
+            post(reorder_queue_message),
+        )
+        .route(
+            "/api/threads/{thread_id}/queue/{msg_id}/promote",
+            post(promote_queue_message),
+        )
+        .route(
+            "/api/secrets/requests",
+            get(list_secret_requests).post(create_secret_request),
+        )
+        .route(
+            "/api/secrets/requests/{request_id}/fulfill",
+            post(fulfill_secret_request),
+        )
+        .route(
+            "/api/secrets/requests/{request_id}/cancel",
+            post(cancel_secret_request),
+        )
+        .route("/api/channels", get(list_channels).post(create_channel))
+        .route(
+            "/api/channels/{channel_id}/messages",
+            get(list_channel_messages).post(post_channel_message),
+        )
+        .route(
+            "/api/agents/{agent_id}/mailbox",
+            get(list_agent_mailbox).post(post_agent_mailbox),
+        )
+        .route(
+            "/api/memory",
+            get(list_memory_notes).post(create_memory_note),
+        )
+        .route(
+            "/api/memory/{memory_id}",
+            patch(patch_memory_note).delete(delete_memory_note),
+        )
         .route("/api/threads/{thread_id}/compact", post(compact_thread))
         .route("/api/threads/{thread_id}/delegate", post(delegate_task))
         .route(
@@ -490,24 +534,10 @@ async fn fork_thread(
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let title = body.get("title").and_then(Value::as_str);
-    let value = state
-        .engine
-        .transfer_thread("fork", &thread_id, None, title)
-        .await
-        .map_err(|e| api_err(&state, e))?;
-    let forked_id = value
-        .get("forked_thread_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "fork missing thread id".to_string(),
-            )
-        })?;
+    let up_to_message_id = body.get("up_to_message_id").and_then(Value::as_str);
     let thread = state
         .engine
-        .db()
-        .get_thread(forked_id)
+        .fork_thread_context(&thread_id, title, up_to_message_id)
         .await
         .map_err(|e| api_err(&state, e))?;
     Ok((StatusCode::CREATED, Json(thread)))
@@ -1318,6 +1348,479 @@ async fn revoke_routine_token(
         .await
         .map(Json)
         .map_err(|e| api_err(&state, e))
+}
+
+// ---------- Wave 4E W2: queue control, organize/search, secrets, channels, memory ----------
+
+async fn list_queue(
+    State(state): State<AppState>,
+    Path(thread_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let items = state
+        .engine
+        .db()
+        .list_queued_messages(&thread_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "queue": items })))
+}
+
+async fn edit_queue_message(
+    State(state): State<AppState>,
+    Path((thread_id, msg_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `content`".to_string()))?;
+    let redacted = state.engine.redaction().redact_text(content);
+    let msg = state
+        .engine
+        .db()
+        .edit_queued_message(&thread_id, &msg_id, &redacted)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(msg))
+}
+
+async fn cancel_queue_message(
+    State(state): State<AppState>,
+    Path((thread_id, msg_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let msg = state
+        .engine
+        .db()
+        .cancel_queued_message(&thread_id, &msg_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(msg))
+}
+
+async fn reorder_queue_message(
+    State(state): State<AppState>,
+    Path(thread_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let msg_id = body
+        .get("msg_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `msg_id`".to_string()))?;
+    let before_msg_id = body.get("before_msg_id").and_then(Value::as_str);
+    let queue = state
+        .engine
+        .db()
+        .reorder_queued_message(&thread_id, msg_id, before_msg_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "queue": queue })))
+}
+
+async fn promote_queue_message(
+    State(state): State<AppState>,
+    Path((thread_id, msg_id)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    let (mailbox, steering) = state
+        .engine
+        .promote_queued_message_to_steer(&thread_id, &msg_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(
+        json!({ "mailbox": mailbox, "steering_message": steering }),
+    ))
+}
+
+async fn organize_thread(
+    State(state): State<AppState>,
+    Path(thread_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    use opensui_protocol::{InteractionMode, ThreadOrganizeAction, ThreadOrganizeRequest};
+    let action = match body.get("action").and_then(Value::as_str).unwrap_or("") {
+        "pin" => ThreadOrganizeAction::Pin,
+        "unpin" => ThreadOrganizeAction::Unpin,
+        "snooze" => ThreadOrganizeAction::Snooze,
+        "unsnooze" => ThreadOrganizeAction::Unsnooze,
+        "settle" => ThreadOrganizeAction::Settle,
+        "unsettle" => ThreadOrganizeAction::Unsettle,
+        "archive" => ThreadOrganizeAction::Archive,
+        "unarchive" => ThreadOrganizeAction::Unarchive,
+        "mark_unread" => ThreadOrganizeAction::MarkUnread,
+        "mark_read" => ThreadOrganizeAction::MarkRead,
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unknown organize action '{other}'"),
+            ))
+        }
+    };
+    let snoozed_until = body
+        .get("snoozed_until")
+        .and_then(Value::as_str)
+        .map(|value| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "snoozed_until must be RFC3339".to_string(),
+                    )
+                })
+        })
+        .transpose()?;
+    let interaction_mode = body
+        .get("interaction_mode")
+        .and_then(Value::as_str)
+        .map(InteractionMode::from_db);
+    let thread = state
+        .engine
+        .organize_thread(
+            &thread_id,
+            &ThreadOrganizeRequest {
+                action,
+                snoozed_until,
+                interaction_mode,
+            },
+        )
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(thread))
+}
+
+#[derive(Deserialize)]
+struct ThreadSearchQuery {
+    q: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn search_threads(
+    State(state): State<AppState>,
+    Query(query): Query<ThreadSearchQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let q = query.q.unwrap_or_default();
+    let hits = state
+        .engine
+        .search_threads(&q, query.limit.unwrap_or(20))
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "results": hits })))
+}
+
+#[derive(Deserialize)]
+struct SecretRequestListQuery {
+    thread_id: Option<String>,
+}
+
+async fn list_secret_requests(
+    State(state): State<AppState>,
+    Query(query): Query<SecretRequestListQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let requests = state
+        .engine
+        .db()
+        .list_secret_requests(query.thread_id.as_deref())
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "requests": requests })))
+}
+
+async fn create_secret_request(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let thread_id = body
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `thread_id`".to_string()))?;
+    let label = body
+        .get("label")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `label`".to_string()))?;
+    let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
+    let thread = state
+        .engine
+        .db()
+        .get_thread(thread_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    let agent_id = body
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or(&thread.agent_id);
+    let request = state
+        .engine
+        .create_secret_request(
+            thread_id,
+            agent_id,
+            label,
+            reason,
+            body.get("expires_in_seconds").and_then(Value::as_i64),
+        )
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(request)))
+}
+
+async fn fulfill_secret_request(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let value = body
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `value`".to_string()))?;
+    // The raw value flows directly into the vault inside the engine; it is never
+    // written to SQLite, events, attention items, or logs.
+    let request = state
+        .engine
+        .fulfill_secret_request(&request_id, value)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(request))
+}
+
+async fn cancel_secret_request(
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let request = state
+        .engine
+        .cancel_secret_request(&request_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(request))
+}
+
+async fn list_channels(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    let channels = state
+        .engine
+        .db()
+        .list_channels()
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "channels": channels })))
+}
+
+async fn create_channel(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `name`".to_string()))?;
+    let description = body
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lead_agent_id = body
+        .get("lead_agent_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "missing `lead_agent_id`".to_string(),
+            )
+        })?;
+    let member_agent_ids: Vec<String> = body
+        .get("member_agent_ids")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let workspace_path = body.get("workspace_path").and_then(Value::as_str);
+    let summary = state
+        .engine
+        .db()
+        .create_channel(
+            name,
+            description,
+            lead_agent_id,
+            &member_agent_ids,
+            workspace_path,
+        )
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+async fn list_channel_messages(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let messages = state
+        .engine
+        .db()
+        .list_channel_messages(&channel_id, 200)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "messages": messages })))
+}
+
+async fn post_channel_message(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let content = body
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `body`".to_string()))?;
+    let record = state
+        .engine
+        .post_channel_message(
+            &channel_id,
+            body.get("from_agent_id").and_then(Value::as_str),
+            content,
+            body.get("reply_to_id").and_then(Value::as_str),
+            body.get("reply_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            body.get("causation_id").and_then(Value::as_str),
+            body.get("hop_count")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32),
+        )
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    let status = if record.status == opensui_protocol::TeammateMessageStatus::Rejected {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(record)))
+}
+
+async fn list_agent_mailbox(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let messages = state
+        .engine
+        .db()
+        .list_agent_teammate_mailbox(&agent_id, 200)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "messages": messages })))
+}
+
+async fn post_agent_mailbox(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let content = body
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `body`".to_string()))?;
+    let record = state
+        .engine
+        .send_teammate_message(
+            None,
+            body.get("from_agent_id").and_then(Value::as_str),
+            &agent_id,
+            body.get("thread_id").and_then(Value::as_str),
+            content,
+            body.get("reply_to_id").and_then(Value::as_str),
+            body.get("reply_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            body.get("causation_id").and_then(Value::as_str),
+            body.get("hop_count")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32),
+        )
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    let status = if record.status == opensui_protocol::TeammateMessageStatus::Rejected {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(record)))
+}
+
+#[derive(Deserialize)]
+struct MemoryListQuery {
+    q: Option<String>,
+    category: Option<String>,
+}
+
+async fn list_memory_notes(
+    State(state): State<AppState>,
+    Query(query): Query<MemoryListQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let notes = state
+        .engine
+        .list_memory_notes(query.q, query.category)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "notes": notes })))
+}
+
+async fn create_memory_note(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let category = body
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+    let essential = body
+        .get("essential")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let note = state
+        .engine
+        .create_memory_note(title, content, category, pinned, essential)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(note)))
+}
+
+async fn patch_memory_note(
+    State(state): State<AppState>,
+    Path(memory_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<impl IntoResponse> {
+    let note = state
+        .engine
+        .patch_memory_note(&memory_id, body)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(note))
+}
+
+async fn delete_memory_note(
+    State(state): State<AppState>,
+    Path(memory_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let deleted = state
+        .engine
+        .delete_memory_note(&memory_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    if deleted {
+        Ok(Json(json!({ "deleted": true })))
+    } else {
+        Err((StatusCode::NOT_FOUND, "memory note not found".to_string()))
+    }
 }
 
 fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String) {

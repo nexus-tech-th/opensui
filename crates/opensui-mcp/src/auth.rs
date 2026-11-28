@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile};
+use opensui_protocol::{AccessPolicy, InteractionMode, RuntimeInstructionsProfile};
 use uuid::Uuid;
 
 /// Scoped identity bound to an injected MCP session token so the control plane always knows
@@ -12,6 +12,9 @@ pub struct SessionClaims {
     pub agent_id: String,
     pub profile: RuntimeInstructionsProfile,
     pub permission_ceiling: AccessPolicy,
+    /// User-selected interaction posture for the turn. Plan mode is enforced in Rust by
+    /// rejecting control-plane mutation tools and narrowing provider execution permissions.
+    pub interaction_mode: InteractionMode,
     /// Tool names pinned for the lifetime of this turn (prevents mid-turn catalog reloads).
     pub pinned_tools: Vec<String>,
 }
@@ -33,6 +36,23 @@ impl McpSessionRegistry {
         profile: RuntimeInstructionsProfile,
         permission_ceiling: AccessPolicy,
     ) -> String {
+        self.issue_token_with_mode(
+            thread_id,
+            agent_id,
+            profile,
+            permission_ceiling,
+            InteractionMode::Default,
+        )
+    }
+
+    pub fn issue_token_with_mode(
+        &self,
+        thread_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        profile: RuntimeInstructionsProfile,
+        permission_ceiling: AccessPolicy,
+        interaction_mode: InteractionMode,
+    ) -> String {
         let token = format!("mcp_tok_{}", Uuid::new_v4().simple());
         let pinned_tools = tools_for_profile(profile);
         let claims = SessionClaims {
@@ -40,6 +60,7 @@ impl McpSessionRegistry {
             agent_id: agent_id.into(),
             profile,
             permission_ceiling,
+            interaction_mode,
             pinned_tools,
         };
         self.tokens
@@ -72,6 +93,10 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "thread_read",
             "thread_send",
             "thread_transfer",
+            "thread_organize",
+            "send_teammate_message",
+            "channel_post",
+            "request_secret",
             "ask_user",
             "mission_status",
             "mission_dag",
@@ -93,6 +118,10 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
         RuntimeInstructionsProfile::Worker => vec![
             "submit_output",
             "thread_read",
+            "thread_organize",
+            "send_teammate_message",
+            "channel_post",
+            "request_secret",
             "ask_user",
             "mission_status",
             "mission_dag",

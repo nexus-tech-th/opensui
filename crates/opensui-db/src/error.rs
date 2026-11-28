@@ -14,6 +14,8 @@ pub enum DbError {
     InvalidTimestamp(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 pub type DbResult<T> = Result<T, DbError>;

@@ -3,7 +3,7 @@ use ts_rs::TS;
 
 use crate::agent::AgentStatus;
 use crate::delegation::{AttentionItem, DelegatedTask};
-use crate::thread::{ContextWindowSnapshot, ThreadMessage, TurnCheckpoint, WorkState};
+use crate::thread::{ContextWindowSnapshot, Thread, ThreadMessage, TurnCheckpoint, WorkState};
 
 /// Real-time events broadcast from `opensui-server` over WebSocket to PWA / Desktop / Mobile UI.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -19,6 +19,11 @@ pub enum WsServerEvent {
         thread_id: String,
         work_state: WorkState,
         context: ContextWindowSnapshot,
+    },
+    /// Durable thread organization/mode metadata changed (pin, snooze, settle, archive,
+    /// unread state, fork linkage, or interaction mode). The full thread is redacted metadata.
+    ThreadUpdated {
+        thread: Thread,
     },
     /// Ephemeral live token delta (NOT committed per token to SQLite; coalesced by stream_batcher).
     TokenDelta {

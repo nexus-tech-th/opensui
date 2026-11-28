@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use opensui_protocol::{DelegateTaskRequest, QueueMode};
+use opensui_protocol::{DelegateTaskRequest, InteractionMode, QueueMode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -167,6 +167,11 @@ impl McpServer {
         name: &str,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        if caller.interaction_mode == InteractionMode::Plan && plan_mode_denies_tool(name) {
+            return Err(McpError::PermissionDenied(format!(
+                "tool '{name}' mutates control-plane or execution state and is disabled in Plan mode"
+            )));
+        }
         match name {
             "orchestrator_capabilities" => self.backend.orchestrator_capabilities(caller).await,
             "delegate_task" => {
@@ -227,6 +232,10 @@ impl McpServer {
                     .thread_transfer(caller, action, src, dst, title)
                     .await
             }
+            "thread_organize" => self.backend.thread_organize(caller, args).await,
+            "send_teammate_message" => self.backend.send_teammate_message(caller, args).await,
+            "channel_post" => self.backend.channel_post(caller, args).await,
+            "request_secret" => self.backend.request_secret(caller, args).await,
             "ask_user" => {
                 let title = req_str(&args, "title")?;
                 let summary = req_str(&args, "summary")?;
@@ -296,6 +305,22 @@ fn err_resp(id: serde_json::Value, code: i32, message: &str) -> JsonRpcResponse 
     }
 }
 
+fn plan_mode_denies_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "delegate_task"
+            | "task_cancel"
+            | "submit_output"
+            | "thread_send"
+            | "thread_transfer"
+            | "thread_organize"
+            | "send_teammate_message"
+            | "channel_post"
+            | "pull_request_watch"
+            | "quota_probe"
+    )
+}
+
 fn catalog_definitions() -> Vec<serde_json::Value> {
     vec![
         json!({
@@ -355,6 +380,26 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
             "name": "thread_transfer",
             "description": "Fork a side thread or merge_back distilled delta findings into a parent thread.",
             "inputSchema": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["fork", "merge_back"] }, "source_thread_id": { "type": "string" }, "target_thread_id": { "type": "string" }, "title": { "type": "string" } } }
+        }),
+        json!({
+            "name": "thread_organize",
+            "description": "Update durable organization metadata for a lineage-visible thread (pin, snooze, settle, archive, unread state, or interaction mode).",
+            "inputSchema": { "type": "object", "required": ["action"], "properties": { "thread_id": { "type": "string" }, "action": { "type": "string" }, "snoozed_until": { "type": "string" }, "interaction_mode": { "type": "string", "enum": ["default", "plan"] } } }
+        }),
+        json!({
+            "name": "send_teammate_message",
+            "description": "Send a direct teammate message with causation lineage. Rust enforces the hard four-hop anti-loop ceiling and never permits self-loops.",
+            "inputSchema": { "type": "object", "required": ["to_agent_id", "body"], "properties": { "to_agent_id": { "type": "string" }, "body": { "type": "string" }, "thread_id": { "type": "string" }, "reply_to_id": { "type": "string" }, "reply_required": { "type": "boolean" }, "causation_id": { "type": "string" }, "hop_count": { "type": "integer" } } }
+        }),
+        json!({
+            "name": "channel_post",
+            "description": "Post to a Sui channel as the calling member agent. @Agent mentions route to that member; otherwise the channel lead is notified.",
+            "inputSchema": { "type": "object", "required": ["channel_id", "body"], "properties": { "channel_id": { "type": "string" }, "body": { "type": "string" }, "reply_to_id": { "type": "string" }, "reply_required": { "type": "boolean" }, "causation_id": { "type": "string" }, "hop_count": { "type": "integer" } } }
+        }),
+        json!({
+            "name": "request_secret",
+            "description": "Request a private secret through a masked human card. The response later references only an opaque vault secret_ref; never ask for plaintext in chat.",
+            "inputSchema": { "type": "object", "required": ["label", "reason"], "properties": { "label": { "type": "string" }, "reason": { "type": "string" }, "thread_id": { "type": "string" }, "expires_in_seconds": { "type": "integer" } } }
         }),
         json!({
             "name": "ask_user",

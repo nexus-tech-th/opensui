@@ -75,6 +75,22 @@ pub enum InteractionMode {
     Plan,
 }
 
+impl InteractionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "plan" => Self::Plan,
+            _ => Self::Default,
+        }
+    }
+}
+
 /// Fully compiled prompt package: stable sections for provider prompt caching plus bounded
 /// dynamic deltas for the current turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
