@@ -1,0 +1,404 @@
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use chrono::Utc;
+use opensui_vault::RedactionRegistry;
+use regex::Regex;
+use walkdir::WalkDir;
+
+use crate::error::{KnowledgeError, KnowledgeResult};
+use crate::redaction::ensure_no_secret_material;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub path: String,
+    pub line_no: usize,
+    pub entry_hash: String,
+    pub body: String,
+    pub provenance_source: Option<String>,
+    pub added_at: Option<String>,
+    pub raw_line: String,
+}
+
+impl MemoryEntry {
+    pub fn normalized_body(&self) -> String {
+        normalize_memory_body(&self.body)
+    }
+}
+
+/// Git-backed Markdown memory drive compatible with the Agent Memory Repo layout.
+/// `MEMORY.md` is the short entrypoint; detailed provenance-tagged bullets live under memory/**.
+#[derive(Debug, Clone)]
+pub struct MemoryDrive {
+    root: PathBuf,
+}
+
+impl MemoryDrive {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn default_root() -> PathBuf {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(".opensui/cognition")
+        } else if let Ok(home) = std::env::var("USERPROFILE") {
+            PathBuf::from(home).join(".opensui/cognition")
+        } else {
+            PathBuf::from(".opensui/cognition")
+        }
+    }
+
+    pub fn open_default() -> KnowledgeResult<Self> {
+        let drive = Self::new(Self::default_root());
+        drive.initialize()?;
+        Ok(drive)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn initialize(&self) -> KnowledgeResult<()> {
+        std::fs::create_dir_all(self.root.join("memory/repos"))?;
+        std::fs::create_dir_all(self.root.join("memory/workflows"))?;
+        std::fs::create_dir_all(self.root.join("directives/personal"))?;
+        std::fs::create_dir_all(self.root.join("directives/org"))?;
+
+        let entrypoint = self.root.join("MEMORY.md");
+        if !entrypoint.exists() {
+            std::fs::write(
+                &entrypoint,
+                "# Memory\n\n## Project indexes\n- Preferences: [[memory/preferences]]\n\n",
+            )?;
+        }
+        let preferences = self.root.join("memory/preferences.md");
+        if !preferences.exists() {
+            std::fs::write(&preferences, "# Preferences\n\n")?;
+        }
+        self.ensure_git_repo()?;
+        Ok(())
+    }
+
+    pub fn ensure_git_repo(&self) -> KnowledgeResult<()> {
+        if self.root.join(".git").exists() {
+            return Ok(());
+        }
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["init", "--quiet"])
+            .output()
+            .map_err(|err| KnowledgeError::Git(format!("failed to execute git init: {err}")))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(KnowledgeError::Git(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ))
+        }
+    }
+
+    /// Append one short provenance-tagged bullet to a memory note. Secrets are rejected before write.
+    pub fn add_entry(
+        &self,
+        note_path: &str,
+        body: &str,
+        provenance_source: &str,
+        redaction: &RedactionRegistry,
+    ) -> KnowledgeResult<MemoryEntry> {
+        self.initialize()?;
+        ensure_no_secret_material(body, redaction)?;
+        ensure_no_secret_material(provenance_source, redaction)?;
+        let clean_body = normalize_memory_body(body);
+        if clean_body.is_empty() {
+            return Err(KnowledgeError::Validation(
+                "memory body must not be empty".to_string(),
+            ));
+        }
+
+        let relative = normalize_note_path(note_path)?;
+        let absolute = self.root.join(&relative);
+        if let Some(parent) = absolute.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if !absolute.exists() {
+            let title = relative
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("Memory")
+                .replace(['-', '_'], " ");
+            std::fs::write(&absolute, format!("# {title}\n\n"))?;
+        }
+
+        let existing = std::fs::read_to_string(&absolute)?;
+        let normalized = normalize_memory_body(&clean_body);
+        for entry in parse_memory_markdown(&relative.to_string_lossy(), &existing) {
+            if entry.normalized_body() == normalized {
+                return Ok(entry);
+            }
+        }
+
+        let date = Utc::now().format("%Y-%m-%d");
+        let line = format!(
+            "- {} [source: {}; added: {}]\n",
+            clean_body,
+            provenance_source.trim(),
+            date
+        );
+        let mut updated = existing;
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&line);
+        std::fs::write(&absolute, &updated)?;
+        let line_no = updated.lines().count();
+        let mut parsed = parse_memory_markdown(&relative.to_string_lossy(), &updated)
+            .into_iter()
+            .find(|entry| entry.line_no == line_no)
+            .ok_or_else(|| {
+                KnowledgeError::Validation("failed to parse inserted memory entry".into())
+            })?;
+        parsed.raw_line = line.trim_end().to_string();
+        Ok(parsed)
+    }
+
+    pub fn load_entries(&self) -> KnowledgeResult<Vec<MemoryEntry>> {
+        self.initialize()?;
+        let mut files = Vec::new();
+        let entrypoint = self.root.join("MEMORY.md");
+        if entrypoint.is_file() {
+            files.push(entrypoint);
+        }
+        let memory_dir = self.root.join("memory");
+        if memory_dir.is_dir() {
+            for entry in WalkDir::new(&memory_dir).follow_links(false) {
+                let entry = entry?;
+                if entry.file_type().is_file()
+                    && entry.path().extension().and_then(|ext| ext.to_str()) == Some("md")
+                {
+                    files.push(entry.path().to_path_buf());
+                }
+            }
+        }
+        files.sort();
+        files.dedup();
+
+        let mut entries = Vec::new();
+        for file in files {
+            let relative = file
+                .strip_prefix(&self.root)
+                .map_err(|_| KnowledgeError::InvalidPath(file.display().to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&file)?;
+            entries.extend(parse_memory_markdown(&relative, &text));
+        }
+        entries.sort_by(|a, b| (&a.path, a.line_no).cmp(&(&b.path, b.line_no)));
+        Ok(entries)
+    }
+
+    pub fn read_note(&self, note_path: &str) -> KnowledgeResult<String> {
+        let relative = normalize_note_path(note_path)?;
+        Ok(std::fs::read_to_string(self.root.join(relative))?)
+    }
+
+    pub fn write_note(&self, note_path: &str, content: &str) -> KnowledgeResult<()> {
+        let relative = normalize_note_path(note_path)?;
+        let absolute = self.root.join(&relative);
+        if let Some(parent) = absolute.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(absolute, content)?;
+        Ok(())
+    }
+
+    /// Remove exact line numbers from a note while preserving all surrounding prose and ordering.
+    pub fn remove_lines(&self, note_path: &str, line_numbers: &[usize]) -> KnowledgeResult<usize> {
+        let relative = normalize_note_path(note_path)?;
+        let absolute = self.root.join(&relative);
+        let text = std::fs::read_to_string(&absolute)?;
+        let remove: std::collections::HashSet<usize> = line_numbers.iter().copied().collect();
+        let mut removed = 0usize;
+        let mut out = String::with_capacity(text.len());
+        for (idx, line) in text.split_inclusive('\n').enumerate() {
+            if remove.contains(&(idx + 1)) {
+                removed += 1;
+            } else {
+                out.push_str(line);
+            }
+        }
+        std::fs::write(&absolute, out)?;
+        Ok(removed)
+    }
+
+    pub fn git_status_short(&self) -> KnowledgeResult<String> {
+        self.initialize()?;
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["status", "--short"])
+            .output()
+            .map_err(|err| KnowledgeError::Git(format!("failed to execute git status: {err}")))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        } else {
+            Err(KnowledgeError::Git(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ))
+        }
+    }
+}
+
+pub fn parse_memory_markdown(path: &str, text: &str) -> Vec<MemoryEntry> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(idx, line)| parse_memory_line(path, idx + 1, line))
+        .collect()
+}
+
+fn parse_memory_line(path: &str, line_no: usize, line: &str) -> Option<MemoryEntry> {
+    let trimmed = line.trim_end();
+    let bullet = trimmed.strip_prefix("- ")?.trim();
+    if bullet.is_empty()
+        || bullet.starts_with('[') && bullet.ends_with(']') && !bullet.contains("[source:")
+    {
+        return None;
+    }
+    // MEMORY.md index links are navigation, not reusable memory facts.
+    if path == "MEMORY.md" && bullet.contains("[[") && bullet.ends_with("]]") {
+        return None;
+    }
+
+    let (body, source, added) = split_provenance(bullet);
+    let normalized = normalize_memory_body(&body);
+    if normalized.is_empty() {
+        return None;
+    }
+    let entry_hash = blake3::hash(normalized.as_bytes()).to_hex().to_string();
+    Some(MemoryEntry {
+        id: format!("mem_{entry_hash}"),
+        path: path.to_string(),
+        line_no,
+        entry_hash,
+        body,
+        provenance_source: source,
+        added_at: added,
+        raw_line: trimmed.to_string(),
+    })
+}
+
+fn split_provenance(bullet: &str) -> (String, Option<String>, Option<String>) {
+    static PROVENANCE: OnceLock<Regex> = OnceLock::new();
+    let regex = PROVENANCE.get_or_init(|| {
+        Regex::new(r"\[source:\s*([^;\]]+?)\s*(?:;\s*added:\s*([^\]]+?)\s*)?\]\s*$").expect("regex")
+    });
+    if let Some(captures) = regex.captures(bullet) {
+        let full = captures.get(0).expect("full match");
+        let body = bullet[..full.start()].trim().to_string();
+        let source = captures.get(1).map(|m| m.as_str().trim().to_string());
+        let added = captures.get(2).map(|m| m.as_str().trim().to_string());
+        (body, source, added)
+    } else {
+        (bullet.trim().to_string(), None, None)
+    }
+}
+
+pub fn normalize_memory_body(body: &str) -> String {
+    body.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string()
+}
+
+pub fn normalize_note_path(note_path: &str) -> KnowledgeResult<PathBuf> {
+    let mut candidate = note_path.trim().replace('\\', "/");
+    if candidate.is_empty() {
+        return Err(KnowledgeError::InvalidPath("empty memory note path".into()));
+    }
+    if candidate == "MEMORY.md" || candidate.ends_with("/MEMORY.md") {
+        return Ok(PathBuf::from("MEMORY.md"));
+    }
+    if candidate.starts_with("memory/") {
+        // Already canonical.
+    } else {
+        candidate = format!("memory/{candidate}");
+    }
+    if !candidate.ends_with(".md") {
+        candidate.push_str(".md");
+    }
+    let path = PathBuf::from(&candidate);
+    if path.is_absolute() {
+        return Err(KnowledgeError::InvalidPath(candidate));
+    }
+    for component in path.components() {
+        if matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(KnowledgeError::InvalidPath(candidate));
+        }
+    }
+    Ok(path)
+}
+
+/// Group entries by note for deterministic rewrite/report operations.
+pub fn entries_by_path(entries: &[MemoryEntry]) -> BTreeMap<String, Vec<MemoryEntry>> {
+    let mut out: BTreeMap<String, Vec<MemoryEntry>> = BTreeMap::new();
+    for entry in entries {
+        out.entry(entry.path.clone())
+            .or_default()
+            .push(entry.clone());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_provenance_bullets_and_rejects_vault_secrets() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let drive = MemoryDrive::new(temp.path());
+        drive.initialize().expect("init");
+        assert!(temp.path().join(".git").exists());
+
+        let registry = RedactionRegistry::new();
+        assert!(drive.load_entries().expect("initial entries").is_empty());
+        let entry = drive
+            .add_entry(
+                "repos/example",
+                "Use additive migrations only.",
+                "thr_test",
+                &registry,
+            )
+            .expect("entry");
+        assert_eq!(entry.path, "memory/repos/example.md");
+        assert!(entry.provenance_source.as_deref() == Some("thr_test"));
+        let note = drive.read_note("repos/example").expect("note");
+        assert!(note.contains("[source: thr_test; added:"));
+
+        registry.register_secret("canary-secret-value");
+        assert!(drive
+            .add_entry(
+                "repos/example",
+                "never use canary-secret-value",
+                "thr_test",
+                &registry
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn prevents_memory_path_traversal() {
+        assert!(normalize_note_path("../outside").is_err());
+        assert_eq!(
+            normalize_note_path("repos/example").unwrap(),
+            PathBuf::from("memory/repos/example.md")
+        );
+    }
+}

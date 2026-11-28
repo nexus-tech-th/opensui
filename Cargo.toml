@@ -5,6 +5,8 @@ members = [
     "crates/opensui-db",
     "crates/opensui-vault",
     "crates/opensui-worktree",
+    "crates/opensui-knowledge",
+    "crates/opensui-index",
     "crates/opensui-acp",
     "crates/opensui-mcp",
     "crates/opensui-engine",
@@ -29,12 +31,15 @@ chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+globset = "0.4"
 hmac = "0.12"
 jsonschema = { version = "0.28", default-features = false }
 rand = "0.8"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 sha2 = "0.10"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate", "json"] }
 tempfile = "3"
@@ -45,12 +50,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 ts-rs = { version = "10", features = ["chrono-impl", "serde-json-impl", "uuid-impl"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
 
 # Internal workspace crates
 opensui-protocol = { path = "crates/opensui-protocol" }
 opensui-db = { path = "crates/opensui-db" }
 opensui-vault = { path = "crates/opensui-vault" }
 opensui-worktree = { path = "crates/opensui-worktree" }
+opensui-knowledge = { path = "crates/opensui-knowledge" }
+opensui-index = { path = "crates/opensui-index" }
 opensui-acp = { path = "crates/opensui-acp" }
 opensui-mcp = { path = "crates/opensui-mcp" }
 opensui-engine = { path = "crates/opensui-engine" }
