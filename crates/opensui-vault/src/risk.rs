@@ -149,6 +149,14 @@ fn analyze_command(
             continue;
         }
         let parsed = parse_env_wrapper(&words, index);
+        if parsed.split_has_trailing_operands {
+            set_risk(
+                &mut level,
+                RiskLevel::RequireApproval,
+                &mut reasons,
+                "env split-string with trailing operands requires fail-safe review",
+            );
+        }
         if parsed.unknown_options.is_empty() {
             continue;
         }
@@ -544,6 +552,8 @@ struct EnvWrapperParse {
     command_index: Option<usize>,
     unknown_options: Vec<String>,
     split_payloads: Vec<String>,
+    split_compositions: Vec<String>,
+    split_has_trailing_operands: bool,
 }
 
 fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
@@ -551,6 +561,7 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
     let mut index = env_index + 1;
     let mut unknown_options = Vec::new();
     let mut split_payloads = Vec::new();
+    let mut split_trailing_start = None;
 
     while index < words.len() && words[index].segment == segment {
         let text = words[index].text.as_str();
@@ -578,14 +589,18 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
                 }
             }
             index += 2;
-            continue;
+            // Once -S is parsed, every later token is an operand appended to the
+            // split payload, even if it looks like another env option or assignment.
+            split_trailing_start = Some(index);
+            break;
         }
         if let Some(payload) = text.strip_prefix("--split-string=") {
             if !payload.trim().is_empty() {
                 split_payloads.push(payload.to_string());
             }
             index += 1;
-            continue;
+            split_trailing_start = Some(index);
+            break;
         }
         if text.starts_with("-s") && !text.starts_with("--") && text.len() > 2 {
             let payload = &text[2..];
@@ -593,7 +608,8 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
                 split_payloads.push(payload.to_string());
             }
             index += 1;
-            continue;
+            split_trailing_start = Some(index);
+            break;
         }
 
         if matches!(text, "-a" | "--argv0" | "-c" | "--chdir" | "-u" | "--unset") {
@@ -625,16 +641,40 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
         index += 1;
     }
 
-    let command_index =
-        if unknown_options.is_empty() && index < words.len() && words[index].segment == segment {
-            Some(index)
-        } else {
-            None
-        };
+    let trailing_operands: Vec<String> = split_trailing_start
+        .and_then(|start| words.get(start..))
+        .map(|tail| {
+            tail.iter()
+                .take_while(|word| word.segment == segment)
+                .map(|word| word.text.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let split_has_trailing_operands = !trailing_operands.is_empty();
+    let split_compositions = if split_has_trailing_operands {
+        let trailing = trailing_operands.join(" ");
+        split_payloads
+            .iter()
+            .map(|payload| format!("{payload} {trailing}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let command_index = if unknown_options.is_empty()
+        && split_trailing_start.is_none()
+        && index < words.len()
+        && words[index].segment == segment
+    {
+        Some(index)
+    } else {
+        None
+    };
     EnvWrapperParse {
         command_index,
         unknown_options,
         split_payloads,
+        split_compositions,
+        split_has_trailing_operands,
     }
 }
 
@@ -800,8 +840,12 @@ fn nested_shell_payloads(words: &[ShellWord]) -> Vec<(&'static str, String)> {
             }
         }
         if executable == "env" {
-            for payload in parse_env_wrapper(words, index).split_payloads {
+            let parsed = parse_env_wrapper(words, index);
+            for payload in parsed.split_payloads {
                 payloads.push(("env split-string payload", payload));
+            }
+            for composed in parsed.split_compositions {
+                payloads.push(("env split-string composed command", composed));
             }
         }
         if executable == "eval" {
@@ -1118,6 +1162,20 @@ mod tests {
             &reg,
         );
         assert_eq!(unknown.risk_level, RiskLevel::RequireApproval);
+    }
+
+    #[test]
+    fn env_split_string_trailing_operands_compose_into_recursive_analysis() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "env -S 'rm -rf' /",
+            "env --split-string='rm -rf' /",
+            "env -s'rm -rf' /",
+            "env -S 'rm -rf' ~/",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
     }
 
     #[test]
