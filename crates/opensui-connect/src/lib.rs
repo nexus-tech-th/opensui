@@ -1,0 +1,45 @@
+//! OpenSUI Connect accountless E2EE connectivity primitives.
+//!
+//! The crate keeps durable truth and raw secrets out of connectivity metadata:
+//! devices authenticate with X25519 Noise keys, grants/revocations are Ed25519-signed,
+//! pairing PSKs are memory/secure-store material only, and push/relay payloads are
+//! opaque ciphertext by construction.
+
+pub mod error;
+pub mod identity;
+pub mod noise;
+pub mod oauth_tunnel;
+pub mod pairing;
+pub mod presence;
+pub mod push;
+pub mod relay_frames;
+pub mod repo;
+pub mod routes;
+pub mod sync;
+
+pub use error::{ConnectError, ConnectResult};
+pub use identity::{
+    canonical_key_fingerprint, ensure_scope_narrowing, DeviceGrantV1, DeviceIdentityV1,
+    DevicePlatform, IdentityKeypair, IdentityPublicParts, LinkedAccessLevel, LinkedEnvironmentV1,
+    RevocationRecord,
+};
+pub use noise::{
+    connect_prologue, sas_from_transcript_hash, NoiseHandshake, NoiseRole, NoiseTransport,
+    PairingPsk, CONNECT_PROTOCOL_VERSION, NOISE_PATTERN,
+};
+pub use oauth_tunnel::{OAuthTunnelManager, OAuthTunnelSessionPublic, OAuthTunnelStatus};
+pub use pairing::{PairingEngine, PairingOffer, PairingSessionConfig, PairingSessionStatus};
+pub use presence::{ClientSurface, ExplicitPresenceTracker, PresenceSignal};
+pub use push::{
+    derive_notification_key, open_notification, seal_notification, LiveActivityBudgeter,
+    NotificationKind, SealedNotificationPayload, SealedPushEnvelope,
+};
+pub use relay_frames::{RelayCloseReason, RelayErrorCode, RelayFrame};
+pub use repo::{ConnectRepository, NewConnectDevice, NewPairingSessionMetadata, NewPushDevice};
+pub use routes::{RouteCandidate, RouteKind, RouteSelector};
+pub use sync::{
+    plan_thread_sync, replay_decision, ClientOutbox, CollectionSyncServerMessage, CommandReceipt,
+    CommandReceiptStatus, DataFreshness, EphemeralDelta, OfflineAction, OfflineActionStatus,
+    ReplayDecision, SubscribeThread, SyncRow, SyncSubscribeCollection, ThreadSyncDecision,
+    ThreadSyncItem,
+};
