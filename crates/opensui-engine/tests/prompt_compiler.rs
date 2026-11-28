@@ -326,4 +326,24 @@ fn turn_context_deltas_enforce_per_delta_and_total_byte_caps() {
             delta.content.len()
         );
     }
+    let webhook = package
+        .turn_deltas
+        .iter()
+        .find(|d| d.kind == TurnContextDeltaKind::UntrustedWebhook)
+        .expect("bounded webhook delta present");
+    let nonce = webhook
+        .content
+        .split("nonce=\"")
+        .nth(1)
+        .unwrap()
+        .split('\"')
+        .next()
+        .unwrap();
+    assert!(
+        webhook
+            .content
+            .contains(&format!("</untrusted-data nonce=\"{nonce}\">")),
+        "closing nonce delimiter must survive large escaped webhook truncation: tail={}",
+        &webhook.content[webhook.content.len().saturating_sub(240)..]
+    );
 }
