@@ -1,4 +1,5 @@
 import { CloudOff, RefreshCw } from 'lucide-react';
+import { useOfflineStatus } from '../../lib/offline-outbox';
 import { UnlockCard } from '../../features/auth/UnlockCard';
 import { ConnectView } from '../../features/connect/ConnectView';
 import { MissionsView, PlaybooksView } from '../../features/missions/MissionsView';
@@ -7,12 +8,28 @@ import { QuotaDashboard } from '../../features/quota-dashboard/QuotaDashboard';
 import { SettingsView } from '../../features/settings/SettingsView';
 import { useWorkspace } from '../../state/workspace';
 import { EmptyState } from '../ui/EmptyState';
+import { ErrorBoundary } from '../ErrorBoundary';
 import { ChatHeader } from './ChatHeader';
 import { ChatStream } from './ChatStream';
 import { Composer } from './Composer';
 
 function OfflineBanner() {
   const { state, refreshWorkspace } = useWorkspace();
+  const offline = useOfflineStatus();
+  const outboxNotice = offline.pendingOutboxCount > 0
+    ? `${offline.pendingOutboxCount} offline action${offline.pendingOutboxCount === 1 ? '' : 's'} waiting${offline.isSyncing ? ' · syncing' : ''}.`
+    : null;
+  if ((!offline.isOnline || outboxNotice) && state.connectionMode === 'live') {
+    return (
+      <div role="alert" className="panel-error z-20 m-2 flex flex-wrap items-center gap-2 px-3 py-2 text-[13px] font-medium text-ink">
+        <CloudOff className="size-4 text-warn" />
+        <span className="min-w-0 flex-1">{!offline.isOnline ? 'You are offline.' : outboxNotice} Safe actions will replay after reconnect.</span>
+        <button type="button" disabled={offline.isSyncing} onClick={() => void offline.flushNow()} className="icon-button h-8 px-3">
+          <RefreshCw className="size-3.5" /> Sync now
+        </button>
+      </div>
+    );
+  }
   if (state.connectionMode !== 'live' || state.daemonReachable) return null;
   return (
     <div role="alert" className="panel-error z-20 m-2 flex flex-wrap items-center gap-2 px-3 py-2 text-[13px] font-medium text-ink">
@@ -58,7 +75,7 @@ export function MainStage() {
     <main className="relative z-10 flex h-full min-w-0 flex-1 flex-col">
       <OfflineBanner />
       {state.connectionMode === 'locked' ? (
-        <UnlockCard />
+        <ErrorBoundary label="Sign in"><UnlockCard /></ErrorBoundary>
       ) : gated ? (
         <div className="grid flex-1 place-items-center p-4">
           <EmptyState title="Looking for your daemon…" mascot="welcome" mood="ROUTINE_CHECKING">
@@ -66,7 +83,7 @@ export function MainStage() {
           </EmptyState>
         </div>
       ) : (
-        <ActiveView />
+        <ErrorBoundary label={state.activeView === 'home' ? 'Chat' : state.activeView}><ActiveView /></ErrorBoundary>
       )}
     </main>
   );

@@ -4,19 +4,45 @@
  * Resolution order:
  *   1. Tauri IPC `get_daemon_connection` (bundled desktop app)
  *   2. `window.__OPENSUI_CONFIG__`
- *   3. `localStorage`
+ *   3. `localStorage` for the non-secret daemon base URL only
  *   4. Same-origin relative URLs — `opensui serve` sets an HttpOnly session cookie, and the Vite
  *      dev server proxies `/api` and `/ws`.
  *
- * A token pasted into the unlock card overrides whichever token those sources produced.
- * The token is never logged, rendered, or sent over cleartext to a non-loopback host.
+ * Daemon bearer tokens are bootstrap credentials only. They live in memory (Tauri IPC, host-injected
+ * config, or the unlock form) and are exchanged for an HttpOnly cookie session. They are never
+ * logged, rendered, persisted in browser storage, or sent over cleartext to a non-loopback host.
  */
 import { invokeTauri, isTauriRuntime } from './tauri';
-import { readPref, removePref, writePref } from './prefs';
+import { readPref, removePref } from './prefs';
 
 export const DEFAULT_LOOPBACK_DAEMON = 'http://127.0.0.1:4310';
 export const API_BASE_URL_KEY = 'opensui.apiBaseUrl';
+/** Legacy key retained only so startup can scrub tokens written by older builds. */
 export const API_TOKEN_KEY = 'opensui.apiToken';
+const LEGACY_TOKEN_KEYS = [API_TOKEN_KEY, 'opensui.daemonToken', 'opensui.daemon.token', 'opensui.bearerToken', 'daemon.token'];
+
+/** Remove bearer material written by older OpenSUI builds or accidental host integrations. */
+export function scrubPersistedDaemonTokens(): void {
+  if (typeof window === 'undefined') return;
+  const storages: Storage[] = [];
+  try { storages.push(window.localStorage); } catch { /* blocked storage cannot retain anything readable here */ }
+  try { storages.push(window.sessionStorage); } catch { /* blocked storage cannot retain anything readable here */ }
+  for (const storage of storages) {
+    try {
+      const keys: string[] = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (!key) continue;
+        const lower = key.toLowerCase();
+        if (LEGACY_TOKEN_KEYS.includes(key) || (lower.includes('opensui') && lower.includes('token'))) keys.push(key);
+      }
+      keys.forEach((key) => storage.removeItem(key));
+    } catch {
+      // Blocked storage is already unable to retain the legacy token.
+    }
+  }
+  removePref(API_TOKEN_KEY);
+}
 
 export type ApiConfigSource = 'same-origin' | 'tauri' | 'window-config' | 'local-storage';
 
@@ -56,6 +82,7 @@ interface ConnectionCandidate {
 let tauriConnection: ConnectionCandidate | null | undefined;
 let tauriPending: Promise<ConnectionCandidate | null> | null = null;
 let sessionToken: string | null = null;
+let explicitlyLocked = false;
 
 function clean(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
@@ -88,14 +115,16 @@ export function isLoopbackHost(hostname: string): boolean {
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
 }
 
-/** TLS, loopback, or the page's own origin. Anything else would leak the token on the wire. */
+/** TLS or loopback only. Anything else would leak the bootstrap token on the wire. */
 export function isTokenSafeTarget(target: string): boolean {
-  if (target === '') return true;
+  if (target === '') {
+    if (typeof window === 'undefined') return true;
+    return window.location.protocol === 'https:' || isLoopbackHost(window.location.hostname);
+  }
   try {
     const url = new URL(target);
     if (url.protocol === 'https:' || url.protocol === 'wss:') return true;
-    if (isLoopbackHost(url.hostname)) return true;
-    return typeof window !== 'undefined' && url.host === window.location.host;
+    return isLoopbackHost(url.hostname);
   } catch {
     return false;
   }
@@ -112,10 +141,10 @@ function fromHostConfig(): ConnectionCandidate | null {
 }
 
 function fromStorage(): ConnectionCandidate | null {
+  scrubPersistedDaemonTokens();
   const baseUrl = sanitizeBaseUrl(readPref(API_BASE_URL_KEY));
-  const token = clean(readPref(API_TOKEN_KEY));
-  if (!baseUrl && !token) return null;
-  return { baseUrl: baseUrl ?? '', wsUrl: null, token, source: 'local-storage' };
+  if (!baseUrl) return null;
+  return { baseUrl, wsUrl: null, token: null, source: 'local-storage' };
 }
 
 /** In a bundled build the page origin is Tauri's own, so relative URLs can never reach the daemon. */
@@ -141,7 +170,7 @@ export function currentRuntimeConfig(): ApiRuntimeConfig {
   const selected: ConnectionCandidate = tauriConnection ??
     host ??
     stored ?? { baseUrl: '', wsUrl: null, token: null, source: 'same-origin' };
-  const configured = sessionToken ?? selected.token ?? host?.token ?? stored?.token ?? null;
+  const configured = sessionToken ?? (explicitlyLocked ? null : selected.token ?? host?.token ?? stored?.token ?? null);
   const safe = isTokenSafeTarget(selected.baseUrl) && (!selected.wsUrl || isTokenSafeTarget(selected.wsUrl));
   return {
     baseUrl: selected.baseUrl,
@@ -163,10 +192,19 @@ export async function ensureRuntimeConfig(refresh = false): Promise<ApiRuntimeCo
   return currentRuntimeConfig();
 }
 
-export function setSessionToken(token: string | null, remember = false): void {
+export function setExplicitlyLocked(locked: boolean): void {
+  explicitlyLocked = locked;
+}
+
+export function isExplicitlyLocked(): boolean {
+  return explicitlyLocked;
+}
+
+export function setSessionToken(token: string | null, _remember = false): void {
+  // Memory-only by design. `_remember` remains for source compatibility with older callers and
+  // deliberately does nothing; browser cookie sessions are the durable authentication mechanism.
+  scrubPersistedDaemonTokens();
   sessionToken = clean(token);
-  if (sessionToken && remember) writePref(API_TOKEN_KEY, sessionToken);
-  if (!sessionToken) removePref(API_TOKEN_KEY);
 }
 
 export function apiUrl(path: string, config: ApiRuntimeConfig): string {
@@ -184,8 +222,14 @@ export function websocketUrl(config: ApiRuntimeConfig = currentRuntimeConfig()):
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     url = new URL(`${protocol}//${window.location.host}/ws`);
   }
-  // Browsers cannot set headers on a WebSocket handshake, so the daemon accepts `?token=`.
-  if (config.token && isTokenSafeTarget(url.toString())) url.searchParams.set('token', config.token);
+  // Browser mode uses the HttpOnly session cookie on the `/ws` handshake. The token query
+  // fallback is only for the cross-origin Tauri WebView bridge, where SameSite cookies may not
+  // be attachable; it is memory-only and never browser-storage-derived.
+  for (const key of Array.from(url.searchParams.keys())) {
+    const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+    if (['token', 'access_token', 'auth', 'authorization', 'api_key', 'key', 'session', 'jwt'].includes(normalized)) url.searchParams.delete(key);
+  }
+  if (config.token && isTauriRuntime() && isTokenSafeTarget(url.toString())) url.searchParams.set('token', config.token);
   return url.toString();
 }
 
@@ -193,4 +237,5 @@ export function resetRuntimeConfigForTests(): void {
   tauriConnection = undefined;
   tauriPending = null;
   sessionToken = null;
+  explicitlyLocked = false;
 }

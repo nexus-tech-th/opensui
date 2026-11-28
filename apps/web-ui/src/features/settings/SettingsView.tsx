@@ -4,7 +4,7 @@ import { BACKDROP_OPTIONS, THEME_OPTIONS } from '../../components/layout/LeftRai
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader } from '../../components/ui/primitives';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
-import { currentRuntimeConfig, setSessionToken, type ApiConfigSource } from '../../lib/runtime-config';
+import { currentRuntimeConfig, type ApiConfigSource } from '../../lib/runtime-config';
 import { cx } from '../../lib/utils';
 import { accessPolicyLabel, normalizeSandboxTier } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
@@ -14,7 +14,7 @@ const SOURCE_LABELS: Record<ApiConfigSource, string> = {
   'same-origin': 'Same origin (served by the daemon or the dev proxy)',
   tauri: 'OpenSUI desktop app bridge',
   'window-config': 'Host-provided page config',
-  'local-storage': 'Saved in this browser',
+  'local-storage': 'Saved daemon address in this browser',
 };
 
 function Fact({ term, detail }: { term: string; detail: string }) {
@@ -35,7 +35,7 @@ function CardTitle({ icon: Icon, children }: { icon: typeof Link2; children: Rea
 }
 
 function ConnectionCard() {
-  const { state, refreshWorkspace } = useWorkspace();
+  const { state, signOut } = useWorkspace();
   const config = currentRuntimeConfig();
   const auth = config.tokenWithheld
     ? 'Token withheld: the connection is not encrypted'
@@ -51,18 +51,9 @@ function ConnectionCard() {
         <Fact term="Address" detail={config.baseUrl || window.location.origin} />
         <Fact term="Auth" detail={auth} />
       </dl>
-      {config.token && config.source === 'local-storage' && (
-        <button
-          type="button"
-          className="outline-button mt-3"
-          onClick={() => {
-            setSessionToken(null);
-            void refreshWorkspace();
-          }}
-        >
-          Forget saved token
-        </button>
-      )}
+      <button type="button" className="outline-button mt-3" onClick={() => void signOut()}>
+        Lock / Sign Out
+      </button>
     </div>
   );
 }

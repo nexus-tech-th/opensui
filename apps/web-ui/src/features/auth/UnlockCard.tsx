@@ -8,7 +8,6 @@ import { useWorkspace } from '../../state/workspace';
 export function UnlockCard() {
   const { state, unlockDaemon, refreshWorkspace } = useWorkspace();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [remember, setRemember] = useState(false);
   const [busy, setBusy] = useState(false);
   const withheld = currentRuntimeConfig().tokenWithheld;
 
@@ -33,17 +32,16 @@ export function UnlockCard() {
             const token = input.value;
             input.value = '';
             setBusy(true);
-            void unlockDaemon(token, remember).finally(() => setBusy(false));
+            void unlockDaemon(token, false).finally(() => setBusy(false));
           }}
         >
           <label className="field-label">
             Daemon access token
             <input ref={inputRef} type="password" autoComplete="off" spellCheck={false} className="field font-mono" />
           </label>
-          <label className="mt-3 flex items-start gap-2 text-xs text-ink-2">
-            <input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} className="mt-0.5 size-4 accent-sky-600" />
-            <span>Remember on this device. The token is saved in this browser’s storage.</span>
-          </label>
+          <p className="mt-3 text-xs text-ink-2">
+            The pasted token is exchanged once for an HttpOnly session cookie and is never saved in browser storage.
+          </p>
           <div className="mt-4 flex flex-wrap gap-2">
             <button type="submit" disabled={busy} className="cute-button h-9 px-4">
               <KeyRound className="size-4" /> {busy ? 'Checking…' : 'Unlock'}

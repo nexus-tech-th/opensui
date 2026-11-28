@@ -55,10 +55,13 @@ describe('?mode=desk-pet', () => {
     expect(pet().dataset.mood).toBe('paused');
   });
 
-  it('only fetches agents and the inbox — not the whole workspace', async () => {
+  it('bootstraps auth, then fetches only agents and the inbox — not the whole workspace', async () => {
     render(<App />);
     await waitFor(() => expect(pet().dataset.mood).toBe('needs_you'));
-    expect(new Set(daemon.calls.map((call) => call.path))).toEqual(new Set(['/api/agents', '/api/attention']));
+    expect(new Set(daemon.calls.map((call) => call.path))).toEqual(new Set(['/api/auth/session', '/api/agents', '/api/attention']));
+    const paths = daemon.calls.map((call) => call.path);
+    expect(paths.indexOf('/api/auth/session')).toBeLessThan(paths.indexOf('/api/agents'));
+    expect(paths.indexOf('/api/auth/session')).toBeLessThan(paths.indexOf('/api/attention'));
   });
 
   it('sleeps when the daemon is offline and never invents demo droplets', async () => {
@@ -75,13 +78,14 @@ describe('?mode=desk-pet', () => {
     await waitFor(() => expect(pet().dataset.mood).toBe('locked'));
   });
 
-  it('reconnects its socket with the configured token', async () => {
+  it('reconnects its cookie-authenticated socket without exposing the token in the URL', async () => {
     window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'pet-token' };
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       render(<App />);
       await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
-      expect(FakeSocket.latest().url).toBe('ws://127.0.0.1:4310/ws?token=pet-token');
+      expect(FakeSocket.latest().url).toBe('ws://127.0.0.1:4310/ws');
+      expect(FakeSocket.latest().url).not.toContain('pet-token');
       await act(async () => {
         FakeSocket.latest().drop();
         await vi.advanceTimersByTimeAsync(1_100);

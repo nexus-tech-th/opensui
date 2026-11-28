@@ -1,6 +1,15 @@
 import type {
+  AcpAgentInstallResponseDto,
+  AcpRegistryCatalogDto,
+  AcpRegistryDocumentDto,
+  AcpRegistrySyncResultDto,
+  AcpSyncReportDto,
   Agent,
   AttentionItem,
+  AuthLogoutDto,
+  AuthSessionDto,
+  AuthSessionStatusDto,
+  CleanupWorktreeRequest,
   ConnectDeviceDto,
   ConnectPairCompleteRequest,
   ConnectPairCompleteResponse,
@@ -10,36 +19,70 @@ import type {
   ContextPackRequest,
   ContextPackResultDto,
   CreateAgentRequest,
+  CreateIcsTokenRequest,
   CreateMissionRequest,
+  CreateNotificationWebhookRequest,
   CreatePlaybookRequest,
   CreateSecretRequest,
   CreateSecretResponse,
   DelegateTaskRequest,
   DelegatedTask,
+  DeleteNotificationWebhookResponseDto,
   ForgePrGuideDto,
+  ForgePrGuideRegenerateResponseDto,
   ForgePrSummaryDto,
   ForgeReviewRequest,
   ForgeReviewResponse,
+  HumanTakeoverDto,
+  IcsFeedTokenDto,
+  InstallAcpAgentOptions,
   KnowledgeDirectiveDto,
   KnowledgeScanRequest,
   KnowledgeScanResultDto,
   MessageMode,
+  MissionDagDto,
   MissionSummaryDto,
+  MissionTickResponseDto,
+  NotificationWebhookDto,
+  OAuthTunnelCallbackRequest,
+  OAuthTunnelStartRequest,
   PauseAllAgentsResponse,
+  PlaybookRunResponseDto,
   PlaybookSummaryDto,
   ProviderCapability,
   QuotaCostsResponse,
   QuotaLimitsResponse,
+  QuotaProbeResponseDto,
+  QuotaSnapshotIngestRequest,
+  RepoIndexScanResponseDto,
+  RevokeIcsTokenResponseDto,
+  RestoreCheckpointResponseDto,
   RouterDecisionDto,
   RouterRouteRequest,
+  RunPlaybookRequest,
   SandboxCapabilitiesDto,
+  TakeoverResponseDto,
   Thread,
   ThreadMessage,
+  TrackForgePrRequest,
   TurnCheckpoint,
   UpdateAgentRequest,
+  WikiPageDetailDto,
+  WikiPagesResponseDto,
+  WikiRegenerateResponseDto,
 } from '../types/protocol';
-import { apiUrl, ensureRuntimeConfig, type ApiRuntimeConfig } from './runtime-config';
+import {
+  apiUrl,
+  ensureRuntimeConfig,
+  isTokenSafeTarget,
+  scrubPersistedDaemonTokens,
+  isExplicitlyLocked,
+  setExplicitlyLocked,
+  setSessionToken,
+  type ApiRuntimeConfig,
+} from './runtime-config';
 import { isTauriRuntime } from './tauri';
+import { configureOfflineExecutor, enqueueOfflineAction, type OfflineAction } from './offline-outbox';
 
 export { websocketUrl } from './runtime-config';
 
@@ -63,6 +106,7 @@ export function isUnauthorizedError(error: unknown): boolean {
 }
 
 const MAX_ERROR_LENGTH = 400;
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 function readErrorMessage(body: string, status: number, statusText: string): string {
   let message = body;
@@ -77,33 +121,117 @@ function readErrorMessage(body: string, status: number, statusText: string): str
   return (message.trim() || statusText || `Request failed (HTTP ${status})`).slice(0, MAX_ERROR_LENGTH);
 }
 
-async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit): Promise<Response> {
+interface AuthSessionMemory {
+  sessionId: string | null;
+  csrfToken: string | null;
+  expiresAt: string | null;
+}
+
+export interface AuthSessionSnapshot {
+  authenticated: boolean;
+  csrfReady: boolean;
+  cookieUsable: boolean;
+  sessionId: string | null;
+  expiresAt: string | null;
+}
+
+let authMemory: AuthSessionMemory | null = null;
+/** True only after the cookie has been observed on an authenticated probe. */
+let preferCookieSession = false;
+let authBootstrap: Promise<AuthSessionStatusDto> | null = null;
+let authOperationQueue: Promise<void> = Promise.resolve();
+const unauthorizedListeners = new Set<() => void>();
+
+function enqueueAuthOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const run = authOperationQueue.then(operation, operation);
+  authOperationQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function emitUnauthorized(): void {
+  unauthorizedListeners.forEach((listener) => listener());
+}
+
+export function subscribeAuthFailure(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => unauthorizedListeners.delete(listener);
+}
+
+export function getAuthSessionSnapshot(): AuthSessionSnapshot {
+  return {
+    authenticated: authMemory !== null || preferCookieSession,
+    csrfReady: authMemory?.csrfToken != null,
+    cookieUsable: preferCookieSession,
+    sessionId: authMemory?.sessionId ?? null,
+    expiresAt: authMemory?.expiresAt ?? null,
+  };
+}
+
+function headersObject(input: HeadersInit | undefined): Record<string, string> {
+  if (!input) return {};
+  if (input instanceof Headers) {
+    const output: Record<string, string> = {};
+    input.forEach((value, key) => {
+      output[key] = value;
+    });
+    return output;
+  }
+  if (Array.isArray(input)) return Object.fromEntries(input);
+  return { ...input };
+}
+
+function csrfHeaderName(): 'x-opensui-csrf' {
+  return 'x-opensui-csrf';
+}
+
+interface SendOptions {
+  skipAuthorization?: boolean;
+  idempotencyKey?: string;
+}
+
+async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, options: SendOptions = {}): Promise<Response> {
   const headers: Record<string, string> = {
     'content-type': 'application/json',
-    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+    ...headersObject(init?.headers),
   };
-  if (config.token) headers.authorization = `Bearer ${config.token}`;
+  const method = (init?.method ?? 'GET').toUpperCase();
+  if (config.token && !options.skipAuthorization && !(preferCookieSession && authMemory?.csrfToken)) {
+    headers.authorization = `Bearer ${config.token}`;
+  }
+  if (MUTATING_METHODS.has(method) && authMemory?.csrfToken) headers[csrfHeaderName()] = authMemory.csrfToken;
+  if (options.idempotencyKey) headers['x-idempotency-key'] = options.idempotencyKey;
   try {
-    return await fetch(apiUrl(path, config), { ...init, headers, credentials: 'same-origin' });
+    // Cross-origin Tauri uses its memory-only bearer fallback and must not depend on credentialed CORS.
+    return await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include' });
   } catch {
     throw new ApiError('Cannot reach the OpenSUI daemon', 0);
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, options: SendOptions = {}): Promise<T> {
   let config = await ensureRuntimeConfig();
-  let response = await send(path, config, init);
+  let response = await send(path, config, init, options);
   if (response.status === 401 && isTauriRuntime()) {
     // The desktop daemon may have written or rotated its token since we last asked.
     const refreshed = await ensureRuntimeConfig(true);
     if (refreshed.token && refreshed.token !== config.token) {
       config = refreshed;
-      response = await send(path, config, init);
+      response = await send(path, config, init, options);
     }
   }
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    throw new ApiError(readErrorMessage(body, response.status, response.statusText), response.status);
+    const message = readErrorMessage(body, response.status, response.statusText);
+    const error = new ApiError(message, response.status);
+    const csrfRejected = error.status === 403 && message === 'csrf_required';
+    if (error.status === 401 || csrfRejected) {
+      // A later central rehydrate must probe the daemon again rather than reusing stale auth memory.
+      // Ordinary permission/scope 403s are operation failures, not evidence that the session died.
+      authMemory = null;
+      preferCookieSession = false;
+      emitUnauthorized();
+    }
+    throw error;
   }
   const body = await response.text();
   if (!body) return undefined as T;
@@ -114,16 +242,29 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
-function post<T>(path: string, body?: unknown): Promise<T> {
-  return request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
+function post<T>(path: string, body?: unknown, options: SendOptions = {}): Promise<T> {
+  return request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) }, options);
 }
 
-function patch<T>(path: string, body: unknown): Promise<T> {
-  return request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
+function patch<T>(path: string, body: unknown, options: SendOptions = {}): Promise<T> {
+  return request<T>(path, { method: 'PATCH', body: JSON.stringify(body) }, options);
+}
+
+function del<T>(path: string): Promise<T> {
+  return request<T>(path, { method: 'DELETE' });
 }
 
 function encodeId(id: string): string {
   return encodeURIComponent(id);
+}
+
+function query(params: Record<string, string | null | undefined>): string {
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value != null && value !== '') search.set(key, value);
+  });
+  const text = search.toString();
+  return text ? `?${text}` : '';
 }
 
 function scrubSecret(message: string, secret: string): string {
@@ -132,9 +273,215 @@ function scrubSecret(message: string, secret: string): string {
   return secret.length < 4 ? 'The daemon rejected the secret' : message.split(secret).join('[redacted]');
 }
 
+function unwrapArray<T>(payload: unknown, keys: string[]): T[] {
+  if (Array.isArray(payload)) return payload as T[];
+  if (typeof payload === 'object' && payload !== null) {
+    for (const key of keys) {
+      const value = (payload as Record<string, unknown>)[key];
+      if (Array.isArray(value)) return value as T[];
+    }
+  }
+  return [];
+}
+
+function applySessionDto(dto: { session_id?: string | null; csrf_token?: string | null; expires_at?: string | null }): void {
+  authMemory = {
+    sessionId: typeof dto.session_id === 'string' ? dto.session_id : null,
+    csrfToken: typeof dto.csrf_token === 'string' ? dto.csrf_token : null,
+    expiresAt: typeof dto.expires_at === 'string' ? dto.expires_at : null,
+  };
+}
+
+async function readAuthSession(): Promise<AuthSessionStatusDto> {
+  try {
+    return await request<AuthSessionStatusDto>('/api/auth/session', undefined, { skipAuthorization: true });
+  } catch (error) {
+    // Older daemons only implement `/api/auth/status`. Unknown auth endpoints are auth-gated on
+    // current mainline, so unauthenticated probes can produce 401 before routing ever yields 404/405.
+    if (!(error instanceof ApiError) || ![401, 403, 404, 405].includes(error.status)) throw error;
+    return await request<AuthSessionStatusDto>('/api/auth/status', undefined, { skipAuthorization: true });
+  }
+}
+
+/**
+ * Restore the cookie-backed session after reload. No bearer token is ever written to browser
+ * storage; a host-provided Tauri bootstrap token remains memory-only and is exchanged here.
+ */
+export async function bootstrapAuthSession(force = false): Promise<AuthSessionStatusDto> {
+  if (!force && authBootstrap) return authBootstrap;
+  const bootstrap = enqueueAuthOperation(async () => {
+    scrubPersistedDaemonTokens();
+    let status = await readAuthSession();
+    if (status.authenticated) {
+      applySessionDto(status);
+      preferCookieSession = true;
+      return status;
+    }
+    // A negative daemon probe is auth truth; stale CSRF material must never resurrect a session.
+    authMemory = null;
+    preferCookieSession = false;
+
+    const config = await ensureRuntimeConfig();
+    if (config.token && !isExplicitlyLocked()) {
+      try {
+        await createAuthSessionDirect(config.token);
+        const exchangedMemory = authMemory as AuthSessionMemory | null;
+        status = {
+          authenticated: true,
+          mode: preferCookieSession ? 'session' : 'bearer',
+          session_id: exchangedMemory?.sessionId ?? null,
+          csrf_token: exchangedMemory?.csrfToken ?? null,
+          expires_at: exchangedMemory?.expiresAt ?? null,
+        };
+      } catch (error) {
+        if (!(error instanceof ApiError) || !error.unauthorized) throw error;
+      }
+    }
+    return status;
+  });
+  // Cache only the in-flight probe. Successful sessions can expire or be revoked, so every later
+  // central rehydrate must ask the daemon for fresh authentication truth.
+  authBootstrap = bootstrap;
+  try {
+    return await bootstrap;
+  } finally {
+    if (authBootstrap === bootstrap) authBootstrap = null;
+  }
+}
+
+function exchangePathIsSafe(baseUrl: string): boolean {
+  return isTokenSafeTarget(baseUrl);
+}
+
+async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
+  const cleanToken = token.trim();
+  if (!cleanToken) throw new ApiError('Enter the daemon bootstrap token', 400);
+  const config = await ensureRuntimeConfig();
+  if (!exchangePathIsSafe(config.baseUrl)) {
+    throw new ApiError('Refusing to send the daemon bootstrap token to a remote cleartext host', 400);
+  }
+  const reply = await request<AuthSessionDto>(
+    '/api/auth/session',
+    {
+      method: 'POST',
+      body: '{}',
+      headers: {
+        authorization: `Bearer ${cleanToken}`,
+        'x-opensui-token': cleanToken,
+      },
+    },
+    // Explicit bootstrap headers above replace, rather than duplicate, the ambient memory-only token.
+    { skipAuthorization: true },
+  );
+  applySessionDto(reply);
+
+  // The cookie is invisible to JavaScript. Probe the session endpoint to learn whether the browser
+  // attached it; if not (notably the cross-origin Tauri WebView), keep the bearer fallback strictly
+  // in memory rather than persisting it anywhere.
+  try {
+    const probe = await readAuthSession();
+    if (probe.authenticated) {
+      if (probe.csrf_token) applySessionDto({ ...reply, csrf_token: probe.csrf_token });
+      preferCookieSession = true;
+    }
+  } catch {
+    // A transient probe failure must not discard the successful cookie login. Same-origin browsers
+    // are expected to carry the cookie on later requests; Tauri can still use memory-only bearer.
+    preferCookieSession = !isTauriRuntime();
+  }
+  if (isTauriRuntime() && !preferCookieSession) {
+    // Cross-origin desktop WebViews may be unable to use SameSite cookies. Retain the bootstrap
+    // credential strictly in memory for the bearer fallback; browser storage remains untouched.
+    setSessionToken(cleanToken);
+  } else {
+    setSessionToken(null);
+  }
+  return reply;
+}
+
+function createAuthSession(token: string): Promise<AuthSessionDto> {
+  return enqueueAuthOperation(() => createAuthSessionDirect(token));
+}
+
+async function logoutAuthSession(): Promise<AuthLogoutDto> {
+  return enqueueAuthOperation(async () => {
+    try {
+      const reply = await post<AuthLogoutDto>('/api/auth/logout');
+      authMemory = null;
+      preferCookieSession = false;
+      authBootstrap = null;
+      setSessionToken(null);
+      return reply;
+    } catch (error) {
+      // A 401 means the presented credential/session is already invalid. Network, 5xx, and CSRF
+      // failures are uncertain: retain the memory-only fallback so a later revocation retry is
+      // actually authenticated instead of failing because the client discarded its own credential.
+      if (error instanceof ApiError && error.status === 401) {
+        authMemory = null;
+        preferCookieSession = false;
+        authBootstrap = null;
+        setSessionToken(null);
+      }
+      throw error;
+    }
+  });
+}
+
+function clearAuthSession(): void {
+  authMemory = null;
+  preferCookieSession = false;
+  authBootstrap = null;
+  scrubPersistedDaemonTokens();
+}
+
+export interface OfflineQueueReceipt {
+  queued: true;
+  offline: true;
+  idempotencyKey: string;
+}
+
+export function isOfflineQueueReceipt(value: unknown): value is OfflineQueueReceipt {
+  return typeof value === 'object' && value !== null && (value as { offline?: unknown }).offline === true;
+}
+
+function offlineIdempotencyKey(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `offline-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+async function postOrQueue<T>(path: string, body: unknown = {}): Promise<T | OfflineQueueReceipt> {
+  const idempotencyKey = offlineIdempotencyKey();
+  try {
+    return await post<T>(path, body, { idempotencyKey });
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 0) throw error;
+    const action = await enqueueOfflineAction({ method: 'POST', path, body, idempotencyKey });
+    return { queued: true, offline: true, idempotencyKey: action.idempotencyKey };
+  }
+}
+
+async function executeOfflineAction(action: OfflineAction): Promise<unknown> {
+  return request(action.path, {
+    method: action.method,
+    body: action.body === undefined ? undefined : JSON.stringify(action.body),
+  }, { idempotencyKey: action.idempotencyKey });
+}
+configureOfflineExecutor(executeOfflineAction);
+
 export const api = {
   health: () => request<{ status: string; service: string; version: string; auth_required?: boolean }>('/health'),
   listProviders: () => request<ProviderCapability[]>('/api/providers'),
+
+  bootstrapAuthSession,
+  createAuthSession,
+  getAuthSession: () => bootstrapAuthSession(true),
+  readAuthSession,
+  logoutAuthSession,
+  logout: logoutAuthSession,
+  clearAuthSession,
+  getAuthSessionSnapshot,
+  subscribeAuthFailure,
 
   listAgents: () => request<Agent[]>('/api/agents'),
   createAgent: (body: CreateAgentRequest) => post<Agent>('/api/agents', body),
@@ -147,17 +494,24 @@ export const api = {
   forkThread: (threadId: string, body: { title?: string }) => post<Thread>(`/api/threads/${encodeId(threadId)}/fork`, body),
   listMessages: (threadId: string) => request<ThreadMessage[]>(`/api/threads/${encodeId(threadId)}/messages`),
   /** Replies with the agent's message, or with a queue receipt (see `isQueuedReply`). */
-  sendMessage: (threadId: string, content: string, mode: MessageMode) =>
-    post<ThreadMessage | { queued: true; mailbox_id?: string }>(`/api/threads/${encodeId(threadId)}/messages`, {
+  sendMessage: async (threadId: string, content: string, mode: MessageMode): Promise<ThreadMessage | { queued: true; mailbox_id?: string }> => {
+    const path = `/api/threads/${encodeId(threadId)}/messages`;
+    const body = {
       content,
       mode,
       // Older daemons ignore `mode`; this keeps "restart" meaning a clean provider context there too.
       fresh_context: mode === 'restart',
-    }),
+    };
+    // Freeform chat content is deliberately not written to the durable offline outbox: users can
+    // paste secrets into messages, and regex-shaped redaction cannot make transcript persistence safe.
+    return post<ThreadMessage | { queued: true; mailbox_id?: string }>(path, body);
+  },
   compactThread: (threadId: string) =>
     post<{ estimated_tokens: number; included_messages: number; omitted_messages: number }>(
       `/api/threads/${encodeId(threadId)}/compact`,
     ),
+  restoreCheckpoint: (threadId: string, checkpointId: string) =>
+    post<RestoreCheckpointResponseDto>(`/api/threads/${encodeId(threadId)}/checkpoints/${encodeId(checkpointId)}/restore`),
 
   delegateTask: (threadId: string, body: DelegateTaskRequest) =>
     post<DelegatedTask>(`/api/threads/${encodeId(threadId)}/delegate`, body),
@@ -189,12 +543,41 @@ export const api = {
   createMission: (body: CreateMissionRequest) => post<MissionSummaryDto>('/api/missions', body),
   pauseMission: (missionId: string) => post<MissionSummaryDto>(`/api/missions/${encodeId(missionId)}/pause`),
   resumeMission: (missionId: string) => post<MissionSummaryDto>(`/api/missions/${encodeId(missionId)}/resume`),
+  getMissionDag: (missionId: string) => request<MissionDagDto>(`/api/missions/${encodeId(missionId)}/dag`),
+  tickMission: (missionId: string) => postOrQueue<MissionTickResponseDto>(`/api/missions/${encodeId(missionId)}/tick`),
 
   listPlaybooks: () => request<PlaybookSummaryDto[]>('/api/playbooks'),
   createPlaybook: (body: CreatePlaybookRequest) => post<PlaybookSummaryDto>('/api/playbooks', body),
+  runPlaybook: (playbookId: string, payload: RunPlaybookRequest = {}) =>
+    post<PlaybookRunResponseDto>(`/api/playbooks/${encodeId(playbookId)}/run`, payload),
+
+  createTakeover: (threadId: string, reason?: string) =>
+    post<TakeoverResponseDto>(`/api/threads/${encodeId(threadId)}/takeovers`, reason ? { user_note: reason } : {}),
+  listTakeovers: async (threadId?: string): Promise<HumanTakeoverDto[]> =>
+    unwrapArray<HumanTakeoverDto>(await request<unknown>(`/api/takeovers${query({ thread_id: threadId ?? null })}`), ['takeovers']),
+  releaseTakeover: async (takeoverId: string, note?: string): Promise<TakeoverResponseDto> => {
+    // Wave 5 exposes `/release`; current mainline daemons already expose the equivalent `/resume`.
+    // Try the new canonical route first so both contracts remain usable during rollout.
+    try {
+      return await post<TakeoverResponseDto>(`/api/takeovers/${encodeId(takeoverId)}/release`, note ? { user_note: note } : {});
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 404) throw error;
+      return post<TakeoverResponseDto>(`/api/takeovers/${encodeId(takeoverId)}/resume`, note ? { user_note: note } : {});
+    }
+  },
+  resumeTakeover: (takeoverId: string, note?: string) =>
+    post<unknown>(`/api/takeovers/${encodeId(takeoverId)}/resume`, note ? { user_note: note } : {}),
+
+  scanRepoIndex: (repoPath?: string) => postOrQueue<RepoIndexScanResponseDto>('/api/index/scan', repoPath ? { repo_path: repoPath } : {}),
+  getWikiPages: (repoPath?: string) => request<WikiPagesResponseDto>(`/api/index/wiki${query({ repo_path: repoPath ?? null })}`),
+  regenerateWiki: (repoPath?: string) =>
+    post<WikiRegenerateResponseDto>('/api/index/wiki/regenerate', repoPath ? { repo_path: repoPath } : {}),
+  getWikiPage: (pageId: string) => request<WikiPageDetailDto>(`/api/index/wiki/${encodeId(pageId)}`),
 
   getQuotaLimits: () => request<QuotaLimitsResponse>('/api/quota/limits'),
   getQuotaCosts: () => request<QuotaCostsResponse>('/api/quota/costs'),
+  probeQuotaNow: () => postOrQueue<QuotaProbeResponseDto>('/api/quota/probe'),
+  ingestQuotaSnapshot: (body: QuotaSnapshotIngestRequest) => post<unknown>('/api/quota/snapshots', body),
   routeTask: (body: RouterRouteRequest) => post<RouterDecisionDto>('/api/router/route', body),
 
   listKnowledgeDirectives: () => request<KnowledgeDirectiveDto[]>('/api/knowledge/directives'),
@@ -202,9 +585,45 @@ export const api = {
   createContextPack: (body: ContextPackRequest) => post<ContextPackResultDto>('/api/index/context-pack', body),
 
   listForgePrs: () => request<ForgePrSummaryDto[]>('/api/forge/prs'),
+  trackForgePr: (body: TrackForgePrRequest) => post<ForgePrSummaryDto>('/api/forge/prs', body),
   getForgePrGuide: (prId: string) => request<ForgePrGuideDto>(`/api/forge/prs/${encodeId(prId)}/guide`),
+  readPrGuide: (prId: string) => request<ForgePrGuideDto>(`/api/forge/prs/${encodeId(prId)}/guide`),
+  regeneratePrGuide: (prId: string) =>
+    post<ForgePrGuideRegenerateResponseDto>(`/api/forge/prs/${encodeId(prId)}/guide/regenerate`),
   reviewForgePr: (prId: string, body: ForgeReviewRequest) =>
     post<ForgeReviewResponse>(`/api/forge/prs/${encodeId(prId)}/review`, body),
+
+  listAcpRegistry: async (): Promise<AcpRegistryCatalogDto> => {
+    const reply = await request<Record<string, unknown>>('/api/acp/registry');
+    const candidate = (reply.document ?? reply.registry ?? reply) as Partial<AcpRegistryDocumentDto>;
+    return {
+      ...reply,
+      ...candidate,
+      version: typeof candidate.version === 'string' ? candidate.version : 'unknown',
+      agents: Array.isArray(candidate.agents) ? candidate.agents : [],
+      extensions: Array.isArray(candidate.extensions) ? candidate.extensions : [],
+    } as AcpRegistryCatalogDto;
+  },
+  syncAcpRegistry: () => postOrQueue<AcpRegistrySyncResultDto>('/api/acp/registry/sync'),
+  installAcpAgent: (id: string, opts: InstallAcpAgentOptions = {}) =>
+    post<AcpAgentInstallResponseDto>(`/api/acp/registry/${encodeId(id)}/install`, opts),
+  rollbackAcpAgent: (id: string) => post<AcpAgentInstallResponseDto>(`/api/acp/registry/${encodeId(id)}/rollback`),
+  autoUpdateAcpRegistry: () => postOrQueue<AcpSyncReportDto>('/api/acp/registry/auto-update'),
+
+  listNotificationWebhooks: async (): Promise<NotificationWebhookDto[]> =>
+    unwrapArray<NotificationWebhookDto>(await request<unknown>('/api/notifications/webhooks'), ['webhooks']),
+  createNotificationWebhook: (body: CreateNotificationWebhookRequest) =>
+    post<NotificationWebhookDto>('/api/notifications/webhooks', body),
+  deleteNotificationWebhook: (id: string) => del<DeleteNotificationWebhookResponseDto>(`/api/notifications/webhooks/${encodeId(id)}`),
+
+  listIcsTokens: async (): Promise<IcsFeedTokenDto[]> =>
+    unwrapArray<IcsFeedTokenDto>(await request<unknown>('/api/routines/tokens'), ['tokens']),
+  createIcsToken: (body: CreateIcsTokenRequest) => post<IcsFeedTokenDto>('/api/routines/tokens', body),
+  revokeIcsToken: (token: string) => del<RevokeIcsTokenResponseDto>(`/api/routines/tokens/${encodeId(token)}`),
+
+  cleanupWorktree: (body: CleanupWorktreeRequest) => post<unknown>('/api/worktrees/cleanup', body),
+  startOAuthTunnel: (body: OAuthTunnelStartRequest) => post<unknown>('/api/oauth-tunnel/start', body),
+  completeOAuthTunnel: (body: OAuthTunnelCallbackRequest) => post<unknown>('/api/oauth-tunnel/callback', body),
 
   getSandboxCapabilities: () => request<SandboxCapabilitiesDto>('/api/sandbox/capabilities'),
 
@@ -215,3 +634,11 @@ export const api = {
   revokeConnectDevice: (deviceId: string) =>
     post<ConnectRevokeDeviceResponse>(`/api/connect/devices/${encodeId(deviceId)}/revoke`),
 };
+
+export function resetApiAuthForTests(): void {
+  authMemory = null;
+  preferCookieSession = false;
+  authBootstrap = null;
+  authOperationQueue = Promise.resolve();
+  unauthorizedListeners.clear();
+}

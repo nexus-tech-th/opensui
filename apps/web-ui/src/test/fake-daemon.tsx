@@ -199,6 +199,7 @@ export function createFakeDaemon() {
   const calls: RecordedCall[] = [];
   const overrides = new Map<string, Handler>();
   let offline = false;
+  let sessionActive = false;
 
   const builtIn = (call: RecordedCall): Response => {
     const path = call.path.split('?')[0];
@@ -211,6 +212,20 @@ export function createFakeDaemon() {
     switch (key) {
       case 'GET /health':
         return json({ status: 'ok', service: 'opensui-server', version: '0.1.0', auth_required: true });
+      case 'POST /api/auth/session': {
+        const token = call.headers.authorization?.replace(/^Bearer\s+/i, '') || call.headers['x-opensui-token'];
+        if (!token) return json({ error: 'unauthorized' }, 401);
+        sessionActive = true;
+        return json({ session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' });
+      }
+      case 'GET /api/auth/session':
+      case 'GET /api/auth/status':
+        return json(sessionActive
+          ? { authenticated: true, mode: 'session', session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' }
+          : { authenticated: false, mode: 'none' });
+      case 'POST /api/auth/logout':
+        sessionActive = false;
+        return json({ logged_out: true });
       case 'GET /api/providers':
         return json(data.providers);
       case 'GET /api/agents':
@@ -227,6 +242,18 @@ export function createFakeDaemon() {
         return json({ providers: [], global_human_reserve_pct: 20 });
       case 'GET /api/quota/costs':
         return json({ total_usd_today: 0, total_usd_month: 0, by_provider: [] });
+      case 'POST /api/quota/probe':
+        return json({ probed_at: NOW, accounts: [], account_count: 0, ok_count: 0 });
+      case 'POST /api/acp/registry/sync':
+        return json({
+          document: { version: '1', agents: [], extensions: [] },
+          source: 'network',
+          etag: 'fake-etag',
+          used_cache_fallback: false,
+          overridden_agents: [],
+        });
+      case 'POST /api/index/wiki/regenerate':
+        return json({ repo_index_id: 'idx_fake', page_count: 0, pages: [] });
       case 'GET /api/knowledge/directives':
         return json([]);
       case 'GET /api/forge/prs':

@@ -1,6 +1,8 @@
 import { readChoice, readStringList } from '../lib/prefs';
 import { isoNow } from '../lib/utils';
+import { normalizeMissionSummary } from '../lib/wire';
 import type {
+  AcpRegistryCatalogDto,
   Agent,
   AgentStatus,
   AttentionItem,
@@ -9,11 +11,16 @@ import type {
   ConnectPairingSessionDto,
   DelegatedTask,
   ForgePrGuideDto,
+  HumanTakeoverDto,
+  IcsFeedTokenDto,
   MessageMode,
+  MissionDagDto,
   MissionSummaryDto,
+  NotificationWebhookDto,
   PlaybookSummaryDto,
   Thread,
   ThreadMessage,
+  WikiPageSummaryDto,
   WsServerEvent,
 } from '../types/protocol';
 import {
@@ -73,7 +80,13 @@ export interface WorkspaceState {
   delegationsByThread: Record<string, DelegatedTask[]>;
   attention: AttentionItem[];
   missions: MissionSummaryDto[];
+  missionDagsById: Record<string, MissionDagDto>;
+  takeovers: HumanTakeoverDto[];
   playbooks: PlaybookSummaryDto[];
+  wikiPages: WikiPageSummaryDto[];
+  acpRegistry: AcpRegistryCatalogDto | null;
+  notificationWebhooks: NotificationWebhookDto[];
+  icsTokens: IcsFeedTokenDto[];
   quotaLimits: WorkspaceSnapshot['quotaLimits'];
   quotaCosts: WorkspaceSnapshot['quotaCosts'];
   knowledgeDirectives: WorkspaceSnapshot['knowledgeDirectives'];
@@ -93,10 +106,13 @@ export interface WorkspaceState {
   /** Attention id → vault item name. Names only: secrets and references never enter state. */
   vaultReceipts: Record<string, string>;
   composerSeed: { text: string; nonce: number } | null;
+  /** Unsent composer text, isolated by thread so drafts can never cross threads. */
+  draftsByThread: Record<string, string>;
   /** Rises each time the viewer presses Send, so the chat knows to bring them to their message. */
   viewerSendCount: number;
   selectedAgentId: string | null;
   selectedThreadId: string | null;
+  selectedMissionId: string | null;
   activeView: ViewKey;
   theme: ThemeKey;
   backdrop: BackdropKey;
@@ -123,6 +139,7 @@ export type Action =
   | { type: 'set-view'; view: ViewKey }
   | { type: 'select-agent'; agentId: string }
   | { type: 'select-thread'; threadId: string }
+  | { type: 'select-mission'; missionId: string | null }
   | { type: 'set-theme'; theme: ThemeKey }
   | { type: 'set-backdrop'; backdrop: BackdropKey }
   | { type: 'set-pinned'; agentIds: string[] }
@@ -133,6 +150,7 @@ export type Action =
   | { type: 'dismiss-notice'; id: number }
   | { type: 'set-busy'; key: string; busy: boolean }
   | { type: 'seed-composer'; text: string; nonce: number }
+  | { type: 'set-thread-draft'; threadId: string; draft: string }
   | { type: 'upsert-agent'; agent: Agent }
   | { type: 'upsert-thread'; thread: Thread }
   | { type: 'upsert-message'; message: ThreadMessage }
@@ -148,7 +166,14 @@ export type Action =
   | { type: 'update-agent-status'; agentId: string; status: AgentStatus }
   | { type: 'update-thread-context'; threadId: string; used: number; limit: number }
   | { type: 'upsert-mission'; mission: MissionSummaryDto }
+  | { type: 'set-mission-dag'; missionId: string; dag: MissionDagDto }
+  | { type: 'set-takeovers'; takeovers: HumanTakeoverDto[] }
+  | { type: 'upsert-takeover'; takeover: HumanTakeoverDto }
   | { type: 'upsert-playbook'; playbook: PlaybookSummaryDto }
+  | { type: 'set-wiki-pages'; pages: WikiPageSummaryDto[] }
+  | { type: 'set-acp-registry'; registry: AcpRegistryCatalogDto | null }
+  | { type: 'set-notification-webhooks'; webhooks: NotificationWebhookDto[] }
+  | { type: 'set-ics-tokens'; tokens: IcsFeedTokenDto[] }
   | { type: 'set-active-pairing'; pairing: ConnectPairingSessionDto | null }
   | { type: 'pairing-completed'; result: ConnectPairCompleteResponse }
   | { type: 'clear-pairing-result' }
@@ -174,7 +199,13 @@ export function createInitialWorkspaceState(): WorkspaceState {
     delegationsByThread: {},
     attention: [],
     missions: [],
+    missionDagsById: {},
+    takeovers: [],
     playbooks: [],
+    wikiPages: [],
+    acpRegistry: null,
+    notificationWebhooks: [],
+    icsTokens: [],
     quotaLimits: null,
     quotaCosts: null,
     knowledgeDirectives: [],
@@ -192,9 +223,11 @@ export function createInitialWorkspaceState(): WorkspaceState {
     busy: {},
     vaultReceipts: {},
     composerSeed: null,
+    draftsByThread: {},
     viewerSendCount: 0,
     selectedAgentId: null,
     selectedThreadId: null,
+    selectedMissionId: null,
     activeView: 'home',
     theme: readChoice(THEME_PREF_KEY, THEMES, 'day'),
     backdrop: readChoice(BACKDROP_PREF_KEY, BACKDROPS, 'caustics'),
@@ -367,6 +400,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'panel-retrying':
       return { ...state, retryingPanels: { ...state.retryingPanels, [action.panel]: action.retrying } };
     case 'panel-loaded': {
+      if (state.connectionMode === 'locked') return state;
       const { [action.panel]: _cleared, ...panelErrors } = state.panelErrors;
       const next = { ...state, ...action.data, panelErrors };
       if (action.panel !== 'agents' && action.panel !== 'threads') return next;
@@ -378,6 +412,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'thread-loading':
       return { ...state, threadStatus: { ...state.threadStatus, [action.threadId]: 'loading' } };
     case 'thread-loaded': {
+      if (state.connectionMode === 'locked') return state;
       const existing = state.messagesByThread[action.threadId] ?? [];
       const messages = mergeCanonical(existing, action.messages);
       const { [action.threadId]: _cleared, ...threadErrors } = state.threadErrors;
@@ -421,6 +456,11 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
         sidebarOpen: false,
       };
     }
+    case 'select-mission':
+      if (action.missionId === null) return { ...state, selectedMissionId: null };
+      return state.missions.some((mission) => mission.id === action.missionId)
+        ? { ...state, selectedMissionId: action.missionId, activeView: 'missions' }
+        : state;
     case 'set-theme':
       return { ...state, theme: action.theme };
     case 'set-backdrop':
@@ -454,6 +494,12 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     }
     case 'seed-composer':
       return { ...state, composerSeed: { text: action.text, nonce: action.nonce } };
+    case 'set-thread-draft': {
+      const draftsByThread = { ...state.draftsByThread };
+      if (action.draft) draftsByThread[action.threadId] = action.draft;
+      else delete draftsByThread[action.threadId];
+      return { ...state, draftsByThread };
+    }
     case 'upsert-agent':
       return {
         ...state,
@@ -520,6 +566,20 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       return { ...state, missions: upsertById(state.missions, action.mission) };
     case 'upsert-playbook':
       return { ...state, playbooks: upsertById(state.playbooks, action.playbook) };
+    case 'set-mission-dag':
+      return { ...state, missionDagsById: { ...state.missionDagsById, [action.missionId]: action.dag } };
+    case 'set-takeovers':
+      return { ...state, takeovers: action.takeovers };
+    case 'upsert-takeover':
+      return { ...state, takeovers: upsertById(state.takeovers, action.takeover) };
+    case 'set-wiki-pages':
+      return { ...state, wikiPages: action.pages };
+    case 'set-acp-registry':
+      return { ...state, acpRegistry: action.registry };
+    case 'set-notification-webhooks':
+      return { ...state, notificationWebhooks: action.webhooks };
+    case 'set-ics-tokens':
+      return { ...state, icsTokens: action.tokens };
     case 'set-active-pairing':
       return { ...state, activePairing: action.pairing, pairingResult: null };
     case 'pairing-completed':
@@ -585,6 +645,23 @@ function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceSt
       return workspaceReducer(state, { type: 'upsert-attention', item: event.item });
     case 'attention_resolved':
       return removeAttention(state, event.attention_id);
+    case 'mission_updated': {
+      const incoming = normalizeMissionSummary(event.mission);
+      if (!incoming.id) return state;
+      const previous = state.missions.find((mission) => mission.id === incoming.id);
+      const mission = normalizeMissionSummary(event.mission, previous);
+      return {
+        ...state,
+        missions: state.missions.some((item) => item.id === mission.id)
+          ? state.missions.map((item) => (item.id === mission.id ? mission : item))
+          : [...state.missions, mission],
+      };
+    }
+    case 'quota_updated':
+    case 'notification_dispatched':
+      // These are intentionally lightweight signals. Panels re-read their detailed DTOs on the
+      // next refresh; consuming them must never make the whole workspace reducer brittle.
+      return state;
     default:
       return state;
   }
