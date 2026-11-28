@@ -1506,6 +1506,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "opensui-forge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "hmac",
+ "opensui-db",
+ "opensui-vault",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "opensui-github"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "opensui-db",
+ "opensui-forge",
+ "opensui-vault",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "opensui-mcp"
 version = "0.1.0"
 dependencies = [

@@ -7,6 +7,8 @@ members = [
     "crates/opensui-worktree",
     "crates/opensui-acp",
     "crates/opensui-mcp",
+    "crates/opensui-forge",
+    "crates/opensui-github",
     "crates/opensui-engine",
     "crates/opensui-server",
     "crates/opensui-cli",
@@ -53,5 +55,7 @@ opensui-vault = { path = "crates/opensui-vault" }
 opensui-worktree = { path = "crates/opensui-worktree" }
 opensui-acp = { path = "crates/opensui-acp" }
 opensui-mcp = { path = "crates/opensui-mcp" }
+opensui-forge = { path = "crates/opensui-forge" }
+opensui-github = { path = "crates/opensui-github" }
 opensui-engine = { path = "crates/opensui-engine" }
 opensui-server = { path = "crates/opensui-server" }
