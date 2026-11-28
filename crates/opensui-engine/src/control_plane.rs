@@ -4,10 +4,9 @@ use chrono::{DateTime, Datelike, Utc};
 use opensui_connect::pairing::normalize_short_code;
 use opensui_connect::{sas_from_transcript_hash, PairingSessionConfig, RevocationRecord};
 use opensui_forge::{
-    ActorIdentity, CheckRun, CiSummary, CoalescePolicy, DecisionSummary, DeliveryOutcome,
-    DeliveryRecordInput, ForgeRepository, GuideCoverage, GuideFile, GuideStop, Mergeability,
-    PullRequestDetail, PullRequestFile, PullRequestState, ReviewDecision, ReviewGuide,
-    VerificationProof, WebhookRequest, WebhookVerifier,
+    ActorIdentity, CheckRun, CoalescePolicy, DeliveryOutcome, DeliveryRecordInput, ForgeRepository,
+    Mergeability, PullRequestDetail, PullRequestFile, PullRequestState, ReviewDecision,
+    WebhookRequest, WebhookVerifier,
 };
 use opensui_index::{
     ContextCitation, ContextPackBuilder, ContextPackInput, ContextRole, RepoIndexer, VerifiedRecipe,
@@ -85,13 +84,13 @@ pub struct QuotaProviderLimitDto {
     pub account_id: String,
     pub provider_id: String,
     pub label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub account_email: Option<String>,
     pub used_pct: f64,
     pub remaining_pct: f64,
     pub human_reserve_pct: f64,
     pub burn_rate_pct_per_hour: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub reset_at: Option<DateTime<Utc>>,
     pub status: String,
     pub active_model: String,
@@ -109,7 +108,7 @@ pub struct ForgePrDto {
     pub checks_state: String,
     pub risk_level: String,
     pub estimated_review_seconds: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub url: Option<String>,
 }
 
@@ -129,7 +128,7 @@ pub struct ConnectPairingDto {
 pub struct SandboxCapabilitiesDto {
     pub active_tier: String,
     pub bwrap_available: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub container_runtime: Option<String>,
     pub tiers: Vec<SandboxTierDto>,
 }
@@ -343,6 +342,18 @@ impl OrchestratorEngine {
         repo_path: Option<&str>,
         goal: Option<&str>,
     ) -> EngineResult<MissionSummaryDto> {
+        self.create_mission_with_config(title, mode, repo_path, goal, None)
+            .await
+    }
+
+    pub async fn create_mission_with_config(
+        &self,
+        title: &str,
+        mode: &str,
+        repo_path: Option<&str>,
+        goal: Option<&str>,
+        config: Option<&Value>,
+    ) -> EngineResult<MissionSummaryDto> {
         if title.trim().is_empty() {
             return Err(EngineError::InvalidState(
                 "mission title cannot be empty".into(),
@@ -400,15 +411,26 @@ impl OrchestratorEngine {
             }
         };
         let now = Utc::now();
+        let mut mission_config = json!({ "created_by": "api" });
+        if let Some(config) = config {
+            let redacted_config = self.redaction().redact_json(config);
+            if let (Some(base), Some(extra)) =
+                (mission_config.as_object_mut(), redacted_config.as_object())
+            {
+                for (key, value) in extra {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+        }
         let mission = Mission {
             id: opensui_missions::new_id("mis"),
             kind: parse_mission_kind(mode)?,
             name: title.trim().to_string(),
             goal_prompt: self.redaction().redact_text(goal.unwrap_or(title)),
-            owner_agent_id,
+            owner_agent_id: owner_agent_id.clone(),
             orchestrator_thread_id: None,
             status: MissionStatus::Active,
-            config: json!({ "created_by": "api" }),
+            config: mission_config.clone(),
             policy: json!({ "interactive_reserve_percent": 20.0 }),
             target_repos: repo_path.into_iter().map(str::to_string).collect(),
             confidence_score: None,
@@ -420,18 +442,36 @@ impl OrchestratorEngine {
             created_at: now,
             updated_at: now,
         };
+        // A mission is a living control-plane object, not a database-only projection.
+        // Give it a dedicated durable orchestrator thread before the first scheduler tick.
+        let orchestrator_thread = self
+            .create_root_thread(
+                &owner_agent_id,
+                &format!("Mission orchestrator: {}", mission.name),
+                repo_path,
+            )
+            .await?;
+        let mut mission = mission;
+        mission.orchestrator_thread_id = Some(orchestrator_thread.id.clone());
         self.mission_repo.insert_mission(&mission).await?;
+        self.initialize_mission_plan(
+            &mission,
+            Some(&orchestrator_thread.id),
+            Some(&mission_config),
+        )
+        .await?;
         self.mission_repo
             .record_mission_event(
                 &mission.id,
                 None,
                 "mission.created",
-                json!({"title": mission.name}),
+                json!({"title": mission.name, "orchestrator_thread_id": orchestrator_thread.id}),
                 "system",
                 now,
             )
             .await?;
-        Ok(mission_summary(&mission, &[]))
+        let items = self.mission_repo.list_mission_items(&mission.id).await?;
+        Ok(mission_summary(&mission, &items))
     }
 
     pub async fn get_mission_summary(&self, mission_id: &str) -> EngineResult<MissionSummaryDto> {
@@ -1104,6 +1144,31 @@ impl OrchestratorEngine {
                 last_exit_code: None,
             })
             .collect();
+        let mut retrieval = RetrievalContext::for_repo(repo_path, ConsumerRole::Worker);
+        retrieval.query = query.to_string();
+        retrieval.target_paths = target_symbols
+            .iter()
+            .take(4)
+            .map(|s| s.file_path.clone())
+            .collect();
+        retrieval.visible_scope_ids =
+            vec![repo_path.to_string(), "global".into(), "personal".into()];
+        let directive_hits =
+            DirectiveRetriever::new(self.knowledge_repo.clone(), self.redaction().clone())
+                .retrieve(&retrieval)
+                .await
+                .unwrap_or_default();
+        let directives_and_memory = directive_hits
+            .iter()
+            .take(6)
+            .map(|hit| ContextCitation {
+                text: format!("{}\n{}", hit.name, hit.rendered_excerpt),
+                path: Some(hit.citation.clone()),
+                start_line: None,
+                end_line: None,
+                source_kind: format!("directive:{}", hit.directive_kind),
+            })
+            .collect::<Vec<_>>();
         let mut pack = ContextPackBuilder::new().build(ContextPackInput {
             mission_title: query.to_string(),
             mission_id: None,
@@ -1125,7 +1190,7 @@ impl OrchestratorEngine {
             target_symbols,
             dependency_edges: snapshot.edges.iter().take(12).cloned().collect(),
             recipes,
-            directives_and_memory: Vec::new(),
+            directives_and_memory,
             prior_failures: Vec::new(),
         });
         pack.rendered_md = self.redaction().redact_text(&pack.rendered_md);
@@ -1265,6 +1330,13 @@ impl OrchestratorEngine {
             "merged" => PullRequestState::Merged,
             _ => PullRequestState::Open,
         };
+        let unified_diff = body
+            .get("unified_diff")
+            .and_then(Value::as_str)
+            .map(|diff| {
+                let redacted = self.redaction().redact_text(diff);
+                redacted.chars().take(64_000).collect::<String>()
+            });
         let now = Utc::now();
         let detail = PullRequestDetail {
             provider: body
@@ -1338,10 +1410,30 @@ impl OrchestratorEngine {
             closed_at: None,
             merge_commit_sha: None,
             merge_queue_removal_id: None,
-            raw: json!({}),
+            raw: json!({"unified_diff": unified_diff}),
         };
         let repo_store = ForgeRepository::new(self.db());
         let pr_id = repo_store.upsert_pull_request(&detail).await?;
+        if let Some(thread_id) = body.get("thread_id").and_then(Value::as_str) {
+            if self.db().get_thread(thread_id).await.is_ok() {
+                let initial = opensui_forge::PrWatchState {
+                    baseline_head_sha: Some(detail.head_sha.clone()),
+                    head_sha: Some(detail.head_sha.clone()),
+                    ..Default::default()
+                };
+                repo_store
+                    .upsert_watch(
+                        thread_id,
+                        &pr_id,
+                        opensui_forge::WatchUntil::Checks,
+                        &initial,
+                    )
+                    .await?;
+            }
+        }
+        repo_store
+            .mark_review_guides_stale_for_new_head(&pr_id, &detail.head_sha)
+            .await?;
         self.generate_and_store_review_guide(&pr_id, &detail)
             .await?;
         let row = sqlx::query("SELECT * FROM pull_requests WHERE id = ?")
@@ -1356,96 +1448,32 @@ impl OrchestratorEngine {
         pr_id: &str,
         detail: &PullRequestDetail,
     ) -> EngineResult<String> {
-        let (risk, seconds) =
-            risk_and_review_seconds(detail.additions, detail.deletions, detail.changed_files);
-        let mut stops = Vec::new();
-        for (ix, file) in detail.files.iter().take(6).enumerate() {
-            stops.push(GuideStop {
-                id: format!("stop-{}", ix + 1),
-                title: format!("Review {}", file.path),
-                summary: format!(
-                    "Inspect the behavior change in `{}` and compare it with the PR intent.",
-                    file.path
-                ),
-                attention: None,
-                excerpts: vec![],
-                files: vec![GuideFile {
-                    path: file.path.clone(),
-                    note: "changed in this pull request".into(),
-                }],
-                notes: vec![],
-                questions: vec![],
-            });
-        }
-        if stops.is_empty() {
-            stops.push(GuideStop {
-                id: "stop-1".into(),
-                title: "Review pull request intent".into(),
-                summary: format!(
-                    "Confirm `{}` matches the requested outcome and verification evidence.",
-                    detail.title
-                ),
-                attention: None,
-                excerpts: vec![],
-                files: vec![],
-                notes: vec![],
-                questions: vec![],
-            });
-        }
-        let guide = ReviewGuide {
-            head_sha: detail.head_sha.clone(),
-            generated_at: Utc::now(),
-            guide_version: 1,
-            decision_summary: DecisionSummary {
-                one_liner: format!(
-                    "{}: {} files, +{}/-{} lines",
-                    detail.title, detail.changed_files, detail.additions, detail.deletions
-                ),
-                merge_recommendation: if risk == "high" {
-                    "review carefully before merge"
-                } else {
-                    "review normally"
-                }
-                .into(),
-                confidence: "heuristic-local".into(),
-                estimated_review_seconds: seconds,
-            },
-            risk_heatmap: vec![],
-            architecture_flow: vec![
-                "Read PR summary".into(),
-                "Walk changed files".into(),
-                "Check verification evidence".into(),
-            ],
-            verification_proof: VerificationProof {
-                commands: vec![],
-                ci_summary: CiSummary {
-                    required_passing: 0,
-                    required_pending: 0,
-                    required_failed: 0,
-                },
-                coverage_notes: "Local tracked projection; connect forge sync for live CI proof."
-                    .into(),
-                visual_evidence: vec![],
-            },
-            stops,
-            mechanical_groups: vec![],
-            unresolved_questions: vec![],
-            coverage: GuideCoverage {
-                changed_files: detail.changed_files,
-                covered_files: detail.files.len() as u32,
-                generated_excluded: 0,
-                generated_excluded_files: vec![],
-            },
-            stale: false,
-        };
+        let unified_diff = detail
+            .raw
+            .get("unified_diff")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        // P1-14: `ready` is reserved for guides grounded in real parsed diff evidence
+        // with complete coverage; everything else degrades honestly.
+        let has_diff_evidence =
+            opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
+        let generated =
+            opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
+                opensui_forge::ReviewGuideInput::from_detail(detail, unified_diff),
+            )?;
         Ok(ForgeRepository::new(self.db())
-            .insert_review_guide(pr_id, &guide, true)
+            .insert_review_guide_with_status(
+                pr_id,
+                &generated.guide,
+                generated.coverage_complete,
+                has_diff_evidence,
+            )
             .await?)
     }
 
     pub async fn read_pr_guide(&self, pr_id: &str) -> EngineResult<Value> {
         let row = sqlx::query(
-            "SELECT * FROM pr_review_guides WHERE pull_request_id = ? AND status = 'ready' ORDER BY generated_at DESC LIMIT 1",
+            "SELECT * FROM pr_review_guides WHERE pull_request_id = ? AND status IN ('ready','degraded') ORDER BY generated_at DESC LIMIT 1",
         ).bind(pr_id).fetch_optional(self.db().pool()).await?
         .ok_or_else(|| EngineError::InvalidState(format!("review guide not found for PR {pr_id}")))?;
         let decision: Value = serde_json::from_str(&row.get::<String, _>("decision_summary_json"))?;
@@ -1464,12 +1492,24 @@ impl OrchestratorEngine {
             "explanation": stop.get("summary").and_then(Value::as_str).unwrap_or(""),
             "risk_note": stop.get("attention").and_then(|a| a.get("note")).and_then(Value::as_str),
         })).collect::<Vec<_>>();
+        let status = row.get::<String, _>("status");
+        let coverage_complete = row.get::<i64, _>("coverage_complete") != 0;
+        // P1-14: evidence state is explicit — reviewers must see whether this guide is
+        // grounded in real parsed diff evidence or degraded.
+        let evidence_state = if status == "ready" && coverage_complete {
+            "diff_grounded"
+        } else {
+            "insufficient_diff_evidence"
+        };
         let out = json!({
             "pr_id": pr_id,
             "summary": decision.get("one_liner").and_then(Value::as_str).unwrap_or("Review this pull request"),
             "risk_level": risk,
             "estimated_review_seconds": decision.get("estimated_review_seconds").and_then(Value::as_u64).unwrap_or(60),
             "walkthrough_steps": steps,
+            "status": status,
+            "coverage_complete": coverage_complete,
+            "evidence_state": evidence_state,
         });
         Ok(self.redaction().redact_json(&out))
     }
@@ -1522,6 +1562,7 @@ impl OrchestratorEngine {
         signature: Option<&str>,
         timestamp: Option<&str>,
         body: &[u8],
+        github_event: Option<&str>,
     ) -> EngineResult<Value> {
         let row = sqlx::query("SELECT signing_secret_ref, signing_scheme, source_kind FROM webhook_triggers WHERE id = ? AND enabled = 1")
             .bind(trigger_id).fetch_optional(self.db().pool()).await?
@@ -1539,6 +1580,8 @@ impl OrchestratorEngine {
             .map_err(|e| {
                 EngineError::InvalidState(format!("webhook signing secret unavailable: {e}"))
             })?;
+        // Real GitHub webhooks carry X-Hub-Signature-256/X-GitHub-Delivery/X-GitHub-Event
+        // but no timestamp header. Timestamps are still validated whenever present.
         let verifier = WebhookVerifier::github(secret)?.allow_missing_timestamp();
         let verified = verifier
             .verify(
@@ -1549,11 +1592,17 @@ impl OrchestratorEngine {
         let payload: Value =
             serde_json::from_slice(body).unwrap_or_else(|_| json!({"raw":"unparseable"}));
         let payload = self.redaction().redact_json(&payload);
-        let event_type = payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("webhook")
-            .to_string();
+        // P2-7: the X-GitHub-Event header is the semantic event type; the payload
+        // `action` is a subtype/metadata field, not the event identity.
+        let event_type = github_event
+            .map(str::to_string)
+            .or_else(|| {
+                payload
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "webhook".to_string());
         let repository = payload
             .get("repository")
             .and_then(|r| r.get("full_name"))
@@ -1779,53 +1828,78 @@ impl OrchestratorEngine {
                 "pairing short code does not match session".into(),
             ));
         }
-        // This endpoint is the host-side completion step after the device has scanned/typed
-        // the one-time code. Host approval is explicit here; consume remains single-use and
-        // attempt/expiry capped in the pairing engine.
-        self.pairing_engine.approve_on_host(session_id)?;
-        self.pairing_engine.consume(session_id)?;
-        let transcript = blake3::hash(
-            format!(
-                "opensui-noise-transcript:{}:{}",
-                session_id,
-                normalize_short_code(short_code)?
+        // P1-9: caller-asserted `remote_noise` payloads (self-computed transcript hashes
+        // and self-derived SAS strings) prove NOTHING about a real Noise_XXpsk3 handshake.
+        // The only admissible HTTP enrollment is an explicit operator local-TOFU flow that
+        // is never labelled noise-verified. Daemon-verified Noise enrollment happens only
+        // inside the relay/transport Noise path where the daemon itself computes and binds
+        // the transcript hash.
+        if body.get("remote_noise").is_some() {
+            return Err(EngineError::PermissionDenied(
+                "self-asserted remote_noise enrollment is rejected: use explicit mode=local_tofu or a daemon-verified Noise handshake".into(),
+            ));
+        }
+        let mode = body.get("mode").and_then(Value::as_str).unwrap_or("");
+        if mode != "local_tofu" {
+            return Err(EngineError::InvalidState(
+                "pair completion requires explicit mode=local_tofu or a daemon-verified Noise handshake".into(),
+            ));
+        }
+        let remote = body.get("local_tofu").ok_or_else(|| {
+            EngineError::InvalidState(
+                "local_tofu enrollment requires a local_tofu device evidence object".into(),
             )
-            .as_bytes(),
-        );
-        let mut hash32 = [0u8; 32];
-        hash32.copy_from_slice(transcript.as_bytes());
-        let sas = sas_from_transcript_hash(&hash32);
-        let device_name = body
-            .get("device_name")
-            .and_then(Value::as_str)
-            .unwrap_or("OpenSUI Mobile");
-        let platform = body
-            .get("platform")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let fp_material = blake3::hash(format!("device:{session_id}:{sas}").as_bytes())
-            .to_hex()
-            .to_string();
+        })?;
+        let device_value = remote
+            .get("device")
+            .cloned()
+            .ok_or_else(|| EngineError::InvalidState("local_tofu.device is required".into()))?;
+        let device: opensui_connect::DeviceIdentityV1 = serde_json::from_value(device_value)?;
+        // P1-9 R3b: local TOFU enrollment carries NO transcript/SAS material whatsoever.
+        // Provenance is persisted as `local-tofu` — never `remote-noise-xxpsk3` — so a
+        // TOFU-paired device can never impersonate a Noise-verified one downstream.
+        let input = opensui_connect::LocalTofuEnrollmentInput {
+            pairing_session_id: session_id.to_string(),
+            environment_id: remote
+                .get("environment_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&self.environment_id)
+                .to_string(),
+            device,
+            requested_scopes: remote
+                .get("requested_scopes")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["read-only".into()]),
+            parent_scopes: vec![
+                "full-access".into(),
+                "task-delegate".into(),
+                "read-only".into(),
+                "approval-required".into(),
+            ],
+            device_expires_at: None,
+        };
+        let enrollment = self
+            .pairing_engine
+            .complete_local_tofu_enrollment(&self.connect_identity, input)?;
         let device = self
             .connect_repo
-            .insert_device(opensui_connect::NewConnectDevice {
-                environment_id: self.environment_id.clone(),
-                label: device_name.to_string(),
-                platform: platform.to_string(),
-                app_version: None,
-                noise_public_key: format!("noise:{}", &fp_material[..32]),
-                signing_public_key: format!("sign:{}", &fp_material[..32]),
-                key_fingerprint: format!("noise:{}", &fp_material[..16]),
-                signing_key_fingerprint: format!("sign:{}", &fp_material[..16]),
-                scopes: vec!["task-delegate".into(), "read-only".into()],
-                paired_via: "qr".into(),
-                expires_at: None,
-            })
+            .insert_device_with_id(&enrollment.grant.device_id, enrollment.new_device)
             .await?;
         self.connect_repo.mark_device_trusted(&device.id).await?;
+        let sas = enrollment.sas.clone();
         let _ = self.connect_repo.consume_pairing_session(session_id).await;
         Ok(json!({
             "device": device,
+            "device_id": device.id,
+            "name": device.label,
+            "access_level": "operator_tofu",
+            "verification_state": "operator_tofu",
             "sas_fingerprint": sas,
             "verified": true,
         }))
@@ -1934,16 +2008,13 @@ impl OrchestratorEngine {
 
     pub async fn routine_ics_feed(&self, token: &str) -> EngineResult<String> {
         let token = token.strip_suffix(".ics").unwrap_or(token);
-        let agent_id: Option<String> =
-            sqlx::query_scalar("SELECT agent_id FROM ics_feed_tokens WHERE token = ?")
-                .bind(token)
-                .fetch_optional(self.db().pool())
-                .await?;
-        let Some(agent_id) = agent_id else {
+        let valid = self.db().validate_ics_feed_token(token).await?;
+        let Some(valid_token) = valid else {
             return Err(EngineError::PermissionDenied(
-                "private ICS feed token is invalid".into(),
+                "private ICS feed token is invalid or revoked".into(),
             ));
         };
+        let agent_id = valid_token.agent_id;
         let rows = sqlx::query(
             "SELECT * FROM routines WHERE enabled = 1 AND agent_id = ? ORDER BY created_at ASC",
         )

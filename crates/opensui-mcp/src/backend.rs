@@ -119,4 +119,34 @@ pub trait ControlPlaneBackend: Send + Sync {
         caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError>;
+
+    async fn mission_dag(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn takeover_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn wiki_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn pull_request_watch(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
+
+    async fn quota_probe(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError>;
 }

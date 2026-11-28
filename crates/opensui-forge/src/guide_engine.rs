@@ -800,6 +800,18 @@ pub fn parse_numstat(numstat: &str) -> Vec<PullRequestFile> {
 /// Parse enough unified-diff structure to produce truthful hunks, line ranges, statuses,
 /// and evidence snippets. Binary or oversized files may have no hunks; callers keep those
 /// files covered through metadata rather than pretending line evidence exists.
+/// Shared evidence test for review-guide readiness: `ready` requires REAL parsed diff
+/// entries — at least one file with at least one parsed hunk — not merely a non-empty
+/// `unified_diff` string. Binary-only or malformed diffs degrade honestly.
+pub fn has_parsed_diff_evidence(unified_diff: Option<&str>) -> bool {
+    let Some(diff) = unified_diff else { return false };
+    if diff.trim().is_empty() {
+        return false;
+    }
+    let parsed = parse_unified_diff(diff);
+    !parsed.files.is_empty() && parsed.files.values().any(|f| !f.hunks.is_empty())
+}
+
 pub fn parse_unified_diff(diff: &str) -> ParsedUnifiedDiff {
     let mut files: Vec<ParsedFileDiff> = Vec::new();
     let mut current_index: Option<usize> = None;

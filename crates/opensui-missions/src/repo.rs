@@ -290,6 +290,28 @@ impl MissionRepository {
         Ok(())
     }
 
+    /// Guarded status transition that can never resurrect a terminal item. A fast child
+    /// can reconcile its item to DONE/FAILED/CANCELLED before the dispatcher's post-spawn
+    /// bookkeeping lands; without the non-terminal SQL guard that late write would
+    /// overwrite the terminal state back to DELEGATED and strand the mission forever.
+    /// Returns whether the transition was applied.
+    pub async fn update_mission_item_status_if_not_terminal(
+        &self,
+        item_id: &str,
+        status: MissionItemStatus,
+        now: DateTime<Utc>,
+    ) -> MissionResult<bool> {
+        let result = sqlx::query(
+            "UPDATE mission_items SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ('DONE', 'FAILED', 'CANCELLED', 'BLOCKED_NEEDS_HUMAN')",
+        )
+        .bind(status.as_str())
+        .bind(fmt_dt(now))
+        .bind(item_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn list_dependencies(&self, item_id: &str) -> MissionResult<Vec<PlannedDependency>> {
         let rows = sqlx::query(
             r#"

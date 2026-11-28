@@ -885,34 +885,29 @@ impl Database {
         })
     }
 
+    /// Atomically claim the oldest PENDING mailbox message for a thread. The claim is a
+    /// single SQLite `UPDATE ... RETURNING` statement conditioned on `status = 'PENDING'`,
+    /// so two racing dispatchers can never pop the same row twice.
     pub async fn pop_next_mailbox(&self, thread_id: &str) -> DbResult<Option<MailboxMessage>> {
+        let now = Utc::now();
         let row = sqlx::query(
             r#"
-            SELECT * FROM mailbox_messages
-            WHERE thread_id = ? AND status = 'PENDING'
-            ORDER BY created_at ASC
-            LIMIT 1
+            UPDATE mailbox_messages
+            SET status = 'DISPATCHED', dispatched_at = ?
+            WHERE id = (
+                SELECT id FROM mailbox_messages
+                WHERE thread_id = ? AND status = 'PENDING'
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT 1
+            ) AND status = 'PENDING'
+            RETURNING *
             "#,
         )
+        .bind(now.to_rfc3339())
         .bind(thread_id)
         .fetch_optional(self.pool())
         .await?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let mut msg = row_to_mailbox(row)?;
-        let now = Utc::now();
-        sqlx::query(
-            "UPDATE mailbox_messages SET status = 'DISPATCHED', dispatched_at = ? WHERE id = ?",
-        )
-        .bind(now.to_rfc3339())
-        .bind(&msg.id)
-        .execute(self.pool())
-        .await?;
-        msg.status = "DISPATCHED".to_string();
-        msg.dispatched_at = Some(now);
-        Ok(Some(msg))
+        row.map(row_to_mailbox).transpose()
     }
 
     // =========================== EVENTS, OUTBOX & ATTENTION ===========================
@@ -1076,6 +1071,24 @@ impl Database {
         }
         tx.commit().await?;
         Ok(effects)
+    }
+
+    /// Crash-recovery reaper: rows claimed as RUNNING by a process that died (or a worker
+    /// stuck past the visibility timeout) are transitioned back to PENDING so their
+    /// idempotent handlers can execute them. `stale_before_ms` is the visibility timeout
+    /// measured from the row's last `updated_at`.
+    pub async fn requeue_stale_running_outbox(&self, stale_before_ms: i64) -> DbResult<u64> {
+        let cutoff = Utc::now() - chrono::Duration::milliseconds(stale_before_ms.max(0));
+        let now = Utc::now().to_rfc3339();
+        let result = sqlx::query(
+            "UPDATE outbox_effects SET status = 'PENDING', run_after = ?, updated_at = ? WHERE status = 'RUNNING' AND updated_at < ?",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(cutoff.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected())
     }
 
     pub async fn complete_outbox(&self, id: &str) -> DbResult<()> {

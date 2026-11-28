@@ -31,7 +31,7 @@ pub use noise::{
 pub use oauth_tunnel::{OAuthTunnelManager, OAuthTunnelSessionPublic, OAuthTunnelStatus};
 pub use pairing::{
     PairingEngine, PairingOffer, PairingSessionConfig, PairingSessionStatus, RemoteNoiseEnrollment,
-    RemoteNoiseEnrollmentInput, ScannedPairingOffer,
+    LocalTofuEnrollmentInput, RemoteNoiseEnrollmentInput, ScannedPairingOffer,
 };
 pub use presence::{ClientSurface, ExplicitPresenceTracker, PresenceSignal};
 pub use push::{

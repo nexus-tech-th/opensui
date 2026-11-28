@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,9 +8,12 @@ use opensui_acp::{
     ContextHandoffService, InstructionBuilder, ProviderError, ProviderRegistry, ProviderTurnRequest,
 };
 use opensui_connect::{ConnectRepository, IdentityKeypair, OAuthTunnelManager, PairingEngine};
-use opensui_db::Database;
+use opensui_db::{Database, StreamBatcher};
 use opensui_index::IndexRepository;
-use opensui_knowledge::KnowledgeRepository;
+use opensui_knowledge::{
+    CognitionTurnInjector, CognitionTurnInput, ConsumerRole, KnowledgeRepository, RetrievalContext,
+    SkillScanner,
+};
 use opensui_mcp::server::validate_output_against_schema;
 use opensui_mcp::{ControlPlaneBackend, McpError, McpSessionRegistry, SessionClaims};
 use opensui_missions::MissionRepository;
@@ -36,6 +40,45 @@ use crate::verifier::ClosedLoopVerifier;
 /// - 6-layer session continuity (durable threads, Portable Handoff, compaction, hidden checkpoints)
 /// - Closed-loop verification + self-healing retry loop
 /// - Strict permission ceilings, target-path locks, redaction & hash-chained audit logs
+///
+/// Per-thread active-turn lease and cancellation state. The async `lease` mutex serializes
+/// every turn execution on a thread (mailbox dispatch, user turns, subagent wakeups), while
+/// `cancel` lives outside the lease so a human takeover can interrupt an in-flight provider
+/// turn without waiting for the lease itself.
+/// RAII guard for in-memory target-path locks held during delegation setup. If ANY error
+/// path (`create_thread`, `create_delegated_task`, worktree setup) returns early, dropping
+/// the guard releases the locks — they can never leak. The guard is disarmed only once the
+/// locks have been re-keyed to the durable task id and handed to the running child.
+pub(crate) struct PathLockGuard {
+    registry: TargetPathLockRegistry,
+    repo_key: String,
+    holder: String,
+    armed: bool,
+}
+
+impl PathLockGuard {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PathLockGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.release(&self.repo_key, &self.holder);
+        }
+    }
+}
+
+pub(crate) struct TurnSlot {
+    pub lease: Arc<tokio::sync::Mutex<()>>,
+    pub cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// Linearizes takeover insertion against turn commits: both `create_thread_takeover`
+    /// and `execute_turn`'s final check-and-commit block hold this gate, so the takeover
+    /// status re-check inside the gate is atomic with respect to takeover creation.
+    pub commit_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
 pub struct OrchestratorEngine {
     db: Database,
     providers: ProviderRegistry,
@@ -53,11 +96,45 @@ pub struct OrchestratorEngine {
     pub(crate) knowledge_repo: KnowledgeRepository,
     pub(crate) index_repo: IndexRepository,
     pub(crate) connect_repo: ConnectRepository,
-    pub(crate) pairing_engine: PairingEngine,
+    pub(crate) pairing_engine: Arc<PairingEngine>,
+    pub(crate) push_notifications:
+        Arc<tokio::sync::Mutex<opensui_connect::PushNotificationCoordinator>>,
     pub(crate) oauth_tunnels: OAuthTunnelManager,
     pub(crate) connect_identity: IdentityKeypair,
     pub(crate) environment_id: String,
+    pub(crate) cognition_root: PathBuf,
     daemon_token: String,
+    pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
+    pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// RAII cleanup for a turn's cancellation registration: once the turn ends (for any
+/// reason, including cancellation or provider error) the slot no longer accepts cancel
+/// signals for the finished turn.
+struct TurnCancelRegistration {
+    slot: Arc<TurnSlot>,
+}
+
+impl Drop for TurnCancelRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.cancel.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Wait until a turn cancellation watch fires. If the sender is dropped without a cancel
+/// signal (turn finished normally), park forever so `tokio::select!` resolves the other branch.
+async fn wait_turn_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
 }
 
 impl OrchestratorEngine {
@@ -123,9 +200,18 @@ impl OrchestratorEngine {
         daemon_token: Option<String>,
     ) -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel(512);
+        let worktrees_dir = worktrees_dir.into();
+        let cognition_root = worktrees_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("cognition");
         let vault = vault.unwrap_or_else(|| SecretBroker::new(redaction.clone()));
         let audit = AuditLogger::new(db.clone(), redaction.clone(), "local");
         let handoff = ContextHandoffService::from_env(redaction);
+        let connect_repo = ConnectRepository::new(db.clone());
+        let push_notifications = Arc::new(tokio::sync::Mutex::new(
+            opensui_connect::PushNotificationCoordinator::new(connect_repo.clone()),
+        ));
         let connect_identity = connect_identity.unwrap_or_else(IdentityKeypair::generate);
         let environment_id = environment_id.unwrap_or_else(|| {
             let fp = connect_identity.noise_fingerprint(true);
@@ -138,11 +224,13 @@ impl OrchestratorEngine {
             router_repo: RouterRepository::new(db.clone()),
             knowledge_repo: KnowledgeRepository::new(db.clone()),
             index_repo: IndexRepository::new(db.clone()),
-            connect_repo: ConnectRepository::new(db.clone()),
-            pairing_engine: PairingEngine::new(),
+            connect_repo,
+            pairing_engine: Arc::new(PairingEngine::new()),
+            push_notifications,
             oauth_tunnels: OAuthTunnelManager::new(),
             connect_identity,
             environment_id,
+            cognition_root,
             daemon_token: daemon_token
                 .filter(|v| v.len() >= 32)
                 .or_else(|| {
@@ -161,6 +249,8 @@ impl OrchestratorEngine {
             mcp_sessions: McpSessionRegistry::new(),
             ws_tx,
             mcp_endpoint_url,
+            turn_slots: std::sync::Mutex::new(HashMap::new()),
+            mission_tick_locks: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -203,8 +293,56 @@ impl OrchestratorEngine {
         &self.mcp_sessions
     }
 
+    pub fn worktree_manager(&self) -> &WorktreeManager {
+        &self.worktrees
+    }
+
     pub fn subscribe_ws(&self) -> broadcast::Receiver<WsServerEvent> {
         self.ws_tx.subscribe()
+    }
+
+    /// Get-or-create the per-thread turn slot used for turn serialization and cancellation.
+    pub(crate) fn turn_slot(&self, thread_id: &str) -> Arc<TurnSlot> {
+        let mut map = self.turn_slots.lock().expect("turn slots lock");
+        map.entry(thread_id.to_string())
+            .or_insert_with(|| {
+                Arc::new(TurnSlot {
+                    lease: Arc::new(tokio::sync::Mutex::new(())),
+                    cancel: std::sync::Mutex::new(None),
+                    commit_gate: Arc::new(tokio::sync::Mutex::new(())),
+                })
+            })
+            .clone()
+    }
+
+    /// Fire the cancellation signal for any in-flight provider turn on this thread.
+    /// Returns true when a running turn was actually signalled.
+    pub(crate) fn cancel_active_turn(&self, thread_id: &str) -> bool {
+        let slot = {
+            let map = self.turn_slots.lock().expect("turn slots lock");
+            map.get(thread_id).cloned()
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let sender = slot
+            .cancel
+            .lock()
+            .expect("turn cancel lock")
+            .clone();
+        if let Some(tx) = sender {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.mission_tick_locks.lock().expect("mission tick locks");
+        map.entry(mission_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn emit_ws(&self, ev: WsServerEvent) {
@@ -220,11 +358,88 @@ impl OrchestratorEngine {
     /// Start durable runtime hygiene workers for the real daemon. Tests can simply not call
     /// this; production `opensui serve` invokes it exactly once after constructing the engine.
     pub fn start_background_workers(self: &Arc<Self>) {
+        // Rehydrate persisted vault secret ciphertext metadata into the central redaction
+        // registry before any worker can log, persist, or broadcast text derived from it.
+        let rehydrate_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            match rehydrate_engine
+                .vault
+                .rehydrate_redaction_from_db(rehydrate_engine.db.pool())
+                .await
+            {
+                Ok(count) if count > 0 => {
+                    tracing::info!(count, "vault redaction registry rehydrated")
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %rehydrate_engine.redaction().redact_text(&err.to_string()), "vault redaction rehydration failed")
+                }
+            }
+        });
+
+        // Live mission scheduler: deterministic ticks, zero-LLM git watching, DAG dispatch,
+        // target-path locking, stuck detection, and MissionUpdated websocket projection.
+        let mission_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+            loop {
+                interval.tick().await;
+                if let Ok(missions) = mission_engine.mission_repo.list_missions().await {
+                    for mission in missions {
+                        if matches!(mission.status, opensui_missions::MissionStatus::Active) {
+                            if let Err(err) = mission_engine.mission_tick(&mission.id).await {
+                                tracing::warn!(mission_id = %mission.id, error = %mission_engine.redaction().redact_text(&err.to_string()), "mission scheduler tick failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Startup + periodic live quota collection. Snapshots are normalized in opensui-quota;
+        // every successful collection emits the QuotaUpdated control-plane projection.
+        let quota_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut first = true;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            loop {
+                if !first {
+                    interval.tick().await;
+                }
+                first = false;
+                let collector = opensui_quota::QuotaCollector::new(
+                    crate::runtime_services::default_probe_registry(),
+                    quota_engine.db.clone(),
+                );
+                match collector
+                    .collect_discovered_accounts(opensui_quota::ProbeReason::Periodic, true)
+                    .await
+                {
+                    Ok(outcomes) => {
+                        let payload = serde_json::json!({
+                            "probed_at": chrono::Utc::now(),
+                            "account_count": outcomes.len(),
+                            "ok_count": outcomes.iter().filter(|o| o.error.is_none()).count(),
+                        });
+                        quota_engine.emit_ws(WsServerEvent::QuotaUpdated { quota: payload });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %quota_engine.redaction().redact_text(&err.to_string()), "periodic quota collection failed")
+                    }
+                }
+            }
+        });
+
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            // P1-12 crash recovery: rows left RUNNING by a previous crashed process are
+            // immediately requeued at startup, then the visibility timeout reaper runs on
+            // every loop pass for workers stuck mid-execution.
+            let _ = engine.db.requeue_stale_running_outbox(0).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
             loop {
                 interval.tick().await;
+                let _ = engine.db.requeue_stale_running_outbox(5 * 60 * 1_000).await;
                 let effects = match engine.db.claim_due_outbox(16).await {
                     Ok(v) => v,
                     Err(err) => {
@@ -262,7 +477,21 @@ impl OrchestratorEngine {
                                 if let Some(thread_id) =
                                     effect.payload.get("thread_id").and_then(|v| v.as_str())
                                 {
-                                    engine.maybe_wake_parent(thread_id).await
+                                    if let Some(prompt) =
+                                        effect.payload.get("prompt").and_then(|v| v.as_str())
+                                    {
+                                        engine
+                                            .execute_turn(
+                                                thread_id,
+                                                prompt,
+                                                CreatedBy::SubagentWakeup,
+                                                false,
+                                            )
+                                            .await
+                                            .map(|_| ())
+                                    } else {
+                                        engine.maybe_wake_parent(thread_id).await
+                                    }
                                 } else {
                                     Ok(())
                                 }
@@ -292,17 +521,29 @@ impl OrchestratorEngine {
                 interval.tick().await;
                 if let Ok(threads) = engine.db.list_threads(None).await {
                     for thread in threads {
+                        // P1-1: never pop or spawn a second turn while one is in flight for
+                        // this thread. `try_lock_owned` failing means either a turn is
+                        // actively running or another dispatcher pass already claimed the
+                        // lease; queued messages stay PENDING until the turn completes.
+                        let slot = engine.turn_slot(&thread.id);
+                        let Ok(guard) = slot.lease.clone().try_lock_owned() else {
+                            continue;
+                        };
                         match engine.db.pop_next_mailbox(&thread.id).await {
                             Ok(Some(msg)) => {
                                 let engine = Arc::clone(&engine);
+                                let slot = Arc::clone(&slot);
+                                let thread_id = thread.id.clone();
                                 tokio::spawn(async move {
                                     let created = msg.created_by;
                                     let _ = engine
-                                        .execute_turn(
-                                            &thread.id,
+                                        .execute_turn_with_lease(
+                                            &thread_id,
                                             &msg.payload_text,
                                             created,
                                             msg.fresh_context,
+                                            slot,
+                                            guard,
                                         )
                                         .await;
                                 });
@@ -312,6 +553,302 @@ impl OrchestratorEngine {
                                 tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "mailbox pop failed")
                             }
                         }
+                    }
+                }
+            }
+        });
+
+        // Optional real outbound Connect relay client. OPENSUI_RELAY_URL is the sole opt-in;
+        // every stream still performs a fresh Noise_XXpsk3 handshake and unapproved pairing
+        // requests become explicit Needs You items rather than implicit trust.
+        if let Ok(relay_url) = std::env::var("OPENSUI_RELAY_URL") {
+            if !relay_url.trim().is_empty() {
+                let relay_engine = Arc::clone(self);
+                tokio::spawn(async move {
+                    let approval_engine = Arc::clone(&relay_engine);
+                    let pairing_approver: opensui_connect::PairingApprovalHandler = Arc::new(
+                        move |request| {
+                            let engine = Arc::clone(&approval_engine);
+                            Box::pin(async move {
+                                let agent_id: Option<String> = sqlx::query_scalar(
+                                "SELECT id FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC LIMIT 1",
+                            )
+                            .fetch_optional(engine.db.pool())
+                            .await
+                            .ok()
+                            .flatten();
+                                let Some(agent_id) = agent_id else {
+                                    return Ok(false);
+                                };
+                                let summary = format!(
+                                "Remote device `{}` ({}) requests scopes {}. Compare SAS `{}` on both devices before approving.",
+                                request.device.label,
+                                request.device.device_id,
+                                request.requested_scopes.join(", "),
+                                request.sas
+                            );
+                                let item = engine
+                                    .db
+                                    .create_attention_item(
+                                        &agent_id,
+                                        None,
+                                        None,
+                                        AttentionKind::SecretRequest,
+                                        "Approve remote device pairing",
+                                        &engine.redaction().redact_text(&summary),
+                                        &["Approve pairing".into(), "Reject pairing".into()],
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        opensui_connect::ConnectError::InvalidInput(e.to_string())
+                                    })?;
+                                engine
+                                    .emit_ws(WsServerEvent::AttentionRaised { item: item.clone() });
+                                for _ in 0..180 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                    let current =
+                                        engine.db.get_attention_item(&item.id).await.map_err(
+                                            |e| {
+                                                opensui_connect::ConnectError::InvalidInput(
+                                                    e.to_string(),
+                                                )
+                                            },
+                                        )?;
+                                    if current.resolved_at.is_some() {
+                                        let approved = current
+                                            .resolution_payload
+                                            .as_ref()
+                                            .map(|payload| {
+                                                payload.get("approved").and_then(|v| v.as_bool())
+                                                    == Some(true)
+                                                    || payload
+                                                        .get("choice")
+                                                        .and_then(|v| v.as_str())
+                                                        == Some("Approve pairing")
+                                                    || payload
+                                                        .get("option")
+                                                        .and_then(|v| v.as_str())
+                                                        == Some("Approve pairing")
+                                            })
+                                            .unwrap_or(false);
+                                        return Ok(approved);
+                                    }
+                                }
+                                Ok(false)
+                            })
+                        },
+                    );
+                    let rpc_handler: opensui_connect::RelayRpcHandler = Arc::new(
+                        |device_id, bytes| {
+                            Box::pin(async move {
+                                let request: serde_json::Value = serde_json::from_slice(&bytes)
+                                    .map_err(|_| {
+                                        opensui_connect::ConnectError::InvalidInput(
+                                            "relay RPC body must be JSON".into(),
+                                        )
+                                    })?;
+                                let method =
+                                    request.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let result = match method {
+                                "ping" => json!({"pong": true}),
+                                "daemon.status" => json!({"status": "ok", "service": "opensui-engine"}),
+                                _ => return Err(opensui_connect::ConnectError::InvalidInput(
+                                    format!("relay RPC method `{method}` is not allowed for device {device_id}")
+                                )),
+                            };
+                                serde_json::to_vec(&json!({"ok": true, "result": result})).map_err(
+                                    |e| opensui_connect::ConnectError::InvalidInput(e.to_string()),
+                                )
+                            })
+                        },
+                    );
+                    let config = opensui_connect::RelayClientConfig {
+                        relay_url,
+                        environment_id: relay_engine.environment_id.clone(),
+                        environment_label: "OpenSUI Host".into(),
+                        identity: relay_engine.connect_identity.clone(),
+                        pairing_engine: Arc::clone(&relay_engine.pairing_engine),
+                        repository: relay_engine.connect_repo.clone(),
+                        parent_scopes: vec![
+                            "full-access".into(),
+                            "task-delegate".into(),
+                            "read-only".into(),
+                            "approval-required".into(),
+                        ],
+                        rpc_handler,
+                        pairing_approver,
+                        initial_reconnect_delay: std::time::Duration::from_secs(1),
+                        max_reconnect_delay: std::time::Duration::from_secs(30),
+                        max_reconnect_attempts: None,
+                        max_streams: 16,
+                    };
+                    match opensui_connect::RelayClient::new(config) {
+                        Ok(client) => {
+                            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                            // The daemon never drops this supervisor sender; relay service lifetime is process lifetime.
+                            std::mem::forget(shutdown_tx);
+                            if let Err(err) = client.run_with_reconnect(shutdown_rx).await {
+                                tracing::warn!(error = %relay_engine.redaction().redact_text(&err.to_string()), "connect relay client exited");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %relay_engine.redaction().redact_text(&err.to_string()), "connect relay client configuration invalid")
+                        }
+                    }
+                });
+            }
+        }
+
+        // Live autonomous PR watch coordination when GitHub credentials are available.
+        // The coordinator owns canonical reads, durable fingerprints, stale invalidation, and
+        // anti-runaway action intents; this loop only persists/wakes control-plane work.
+        let forge_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                let Ok(adapter) = opensui_github::GitHubForgeAdapter::from_env_or_gh_cli().await
+                else {
+                    continue;
+                };
+                let repository = opensui_forge::ForgeRepository::new(&forge_engine.db);
+                let coordinator = opensui_forge::ForgeWatchCoordinator::new(adapter, repository)
+                    .with_redaction(forge_engine.redaction().clone());
+                match coordinator.tick(Utc::now()).await {
+                    Ok(report) => {
+                        for wake in report.wake_intents {
+                            let text = format!(
+                                "Pull request watch `{}` for {}#{} changed: {:?}",
+                                wake.watch_id, wake.repository, wake.pr_number, wake.intent
+                            );
+                            let _ = forge_engine.db.enqueue_mailbox(
+                                &wake.thread_id,
+                                Some(&format!("forge-watch:{}", wake.watch_id)),
+                                QueueMode::Queue,
+                                false,
+                                CreatedBy::System,
+                                &text,
+                                json!({"pull_request_id": wake.pull_request_id, "watch_id": wake.watch_id}),
+                            ).await;
+                        }
+                        for action in report.action_intents {
+                            match action {
+                                opensui_forge::ForgeActionIntent::RegenerateReviewGuide {
+                                    pull_request_id,
+                                    ..
+                                } => {
+                                    let _ =
+                                        forge_engine.regenerate_pr_guide(&pull_request_id).await;
+                                }
+                                opensui_forge::ForgeActionIntent::EscalateNeedsYou {
+                                    thread_id,
+                                    reason,
+                                    check_name,
+                                    ..
+                                } => {
+                                    let agent = forge_engine
+                                        .db
+                                        .get_thread(&thread_id)
+                                        .await
+                                        .map(|t| t.agent_id)
+                                        .unwrap_or_else(|_| "system".into());
+                                    if let Ok(item) = forge_engine
+                                        .db
+                                        .create_attention_item(
+                                            &agent,
+                                            Some(&thread_id),
+                                            None,
+                                            AttentionKind::BuildBlocker,
+                                            "Pull request requires attention",
+                                            &format!(
+                                                "{}{}",
+                                                check_name
+                                                    .map(|n| format!("{n}: "))
+                                                    .unwrap_or_default(),
+                                                reason
+                                            ),
+                                            &["Open review guide".into(), "Take over".into()],
+                                        )
+                                        .await
+                                    {
+                                        forge_engine.emit_ws(WsServerEvent::AttentionRaised {
+                                            item: item.clone(),
+                                        });
+                                        forge_engine.queue_attention_notifications(&item).await;
+                                    }
+                                }
+                                other => {
+                                    let _ = forge_engine
+                                        .db
+                                        .append_event(
+                                            None,
+                                            "forge.action_intent",
+                                            json!({"intent": format!("{:?}", other)}),
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %forge_engine.redaction().redact_text(&err.to_string()), "forge watch tick unavailable")
+                    }
+                }
+            }
+        });
+
+        // Idle cognition-maintenance loop. It consolidates the Git-backed memory drive only when
+        // no thread is actively working, keeping dreaming I/O out of interactive turn latency.
+        let dream_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
+            loop {
+                interval.tick().await;
+                let busy = dream_engine
+                    .db
+                    .list_threads(None)
+                    .await
+                    .map(|threads| {
+                        threads.iter().any(|t| {
+                            matches!(t.work_state, WorkState::Working | WorkState::Compacting)
+                        })
+                    })
+                    .unwrap_or(true);
+                if busy {
+                    continue;
+                }
+                let drive = opensui_knowledge::MemoryDrive::new(&dream_engine.cognition_root);
+                match drive.initialize().map(|_| drive) {
+                    Ok(drive) => {
+                        match opensui_knowledge::DreamingConsolidator::default()
+                            .consolidate_drive(&drive, dream_engine.redaction())
+                        {
+                            Ok(report)
+                                if report.removed_duplicate_count > 0
+                                    || !report.stale_entries.is_empty() =>
+                            {
+                                let _ = dream_engine
+                                    .db
+                                    .append_event(
+                                        None,
+                                        "cognition.dreaming",
+                                        json!({
+                                            "total_entries": report.total_entries,
+                                            "removed_duplicates": report.removed_duplicate_count,
+                                            "stale_entries": report.stale_entries.len(),
+                                            "git_commit_sha": report.git_commit_sha,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::debug!(error = %dream_engine.redaction().redact_text(&err.to_string()), "dreaming consolidation failed")
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %dream_engine.redaction().redact_text(&err.to_string()), "memory drive unavailable for dreaming")
                     }
                 }
             }
@@ -392,6 +929,10 @@ impl OrchestratorEngine {
 
     /// Execute a user or system turn on a durable thread with automatic pre-send compaction,
     /// resume-first + Portable Handoff fallback, backup-chain failover, and hidden Git checkpointing.
+    ///
+    /// Every turn on a thread is serialized through the thread's turn lease: concurrent
+    /// turns never interleave writes, streaming, or checkpoints. Callers that already hold
+    /// the lease (the mailbox dispatcher) use `execute_turn_with_lease`.
     pub async fn execute_turn(
         self: &Arc<Self>,
         thread_id: &str,
@@ -399,10 +940,190 @@ impl OrchestratorEngine {
         created_by: CreatedBy,
         fresh_context: bool,
     ) -> EngineResult<ThreadMessage> {
+        let slot = self.turn_slot(thread_id);
+        let guard = slot.lease.clone().lock_owned().await;
+        self.execute_turn_with_lease(thread_id, prompt, created_by, fresh_context, slot, guard)
+            .await
+    }
+
+    /// Lease-holding variant of `execute_turn`. The caller proves exclusive turn ownership
+    /// by passing the owned lease guard; the guard is held for the whole turn duration.
+    pub(crate) async fn execute_turn_with_lease(
+        self: &Arc<Self>,
+        thread_id: &str,
+        prompt: &str,
+        created_by: CreatedBy,
+        fresh_context: bool,
+        slot: Arc<TurnSlot>,
+        _lease_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> EngineResult<ThreadMessage> {
+        // Register cancellation capability for the duration of this turn. A human takeover
+        // can fire the watch sender at any moment; the RAII registration clears it on exit.
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        *slot.cancel.lock().expect("turn cancel lock") = Some(cancel_tx);
+        let _cancel_registration = TurnCancelRegistration {
+            slot: Arc::clone(&slot),
+        };
         let mut thread = self.db.get_thread(thread_id).await?;
         let agent = self.db.get_agent(&thread.agent_id).await?;
 
+        // Human takeover is a hard Rust-enforced write lock. While the lease is in
+        // HUMAN_CONTROL neither user-triggered nor system-triggered agent turns may write.
+        let active_takeover: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM human_takeovers WHERE thread_id = ? AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION') LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some(takeover_id) = active_takeover {
+            return Err(EngineError::PermissionDenied(format!(
+                "thread is write-locked by human takeover {takeover_id}"
+            )));
+        }
+
         let redacted_prompt = self.vault.redaction().redact_text(prompt);
+
+        // Autonomous/background work must preserve at least the configured 20% human
+        // interactive reserve. The reserve is evaluated against the CONCRETE execution
+        // account the turn is bound to — never against "any account with headroom", which
+        // would let a turn silently drain an already-exhausted account just because a
+        // sibling account is fresh. Binding resolution: (1) sticky continuity binding from
+        // this thread's own attributed usage-ledger history, (2) router selection of the
+        // enabled account with the most remaining headroom.
+        let mut bound_account_id: Option<String> = None;
+        {
+            let accounts = self
+                .quota_repo
+                .list_provider_accounts(Some(&thread.provider), true)
+                .await?;
+            let mut pairs = Vec::new();
+            for account in &accounts {
+                if let Some(stored) = self.quota_repo.latest_snapshot(&account.id).await? {
+                    pairs.push((account.clone(), stored.snapshot));
+                }
+            }
+            if !pairs.is_empty() {
+                let sticky: Option<String> = sqlx::query_scalar(
+                    "SELECT provider_account_id FROM usage_ledger WHERE thread_id = ? AND provider = ? AND provider_account_id IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
+                )
+                .bind(&thread.id)
+                .bind(&thread.provider)
+                .fetch_optional(self.db.pool())
+                .await?
+                .flatten();
+                let chosen = if let Some(bound) = sticky {
+                    pairs.iter().find(|(a, _)| a.id == bound).or_else(|| {
+                        pairs.iter().max_by(|(_, sa), (_, sb)| {
+                            let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                            let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                            ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    })
+                } else {
+                    pairs.iter().max_by(|(_, sa), (_, sb)| {
+                        let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                        let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                };
+                let mut has_headroom = true;
+                if let Some((account, snap)) = chosen {
+                    bound_account_id = Some(account.id.clone());
+                    // P2-1 R3c: the deferral threshold derives from the account's OWN
+                    // configured interactive reserve (100% - reserve), never a hardcoded
+                    // constant — an operator-tightened 30% reserve must actually bite.
+                    let max_used_pct = 100.0 - account.interactive_reserve_percent;
+                    has_headroom = snap
+                        .worst_window()
+                        .map(|w| w.used_percent <= max_used_pct)
+                        .unwrap_or(true);
+                }
+                // Interactive user turns are the very workload the reserve protects: they are
+                // NEVER deferred. Autonomous/background turns fail closed when their concrete
+                // bound account lacks fresh headroom.
+                if !has_headroom && matches!(created_by, CreatedBy::User) {
+                    has_headroom = true;
+                }
+                if !has_headroom {
+                    // Ask the real SmartModelRouter for a reserve-aware backup before deferring.
+                    // route_task is the shared control-plane adapter that builds candidates from
+                    // live quota snapshots and persists an explainable routing decision.
+                    if let Ok(route) = self
+                        .route_task(&json!({"task_kind": "implementation", "prompt_tokens": 2_000}))
+                        .await
+                    {
+                        let routed_provider = route.get("provider_id").and_then(|v| v.as_str());
+                        let routed_model = route.get("model_id").and_then(|v| v.as_str());
+                        if let (Some(provider), Some(model)) = (routed_provider, routed_model) {
+                            if provider != thread.provider {
+                                // P1-13 R3b: rerouting rebinds to the BACKUP provider's own
+                                // concrete account — never carry the exhausted original
+                                // account binding across providers, and never execute under
+                                // a backup account whose own reserve was never checked.
+                                let backup_accounts = self
+                                    .quota_repo
+                                    .list_provider_accounts(Some(provider), true)
+                                    .await?;
+                                let mut backup_pairs = Vec::new();
+                                for account in &backup_accounts {
+                                    if let Some(stored) =
+                                        self.quota_repo.latest_snapshot(&account.id).await?
+                                    {
+                                        backup_pairs.push((account.clone(), stored.snapshot));
+                                    }
+                                }
+                                if backup_pairs.is_empty() {
+                                    // Local/$0 provider with no metered accounts: unbound.
+                                    bound_account_id = None;
+                                    thread.provider = provider.to_string();
+                                    thread.model = model.to_string();
+                                    has_headroom = true;
+                                } else if let Some((account, snap)) = backup_pairs.iter().max_by(|(_, sa), (_, sb)| {
+                                    let ra = sa.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                                    let rb = sb.worst_window().map(|w| w.remaining_percent()).unwrap_or(0.0);
+                                    ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                                }) {
+                                    // P2-1 R3c: same account-configured reserve for the
+                                    // backup account — a backup is only viable headroom
+                                    // if ITS OWN reserve threshold is satisfied.
+                                    let backup_max_used_pct = 100.0 - account.interactive_reserve_percent;
+                                    let backup_headroom = snap
+                                        .worst_window()
+                                        .map(|w| w.used_percent <= backup_max_used_pct)
+                                        .unwrap_or(true);
+                                    if backup_headroom || matches!(created_by, CreatedBy::User) {
+                                        bound_account_id = Some(account.id.clone());
+                                        thread.provider = provider.to_string();
+                                        thread.model = model.to_string();
+                                        has_headroom = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !has_headroom {
+                    let retry_key = format!(
+                        "quota-reserve:{}:{}",
+                        thread.id,
+                        blake3::hash(redacted_prompt.as_bytes()).to_hex()
+                    );
+                    let _ = self
+                        .db
+                        .enqueue_outbox_idempotent(
+                            OutboxKind::RetryRateLimit,
+                            json!({"thread_id": thread.id, "prompt": redacted_prompt, "created_by": created_by.as_str()}),
+                            Some(Utc::now() + Duration::seconds(60)),
+                            &retry_key,
+                        )
+                        .await?;
+                    return Err(EngineError::InvalidState(
+                        "background turn deferred to preserve the 20% human quota reserve".into(),
+                    ));
+                }
+            }
+        }
+
         let role = match created_by {
             CreatedBy::SubagentWakeup => MessageRole::SubagentResult,
             CreatedBy::System | CreatedBy::Routine => MessageRole::System,
@@ -468,7 +1189,7 @@ impl OrchestratorEngine {
             .db
             .find_delegated_task_by_child_thread(&thread.id)
             .await?;
-        let system_instructions = InstructionBuilder::build(
+        let mut system_instructions = InstructionBuilder::build(
             thread.runtime_instructions_profile,
             &agent.standing_instructions,
             child_task.as_ref().map(|t| t.role),
@@ -477,6 +1198,79 @@ impl OrchestratorEngine {
                 .and_then(|t| t.output_schema.as_ref())
                 .is_some(),
         );
+
+        // Automatic Wave 4B cognition injection. Scoped directives, memory/failure learnings,
+        // and a token-budgeted repository context pack are assembled before the provider sees
+        // the prompt. Failures are intentionally non-fatal for exotic/non-repository paths but
+        // successful injections are durable evidence rather than prompt-only decoration.
+        if let Some(repo_path) = thread
+            .repo_path
+            .as_deref()
+            .or(thread.worktree_path.as_deref())
+        {
+            let root = PathBuf::from(repo_path);
+            if root.is_dir() {
+                if let Ok(report) = SkillScanner::new().scan(&root) {
+                    let _ = self
+                        .knowledge_repo
+                        .sync_scan_report(&report, repo_path, Some(repo_path))
+                        .await;
+                }
+                let consumer_role = match thread.runtime_instructions_profile {
+                    RuntimeInstructionsProfile::Orchestrator => ConsumerRole::Orchestrator,
+                    RuntimeInstructionsProfile::Routine => ConsumerRole::Routine,
+                    RuntimeInstructionsProfile::Worker => ConsumerRole::Worker,
+                };
+                let mut retrieval = RetrievalContext::for_repo(repo_path, consumer_role);
+                retrieval.query = redacted_prompt.clone();
+                retrieval.target_paths = child_task
+                    .as_ref()
+                    .map(|task| task.target_paths.clone())
+                    .unwrap_or_default();
+                retrieval.visible_scope_ids =
+                    vec![repo_path.to_string(), "global".into(), "personal".into()];
+                retrieval.is_local_backend =
+                    thread.provider.contains("local") || thread.provider.contains("ollama");
+                let memory_drive = opensui_knowledge::MemoryDrive::new(&self.cognition_root);
+                let memory_drive = memory_drive.initialize().ok().map(|_| memory_drive);
+                let injector = CognitionTurnInjector::new(
+                    self.knowledge_repo.clone(),
+                    memory_drive,
+                    self.redaction().clone(),
+                );
+                if let Ok(bundle) = injector.build(CognitionTurnInput::new(retrieval)).await {
+                    if !bundle.rendered_markdown.trim().is_empty() {
+                        system_instructions.push_str(
+                            "
+
+",
+                        );
+                        system_instructions.push_str(&bundle.rendered_markdown);
+                    }
+                }
+                if let Ok(pack) = self
+                    .build_context_pack(
+                        repo_path,
+                        &redacted_prompt,
+                        Some(consumer_role.token_budget().min(2_000)),
+                    )
+                    .await
+                {
+                    if let Some(markdown) = pack.get("summary_markdown").and_then(|v| v.as_str()) {
+                        if !markdown.trim().is_empty() {
+                            system_instructions.push_str(
+                                "
+
+## Repository Context Pack
+
+",
+                            );
+                            system_instructions.push_str(markdown);
+                        }
+                    }
+                }
+            }
+        }
 
         let working_dir = thread
             .worktree_path
@@ -492,6 +1286,101 @@ impl OrchestratorEngine {
             thread.runtime_instructions_profile,
             thread.permission_ceiling,
         );
+
+        let stream_message_id = format!("stm_{}", uuid::Uuid::new_v4().simple());
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let batcher = StreamBatcher::new(std::time::Duration::from_millis(250), 16 * 1024);
+        let collector_db = self.db.clone();
+        let collector_redaction = self.redaction().clone();
+        let collector_thread = thread.id.clone();
+        let collector_message = stream_message_id.clone();
+        let collector_batcher = batcher.clone();
+        let stream_collector = tokio::spawn(async move {
+            let mut chunks = 0usize;
+            while let Some(delta) = delta_rx.recv().await {
+                if let Some(chunk) = collector_batcher
+                    .push(&collector_thread, &collector_message, &delta)
+                    .await
+                {
+                    let safe = collector_redaction.redact_text(&chunk.content);
+                    let _ = collector_db
+                        .append_event(
+                            Some(&collector_thread),
+                            "stream.chunk",
+                            json!({
+                                "message_id": collector_message,
+                                "content": safe,
+                                "coalesced_deltas": chunk.coalesced_deltas,
+                            }),
+                        )
+                        .await;
+                    chunks += 1;
+                }
+            }
+            if let Some(chunk) = collector_batcher
+                .flush_message(&collector_thread, &collector_message)
+                .await
+            {
+                let safe = collector_redaction.redact_text(&chunk.content);
+                let _ = collector_db
+                    .append_event(
+                        Some(&collector_thread),
+                        "stream.chunk",
+                        json!({
+                            "message_id": collector_message,
+                            "content": safe,
+                            "coalesced_deltas": chunk.coalesced_deltas,
+                        }),
+                    )
+                    .await;
+                chunks += 1;
+            }
+            chunks
+        });
+        // P0-1: stream redaction is boundary-aware. A registered or built-in secret split
+        // across token deltas can never leak because `StreamingRedactor` holds back any
+        // suffix that could still complete into a secret, emitting only provably safe text.
+        let stream_redactor = Arc::new(std::sync::Mutex::new(
+            opensui_vault::StreamingRedactor::new(self.redaction().clone()),
+        ));
+        let ws_tx = self.ws_tx.clone();
+        let ws_thread = thread.id.clone();
+        let ws_message = stream_message_id.clone();
+        let flush_tx = delta_tx.clone();
+        let redactor_for_closure = Arc::clone(&stream_redactor);
+        let on_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |delta| {
+            let emitted = redactor_for_closure
+                .lock()
+                .expect("stream redactor lock")
+                .push(&delta);
+            if emitted.is_empty() {
+                return;
+            }
+            let _ = ws_tx.send(WsServerEvent::TokenDelta {
+                thread_id: ws_thread.clone(),
+                message_id: ws_message.clone(),
+                delta: emitted.clone(),
+            });
+            let _ = delta_tx.send(emitted);
+        });
+        let flush_ws_tx = self.ws_tx.clone();
+        let flush_thread = thread.id.clone();
+        let flush_message = stream_message_id.clone();
+        let flush_redactor = Arc::clone(&stream_redactor);
+        let flush_streaming = move || {
+            let remaining = flush_redactor
+                .lock()
+                .expect("stream redactor lock")
+                .finish();
+            if !remaining.is_empty() {
+                let _ = flush_ws_tx.send(WsServerEvent::TokenDelta {
+                    thread_id: flush_thread.clone(),
+                    message_id: flush_message.clone(),
+                    delta: remaining.clone(),
+                });
+                let _ = flush_tx.send(remaining);
+            }
+        };
 
         let req = ProviderTurnRequest {
             thread_id: thread.id.clone(),
@@ -509,19 +1398,93 @@ impl OrchestratorEngine {
             mcp_session_token: Some(mcp_token.clone()),
             permission_ceiling: thread.permission_ceiling,
             sandbox_tier: thread.sandbox_tier,
-            on_delta: None,
+            on_delta: Some(on_delta),
         };
 
-        let result = self
+        let execution = self
             .providers
             .execute_with_failover(req, &agent.backup_models, || {
                 handoff_svc
                     .build_handoff(&thread_title, profile, &messages, &work_steps)
                     .rendered_context
-            })
-            .await;
+            });
+        tokio::pin!(execution);
+        // P1-11: a human takeover cancels the in-flight provider turn. Dropping the
+        // execution future aborts the adapter's awaited work; regardless of adapter
+        // cleanup, the takeover re-check below guarantees no post-takeover commits.
+        let cancelled = tokio::select! {
+            res = &mut execution => {
+                Some(res)
+            }
+            _ = wait_turn_cancelled(&mut cancel_rx) => {
+                None
+            }
+        };
+        // P0-1: flush any redaction holdback before the batcher collector closes, on BOTH
+        // the success and error/cancellation paths.
+        flush_streaming();
+        drop(flush_streaming);
+
+        if cancelled.is_none() {
+            self.mcp_sessions.revoke(&mcp_token);
+            self.db
+                .update_thread_state(&thread.id, WorkState::Idle)
+                .await?;
+            let _ = self
+                .db
+                .append_event(
+                    Some(&thread.id),
+                    "turn.cancelled",
+                    json!({"reason": "human_takeover", "thread_id": thread.id}),
+                )
+                .await;
+            return Err(EngineError::PermissionDenied(
+                "turn cancelled: human takeover interrupted provider execution".into(),
+            ));
+        }
+        let result = cancelled.expect("cancelled checked above");
+
+        // P1-11 R3b atomic write gate: the takeover re-check AND every commit write below
+        // execute inside the per-thread commit gate. `create_thread_takeover` inserts its
+        // record under the same gate, so takeover insertion and turn commits are fully
+        // linearized — a takeover can never slip between the check and the writes.
+        let _commit_guard = slot.commit_gate.lock().await;
+        // P1-11: even when the provider future completed, a takeover that landed during
+        // execution must prevent ANY post-takeover writes: no assistant message, no
+        // checkpoint, no usage ledger, no outbox effects.
+        let post_takeover: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM human_takeovers WHERE thread_id = ? AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION') LIMIT 1",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some(takeover_id) = post_takeover {
+            self.mcp_sessions.revoke(&mcp_token);
+            let _ = self
+                .db
+                .append_event(
+                    Some(&thread.id),
+                    "turn.preempted",
+                    json!({"takeover_id": takeover_id}),
+                )
+                .await;
+            return Err(EngineError::PermissionDenied(format!(
+                "turn preempted by human takeover {takeover_id}; discarding uncommitted output"
+            )));
+        }
 
         self.mcp_sessions.revoke(&mcp_token);
+        let streamed_chunks = stream_collector.await.unwrap_or(0);
+        if streamed_chunks > 0 {
+            let _ = self
+                .db
+                .append_event(
+                    Some(&thread.id),
+                    "stream.completed",
+                    json!({"stream_message_id": stream_message_id, "batched_chunks": streamed_chunks}),
+                )
+                .await;
+        }
 
         match result {
             Ok((used_provider, used_model, resp, failed_over)) => {
@@ -578,7 +1541,7 @@ impl OrchestratorEngine {
                 // adapters supply it; otherwise public/model pricing is applied only as an explicit
                 // model-priced estimate. Token counts are exact adapter-reported usage either way.
                 let mut usage_entry =
-                    UsageLedgerEntry::new(&agent.id, &thread.id, &used_provider, &thread.model);
+                    UsageLedgerEntry::new(&agent.id, &thread.id, &used_provider, &used_model);
                 usage_entry.turn_seq = Some(assistant_msg.seq);
                 usage_entry.delegated_task_id = child_task.as_ref().map(|task| task.id.clone());
                 usage_entry.provider_session_id = Some(resp.provider_session_id.clone());
@@ -593,6 +1556,41 @@ impl OrchestratorEngine {
                     UsageScope::NativeSubagents
                 } else {
                     UsageScope::MainAgent
+                };
+                // P1-13 R3b: the bound account only applies when execution actually
+                // ran on the provider it was bound to. Runtime failover to a backup
+                // provider re-resolves THAT provider's best-headroom account for
+                // attribution (or records none for local/unmetered providers).
+                // P1-5 R3c: the duplicate outer `used_provider == thread.provider` gate
+                // that made this else branch unreachable is removed — failover
+                // attribution genuinely executes when the router/provider fails over.
+                usage_entry.provider_account_id = if used_provider == thread.provider {
+                    bound_account_id.clone()
+                } else {
+                    let mut failover_account: Option<String> = None;
+                    if let Ok(accounts) = self
+                        .quota_repo
+                        .list_provider_accounts(Some(&used_provider), true)
+                        .await
+                    {
+                        let mut best: Option<(String, f64)> = None;
+                        for account in &accounts {
+                            if let Ok(Some(stored)) =
+                                self.quota_repo.latest_snapshot(&account.id).await
+                            {
+                                let remaining = stored
+                                    .snapshot
+                                    .worst_window()
+                                    .map(|w| w.remaining_percent())
+                                    .unwrap_or(0.0);
+                                if best.as_ref().map(|(_, r)| remaining > *r).unwrap_or(true) {
+                                    best = Some((account.id.clone(), remaining));
+                                }
+                            }
+                        }
+                        failover_account = best.map(|(id, _)| id);
+                    }
+                    failover_account
                 };
                 usage_entry.dedupe_key =
                     Some(format!("engine-turn:{}:{}", thread.id, assistant_msg.seq));
@@ -849,7 +1847,11 @@ impl OrchestratorEngine {
             )));
         }
 
-        // Acquire target-path locks before touching git/DB.
+        // Acquire target-path locks before touching git/DB. P1-4: paths are normalized
+        // ONCE through the shared conservative helper — empty target scopes become the
+        // repo-wide `.` lock (never a silent bypass) and any glob metacharacters collapse
+        // to their parent directory prefix. The exact same set feeds durable SQLite locks
+        // in mission dispatch and this in-memory registry.
         let repo_key = parent
             .repo_path
             .clone()
@@ -858,13 +1860,21 @@ impl OrchestratorEngine {
             .client_request_id
             .clone()
             .unwrap_or_else(|| format!("hold_{}", uuid::Uuid::new_v4().simple()));
+        let normalized_lock_paths = opensui_missions::driver::normalize_target_lock_paths(&req.target_paths);
         self.path_locks
-            .acquire(&repo_key, &lock_holder, &req.target_paths)?;
+            .acquire(&repo_key, &lock_holder, &normalized_lock_paths)?;
+        // RAII: any `?` below (thread creation, task insertion) releases the temporary
+        // hold automatically. Disarmed only after re-keying to the durable task id.
+        let hold_guard = PathLockGuard {
+            registry: self.path_locks.clone(),
+            repo_key: repo_key.clone(),
+            holder: lock_holder.clone(),
+            armed: true,
+        };
 
         // Prepare isolated git worktree if requested.
         let (worktree_path, worktree_branch) = if req.isolation == IsolationMode::Worktree {
             let repo_path = parent.repo_path.as_deref().ok_or_else(|| {
-                self.path_locks.release(&repo_key, &lock_holder);
                 EngineError::InvalidState(
                     "worktree isolation requested on a thread without repo_path".into(),
                 )
@@ -884,7 +1894,6 @@ impl OrchestratorEngine {
                     Some(handle.branch),
                 ),
                 Err(e) => {
-                    self.path_locks.release(&repo_key, &lock_holder);
                     return Err(EngineError::Worktree(e));
                 }
             }
@@ -938,10 +1947,24 @@ impl OrchestratorEngine {
             )
             .await?;
 
-        // Re-key path lock from temporary holder to durable task.id.
+        // Re-key path lock from temporary holder to durable task.id. The temporary hold
+        // is released explicitly here and the RAII guard disarmed: from this point the
+        // running child owns the lock under its durable task id and terminal finalizers
+        // are responsible for release.
         self.path_locks.release(&repo_key, &lock_holder);
+        hold_guard.disarm();
         self.path_locks
-            .acquire(&repo_key, &task.id, &req.target_paths)?;
+            .acquire(&repo_key, &task.id, &normalized_lock_paths)?;
+        // P1-4 R3c: the re-keyed lock is itself guarded until the running child takes
+        // ownership. Without this second guard, a failure in the thread/agent/event/audit
+        // persistence below would return early with the lock held under a task id whose
+        // child was never spawned — no finalizer would ever release it.
+        let task_lock_guard = PathLockGuard {
+            registry: self.path_locks.clone(),
+            repo_key: repo_key.clone(),
+            holder: task.id.clone(),
+            armed: true,
+        };
 
         self.db
             .update_thread_state(&parent.id, WorkState::WaitingForChildren)
@@ -997,11 +2020,23 @@ impl OrchestratorEngine {
                         tracing::error!(task_id = %task_id, error = %e, "delegated child failed");
                     }
                 });
+                // The spawned child now owns the lock lifecycle: its terminal finalizer
+                // is responsible for release, so the guard must stand down.
+                task_lock_guard.disarm();
                 Ok(task)
             }
             DelegationMode::Wait => {
-                self.run_delegated_child_closed_loop(&task.id, &repo_key)
-                    .await?;
+                // P1 R3d: the guard stays ARMED across the inline closed loop. If the
+                // caller drops or cancels this Wait future mid-flight, RAII Drop
+                // automatically releases task.id's in-memory lock — the synchronous
+                // driver has no detached task whose finalizer could guarantee that.
+                // Once the loop finishes (its own finalizer has already released the
+                // lock; release is idempotent), the guard stands down.
+                let wait_result = self
+                    .run_delegated_child_closed_loop(&task.id, &repo_key)
+                    .await;
+                task_lock_guard.disarm();
+                wait_result?;
                 Ok(self.db.get_delegated_task(&task.id).await?)
             }
         }
@@ -1009,7 +2044,98 @@ impl OrchestratorEngine {
 
     /// Runs a full-session child task with Closed-Loop Verification & Self-Healing Retries,
     /// then finalizes and automatically wakes the parent orchestrator (Zero-Polling!).
+    ///
+    /// P1-3: this wrapper is the guaranteed terminal failure boundary. ANY error escaping
+    /// the inner closed loop — verifier unavailability, schema validation, evidence
+    /// persistence, exact-tier failures — is routed to a terminal finalizer that never
+    /// leaves the task stuck in Working with locks held.
     pub async fn run_delegated_child_closed_loop(
+        self: &Arc<Self>,
+        task_id: &str,
+        repo_key: &str,
+    ) -> EngineResult<()> {
+        match self.run_closed_loop_inner(task_id, repo_key).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let safe = self.redaction().redact_text(&err.to_string());
+                tracing::error!(task_id = %task_id, error = %safe, "delegated child closed loop error; routing to terminal failure");
+                self.fail_delegated_task_terminally(task_id, repo_key, &safe)
+                    .await
+            }
+        }
+    }
+
+    /// Guaranteed terminal failure finalizer: marks the delegated task Failed, reconciles
+    /// the mission attempt/item, releases ALL in-memory and durable SQLite path locks,
+    /// persists redacted failure evidence, raises a Needs You attention item, and wakes
+    /// the parent. It never propagates secondary errors — a failure of the failure path
+    /// must still leave the task terminal.
+    async fn fail_delegated_task_terminally(
+        self: &Arc<Self>,
+        task_id: &str,
+        repo_key: &str,
+        safe_error: &str,
+    ) -> EngineResult<()> {
+        self.path_locks.release(repo_key, task_id);
+        let task = self.db.get_delegated_task(task_id).await?;
+        if matches!(
+            task.work_state,
+            WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
+        ) {
+            self.reconcile_mission_for_task(
+                task_id,
+                opensui_missions::AttemptStatus::Failed,
+                safe_error,
+            )
+            .await?;
+            return Ok(());
+        }
+        let summary = format!("Delegated task failed terminally: {safe_error}");
+        let failed = self
+            .db
+            .update_delegated_task_result(task_id, WorkState::Failed, Some(&summary), None, None)
+            .await?;
+        self.db
+            .update_thread_state(&failed.child_thread_id, WorkState::Failed)
+            .await?;
+        let _ = self
+            .db
+            .append_event(
+                Some(&failed.child_thread_id),
+                "delegated.terminal_failure",
+                json!({"task_id": task_id, "error": safe_error}),
+            )
+            .await;
+        if let Ok(child_thread) = self.db.get_thread(&failed.child_thread_id).await {
+            if let Ok(att) = self
+                .db
+                .create_attention_item(
+                    &child_thread.agent_id,
+                    Some(&failed.child_thread_id),
+                    Some(task_id),
+                    AttentionKind::BuildBlocker,
+                    &format!("Delegated task failed: {}", failed.title),
+                    &summary,
+                    &["Inspect failure".into(), "Retry task".into(), "Cancel".into()],
+                )
+                .await
+            {
+                self.emit_ws(WsServerEvent::AttentionRaised { item: att.clone() });
+                self.queue_attention_notifications(&att).await;
+            }
+        }
+        self.reconcile_mission_for_task(
+            task_id,
+            opensui_missions::AttemptStatus::Failed,
+            &summary,
+        )
+        .await?;
+        self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
+        self.maybe_wake_parent(&task.parent_thread_id).await?;
+        Ok(())
+    }
+
+    async fn run_closed_loop_inner(
         self: &Arc<Self>,
         task_id: &str,
         repo_key: &str,
@@ -1033,6 +2159,17 @@ impl OrchestratorEngine {
             task = self.db.get_delegated_task(task_id).await?;
             if task.work_state == WorkState::Cancelled {
                 self.path_locks.release(repo_key, task_id);
+                self.reconcile_mission_for_task(
+                    task_id,
+                    opensui_missions::AttemptStatus::Cancelled,
+                    "task cancelled",
+                )
+                .await?;
+                // Never return early on a terminal cancellation path: the delegation
+                // update must be emitted and the parent must be woken so it can observe
+                // the cancellation instead of waiting forever.
+                self.emit_ws(WsServerEvent::DelegationUpdated { task: task.clone() });
+                self.maybe_wake_parent(&task.parent_thread_id).await?;
                 return Ok(());
             }
 
@@ -1054,6 +2191,12 @@ impl OrchestratorEngine {
                             Some(attempt),
                         )
                         .await?;
+                    self.reconcile_mission_for_task(
+                        task_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        &err_summary,
+                    )
+                    .await?;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.maybe_wake_parent(&task.parent_thread_id).await?;
                     return Ok(());
@@ -1116,7 +2259,8 @@ Reasons: {}",
                             ],
                         )
                         .await?;
-                    self.emit_ws(WsServerEvent::AttentionRaised { item: att });
+                    self.emit_ws(WsServerEvent::AttentionRaised { item: att.clone() });
+                    self.queue_attention_notifications(&att).await;
                     self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
                         .await?;
                     return Ok(());
@@ -1129,6 +2273,14 @@ Reasons: {}",
                     4000,
                 )
                 .await?;
+                if let Some(evidence) = &outcome.evidence {
+                    ClosedLoopVerifier::persist_evidence(
+                        self.db.pool(),
+                        evidence,
+                        Some(&child_thread.id),
+                    )
+                    .await?;
+                }
 
                 self.db
                     .record_work_step(
@@ -1221,7 +2373,14 @@ Reasons: {}",
                             ],
                         )
                         .await?;
-                    self.emit_ws(WsServerEvent::AttentionRaised { item: att });
+                    self.emit_ws(WsServerEvent::AttentionRaised { item: att.clone() });
+                    self.queue_attention_notifications(&att).await;
+                    self.reconcile_mission_for_task(
+                        task_id,
+                        opensui_missions::AttemptStatus::Failed,
+                        &summary,
+                    )
+                    .await?;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
                         .await?;
@@ -1262,6 +2421,19 @@ Reasons: {}",
     ) -> EngineResult<()> {
         let current = self.db.get_delegated_task(task_id).await?;
         if current.work_state == WorkState::Cancelled {
+            // Cancelled terminal path: never return early before releasing locks,
+            // reconciling the mission, emitting the update, and waking the parent.
+            self.path_locks.release(repo_key, task_id);
+            self.reconcile_mission_for_task(
+                task_id,
+                opensui_missions::AttemptStatus::Cancelled,
+                "task cancelled before finalization",
+            )
+            .await?;
+            self.emit_ws(WsServerEvent::DelegationUpdated {
+                task: current.clone(),
+            });
+            self.maybe_wake_parent(&current.parent_thread_id).await?;
             return Ok(());
         }
         // Ensure required output schema was satisfied if configured.
@@ -1307,6 +2479,12 @@ Reasons: {}",
         self.emit_ws(WsServerEvent::DelegationUpdated {
             task: updated.clone(),
         });
+        self.reconcile_mission_for_task(
+            task_id,
+            opensui_missions::AttemptStatus::Completed,
+            summary,
+        )
+        .await?;
 
         self.maybe_wake_parent(&updated.parent_thread_id).await?;
         Ok(())
@@ -1352,7 +2530,12 @@ Reasons: {}",
             if let Some(out) = &t.output_json {
                 wakeup_body.push_str(&format!("- Structured Output: `{}`\n", out));
             }
-            self.db.mark_delegated_task_delivered(&t.id).await?;
+        }
+        // P1-2 R3c: children are marked delivered ONLY AFTER the durable wakeup effect is
+        // enqueued. The previous order (delivered first, enqueue second) could strand
+        // children as delivered-with-no-wakeup if the enqueue failed, because the
+        // undelivered-scan filter keys off delivered_at and would never pick them again.
+        for t in &undelivered {
             self.db
                 .record_work_step(
                     parent_thread_id,
@@ -1373,26 +2556,118 @@ Reasons: {}",
                 .await?;
         }
 
-        self.db
-            .enqueue_outbox(
+        let delivered_ids: Vec<String> = undelivered.iter().map(|t| t.id.clone()).collect();
+        let idempotency_key = format!(
+            "wake-parent:{}:{}",
+            parent_thread_id,
+            blake3::hash(delivered_ids.join(",").as_bytes()).to_hex()
+        );
+        let effect = self
+            .db
+            .enqueue_outbox_idempotent(
                 OutboxKind::WakeParent,
                 json!({
+                    "thread_id": parent_thread_id,
                     "parent_thread_id": parent_thread_id,
-                    "delivered_tasks": undelivered.iter().map(|t| &t.id).collect::<Vec<_>>(),
+                    "prompt": wakeup_body,
+                    "delivered_tasks": delivered_ids,
                 }),
                 None,
+                &idempotency_key,
             )
             .await?;
+        // The durable effect exists now: even a crash before these marks land is safe —
+        // the redriven scan will simply re-enqueue the same idempotency key.
+        for t in &undelivered {
+            self.db.mark_delegated_task_delivered(&t.id).await?;
+        }
 
-        // Wake the parent orchestrator with CreatedBy::SubagentWakeup (NEVER touching last_user_activity_at).
-        let _ = self
+        // Wake the parent orchestrator with CreatedBy::SubagentWakeup (NEVER touching
+        // last_user_activity_at). The durable effect is written first; if this process crashes
+        // before completion, the outbox worker redelivers it using the same idempotency key.
+        let wake_result = self
             .execute_turn(
                 parent_thread_id,
                 &wakeup_body,
                 CreatedBy::SubagentWakeup,
                 false,
             )
+            .await;
+        if wake_result.is_ok() {
+            self.db.complete_outbox(&effect.id).await?;
+        }
+        wake_result?;
+        Ok(())
+    }
+
+    /// Durable-only parent wakeup for contexts without Arc access (cascade cancellation).
+    /// Runs the same undelivered-completion scan, marks tasks delivered, and enqueues the
+    /// idempotent WakeParent outbox effect — the outbox worker then executes the actual
+    /// parent turn, so the parent is ALWAYS woken even when no immediate execution is
+    /// possible from this call site.
+    async fn enqueue_parent_wakeup_durable(&self, parent_thread_id: &str) -> EngineResult<()> {
+        let remaining = self
+            .db
+            .count_active_child_delegations(parent_thread_id)
             .await?;
+        if remaining > 0 {
+            return Ok(());
+        }
+        let children = self.db.list_child_delegations(parent_thread_id).await?;
+        let undelivered: Vec<DelegatedTask> = children
+            .into_iter()
+            .filter(|t| {
+                t.delivered_at.is_none()
+                    && matches!(
+                        t.work_state,
+                        WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
+                    )
+            })
+            .collect();
+        if undelivered.is_empty() {
+            return Ok(());
+        }
+        let mut wakeup_body = String::from("## Delegated Subagent Completion Wakeup
+");
+        for t in &undelivered {
+            wakeup_body.push_str(&format!(
+                "
+### [{}] {} ({})
+- Task ID: `{}` | Child Thread: `{}`
+- Summary: {}
+",
+                t.work_state.as_str(),
+                t.title,
+                t.role.as_str(),
+                t.id,
+                t.child_thread_id,
+                t.summary.as_deref().unwrap_or("(no summary)")
+            ));
+        }
+        let delivered_ids: Vec<String> = undelivered.iter().map(|t| t.id.clone()).collect();
+        let idempotency_key = format!(
+            "wake-parent:{}:{}",
+            parent_thread_id,
+            blake3::hash(delivered_ids.join(",").as_bytes()).to_hex()
+        );
+        self.db
+            .enqueue_outbox_idempotent(
+                OutboxKind::WakeParent,
+                json!({
+                    "thread_id": parent_thread_id,
+                    "parent_thread_id": parent_thread_id,
+                    "prompt": wakeup_body,
+                    "delivered_tasks": delivered_ids,
+                }),
+                None,
+                &idempotency_key,
+            )
+            .await?;
+        // P1-2 R3c: delivered marks land only after the durable effect exists — an
+        // enqueue failure can never strand children as delivered with no wakeup pending.
+        for t in &undelivered {
+            self.db.mark_delegated_task_delivered(&t.id).await?;
+        }
 
         Ok(())
     }
@@ -1447,8 +2722,39 @@ Reasons: {}",
             self.db
                 .update_thread_state(&task.child_thread_id, WorkState::Cancelled)
                 .await?;
+            // P1-2 R3c: reconciliation and wakeup failures must never silently vanish.
+            // Both are attempted and the first error is propagated to the caller after
+            // the cancellation itself has landed, so a stranded mission item or a missing
+            // parent wakeup is always visible upstream instead of being dropped.
+            let reconcile_result = self
+                .reconcile_mission_for_task(
+                    &task.id,
+                    opensui_missions::AttemptStatus::Cancelled,
+                    &msg,
+                )
+                .await;
+            if let Err(err) = &reconcile_result {
+                tracing::warn!(
+                    task_id = %task.id,
+                    error = %self.vault.redaction().redact_text(&err.to_string()),
+                    "mission reconciliation failed during cascade cancellation"
+                );
+            }
             self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
+            // Terminal cancellation must always wake the parent so it never waits forever
+            // on a child that will never complete. The durable idempotent outbox effect
+            // guarantees delivery through the outbox worker even without Arc access here.
+            let wake_result = self.enqueue_parent_wakeup_durable(&task.parent_thread_id).await;
+            if let Err(err) = &wake_result {
+                tracing::warn!(
+                    task_id = %task.id,
+                    error = %self.vault.redaction().redact_text(&err.to_string()),
+                    "durable parent wakeup enqueue failed during cascade cancellation"
+                );
+            }
             cancelled_ids.push(task.id);
+            reconcile_result?;
+            wake_result?;
             Ok(cancelled_ids)
         })
     }
@@ -1791,6 +3097,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
         self.emit_ws(WsServerEvent::AttentionRaised { item: item.clone() });
+        self.queue_attention_notifications(&item).await;
         Ok(json!({ "attention_id": item.id, "status": "waiting_for_human" }))
     }
 
@@ -1812,14 +3119,47 @@ impl ControlPlaneBackend for OrchestratorEngine {
 
     async fn mission_status(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        if let Some(mission_id) = args.get("mission_id").and_then(|v| v.as_str()) {
+            self.mcp_authorize_mission(caller, mission_id).await?;
+            let value = self
+                .mcp_mission_status(args)
+                .await
+                .map_err(|e| McpError::Internal(e.to_string()))?;
+            return Ok(self.redaction().redact_json(&value));
+        }
+        // Strict listing: only missions owned by the caller's agent/subtree are visible.
         let value = self
             .mcp_mission_status(args)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
-        Ok(self.redaction().redact_json(&value))
+        let mut filtered = self.redaction().redact_json(&value);
+        if let Some(missions) = filtered
+            .get_mut("missions")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let mut keep = Vec::new();
+            for entry in missions.iter() {
+                let id = entry
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let visible = match id {
+                    Some(id) => self.mcp_authorize_mission(caller, &id).await.is_ok(),
+                    None => false,
+                };
+                keep.push(visible);
+            }
+            let mut idx = 0usize;
+            missions.retain(|_| {
+                let visible = keep[idx];
+                idx += 1;
+                visible
+            });
+        }
+        Ok(filtered)
     }
 
     async fn context_pack_get(
@@ -1851,33 +3191,81 @@ impl ControlPlaneBackend for OrchestratorEngine {
 
     async fn quota_status(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         let value = self
             .mcp_quota_status(args)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
-        Ok(self.redaction().redact_json(&value))
+        let redacted = self.redaction().redact_json(&value);
+        if caller.profile == RuntimeInstructionsProfile::Orchestrator {
+            return Ok(redacted);
+        }
+        // P1-7 R3b least-privilege minimization: workers and routines receive ONLY a
+        // headroom boolean for their own execution context — never account emails, raw
+        // account ids, or unrelated provider/account metadata belonging to the operator.
+        let minimized = minimize_quota_for_worker(&redacted);
+        Ok(minimized)
     }
 
     async fn forge_pr_status(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        if let Some(pr_id) = args.get("pr_id").and_then(|v| v.as_str()) {
+            if !self.caller_can_access_pr(caller, pr_id).await? {
+                return Err(McpError::PermissionDenied(
+                    "pull request is outside caller thread lineage".into(),
+                ));
+            }
+            let value = self
+                .mcp_forge_pr_status(args)
+                .await
+                .map_err(|e| McpError::Internal(e.to_string()))?;
+            return Ok(self.redaction().redact_json(&value));
+        }
+        // Listing: filter strictly to PRs linked into the caller's authorized scope.
         let value = self
             .mcp_forge_pr_status(args)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
-        Ok(self.redaction().redact_json(&value))
+        let mut redacted = self.redaction().redact_json(&value);
+        if let Some(arr) = redacted.as_array_mut() {
+            let mut flags = Vec::new();
+            for entry in arr.iter() {
+                let pr_id = entry.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                let visible = match pr_id {
+                    Some(id) => self.caller_can_access_pr(caller, &id).await.unwrap_or(false),
+                    None => false,
+                };
+                flags.push(visible);
+            }
+            let mut idx = 0usize;
+            arr.retain(|_| {
+                let visible = flags[idx];
+                idx += 1;
+                visible
+            });
+        }
+        Ok(redacted)
     }
 
     async fn forge_read_pr_guide(
         &self,
-        _caller: &SessionClaims,
+        caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
+        let pr_id = args
+            .get("pr_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("pr_id is required".into()))?;
+        if !self.caller_can_access_pr(caller, pr_id).await? {
+            return Err(McpError::PermissionDenied(
+                "pull request guide is outside caller thread lineage".into(),
+            ));
+        }
         let value = self
             .mcp_forge_read_pr_guide(args)
             .await
@@ -1895,6 +3283,51 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
         Ok(self.redaction().redact_json(&value))
+    }
+    async fn mission_dag(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_mission_dag_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn takeover_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_takeover_status_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn wiki_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_wiki_list_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn pull_request_watch(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_pull_request_watch_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
+    }
+    async fn quota_probe(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.mcp_quota_probe_impl(caller, args)
+            .await
+            .map(|v| self.redaction().redact_json(&v))
     }
 }
 
@@ -1923,7 +3356,12 @@ impl ControlPlaneBackend for EngineMcpBackend {
             .await
             .map_err(|e| match e {
                 EngineError::PermissionDenied(m) => McpError::PermissionDenied(m),
-                EngineError::LockConflict(c) => McpError::InvalidParams(c.to_string()),
+                // P2-6 R3b: lock conflict text carries repo paths, target paths, and holder
+                // task ids — redact vault-registered material before it crosses the MCP
+                // trust boundary back into a child model's context.
+                EngineError::LockConflict(c) => McpError::InvalidParams(
+                    self.0.redaction().redact_text(&c.to_string()),
+                ),
                 other => McpError::Internal(other.to_string()),
             })?;
         Ok(json!({
@@ -2069,5 +3507,390 @@ impl ControlPlaneBackend for EngineMcpBackend {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         ControlPlaneBackend::sandbox_capabilities(self.0.as_ref(), caller, args).await
+    }
+
+    async fn mission_dag(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::mission_dag(self.0.as_ref(), caller, args).await
+    }
+    async fn takeover_status(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::takeover_status(self.0.as_ref(), caller, args).await
+    }
+    async fn wiki_list(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::wiki_list(self.0.as_ref(), caller, args).await
+    }
+    async fn pull_request_watch(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::pull_request_watch(self.0.as_ref(), caller, args).await
+    }
+    async fn quota_probe(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::quota_probe(self.0.as_ref(), caller, args).await
+    }
+}
+
+impl OrchestratorEngine {
+    async fn mcp_authorize_mission(
+        &self,
+        caller: &SessionClaims,
+        mission_id: &str,
+    ) -> Result<(), McpError> {
+        let mission = self
+            .mission_repo
+            .get_mission(mission_id)
+            .await
+            .map_err(|_| McpError::PermissionDenied("mission is outside caller scope".into()))?;
+        // P1-6 strict object lineage: callers may only read a mission when their thread IS
+        // the mission orchestrator thread or a descendant delegated thread of it. When the
+        // mission has no orchestrator thread yet, ownership falls back to the owning agent.
+        // Orchestrator-profile callers within the owning agent act as that agent's control
+        // plane; workers/routines never gain cross-mission visibility through agent sharing.
+        let mut allowed = false;
+        if let Some(orch_thread) = mission.orchestrator_thread_id.as_deref() {
+            if caller.thread_id == orch_thread
+                || self
+                    .thread_is_descendant_of(&caller.thread_id, orch_thread)
+                    .await
+                    .unwrap_or(false)
+            {
+                allowed = true;
+            }
+            if !allowed
+                && caller.profile == RuntimeInstructionsProfile::Orchestrator
+                && caller.agent_id == mission.owner_agent_id
+            {
+                allowed = true;
+            }
+        } else if caller.agent_id == mission.owner_agent_id {
+            allowed = true;
+        }
+        if !allowed {
+            return Err(McpError::PermissionDenied(
+                "mission object access denied: outside caller thread lineage".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// PR object lineage: visibility requires a durable thread link (`thread_pull_requests`
+    /// or `pr_watches`) into the caller's authorized scope. Unlinked PRs have no ownership
+    /// evidence and are denied for every MCP caller profile.
+    async fn caller_can_access_pr(
+        &self,
+        caller: &SessionClaims,
+        pr_id: &str,
+    ) -> Result<bool, McpError> {
+        let linked: Vec<String> = sqlx::query_scalar(
+            "SELECT thread_id FROM thread_pull_requests WHERE pull_request_id = ? UNION SELECT thread_id FROM pr_watches WHERE pull_request_id = ?",
+        )
+        .bind(pr_id)
+        .bind(pr_id)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(|e| McpError::Internal(e.to_string()))?;
+        if linked.is_empty() {
+            return Ok(false);
+        }
+        for tid in linked {
+            let thread = match self.db.get_thread(&tid).await {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let visible = match caller.profile {
+                RuntimeInstructionsProfile::Orchestrator => {
+                    thread.agent_id == caller.agent_id
+                        || self
+                            .thread_is_descendant_of(&thread.id, &caller.thread_id)
+                            .await
+                            .unwrap_or(false)
+                        || thread.id == caller.thread_id
+                }
+                RuntimeInstructionsProfile::Worker | RuntimeInstructionsProfile::Routine => {
+                    thread.id == caller.thread_id
+                        || self
+                            .thread_is_descendant_of(&caller.thread_id, &thread.id)
+                            .await
+                            .unwrap_or(false)
+                }
+            };
+            if visible {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Canonical workspace containment check shared by wiki/context-pack object access.
+    async fn authorize_workspace_path(
+        &self,
+        caller: &SessionClaims,
+        repo_path: &str,
+    ) -> Result<std::path::PathBuf, McpError> {
+        let thread = self
+            .db
+            .get_thread(&caller.thread_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let agent = self
+            .db
+            .get_agent(&thread.agent_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let allowed_raw = thread
+            .repo_path
+            .clone()
+            .or(thread.worktree_path.clone())
+            .unwrap_or(agent.workspace_path.clone());
+        let allowed = std::fs::canonicalize(&allowed_raw).map_err(|_| {
+            McpError::PermissionDenied("caller workspace cannot be canonicalized".into())
+        })?;
+        let requested = std::fs::canonicalize(repo_path).map_err(|_| {
+            McpError::PermissionDenied("requested repo path cannot be canonicalized".into())
+        })?;
+        if !requested.starts_with(&allowed) {
+            return Err(McpError::PermissionDenied(
+                "repo path escapes the caller thread workspace".into(),
+            ));
+        }
+        Ok(requested)
+    }
+
+    async fn mcp_mission_dag_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let mission_id = args
+            .get("mission_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("mission_id is required".into()))?;
+        self.mcp_authorize_mission(caller, mission_id).await?;
+        self.mission_dag(mission_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_takeover_status_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let thread_id = args.get("thread_id").and_then(|v| v.as_str());
+        let takeover_id = args.get("takeover_id").and_then(|v| v.as_str());
+        if let Some(takeover_id) = takeover_id {
+            // P1-7 R3b: a takeover id ALWAYS resolves its owning thread first, and that
+            // owning thread is what gets authorized — never the caller-supplied thread_id,
+            // which an attacker could point at their own thread to read victim takeovers.
+            let takeover = self
+                .mission_repo
+                .get_human_takeover(takeover_id)
+                .await
+                .map_err(|_| {
+                    McpError::PermissionDenied("takeover is outside caller scope".into())
+                })?;
+            if let Some(thread_id) = thread_id {
+                if takeover.thread_id != thread_id {
+                    return Err(McpError::PermissionDenied(
+                        "takeover does not belong to the supplied thread".into(),
+                    ));
+                }
+            }
+            self.authorize_thread_access(caller, &takeover.thread_id)
+                .await?;
+        } else if let Some(thread_id) = thread_id {
+            self.authorize_thread_access(caller, thread_id).await?;
+        } else {
+            // Scoped listing only: never enumerate takeovers across unrelated threads.
+            match caller.profile {
+                RuntimeInstructionsProfile::Orchestrator => {}
+                _ => {
+                    return Err(McpError::PermissionDenied(
+                        "takeover listing requires an explicit in-scope thread or takeover id".into(),
+                    ));
+                }
+            }
+        }
+        let value = self
+            .takeover_status(thread_id, takeover_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        // Defensive post-filter for the bare-listing shape: even orchestrators only see
+        // takeovers whose owning thread belongs to their own agent or delegated subtree.
+        if thread_id.is_none() && takeover_id.is_none() {
+            if let Some(arr) = value.get("takeovers").and_then(serde_json::Value::as_array) {
+                let mut visible = Vec::new();
+                for entry in arr {
+                    let tid = entry.get("thread_id").and_then(serde_json::Value::as_str);
+                    let allowed = match tid {
+                        Some(tid) => self.authorize_thread_access(caller, tid).await.is_ok(),
+                        None => false,
+                    };
+                    if allowed {
+                        visible.push(entry.clone());
+                    }
+                }
+                return Ok(json!({ "takeovers": visible }));
+            }
+        }
+        Ok(value)
+    }
+
+    async fn mcp_wiki_list_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let repo_path = args
+            .get("repo_path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| McpError::InvalidParams("repo_path is required".into()))?;
+        let canonical = self.authorize_workspace_path(caller, repo_path).await?;
+        self.list_wiki(&canonical.to_string_lossy())
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))
+    }
+
+    async fn mcp_pull_request_watch_impl(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "pull request watch is orchestrator-scoped".into(),
+            ));
+        }
+        // Strict lineage: join through threads so watches are only visible when their
+        // owning thread belongs to the caller's agent — never across unrelated agents.
+        let mut sql = "SELECT w.* FROM pr_watches w JOIN threads t ON t.id = w.thread_id WHERE w.state = 'watching' AND t.agent_id = ?".to_string();
+        let mut binds = vec![caller.agent_id.clone()];
+        if let Some(pr_id) = args.get("pr_id").and_then(|v| v.as_str()) {
+            sql.push_str(" AND w.pull_request_id = ?");
+            binds.push(pr_id.to_string());
+        }
+        if let Some(watch_id) = args.get("watch_id").and_then(|v| v.as_str()) {
+            sql.push_str(" AND w.id = ?");
+            binds.push(watch_id.to_string());
+        }
+        sql.push_str(" ORDER BY w.started_at DESC LIMIT 50");
+        let mut query = sqlx::query(&sql);
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        let rows = query
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        use sqlx::Row;
+        Ok(json!({"watches": rows.iter().map(|row| json!({
+            "id": row.get::<String,_>("id"),
+            "thread_id": row.get::<String,_>("thread_id"),
+            "pull_request_id": row.get::<String,_>("pull_request_id"),
+            "state": row.get::<String,_>("state"),
+            "until": row.get::<String,_>("until"),
+            "started_at": row.get::<String,_>("started_at"),
+        })).collect::<Vec<_>>() }))
+    }
+
+    async fn mcp_quota_probe_impl(
+        &self,
+        caller: &SessionClaims,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        if caller.profile != RuntimeInstructionsProfile::Orchestrator {
+            return Err(McpError::PermissionDenied(
+                "quota probing is orchestrator-scoped".into(),
+            ));
+        }
+        self.probe_quota_now()
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))
+    }
+}
+
+
+/// Strip operator account metadata out of quota payloads for non-orchestrator MCP callers,
+/// keeping only the headroom signal a worker legitimately needs to pace itself.
+fn minimize_quota_for_worker(value: &serde_json::Value) -> serde_json::Value {
+    fn headroom_of(entry: &serde_json::Value) -> serde_json::Value {
+        let mut out = serde_json::Map::new();
+        for key in ["provider", "has_headroom", "remaining_pct", "window_kind", "status"] {
+            if let Some(v) = entry.get(key) {
+                out.insert(key.to_string(), v.clone());
+            }
+        }
+        if let Some(accounts) = entry.get("accounts").and_then(serde_json::Value::as_array) {
+            let minimized_accounts: Vec<serde_json::Value> = accounts
+                .iter()
+                .map(|acct| {
+                    let mut a = serde_json::Map::new();
+                    for key in ["has_headroom", "remaining_pct", "window_kind", "status"] {
+                        if let Some(v) = acct.get(key) {
+                            a.insert(key.to_string(), v.clone());
+                        }
+                    }
+                    serde_json::Value::Object(a)
+                })
+                .collect();
+            out.insert("accounts".to_string(), serde_json::Value::Array(minimized_accounts));
+        }
+        serde_json::Value::Object(out)
+    }
+    match value {
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(minimize_quota_for_worker).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                // Routing rationale embeds concrete account ids in its human-readable
+                // reason string; workers must never receive route internals at all.
+                if k == "recommended_route" || k == "fallback_chain" {
+                    continue;
+                }
+                if matches!(
+                    k.as_str(),
+                    "account_email"
+                        | "account_id"
+                        | "provider_account_id"
+                        | "active_model"
+                        | "reset_at"
+                        | "burn_rate_pct_per_hour"
+                ) {
+                    continue;
+                }
+                if k == "providers" || k == "accounts" || k == "snapshots" {
+                    if let Some(arr) = v.as_array() {
+                        out.insert(
+                            k.clone(),
+                            serde_json::Value::Array(arr.iter().map(headroom_of).collect()),
+                        );
+                        continue;
+                    }
+                }
+                // Recurse so nesting (e.g. providers under a "quota" envelope key) can
+                // never launder unminimized account metadata past the top-level pass.
+                out.insert(k.clone(), minimize_quota_for_worker(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
     }
 }

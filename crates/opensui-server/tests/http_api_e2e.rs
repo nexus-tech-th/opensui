@@ -417,6 +417,10 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
         &[
             ("x-github-delivery", "delivery-wave2".into()),
             ("x-hub-signature-256", sig),
+            (
+                "x-github-timestamp",
+                chrono::Utc::now().timestamp().to_string(),
+            ),
         ],
     )
     .await;

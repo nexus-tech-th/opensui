@@ -1815,12 +1815,14 @@ name = "opensui-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "blake3",
  "chrono",
  "opensui-acp",
  "opensui-connect",
  "opensui-db",
  "opensui-forge",
+ "opensui-github",
  "opensui-index",
  "opensui-knowledge",
  "opensui-mcp",
@@ -2078,8 +2080,10 @@ name = "opensui-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "chrono",
  "futures-util",
+ "hmac",
  "opensui-acp",
  "opensui-connect",
  "opensui-db",
@@ -2091,6 +2095,7 @@ dependencies = [
  "opensui-vault",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",
