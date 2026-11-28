@@ -149,12 +149,12 @@ fn analyze_command(
             continue;
         }
         let parsed = parse_env_wrapper(&words, index);
-        if parsed.split_has_trailing_operands {
+        if parsed.uses_split_string {
             set_risk(
                 &mut level,
                 RiskLevel::RequireApproval,
                 &mut reasons,
-                "env split-string with trailing operands requires fail-safe review",
+                "env split-string reparsing requires fail-safe review",
             );
         }
         if parsed.unknown_options.is_empty() {
@@ -553,7 +553,7 @@ struct EnvWrapperParse {
     unknown_options: Vec<String>,
     split_payloads: Vec<String>,
     split_compositions: Vec<String>,
-    split_has_trailing_operands: bool,
+    uses_split_string: bool,
 }
 
 fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
@@ -583,30 +583,26 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
         }
 
         if matches!(text, "-s" | "--split-string") {
-            if let Some(payload) = words.get(index + 1) {
-                if payload.segment == segment && !payload.text.trim().is_empty() {
-                    split_payloads.push(payload.text.clone());
-                }
-            }
+            let payload = words
+                .get(index + 1)
+                .filter(|word| word.segment == segment)
+                .map(|word| word.text.clone())
+                .unwrap_or_default();
+            split_payloads.push(payload);
             index += 2;
-            // Once -S is parsed, every later token is an operand appended to the
-            // split payload, even if it looks like another env option or assignment.
+            // GNU env reparses the split payload together with every trailing
+            // operand as a fresh env invocation, so option parsing starts over.
             split_trailing_start = Some(index);
             break;
         }
         if let Some(payload) = text.strip_prefix("--split-string=") {
-            if !payload.trim().is_empty() {
-                split_payloads.push(payload.to_string());
-            }
+            split_payloads.push(payload.to_string());
             index += 1;
             split_trailing_start = Some(index);
             break;
         }
         if text.starts_with("-s") && !text.starts_with("--") && text.len() > 2 {
-            let payload = &text[2..];
-            if !payload.trim().is_empty() {
-                split_payloads.push(payload.to_string());
-            }
+            split_payloads.push(text[2..].to_string());
             index += 1;
             split_trailing_start = Some(index);
             break;
@@ -650,12 +646,25 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
                 .collect()
         })
         .unwrap_or_default();
-    let split_has_trailing_operands = !trailing_operands.is_empty();
-    let split_compositions = if split_has_trailing_operands {
+    let uses_split_string = split_trailing_start.is_some();
+    let split_compositions = if uses_split_string {
         let trailing = trailing_operands.join(" ");
         split_payloads
             .iter()
-            .map(|payload| format!("{payload} {trailing}"))
+            .map(|payload| {
+                let body = if payload.trim().is_empty() {
+                    trailing.clone()
+                } else if trailing.is_empty() {
+                    payload.clone()
+                } else {
+                    format!("{payload} {trailing}")
+                };
+                if body.is_empty() {
+                    "env".to_string()
+                } else {
+                    format!("env {body}")
+                }
+            })
             .collect()
     } else {
         Vec::new()
@@ -674,7 +683,7 @@ fn parse_env_wrapper(words: &[ShellWord], env_index: usize) -> EnvWrapperParse {
         unknown_options,
         split_payloads,
         split_compositions,
-        split_has_trailing_operands,
+        uses_split_string,
     }
 }
 
@@ -842,7 +851,9 @@ fn nested_shell_payloads(words: &[ShellWord]) -> Vec<(&'static str, String)> {
         if executable == "env" {
             let parsed = parse_env_wrapper(words, index);
             for payload in parsed.split_payloads {
-                payloads.push(("env split-string payload", payload));
+                if !payload.trim().is_empty() {
+                    payloads.push(("env split-string payload", payload));
+                }
             }
             for composed in parsed.split_compositions {
                 payloads.push(("env split-string composed command", composed));
@@ -1175,6 +1186,34 @@ mod tests {
         ] {
             let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
             assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+    }
+
+    #[test]
+    fn env_split_string_reparse_consumes_env_options_before_command() {
+        let reg = RedactionRegistry::new();
+        for cmd in [
+            "env -S '' rm -rf /",
+            "env -S '   ' rm -rf /",
+            "env --split-string= rm -rf /",
+            "env -S '-i rm -rf ${HOME}'",
+            "env -S '-- rm -rf ${HOME}'",
+            "env -S '-u PATH rm -rf ${HOME}'",
+            "env -S '-i' rm -rf /",
+            "env -S '--' rm -rf /",
+        ] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Deny, "{cmd}: {:?}", d.reasons);
+        }
+        let split = CommandRiskClassifier::classify(
+            "env -S 'echo hello'",
+            SandboxTier::Tier1OsSandbox,
+            &reg,
+        );
+        assert_eq!(split.risk_level, RiskLevel::RequireApproval);
+        for cmd in ["cargo test", "git status", "env FOO=1 cargo test"] {
+            let d = CommandRiskClassifier::classify(cmd, SandboxTier::Tier1OsSandbox, &reg);
+            assert_eq!(d.risk_level, RiskLevel::Allow, "{cmd}: {:?}", d.reasons);
         }
     }
 
