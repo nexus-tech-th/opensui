@@ -38,6 +38,7 @@ pub struct SecretRef {
     pub expires_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SealedEntry {
     scope: SecretScope,
     nonce: [u8; 12],
@@ -55,6 +56,7 @@ pub struct SecretBroker {
     master_key: [u8; 32],
     entries: Arc<RwLock<HashMap<String, SealedEntry>>>,
     redaction: RedactionRegistry,
+    persistence_path: Option<std::path::PathBuf>,
 }
 
 impl SecretBroker {
@@ -65,6 +67,75 @@ impl SecretBroker {
             master_key,
             entries: Arc::new(RwLock::new(HashMap::new())),
             redaction,
+            persistence_path: None,
+        }
+    }
+
+    /// File-backed vault for the real daemon. The master key is random hex in
+    /// `master_key_path` (`0600`); entries on disk are already AEAD ciphertext, never plaintext.
+    pub fn new_file_backed(
+        master_key_path: impl AsRef<std::path::Path>,
+        entries_path: impl AsRef<std::path::Path>,
+        redaction: RedactionRegistry,
+    ) -> std::io::Result<Self> {
+        let master_key_path = master_key_path.as_ref();
+        if let Some(parent) = master_key_path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let key_hex = match std::fs::read_to_string(master_key_path) {
+            Ok(v) if v.trim().len() == 64 => v.trim().to_string(),
+            _ => {
+                let mut key = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut key);
+                let encoded = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                std::fs::write(master_key_path, &encoded)?;
+                encoded
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(master_key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        let mut master_key = [0u8; 32];
+        for (ix, chunk) in key_hex.as_bytes().chunks(2).take(32).enumerate() {
+            master_key[ix] =
+                u8::from_str_radix(std::str::from_utf8(chunk).unwrap_or("00"), 16).unwrap_or(0);
+        }
+        let entries_path = entries_path.as_ref().to_path_buf();
+        let entries: HashMap<String, SealedEntry> = std::fs::read_to_string(&entries_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Ok(Self {
+            master_key,
+            entries: Arc::new(RwLock::new(entries)),
+            redaction,
+            persistence_path: Some(entries_path),
+        })
+    }
+
+    fn persist_entries(&self) {
+        let Some(path) = &self.persistence_path else {
+            return;
+        };
+        let guard = self.entries.read().expect("vault lock");
+        if let Ok(json) = serde_json::to_string(&*guard) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
         }
     }
 
@@ -107,6 +178,8 @@ impl SecretBroker {
             },
         );
 
+        drop(guard);
+        self.persist_entries();
         Ok(SecretRef {
             id,
             mac,
@@ -135,7 +208,7 @@ impl SecretBroker {
             return Err(VaultError::ScopeMismatch);
         }
         let expected_mac = self.compute_mac(&secret_ref.id, &entry.scope, entry.expires_at);
-        if expected_mac != secret_ref.mac {
+        if !constant_time_hex_eq(&expected_mac, &secret_ref.mac) {
             return Err(VaultError::ScopeMismatch);
         }
 
@@ -148,6 +221,8 @@ impl SecretBroker {
             entry.consumed = true;
             entry.ciphertext.clear();
         }
+        drop(guard);
+        self.persist_entries();
 
         String::from_utf8(plain_bytes).map_err(|_| VaultError::Crypto)
     }
@@ -167,6 +242,14 @@ impl SecretBroker {
     }
 }
 
+fn constant_time_hex_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,7 +264,12 @@ mod tests {
             label: "GITHUB_TOKEN".into(),
         };
         let sref = broker
-            .store_secret(scope.clone(), "ghp_super_secret_token_12345", Duration::minutes(10), true)
+            .store_secret(
+                scope.clone(),
+                "ghp_super_secret_token_12345",
+                Duration::minutes(10),
+                true,
+            )
             .unwrap();
 
         // Wrong thread is rejected.

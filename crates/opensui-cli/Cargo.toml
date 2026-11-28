@@ -20,6 +20,7 @@ opensui-relay.workspace = true
 opensui-sandbox.workspace = true
 opensui-server.workspace = true
 opensui-vault.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

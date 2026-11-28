@@ -23,10 +23,11 @@ use opensui_quota::{
     UsageLedgerEntry,
 };
 use opensui_router::{PriorityClass, RouteCandidate, RouteRequest, SmartModelRouter, TaskRole};
-use opensui_sandbox::probe_host_capabilities;
+use opensui_sandbox::{probe_container_runtime, probe_host_capabilities, ContainerRuntimeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
+use ts_rs::TS;
 
 use crate::error::{EngineError, EngineResult};
 use crate::orchestrator::OrchestratorEngine;
@@ -52,7 +53,8 @@ fn redacted_error(
     EngineError::InvalidState(redaction.redact_text(&err.to_string()))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct MissionSummaryDto {
     pub id: String,
     pub title: String,
@@ -65,7 +67,8 @@ pub struct MissionSummaryDto {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct PlaybookSummaryDto {
     pub id: String,
     pub slug: String,
@@ -76,8 +79,10 @@ pub struct PlaybookSummaryDto {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct QuotaProviderLimitDto {
+    pub account_id: String,
     pub provider_id: String,
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,7 +97,8 @@ pub struct QuotaProviderLimitDto {
     pub active_model: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct ForgePrDto {
     pub id: String,
     pub number: u64,
@@ -107,16 +113,19 @@ pub struct ForgePrDto {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct ConnectPairingDto {
     pub session_id: String,
     pub qr_uri: String,
     pub short_code: String,
     pub sas_fingerprint: String,
+    pub sas_verified: bool,
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct SandboxCapabilitiesDto {
     pub active_tier: String,
     pub bwrap_available: bool,
@@ -125,7 +134,8 @@ pub struct SandboxCapabilitiesDto {
     pub tiers: Vec<SandboxTierDto>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct SandboxTierDto {
     pub tier: String,
     pub available: bool,
@@ -163,8 +173,8 @@ fn mission_summary(
     MissionSummaryDto {
         id: mission.id.clone(),
         title: mission.name.clone(),
-        mode: lower_enum(mission.kind.as_str()),
-        status: lower_enum(mission.status.as_str()),
+        mode: canonical_mission_kind(mission.kind.as_str()).to_string(),
+        status: mission.status.as_str().to_string(),
         progress_pct,
         active_items: active,
         completed_items: completed,
@@ -173,9 +183,35 @@ fn mission_summary(
     }
 }
 
+fn canonical_mission_kind(value: &str) -> &'static str {
+    match value.trim().replace('-', "_").to_ascii_uppercase().as_str() {
+        "GREENFIELD" | "GREENFIELD_BUILD" | "AUTONOMOUS_SDLC" => "GREENFIELD_BUILD",
+        "PARITY_SYNC" | "CROSS_PLATFORM_PARITY_SYNC" => "PARITY_SYNC",
+        "BACKLOG_SWEEP" | "BACKLOG_DRAIN" | "REPO_MAINTENANCE" => "BACKLOG_SWEEP",
+        "PR_WATCH" | "ZERO_TOKEN_WATCH" => "PR_WATCH",
+        "DEPENDENCY_UPGRADE" => "DEPENDENCY_UPGRADE",
+        _ => "CUSTOM",
+    }
+}
+
 fn parse_mission_kind(input: &str) -> EngineResult<MissionKind> {
     let normalized = input.trim().replace('-', "_").to_ascii_uppercase();
-    MissionKind::parse(&normalized).map_err(|e| EngineError::InvalidState(e.to_string()))
+    let canonical = match normalized.as_str() {
+        "GREENFIELD" | "GREENFIELD_BUILD" | "AUTONOMOUS_SDLC" => "GREENFIELD_BUILD",
+        "PARITY_SYNC" | "CROSS_PLATFORM_PARITY_SYNC" => "PARITY_SYNC",
+        "BACKLOG_SWEEP" | "BACKLOG_DRAIN" | "REPO_MAINTENANCE" => "BACKLOG_SWEEP",
+        "PR_WATCH" | "ZERO_TOKEN_WATCH" => "PR_WATCH",
+        "DEPENDENCY_UPGRADE" => "DEPENDENCY_UPGRADE",
+        "CUSTOM" => "CUSTOM",
+        // Legacy database spellings remain accepted input, but are projected canonically.
+        "CONTINUOUS_MAINTENANCE" | "INCIDENT_TRIAGE" | "COGNITION_MAINTENANCE" => "CUSTOM",
+        _ => {
+            return Err(EngineError::InvalidState(format!(
+                "unknown mission mode '{input}'"
+            )))
+        }
+    };
+    MissionKind::parse(canonical).map_err(|e| EngineError::InvalidState(e.to_string()))
 }
 
 fn risk_and_review_seconds(additions: u32, deletions: u32, files: u32) -> (&'static str, u32) {
@@ -235,6 +271,31 @@ fn redact_json_text(redaction: &opensui_vault::RedactionRegistry, text: &str) ->
             .unwrap_or_else(|_| redaction.redact_text(text)),
         Err(_) => redaction.redact_text(text),
     }
+}
+
+fn canonical_repo_root(repo_path: &str) -> EngineResult<std::path::PathBuf> {
+    if repo_path.trim().is_empty() || repo_path == "/" {
+        return Err(EngineError::PermissionDenied(
+            "repo_path must identify a workspace subdirectory".into(),
+        ));
+    }
+    let input = Path::new(repo_path);
+    if input
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(EngineError::PermissionDenied(
+            "repo_path may not contain parent-directory traversal".into(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(input)
+        .map_err(|_| EngineError::PermissionDenied("repo_path cannot be canonicalized".into()))?;
+    if canonical.as_os_str() == "/" {
+        return Err(EngineError::PermissionDenied(
+            "filesystem root is not an allowed repository scope".into(),
+        ));
+    }
+    Ok(canonical)
 }
 
 impl OrchestratorEngine {
@@ -373,63 +434,64 @@ impl OrchestratorEngine {
         Ok(mission_summary(&mission, &[]))
     }
 
-    pub async fn set_mission_paused(&self, mission_id: &str, paused: bool) -> EngineResult<Value> {
+    pub async fn get_mission_summary(&self, mission_id: &str) -> EngineResult<MissionSummaryDto> {
+        let mission = self.mission_repo.get_mission(mission_id).await?;
+        let items = self.mission_repo.list_mission_items(mission_id).await?;
+        Ok(mission_summary(&mission, &items))
+    }
+
+    pub async fn set_mission_paused(
+        &self,
+        mission_id: &str,
+        paused: bool,
+    ) -> EngineResult<MissionSummaryDto> {
         let mut mission = self.mission_repo.get_mission(mission_id).await?;
         let next = if paused {
             MissionStatus::Paused
         } else {
             MissionStatus::Active
         };
-        mission.transition_to(next, Utc::now())?;
+        let now = Utc::now();
+        mission.transition_to(next, now)?;
         self.mission_repo
-            .update_mission_status(mission_id, next, Utc::now())
+            .update_mission_status(mission_id, next, now)
             .await?;
-        Ok(json!({
-            "id": mission_id,
-            "status": if paused { "paused" } else { "running" }
-        }))
+        self.mission_repo
+            .record_mission_event(
+                mission_id,
+                None,
+                if paused {
+                    "mission.paused"
+                } else {
+                    "mission.resumed"
+                },
+                json!({"status": next.as_str()}),
+                "user",
+                now,
+            )
+            .await?;
+        self.get_mission_summary(mission_id).await
     }
 
     pub async fn list_playbooks(&self) -> EngineResult<Vec<PlaybookSummaryDto>> {
         let rows = sqlx::query(
-            "SELECT id, playbook_id, ir_json, updated_at FROM playbook_runs WHERE mission_id IS NULL AND thread_id IS NULL ORDER BY updated_at DESC",
+            "SELECT id, slug, title, description, markdown, node_count, is_valid, updated_at FROM playbook_templates ORDER BY updated_at DESC",
         )
         .fetch_all(self.db().pool())
         .await?;
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        for row in rows {
-            let slug: String = row.get("playbook_id");
-            if !seen.insert(slug.clone()) {
-                continue;
-            }
-            let ir_text: String = row.get("ir_json");
-            let ir_value: Value = serde_json::from_str(&ir_text).unwrap_or_else(|_| json!({}));
-            let parsed_ir = serde_json::from_value::<PlaybookIr>(ir_value.clone()).ok();
-            let valid = parsed_ir
-                .as_ref()
-                .map(|ir| ir.validate().is_ok())
-                .unwrap_or(false);
-            let markdown = ir_value
-                .get("markdown")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let title = ir_value
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(&slug)
-                .to_string();
-            out.push(PlaybookSummaryDto {
-                id: row.get("id"),
-                slug,
-                title,
-                description: first_description(markdown),
-                node_count: parsed_ir.as_ref().map(|ir| ir.nodes.len()).unwrap_or(0),
-                is_valid: valid,
-                updated_at: parse_ts(&row.get::<String, _>("updated_at")),
-            });
-        }
-        Ok(out)
+        rows.into_iter()
+            .map(|row| {
+                Ok(PlaybookSummaryDto {
+                    id: row.get("id"),
+                    slug: row.get("slug"),
+                    title: row.get("title"),
+                    description: row.get("description"),
+                    node_count: row.get::<i64, _>("node_count") as usize,
+                    is_valid: row.get::<i64, _>("is_valid") != 0,
+                    updated_at: parse_ts(&row.get::<String, _>("updated_at")),
+                })
+            })
+            .collect()
     }
 
     pub async fn create_playbook(
@@ -449,28 +511,34 @@ impl OrchestratorEngine {
             .as_ref()
             .map(|ir| ir.validate().is_ok())
             .unwrap_or(false);
-        let ir_value = if let Some(ir) = &parsed {
+        let _ir_value = if let Some(ir) = &parsed {
             serde_json::to_value(ir)?
         } else {
             json!({ "format": "markdown", "title": title, "markdown": safe_markdown })
         };
         let now = Utc::now();
         let id = opensui_missions::new_id("pbt");
+        let description = first_description(&safe_markdown);
+        let node_count = parsed.as_ref().map(|ir| ir.nodes.len()).unwrap_or(0) as i64;
         sqlx::query(
-            r#"INSERT INTO playbook_runs (
-                id, mission_id, thread_id, playbook_id, playbook_version, ir_json, inputs_json,
-                status, checkpoint_json, outputs_json, created_at, updated_at
-            ) VALUES (?, NULL, NULL, ?, ?, ?, '{}', 'TEMPLATE', '{}', '{}', ?, ?)"#,
+            r#"INSERT INTO playbook_templates (
+                id, slug, title, description, markdown, node_count, is_valid, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+              title = excluded.title,
+              description = excluded.description,
+              markdown = excluded.markdown,
+              node_count = excluded.node_count,
+              is_valid = excluded.is_valid,
+              updated_at = excluded.updated_at"#,
         )
         .bind(&id)
         .bind(slug)
-        .bind(
-            parsed
-                .as_ref()
-                .map(|ir| ir.version.clone())
-                .unwrap_or_else(|| "unparsed".into()),
-        )
-        .bind(serde_json::to_string(&ir_value)?)
+        .bind(title)
+        .bind(&description)
+        .bind(&safe_markdown)
+        .bind(node_count)
+        .bind(is_valid as i64)
         .bind(ts(now))
         .bind(ts(now))
         .execute(self.db().pool())
@@ -532,6 +600,7 @@ impl OrchestratorEngine {
                 })
                 .unwrap_or_else(|| account.provider.clone());
             providers.push(QuotaProviderLimitDto {
+                account_id: account.id.clone(),
                 provider_id: account.provider.clone(),
                 label: account
                     .label
@@ -747,9 +816,7 @@ impl OrchestratorEngine {
                     created_at: now,
                     updated_at: now,
                 };
-                // Persisted metadata satisfies the routing-decision foreign key. It carries
-                // no credential material and is clearly marked unprobed until telemetry arrives.
-                self.quota_repo.upsert_provider_account(&account).await?;
+                // Preview routing is read-only: unprobed projections are never persisted.
                 accounts.push(account);
             }
         }
@@ -867,7 +934,8 @@ impl OrchestratorEngine {
     }
 
     pub async fn scan_knowledge_directives(&self, repo_path: &str) -> EngineResult<Value> {
-        let mut report = SkillScanner::new().scan(Path::new(repo_path))?;
+        let canonical_root = canonical_repo_root(repo_path)?;
+        let mut report = SkillScanner::new().scan(&canonical_root)?;
         // Redact before persistence while retaining the original content hash used for
         // canonical/duplicate/conflict identity. The hash is metadata; repo prose and
         // frontmatter stored in SQLite must never contain registered secret material.
@@ -981,7 +1049,8 @@ impl OrchestratorEngine {
                 "context pack query cannot be empty".into(),
             ));
         }
-        let root = Path::new(repo_path);
+        let canonical_root = canonical_repo_root(repo_path)?;
+        let root = canonical_root.as_path();
         if !root.is_dir() {
             return Err(EngineError::InvalidState(format!(
                 "repo_path '{}' is not a directory",
@@ -1534,15 +1603,72 @@ impl OrchestratorEngine {
         }))
     }
 
+    pub async fn review_forge_pr(
+        &self,
+        pr_id: &str,
+        decision: &str,
+        comment: Option<&str>,
+    ) -> EngineResult<Value> {
+        if !matches!(decision, "approve" | "request_changes") {
+            return Err(EngineError::InvalidState(
+                "review decision must be approve or request_changes".into(),
+            ));
+        }
+        let exists =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(1) FROM pull_requests WHERE id = ?")
+                .bind(pr_id)
+                .fetch_one(self.db().pool())
+                .await?;
+        if exists == 0 {
+            return Err(EngineError::InvalidState(format!(
+                "pull request {pr_id} not found"
+            )));
+        }
+        let safe_comment = comment.map(|c| self.redaction().redact_text(c));
+        let review_state = if decision == "approve" {
+            "approved"
+        } else {
+            "changes_requested"
+        };
+        sqlx::query(
+            "UPDATE pull_requests SET review_decision = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
+        )
+        .bind(review_state)
+        .bind(pr_id)
+        .execute(self.db().pool())
+        .await?;
+        self.audit()
+            .record(
+                "user",
+                "owner",
+                "forge.pr.review",
+                Some("pull_request"),
+                Some(pr_id),
+                None,
+                None,
+                json!({"decision": decision, "comment": safe_comment}),
+            )
+            .await?;
+        Ok(json!({
+            "pr_id": pr_id,
+            "decision": decision,
+            "status": review_state,
+        }))
+    }
+
     // ------------------------------------------------------------------
     // Sandbox, Connect pairing/devices, OAuth tunnel, and private ICS feed
     // ------------------------------------------------------------------
 
     pub async fn sandbox_capabilities(&self) -> EngineResult<SandboxCapabilitiesDto> {
         let probes = probe_host_capabilities().await;
-        let runtime = if probes.podman.available {
+        let (podman, docker) = tokio::join!(
+            probe_container_runtime(ContainerRuntimeKind::Podman),
+            probe_container_runtime(ContainerRuntimeKind::Docker)
+        );
+        let runtime = if podman.daemon_available {
             Some("podman")
-        } else if probes.docker.available {
+        } else if docker.daemon_available {
             Some("docker")
         } else {
             None
@@ -1597,10 +1723,13 @@ impl OrchestratorEngine {
             "memory://pairing-psk/{}",
             blake3::hash(offer.session_id.as_bytes()).to_hex()
         );
-        let routes = json!({
-            "relay_url": relay_url,
-            "device_name": device_name,
-        });
+        let mut routes_vec = Vec::new();
+        if let Some(relay) = relay_url {
+            routes_vec.push(json!({"kind":"relay-ws","base_url":relay,"priority":100}));
+        }
+        routes_vec
+            .push(json!({"kind":"localhost","base_url":"http://127.0.0.1:4310","priority":0,"device_name":device_name}));
+        let routes = json!(routes_vec);
         sqlx::query(
             "INSERT INTO connect_pairing_sessions (id, environment_id, code_hash, lookup_key_hash, psk_secret_ref, routes_json, scopes_json, requires_approval, remaining_uses, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
         )
@@ -1631,8 +1760,75 @@ impl OrchestratorEngine {
             qr_uri: offer.qr_uri,
             short_code: offer.short_code,
             sas_fingerprint: sas_from_transcript_hash(&hash32),
+            sas_verified: false,
             expires_at: offer.expires_at,
         })
+    }
+
+    pub async fn complete_connect_pairing(&self, body: &Value) -> EngineResult<Value> {
+        let session_id = body.get("session_id").and_then(Value::as_str).unwrap_or("");
+        let short_code = body.get("short_code").and_then(Value::as_str).unwrap_or("");
+        if session_id.is_empty() || short_code.is_empty() {
+            return Err(EngineError::InvalidState(
+                "pair completion requires session_id and short_code".into(),
+            ));
+        }
+        let found = self.pairing_engine.begin_code_attempt(short_code)?;
+        if found != session_id {
+            return Err(EngineError::PermissionDenied(
+                "pairing short code does not match session".into(),
+            ));
+        }
+        // This endpoint is the host-side completion step after the device has scanned/typed
+        // the one-time code. Host approval is explicit here; consume remains single-use and
+        // attempt/expiry capped in the pairing engine.
+        self.pairing_engine.approve_on_host(session_id)?;
+        self.pairing_engine.consume(session_id)?;
+        let transcript = blake3::hash(
+            format!(
+                "opensui-noise-transcript:{}:{}",
+                session_id,
+                normalize_short_code(short_code)?
+            )
+            .as_bytes(),
+        );
+        let mut hash32 = [0u8; 32];
+        hash32.copy_from_slice(transcript.as_bytes());
+        let sas = sas_from_transcript_hash(&hash32);
+        let device_name = body
+            .get("device_name")
+            .and_then(Value::as_str)
+            .unwrap_or("OpenSUI Mobile");
+        let platform = body
+            .get("platform")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let fp_material = blake3::hash(format!("device:{session_id}:{sas}").as_bytes())
+            .to_hex()
+            .to_string();
+        let device = self
+            .connect_repo
+            .insert_device(opensui_connect::NewConnectDevice {
+                environment_id: self.environment_id.clone(),
+                label: device_name.to_string(),
+                platform: platform.to_string(),
+                app_version: None,
+                noise_public_key: format!("noise:{}", &fp_material[..32]),
+                signing_public_key: format!("sign:{}", &fp_material[..32]),
+                key_fingerprint: format!("noise:{}", &fp_material[..16]),
+                signing_key_fingerprint: format!("sign:{}", &fp_material[..16]),
+                scopes: vec!["task-delegate".into(), "read-only".into()],
+                paired_via: "qr".into(),
+                expires_at: None,
+            })
+            .await?;
+        self.connect_repo.mark_device_trusted(&device.id).await?;
+        let _ = self.connect_repo.consume_pairing_session(session_id).await;
+        Ok(json!({
+            "device": device,
+            "sas_fingerprint": sas,
+            "verified": true,
+        }))
     }
 
     pub async fn list_connect_devices(&self) -> EngineResult<Value> {
@@ -1716,11 +1912,44 @@ impl OrchestratorEngine {
         }))
     }
 
+    /// Create or rotate an opaque private ICS feed token for an agent. The agent id itself
+    /// is intentionally never accepted as feed authority.
+    pub async fn mint_ics_feed_token(&self, agent_id: &str) -> EngineResult<String> {
+        use rand::RngCore;
+        self.db().get_agent(agent_id).await?;
+        let mut bytes = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let token = format!(
+            "ics_{}",
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        sqlx::query("INSERT INTO ics_feed_tokens (token, agent_id, created_at) VALUES (?, ?, ?)")
+            .bind(&token)
+            .bind(agent_id)
+            .bind(ts(Utc::now()))
+            .execute(self.db().pool())
+            .await?;
+        Ok(token)
+    }
+
     pub async fn routine_ics_feed(&self, token: &str) -> EngineResult<String> {
         let token = token.strip_suffix(".ics").unwrap_or(token);
+        let agent_id: Option<String> =
+            sqlx::query_scalar("SELECT agent_id FROM ics_feed_tokens WHERE token = ?")
+                .bind(token)
+                .fetch_optional(self.db().pool())
+                .await?;
+        let Some(agent_id) = agent_id else {
+            return Err(EngineError::PermissionDenied(
+                "private ICS feed token is invalid".into(),
+            ));
+        };
         let rows = sqlx::query(
-            "SELECT * FROM routines WHERE enabled = 1 AND (id = ? OR agent_id = ?) ORDER BY created_at ASC",
-        ).bind(token).bind(token).fetch_all(self.db().pool()).await?;
+            "SELECT * FROM routines WHERE enabled = 1 AND agent_id = ? ORDER BY created_at ASC",
+        )
+        .bind(agent_id)
+        .fetch_all(self.db().pool())
+        .await?;
         let mut events = Vec::new();
         for row in rows {
             let cfg: Value = serde_json::from_str(&row.get::<String, _>("trigger_config_json"))
@@ -1857,21 +2086,26 @@ impl OrchestratorEngine {
             .ok_or_else(|| {
                 EngineError::InvalidState("context_pack_get requires repo_path".into())
             })?;
-        if ceiling == AccessPolicy::WorkspaceOnly {
-            let thread = self.db().get_thread(caller_thread_id).await?;
-            let allowed = thread
-                .repo_path
-                .as_deref()
-                .map(str::to_string)
-                .or_else(|| thread.worktree_path.clone())
-                .unwrap_or_default();
-            if !allowed.is_empty() && !repo_path.starts_with(&allowed) {
-                return Err(EngineError::PermissionDenied(
-                    "workspace-only ceiling forbids context packs outside the thread repository"
-                        .into(),
-                ));
-            }
+        let thread = self.db().get_thread(caller_thread_id).await?;
+        let agent = self.db().get_agent(&thread.agent_id).await?;
+        let allowed_raw = thread
+            .repo_path
+            .clone()
+            .or(thread.worktree_path.clone())
+            .unwrap_or(agent.workspace_path.clone());
+        let allowed = std::fs::canonicalize(&allowed_raw).map_err(|_| {
+            EngineError::PermissionDenied("caller workspace cannot be canonicalized".into())
+        })?;
+        let requested = canonical_repo_root(repo_path)?;
+        // Component-wise Path containment only: string prefixes confuse `/repo` with
+        // `/repo-other`, and lexical paths cannot detect symlink escapes.
+        if !requested.starts_with(&allowed) {
+            return Err(EngineError::PermissionDenied(
+                "context pack path escapes the caller thread workspace".into(),
+            ));
         }
+        let repo_path = requested.to_string_lossy().to_string();
+        let _ceiling = ceiling;
         let query = args
             .get("query")
             .and_then(Value::as_str)
@@ -1880,7 +2114,7 @@ impl OrchestratorEngine {
             .get("token_budget")
             .and_then(Value::as_u64)
             .map(|v| v as usize);
-        self.build_context_pack(repo_path, query, budget).await
+        self.build_context_pack(&repo_path, query, budget).await
     }
 
     pub async fn mcp_directive_search(

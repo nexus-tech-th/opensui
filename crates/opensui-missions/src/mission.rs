@@ -50,6 +50,12 @@ macro_rules! string_enum {
 
 string_enum!(MissionKind {
     GreenfieldBuild => "GREENFIELD_BUILD",
+    ParitySync => "PARITY_SYNC",
+    BacklogSweep => "BACKLOG_SWEEP",
+    PrWatch => "PR_WATCH",
+    DependencyUpgrade => "DEPENDENCY_UPGRADE",
+    Custom => "CUSTOM",
+    // Legacy internal spellings retained so existing databases remain readable.
     CrossPlatformParitySync => "CROSS_PLATFORM_PARITY_SYNC",
     BacklogDrain => "BACKLOG_DRAIN",
     ContinuousMaintenance => "CONTINUOUS_MAINTENANCE",

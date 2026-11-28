@@ -1,6 +1,11 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use opensui_protocol::AccessPolicy;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -48,7 +53,10 @@ impl MockProviderAdapter {
                     .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
                 Ok(ProviderTurnResponse {
                     provider_session_id: sid,
-                    assistant_text: format!("[{}:{}] completed: {}", req.provider, req.model, req.prompt),
+                    assistant_text: format!(
+                        "[{}:{}] completed: {}",
+                        req.provider, req.model, req.prompt
+                    ),
                     usage: TokenUsage {
                         uncached_input_tokens: (req.prompt.len() as u64 / 4).max(16),
                         cached_input_tokens: 0,
@@ -91,11 +99,55 @@ impl ProviderAdapter for MockProviderAdapter {
 }
 
 fn binary_exists(bin: &str) -> bool {
-    std::process::Command::new("which")
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().expect("provider probe cache").get(bin) {
+        return *hit;
+    }
+    let found = std::process::Command::new("which")
         .arg(bin)
         .output()
         .map(|o| o.status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    cache
+        .lock()
+        .expect("provider probe cache")
+        .insert(bin.to_string(), found);
+    found
+}
+
+async fn run_cli_with_stdin(
+    mut cmd: Command,
+    stdin_text: &str,
+    provider: &'static str,
+    timeout: Duration,
+) -> Result<std::process::Output, ProviderError> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_text.as_bytes()).await?;
+        stdin.shutdown().await?;
+    }
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(ProviderError::ExecutionFailed {
+            provider: provider.into(),
+            message: format!("provider CLI timed out after {} seconds", timeout.as_secs()),
+        }),
+    }
+}
+
+fn cli_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("OPENSUI_PROVIDER_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(600)
+            .clamp(5, 3600),
+    )
 }
 
 fn compose_cli_prompt(req: &ProviderTurnRequest) -> String {
@@ -143,28 +195,67 @@ impl ProviderAdapter for ClaudeCliAdapter {
         cmd.current_dir(&req.working_dir)
             .kill_on_drop(true)
             .arg("-p")
-            .arg(&prompt)
             .arg("--output-format")
             .arg("json")
+            .arg("--model")
+            .arg(&req.model)
             .arg("--append-system-prompt")
             .arg(&req.system_instructions);
+
+        match req.permission_ceiling {
+            AccessPolicy::WorkspaceOnly => {
+                cmd.arg("--permission-mode")
+                    .arg("workspace-only")
+                    .arg("--allowedTools")
+                    .arg("Read,Grep,Glob,Edit,Write");
+            }
+            AccessPolicy::AskFirst => {
+                cmd.arg("--permission-mode").arg("default");
+            }
+            AccessPolicy::AutonomousPr => {
+                cmd.arg("--permission-mode").arg("acceptEdits");
+            }
+            AccessPolicy::FullAutoMerge => {
+                cmd.arg("--permission-mode").arg("bypassPermissions");
+            }
+        }
 
         if let Some(sid) = &req.resume_session_id {
             cmd.arg("--resume").arg(sid);
         }
-        if let Some(url) = &req.mcp_endpoint_url {
+        if let (Some(url), Some(tok)) = (&req.mcp_endpoint_url, &req.mcp_session_token) {
+            let bridge = serde_json::json!({
+                "mcpServers": {
+                    "opensui": {
+                        "command": "opensui",
+                        "args": ["mcp-bridge", "--url", url, "--token", tok]
+                    }
+                }
+            });
+            let mut path = std::env::temp_dir();
+            path.push(format!("opensui-mcp-{}.json", Uuid::new_v4().simple()));
+            if tokio::fs::write(
+                &path,
+                serde_json::to_vec_pretty(&bridge).unwrap_or_default(),
+            )
+            .await
+            .is_ok()
+            {
+                cmd.arg("--mcp-config").arg(&path);
+            }
             cmd.env("OPENSUI_MCP_URL", url);
-        }
-        if let Some(tok) = &req.mcp_session_token {
             cmd.env("OPENSUI_MCP_TOKEN", tok);
         }
 
-        let output = cmd.output().await?;
+        let output = run_cli_with_stdin(cmd, &prompt, "claude-code", cli_timeout()).await?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         if !output.status.success() {
             let lower = format!("{stdout} {stderr}").to_lowercase();
-            if lower.contains("rate limit") || lower.contains("usage limit") || lower.contains("429") {
+            if lower.contains("rate limit")
+                || lower.contains("usage limit")
+                || lower.contains("429")
+            {
                 return Err(ProviderError::UsageLimitExceeded {
                     provider: "claude-code".into(),
                     resets_at: None,
@@ -200,11 +291,29 @@ impl ProviderAdapter for ClaudeCliAdapter {
         Ok(ProviderTurnResponse {
             provider_session_id: session_id,
             assistant_text: text,
-            usage: TokenUsage::default(),
+            usage: parse_claude_usage(&parsed),
             resumed_existing_session: req.resume_session_id.is_some(),
             structured_output: None,
             metadata: parsed,
         })
+    }
+}
+
+fn parse_claude_usage(parsed: &serde_json::Value) -> TokenUsage {
+    let usage = parsed
+        .get("usage")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let get = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| usage.get(*k).and_then(|v| v.as_u64()))
+            .unwrap_or(0)
+    };
+    TokenUsage {
+        uncached_input_tokens: get(&["input_tokens", "uncached_input_tokens"]),
+        cached_input_tokens: get(&["cache_read_input_tokens", "cached_input_tokens"]),
+        output_tokens: get(&["output_tokens"]),
+        reasoning_tokens: get(&["reasoning_tokens"]),
     }
 }
 
@@ -238,14 +347,22 @@ impl ProviderAdapter for CodexCliAdapter {
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
-        let prompt = format!("{}\n\n{}", req.system_instructions, compose_cli_prompt(&req));
+        let prompt = format!(
+            "{}\n\n{}",
+            req.system_instructions,
+            compose_cli_prompt(&req)
+        );
         let mut cmd = Command::new("codex");
         cmd.current_dir(&req.working_dir)
             .kill_on_drop(true)
             .arg("exec")
             .arg("--model")
             .arg(&req.model)
-            .arg(&prompt);
+            .arg("--sandbox")
+            .arg(match req.permission_ceiling {
+                AccessPolicy::WorkspaceOnly => "read-only",
+                _ => "workspace-write",
+            });
         if let Some(url) = &req.mcp_endpoint_url {
             cmd.env("OPENSUI_MCP_URL", url);
         }
@@ -253,12 +370,15 @@ impl ProviderAdapter for CodexCliAdapter {
             cmd.env("OPENSUI_MCP_TOKEN", tok);
         }
 
-        let output = cmd.output().await?;
+        let output = run_cli_with_stdin(cmd, &prompt, "codex", cli_timeout()).await?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         if !output.status.success() {
             let lower = format!("{stdout} {stderr}").to_lowercase();
-            if lower.contains("usage limit") || lower.contains("rate limit") || lower.contains("429") {
+            if lower.contains("usage limit")
+                || lower.contains("rate limit")
+                || lower.contains("429")
+            {
                 return Err(ProviderError::UsageLimitExceeded {
                     provider: "codex".into(),
                     resets_at: None,
@@ -278,7 +398,7 @@ impl ProviderAdapter for CodexCliAdapter {
                 .unwrap_or_else(|| format!("codex_{}", Uuid::new_v4().simple())),
             assistant_text: stdout,
             usage: TokenUsage::default(),
-            resumed_existing_session: req.resume_session_id.is_some(),
+            resumed_existing_session: false,
             structured_output: None,
             metadata: serde_json::json!({}),
         })
@@ -311,12 +431,15 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
-        let prompt = format!("{}\n\n{}", req.system_instructions, compose_cli_prompt(&req));
+        let prompt = format!(
+            "{}\n\n{}",
+            req.system_instructions,
+            compose_cli_prompt(&req)
+        );
         let mut cmd = Command::new("opencode");
         cmd.current_dir(&req.working_dir)
             .kill_on_drop(true)
-            .arg("run")
-            .arg(&prompt);
+            .arg("run");
         if let Some(url) = &req.mcp_endpoint_url {
             cmd.env("OPENSUI_MCP_URL", url);
         }
@@ -324,7 +447,7 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
             cmd.env("OPENSUI_MCP_TOKEN", tok);
         }
 
-        let output = cmd.output().await?;
+        let output = run_cli_with_stdin(cmd, &prompt, "opencode", cli_timeout()).await?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         if !output.status.success() {
@@ -340,7 +463,7 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
                 .unwrap_or_else(|| format!("opencode_{}", Uuid::new_v4().simple())),
             assistant_text: stdout,
             usage: TokenUsage::default(),
-            resumed_existing_session: req.resume_session_id.is_some(),
+            resumed_existing_session: false,
             structured_output: None,
             metadata: serde_json::json!({}),
         })
@@ -361,10 +484,7 @@ impl ProviderAdapter for GeminiCliAdapter {
         ProviderCapabilities {
             provider_id: "gemini".to_string(),
             display_name: "Gemini CLI (ACP)".to_string(),
-            models: vec![
-                "gemini-2.5-pro".to_string(),
-                "gemini-2.5-flash".to_string(),
-            ],
+            models: vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()],
             supports_resume: true,
             supports_native_compact: false,
             supports_mcp: true,
@@ -376,14 +496,17 @@ impl ProviderAdapter for GeminiCliAdapter {
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
-        let prompt = format!("{}\n\n{}", req.system_instructions, compose_cli_prompt(&req));
+        let prompt = format!(
+            "{}\n\n{}",
+            req.system_instructions,
+            compose_cli_prompt(&req)
+        );
         let mut cmd = Command::new("gemini");
         cmd.current_dir(&req.working_dir)
             .kill_on_drop(true)
             .arg("-m")
             .arg(&req.model)
-            .arg("-p")
-            .arg(&prompt);
+            .arg("-p");
         if let Some(url) = &req.mcp_endpoint_url {
             cmd.env("OPENSUI_MCP_URL", url);
         }
@@ -391,7 +514,7 @@ impl ProviderAdapter for GeminiCliAdapter {
             cmd.env("OPENSUI_MCP_TOKEN", tok);
         }
 
-        let output = cmd.output().await?;
+        let output = run_cli_with_stdin(cmd, &prompt, "gemini", cli_timeout()).await?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         if !output.status.success() {
@@ -415,7 +538,7 @@ impl ProviderAdapter for GeminiCliAdapter {
                 .unwrap_or_else(|| format!("gemini_{}", Uuid::new_v4().simple())),
             assistant_text: stdout,
             usage: TokenUsage::default(),
-            resumed_existing_session: req.resume_session_id.is_some(),
+            resumed_existing_session: false,
             structured_output: None,
             metadata: serde_json::json!({}),
         })
@@ -459,7 +582,10 @@ impl ProviderAdapter for LocalOpenAiAdapter {
         ProviderCapabilities {
             provider_id: "local".to_string(),
             display_name: "Local LLM (Ollama / vLLM)".to_string(),
-            models: vec!["qwen2.5-coder:32b".to_string(), "deepseek-r1:32b".to_string()],
+            models: vec![
+                "qwen2.5-coder:32b".to_string(),
+                "deepseek-r1:32b".to_string(),
+            ],
             supports_resume: false,
             supports_native_compact: false,
             supports_mcp: false,
@@ -494,10 +620,13 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             })?;
 
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ProviderError::ExecutionFailed {
-            provider: "local".into(),
-            message: e.to_string(),
-        })?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| ProviderError::ExecutionFailed {
+                provider: "local".into(),
+                message: e.to_string(),
+            })?;
         if !status.is_success() {
             return Err(ProviderError::ExecutionFailed {
                 provider: "local".into(),
@@ -505,12 +634,11 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             });
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            ProviderError::ExecutionFailed {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| ProviderError::ExecutionFailed {
                 provider: "local".into(),
                 message: format!("invalid JSON response: {e}"),
-            }
-        })?;
+            })?;
         let assistant_text = parsed["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or("")

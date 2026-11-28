@@ -35,6 +35,9 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "127.0.0.1:4310")]
         bind: SocketAddr,
+        /// Explicitly opt into exposing the authenticated control plane off-loopback.
+        #[arg(long, default_value_t = false)]
+        allow_remote: bool,
     },
     /// Inspect local toolchains, Git, and available AI coding providers
     Doctor,
@@ -130,15 +133,51 @@ async fn build_engine(
     tokio::fs::create_dir_all(data_dir).await?;
     let db = Database::connect_file(data_dir.join("state.sqlite")).await?;
     let identity = load_or_create_connect_identity(data_dir)?;
-    Ok(OrchestratorEngine::new_with_connect_identity(
+    let redaction = RedactionRegistry::new();
+    let vault = opensui_vault::SecretBroker::new_file_backed(
+        data_dir.join("vault.key"),
+        data_dir.join("vault-secrets.json"),
+        redaction.clone(),
+    )?;
+    let daemon_token = load_or_create_daemon_token(data_dir)?;
+    Ok(OrchestratorEngine::new_with_security(
         db,
         ProviderRegistry::with_default_local_providers(),
         data_dir.join("worktrees"),
-        RedactionRegistry::new(),
+        redaction,
         mcp_url,
         Some(identity.0),
         Some(identity.1),
+        Some(vault),
+        Some(daemon_token),
     ))
+}
+
+fn load_or_create_daemon_token(data_dir: &Path) -> Result<String> {
+    use rand::RngCore;
+    std::fs::create_dir_all(data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = data_dir.join("daemon.token");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    std::fs::write(&path, format!("{token}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(token)
 }
 
 fn load_or_create_connect_identity(data_dir: &Path) -> Result<(IdentityKeypair, String)> {
@@ -235,9 +274,24 @@ async fn main() -> Result<()> {
                 dist.display()
             );
         }
-        Commands::Serve { bind } => {
+        Commands::Serve { bind, allow_remote } => {
+            if !bind.ip().is_loopback() && !allow_remote {
+                anyhow::bail!(
+                    "refusing non-loopback bind {bind}; pass --allow-remote only if you understand the exposure risk"
+                );
+            }
+            if !bind.ip().is_loopback() {
+                eprintln!(
+                    "SECURITY WARNING: exposing OpenSUI on {bind}; all API/WS access still requires the daemon bearer token"
+                );
+            }
             let mcp_url = format!("http://{bind}/mcp");
             let engine = build_engine(&data_dir, Some(mcp_url)).await?;
+            engine.start_background_workers();
+            println!(
+                "Daemon authentication enabled; token file: {}",
+                data_dir.join("daemon.token").display()
+            );
             opensui_server::serve(bind, engine).await?;
         }
         Commands::Agent { action } => {
@@ -410,7 +464,20 @@ async fn main() -> Result<()> {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let body: serde_json::Value = serde_json::from_str(&line)?;
+                let body: serde_json::Value = match serde_json::from_str(&line) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let err_body = serde_json::json!({
+                            "jsonrpc":"2.0",
+                            "id":null,
+                            "error":{"code":-32700,"message":format!("parse error: {err}")}
+                        });
+                        stdout.write_all(err_body.to_string().as_bytes()).await?;
+                        stdout.write_all(b"\n").await?;
+                        stdout.flush().await?;
+                        continue;
+                    }
+                };
                 let resp = client
                     .post(&url)
                     .bearer_auth(&token)

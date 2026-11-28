@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -11,6 +13,7 @@ use crate::error::DbResult;
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: SqlitePool,
+    turn_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl Database {
@@ -36,8 +39,21 @@ impl Database {
             .connect_with(opts)
             .await?;
 
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            turn_locks: Arc::new(Mutex::new(HashMap::new())),
+        };
         db.migrate().await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+            if path.exists() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
         Ok(db)
     }
 
@@ -52,7 +68,10 @@ impl Database {
             .connect_with(opts)
             .await?;
 
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            turn_locks: Arc::new(Mutex::new(HashMap::new())),
+        };
         db.migrate().await?;
         Ok(db)
     }
@@ -64,5 +83,13 @@ impl Database {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub(crate) fn turn_lock(&self, thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.turn_locks.lock().expect("turn lock registry");
+        guard
+            .entry(thread_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 }

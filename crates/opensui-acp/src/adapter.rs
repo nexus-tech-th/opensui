@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use opensui_protocol::RuntimeInstructionsProfile;
+use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,7 +11,10 @@ pub enum ProviderError {
     #[error("provider '{provider}' not registered")]
     UnknownProvider { provider: String },
     #[error("provider '{provider}' session '{session_id}' expired or cannot resume")]
-    SessionExpired { provider: String, session_id: String },
+    SessionExpired {
+        provider: String,
+        session_id: String,
+    },
     #[error("usage limit reached on '{provider}' (resets_at={resets_at:?}): {message}")]
     UsageLimitExceeded {
         provider: String,
@@ -67,6 +70,11 @@ pub struct ProviderTurnRequest {
     /// Optional scoped MCP connection info injected into the provider CLI.
     pub mcp_endpoint_url: Option<String>,
     pub mcp_session_token: Option<String>,
+    /// Immutable child ceiling propagated into provider CLI flags. Rust remains authoritative;
+    /// these flags are defense-in-depth, never policy by prompt.
+    pub permission_ceiling: AccessPolicy,
+    /// Minimum/honest execution sandbox tier requested by the control plane.
+    pub sandbox_tier: SandboxTier,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -12,6 +12,7 @@ chrono.workspace = true
 opensui-db.workspace = true
 opensui-protocol.workspace = true
 rand.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

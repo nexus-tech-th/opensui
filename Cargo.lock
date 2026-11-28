@@ -1624,6 +1624,7 @@ dependencies = [
  "opensui-sandbox",
  "opensui-server",
  "opensui-vault",
+ "rand 0.8.8",
  "reqwest",
  "serde_json",
  "tokio",
@@ -1700,6 +1701,7 @@ dependencies = [
  "opensui-vault",
  "opensui-verify",
  "opensui-worktree",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sqlx",
@@ -1707,6 +1709,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "ts-rs",
  "uuid",
 ]
 
@@ -1970,6 +1973,7 @@ dependencies = [
  "opensui-db",
  "opensui-protocol",
  "rand 0.8.8",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

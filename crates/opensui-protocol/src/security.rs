@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// Tiered execution sandboxing spectrum (Tier 0 honest local -> Tier 3 MicroVM).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS,
+)]
 #[ts(export)]
 pub enum SandboxTier {
     #[default]
@@ -11,6 +13,27 @@ pub enum SandboxTier {
     Tier1OsSandbox = 1,
     Tier2RootlessContainer = 2,
     Tier3MicroVm = 3,
+}
+
+impl SandboxTier {
+    pub fn from_i64(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Tier0LocalTrusted),
+            1 => Some(Self::Tier1OsSandbox),
+            2 => Some(Self::Tier2RootlessContainer),
+            3 => Some(Self::Tier3MicroVm),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tier0LocalTrusted => "tier0",
+            Self::Tier1OsSandbox => "tier1",
+            Self::Tier2RootlessContainer => "tier2",
+            Self::Tier3MicroVm => "tier3",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
