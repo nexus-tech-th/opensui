@@ -631,7 +631,7 @@ async fn repository_persists_confidence_stuck_takeover_and_playbook_runs() {
     assert_eq!(table_count, 14);
 
     let migration_row =
-        sqlx::query("SELECT version, success FROM _sqlx_migrations ORDER BY version DESC LIMIT 1")
+        sqlx::query("SELECT version, success FROM _sqlx_migrations WHERE version = 3")
             .fetch_one(repository.pool())
             .await
             .unwrap();
