@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use opensui_acp::ProviderRegistry;
+use opensui_acp::{AcpRegistryManager, ProviderRegistry};
 use opensui_cli::bootstrap::{
     ai_cli_probes, git_available, initialize_data_dir, inspect_migration_count,
     load_or_create_daemon_token, resolve_data_dir, web_dist_dir,
@@ -58,6 +58,11 @@ enum Commands {
         /// Zero-knowledge relay WebSocket URL used by the daemon's outbound relay client
         #[arg(long)]
         relay_url: Option<String>,
+    },
+    /// Manage the official Zed ACP agent registry through the live daemon
+    Acp {
+        #[command(subcommand)]
+        action: AcpAction,
     },
     /// Inspect daemon reachability, local toolchains, sandbox tiers, migrations, and AI CLIs
     Doctor,
@@ -134,6 +139,30 @@ enum Commands {
         #[arg(long, env = "OPENSUI_MCP_TOKEN")]
         token: String,
     },
+}
+
+#[derive(Subcommand)]
+enum AcpAction {
+    /// List catalog agents from the daemon's cached official registry
+    List {
+        #[arg(long, default_value_t = false)]
+        installed: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Synchronize catalog metadata immediately using ETag revalidation
+    Sync,
+    /// Install or upgrade one registry agent
+    Install {
+        agent_id: String,
+        /// Explicitly trust an official hashless binary while pinning its observed SHA-256
+        #[arg(long, default_value_t = false)]
+        allow_unverified_hashless: bool,
+    },
+    /// Upgrade one agent, or sweep all installed unpinned agents when omitted
+    Update { agent_id: Option<String> },
+    /// Roll back one agent to its retained verified previous version
+    Rollback { agent_id: String },
 }
 
 #[derive(Subcommand)]
@@ -308,9 +337,11 @@ async fn build_engine(
         redaction.clone(),
     )?;
     let daemon_token = load_or_create_daemon_token(data_dir)?;
-    Ok(OrchestratorEngine::new_with_security(
+    let acp_manager = std::sync::Arc::new(AcpRegistryManager::new(data_dir));
+    let providers = ProviderRegistry::with_acp_registry(&acp_manager);
+    let engine = OrchestratorEngine::new_with_security(
         db,
-        ProviderRegistry::with_default_local_providers(),
+        providers,
         data_dir.join("worktrees"),
         redaction,
         mcp_url,
@@ -318,7 +349,9 @@ async fn build_engine(
         Some(identity.1),
         Some(vault),
         Some(daemon_token.token().to_string()),
-    ))
+    );
+    engine.attach_acp_registry(acp_manager);
+    Ok(engine)
 }
 
 fn load_or_create_connect_identity(data_dir: &Path) -> Result<(IdentityKeypair, String)> {
@@ -344,6 +377,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init { build_ui } => cmd_init(&data_dir, build_ui).await?,
+        Commands::Acp { action } => cmd_acp(&data_dir, action).await?,
         Commands::Doctor => cmd_doctor(&data_dir).await?,
         Commands::Serve {
             bind,
@@ -590,6 +624,111 @@ async fn print_environment_readiness() {
     }
 }
 
+async fn cmd_acp(data_dir: &Path, action: AcpAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        AcpAction::List { installed, json } => {
+            let catalog = client.get("/api/acp/registry").await?;
+            let mut agents = catalog
+                .get("agents")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if installed {
+                agents.retain(|agent| bool_field(agent, "installed").unwrap_or(false));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&agents)?);
+            } else if agents.is_empty() {
+                println!("No ACP registry agents found. Run `opensui acp sync` first.");
+            } else {
+                for agent in agents {
+                    println!(
+                        "{:<24} {:<10} {:<11} {:<9} {}",
+                        str_field(&agent, "id", "unknown"),
+                        str_field(&agent, "version", "unknown"),
+                        if bool_field(&agent, "installed").unwrap_or(false) {
+                            "installed"
+                        } else {
+                            "available"
+                        },
+                        str_field(&agent, "distribution_kind", "unknown"),
+                        inline_text(str_field(&agent, "name", "unnamed"), 48)
+                    );
+                }
+            }
+        }
+        AcpAction::Sync => {
+            let value = client.post_empty("/api/acp/registry/sync").await?;
+            println!(
+                "ACP registry synced: {} agents ({})",
+                u64_field(&value, "agent_count").unwrap_or(0),
+                if bool_field(&value, "not_modified").unwrap_or(false) {
+                    "not modified"
+                } else {
+                    "updated"
+                }
+            );
+        }
+        AcpAction::Install {
+            agent_id,
+            allow_unverified_hashless,
+        } => {
+            let path = format!(
+                "/api/acp/registry/{}/install",
+                encode_uri_component(&agent_id)
+            );
+            let value = client
+                .post(
+                    &path,
+                    &json!({"allow_unverified_hashless": allow_unverified_hashless}),
+                )
+                .await?;
+            println!(
+                "Installed acp:{} version {}",
+                agent_id,
+                str_field(&value, "version", "unknown")
+            );
+        }
+        AcpAction::Update { agent_id } => {
+            if let Some(agent_id) = agent_id {
+                let path = format!(
+                    "/api/acp/registry/{}/install",
+                    encode_uri_component(&agent_id)
+                );
+                let value = client.post(&path, &json!({})).await?;
+                println!(
+                    "Updated acp:{} to version {}",
+                    agent_id,
+                    str_field(&value, "version", "unknown")
+                );
+            } else {
+                let value = client.post_empty("/api/acp/registry/auto-update").await?;
+                println!(
+                    "ACP auto-update sweep: checked {} · updated {} · skipped {} · failed {}",
+                    u64_field(&value, "checked").unwrap_or(0),
+                    u64_field(&value, "updated").unwrap_or(0),
+                    u64_field(&value, "skipped").unwrap_or(0),
+                    u64_field(&value, "failed").unwrap_or(0)
+                );
+            }
+        }
+        AcpAction::Rollback { agent_id } => {
+            let path = format!(
+                "/api/acp/registry/{}/rollback",
+                encode_uri_component(&agent_id)
+            );
+            let value = client.post_empty(&path).await?;
+            println!(
+                "Rolled back acp:{} to version {}",
+                agent_id,
+                str_field(&value, "active_version", "unknown")
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn cmd_doctor(data_dir: &Path) -> Result<()> {
     println!("OpenSUI (水) Doctor — Environment Readiness");
     println!("───────────────────────────────────────────");
@@ -644,6 +783,24 @@ async fn cmd_doctor(data_dir: &Path) -> Result<()> {
             inline_text(&err.to_string(), 120)
         ),
     }
+
+    let acp_manager = AcpRegistryManager::new(data_dir);
+    let acp_snapshot = acp_manager.catalog_snapshot();
+    let acp_installed = acp_manager
+        .installed_agents()
+        .map(|items| items.len())
+        .unwrap_or(0);
+    println!(
+        "  ACP Registry:        [{}] {} catalog agents · {} installed · auto-update {}",
+        if acp_snapshot.agents.is_empty() {
+            "NOT SYNCED"
+        } else {
+            "READY"
+        },
+        acp_snapshot.agents.len(),
+        acp_installed,
+        acp_snapshot.auto_update_mode
+    );
 
     print_environment_readiness().await;
     let dist = web_dist_dir();

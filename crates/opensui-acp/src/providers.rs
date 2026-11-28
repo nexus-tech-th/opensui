@@ -136,12 +136,38 @@ fn cli_timeout() -> Duration {
 
 fn compose_cli_prompt(req: &ProviderTurnRequest) -> String {
     let mut prompt = String::new();
-    if let Some(handoff) = &req.portable_handoff {
-        prompt.push_str(handoff);
-        prompt.push_str("\n---\n");
-    }
+    append_turn_context(&mut prompt, req, true);
     prompt.push_str(&req.prompt);
     prompt
+}
+
+pub(crate) fn append_turn_context(
+    out: &mut String,
+    req: &ProviderTurnRequest,
+    include_legacy_handoff: bool,
+) {
+    use opensui_protocol::TurnContextDeltaKind;
+    let has_typed_handoff = req
+        .turn_context_deltas
+        .iter()
+        .any(|delta| delta.kind == TurnContextDeltaKind::PortableHandoff);
+    if include_legacy_handoff && !has_typed_handoff {
+        if let Some(handoff) = &req.portable_handoff {
+            let delta = crate::instructions::portable_handoff_delta(handoff);
+            out.push_str(delta.content.trim());
+            out.push_str("\n\n---\n\n");
+        }
+    }
+    for delta in &req.turn_context_deltas {
+        if delta.content.trim().is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(delta.content.trim());
+        out.push_str("\n\n");
+    }
 }
 
 fn shell_quote(value: &str) -> String {

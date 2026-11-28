@@ -209,7 +209,9 @@ mod tests {
             &msgs,
             &steps,
         );
-        assert!(bundle.rendered_context.contains("Port iOS Auth to Android Kotlin"));
+        assert!(bundle
+            .rendered_context
+            .contains("Port iOS Auth to Android Kotlin"));
         assert!(bundle.rendered_context.contains("cargo test passed"));
         assert!(bundle.rendered_context.contains("Turn #30"));
         assert!(bundle.omitted_messages > 0);

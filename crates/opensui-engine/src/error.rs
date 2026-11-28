@@ -1,4 +1,4 @@
-use opensui_acp::ProviderError;
+use opensui_acp::{AcpRegistryError, ProviderError};
 use opensui_connect::ConnectError;
 use opensui_db::DbError;
 use opensui_forge::ForgeError;
@@ -19,6 +19,8 @@ pub enum EngineError {
     Db(#[from] DbError),
     #[error("provider error: {0}")]
     Provider(#[from] ProviderError),
+    #[error("ACP registry error: {0}")]
+    AcpRegistry(#[from] AcpRegistryError),
     #[error("worktree error: {0}")]
     Worktree(#[from] WorktreeError),
     #[error("target-path lock conflict: {0}")]

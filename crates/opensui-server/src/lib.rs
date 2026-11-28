@@ -150,6 +150,20 @@ pub fn build_router_with_web_dist(
             "/api/notifications/webhooks/{webhook_id}",
             delete(delete_notification_webhook),
         )
+        .route("/api/acp/registry", get(acp_registry_catalog))
+        .route("/api/acp/registry/sync", post(sync_acp_registry))
+        .route(
+            "/api/acp/registry/auto-update",
+            post(auto_update_acp_registry),
+        )
+        .route(
+            "/api/acp/registry/{agent_id}/install",
+            post(install_acp_agent),
+        )
+        .route(
+            "/api/acp/registry/{agent_id}/rollback",
+            post(rollback_acp_agent),
+        )
         .route("/api/routines/tokens", post(create_routine_token))
         .route("/api/routines/tokens/{token}", delete(revoke_routine_token))
         .route("/api/{*rest}", any(api_not_found))
@@ -228,8 +242,7 @@ async fn loopback_security_middleware(
     }
 
     let auth = authenticate_request(&state, &headers, &query, &path).await;
-    let status_or_logout_public =
-        path == "/api/auth/status" || path == "/api/auth/adoption-proof";
+    let status_or_logout_public = path == "/api/auth/status" || path == "/api/auth/adoption-proof";
     let ics_public_feed = method == Method::GET && path.starts_with("/routines/");
     let forge_hmac_webhook = method == Method::POST && path.starts_with("/api/forge/webhooks/");
     let auth_required = (path.starts_with("/api/") || path == "/ws")
@@ -374,7 +387,9 @@ fn tauri_preflight_response(origin: &str) -> Response {
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        header::HeaderValue::from_static("authorization, content-type, x-opensui-token, x-opensui-csrf"),
+        header::HeaderValue::from_static(
+            "authorization, content-type, x-opensui-token, x-opensui-csrf",
+        ),
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_MAX_AGE,
@@ -895,6 +910,71 @@ async fn resolve_attention(
     ))
 }
 
+async fn acp_registry_catalog(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .acp_catalog_snapshot()
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn sync_acp_registry(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .acp_sync_registry_now()
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn auto_update_acp_registry(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .acp_auto_update_now()
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn install_acp_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<impl IntoResponse> {
+    let allow_unverified_hashless = if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        false
+    } else {
+        serde_json::from_slice::<Value>(&body)
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "install body must be JSON".to_string(),
+                )
+            })?
+            .get("allow_unverified_hashless")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    state
+        .engine
+        .acp_install_agent_now(&agent_id, allow_unverified_hashless)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
+async fn rollback_acp_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .acp_rollback_agent_now(&agent_id)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
 type ApiResult<T> = Result<T, (StatusCode, String)>;
 
 /// Unauthenticated loopback HMAC proof used by the Desktop app to verify that the daemon
@@ -1008,7 +1088,8 @@ async fn auth_status(
         .get("token")
         .map(|t| format!("token={t}"))
         .unwrap_or_default();
-    let mode = match authenticate_request(&state, &headers, &query_string, "/api/auth/status").await {
+    let mode = match authenticate_request(&state, &headers, &query_string, "/api/auth/status").await
+    {
         Some(AuthMode::Bearer) => "bearer",
         Some(AuthMode::Session(_)) => "session",
         None => "none",

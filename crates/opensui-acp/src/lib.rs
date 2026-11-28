@@ -8,8 +8,9 @@ pub mod registry;
 
 pub use acp_protocol::{AcpCommandSpec, AcpProtocolClient};
 pub use acp_registry::{
-    AcpAgentLaunch, AcpAgentOverride, AcpBinaryTarget, AcpDistribution, AcpDistributionKind,
-    AcpNpxDistribution, AcpRegistryAgent, AcpRegistryDocument, AcpRegistryError,
+    auto_update_mode_from_env, AcpAgentLaunch, AcpAgentOverride, AcpAutoUpdateMode,
+    AcpBinaryTarget, AcpDistribution, AcpDistributionKind, AcpNpxDistribution, AcpRegistryAgent,
+    AcpRegistryCatalogAgent, AcpRegistryCatalogSnapshot, AcpRegistryDocument, AcpRegistryError,
     AcpRegistryManager, AcpRegistryOverrides, AcpRegistrySource, AcpRegistryState,
     AcpRegistrySyncResult, AcpSyncFailure, AcpSyncReport, AcpUvxDistribution, InstalledAcpAgent,
 };
@@ -18,7 +19,10 @@ pub use adapter::{
     ProviderTurnResponse, TokenUsage,
 };
 pub use handoff::{ContextHandoffService, PortableHandoffBundle};
-pub use instructions::InstructionBuilder;
+pub use instructions::{
+    portable_handoff_delta, upsert_portable_handoff_delta, InstructionBuilder,
+    PORTABLE_HANDOFF_FRAMING,
+};
 pub use providers::{
     ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter, LocalOpenAiAdapter, MockProviderAdapter,
     OpenCodeAcpAdapter,
