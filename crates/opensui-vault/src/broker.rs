@@ -21,6 +21,8 @@ pub enum VaultError {
     Expired,
     #[error("secret reference scope mismatch")]
     ScopeMismatch,
+    #[error("vault database error: {0}")]
+    Database(#[from] sqlx::Error),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +229,33 @@ impl SecretBroker {
         String::from_utf8(plain_bytes).map_err(|_| VaultError::Crypto)
     }
 
+    /// Re-register plaintexts recovered from encrypted `vault_secrets` rows into the
+    /// redaction registry after a daemon restart. SQLite only ever contains AEAD
+    /// ciphertext; plaintext exists transiently in memory just long enough to seed
+    /// the redaction matcher. Malformed or undecryptable rows fail closed.
+    pub async fn rehydrate_redaction_from_db(
+        &self,
+        pool: &sqlx::SqlitePool,
+    ) -> Result<usize, VaultError> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT nonce_hex, ciphertext_hex FROM vault_secrets")
+                .fetch_all(pool)
+                .await?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let mut registered = 0usize;
+        for (nonce_hex, ciphertext_hex) in rows {
+            let nonce = decode_hex_exact::<12>(&nonce_hex).ok_or(VaultError::Crypto)?;
+            let ciphertext = decode_hex(&ciphertext_hex).ok_or(VaultError::Crypto)?;
+            let plaintext = cipher
+                .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
+                .map_err(|_| VaultError::Crypto)?;
+            let plaintext = String::from_utf8(plaintext).map_err(|_| VaultError::Crypto)?;
+            self.redaction.register_secret(&plaintext);
+            registered += 1;
+        }
+        Ok(registered)
+    }
+
     fn compute_mac(&self, id: &str, scope: &SecretScope, expires_at: DateTime<Utc>) -> String {
         let mut hasher = blake3::Hasher::new_keyed(&self.master_key);
         hasher.update(id.as_bytes());
@@ -240,6 +269,26 @@ impl SecretBroker {
         hasher.update(expires_at.to_rfc3339().as_bytes());
         hasher.finalize().to_hex().to_string()
     }
+}
+
+fn decode_hex(input: &str) -> Option<Vec<u8>> {
+    if !input.len().is_multiple_of(2) {
+        return None;
+    }
+    input
+        .as_bytes()
+        .chunks(2)
+        .map(|chunk| {
+            std::str::from_utf8(chunk)
+                .ok()
+                .and_then(|v| u8::from_str_radix(v, 16).ok())
+        })
+        .collect()
+}
+
+fn decode_hex_exact<const N: usize>(input: &str) -> Option<[u8; N]> {
+    let bytes = decode_hex(input)?;
+    <[u8; N]>::try_from(bytes.as_slice()).ok()
 }
 
 fn constant_time_hex_eq(a: &str, b: &str) -> bool {
@@ -294,5 +343,31 @@ mod tests {
 
         // Redaction registry automatically scrubs it.
         assert!(!reg.redact_text(&format!("leak: {val}")).contains(&val));
+    }
+
+    #[tokio::test]
+    async fn rehydrates_redaction_from_encrypted_vault_rows() {
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let reg = RedactionRegistry::new();
+        let broker = SecretBroker::new(reg.clone());
+        let plaintext = "restart-secret-canary-123456";
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&broker.master_key));
+        let nonce = [7u8; 12];
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+            .unwrap();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        sqlx::query(
+            "INSERT INTO vault_secrets (id, scope_thread_id, scope_agent_id, scope_label, nonce_hex, ciphertext_hex, expires_at, one_use, consumed, created_at, updated_at) VALUES ('sec_test','thr','agt','LABEL',?,?,datetime('now','+1 day'),0,0,datetime('now'),datetime('now'))",
+        )
+        .bind(hex(&nonce))
+        .bind(hex(&ciphertext))
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let count = broker.rehydrate_redaction_from_db(db.pool()).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(reg.redact_text(plaintext).contains("[REDACTED_SECRET]"));
     }
 }

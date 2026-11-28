@@ -9,12 +9,12 @@ use opensui_worktree::SharedToolchainCachePool;
 
 use crate::backend::{
     cache_pool_for_lease, enforce_risk_decision, exec_result_from_raw, execution_environment,
-    probe_binary, resolve_cwd, resolve_workspace_path, shared_cache_mounts, BinaryProbe, ExecResult,
-    ExecSpec, NetworkMode, NetworkPolicy, SandboxBackend, SandboxBackendKind, SandboxCapabilities,
-    SandboxLease, SandboxSpec,
+    probe_binary, resolve_cwd, resolve_workspace_path, shared_cache_mounts, write_file_no_follow,
+    BinaryProbe, ExecResult, ExecSpec, NetworkMode, NetworkPolicy, SandboxBackend,
+    SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
 };
 use crate::error::{SandboxError, SandboxResult};
-use crate::process::{run_process, safe_inherited_env};
+use crate::process::{run_process, run_process_streaming, safe_inherited_env, SandboxStream};
 use crate::trust::SandboxUnavailable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +192,63 @@ impl Tier1LinuxBwrapBackend {
     }
 }
 
+impl Tier1LinuxBwrapBackend {
+    /// Execute inside the same Bubblewrap namespace plan as `exec`, while
+    /// streaming stdout/stderr chunks to the caller as they arrive.
+    pub async fn exec_streaming<F>(
+        &self,
+        lease: &SandboxLease,
+        spec: ExecSpec,
+        on_output: F,
+    ) -> SandboxResult<ExecResult>
+    where
+        F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
+    {
+        let decision = CommandRiskClassifier::classify(
+            &spec.command,
+            SandboxTier::Tier1OsSandbox,
+            &self.redaction,
+        );
+        enforce_risk_decision(&decision, spec.approval_id.as_deref())?;
+        let cwd = resolve_cwd(&lease.workspace_root, spec.cwd.as_deref())?;
+        let cache_pool = cache_pool_for_lease(&self.cache_pool, lease);
+        let env = execution_environment(&cache_pool, &spec).await?;
+        let cache_dirs = shared_cache_mounts(cache_pool.root_dir())
+            .into_iter()
+            .filter(|path| path.is_dir())
+            .collect();
+        let plan = BwrapExecPlan {
+            workspace_root: lease.workspace_root.clone(),
+            cwd,
+            command: spec.command.clone(),
+            env,
+            network_policy: lease.network_policy.clone(),
+            cache_dirs,
+            os_roots: detect_os_roots(),
+        };
+        let args = build_bwrap_args(&plan);
+        let program = self.probe.path.clone().ok_or_else(|| {
+            SandboxError::CapabilityUnavailable("bwrap path is missing".to_string())
+        })?;
+        let max_output = spec
+            .max_output_bytes
+            .unwrap_or(lease.resource_limits.max_output_bytes);
+        let outer_env = safe_inherited_env();
+        let raw = run_process_streaming(
+            &program,
+            args.iter().map(OsString::as_os_str),
+            &lease.workspace_root,
+            &outer_env,
+            spec.timeout,
+            max_output,
+            spec.stdin_text.map(String::into_bytes),
+            on_output,
+        )
+        .await?;
+        Ok(exec_result_from_raw(decision, raw, &self.redaction))
+    }
+}
+
 #[async_trait]
 impl SandboxBackend for Tier1LinuxBwrapBackend {
     fn tier(&self) -> SandboxTier {
@@ -285,11 +342,9 @@ impl SandboxBackend for Tier1LinuxBwrapBackend {
             os_roots: detect_os_roots(),
         };
         let args = build_bwrap_args(&plan);
-        let program = self
-            .probe
-            .path
-            .clone()
-            .ok_or_else(|| SandboxError::CapabilityUnavailable("bwrap path is missing".to_string()))?;
+        let program = self.probe.path.clone().ok_or_else(|| {
+            SandboxError::CapabilityUnavailable("bwrap path is missing".to_string())
+        })?;
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
@@ -312,10 +367,14 @@ impl SandboxBackend for Tier1LinuxBwrapBackend {
         Ok(tokio::fs::read(resolved).await?)
     }
 
-    async fn write_file(&self, lease: &SandboxLease, path: &Path, bytes: &[u8]) -> SandboxResult<()> {
+    async fn write_file(
+        &self,
+        lease: &SandboxLease,
+        path: &Path,
+        bytes: &[u8],
+    ) -> SandboxResult<()> {
         let resolved = resolve_workspace_path(&lease.workspace_root, path, true)?;
-        tokio::fs::write(resolved, bytes).await?;
-        Ok(())
+        write_file_no_follow(&resolved, bytes).await
     }
 }
 
@@ -400,7 +459,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SandboxError::Unavailable(_)));
-        assert!(err.to_string().contains("requires approval or must be blocked"));
+        assert!(err
+            .to_string()
+            .contains("requires approval or must be blocked"));
     }
 
     #[tokio::test]

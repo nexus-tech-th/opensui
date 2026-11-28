@@ -37,7 +37,7 @@ impl VerificationAssertionStatus {
     }
 
     pub fn counts_as_verified(&self) -> bool {
-        matches!(self, Self::Passed | Self::Skipped)
+        matches!(self, Self::Passed)
     }
 }
 
@@ -209,7 +209,10 @@ impl VerificationRunner {
             .iter()
             .all(|assertion| assertion.status.counts_as_verified());
         let passed = commands_passed && assertions_passed;
-        let failed_commands = command_evidence.iter().filter(|command| !command.passed).count();
+        let failed_commands = command_evidence
+            .iter()
+            .filter(|command| !command.passed)
+            .count();
         let summary = if passed {
             format!(
                 "all {} verification commands passed; {} assertions satisfied",
@@ -228,8 +231,7 @@ impl VerificationRunner {
             VerificationEvidence::compute_manifest_hash(&command_evidence, &assertion_evidence);
         let finished_at = Utc::now();
 
-        self.insert_assertion_rows(&run_id, &request)
-            .await?;
+        self.insert_assertion_rows(&run_id, &request).await?;
         self.finish_running_row(
             &run_id,
             if passed { "PASSED" } else { "FAILED" },
@@ -244,7 +246,10 @@ impl VerificationRunner {
             verification_run_id: run_id,
             independence_level: VerificationIndependenceLevel::ControlPlaneVerified,
             executor: VerificationExecutor::ControlPlane,
-            repo_sha: request.head_sha.clone().or_else(|| request.base_sha.clone()),
+            repo_sha: request
+                .head_sha
+                .clone()
+                .or_else(|| request.base_sha.clone()),
             worktree_path: request.lease.workspace_root.to_string_lossy().to_string(),
             environment_fingerprint,
             commands: command_evidence,
@@ -377,10 +382,7 @@ impl VerificationRunner {
             .await?;
 
         let log_tail = tail_chars(&redacted_log, self.tail_chars);
-        let log_tail_hash = format!(
-            "blake3:{}",
-            blake3::hash(log_tail.as_bytes()).to_hex()
-        );
+        let log_tail_hash = format!("blake3:{}", blake3::hash(log_tail.as_bytes()).to_hex());
         Ok(CommandEvidence {
             command_redacted,
             exit_code,
@@ -409,7 +411,8 @@ impl VerificationRunner {
                         .to_string(),
                 ));
             }
-            let evidence_json = serde_json::to_string(&redaction.redact_json(&assertion.evidence_json))?;
+            let evidence_json =
+                serde_json::to_string(&redaction.redact_json(&assertion.evidence_json))?;
             sqlx::query(
                 r#"
                 INSERT INTO verification_assertions (
@@ -501,13 +504,12 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opensui_protocol::SandboxTier;
     use opensui_sandbox::{SandboxSpec, Tier0LocalBackend};
     use opensui_vault::RedactionRegistry;
     use opensui_worktree::SharedToolchainCachePool;
-    use opensui_protocol::SandboxTier;
 
-    async fn fixture(
-    ) -> (
+    async fn fixture() -> (
         tempfile::TempDir,
         VerificationRunner,
         SandboxLease,
@@ -545,7 +547,10 @@ mod tests {
         let (_tmp, runner, lease, _redaction) = fixture().await;
         let mut request = CommandSuiteRequest::new(
             lease,
-            vec!["printf 'first-pass'".to_string(), "printf 'second-pass'".to_string()],
+            vec![
+                "printf 'first-pass'".to_string(),
+                "printf 'second-pass'".to_string(),
+            ],
         );
         request.environment_fingerprint = Some(fingerprint());
         request.mission_id = Some("mis_test".to_string());
@@ -584,13 +589,12 @@ mod tests {
         assert_eq!(row.1, evidence.artifact_manifest_hash());
         assert_eq!(row.2, 2);
 
-        let artifact_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM artifacts WHERE verification_run_id = ?",
-        )
-        .bind(evidence.verification_run_id())
-        .fetch_one(&runner.pool)
-        .await
-        .unwrap();
+        let artifact_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE verification_run_id = ?")
+                .bind(evidence.verification_run_id())
+                .fetch_one(&runner.pool)
+                .await
+                .unwrap();
         assert_eq!(artifact_count, 2);
         let assertion_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM verification_assertions WHERE verification_run_id = ?",
@@ -645,13 +649,12 @@ mod tests {
         assert!(!stored_text.contains(canary));
         assert!(stored_text.contains("[REDACTED_SECRET]"));
 
-        let metadata: String = sqlx::query_scalar(
-            "SELECT metadata_json FROM artifacts WHERE verification_run_id = ?",
-        )
-        .bind(evidence.verification_run_id())
-        .fetch_one(&runner.pool)
-        .await
-        .unwrap();
+        let metadata: String =
+            sqlx::query_scalar("SELECT metadata_json FROM artifacts WHERE verification_run_id = ?")
+                .bind(evidence.verification_run_id())
+                .fetch_one(&runner.pool)
+                .await
+                .unwrap();
         assert!(!metadata.contains(canary));
     }
 
@@ -670,6 +673,14 @@ mod tests {
         let evidence = runner.run_command_suite(request).await.unwrap();
         assert!(!evidence.passed());
         assert!(!evidence.can_mark_verified());
+    }
+
+    #[test]
+    fn only_passed_assertions_count_as_verified() {
+        assert!(VerificationAssertionStatus::Passed.counts_as_verified());
+        assert!(!VerificationAssertionStatus::Skipped.counts_as_verified());
+        assert!(!VerificationAssertionStatus::Untested.counts_as_verified());
+        assert!(!VerificationAssertionStatus::Flaky.counts_as_verified());
     }
 
     #[test]

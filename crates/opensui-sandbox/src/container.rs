@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{
     cache_pool_for_lease, enforce_risk_decision, exec_result_from_raw, execution_environment,
-    probe_binary, resolve_cwd, resolve_workspace_path, shared_cache_mounts, BinaryProbe, ExecResult,
-    ExecSpec, NetworkMode, NetworkPolicy, ResourceLimits, SandboxBackend, SandboxBackendKind,
-    SandboxCapabilities, SandboxLease, SandboxSpec,
+    probe_binary, resolve_cwd, resolve_workspace_path, shared_cache_mounts, write_file_no_follow,
+    BinaryProbe, ExecResult, ExecSpec, NetworkMode, NetworkPolicy, ResourceLimits, SandboxBackend,
+    SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
 };
 use crate::error::{SandboxError, SandboxResult};
-use crate::process::{run_process, safe_inherited_env};
+use crate::process::{run_process, run_process_streaming, safe_inherited_env, SandboxStream};
 use crate::trust::SandboxUnavailable;
 
 pub const CONTAINER_WORKSPACE_ROOT: &str = "/workspace";
@@ -332,6 +332,71 @@ impl Tier2RootlessContainerBackend {
     }
 }
 
+impl Tier2RootlessContainerBackend {
+    /// Execute inside the same rootless container as `exec`, while streaming
+    /// stdout/stderr chunks to the caller as they arrive.
+    pub async fn exec_streaming<F>(
+        &self,
+        lease: &SandboxLease,
+        spec: ExecSpec,
+        on_output: F,
+    ) -> SandboxResult<ExecResult>
+    where
+        F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
+    {
+        let decision = CommandRiskClassifier::classify(
+            &spec.command,
+            SandboxTier::Tier2RootlessContainer,
+            &self.redaction,
+        );
+        enforce_risk_decision(&decision, spec.approval_id.as_deref())?;
+        let image = lease.container_image.clone().ok_or_else(|| {
+            SandboxError::InvalidSpec(
+                "sandbox lease does not contain a container image".to_string(),
+            )
+        })?;
+        let cwd = resolve_cwd(&lease.workspace_root, spec.cwd.as_deref())?;
+        let cache_pool = cache_pool_for_lease(&self.cache_pool, lease);
+        validate_cache_mount_root(cache_pool.root_dir())?;
+        let env = execution_environment(&cache_pool, &spec).await?;
+        let cache_dirs = shared_cache_mounts(cache_pool.root_dir())
+            .into_iter()
+            .filter(|path| path.is_dir())
+            .collect();
+        let plan = ContainerExecPlan {
+            runtime: self.runtime_probe.kind,
+            image,
+            workspace_root: lease.workspace_root.clone(),
+            cwd,
+            command: spec.command.clone(),
+            env,
+            network_policy: lease.network_policy.clone(),
+            resource_limits: lease.resource_limits.clone(),
+            cache_dirs,
+        };
+        let args = build_container_args(&plan)?;
+        let program = self.runtime_probe.binary.path.clone().ok_or_else(|| {
+            SandboxError::CapabilityUnavailable("container runtime path is missing".to_string())
+        })?;
+        let max_output = spec
+            .max_output_bytes
+            .unwrap_or(lease.resource_limits.max_output_bytes);
+        let outer_env = safe_inherited_env();
+        let raw = run_process_streaming(
+            &program,
+            args.iter().map(OsString::as_os_str),
+            &lease.workspace_root,
+            &outer_env,
+            spec.timeout,
+            max_output,
+            spec.stdin_text.map(String::into_bytes),
+            on_output,
+        )
+        .await?;
+        Ok(exec_result_from_raw(decision, raw, &self.redaction))
+    }
+}
+
 #[async_trait]
 impl SandboxBackend for Tier2RootlessContainerBackend {
     fn tier(&self) -> SandboxTier {
@@ -382,10 +447,9 @@ impl SandboxBackend for Tier2RootlessContainerBackend {
         if !self.runtime_probe.binary.available || !self.runtime_probe.daemon_available {
             return Err(self.unavailable_error(
                 &spec,
-                self.runtime_probe
-                    .details
-                    .clone()
-                    .unwrap_or_else(|| "container runtime capability probe is unavailable".to_string()),
+                self.runtime_probe.details.clone().unwrap_or_else(|| {
+                    "container runtime capability probe is unavailable".to_string()
+                }),
             ));
         }
         if self.runtime_probe.rootless != Some(true) {
@@ -441,7 +505,9 @@ impl SandboxBackend for Tier2RootlessContainerBackend {
         enforce_risk_decision(&decision, spec.approval_id.as_deref())?;
 
         let image = lease.container_image.clone().ok_or_else(|| {
-            SandboxError::InvalidSpec("sandbox lease does not contain a container image".to_string())
+            SandboxError::InvalidSpec(
+                "sandbox lease does not contain a container image".to_string(),
+            )
         })?;
         let cwd = resolve_cwd(&lease.workspace_root, spec.cwd.as_deref())?;
         let cache_pool = cache_pool_for_lease(&self.cache_pool, lease);
@@ -463,12 +529,9 @@ impl SandboxBackend for Tier2RootlessContainerBackend {
             cache_dirs,
         };
         let args = build_container_args(&plan)?;
-        let program = self
-            .runtime_probe
-            .binary
-            .path
-            .clone()
-            .ok_or_else(|| SandboxError::CapabilityUnavailable("container runtime path is missing".to_string()))?;
+        let program = self.runtime_probe.binary.path.clone().ok_or_else(|| {
+            SandboxError::CapabilityUnavailable("container runtime path is missing".to_string())
+        })?;
         let max_output = spec
             .max_output_bytes
             .unwrap_or(lease.resource_limits.max_output_bytes);
@@ -491,10 +554,14 @@ impl SandboxBackend for Tier2RootlessContainerBackend {
         Ok(tokio::fs::read(resolved).await?)
     }
 
-    async fn write_file(&self, lease: &SandboxLease, path: &Path, bytes: &[u8]) -> SandboxResult<()> {
+    async fn write_file(
+        &self,
+        lease: &SandboxLease,
+        path: &Path,
+        bytes: &[u8],
+    ) -> SandboxResult<()> {
         let resolved = resolve_workspace_path(&lease.workspace_root, path, true)?;
-        tokio::fs::write(resolved, bytes).await?;
-        Ok(())
+        write_file_no_follow(&resolved, bytes).await
     }
 }
 
@@ -559,19 +626,25 @@ mod tests {
 
     #[test]
     fn allowlist_without_proxy_fails_closed_to_network_none() {
-        let args = strings(&build_container_args(&plan(NetworkPolicy::allowlist(
-            vec!["github.com".to_string()],
-            None,
-        ))).unwrap());
+        let args = strings(
+            &build_container_args(&plan(NetworkPolicy::allowlist(
+                vec!["github.com".to_string()],
+                None,
+            )))
+            .unwrap(),
+        );
         assert!(args.iter().any(|arg| arg == "--network=none"));
     }
 
     #[test]
     fn allowlist_with_proxy_uses_egress_proxy_env_and_no_direct_none() {
-        let args = strings(&build_container_args(&plan(NetworkPolicy::allowlist(
-            vec!["github.com".to_string()],
-            Some("http://egress-proxy:8080".to_string()),
-        ))).unwrap());
+        let args = strings(
+            &build_container_args(&plan(NetworkPolicy::allowlist(
+                vec!["github.com".to_string()],
+                Some("http://egress-proxy:8080".to_string()),
+            )))
+            .unwrap(),
+        );
         assert!(!args.iter().any(|arg| arg == "--network=none"));
         assert!(args
             .iter()
@@ -604,6 +677,8 @@ mod tests {
         spec.container_image = Some("docker.io/library/alpine:3".to_string());
         let err = backend.prepare(spec).await.unwrap_err();
         assert!(matches!(err, SandboxError::Unavailable(_)));
-        assert!(err.to_string().contains("requires approval or must be blocked"));
+        assert!(err
+            .to_string()
+            .contains("requires approval or must be blocked"));
     }
 }

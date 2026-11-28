@@ -8,11 +8,11 @@ use opensui_worktree::SharedToolchainCachePool;
 
 use crate::backend::{
     cache_pool_for_lease, enforce_risk_decision, exec_result_from_raw, execution_environment,
-    resolve_cwd, resolve_workspace_path, ExecResult, ExecSpec, SandboxBackend, SandboxCapabilities,
-    SandboxBackendKind, SandboxLease, SandboxSpec,
+    resolve_cwd, resolve_workspace_path, write_file_no_follow, ExecResult, ExecSpec,
+    SandboxBackend, SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
 };
 use crate::error::{SandboxError, SandboxResult};
-use crate::process::run_process;
+use crate::process::{run_process, run_process_streaming, SandboxStream};
 
 /// Tier 0 local process backend. This is intentionally honest: it is a policy-brokered
 /// trusted process runner, not a security sandbox or secure mode.
@@ -31,6 +31,46 @@ impl Tier0LocalBackend {
 
     pub fn redaction(&self) -> &RedactionRegistry {
         &self.redaction
+    }
+}
+
+impl Tier0LocalBackend {
+    /// Execute a command while reporting stdout/stderr chunks live. This is the
+    /// same policy-brokered Tier 0 execution path as `exec`; it does not weaken
+    /// risk decisions or environment scrubbing.
+    pub async fn exec_streaming<F>(
+        &self,
+        lease: &SandboxLease,
+        spec: ExecSpec,
+        on_output: F,
+    ) -> SandboxResult<ExecResult>
+    where
+        F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
+    {
+        let decision = CommandRiskClassifier::classify(
+            &spec.command,
+            SandboxTier::Tier0LocalTrusted,
+            &self.redaction,
+        );
+        enforce_risk_decision(&decision, spec.approval_id.as_deref())?;
+        let cwd = resolve_cwd(&lease.workspace_root, spec.cwd.as_deref())?;
+        let cache_pool = cache_pool_for_lease(&self.cache_pool, lease);
+        let env = execution_environment(&cache_pool, &spec).await?;
+        let max_output = spec
+            .max_output_bytes
+            .unwrap_or(lease.resource_limits.max_output_bytes);
+        let raw = run_process_streaming(
+            Path::new("/bin/sh"),
+            [OsStr::new("-c"), OsStr::new(spec.command.as_str())],
+            &cwd,
+            &env,
+            spec.timeout,
+            max_output,
+            spec.stdin_text.map(String::into_bytes),
+            on_output,
+        )
+        .await?;
+        Ok(exec_result_from_raw(decision, raw, &self.redaction))
     }
 }
 
@@ -59,7 +99,8 @@ impl SandboxBackend for Tier0LocalBackend {
             recording: false,
             probes: Vec::new(),
             limitations: vec![
-                "not a security boundary; only OpenSUI-spawned commands are policy brokered".to_string(),
+                "not a security boundary; only OpenSUI-spawned commands are policy brokered"
+                    .to_string(),
                 "ambient user files remain reachable to malicious code".to_string(),
             ],
         }
@@ -118,10 +159,14 @@ impl SandboxBackend for Tier0LocalBackend {
         Ok(tokio::fs::read(resolved).await?)
     }
 
-    async fn write_file(&self, lease: &SandboxLease, path: &Path, bytes: &[u8]) -> SandboxResult<()> {
+    async fn write_file(
+        &self,
+        lease: &SandboxLease,
+        path: &Path,
+        bytes: &[u8],
+    ) -> SandboxResult<()> {
         let resolved = resolve_workspace_path(&lease.workspace_root, path, true)?;
-        tokio::fs::write(resolved, bytes).await?;
-        Ok(())
+        write_file_no_follow(&resolved, bytes).await
     }
 }
 

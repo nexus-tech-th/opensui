@@ -73,13 +73,20 @@ pub async fn probe_host_capabilities() -> HostCapabilityProbes {
     probe_host_capabilities_on_path(None).await
 }
 
-pub async fn probe_host_capabilities_on_path(path_override: Option<&OsStr>) -> HostCapabilityProbes {
+pub async fn probe_host_capabilities_on_path(
+    path_override: Option<&OsStr>,
+) -> HostCapabilityProbes {
     let (bwrap, docker, podman, adb, xcrun_simctl, playwright) = tokio::join!(
         probe_binary_on_path("bwrap", "bwrap", &["--version"], path_override),
-        probe_binary_on_path("docker", "docker", &["--version"], path_override),
-        probe_binary_on_path("podman", "podman", &["--version"], path_override),
+        probe_container_daemon_on_path("docker", path_override),
+        probe_container_daemon_on_path("podman", path_override),
         probe_binary_on_path("adb", "adb", &["version"], path_override),
-        probe_binary_on_path("xcrun", "xcrun simctl", &["simctl", "--version"], path_override),
+        probe_binary_on_path(
+            "xcrun",
+            "xcrun simctl",
+            &["simctl", "--version"],
+            path_override
+        ),
         probe_binary_on_path("playwright", "playwright", &["--version"], path_override),
     );
 
@@ -98,6 +105,56 @@ pub async fn probe_binary(program: &str, version_args: &[&str]) -> BinaryProbe {
     probe_binary_on_path(program, program, version_args, None).await
 }
 
+/// Probe a container runtime honestly for host-capability reporting. A bare
+/// `--version` only proves that a CLI binary exists; Tier 2 is available only
+/// when the daemon/control socket answers an `info` query cleanly.
+async fn probe_container_daemon_on_path(
+    program: &str,
+    path_override: Option<&OsStr>,
+) -> BinaryProbe {
+    let binary = probe_binary_on_path(program, program, &["--version"], path_override).await;
+    if !binary.available {
+        return binary;
+    }
+    let path = binary.path.clone().expect("available probe has path");
+    let format_arg = if program == "podman" {
+        "{{.Host.Security.Rootless}}"
+    } else {
+        "{{json .SecurityOptions}}"
+    };
+    let probe = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new(&path)
+            .args(["info", "--format", format_arg])
+            .output(),
+    )
+    .await;
+    match probe {
+        Ok(Ok(output)) if output.status.success() => BinaryProbe {
+            available: true,
+            ..binary
+        },
+        Ok(Ok(output)) => BinaryProbe {
+            available: false,
+            details: Some(format!(
+                "container daemon info exited with status {}; version alone is insufficient for Tier 2",
+                output.status.code().unwrap_or(-1)
+            )),
+            ..binary
+        },
+        Ok(Err(err)) => BinaryProbe {
+            available: false,
+            details: Some(format!("container daemon info failed to execute: {err}")),
+            ..binary
+        },
+        Err(_) => BinaryProbe {
+            available: false,
+            details: Some("container daemon info timed out; version alone is insufficient for Tier 2".to_string()),
+            ..binary
+        },
+    }
+}
+
 pub async fn probe_binary_on_path(
     program: &str,
     display_name: &str,
@@ -110,7 +167,9 @@ pub async fn probe_binary_on_path(
 
     let probe = tokio::time::timeout(
         Duration::from_secs(2),
-        tokio::process::Command::new(&path).args(version_args).output(),
+        tokio::process::Command::new(&path)
+            .args(version_args)
+            .output(),
     )
     .await;
 
@@ -286,6 +345,9 @@ pub struct ExecSpec {
     pub timeout: Duration,
     pub max_output_bytes: Option<usize>,
     pub approval_id: Option<String>,
+    /// Optional stdin bytes supplied to the child process. Keeping prompts here
+    /// avoids shell-expanding attacker-controlled prompt text as part of `command`.
+    pub stdin_text: Option<String>,
 }
 
 impl ExecSpec {
@@ -297,7 +359,13 @@ impl ExecSpec {
             timeout: Duration::from_secs(10 * 60),
             max_output_bytes: None,
             approval_id: None,
+            stdin_text: None,
         }
+    }
+
+    pub fn with_stdin_text(mut self, stdin_text: impl Into<String>) -> Self {
+        self.stdin_text = Some(stdin_text.into());
+        self
     }
 }
 
@@ -407,16 +475,29 @@ pub trait SandboxBackend: Send + Sync {
     async fn prepare(&self, spec: SandboxSpec) -> SandboxResult<SandboxLease>;
     async fn exec(&self, lease: &SandboxLease, spec: ExecSpec) -> SandboxResult<ExecResult>;
     async fn read_file(&self, lease: &SandboxLease, path: &Path) -> SandboxResult<Vec<u8>>;
-    async fn write_file(&self, lease: &SandboxLease, path: &Path, bytes: &[u8]) -> SandboxResult<()>;
+    async fn write_file(
+        &self,
+        lease: &SandboxLease,
+        path: &Path,
+        bytes: &[u8],
+    ) -> SandboxResult<()>;
 
-    async fn screenshot(&self, lease: &SandboxLease, target: CaptureTarget) -> SandboxResult<ArtifactRef> {
+    async fn screenshot(
+        &self,
+        lease: &SandboxLease,
+        target: CaptureTarget,
+    ) -> SandboxResult<ArtifactRef> {
         let _ = (lease, target);
         Err(SandboxError::CapabilityUnavailable(
             "screenshot capture is not implemented by this backend".to_string(),
         ))
     }
 
-    async fn record_start(&self, lease: &SandboxLease, target: CaptureTarget) -> SandboxResult<RecordingHandle> {
+    async fn record_start(
+        &self,
+        lease: &SandboxLease,
+        target: CaptureTarget,
+    ) -> SandboxResult<RecordingHandle> {
         let _ = (lease, target);
         Err(SandboxError::CapabilityUnavailable(
             "recording is not implemented by this backend".to_string(),
@@ -495,7 +576,10 @@ pub(crate) fn resolve_workspace_path(
 
     if candidate.exists() {
         let canonical = candidate.canonicalize().map_err(|err| {
-            SandboxError::InvalidPath(format!("path {} cannot be canonicalized: {err}", candidate.display()))
+            SandboxError::InvalidPath(format!(
+                "path {} cannot be canonicalized: {err}",
+                candidate.display()
+            ))
         })?;
         if !canonical.starts_with(&root) {
             return Err(SandboxError::InvalidPath(format!(
@@ -534,6 +618,34 @@ pub(crate) fn resolve_workspace_path(
         SandboxError::InvalidPath(format!("path {} does not name a file", path.display()))
     })?;
     Ok(canonical_parent.join(file_name))
+}
+
+/// Write a host-side workspace file without following a final-component symlink.
+/// `resolve_workspace_path` performs the canonical workspace-boundary check; this
+/// helper closes the narrow TOCTOU window between that check and opening the file.
+pub(crate) async fn write_file_no_follow(path: &Path, bytes: &[u8]) -> SandboxResult<()> {
+    let path = path.to_path_buf();
+    let bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })
+    .await
+    .map_err(|err| {
+        SandboxError::Io(std::io::Error::other(format!(
+            "file writer task failed: {err}"
+        )))
+    })??;
+    Ok(())
 }
 
 pub(crate) fn resolve_cwd(workspace_root: &Path, cwd: Option<&Path>) -> SandboxResult<PathBuf> {
@@ -649,5 +761,4 @@ mod tests {
         let err = resolve_workspace_path(&root, Path::new("link.txt"), false).unwrap_err();
         assert!(err.to_string().contains("escapes workspace"));
     }
-
 }

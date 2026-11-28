@@ -7,7 +7,10 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 chrono.workspace = true
+opensui-protocol.workspace = true
 opensui-sandbox.workspace = true
+opensui-vault.workspace = true
+opensui-worktree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -17,7 +20,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 opensui-db.workspace = true
-opensui-protocol.workspace = true
-opensui-vault.workspace = true
-opensui-worktree.workspace = true
 tempfile.workspace = true

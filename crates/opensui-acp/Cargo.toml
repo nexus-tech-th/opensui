@@ -7,7 +7,10 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+libc.workspace = true
 opensui-protocol.workspace = true
+opensui-sandbox.workspace = true
+opensui-worktree.workspace = true
 opensui-vault.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -16,3 +19,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use tokio::process::Command;
+use uuid::Uuid;
+
+use crate::checkpoints::{CheckpointManager, CheckpointResult};
 
 #[derive(Debug, Error)]
 pub enum WorktreeError {
@@ -19,6 +22,24 @@ pub struct WorktreeHandle {
     pub worktree_path: PathBuf,
     pub branch: String,
     pub base_ref: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeCleanupMode {
+    /// Never remove a dirty worktree.
+    RefuseIfDirty,
+    /// Capture a hidden checkpoint ref before removing a dirty worktree.
+    CheckpointIfDirty,
+    /// Explicit owner-approved destructive cleanup without a checkpoint.
+    ForceWithApproval,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeCleanupOutcome {
+    pub checkpoint: Option<CheckpointResult>,
+    pub removed_worktree: bool,
+    pub branch_deleted: bool,
+    pub branch_retained_reason: Option<String>,
 }
 
 /// Manages isolated `git worktree` checkouts per delegated task with dirty-check cleanup protection.
@@ -84,6 +105,75 @@ impl WorktreeManager {
         Ok(!out.trim().is_empty())
     }
 
+    /// Full lifecycle cleanup: dirty-check first, optionally capture a hidden
+    /// checkpoint, remove the worktree, then delete the local branch only when it
+    /// is merged into its base (`git branch -d`, never forced).
+    pub async fn cleanup_worktree_safely(
+        &self,
+        handle: &WorktreeHandle,
+        mode: WorktreeCleanupMode,
+    ) -> Result<WorktreeCleanupOutcome, WorktreeError> {
+        let dirty = handle.worktree_path.exists() && self.is_dirty(&handle.worktree_path).await?;
+        let mut checkpoint = None;
+        if dirty {
+            match mode {
+                WorktreeCleanupMode::RefuseIfDirty => {
+                    return Err(WorktreeError::DirtyWorktree {
+                        path: handle.worktree_path.display().to_string(),
+                    });
+                }
+                WorktreeCleanupMode::CheckpointIfDirty => {
+                    let namespace = format!(
+                        "cleanup-{}-{}",
+                        handle.branch.replace('/', "-"),
+                        Uuid::new_v4().simple()
+                    );
+                    checkpoint = Some(
+                        CheckpointManager::capture(&handle.worktree_path, &namespace, 0).await?,
+                    );
+                }
+                WorktreeCleanupMode::ForceWithApproval => {}
+            }
+        }
+
+        let mut args = vec!["worktree", "remove"];
+        if dirty {
+            args.push("--force");
+        }
+        args.push(handle.worktree_path.to_str().unwrap_or_default());
+        run_git(&handle.repo_root, &args).await?;
+
+        let merged = git_status(
+            &handle.repo_root,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &handle.branch,
+                &handle.base_ref,
+            ],
+        )
+        .await?;
+        let (branch_deleted, branch_retained_reason) = if merged {
+            run_git(&handle.repo_root, &["branch", "-d", &handle.branch]).await?;
+            (true, None)
+        } else {
+            (
+                false,
+                Some(format!(
+                    "branch {} is not merged into {}; retaining it",
+                    handle.branch, handle.base_ref
+                )),
+            )
+        };
+
+        Ok(WorktreeCleanupOutcome {
+            checkpoint,
+            removed_worktree: true,
+            branch_deleted,
+            branch_retained_reason,
+        })
+    }
+
     /// Safely remove a worktree. Refuses to delete dirty worktrees unless `force` is explicitly true
     /// (preventing the accidental data loss bug seen in naive worktree cleanup routines).
     pub async fn remove_worktree(
@@ -104,6 +194,16 @@ impl WorktreeManager {
         run_git(&handle.repo_root, &args).await?;
         Ok(())
     }
+}
+
+pub(crate) async fn git_status(cwd: &Path, args: &[&str]) -> Result<bool, WorktreeError> {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    Ok(output.status.success())
 }
 
 pub(crate) async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {

@@ -12,7 +12,11 @@ pub struct AuditLogger {
 }
 
 impl AuditLogger {
-    pub fn new(db: Database, redaction: RedactionRegistry, environment_id: impl Into<String>) -> Self {
+    pub fn new(
+        db: Database,
+        redaction: RedactionRegistry,
+        environment_id: impl Into<String>,
+    ) -> Self {
         Self {
             db,
             redaction,
@@ -35,34 +39,61 @@ impl AuditLogger {
         let redacted = self.redaction.redact_json(&payload);
         let payload_json = serde_json::to_string(&redacted)?;
         let now = Utc::now();
-        let prev = self.db.latest_audit_hash().await?;
-        let event_hash = compute_event_hash(
-            prev.as_deref(),
-            actor_type,
-            actor_id,
-            action,
-            target_type,
-            target_id,
-            &payload_json,
-            now,
-        );
 
-        self.db
-            .insert_audit_event(
+        // Hash-chain read + append must be one immediate SQLite write transaction.
+        // Otherwise two concurrent writers can read the same tip and fork the chain.
+        let mut conn = self.db.pool().acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result = async {
+            let prev: Option<String> =
+                sqlx::query_scalar("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1")
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let event_hash = compute_event_hash(
+                prev.as_deref(),
                 actor_type,
                 actor_id,
                 action,
                 target_type,
                 target_id,
-                thread_id,
-                agent_id,
-                &self.environment_id,
                 &payload_json,
-                prev.as_deref(),
-                &event_hash,
                 now,
+            );
+            let inserted = sqlx::query(
+                r#"
+                INSERT INTO audit_events (
+                    actor_type, actor_id, action, target_type, target_id, thread_id, agent_id,
+                    environment_id, payload_json, previous_hash, event_hash, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
             )
-            .await
+            .bind(actor_type)
+            .bind(actor_id)
+            .bind(action)
+            .bind(target_type)
+            .bind(target_id)
+            .bind(thread_id)
+            .bind(agent_id)
+            .bind(&self.environment_id)
+            .bind(&payload_json)
+            .bind(prev.as_deref())
+            .bind(&event_hash)
+            .bind(now.to_rfc3339())
+            .execute(&mut *conn)
+            .await?;
+            Ok::<i64, sqlx::Error>(inserted.last_insert_rowid())
+        }
+        .await;
+        match result {
+            Ok(rowid) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(rowid)
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err.into())
+            }
+        }
     }
 
     /// Verify the integrity of the local BLAKE3 audit hash chain.
@@ -164,6 +195,9 @@ mod tests {
         assert!(audit.verify_chain().await.unwrap());
         let events = db.list_audit_events(10).await.unwrap();
         assert_eq!(events.len(), 2);
-        assert!(!events[0].payload.to_string().contains("top-secret-api-key-999"));
+        assert!(!events[0]
+            .payload
+            .to_string()
+            .contains("top-secret-api-key-999"));
     }
 }
