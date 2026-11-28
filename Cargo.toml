@@ -17,7 +17,10 @@ members = [
     "crates/opensui-verify",
     "crates/opensui-mcp",
     "crates/opensui-engine",
+    "crates/opensui-connect",
+    "crates/opensui-notify",
     "crates/opensui-server",
+    "crates/opensui-relay",
     "crates/opensui-cli",
 ]
 
@@ -33,13 +36,18 @@ anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "json", "macros"] }
 base64 = "0.22"
+blake2 = "0.10.6"
 blake3 = "1"
+bytes = "1"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10.4"
 clap = { version = "4", features = ["derive", "env"] }
+data-encoding = "2"
+ed25519-dalek = "2.1.1"
 futures-util = "0.3"
 globset = "0.4"
+hkdf = "0.12"
 hmac = "0.12"
 jsonschema = { version = "0.28", default-features = false }
 rand = "0.8"
@@ -49,16 +57,21 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
+snow = "0.9.6"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid", "migrate", "json"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.29"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 ts-rs = { version = "10", features = ["chrono-impl", "serde-json-impl", "uuid-impl"] }
+url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+zeroize = "1"
 
 # Internal workspace crates
 opensui-protocol = { path = "crates/opensui-protocol" }
@@ -77,4 +90,7 @@ opensui-github = { path = "crates/opensui-github" }
 opensui-verify = { path = "crates/opensui-verify" }
 opensui-mcp = { path = "crates/opensui-mcp" }
 opensui-engine = { path = "crates/opensui-engine" }
+opensui-connect = { path = "crates/opensui-connect" }
+opensui-notify = { path = "crates/opensui-notify" }
 opensui-server = { path = "crates/opensui-server" }
+opensui-relay = { path = "crates/opensui-relay" }
