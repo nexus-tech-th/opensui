@@ -5,7 +5,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use opensui_engine::applications::{CreateApplicationInput, UpdateApplicationInput};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::{api_err, ApiResult, AppState};
 
@@ -73,7 +73,10 @@ async fn uninstall(
         .delete_application(&id)
         .await
         .map_err(|e| api_err(&state, e))?;
-    Ok(Json(json!({"deleted": deleted, "application_id": id})))
+    if !deleted {
+        return Err((StatusCode::NOT_FOUND, "Application not found".into()));
+    }
+    Ok(Json(json!({"deleted": true, "application_id": id})))
 }
 
 async fn probe(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
@@ -91,12 +94,8 @@ async fn probe(State(state): State<AppState>, Path(id): Path<String>) -> ApiResu
 #[serde(deny_unknown_fields)]
 struct ToolCall {
     tool_name: String,
-    #[serde(default = "empty_object")]
-    arguments: Value,
-}
-
-fn empty_object() -> Value {
-    json!({})
+    #[serde(default)]
+    arguments: Map<String, Value>,
 }
 
 async fn call(
@@ -107,7 +106,7 @@ async fn call(
     let call = input(body)?;
     let outcome = state
         .engine
-        .call_application_tool(&id, &call.tool_name, call.arguments)
+        .call_application_tool(&id, &call.tool_name, Value::Object(call.arguments))
         .await
         .map_err(|e| api_err(&state, e))?;
     Ok(Json(

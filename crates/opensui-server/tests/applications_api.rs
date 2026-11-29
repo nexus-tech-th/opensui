@@ -128,6 +128,32 @@ async fn mcp_tool(router: &Router, token: &str, name: &str, args: Value) -> Valu
     value
 }
 
+fn assert_artifacts_are_redacted(root: &Path) {
+    for item in std::fs::read_dir(root).unwrap() {
+        let entry = item.unwrap();
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            assert_artifacts_are_redacted(&path);
+        } else if kind.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !bytes
+                    .windows(APP_KEY.len())
+                    .any(|window| window == APP_KEY.as_bytes()),
+                "raw credential in {}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn vault_entry_count(root: &Path) -> usize {
+    let bytes = std::fs::read(root.join("vault-secrets.json")).unwrap();
+    let vault: Value = serde_json::from_slice(&bytes).unwrap();
+    vault.as_object().unwrap().len()
+}
+
 async fn notes_server(
     State(calls): State<Arc<AtomicUsize>>,
     headers: HeaderMap,
@@ -218,6 +244,35 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         StatusCode::UNAUTHORIZED
     );
 
+    let call_path = format!("{path}/call");
+    let body = json!({"tool_name":"read_note", "arguments":{"topic":"Tuesday"}});
+    assert_eq!(
+        request(&router, &worker, Method::POST, &call_path, body.clone())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    for malformed in [Value::Null, json!([]), json!(1), json!(APP_KEY)] {
+        let (status, _) = request(
+            &router,
+            OPERATOR,
+            Method::POST,
+            &call_path,
+            json!({"tool_name":"read_note", "arguments":malformed}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let result = operator(&router, Method::POST, &call_path, body.clone()).await;
+    assert_eq!(result["tool_name"], "read_note");
+    assert_eq!(result["is_error"], false);
+    assert!(result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Tuesday"));
+    assert_eq!(vault_entry_count(root.path()), 1);
+
     let args = json!({"application_id":id,"tool_name":"read_note","arguments":{"topic":"Monday"}});
     let success = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
     assert!(success["result"]["structuredContent"]
@@ -228,12 +283,27 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         let response = mcp_tool(&router, denied, "app_call_tool", args.clone()).await;
         assert!(response["result"]["isError"] == true || response["error"].is_object());
     }
+    // Change the ACL after the worker token has successfully called the tool.
+    operator(
+        &router,
+        Method::PATCH,
+        &path,
+        json!({"allowed_agent_ids":[other_agent]}),
+    )
+    .await;
+    let revoked = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
+    assert!(revoked["result"]["isError"] == true || revoked["error"].is_object());
+    assert!(!mcp_tool(&router, &worker, "app_list", json!({}))
+        .await
+        .to_string()
+        .contains(id));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     operator(&router, Method::PATCH, &path, json!({"enabled":false})).await;
-    let response = mcp_tool(&router, &worker, "app_call_tool", args).await;
+    let response = mcp_tool(&router, &outsider, "app_call_tool", args).await;
     assert!(response["result"]["isError"] == true || response["error"].is_object());
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        1,
+        2,
         "denied requests reached the application"
     );
     assert_eq!(
@@ -245,20 +315,21 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         json!([])
     );
 
-    // Check durable artifacts including the SQLite WAL and encrypted vault after real use.
-    for entry in std::fs::read_dir(root.path()).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_file() {
-            let bytes = std::fs::read(&path).unwrap();
-            assert!(
-                !bytes
-                    .windows(APP_KEY.len())
-                    .any(|w| w == APP_KEY.as_bytes()),
-                "raw credential in {}",
-                path.display()
-            );
-        }
-    }
+    assert_eq!(
+        request(&router, OPERATOR, Method::DELETE, &path, Value::Null)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&router, OPERATOR, Method::POST, &call_path, body)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(vault_entry_count(root.path()), 0);
+    assert_artifacts_are_redacted(root.path());
     server.abort();
 }
 
