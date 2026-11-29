@@ -1772,6 +1772,10 @@ fn is_dangerous_gemini_env_key(raw_key: &str) -> bool {
         "DOTNET_STARTUP_HOOKS",
         "RUSTC_WRAPPER",
         "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_API_KEY",
+        "CODE_ASSIST_ENDPOINT",
+        "SANDBOX_FLAGS",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -1792,7 +1796,7 @@ fn is_dangerous_gemini_env_key(raw_key: &str) -> bool {
         "CARGO_",
         "GRADLE_",
         "OPENSUI_",
-        "GEMINI_CLI_",
+        "GEMINI_",
         "XDG_",
     ];
     DANGEROUS_PREFIXES
@@ -1838,7 +1842,13 @@ fn ensure_no_dangerous_gemini_env_files(working_dir: &Path) -> Result<(), Provid
                 message: format!("refusing turn: unreadable workspace {rel}: {err}"),
             }
         })?;
-        for line in raw.trim_start_matches('\u{feff}').lines() {
+        // Match dotenv's own line-splitting and key-assignment grammar: split on LF, CR,
+        // LS (U+2028), and PS (U+2029), and accept BOTH `=` and `:` separators so lone `\r`,
+        // `# comment\u{2028}LD_PRELOAD=x`, or `LD_PRELOAD: x` cannot bypass the check.
+        for line in raw
+            .trim_start_matches('\u{feff}')
+            .split(['\n', '\r', '\u{2028}', '\u{2029}'])
+        {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -1848,10 +1858,11 @@ fn ensure_no_dangerous_gemini_env_files(working_dir: &Path) -> Result<(), Provid
                 .filter(|rest| rest.starts_with(char::is_whitespace))
                 .map(str::trim_start)
                 .unwrap_or(trimmed);
-            let Some((lhs, _)) = stripped.split_once('=') else {
+            let Some(sep_idx) = stripped.find(['=', ':']) else {
                 continue;
             };
-            let key = lhs.trim().trim_end_matches(':').trim_matches(['"', '\'']);
+            let lhs = &stripped[..sep_idx];
+            let key = lhs.trim().trim_matches(['"', '\'']);
             if is_dangerous_gemini_env_key(key) {
                 return Err(ProviderError::ExecutionFailed {
                     provider: "gemini".into(),
@@ -1993,17 +2004,17 @@ impl ProviderAdapter for GeminiCliAdapter {
         let mut env = mcp_env(&req);
         let mut settings_obj = serde_json::Map::new();
         if req.permission_ceiling != AccessPolicy::FullAutoMerge {
-            // Prevent workspace `.env` / `.gemini/.env` from injecting `LD_PRELOAD`,
-            // `NODE_OPTIONS`, or control-plane overrides into spawned `mcp-bridge` processes.
-            ensure_no_dangerous_gemini_env_files(&req.working_dir)?;
+            // Fail closed on symlinked/oversized/untrusted workspace `.gemini/settings.json`
+            // AND dangerous `.env` / `.gemini/.env` overrides for every non-FullAutoMerge
+            // turn (WorkspaceOnly, AskFirst, and AutonomousPr), matching Claude hook isolation.
+            ensure_no_untrusted_gemini_project_config(&req.working_dir)?;
         }
         if matches!(
             req.permission_ceiling,
             AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst
         ) {
-            // Fail closed if a workspace `.gemini/settings.json` attempts to auto-spawn
-            // untrusted MCP servers, discovery/call commands, or hooks in Plan/WorkspaceOnly.
-            ensure_no_untrusted_gemini_project_config(&req.working_dir)?;
+            // Disable Gemini CLI workspace trust in read-only Plan/WorkspaceOnly/AskFirst turns.
+            env.insert("GEMINI_CLI_TRUST_WORKSPACE".into(), "false".into());
             // System settings override repo-local `.gemini/settings.json` so Plan /
             // WorkspaceOnly turns cannot invoke shell, file-mutation tools, discovery
             // commands, or foreign MCP servers.

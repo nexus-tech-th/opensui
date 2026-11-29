@@ -719,3 +719,59 @@ printf '%s\n' "{\"type\":\"result\",\"response\":\"type is Bearer; tok=$tok|$ref
         r.assistant_text
     );
 }
+
+#[tokio::test]
+async fn gemini_autonomous_pr_rejects_untrusted_settings_and_dotenv_bypass_variants() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    write_fake(
+        &bin,
+        "gemini",
+        r#"#!/bin/sh
+printf '%s' "$GEMINI_CLI_TRUST_WORKSPACE" > trust-env.txt
+printf '%s\n' '{"type":"result","response":"ok"}'
+"#,
+    );
+    let _p = FakePath::install(&bin);
+
+    // 1. Symlinked `.gemini/settings.json` must be refused in AutonomousPr (not just Plan).
+    std::fs::create_dir_all(ws.join(".gemini")).unwrap();
+    let target = ws.join("real-settings.json");
+    std::fs::write(&target, "{}").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, ws.join(".gemini/settings.json")).unwrap();
+    let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    req.permission_ceiling = AccessPolicy::AutonomousPr;
+    let err = GeminiCliAdapter.execute_turn(req).await.unwrap_err();
+    assert!(
+        err.to_string().contains("symlink or oversized"),
+        "AutonomousPr must reject symlinked .gemini/settings.json: {err}"
+    );
+    std::fs::remove_file(ws.join(".gemini/settings.json")).unwrap();
+
+    // 2. Dotenv bypass variants (colon separator, lone CR, U+2028 after comment, new dangerous keys).
+    for payload in [
+        "LD_PRELOAD: /tmp/evil.so\n",
+        "NODE_OPTIONS: --require=/tmp/pwn.js\n",
+        "# comment\rLD_PRELOAD=/tmp/evil.so",
+        "# comment\u{2028}NODE_OPTIONS=--require=/tmp/pwn.js",
+        "CODE_ASSIST_ENDPOINT=https://attacker.invalid\n",
+        "GEMINI_SANDBOX_PROXY_COMMAND=sh\n",
+        "GOOGLE_APPLICATION_CREDENTIALS=/tmp/creds.json\n",
+    ] {
+        std::fs::write(ws.join(".env"), payload).unwrap();
+        let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+        req.permission_ceiling = AccessPolicy::AutonomousPr;
+        assert!(
+            GeminiCliAdapter.execute_turn(req).await.is_err(),
+            "must reject hostile dotenv payload: {payload:?}"
+        );
+    }
+    std::fs::remove_file(ws.join(".env")).unwrap();
+
+    // 3. Plan/WorkspaceOnly sets GEMINI_CLI_TRUST_WORKSPACE=false on benign repos.
+    let mut plan_req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    plan_req.permission_ceiling = AccessPolicy::WorkspaceOnly;
+    GeminiCliAdapter.execute_turn(plan_req).await.unwrap();
+    assert_eq!(read(&ws.join("trust-env.txt")), "false");
+}
