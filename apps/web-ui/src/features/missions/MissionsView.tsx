@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { CheckCircle2, CircleAlert, CirclePlay, PauseCircle, Plus, RotateCw } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { PanelError } from '../../components/ui/PanelError';
@@ -15,6 +15,10 @@ import {
 } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import { MISSION_KINDS, type MissionKind, type MissionSummaryDto, type PlaybookSummaryDto } from '../../types/protocol';
+import { HumanTakeoverBanner } from './HumanTakeoverBanner';
+import { LiveMissionInspector } from './MissionDagPanel';
+import { MissionProgressBar } from './MissionProgressBar';
+import { PlaybookRunner } from './PlaybookRunner';
 
 interface LayerNode {
   id: string;
@@ -92,23 +96,6 @@ function missionTone(status: MissionSummaryDto['status']): Tone {
   return 'accent';
 }
 
-const BAR_FILL: Record<Tone, string> = {
-  good: 'var(--good-dot)',
-  bad: 'var(--bad-dot)',
-  warn: 'var(--warn-dot)',
-  iris: 'var(--iris-dot)',
-  accent: 'var(--accent-bright)',
-  idle: 'var(--ink-3)',
-  sleep: 'var(--ink-3)',
-};
-
-function ProgressBar({ value, tone }: { value: number; tone: Tone }) {
-  return (
-    <div className="h-1.5 overflow-hidden rounded-full bg-sunken ring-1 ring-line ring-inset">
-      <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(100, Math.max(0, value))}%`, background: BAR_FILL[tone] }} />
-    </div>
-  );
-}
 
 /** Missions and playbooks are two sides of long-running work, so they share one header. */
 function WorkTabs({ children }: { children?: ReactNode }) {
@@ -139,14 +126,15 @@ function WorkTabs({ children }: { children?: ReactNode }) {
 }
 
 function MissionCard({ mission }: { mission: MissionSummaryDto }) {
-  const { state, pauseMission, resumeMission } = useWorkspace();
+  const { state, pauseMission, resumeMission, selectMission } = useWorkspace();
   const busy = Boolean(state.busy[`mission:${mission.id}`]);
   const tone = missionTone(mission.status);
   const paused = mission.status === 'PAUSED';
   const terminal = isTerminalMissionStatus(mission.status);
+  const selected = state.selectedMissionId === mission.id;
 
   return (
-    <article className="card p-3.5" aria-label={mission.title}>
+    <article className={cx('card p-3.5', selected && 'ring-2 ring-accent-line')} aria-label={mission.title} data-selected={selected || undefined}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -158,20 +146,32 @@ function MissionCard({ mission }: { mission: MissionSummaryDto }) {
           </div>
           <h3 className="mt-2 text-sm font-semibold text-ink">{mission.title}</h3>
         </div>
-        {!terminal && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void (paused ? resumeMission(mission.id) : pauseMission(mission.id))}
-            className={cx(paused ? 'cute-button' : 'outline-button', 'shrink-0 max-md:min-h-10')}
-          >
-            {paused ? <CirclePlay className="size-4" /> : <PauseCircle className="size-4" />}
-            {paused ? 'Resume' : 'Pause'}
-          </button>
-        )}
+        <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+          {state.connectionMode === 'live' && (
+            <button
+              type="button"
+              onClick={() => selectMission(selected ? null : mission.id)}
+              aria-expanded={selected}
+              className="ghost-button h-9 px-2.5"
+            >
+              {selected ? 'Hide DAG' : 'Inspect DAG'}
+            </button>
+          )}
+          {!terminal && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void (paused ? resumeMission(mission.id) : pauseMission(mission.id))}
+              className={cx(paused ? 'cute-button' : 'outline-button', 'max-md:min-h-10')}
+            >
+              {paused ? <CirclePlay className="size-4" /> : <PauseCircle className="size-4" />}
+              {paused ? 'Resume' : 'Pause'}
+            </button>
+          )}
+        </div>
       </div>
       <div className="mt-3">
-        <ProgressBar value={mission.progress_pct} tone={tone} />
+        <MissionProgressBar value={mission.progress_pct} tone={tone} />
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-3 tabular-nums">
         <span><b className="font-mono font-medium text-ink">{mission.progress_pct}%</b> progress</span>
@@ -249,7 +249,7 @@ function NewMissionCard({ titleRef }: { titleRef: RefObject<HTMLInputElement | n
   );
 }
 
-/** Sample data for the offline demo. A live daemon has no parity-matrix endpoint, so it shows none. */
+/** Sample data for the offline demo only; live mode renders the real daemon DAG in the inspector. */
 function DemoParityBlueprint() {
   return (
     <section className="card overflow-hidden">
@@ -273,7 +273,7 @@ function DemoParityBlueprint() {
             </div>
             <div className="flex items-center gap-2">
               <div className="flex-1">
-                <ProgressBar value={node.progress} tone={node.status === 'complete' ? 'good' : node.status === 'waiting' ? 'idle' : 'accent'} />
+                <MissionProgressBar value={node.progress} tone={node.status === 'complete' ? 'good' : node.status === 'waiting' ? 'idle' : 'accent'} />
               </div>
               <span className="w-9 text-right font-mono text-[11.5px] text-ink-2 tabular-nums">{node.progress}%</span>
             </div>
@@ -292,14 +292,35 @@ function DemoParityBlueprint() {
   );
 }
 
+function isMissionActiveForInspector(mission: MissionSummaryDto): boolean {
+  return ['ACTIVE', 'EXECUTING', 'WAITING_FOR_WORKERS', 'VERIFYING', 'REVIEWING', 'LEARNING', 'WATCHING', 'REPLANNING', 'COMPLETING'].includes(mission.status);
+}
+
 export function MissionsView() {
-  const { state } = useWorkspace();
+  const { state, selectMission, loadTakeovers } = useWorkspace();
   const titleRef = useRef<HTMLInputElement>(null);
+  const autoSelectedRef = useRef(false);
   const missions = state.missions;
   const aggregateProgress = missions.length ? Math.round(missions.reduce((sum, mission) => sum + mission.progress_pct, 0) / missions.length) : null;
   const activeItems = missions.reduce((sum, mission) => sum + mission.active_items, 0);
   const completedItems = missions.reduce((sum, mission) => sum + mission.completed_items, 0);
   const blockedItems = missions.reduce((sum, mission) => sum + mission.blocked_items, 0);
+  const selectedMission = state.selectedMissionId ? missions.find((mission) => mission.id === state.selectedMissionId) ?? null : null;
+
+  useEffect(() => {
+    if (state.connectionMode === 'live') void loadTakeovers();
+  }, [loadTakeovers, state.connectionMode]);
+
+  useEffect(() => {
+    if (state.connectionMode !== 'live' || autoSelectedRef.current || missions.length === 0) return;
+    if (state.selectedMissionId && missions.some((mission) => mission.id === state.selectedMissionId)) {
+      autoSelectedRef.current = true;
+      return;
+    }
+    const firstActive = missions.find(isMissionActiveForInspector) ?? missions.find((mission) => !isTerminalMissionStatus(mission.status));
+    if (firstActive) selectMission(firstActive.id);
+    autoSelectedRef.current = true;
+  }, [missions, selectMission, state.connectionMode, state.selectedMissionId]);
 
   return (
     <Page>
@@ -315,6 +336,7 @@ export function MissionsView() {
       </PageHeader>
 
       <PanelError panel="missions" />
+      <HumanTakeoverBanner />
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
         <section className="flex min-w-0 flex-col gap-3">
           {missions.length > 0 && (
@@ -342,6 +364,7 @@ export function MissionsView() {
         <NewMissionCard titleRef={titleRef} />
       </div>
 
+      {state.connectionMode === 'live' && selectedMission && <LiveMissionInspector mission={selectedMission} />}
       {state.connectionMode === 'demo' && <DemoParityBlueprint />}
     </Page>
   );
@@ -360,6 +383,7 @@ function PlaybookCard({ playbook }: { playbook: PlaybookSummaryDto }) {
       <h3 className="mt-2 text-sm font-semibold text-ink">{playbook.title}</h3>
       <p className="mt-1 text-[13px] leading-relaxed text-ink-2">{playbook.description}</p>
       <div className="mt-2 font-mono text-[11px] text-ink-3 tabular-nums">{playbook.node_count} typed nodes</div>
+      <PlaybookRunner playbook={playbook} />
     </article>
   );
 }
