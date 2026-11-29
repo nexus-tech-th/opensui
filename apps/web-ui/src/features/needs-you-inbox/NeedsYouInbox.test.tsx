@@ -1,0 +1,314 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { PrGuide } from '../../components/review/PrGuide';
+import type { ForgePrGuideDto, SecretRequestDto } from '../../types/protocol';
+import { attention, installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { NeedsYouInbox } from './NeedsYouInbox';
+
+let daemon: FakeDaemon;
+
+const NOW = '2026-11-28T10:00:00.000Z';
+
+function secretRequest(overrides: Partial<SecretRequestDto> = {}): SecretRequestDto {
+  return {
+    id: 'secret_req_1',
+    thread_id: 'live_thread',
+    agent_id: 'live_agent',
+    label: 'Deploy token',
+    reason: 'Needed only for the production deploy step.',
+    status: 'PENDING',
+    secret_ref: null,
+    attention_item_id: null,
+    created_at: NOW,
+    resolved_at: null,
+    expires_at: null,
+    ...overrides,
+  };
+}
+
+async function renderInbox() {
+  const harness = renderWithWorkspace(<NeedsYouInbox />);
+  await harness.ready('live');
+  return harness;
+}
+
+beforeEach(() => {
+  daemon = installFakeDaemon();
+});
+
+describe('interactive private secret request cards', () => {
+  it('renders a pending request with trust copy, expiry context, and one-thumb actions', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    const request = secretRequest({ expires_at: '2099-01-01T00:30:00.000Z' });
+    daemon.on('GET /api/secrets/requests', () => json([request]));
+
+    await renderInbox();
+
+    expect(await screen.findByText('Deploy token')).toBeTruthy();
+    expect(screen.getByText(/Delivered straight to the encrypted daemon vault/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Deliver to Vault' }).classList.contains('min-h-11')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Decline / Cancel' }).classList.contains('min-h-11')).toBe(true);
+    const input = screen.getByLabelText(/Secret value for Deploy token/);
+    expect(input.getAttribute('type')).toBe('password');
+    fireEvent.click(screen.getByRole('button', { name: 'Show secret' }));
+    expect(input.getAttribute('type')).toBe('text');
+    fireEvent.click(screen.getByRole('button', { name: 'Hide secret' }));
+    expect(input.getAttribute('type')).toBe('password');
+  });
+
+  it('fulfills through the secret-request endpoint, clears immediately, and only shows the opaque receipt', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    const pending = secretRequest();
+    let requests = [pending];
+    daemon.on('GET /api/secrets/requests', () => json(requests));
+    daemon.on('POST /api/secrets/requests/secret_req_1/fulfill', () => {
+      requests = [secretRequest({ status: 'FULFILLED', secret_ref: JSON.stringify({ id: 'sec_vault_receipt' }), resolved_at: NOW })];
+      return json(requests[0]);
+    });
+
+    await renderInbox();
+    const input = await screen.findByLabelText(/Secret value for Deploy token/);
+    fireEvent.change(input, { target: { value: 'correct horse battery staple' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Deliver to Vault' }));
+
+    expect((input as HTMLInputElement).value).toBe('');
+    await screen.findByText(/sec_vault_receipt/);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/secrets/requests/secret_req_1/fulfill')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/secrets/requests/secret_req_1/fulfill')[0].body).toEqual({ value: 'correct horse battery staple' });
+    expect(document.body.textContent).not.toContain('correct horse battery staple');
+    expect(screen.getByText(/Plaintext is not shown or stored here/)).toBeTruthy();
+  });
+
+  it('warns for fewer than 6 non-whitespace bytes before sending anything', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    daemon.on('GET /api/secrets/requests', () => json([secretRequest()]));
+
+    await renderInbox();
+    const input = await screen.findByLabelText(/Secret value for Deploy token/);
+    fireEvent.change(input, { target: { value: '  abc  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Deliver to Vault' }));
+
+    expect((input as HTMLInputElement).value).toBe('');
+    expect(await screen.findByText(/at least 6 non-whitespace bytes/)).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/secrets/requests/secret_req_1/fulfill')).toHaveLength(0);
+  });
+
+  it('scrubs the submitted plaintext out of daemon errors and toasts', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    const secret = 'correct horse battery staple';
+    daemon.on('GET /api/secrets/requests', () => json([secretRequest()]));
+    daemon.on('POST /api/secrets/requests/secret_req_1/fulfill', () => json({ error: `daemon rejected ${secret}` }, 400));
+
+    await renderInbox();
+    const input = await screen.findByLabelText(/Secret value for Deploy token/);
+    fireEvent.change(input, { target: { value: secret } });
+    fireEvent.click(screen.getByRole('button', { name: 'Deliver to Vault' }));
+
+    expect((await screen.findAllByText(/\[redacted\]/)).length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toContain(secret);
+  });
+
+  it('cancels through the cancel endpoint without exposing a value', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    let requests = [secretRequest()];
+    daemon.on('GET /api/secrets/requests', () => json(requests));
+    daemon.on('POST /api/secrets/requests/secret_req_1/cancel', () => {
+      requests = [];
+      return json(secretRequest({ status: 'CANCELLED', resolved_at: NOW }));
+    });
+
+    await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: 'Decline / Cancel' }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/secrets/requests/secret_req_1/cancel')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/secrets/requests/secret_req_1/cancel')[0].body).toEqual({});
+    await waitFor(() => expect(screen.queryByText('Deploy token')).toBeNull());
+  });
+
+  it('deduplicates the linked legacy attention card behind one canonical private input', async () => {
+    daemon.data.forgePrs = [];
+    daemon.data.attention = [attention({ id: 'att_secret', kind: 'SECRET_REQUEST', title: 'Legacy duplicate deploy secret' })];
+    daemon.on('GET /api/secrets/requests', () => json([secretRequest({ attention_item_id: 'att_secret' })]));
+
+    await renderInbox();
+
+    expect(await screen.findByText('Deploy token')).toBeTruthy();
+    expect(screen.queryByText('Legacy duplicate deploy secret')).toBeNull();
+    expect(screen.getAllByLabelText(/Secret value for/)).toHaveLength(1);
+  });
+});
+
+describe('honest 60-second PR guide', () => {
+  const readyGuide = {
+    pr_id: 'pr_live_7',
+    summary: 'A focused parser change.',
+    risk_level: 'high',
+    estimated_review_seconds: 60,
+    walkthrough_steps: [
+      { order: 1, title: 'Inspect parser fallback', file_path: 'src/parser.ts', explanation: 'The fallback now preserves ordering.', risk_note: null },
+    ],
+    status: 'ready',
+    coverage_complete: true,
+    evidence_state: 'diff_grounded',
+    head_sha: 'abcdef1234567890',
+    diff_hunks: [
+      {
+        path: 'src/parser.ts',
+        header: '@@ -10,3 +10,4 @@',
+        lines: [' const items = readItems();', '-return items;', '+return stableSort(items);', '+'],
+      },
+    ],
+  } as ForgePrGuideDto & Record<string, unknown>;
+
+  it('renders ready evidence and syntax-tinted diff lines in a horizontally contained viewer', () => {
+    const { container } = render(<PrGuide guide={readyGuide} />);
+
+    expect(screen.getByText('ready · real git diff + citations')).toBeTruthy();
+    expect(screen.getByText('@@ -10,3 +10,4 @@')).toBeTruthy();
+    expect(container.querySelector('[data-diff-line="add"]')?.textContent).toContain('+return stableSort(items);');
+    expect(container.querySelector('[data-diff-line="remove"]')?.textContent).toContain('-return items;');
+    expect(screen.getByTestId('diff-hunk-scroll').classList.contains('overflow-x-auto')).toBe(true);
+  });
+
+  it('renders rich verification proof, citations, and file rationale when present', () => {
+    const richGuide = {
+      ...readyGuide,
+      decision_summary: { one_liner: 'Rich guide summary', merge_recommendation: 'review_carefully', confidence: 'medium', estimated_review_seconds: 55 },
+      verification_proof: {
+        commands: [{ cmd: 'cargo test -p parser', status: 'passed', evidence: '18 passed' }],
+        ci_summary: { required_passing: 2, required_pending: 0, required_failed: 0 },
+        coverage_notes: 'Branch coverage unchanged.',
+        visual_evidence: [],
+      },
+      stops: [{
+        id: 'stop-1',
+        title: 'Check parser ordering',
+        summary: 'Ordering is now stable.',
+        attention: { kind: 'focus', note: 'high risk ordering invariant' },
+        excerpts: [{ path: 'src/parser.ts', side: 'new', start: 10, end: 13, caption: 'ordering fallback' }],
+        files: [{ path: 'src/parser.ts', note: 'high risk parser core; status modified; +2/-1' }],
+        notes: [{ path: 'src/parser.ts', line: 12, title: 'Ordering evidence', body: '`stableSort` preserves duplicate keys.' }],
+        questions: [],
+      }],
+    };
+    render(<PrGuide guide={richGuide} />);
+
+    expect(screen.getByText('Rich guide summary')).toBeTruthy();
+    expect(screen.getByText('cargo test -p parser')).toBeTruthy();
+    expect(screen.getByText('18 passed')).toBeTruthy();
+    expect(screen.getByText('Branch coverage unchanged.')).toBeTruthy();
+    expect(screen.getByText('ordering fallback')).toBeTruthy();
+    expect(screen.getByText('Ordering evidence', { exact: false })).toBeTruthy();
+  });
+
+  it('accepts forward-compatible object-keyed hunk line arrays', () => {
+    const keyedGuide = {
+      ...readyGuide,
+      walkthrough_steps: [],
+      diff_hunks: {
+        'src/keyed.ts': ['@@ -1,2 +1,2 @@', ' const enabled = true;', '-return legacy();', '+return modern();'],
+      },
+    };
+    const { container } = render(<PrGuide guide={keyedGuide} />);
+
+    expect(screen.getByText('src/keyed.ts')).toBeTruthy();
+    expect(screen.getByText('@@ -1,2 +1,2 @@')).toBeTruthy();
+    expect(container.querySelector('[data-diff-line="add"]')?.textContent).toContain('+return modern();');
+    expect(container.querySelector('[data-diff-line="remove"]')?.textContent).toContain('-return legacy();');
+  });
+
+  it('never upgrades a degraded guide into fake readiness', () => {
+    const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', diff_hunks: [] };
+    render(<PrGuide guide={degradedGuide} />);
+
+    expect(screen.getByText('degraded — real diff unavailable; inspect source before approving')).toBeTruthy();
+    expect(screen.queryByText('ready · real git diff + citations')).toBeNull();
+  });
+
+  it('uses a full regenerated guide embedded in the regenerate response without another fetch', async () => {
+    const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', summary: 'Old degraded summary' };
+    const regeneratedGuide = { ...readyGuide, summary: 'Embedded regenerated summary' };
+    daemon.on('POST /api/forge/prs/pr_live_7/guide/regenerate', () => json({
+      guide_id: 'guide_after',
+      risk_level: 'high',
+      coverage_complete: true,
+      has_diff_evidence: true,
+      regenerated_at: NOW,
+      guide: regeneratedGuide,
+    }));
+
+    render(<PrGuide guide={degradedGuide} />);
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate Guide/ }));
+
+    expect(await screen.findByText('Embedded regenerated summary')).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(0);
+  });
+
+  it('regenerates through the forge endpoint and reloads the displayed guide', async () => {
+    const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', summary: 'Old degraded summary' };
+    const regeneratedGuide = { ...readyGuide, summary: 'Regenerated guide summary' };
+    daemon.on('POST /api/forge/prs/pr_live_7/guide/regenerate', () => json({
+      guide_id: 'guide_after',
+      risk_level: 'high',
+      coverage_complete: true,
+      has_diff_evidence: true,
+      regenerated_at: NOW,
+    }));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(regeneratedGuide));
+
+    render(<PrGuide guide={degradedGuide} />);
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate Guide/ }));
+
+    expect(await screen.findByText('Regenerated guide summary')).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/guide/regenerate')).toHaveLength(1);
+    expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(1);
+    expect(screen.getByText(/regenerated with real diff evidence/i)).toBeTruthy();
+  });
+});
+
+describe('one-thumb inbox filtering', () => {
+  it('filters secrets, PR approvals, tracked PRs, and other approvals accurately', async () => {
+    daemon.data.attention = [
+      attention({ id: 'att_secret', kind: 'SECRET_REQUEST', title: 'Vault secret needed' }),
+      attention({ id: 'att_diff', kind: 'DIFF_APPROVAL', title: 'Review the parser diff' }),
+      attention({ id: 'att_command', kind: 'COMMAND_APPROVAL', title: 'Run migration command?' }),
+    ];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+
+    await renderInbox();
+    expect(await screen.findByText('Vault secret needed')).toBeTruthy();
+    expect(screen.getByText('Review the parser diff')).toBeTruthy();
+    expect(screen.getByText('Run migration command?')).toBeTruthy();
+    expect(screen.getByText('Harden retry middleware')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Secrets/ }));
+    expect(screen.getByText('Vault secret needed')).toBeTruthy();
+    expect(screen.queryByText('Review the parser diff')).toBeNull();
+    expect(screen.queryByText('Run migration command?')).toBeNull();
+    expect(screen.queryByText('Harden retry middleware')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /PRs/ }));
+    expect(screen.getByText('Review the parser diff')).toBeTruthy();
+    expect(screen.getByText('Harden retry middleware')).toBeTruthy();
+    expect(screen.queryByText('Vault secret needed')).toBeNull();
+    expect(screen.queryByText('Run migration command?')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /Approvals/ }));
+    expect(screen.getByText('Run migration command?')).toBeTruthy();
+    expect(screen.queryByText('Vault secret needed')).toBeNull();
+    expect(screen.queryByText('Review the parser diff')).toBeNull();
+    expect(screen.queryByText('Harden retry middleware')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /All/ }));
+    expect(screen.getByText('Vault secret needed')).toBeTruthy();
+    expect(screen.getByText('Review the parser diff')).toBeTruthy();
+    expect(screen.getByText('Run migration command?')).toBeTruthy();
+    expect(screen.getByText('Harden retry middleware')).toBeTruthy();
+  });
+});
