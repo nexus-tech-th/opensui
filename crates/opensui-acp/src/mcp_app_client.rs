@@ -1187,10 +1187,8 @@ mod tests {
             pid_path.display()
         );
         std::fs::write(&script_path, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let app = timeout_app(&script_path.to_string_lossy());
+        let mut app = timeout_app("/bin/sh");
+        app.args = vec![script_path.to_string_lossy().into_owned()];
         let started = Instant::now();
         let err =
             probe_mcp_application_with_timeout(&app, &BTreeMap::new(), Duration::from_millis(200))

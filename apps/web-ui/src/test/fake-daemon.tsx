@@ -5,7 +5,7 @@
 import { render, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
-import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, defaultDroplet } from '../lib/demo-data';
+import { demoApplicationHeaderPrefixes, createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, defaultDroplet } from '../lib/demo-data';
 import { useWorkspace, WorkspaceProvider, type ConnectionMode } from '../state/workspace';
 import type {
   Agent,
@@ -457,8 +457,8 @@ export function createFakeDaemon() {
         const body = (call.body ?? {}) as CreateApplicationRequest;
         const entry = data.applicationCatalog.find((item) => item.slug === body.slug);
         const credentials = body.credentials ?? {};
-        const credentialKeys = entry?.credential_fields.map((field) => field.key) ?? Object.keys(credentials);
-        const hasCredentials = Object.values(credentials).some((value) => Boolean(value)) || body.auth_kind === 'none' || body.auth_kind === 'local' || entry?.auth_kind === 'none' || entry?.auth_kind === 'local';
+        const credentialKeys = entry?.credential_fields.map((field) => field.key) ?? [...new Set([...Object.keys(body.header_prefixes ?? {}), ...Object.keys(credentials)])];
+        const hasCredentials = Object.values(credentials).some(Boolean);
         const authKind = body.auth_kind ?? entry?.auth_kind ?? 'none';
         const stamp = now();
         const application: InstalledApplication = {
@@ -473,7 +473,7 @@ export function createFakeDaemon() {
           args: body.args ?? entry?.default_args ?? [],
           auth_kind: authKind,
           credential_keys: credentialKeys,
-          header_prefixes: body.header_prefixes ?? Object.fromEntries((entry?.credential_fields ?? []).filter((field) => field.header_prefix).map((field) => [field.key, field.header_prefix as string])),
+          header_prefixes: body.header_prefixes ?? demoApplicationHeaderPrefixes(entry?.credential_fields ?? []),
           has_credentials: hasCredentials,
           enabled: body.enabled !== false,
           status: body.enabled === false ? 'disabled' : (authKind === 'api_key' || authKind === 'oauth_link') && !hasCredentials ? 'needs_credentials' : 'not_tested',

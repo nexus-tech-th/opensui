@@ -10,7 +10,6 @@ import type {
   ApplicationAuthKind,
   ApplicationCatalogEntry,
   ApplicationCredentialField,
-  ApplicationCredentialTarget,
   ApplicationTransport,
   ApplicationToolSummary,
   CreateApplicationRequest,
@@ -31,7 +30,7 @@ interface ApplicationConfigModalProps {
   onClose: () => void;
   createApplication: (body: CreateApplicationRequest) => Promise<InstalledApplication>;
   updateApplication: (appId: string, body: UpdateApplicationRequest) => Promise<InstalledApplication>;
-  probeApplication: (appId: string) => Promise<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>;
+  probeApplication: (application: InstalledApplication) => Promise<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>;
 }
 
 function parseArgs(value: string): string[] {
@@ -42,7 +41,7 @@ function synthesizedFields(application: InstalledApplication): ApplicationCreden
   return application.credential_keys.map((key) => ({
     key,
     label: key.replaceAll('_', ' '),
-    target: application.header_prefixes[key] ? 'header' : 'env',
+    target: application.transport === 'http' ? 'header' : 'env',
     header_prefix: application.header_prefixes[key] ?? null,
     placeholder: 'Enter a new value to rotate',
     required: false,
@@ -64,7 +63,7 @@ export function ApplicationConfigModal({
   probeApplication,
 }: ApplicationConfigModalProps) {
   const { notify } = useWorkspace();
-  const editing = target.mode === 'edit' ? target.application : null;
+  const [editing, setEditing] = useState(target.mode === 'edit' ? target.application : null);
   const installEntry = target.mode === 'install' ? target.entry : null;
   const entry = installEntry ?? (editing?.slug ? catalog.find((item) => item.slug === editing.slug) ?? null : null);
   const [name, setName] = useState(editing?.name ?? installEntry?.name ?? '');
@@ -80,8 +79,7 @@ export function ApplicationConfigModal({
   const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(editing?.allowed_agent_ids ?? agents.map((agent) => agent.id));
   const [clearStoredKeys, setClearStoredKeys] = useState(false);
   const [customCredentialKey, setCustomCredentialKey] = useState(transport === 'http' ? 'Authorization' : 'API_KEY');
-  const [customCredentialTarget, setCustomCredentialTarget] = useState<ApplicationCredentialTarget>(transport === 'http' ? 'header' : 'env');
-  const [customHeaderPrefix, setCustomHeaderPrefix] = useState('Bearer');
+  const [customHeaderPrefix, setCustomHeaderPrefix] = useState('Bearer ');
   const [busy, setBusy] = useState<'save' | 'test' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [probeSummary, setProbeSummary] = useState<string | null>(null);
@@ -92,19 +90,19 @@ export function ApplicationConfigModal({
 
   const credentialFields = useMemo<ApplicationCredentialField[]>(() => {
     if (authKind !== 'api_key' && authKind !== 'oauth_link') return [];
-    if (entry) return entry.credential_fields;
-    if (editing) return synthesizedFields(editing);
+    if (entry?.credential_fields.length) return entry.credential_fields;
+    if (editing?.credential_keys.length) return synthesizedFields(editing);
     const key = customCredentialKey.trim() || (transport === 'http' ? 'Authorization' : 'API_KEY');
     return [{
       key,
       label: 'Secret value',
-      target: customCredentialTarget,
-      header_prefix: customCredentialTarget === 'header' ? customHeaderPrefix.trim() || 'Bearer' : null,
+      target: transport === 'http' ? 'header' : 'env',
+      header_prefix: transport === 'http' ? customHeaderPrefix : null,
       placeholder: 'Paste the secret once',
       required: true,
-      help: 'The key name is metadata; the value is write-only Vault material.',
+      help: 'Only the key name is visible after saving.',
     }];
-  }, [authKind, customCredentialKey, customCredentialTarget, customHeaderPrefix, editing, entry, transport]);
+  }, [authKind, customCredentialKey, customHeaderPrefix, editing, entry, transport]);
 
   const toggleAgent = (agentId: string) => {
     setSelectedAgentIds((current) => current.includes(agentId) ? current.filter((id) => id !== agentId) : [...current, agentId]);
@@ -127,7 +125,11 @@ export function ApplicationConfigModal({
       const value = input?.value ?? '';
       if (input) input.value = '';
       if (value) credentials[field.key] = value;
-      if (field.target === 'header') headerPrefixes[field.key] = field.header_prefix ?? 'Bearer';
+      if (field.target === 'header') {
+        const prefix = field.header_prefix ?? '';
+        headerPrefixes[field.key] = /^authorization$/i.test(field.key) && /^(basic|bearer)$/i.test(prefix)
+          ? `${prefix} ` : prefix;
+      }
     }
     return { credentials, headerPrefixes };
   };
@@ -149,7 +151,7 @@ export function ApplicationConfigModal({
       command: transport === 'stdio' ? command.trim() : null,
       args: transport === 'stdio' ? parseArgs(argsText) : [],
       auth_kind: authKind,
-      header_prefixes: { ...(editing?.header_prefixes ?? {}), ...headerPrefixes },
+      header_prefixes: headerPrefixes,
       enabled,
       agent_access_mode: accessMode,
       allowed_agent_ids: accessMode === 'selected_agents' ? selectedAgentIds : [],
@@ -175,8 +177,11 @@ export function ApplicationConfigModal({
       }
       let tested = false;
       if (probeAfter) {
+        setEditing(saved);
+        setClearStoredKeys(false);
         try {
-          const probe = await probeApplication(saved.id);
+          const probe = await probeApplication(saved);
+          setEditing(probe.application);
           tested = true;
           setProbeSummary(`${probe.summary} Discovered tools: ${probe.tools.map((tool) => tool.name).join(', ')}`);
         } catch (probeError) {
@@ -235,7 +240,6 @@ export function ApplicationConfigModal({
                   const next = event.target.value as ApplicationTransport;
                   setTransport(next);
                   setCustomCredentialKey(next === 'http' ? 'Authorization' : 'API_KEY');
-                  setCustomCredentialTarget(next === 'http' ? 'header' : 'env');
                 }} className="field">
                   <option value="http">HTTP MCP</option>
                   <option value="stdio">Local stdio</option>
@@ -271,7 +275,7 @@ export function ApplicationConfigModal({
               <LockKeyhole className="mt-0.5 size-4 shrink-0 text-accent" />
               <div>
                 <h3 className="text-[13px] font-semibold text-ink">Vault-backed credentials</h3>
-                <p className="hint mt-0.5">Values are wiped from the form before the request is sent. OpenSUI never echoes them back into React state, logs, local storage, or agent subprocesses.</p>
+                <p className="hint mt-0.5">The form clears secret values on save. Only the configured MCP server receives them.</p>
               </div>
             </div>
             {authKind === 'oauth_link' && (
@@ -284,23 +288,17 @@ export function ApplicationConfigModal({
                 )}
               </div>
             )}
-            {storedCredential && <div className="chip w-fit" data-tone="good"><KeyRound className="size-3" /> Stored in Vault ({authKind === 'api_key' ? 'enter to rotate' : 'browser link can be rotated on save'})</div>}
+            {storedCredential && <div className="chip w-fit" data-tone="good"><KeyRound className="size-3" /> Stored in Vault (enter a new value to rotate)</div>}
             {authKind === 'api_key' || credentialFields.length > 0 ? (
               <>
-                {!entry && !editing && (
-                  <div className="grid gap-3 sm:grid-cols-3">
+                {!entry && !editing?.credential_keys.length && (
+                  <div className="grid gap-3 sm:grid-cols-2">
                     <label className="field-label">Credential key
                       <input value={customCredentialKey} onChange={(event) => setCustomCredentialKey(event.target.value)} className="field font-mono" placeholder="Authorization or API_KEY" />
                     </label>
-                    <label className="field-label">Inject as
-                      <select value={customCredentialTarget} onChange={(event) => setCustomCredentialTarget(event.target.value as ApplicationCredentialTarget)} className="field">
-                        <option value="header">HTTP header</option>
-                        <option value="env">Stdio environment</option>
-                      </select>
-                    </label>
-                    {customCredentialTarget === 'header' && (
+                    {transport === 'http' && (
                       <label className="field-label">Header prefix
-                        <input value={customHeaderPrefix} onChange={(event) => setCustomHeaderPrefix(event.target.value)} className="field" placeholder="Bearer" />
+                        <input value={customHeaderPrefix} onChange={(event) => setCustomHeaderPrefix(event.target.value)} className="field" placeholder="Leave empty for a raw API key" />
                       </label>
                     )}
                   </div>
@@ -316,7 +314,7 @@ export function ApplicationConfigModal({
                       disabled={clearStoredKeys}
                       aria-describedby={`credential-help-${field.key}`}
                     />
-                    <span id={`credential-help-${field.key}`} className="hint">{field.target === 'header' ? `HTTP header · ${field.header_prefix ?? 'Bearer'}` : 'stdio environment'} · write-only{field.help ? ` · ${field.help}` : ''}</span>
+                    <span id={`credential-help-${field.key}`} className="hint">{field.target === 'header' ? `HTTP header · ${field.header_prefix || 'raw value'}` : 'stdio environment'} · write-only{field.help ? ` · ${field.help}` : ''}</span>
                   </label>
                 ))}
               </>

@@ -74,6 +74,7 @@ describe('Applications Hub', () => {
     const oauthDialog = within(await screen.findByRole('dialog', { name: 'Install Linear' }));
     expect(oauthDialog.getByText(/Provider setup is external/)).toBeTruthy();
     expect(oauthDialog.getByText(/does not start an OAuth sign-in automatically/)).toBeTruthy();
+    expect(oauthDialog.getByLabelText(/^Access token/)).toHaveProperty('type', 'password');
     fireEvent.click(oauthDialog.getByRole('button', { name: 'Close application editor' }));
     fireEvent.click(within(catalogCard('brave-search')).getByRole('button', { name: /Install/ }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Install Brave Search' }));
@@ -96,6 +97,9 @@ describe('Applications Hub', () => {
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications/app_6/probe')).toHaveLength(1));
     expect(await dialog.findByText(/3 tools discovered/)).toBeTruthy();
     expect(dialog.getByText(/brave_search_search/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_6')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1);
   });
 
   it('creates custom HTTP and stdio apps, including per-droplet selected access', async () => {
@@ -121,7 +125,7 @@ describe('Applications Hub', () => {
       url: 'https://mcp.example.com/mcp',
       auth_kind: 'api_key',
       credentials: { Authorization: 'custom-http-secret' },
-      header_prefixes: { Authorization: 'Bearer' },
+      header_prefixes: { Authorization: 'Bearer ' },
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Custom App/ }));
@@ -142,6 +146,41 @@ describe('Applications Hub', () => {
       agent_access_mode: 'selected_agents',
       allowed_agent_ids: ['agent_mizu'],
     });
+  });
+
+  it('sends a raw header for an API key and leaves its value out of later updates', async () => {
+    await renderApplications();
+    openDirectory();
+    fireEvent.click(within(catalogCard('exa')).getByRole('button', { name: /Install/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Install Exa' }));
+    fireEvent.change(dialog.getByLabelText(/^Exa API key/), { target: { value: 'exa-fixture' } });
+    fireEvent.click(dialog.getByRole('button', { name: /Save & Test Connection/ }));
+    await dialog.findByText(/3 tools discovered/);
+    expect(daemon.callsTo('POST', '/api/applications')[0].body).toMatchObject({
+      credentials: { 'x-api-key': 'exa-fixture' },
+      header_prefixes: { 'x-api-key': '' },
+    });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_6')).toHaveLength(1));
+    expect(daemon.callsTo('PATCH', '/api/applications/app_6')[0].body).not.toHaveProperty('credentials');
+  });
+
+  it('probes the newly saved application in demo mode and keeps it after a second save', async () => {
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<ApplicationsView />);
+    await harness.ready('demo');
+    await screen.findByText('GitHub');
+    openDirectory();
+    fireEvent.click(within(catalogCard('linear')).getByRole('button', { name: /Install/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Install Linear' }));
+    fireEvent.change(dialog.getByLabelText(/^Access token/), { target: { value: 'demo-token' } });
+    fireEvent.click(dialog.getByRole('button', { name: /Save & Test Connection/ }));
+    expect(await dialog.findByText(/Linear connected/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(screen.getByRole('tab', { name: /Installed/ }));
+    const installed = within(await screen.findByRole('tabpanel', { name: /Installed Apps/ }));
+    expect(installed.getAllByText('Linear')).toHaveLength(1);
+    expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(0);
   });
 
   it('tests a connection and lists each discovered MCP tool in the installed card disclosure', async () => {

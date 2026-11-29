@@ -319,7 +319,10 @@ fn validate_application(application: &InstalledApplication) -> DbResult<()> {
                 "header prefix keys must also be listed in credential_keys".into(),
             ));
         }
-        validate_metadata_text(prefix, 64, "credential header prefix")?;
+        // An empty prefix declares a raw HTTP header, such as x-api-key.
+        if !prefix.is_empty() {
+            validate_metadata_text(prefix, 64, "credential header prefix")?;
+        }
     }
     if application.allowed_agent_ids.len() > 1024 {
         return Err(DbError::InvalidInput(
@@ -545,6 +548,8 @@ mod tests {
     async fn application_crud_and_probe_round_trip_non_secret_metadata() {
         let db = Database::connect_in_memory().await.unwrap();
         let mut app = application("github", ApplicationAgentAccessMode::AllAgents);
+        app.credential_keys.push("x-api-key".into());
+        app.header_prefixes.insert("x-api-key".into(), String::new());
         app.discovered_tools = vec![ApplicationToolSummary {
             name: "get_issue".into(),
             description: Some("Read one issue".into()),
@@ -554,7 +559,8 @@ mod tests {
 
         let fetched = db.get_application(&app.id).await.unwrap();
         assert_eq!(fetched.slug.as_deref(), Some("github"));
-        assert_eq!(fetched.credential_keys, vec!["Authorization"]);
+        assert_eq!(fetched.credential_keys, vec!["Authorization", "x-api-key"]);
+        assert_eq!(fetched.header_prefixes["x-api-key"], "");
         assert_eq!(
             fetched.header_prefixes.get("Authorization"),
             Some(&"Bearer ".to_string())

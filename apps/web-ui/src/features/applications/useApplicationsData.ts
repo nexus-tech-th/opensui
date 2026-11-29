@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../lib/api';
-import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications } from '../../lib/demo-data';
+import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, demoApplicationHeaderPrefixes } from '../../lib/demo-data';
 import { isoNow, uid } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type {
@@ -21,7 +21,7 @@ export interface ApplicationsData {
   createApplication: (body: CreateApplicationRequest) => Promise<InstalledApplication>;
   updateApplication: (appId: string, body: UpdateApplicationRequest) => Promise<InstalledApplication>;
   deleteApplication: (appId: string) => Promise<void>;
-  probeApplication: (appId: string) => Promise<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>;
+  probeApplication: (application: InstalledApplication) => Promise<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>;
 }
 
 export function applicationError(error: unknown, fallback: string): string {
@@ -117,7 +117,7 @@ export function useApplicationsData(): ApplicationsData {
     const now = isoNow();
     const entry = catalog.find((item) => item.slug === body.slug) ?? createDemoApplicationCatalog().find((item) => item.slug === body.slug);
     const authKind = body.auth_kind ?? entry?.auth_kind ?? 'none';
-    const hasCredentials = Object.values(body.credentials ?? {}).some(Boolean) || authKind === 'none' || authKind === 'local';
+    const hasCredentials = Object.values(body.credentials ?? {}).some(Boolean);
     const application: InstalledApplication = {
       id: uid('app'),
       slug: body.slug ?? null,
@@ -129,8 +129,8 @@ export function useApplicationsData(): ApplicationsData {
       command: body.command ?? entry?.default_command ?? null,
       args: body.args ?? entry?.default_args ?? [],
       auth_kind: authKind,
-      credential_keys: entry?.credential_fields.map((field) => field.key) ?? Object.keys(body.credentials ?? {}),
-      header_prefixes: body.header_prefixes ?? Object.fromEntries((entry?.credential_fields ?? []).filter((field) => field.header_prefix).map((field) => [field.key, field.header_prefix as string])),
+      credential_keys: entry?.credential_fields.map((field) => field.key) ?? [...new Set([...Object.keys(body.header_prefixes ?? {}), ...Object.keys(body.credentials ?? {})])],
+      header_prefixes: body.header_prefixes ?? demoApplicationHeaderPrefixes(entry?.credential_fields ?? []),
       has_credentials: hasCredentials,
       enabled: body.enabled !== false,
       status: 'not_tested',
@@ -159,6 +159,7 @@ export function useApplicationsData(): ApplicationsData {
     const updated: InstalledApplication = {
       ...existing,
       ...withoutSecretFields(body),
+      credential_keys: [...new Set([...existing.credential_keys, ...Object.keys(body.credentials ?? {}), ...Object.keys(body.header_prefixes ?? {})])],
       has_credentials: body.clear_credentials ? false : rotated ? true : existing.has_credentials,
       updated_at: isoNow(),
     };
@@ -172,14 +173,13 @@ export function useApplicationsData(): ApplicationsData {
     setApplications((current) => current.filter((item) => item.id !== appId));
   }, [state.connectionMode]);
 
-  const probeApplication = useCallback(async (appId: string) => {
+  const probeApplication = useCallback(async (existing: InstalledApplication) => {
+    const appId = existing.id;
     if (state.connectionMode === 'live') {
       const reply = await api.probeApplication(appId);
       setApplications((current) => upsertApplication(current, reply.application));
       return reply;
     }
-    const existing = applications.find((item) => item.id === appId);
-    if (!existing) throw new Error('This application is no longer installed.');
     if (!existing.enabled) throw new Error('Enable this application before testing it.');
     if (requiresCredentials(existing) && !existing.has_credentials) throw new Error('Add credentials before testing this connection.');
     const tools = createDemoApplicationTools(existing);
@@ -193,7 +193,7 @@ export function useApplicationsData(): ApplicationsData {
     };
     setApplications((current) => current.map((item) => (item.id === appId ? application : item)));
     return { application, tools, summary: `${application.name} connected — ${tools.length} tools discovered.` };
-  }, [applications, state.connectionMode]);
+  }, [state.connectionMode]);
 
   return {
     applications,

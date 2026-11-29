@@ -222,7 +222,20 @@ export function createDemoMissions(): MissionSummaryDto[] {
 }
 
 
+export function demoApplicationHeaderPrefixes(fields: ApplicationCredentialField[]): Record<string, string> {
+  return Object.fromEntries(fields.filter((field) => field.target === 'header').map((field) => [field.key, field.header_prefix ?? '']));
+}
+
 export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
+  const accessToken: ApplicationCredentialField = {
+    key: 'Authorization',
+    label: 'Access token',
+    target: 'header',
+    header_prefix: 'Bearer ',
+    placeholder: 'Paste a provider-issued access token',
+    required: true,
+    help: 'Use a token issued for this MCP server.',
+  };
   return [
   {
     "slug": "github",
@@ -280,7 +293,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "linear-prompt-1",
@@ -312,7 +325,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "sentry-prompt-1",
@@ -344,7 +357,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "supabase-prompt-1",
@@ -376,7 +389,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "cloudflare-prompt-1",
@@ -408,7 +421,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "vercel-prompt-1",
@@ -563,7 +576,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "atlassian-prompt-1",
@@ -595,7 +608,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "notion-prompt-1",
@@ -627,7 +640,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "slack-prompt-1",
@@ -704,7 +717,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "google-calendar-prompt-1",
@@ -778,7 +791,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "todoist-prompt-1",
@@ -810,7 +823,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "figma-prompt-1",
@@ -884,7 +897,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "posthog-prompt-1",
@@ -916,7 +929,7 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "default_command": null,
     "default_args": [],
     "auth_kind": "oauth_link",
-    "credential_fields": [],
+    "credential_fields": [{ ...accessToken }],
     "prompts": [
       {
         "id": "bigquery-prompt-1",
@@ -1176,7 +1189,7 @@ function demoInstalledApplication(input: {
   const catalog = createDemoApplicationCatalog().find((entry) => entry.slug === input.slug);
   if (!catalog) throw new Error(`unknown demo application ${input.slug}`);
   const enabled = input.enabled ?? true;
-  const hasCredentials = input.hasCredentials ?? (catalog.auth_kind === 'none' || catalog.auth_kind === 'local');
+  const hasCredentials = input.hasCredentials ?? false;
   return {
     id: input.id,
     slug: catalog.slug,
@@ -1189,7 +1202,7 @@ function demoInstalledApplication(input: {
     args: catalog.default_args,
     auth_kind: catalog.auth_kind,
     credential_keys: catalog.credential_fields.map((field) => field.key),
-    header_prefixes: Object.fromEntries(catalog.credential_fields.filter((field) => field.header_prefix).map((field) => [field.key, field.header_prefix as string])),
+    header_prefixes: demoApplicationHeaderPrefixes(catalog.credential_fields),
     has_credentials: hasCredentials,
     enabled,
     status: input.status,

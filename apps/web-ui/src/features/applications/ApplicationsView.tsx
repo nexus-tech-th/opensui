@@ -321,7 +321,7 @@ export function ApplicationsView() {
   const probe = async (application: InstalledApplication) => {
     setBusyAction(`probe:${application.id}`);
     try {
-      const reply = await applicationsData.probeApplication(application.id);
+      const reply = await applicationsData.probeApplication(application);
       notify(reply.summary, 'success');
     } catch (probeError) {
       notify(applicationError(probeError, `Unable to test ${application.name}.`), 'error');

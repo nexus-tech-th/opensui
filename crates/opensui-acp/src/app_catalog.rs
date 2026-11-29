@@ -43,7 +43,11 @@ fn oauth_entry(
         None,
         &[],
         ApplicationAuthKind::OAuthLink,
-        vec![],
+        vec![bearer_header(
+            "Access token",
+            "Paste a provider-issued access token",
+            "Use a token issued for this MCP server.",
+        )],
         prompt_items,
         Some(website_url),
         Some(docs_url),
@@ -829,6 +833,11 @@ mod tests {
                         entry.slug
                     );
                 }
+            }
+            if entry.auth_kind == ApplicationAuthKind::OAuthLink {
+                assert!(entry.credential_fields.iter().any(|field| {
+                    field.key == "Authorization" && field.header_prefix.as_deref() == Some("Bearer ")
+                }));
             }
             for field in &entry.credential_fields {
                 assert!(!field.key.trim().is_empty());
