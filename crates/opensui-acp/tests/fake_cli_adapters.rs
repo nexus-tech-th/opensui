@@ -136,24 +136,28 @@ async fn restricted_devin_turn_checks_project_local_policy_before_launch() {
     let nested = ws.join("nested");
     std::fs::create_dir(&nested).unwrap();
     std::fs::create_dir(ws.join(".git")).unwrap();
-    std::fs::create_dir(ws.join(".devin")).unwrap();
     write_fake(&bin, "devin", "#!/bin/sh\ntouch launched");
     let _path = FakePath::install(&bin);
-    for (name, ceiling) in [
-        ("config.json", AccessPolicy::WorkspaceOnly),
-        ("config.local.json", AccessPolicy::AskFirst),
-        ("mcp_config.local.json", AccessPolicy::AutonomousPr),
-        ("mcp_config.json", AccessPolicy::AutonomousPr),
-        ("hooks.v1.json", AccessPolicy::AskFirst),
-    ] {
-        let file = ws.join(".devin").join(name);
-        std::fs::write(&file, "{}").unwrap();
-        let mut req = request(nested.clone(), SandboxTier::Tier0LocalTrusted);
-        req.permission_ceiling = ceiling;
-        let error = DevinCliAdapter.execute_turn(req).await.unwrap_err();
-        assert!(error.to_string().contains(name));
-        assert!(!nested.join("launched").exists());
-        std::fs::remove_file(file).unwrap();
+    for scope in [".devin", ".cognition"] {
+        let config_dir = ws.join(scope);
+        std::fs::create_dir(&config_dir).unwrap();
+        for (name, ceiling) in [
+            ("config.json", AccessPolicy::WorkspaceOnly),
+            ("config.local.json", AccessPolicy::AskFirst),
+            ("mcp_config.local.json", AccessPolicy::AutonomousPr),
+            ("mcp_config.json", AccessPolicy::AutonomousPr),
+            ("hooks.v1.json", AccessPolicy::AskFirst),
+        ] {
+            let file = config_dir.join(name);
+            std::fs::write(&file, "{}").unwrap();
+            let mut req = request(nested.clone(), SandboxTier::Tier0LocalTrusted);
+            req.permission_ceiling = ceiling;
+            let error = DevinCliAdapter.execute_turn(req).await.unwrap_err();
+            assert!(error.to_string().contains(file.to_str().unwrap()));
+            assert!(!nested.join("launched").exists());
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(config_dir).unwrap();
     }
 }
 
@@ -183,6 +187,7 @@ async fn devin_checks_native_skills_inside_the_linked_worktree_boundary() {
         .unwrap();
     };
     skill(&temp.path().join(".devin"), "outside-worktree-note");
+    skill(&temp.path().join(".cognition"), "outside-legacy-note");
     std::fs::create_dir_all(ws.join(".devin/skills")).unwrap();
     write_fake(
         &bin,
@@ -209,6 +214,7 @@ echo ready
     for (scope, name) in [
         (".agents", "standard-project-note"),
         (".devin", "native-project-note"),
+        (".cognition", "legacy-project-note"),
     ] {
         let root = ws.join(scope);
         skill(&root, name);
@@ -268,12 +274,14 @@ echo ready
             let listing = String::from_utf8(result.stdout).unwrap();
             assert!(listing.contains(name));
             assert!(!listing.contains("outside-worktree-note"));
+            assert!(!listing.contains("outside-legacy-note"));
         }
         std::fs::remove_dir_all(root.join("skills")).unwrap();
     }
     // Without a VCS boundary, native discovery is limited to the working directory.
     std::fs::remove_file(ws.join(".git")).unwrap();
     skill(&ws.join(".devin"), "parent-only-note");
+    skill(&ws.join(".cognition"), "parent-only-legacy-note");
     assert_eq!(
         DevinCliAdapter
             .execute_turn(turn())
@@ -282,8 +290,15 @@ echo ready
             .assistant_text,
         "ready"
     );
-    skill(&nested.join(".agents"), "working-directory-note");
-    assert!(DevinCliAdapter.execute_turn(turn()).await.is_err());
+    for scope in [".agents", ".cognition"] {
+        let root = nested.join(scope);
+        skill(&root, "working-directory-note");
+        let error = DevinCliAdapter.execute_turn(turn()).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(root.join("skills").to_str().unwrap()));
+        std::fs::remove_dir_all(root.join("skills")).unwrap();
+    }
 }
 
 #[tokio::test]

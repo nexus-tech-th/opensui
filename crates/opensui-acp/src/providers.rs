@@ -2590,6 +2590,14 @@ fn devin_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
 
 fn check_devin_project_policy(working_dir: &Path) -> Result<(), ProviderError> {
     use std::io::ErrorKind;
+    const NATIVE_SOURCES: &[&str] = &[
+        "config.json",
+        "config.local.json",
+        "mcp_config.json",
+        "mcp_config.local.json",
+        "hooks.v1.json",
+        "skills",
+    ];
     let directory = working_dir.canonicalize()?;
     // Devin starts at the requested directory. It includes ancestors only in a
     // Git or Jujutsu workspace, stopping at the nearest marker (file or directory).
@@ -2614,17 +2622,8 @@ fn check_devin_project_policy(working_dir: &Path) -> Result<(), ProviderError> {
         // Native hooks and skills can run tools under project-supplied permissions
         // even when the turn's private config disables imports from other CLIs.
         for (directory_name, sources) in [
-            (
-                ".devin",
-                &[
-                    "config.json",
-                    "config.local.json",
-                    "mcp_config.json",
-                    "mcp_config.local.json",
-                    "hooks.v1.json",
-                    "skills",
-                ][..],
-            ),
+            (".devin", NATIVE_SOURCES),
+            (".cognition", NATIVE_SOURCES),
             (".agents", &["skills"][..]),
         ] {
             let config_dir = ancestor.join(directory_name);
