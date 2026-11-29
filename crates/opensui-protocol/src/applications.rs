@@ -1,0 +1,291 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApplicationTransport {
+    Http,
+    Stdio,
+}
+
+impl ApplicationTransport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Stdio => "stdio",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "stdio" => Self::Stdio,
+            _ => Self::Http,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApplicationAuthKind {
+    None,
+    ApiKey,
+    OAuthLink,
+    Local,
+}
+
+impl ApplicationAuthKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ApiKey => "api_key",
+            Self::OAuthLink => "oauth_link",
+            Self::Local => "local",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "api_key" => Self::ApiKey,
+            "oauth_link" => Self::OAuthLink,
+            "local" => Self::Local,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApplicationStatus {
+    Connected,
+    NeedsCredentials,
+    Disabled,
+    Error,
+    NotTested,
+}
+
+impl ApplicationStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::NeedsCredentials => "needs_credentials",
+            Self::Disabled => "disabled",
+            Self::Error => "error",
+            Self::NotTested => "not_tested",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "connected" => Self::Connected,
+            "needs_credentials" => Self::NeedsCredentials,
+            "disabled" => Self::Disabled,
+            "error" => Self::Error,
+            _ => Self::NotTested,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApplicationAgentAccessMode {
+    AllAgents,
+    SelectedAgents,
+}
+
+impl ApplicationAgentAccessMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AllAgents => "all_agents",
+            Self::SelectedAgents => "selected_agents",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "all_agents" => Self::AllAgents,
+            _ => Self::SelectedAgents,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApplicationCredentialTarget {
+    Header,
+    Env,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplicationCredentialField {
+    pub key: String,
+    pub label: String,
+    pub target: ApplicationCredentialTarget,
+    pub header_prefix: Option<String>,
+    pub placeholder: String,
+    pub required: bool,
+    pub help: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplicationPromptExample {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplicationCatalogEntry {
+    pub slug: String,
+    pub name: String,
+    pub tagline: String,
+    pub description: String,
+    pub category: String,
+    pub creator_name: String,
+    pub icon_emoji: String,
+    pub icon_color: String,
+    pub transport: ApplicationTransport,
+    pub default_url: Option<String>,
+    pub default_command: Option<String>,
+    pub default_args: Vec<String>,
+    pub auth_kind: ApplicationAuthKind,
+    pub credential_fields: Vec<ApplicationCredentialField>,
+    pub prompts: Vec<ApplicationPromptExample>,
+    pub website_url: Option<String>,
+    pub docs_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplicationToolSummary {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Option<serde_json::Value>,
+}
+
+/// Operator-visible installed application metadata. Credential values are
+/// deliberately absent: they remain in opensui-vault and are injected only at
+/// the point of use. `credential_keys` and `header_prefixes` are non-secret
+/// wiring metadata only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InstalledApplication {
+    pub id: String,
+    pub slug: Option<String>,
+    pub name: String,
+    pub tagline: String,
+    pub category: String,
+    pub transport: ApplicationTransport,
+    pub url: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub auth_kind: ApplicationAuthKind,
+    pub credential_keys: Vec<String>,
+    pub header_prefixes: BTreeMap<String, String>,
+    pub has_credentials: bool,
+    pub enabled: bool,
+    pub status: ApplicationStatus,
+    pub agent_access_mode: ApplicationAgentAccessMode,
+    pub allowed_agent_ids: Vec<String>,
+    pub discovered_tools: Vec<ApplicationToolSummary>,
+    pub last_probed_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_spellings_round_trip_through_stable_wire_values() {
+        assert_eq!(ApplicationTransport::Http.as_str(), "http");
+        assert_eq!(
+            ApplicationTransport::from_db("stdio"),
+            ApplicationTransport::Stdio
+        );
+        assert_eq!(ApplicationAuthKind::OAuthLink.as_str(), "oauth_link");
+        assert_eq!(
+            ApplicationAuthKind::from_db("api_key"),
+            ApplicationAuthKind::ApiKey
+        );
+        assert_eq!(
+            ApplicationStatus::NeedsCredentials.as_str(),
+            "needs_credentials"
+        );
+        assert_eq!(
+            ApplicationStatus::from_db("error"),
+            ApplicationStatus::Error
+        );
+        assert_eq!(
+            ApplicationAgentAccessMode::SelectedAgents.as_str(),
+            "selected_agents"
+        );
+        assert_eq!(
+            ApplicationAgentAccessMode::from_db("all_agents"),
+            ApplicationAgentAccessMode::AllAgents
+        );
+        assert_eq!(
+            ApplicationAgentAccessMode::from_db("unknown_policy"),
+            ApplicationAgentAccessMode::SelectedAgents,
+            "only the explicit all_agents spelling may decode to broad access"
+        );
+    }
+
+    #[test]
+    fn installed_application_serializes_without_secret_value_fields() {
+        let now = Utc::now();
+        let app = InstalledApplication {
+            id: "app_1".into(),
+            slug: Some("github".into()),
+            name: "GitHub".into(),
+            tagline: "Repositories and issues".into(),
+            category: "coding".into(),
+            transport: ApplicationTransport::Http,
+            url: Some("https://api.githubcopilot.com/mcp/".into()),
+            command: None,
+            args: vec![],
+            auth_kind: ApplicationAuthKind::ApiKey,
+            credential_keys: vec!["Authorization".into()],
+            header_prefixes: BTreeMap::from([("Authorization".into(), "Bearer ".into())]),
+            has_credentials: true,
+            enabled: true,
+            status: ApplicationStatus::Connected,
+            agent_access_mode: ApplicationAgentAccessMode::AllAgents,
+            allowed_agent_ids: vec![],
+            discovered_tools: vec![],
+            last_probed_at: Some(now),
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let value = serde_json::to_value(&app).unwrap();
+        let text = value.to_string();
+        for forbidden in [
+            "api_key_value",
+            "secret",
+            "token",
+            "password",
+            "credential_values",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "secret-shaped field leaked: {forbidden}"
+            );
+        }
+        assert_eq!(value["transport"], "http");
+        assert_eq!(value["auth_kind"], "api_key");
+        assert_eq!(value["status"], "connected");
+        assert_eq!(value["agent_access_mode"], "all_agents");
+    }
+}

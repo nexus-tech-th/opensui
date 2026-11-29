@@ -310,6 +310,23 @@ impl McpServer {
                     .channel_history_around(caller, group_id, message_id, before, after)
                     .await
             }
+            "app_list" => {
+                let applications = self.backend.list_applications_for_session(caller).await?;
+                Ok(json!({ "applications": applications }))
+            }
+            "app_call_tool" => {
+                let application_id = req_str(&args, "application_id")?;
+                let tool_name = req_str(&args, "tool_name")?;
+                let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if !arguments.is_object() {
+                    return Err(McpError::InvalidParams(
+                        "`arguments` must be an object".into(),
+                    ));
+                }
+                self.backend
+                    .call_application_tool_for_session(caller, application_id, tool_name, arguments)
+                    .await
+            }
             other => Err(McpError::ToolNotAllowed {
                 tool: other.to_string(),
             }),
@@ -395,6 +412,7 @@ fn plan_mode_denies_tool(name: &str) -> bool {
             | "request_secret"
             | "pull_request_watch"
             | "quota_probe"
+            | "app_call_tool"
     )
 }
 
@@ -582,6 +600,24 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
             "name": "quota_probe",
             "description": "Trigger immediate provider quota telemetry collection and return per-account outcomes.",
             "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "app_list",
+            "description": "List enabled installed MCP applications visible to the calling agent, with credential values omitted.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "app_call_tool",
+            "description": "Call a tool on an installed MCP application visible to the calling agent. Credentials are injected by the control plane and never exposed to the caller.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["application_id", "tool_name"],
+                "properties": {
+                    "application_id": { "type": "string" },
+                    "tool_name": { "type": "string" },
+                    "arguments": { "type": "object" }
+                }
+            }
         }),
     ]
 }
@@ -910,6 +946,34 @@ mod tests {
                 }),
             )
         }
+
+        async fn list_applications_for_session(
+            &self,
+            _claims: &SessionClaims,
+        ) -> Result<Vec<serde_json::Value>, McpError> {
+            self.calls
+                .lock()
+                .expect("stub backend calls")
+                .push(("app_list".into(), json!({})));
+            Ok(vec![json!({"id": "app_1", "name": "GitHub"})])
+        }
+
+        async fn call_application_tool_for_session(
+            &self,
+            _claims: &SessionClaims,
+            application_id: &str,
+            tool_name: &str,
+            arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record(
+                "app_call_tool",
+                json!({
+                    "application_id": application_id,
+                    "tool_name": tool_name,
+                    "arguments": arguments,
+                }),
+            )
+        }
     }
 
     fn test_server() -> (McpServer, String, StubBackend) {
@@ -1136,5 +1200,99 @@ mod tests {
         .await;
         assert!(allowed.get("isError").is_none());
         assert_eq!(backend.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn application_tools_are_registered_and_dispatch_to_backend() {
+        let (server, token, backend) = test_server();
+        let response = server
+            .handle_rpc(
+                &token,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "tools/list".into(),
+                    params: json!({}),
+                },
+            )
+            .await;
+        let tools = response.result.expect("tools result");
+        let tools = tools["tools"].as_array().expect("tools array");
+        for expected in ["app_list", "app_call_tool"] {
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| tool.get("name").and_then(serde_json::Value::as_str)
+                        == Some(expected)),
+                "missing {expected}"
+            );
+        }
+
+        let listed = call_tool(&server, &token, "app_list", json!({})).await;
+        assert!(listed.get("isError").is_none());
+        assert_eq!(
+            listed["structuredContent"]["applications"][0]["id"],
+            json!("app_1")
+        );
+
+        let called = call_tool(
+            &server,
+            &token,
+            "app_call_tool",
+            json!({
+                "application_id": "app_1",
+                "tool_name": "search_issues",
+                "arguments": {"query": "checkout"}
+            }),
+        )
+        .await;
+        assert!(called.get("isError").is_none());
+        assert_eq!(
+            called["structuredContent"]["args"]["application_id"],
+            json!("app_1")
+        );
+        assert_eq!(
+            called["structuredContent"]["args"]["arguments"]["query"],
+            json!("checkout")
+        );
+        assert_eq!(backend.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn app_call_tool_rejects_non_object_arguments_and_is_denied_in_plan_mode() {
+        let (server, token, backend) = test_server();
+        let invalid = call_tool(
+            &server,
+            &token,
+            "app_call_tool",
+            json!({"application_id":"app_1","tool_name":"x","arguments":[]}),
+        )
+        .await;
+        assert_eq!(invalid.get("isError"), Some(&json!(true)));
+        assert_eq!(backend.call_count(), 0);
+
+        let sessions = McpSessionRegistry::new();
+        let backend = StubBackend::default();
+        let plan_token = sessions.issue_token_with_mode(
+            "thr_plan",
+            "agt_plan",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            InteractionMode::Plan,
+        );
+        let plan_server = McpServer::new(sessions, Arc::new(backend.clone()));
+        let denied = call_tool(
+            &plan_server,
+            &plan_token,
+            "app_call_tool",
+            json!({"application_id":"app_1","tool_name":"x","arguments":{}}),
+        )
+        .await;
+        assert_eq!(denied.get("isError"), Some(&json!(true)));
+        assert!(denied["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Plan mode"));
+        assert_eq!(backend.call_count(), 0);
     }
 }

@@ -643,7 +643,7 @@ fn parse_prompt_usage(result: &Value) -> TokenUsage {
     }
 }
 
-fn kill_child_process_group(child: &Child) {
+pub(crate) fn kill_child_process_group(child: &Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         if pid > 0 && pid <= i32::MAX as u32 {
@@ -809,7 +809,7 @@ impl AcpConnection {
     }
 }
 
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     buffer: &mut String,
     max_bytes: usize,

@@ -1,3 +1,4 @@
+pub mod applications;
 pub mod error;
 pub mod pool;
 pub mod projects_channels;

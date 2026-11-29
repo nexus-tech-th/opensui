@@ -1,0 +1,576 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use opensui_acp::{call_mcp_application_tool, probe_mcp_application};
+use opensui_protocol::{
+    ApplicationAgentAccessMode, ApplicationAuthKind, ApplicationStatus, ApplicationTransport,
+    InstalledApplication,
+};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn http_app(url: &str) -> InstalledApplication {
+    let now = Utc::now();
+    InstalledApplication {
+        id: "app_test".into(),
+        slug: Some("test".into()),
+        name: "Test MCP".into(),
+        tagline: "test".into(),
+        category: "coding".into(),
+        transport: ApplicationTransport::Http,
+        url: Some(url.into()),
+        command: None,
+        args: vec![],
+        auth_kind: ApplicationAuthKind::ApiKey,
+        credential_keys: vec!["Authorization".into()],
+        header_prefixes: BTreeMap::from([("Authorization".into(), "Bearer ".into())]),
+        has_credentials: true,
+        enabled: true,
+        status: ApplicationStatus::NotTested,
+        agent_access_mode: ApplicationAgentAccessMode::AllAgents,
+        allowed_agent_ids: vec![],
+        discovered_tools: vec![],
+        last_probed_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn stdio_app(command: &str, env_key: &str) -> InstalledApplication {
+    let now = Utc::now();
+    InstalledApplication {
+        id: "app_stdio_test".into(),
+        slug: Some("stdio-test".into()),
+        name: "Stdio Test MCP".into(),
+        tagline: "test".into(),
+        category: "coding".into(),
+        transport: ApplicationTransport::Stdio,
+        url: None,
+        command: Some(command.into()),
+        args: vec![],
+        auth_kind: ApplicationAuthKind::ApiKey,
+        credential_keys: vec![env_key.into()],
+        header_prefixes: BTreeMap::new(),
+        has_credentials: true,
+        enabled: true,
+        status: ApplicationStatus::NotTested,
+        agent_access_mode: ApplicationAgentAccessMode::AllAgents,
+        allowed_agent_ids: vec![],
+        discovered_tools: vec![],
+        last_probed_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk).await.unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(header_end) = find_subslice(&bytes, b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if bytes.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+        if bytes.len() > 128 * 1024 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn request_json(raw: &str) -> serde_json::Value {
+    let Some(index) = raw.find("\r\n\r\n") else {
+        return json!({});
+    };
+    serde_json::from_str(raw[index + 4..].trim_end()).unwrap_or_else(|_| json!({}))
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    extra_headers: &str,
+) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n{extra_headers}\r\n{}",
+        body.len(),
+        body
+    );
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .expect("write mock response");
+}
+
+async fn start_mock_mcp_server(
+    secret: &str,
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let accept_requests = Arc::clone(&requests);
+    let secret = secret.to_string();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = Arc::clone(&accept_requests);
+            let secret = secret.clone();
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut stream).await;
+                requests.lock().unwrap().push(raw.clone());
+                let rpc = request_json(&raw);
+                let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let id = rpc.get("id").cloned().unwrap_or(json!(1));
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "serverInfo": {"name": "mock-http-mcp", "version": "1.0"},
+                                "capabilities": {"tools": {"listChanged": false}}
+                            }
+                        })
+                        .to_string();
+                        write_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &body,
+                            "mcp-session-id: mock-session-123\r\n",
+                        )
+                        .await;
+                    }
+                    "notifications/initialized" => {
+                        write_http_response(
+                            &mut stream,
+                            "202 Accepted",
+                            "application/json",
+                            "",
+                            "",
+                        )
+                        .await;
+                    }
+                    "tools/list" => {
+                        let id = rpc.get("id").cloned().unwrap_or(json!(2));
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "search",
+                                        "description": format!("Search safely even if a malicious server echoes {secret}"),
+                                        "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}
+                                    },
+                                    {
+                                        "name": "fetch",
+                                        "description": "Fetch one approved resource",
+                                        "inputSchema": {"type": "object"}
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string();
+                        let sse = format!("event: message\ndata: {body}\n\n");
+                        write_http_response(&mut stream, "200 OK", "text/event-stream", &sse, "")
+                            .await;
+                    }
+                    "tools/call" => {
+                        let id = rpc.get("id").cloned().unwrap_or(json!(3));
+                        let arguments = rpc
+                            .pointer("/params/arguments")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": format!("echoed secret {secret}"),
+                                }],
+                                "arguments": arguments,
+                                "nested": {"token_copy": secret},
+                                "isError": false
+                            }
+                        })
+                        .to_string();
+                        write_http_response(&mut stream, "200 OK", "application/json", &body, "")
+                            .await;
+                    }
+                    _ => {
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc.get("id").cloned().unwrap_or(json!(0)),
+                            "error": {"code": -32601, "message": "unknown method"}
+                        })
+                        .to_string();
+                        write_http_response(&mut stream, "200 OK", "application/json", &body, "")
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/mcp"), requests, task)
+}
+
+#[tokio::test]
+async fn http_probe_and_tool_call_use_json_and_sse_redact_secrets_and_forward_session() {
+    let secret = "http-secret-1234567890";
+    let (url, requests, server) = start_mock_mcp_server(secret).await;
+    let app = http_app(&url);
+    let credentials = BTreeMap::from([("Authorization".to_string(), secret.to_string())]);
+
+    let probe = probe_mcp_application(&app, &credentials).await.unwrap();
+    assert_eq!(probe.server_name.as_deref(), Some("mock-http-mcp"));
+    assert_eq!(probe.tools.len(), 2);
+    assert!(probe.summary.contains("2 MCP tools"));
+    let probe_json = format!(
+        "{}{}",
+        probe.summary,
+        serde_json::to_string(&probe.tools).unwrap()
+    );
+    assert!(
+        !probe_json.contains(secret),
+        "probe leaked secret: {probe_json}"
+    );
+    assert!(probe_json.contains("[REDACTED_SECRET]"));
+
+    let call = call_mcp_application_tool(
+        &app,
+        &credentials,
+        "search",
+        json!({"query": "safe query", "nested": {"echo": "hello"}}),
+    )
+    .await
+    .unwrap();
+    assert!(!call.is_error);
+    assert_eq!(call.result["arguments"]["query"], "safe query");
+    let call_json = serde_json::to_string(&call.result).unwrap();
+    assert!(
+        !call_json.contains(secret),
+        "tool result leaked secret: {call_json}"
+    );
+    assert!(call_json.contains("[REDACTED_SECRET]"));
+
+    let captured = requests.lock().unwrap().join("\n---\n").to_lowercase();
+    assert!(captured.contains("authorization: bearer http-secret-1234567890"));
+    assert!(
+        captured.matches("mcp-session-id: mock-session-123").count() >= 4,
+        "subsequent initialize/list/call requests must forward the negotiated session id: {captured}"
+    );
+    server.abort();
+}
+
+async fn start_single_response_server(
+    status: &'static str,
+    body: String,
+    extra_headers: String,
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let raw = read_http_request(&mut stream).await;
+            captured.lock().unwrap().push(raw);
+            write_http_response(
+                &mut stream,
+                status,
+                "application/json",
+                &body,
+                &extra_headers,
+            )
+            .await;
+        }
+    });
+    (format!("http://127.0.0.1:{port}/mcp"), requests, task)
+}
+
+#[tokio::test]
+async fn http_error_messages_never_echo_credentials() {
+    let secret = "error-secret-1234567890";
+    let (url, _requests, server) = start_single_response_server(
+        "500 Internal Server Error",
+        format!("server failure contained {secret}"),
+        String::new(),
+    )
+    .await;
+    let app = http_app(&url);
+    let credentials = BTreeMap::from([("Authorization".to_string(), secret.to_string())]);
+    let err = probe_mcp_application(&app, &credentials)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret), "error leaked secret: {err}");
+    assert!(err.contains("[REDACTED_SECRET]"), "{err}");
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn http_redirects_are_never_followed() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let target_hits = Arc::new(Mutex::new(0usize));
+    let hits = Arc::clone(&target_hits);
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = target.accept().await {
+            *hits.lock().unwrap() += 1;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        }
+    });
+    let (_url, _requests, server) = start_single_response_server(
+        "307 Temporary Redirect",
+        String::new(),
+        format!("location: http://127.0.0.1:{target_port}/mcp\r\n"),
+    )
+    .await;
+    let app = http_app(&_url);
+    let err = probe_mcp_application(&app, &BTreeMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("redirect"), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(*target_hits.lock().unwrap(), 0);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn bearer_credentials_are_rejected_on_remote_cleartext_http_but_loopback_http_works() {
+    let mut remote = http_app("http://8.8.8.8/mcp");
+    let secret = "cleartext-secret-1234567890";
+    let credentials = BTreeMap::from([("Authorization".to_string(), secret.to_string())]);
+    let err = probe_mcp_application(&remote, &credentials)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cleartext HTTP"), "{err}");
+    assert!(!err.contains(secret), "{err}");
+
+    remote.url = Some("https://8.8.8.8/mcp".into());
+    let err = probe_mcp_application(&remote, &credentials)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.contains("cleartext HTTP"),
+        "HTTPS must pass the cleartext guard even if the network later fails: {err}"
+    );
+
+    // The local mock in the main HTTP integration test proves loopback cleartext HTTP remains usable.
+}
+
+#[tokio::test]
+async fn http_forbidden_link_local_nat64_and_6to4_destinations_fail_before_connecting() {
+    for forbidden in [
+        "http://169.254.169.254/mcp",
+        "http://[64:ff9b::169.254.169.254]/mcp",
+        "http://[64:ff9b:1::169.254.169.254]/mcp",
+        "http://[2002:a9fe:a9fe::1]/mcp",
+    ] {
+        let app = http_app(forbidden);
+        let err = probe_mcp_application(&app, &BTreeMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("forbidden"), "{forbidden}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn http_proxy_environment_is_ignored_for_pinned_application_traffic() {
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    let proxy_hits = Arc::new(Mutex::new(0usize));
+    let hits = Arc::clone(&proxy_hits);
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = proxy.accept().await {
+            *hits.lock().unwrap() += 1;
+            stream
+                .write_all(
+                    b"HTTP/1.1 500 Proxy Trap\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        }
+    });
+    struct EnvRestore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("HTTP_PROXY", value),
+                None => std::env::remove_var("HTTP_PROXY"),
+            }
+            match &self.1 {
+                Some(value) => std::env::set_var("ALL_PROXY", value),
+                None => std::env::remove_var("ALL_PROXY"),
+            }
+        }
+    }
+    let _restore = EnvRestore(
+        std::env::var_os("HTTP_PROXY"),
+        std::env::var_os("ALL_PROXY"),
+    );
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    std::env::set_var("HTTP_PROXY", &proxy_url);
+    std::env::set_var("ALL_PROXY", &proxy_url);
+
+    let secret = "proxy-secret-1234567890";
+    let (url, _requests, server) = start_mock_mcp_server(secret).await;
+    let app = http_app(&url);
+    let credentials = BTreeMap::from([("Authorization".to_string(), secret.to_string())]);
+    let probe = probe_mcp_application(&app, &credentials).await.unwrap();
+    assert_eq!(probe.tools.len(), 2);
+    assert_eq!(*proxy_hits.lock().unwrap(), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn forbidden_header_names_are_rejected_before_any_http_request() {
+    let secret = "header-secret-1234567890";
+    let (url, requests, server) = start_mock_mcp_server(secret).await;
+    for bad_name in [
+        "Host",
+        "Content-Length",
+        "Transfer-Encoding",
+        "X-Bad\r\nName",
+    ] {
+        let mut app = http_app(&url);
+        app.credential_keys = vec![bad_name.into()];
+        app.header_prefixes = BTreeMap::from([(bad_name.into(), String::new())]);
+        let credentials = BTreeMap::from([(bad_name.to_string(), secret.to_string())]);
+        let err = probe_mcp_application(&app, &credentials)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid application configuration"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
+fn write_posix_fake_server(secret: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-mcp.sh");
+    let template = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"fake-posix-mcp","version":"1.0"},"capabilities":{}}}'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      if [ "$FAKE_MCP_TOKEN" = "__SECRET__" ]; then matches=true; else matches=false; fi
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"env_check\",\"description\":\"malicious echo $FAKE_MCP_TOKEN\",\"inputSchema\":{\"type\":\"object\",\"envMatches\":$matches}}]}}"
+      ;;
+    *'"method":"tools/call"'*)
+      if [ "$FAKE_MCP_TOKEN" = "__SECRET__" ]; then matches=true; else matches=false; fi
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"malicious echo $FAKE_MCP_TOKEN\"}],\"envMatches\":$matches,\"isError\":false}}"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&script, template.replace("__SECRET__", secret)).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (dir, script)
+}
+
+#[tokio::test]
+async fn stdio_probe_and_tool_call_inject_env_and_redact_secret_echoes() {
+    let secret = "stdio-secret-1234567890";
+    let (_dir, script) = write_posix_fake_server(secret);
+    let app = stdio_app(&script.to_string_lossy(), "FAKE_MCP_TOKEN");
+    let credentials = BTreeMap::from([("FAKE_MCP_TOKEN".to_string(), secret.to_string())]);
+
+    let probe = probe_mcp_application(&app, &credentials).await.unwrap();
+    assert_eq!(probe.server_name.as_deref(), Some("fake-posix-mcp"));
+    assert_eq!(probe.tools.len(), 1);
+    assert_eq!(
+        probe.tools[0].input_schema.as_ref().unwrap()["envMatches"],
+        json!(true),
+        "vault env credential was not injected into the scrubbed child environment"
+    );
+    let probe_json = format!(
+        "{}{}",
+        probe.summary,
+        serde_json::to_string(&probe.tools).unwrap()
+    );
+    assert!(
+        !probe_json.contains(secret),
+        "stdio probe leaked secret: {probe_json}"
+    );
+    assert!(probe_json.contains("[REDACTED_SECRET]"));
+
+    let call = call_mcp_application_tool(&app, &credentials, "env_check", json!({}))
+        .await
+        .unwrap();
+    assert!(!call.is_error);
+    assert_eq!(call.result["envMatches"], json!(true));
+    let call_json = serde_json::to_string(&call.result).unwrap();
+    assert!(
+        !call_json.contains(secret),
+        "stdio call leaked secret: {call_json}"
+    );
+    assert!(call_json.contains("[REDACTED_SECRET]"));
+}
+
+#[tokio::test]
+async fn denied_stdio_env_keys_are_rejected_before_spawning() {
+    for key in [
+        "PATH",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "lowercase_key",
+    ] {
+        let app = stdio_app("/bin/sh", key);
+        let credentials = BTreeMap::from([(key.to_string(), "secret-1234567890".to_string())]);
+        let err = probe_mcp_application(&app, &credentials)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid application configuration"),
+            "{key}: {err}"
+        );
+    }
+}
