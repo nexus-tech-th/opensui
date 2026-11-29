@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -345,28 +345,13 @@ async fn probe_http_application(
     let initialize = http_rpc(&mut context, Some(1), "initialize", initialize_params())
         .await?
         .ok_or_else(|| protocol_error(&redaction, "initialize did not return a response"))?;
-    let initialize = redaction.redact_json(&initialize);
-    let server_name = initialize
-        .pointer("/serverInfo/name")
-        .and_then(Value::as_str)
-        .map(|name| redaction.redact_text(name));
     http_rpc(&mut context, None, "notifications/initialized", json!({})).await?;
-    let tools_result = http_rpc(&mut context, Some(2), "tools/list", json!({}))
-        .await?
-        .ok_or_else(|| protocol_error(&redaction, "tools/list did not return a response"))?;
-    let (tools, total_tools) = parse_tool_summaries(&tools_result, &redaction)?;
-    let mut summary = match &server_name {
-        Some(name) => format!("Connected to {name}: {} MCP tools discovered", tools.len()),
-        None => format!("Connected: {} MCP tools discovered", tools.len()),
-    };
-    if total_tools > tools.len() {
-        summary.push_str(&format!("; showing first {}", MAX_DISCOVERED_TOOLS));
-    }
-    Ok(McpProbeOutcome {
-        tools,
-        summary: redaction.redact_text(&summary),
-        server_name,
-    })
+    discover_tools(
+        ToolListTransport::Http(&mut context),
+        &initialize,
+        &redaction,
+    )
+    .await
 }
 
 async fn call_http_application_tool(
@@ -602,9 +587,85 @@ fn extract_jsonrpc_result(
         .ok_or_else(|| protocol_error(redaction, "JSON-RPC response did not contain result"))
 }
 
+enum ToolListTransport<'a> {
+    Http(&'a mut HttpMcpContext),
+    Stdio(&'a mut StdioMcpSession, &'a Deadline),
+}
+
+async fn discover_tools(
+    mut transport: ToolListTransport<'_>,
+    initialize: &Value,
+    redaction: &RedactionRegistry,
+) -> Result<McpProbeOutcome, McpAppError> {
+    let mut tools = Vec::new();
+    let mut seen_cursors = BTreeSet::new();
+    let mut params = json!({});
+    let mut id = 2;
+    let mut bytes = 0;
+    let truncated = loop {
+        let page = match &mut transport {
+            ToolListTransport::Http(context) => http_rpc(context, Some(id), "tools/list", params)
+                .await?
+                .ok_or_else(|| protocol_error(redaction, "tools/list did not return a response"))?,
+            ToolListTransport::Stdio(session, deadline) => {
+                stdio_rpc(session, id, "tools/list", params, deadline, redaction).await?
+            }
+        };
+        // Keep the discovery budget shared across all pages in a single probe.
+        bytes += page.to_string().len();
+        if bytes > MAX_HTTP_RESPONSE_BYTES {
+            return Err(invalid_config(
+                "MCP tool directory exceeds the response size limit",
+            ));
+        }
+        let remaining = MAX_DISCOVERED_TOOLS - tools.len();
+        let (items, total) = parse_tool_summaries(&page, redaction, remaining)?;
+        tools.extend(items);
+        let cursor = match page.get("nextCursor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value),
+            _ => {
+                return Err(protocol_error(
+                    redaction,
+                    "invalid tools/list continuation cursor",
+                ))
+            }
+        };
+        if tools.len() == MAX_DISCOVERED_TOOLS {
+            break total > remaining || cursor.is_some();
+        }
+        let Some(cursor) = cursor else { break false };
+        if !seen_cursors.insert(cursor.clone()) {
+            return Err(protocol_error(
+                redaction,
+                "repeated tools/list continuation cursor",
+            ));
+        }
+        params = json!({ "cursor": cursor });
+        id += 1;
+    };
+    let server_name = initialize
+        .pointer("/serverInfo/name")
+        .and_then(Value::as_str)
+        .map(|name| redaction.redact_text(name));
+    let mut summary = match &server_name {
+        Some(name) => format!("Connected to {name}: {} MCP tools discovered", tools.len()),
+        None => format!("Connected: {} MCP tools discovered", tools.len()),
+    };
+    if truncated {
+        summary.push_str(&format!("; showing first {MAX_DISCOVERED_TOOLS}"));
+    }
+    Ok(McpProbeOutcome {
+        tools,
+        summary,
+        server_name,
+    })
+}
+
 fn parse_tool_summaries(
     result: &Value,
     redaction: &RedactionRegistry,
+    limit: usize,
 ) -> Result<(Vec<ApplicationToolSummary>, usize), McpAppError> {
     let redacted = redaction.redact_json(result);
     let tools = redacted
@@ -614,8 +675,8 @@ fn parse_tool_summaries(
             protocol_error(redaction, "tools/list result did not contain a tools array")
         })?;
     let total = tools.len();
-    let mut out = Vec::with_capacity(total.min(MAX_DISCOVERED_TOOLS));
-    for tool in tools.iter().take(MAX_DISCOVERED_TOOLS) {
+    let mut out = Vec::with_capacity(total.min(limit));
+    for tool in tools.iter().take(limit) {
         let name = tool
             .get("name")
             .and_then(Value::as_str)
@@ -986,11 +1047,6 @@ async fn probe_stdio_application(
             &redaction,
         )
         .await?;
-        let initialize = redaction.redact_json(&initialize);
-        let server_name = initialize
-            .pointer("/serverInfo/name")
-            .and_then(Value::as_str)
-            .map(|name| redaction.redact_text(name));
         stdio_notify(
             &mut session,
             "notifications/initialized",
@@ -998,28 +1054,12 @@ async fn probe_stdio_application(
             &redaction,
         )
         .await?;
-        let tools_result = stdio_rpc(
-            &mut session,
-            2,
-            "tools/list",
-            json!({}),
-            &deadline,
+        discover_tools(
+            ToolListTransport::Stdio(&mut session, &deadline),
+            &initialize,
             &redaction,
         )
-        .await?;
-        let (tools, total_tools) = parse_tool_summaries(&tools_result, &redaction)?;
-        let mut summary = match &server_name {
-            Some(name) => format!("Connected to {name}: {} MCP tools discovered", tools.len()),
-            None => format!("Connected: {} MCP tools discovered", tools.len()),
-        };
-        if total_tools > tools.len() {
-            summary.push_str(&format!("; showing first {}", MAX_DISCOVERED_TOOLS));
-        }
-        Ok(McpProbeOutcome {
-            tools,
-            summary: redaction.redact_text(&summary),
-            server_name,
-        })
+        .await
     }
     .await;
     session.shutdown().await;

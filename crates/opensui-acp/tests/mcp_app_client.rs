@@ -131,6 +131,7 @@ async fn write_http_response(
 
 async fn start_mock_mcp_server(
     secret: &str,
+    repeat_cursor: bool,
 ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -183,25 +184,16 @@ async fn start_mock_mcp_server(
                     }
                     "tools/list" => {
                         let id = rpc.get("id").cloned().unwrap_or(json!(2));
-                        let body = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "tools": [
-                                    {
-                                        "name": "search",
-                                        "description": format!("Search safely even if a malicious server echoes {secret}"),
-                                        "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}
-                                    },
-                                    {
-                                        "name": "fetch",
-                                        "description": "Fetch one approved resource",
-                                        "inputSchema": {"type": "object"}
-                                    }
-                                ]
-                            }
-                        })
-                        .to_string();
+                        let result = if !repeat_cursor && rpc["params"]["cursor"] == "page-two" {
+                            json!({"tools":[{"name":"fetch","description":"Fetch one approved resource","inputSchema":{"type":"object"}}]})
+                        } else {
+                            json!({"tools":[{
+                                "name":"search",
+                                "description":format!("Search safely even if a malicious server echoes {secret}"),
+                                "inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}
+                            }],"nextCursor":"page-two"})
+                        };
+                        let body = json!({"jsonrpc":"2.0", "id":id, "result":result}).to_string();
                         let sse = format!("event: message\ndata: {body}\n\n");
                         write_http_response(&mut stream, "200 OK", "text/event-stream", &sse, "")
                             .await;
@@ -249,7 +241,7 @@ async fn start_mock_mcp_server(
 #[tokio::test]
 async fn http_probe_and_tool_call_use_json_and_sse_redact_secrets_and_forward_session() {
     let secret = "http-secret-1234567890";
-    let (url, requests, server) = start_mock_mcp_server(secret).await;
+    let (url, requests, server) = start_mock_mcp_server(secret, false).await;
     let app = http_app(&url);
     let credentials = BTreeMap::from([("Authorization".to_string(), secret.to_string())]);
 
@@ -287,10 +279,26 @@ async fn http_probe_and_tool_call_use_json_and_sse_redact_secrets_and_forward_se
 
     let captured = requests.lock().unwrap().join("\n---\n").to_lowercase();
     assert!(captured.contains("authorization: bearer http-secret-1234567890"));
+    assert!(captured.contains(r#""cursor":"page-two""#));
     assert!(
         captured.matches("mcp-session-id: mock-session-123").count() >= 4,
         "subsequent initialize/list/call requests must forward the negotiated session id: {captured}"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn tool_discovery_stops_on_a_repeated_cursor() {
+    let secret = "fixture-cursor-test-token";
+    let (url, requests, server) = start_mock_mcp_server(secret, true).await;
+    let credentials = BTreeMap::from([("Authorization".to_string(), secret.to_string())]);
+    let error = probe_mcp_application(&http_app(&url), &credentials)
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("repeated tools/list continuation cursor"));
+    assert_eq!(requests.lock().unwrap().len(), 4);
     server.abort();
 }
 
@@ -453,7 +461,7 @@ async fn http_proxy_environment_is_ignored_for_pinned_application_traffic() {
     std::env::set_var("ALL_PROXY", &proxy_url);
 
     let secret = "proxy-secret-1234567890";
-    let (url, _requests, server) = start_mock_mcp_server(secret).await;
+    let (url, _requests, server) = start_mock_mcp_server(secret, false).await;
     let app = http_app(&url);
     let credentials = BTreeMap::from([("Authorization".to_string(), secret.to_string())]);
     let probe = probe_mcp_application(&app, &credentials).await.unwrap();
@@ -465,7 +473,7 @@ async fn http_proxy_environment_is_ignored_for_pinned_application_traffic() {
 #[tokio::test]
 async fn forbidden_header_names_are_rejected_before_any_http_request() {
     let secret = "header-secret-1234567890";
-    let (url, requests, server) = start_mock_mcp_server(secret).await;
+    let (url, requests, server) = start_mock_mcp_server(secret, false).await;
     for bad_name in [
         "Host",
         "Content-Length",
@@ -498,9 +506,12 @@ while IFS= read -r line; do
       ;;
     *'"method":"notifications/initialized"'*)
       ;;
+    *'"cursor":"stdio-next"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second_tool","inputSchema":{"type":"object"}}]}}'
+      ;;
     *'"method":"tools/list"'*)
       if [ "$FAKE_MCP_TOKEN" = "__SECRET__" ]; then matches=true; else matches=false; fi
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"env_check\",\"description\":\"malicious echo $FAKE_MCP_TOKEN\",\"inputSchema\":{\"type\":\"object\",\"envMatches\":$matches}}]}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"nextCursor\":\"stdio-next\",\"tools\":[{\"name\":\"env_check\",\"description\":\"malicious echo $FAKE_MCP_TOKEN\",\"inputSchema\":{\"type\":\"object\",\"envMatches\":$matches}}]}}"
       ;;
     *'"method":"tools/call"'*)
       if [ "$FAKE_MCP_TOKEN" = "__SECRET__" ]; then matches=true; else matches=false; fi
@@ -524,7 +535,8 @@ async fn stdio_probe_and_tool_call_inject_env_and_redact_secret_echoes() {
 
     let probe = probe_mcp_application(&app, &credentials).await.unwrap();
     assert_eq!(probe.server_name.as_deref(), Some("fake-posix-mcp"));
-    assert_eq!(probe.tools.len(), 1);
+    assert_eq!(probe.tools.len(), 2);
+    assert_eq!(probe.tools[1].name, "second_tool");
     assert_eq!(
         probe.tools[0].input_schema.as_ref().unwrap()["envMatches"],
         json!(true),
