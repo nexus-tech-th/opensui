@@ -33,6 +33,7 @@ use crate::prompts::{
     McpCallerProfile, PromptCompileInput, PromptCompiler, TurnContextInput,
     prompt_profile_for_execution,
 };
+use crate::provider_control::{ProviderExecutionEvidence, ProviderExecutionOutcome};
 
 fn generate_daemon_token() -> String {
     use rand::RngCore;
@@ -611,7 +612,7 @@ impl OrchestratorEngine {
         used_model: &str,
         resp: &opensui_acp::ProviderTurnResponse,
         failed_over: bool,
-        used_instance_id: Option<&str>,
+        execution_evidence: &ProviderExecutionEvidence,
         discarded_by_takeover: bool,
         bound_account_id: Option<&str>,
     ) -> EngineResult<UsageLedgerEntry> {
@@ -619,7 +620,7 @@ impl OrchestratorEngine {
             UsageLedgerEntry::new(agent_id, &thread.id, used_provider, used_model);
         usage_entry.turn_seq = turn_seq;
         usage_entry.delegated_task_id = delegated_task_id.map(str::to_string);
-        usage_entry.provider_instance_id = used_instance_id.map(str::to_string);
+        usage_entry.provider_instance_id = execution_evidence.provider_instance_id.clone();
         usage_entry.provider_session_id = Some(resp.provider_session_id.clone());
         usage_entry.native_session_id = Some(resp.provider_session_id.clone());
         usage_entry.executed_model = Some(used_model.to_string());
@@ -633,23 +634,14 @@ impl OrchestratorEngine {
         } else {
             UsageScope::MainAgent
         };
-        // `provider_account_id` is durable billing attribution, not a routing hint. It is
-        // populated only when provider identity evidence uniquely verifies the executing
-        // account for an explicit instance. Sticky-thread and best-headroom choices remain
-        // internal reserve heuristics and are recorded only as non-authoritative metadata;
-        // they must never be promoted into account attribution for legacy host CLI execution
-        // or failover, where the real account can be ambiguous or change during reauth.
-        usage_entry.provider_account_id = if let Some(instance_id) = used_instance_id {
-            match self.db.get_provider_instance(instance_id).await {
-                Ok(instance) => {
-                    self.verified_quota_account_id_for_instance(&instance)
-                        .await?
-                }
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+        // `provider_account_id` is durable billing attribution, not a routing hint. It
+        // comes exclusively from the account evidence captured while the winning primary
+        // or backup dispatch was prepared. Mutable instance rows are deliberately not
+        // re-read here: logout, re-authentication, or deletion during provider execution
+        // must not rewrite or erase the identity of the account that actually started the
+        // completed turn. Sticky-thread and best-headroom choices remain internal reserve
+        // heuristics and are recorded only as non-authoritative metadata.
+        usage_entry.provider_account_id = execution_evidence.provider_account_id.clone();
         usage_entry.attribution_confidence = if usage_entry.provider_account_id.is_some() {
             opensui_quota::AttributionConfidence::Exact
         } else {
@@ -665,6 +657,46 @@ impl OrchestratorEngine {
         }));
         PricingEngine::default().price_entry(&mut usage_entry);
         Ok(usage_entry)
+    }
+
+    /// Build an explicit unknown-usage row for a dispatch that cannot produce a
+    /// provider-verified final usage response (cancellation or terminal provider failure).
+    /// Numeric token/cost fields remain zero placeholders constrained by the schema; the
+    /// UNAVAILABLE status and metadata are the truthful accounting signal.
+    fn unavailable_turn_usage_entry(
+        &self,
+        agent_id: &str,
+        thread: &Thread,
+        delegated_task_id: Option<&str>,
+        dedupe_seq: i64,
+        execution_evidence: &ProviderExecutionEvidence,
+        metadata: serde_json::Value,
+    ) -> UsageLedgerEntry {
+        let mut usage_entry = UsageLedgerEntry::new(
+            agent_id,
+            &thread.id,
+            &execution_evidence.provider,
+            &execution_evidence.model,
+        );
+        usage_entry.delegated_task_id = delegated_task_id.map(str::to_string);
+        usage_entry.provider_instance_id = execution_evidence.provider_instance_id.clone();
+        usage_entry.provider_account_id = execution_evidence.provider_account_id.clone();
+        usage_entry.executed_model = Some(execution_evidence.model.clone());
+        usage_entry.reasoning_effort = Some(thread.reasoning_effort.clone());
+        usage_entry.usage_status = opensui_quota::UsageStatus::Unavailable;
+        usage_entry.usage_scope = if delegated_task_id.is_some() {
+            UsageScope::NativeSubagents
+        } else {
+            UsageScope::MainAgent
+        };
+        usage_entry.attribution_confidence = if usage_entry.provider_account_id.is_some() {
+            opensui_quota::AttributionConfidence::Exact
+        } else {
+            opensui_quota::AttributionConfidence::Estimated
+        };
+        usage_entry.dedupe_key = Some(format!("engine-turn:{}:{dedupe_seq}", thread.id));
+        usage_entry.metadata = self.vault.redaction().redact_json(&metadata);
+        usage_entry
     }
 
     pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1985,14 +2017,24 @@ impl OrchestratorEngine {
         // then register it before it can be passed to a child process. A configured custom
         // base URL rides on `endpoint_url` for endpoint-aware adapters.
         let credential_key = format!("{}:turn:{turn_id}", thread.id);
-        let primary_instance = self
+        let primary_injection = self
             .inject_provider_instance_credentials(
                 &mut req,
                 thread.provider_instance_id.as_deref(),
                 &credential_key,
             )
             .await?;
-        let primary_instance_id = primary_instance.map(|instance| instance.id);
+        let primary_execution_evidence = ProviderExecutionEvidence {
+            provider: req.provider.clone(),
+            model: req.model.clone(),
+            provider_instance_id: primary_injection
+                .as_ref()
+                .map(|injected| injected.instance.id.clone()),
+            provider_account_id: primary_injection
+                .as_ref()
+                .and_then(|injected| injected.verified_account_id.clone()),
+        };
+        let execution_evidence = Arc::new(std::sync::Mutex::new(None));
         // Run provider execution as its own cancellable task. Some CLI/mock adapters can
         // perform non-yielding synchronous work internally; if the future were polled
         // inline, `select!` could not observe a takeover until that blocking poll returned.
@@ -2000,7 +2042,8 @@ impl OrchestratorEngine {
         // from being committed after human control begins.
         let backup_chain = agent.backup_models.clone();
         let pinned_instance_id_for_failover = thread.provider_instance_id.clone();
-        let primary_instance_id_for_usage = primary_instance_id.clone();
+        let primary_evidence_for_task = primary_execution_evidence.clone();
+        let execution_evidence_for_task = Arc::clone(&execution_evidence);
         let handoff_engine = Arc::clone(self);
         let handoff_svc_task = handoff_svc.clone();
         let handoff_title_task = thread_title.clone();
@@ -2031,7 +2074,8 @@ impl OrchestratorEngine {
                     &backup_chain,
                     &credential_key,
                     pinned_instance_id_for_failover.as_deref(),
-                    primary_instance_id_for_usage,
+                    primary_evidence_for_task,
+                    execution_evidence_for_task,
                     matches!(created_by, CreatedBy::User),
                     || {
                         handoff_svc_task
@@ -2110,21 +2154,25 @@ impl OrchestratorEngine {
             // The provider was interrupted before producing a completed usage response.
             // Record that fact explicitly as UNAVAILABLE; zero-valued numeric columns are
             // placeholders constrained by the schema, not exact/zero measured usage.
-            let mut unavailable_usage =
-                UsageLedgerEntry::new(&agent.id, &thread.id, &thread.provider, &thread.model);
-            unavailable_usage.provider_instance_id = primary_instance_id.clone();
-            unavailable_usage.usage_status = opensui_quota::UsageStatus::Unavailable;
-            unavailable_usage.usage_scope = if child_task.is_some() {
-                UsageScope::NativeSubagents
-            } else {
-                UsageScope::MainAgent
-            };
-            unavailable_usage.dedupe_key =
-                Some(format!("engine-turn:{}:{}", thread.id, user_msg.seq));
-            unavailable_usage.metadata = json!({
+            let unknown_evidence = {
+                execution_evidence
+                    .lock()
+                    .expect("provider execution evidence lock")
+                    .clone()
+            }
+            .unwrap_or_else(|| primary_execution_evidence.clone());
+            let unavailable_usage = self.unavailable_turn_usage_entry(
+                &agent.id,
+                &thread,
+                child_task.as_ref().map(|task| task.id.as_str()),
+                user_msg.seq,
+                &unknown_evidence,
+                json!({
                 "cancelled_before_completion": true,
                 "actual_usage_unknown": true,
-            });
+                    "account_attribution": if unknown_evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
+                }),
+            );
             let _ = self
                 .quota_repo
                 .insert_usage_ledger_entry(&unavailable_usage)
@@ -2179,7 +2227,7 @@ impl OrchestratorEngine {
             let mut stream_collector = stream_collector;
             stream_collector.as_mut().abort();
             let _ = stream_collector.as_mut().await;
-            if let Ok((used_provider, used_model, resp, failed_over, used_instance_id)) = &result {
+            if let Ok(outcome) = &result {
                 let usage_entry = self
                     .completed_turn_usage_entry(
                         &agent.id,
@@ -2187,11 +2235,11 @@ impl OrchestratorEngine {
                         child_task.as_ref().map(|task| task.id.as_str()),
                         user_msg.seq,
                         None,
-                        used_provider,
-                        used_model,
-                        resp,
-                        *failed_over,
-                        used_instance_id.as_deref(),
+                        &outcome.provider,
+                        &outcome.model,
+                        &outcome.response,
+                        outcome.failed_over,
+                        &outcome.evidence,
                         true,
                         bound_account_id.as_deref(),
                     )
@@ -2227,7 +2275,14 @@ impl OrchestratorEngine {
         }
 
         match result {
-            Ok((used_provider, used_model, resp, failed_over, used_instance_id)) => {
+            Ok(outcome) => {
+                let ProviderExecutionOutcome {
+                    provider: used_provider,
+                    model: used_model,
+                    response: resp,
+                    failed_over,
+                    evidence: execution_evidence,
+                } = outcome;
                 if failed_over {
                     self.set_agent_status(&agent.id, AgentStatus::FailoverSwitching, &thread.id)
                         .await?;
@@ -2295,7 +2350,7 @@ impl OrchestratorEngine {
                         &used_model,
                         &resp,
                         failed_over,
-                        used_instance_id.as_deref(),
+                        &execution_evidence,
                         false,
                         bound_account_id.as_deref(),
                     )
@@ -2393,6 +2448,30 @@ impl OrchestratorEngine {
                 resets_at,
                 message,
             }) => {
+                let failed_evidence = {
+                    execution_evidence
+                        .lock()
+                        .expect("provider execution evidence lock")
+                        .clone()
+                };
+                if let Some(failed_evidence) = failed_evidence {
+                    let failed_usage = self.unavailable_turn_usage_entry(
+                        &agent.id,
+                        &thread,
+                        child_task.as_ref().map(|task| task.id.as_str()),
+                        user_msg.seq,
+                        &failed_evidence,
+                        json!({
+                            "terminal_provider_error": true,
+                            "failure_kind": "usage_limit_exceeded",
+                            "actual_usage_unknown": true,
+                            "account_attribution": if failed_evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
+                        }),
+                    );
+                    self.quota_repo
+                        .insert_usage_ledger_entry(&failed_usage)
+                        .await?;
+                }
                 // Schedule durable system-authored auto-recovery (NEVER masquerading as user).
                 let retry_at = resets_at.unwrap_or_else(|| Utc::now() + Duration::minutes(5))
                     + Duration::seconds(30);
@@ -2424,6 +2503,30 @@ impl OrchestratorEngine {
                 }))
             }
             Err(other) => {
+                let failed_evidence = {
+                    execution_evidence
+                        .lock()
+                        .expect("provider execution evidence lock")
+                        .clone()
+                };
+                if let Some(failed_evidence) = failed_evidence {
+                    let failed_usage = self.unavailable_turn_usage_entry(
+                        &agent.id,
+                        &thread,
+                        child_task.as_ref().map(|task| task.id.as_str()),
+                        user_msg.seq,
+                        &failed_evidence,
+                        json!({
+                            "terminal_provider_error": true,
+                            "failure_kind": "execution_failed",
+                            "actual_usage_unknown": true,
+                            "account_attribution": if failed_evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
+                        }),
+                    );
+                    self.quota_repo
+                        .insert_usage_ledger_entry(&failed_usage)
+                        .await?;
+                }
                 self.db
                     .update_thread_state(&thread.id, WorkState::Failed)
                     .await?;

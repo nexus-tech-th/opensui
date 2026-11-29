@@ -1849,3 +1849,452 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
         "75% used with a 30% configured reserve (70% threshold) must defer — the hardcoded 80% gate would have let it through"
     );
 }
+
+fn reserve_test_snapshot(
+    provider: &str,
+    account: &str,
+    used: f64,
+    email: &str,
+) -> serde_json::Value {
+    json!({"provider": provider, "account_email": email, "snapshot": {
+        "provider_account_id": account,
+        "checked_at": chrono::Utc::now(),
+        "windows": [{
+            "id": "session", "kind": "session", "label": "session",
+            "used_percent": used,
+            "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
+            "window_duration_mins": 300,
+            "model_ids": null, "provider_ids": null,
+            "unit": "percent_only", "used_amount": null, "limit_amount": null
+        }],
+        "reset_credits": null, "zero_spend_cap": false,
+        "evidence": "native_exact", "staleness_seconds": 0,
+        "unavailable": null, "raw_hash": null
+    }})
+}
+
+fn signed_in_hosted_instance(
+    id: &str,
+    provider: &str,
+    email: &str,
+    is_default: bool,
+) -> ProviderInstance {
+    let now = chrono::Utc::now();
+    ProviderInstance {
+        id: id.into(),
+        provider_id: provider.into(),
+        display_name: format!("{id} display"),
+        auth_method: ProviderAuthMethod::CliHosted,
+        auth_state: ProviderAuthState::SignedIn,
+        account_label: Some(email.into()),
+        base_url: None,
+        default_model: None,
+        default_reasoning_effort: None,
+        enabled: true,
+        is_default,
+        has_api_key: false,
+        api_key_env_var: None,
+        last_checked_at: Some(now),
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+async fn backup_chain_agent(
+    engine: &Arc<OrchestratorEngine>,
+    repo_path: &str,
+    backup: ModelTarget,
+) -> opensui_protocol::Agent {
+    engine
+        .create_agent(CreateAgentRequest {
+            name: format!("Backup chain {}", uuid::Uuid::new_v4().simple()),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: repo_path.into(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
+            primary_model: "mock-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![backup],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap()
+}
+
+async fn captured_identity_survives_completion_mutation(delete_instance: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let db = Database::connect_file(tmp.path().join("state.sqlite"))
+        .await
+        .unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Blocking Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            let _ = started_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+            Ok(response(&req, "captured identity completion"))
+        }),
+    )));
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    db.create_provider_instance(&signed_in_hosted_instance(
+        "pinst-captured",
+        "mock",
+        "first@example.com",
+        false,
+    ))
+    .await
+    .unwrap();
+    engine
+        .ingest_quota_snapshot(reserve_test_snapshot(
+            "mock",
+            "acct-first",
+            10.0,
+            "first@example.com",
+        ))
+        .await
+        .unwrap();
+    engine
+        .ingest_quota_snapshot(reserve_test_snapshot(
+            "mock",
+            "acct-second",
+            10.0,
+            "second@example.com",
+        ))
+        .await
+        .unwrap();
+    let (agent, _unpinned) = agent_and_thread(&engine, &repo_path).await;
+    let thread = engine
+        .create_thread_with_options(
+            &agent.id,
+            "captured identity thread",
+            Some(&repo_path),
+            opensui_engine::provider_control::CreateThreadExecutionOptions {
+                provider_instance_id: Some(Some("pinst-captured".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let turn_engine = Arc::clone(&engine);
+    let turn_thread = thread.id.clone();
+    let turn = tokio::spawn(async move {
+        turn_engine
+            .execute_turn(
+                &turn_thread,
+                "capture dispatch identity",
+                CreatedBy::User,
+                false,
+            )
+            .await
+    });
+    tokio::task::spawn_blocking(move || {
+        started_rx.recv_timeout(std::time::Duration::from_secs(5))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    if delete_instance {
+        assert!(db.delete_provider_instance("pinst-captured").await.unwrap());
+    } else {
+        let mut mutated = db.get_provider_instance("pinst-captured").await.unwrap();
+        mutated.account_label = Some("second@example.com".into());
+        db.update_provider_instance(&mutated).await.unwrap();
+    }
+    release_tx.send(()).unwrap();
+    turn.await
+        .unwrap()
+        .expect("provider turn completes after the controlled mutation");
+
+    let (account, instance, confidence): (Option<String>, Option<String>, String) = sqlx::query_as(
+        "SELECT provider_account_id, provider_instance_id, attribution_confidence FROM usage_ledger WHERE thread_id = ? ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(account.as_deref(), Some("acct-first"));
+    assert_eq!(instance.as_deref(), Some("pinst-captured"));
+    assert_eq!(confidence, "EXACT");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn captured_identity_survives_instance_reauthentication_before_completion() {
+    captured_identity_survives_completion_mutation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn captured_identity_survives_instance_delete_before_completion() {
+    captured_identity_survives_completion_mutation(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_failover_uses_account_captured_at_backup_dispatch() {
+    use opensui_acp::ProviderError;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let db = Database::connect_file(tmp.path().join("state.sqlite"))
+        .await
+        .unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Exhausted Primary",
+        vec!["mock-model".into()],
+        Arc::new(move |_req| {
+            Err(ProviderError::UsageLimitExceeded {
+                provider: "mock".into(),
+                resets_at: None,
+                message: "primary exhausted".into(),
+            })
+        }),
+    )));
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock-backup",
+        "Blocking Backup",
+        vec!["backup-model".into()],
+        Arc::new(move |req| {
+            let _ = started_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+            Ok(response(&req, "backup completion"))
+        }),
+    )));
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    db.create_provider_instance(&signed_in_hosted_instance(
+        "pinst-backup",
+        "mock-backup",
+        "backup@example.com",
+        true,
+    ))
+    .await
+    .unwrap();
+    engine
+        .ingest_quota_snapshot(reserve_test_snapshot(
+            "mock-backup",
+            "acct-backup-correct",
+            70.0,
+            "backup@example.com",
+        ))
+        .await
+        .unwrap();
+    engine
+        .ingest_quota_snapshot(reserve_test_snapshot(
+            "mock-backup",
+            "acct-backup-other",
+            0.0,
+            "other@example.com",
+        ))
+        .await
+        .unwrap();
+    let agent = backup_chain_agent(
+        &engine,
+        &repo_path,
+        ModelTarget {
+            provider: "mock-backup".into(),
+            model: "backup-model".into(),
+            reasoning_effort: "high".into(),
+        },
+    )
+    .await;
+    let thread = engine
+        .create_root_thread(&agent.id, "backup capture", Some(&repo_path))
+        .await
+        .unwrap();
+
+    let turn_engine = Arc::clone(&engine);
+    let turn_thread = thread.id.clone();
+    let turn = tokio::spawn(async move {
+        turn_engine
+            .execute_turn(&turn_thread, "background backup", CreatedBy::System, false)
+            .await
+    });
+    tokio::task::spawn_blocking(move || {
+        started_rx.recv_timeout(std::time::Duration::from_secs(5))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let mut mutated = db.get_provider_instance("pinst-backup").await.unwrap();
+    mutated.account_label = Some("other@example.com".into());
+    db.update_provider_instance(&mutated).await.unwrap();
+    release_tx.send(()).unwrap();
+    turn.await
+        .unwrap()
+        .expect("backup with reserve headroom completes");
+
+    let (account, instance, confidence): (Option<String>, Option<String>, String) = sqlx::query_as(
+        "SELECT provider_account_id, provider_instance_id, attribution_confidence FROM usage_ledger WHERE thread_id = ? AND provider = 'mock-backup' ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(account.as_deref(), Some("acct-backup-correct"));
+    assert_eq!(instance.as_deref(), Some("pinst-backup"));
+    assert_eq!(confidence, "EXACT");
+}
+
+#[tokio::test]
+async fn background_legacy_backup_with_exhausted_metered_accounts_is_never_executed() {
+    use opensui_acp::ProviderError;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let backup_executions = Arc::new(Mutex::new(0usize));
+    let backup_counter = Arc::clone(&backup_executions);
+    let unmetered_executions = Arc::new(Mutex::new(0usize));
+    let unmetered_counter = Arc::clone(&unmetered_executions);
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Exhausted Primary",
+        vec!["mock-model".into()],
+        Arc::new(move |_req| {
+            Err(ProviderError::UsageLimitExceeded {
+                provider: "mock".into(),
+                resets_at: None,
+                message: "primary exhausted".into(),
+            })
+        }),
+    )));
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock-legacy-backup",
+        "Legacy Backup",
+        vec!["backup-model".into()],
+        Arc::new(move |req| {
+            *backup_counter.lock().unwrap() += 1;
+            Ok(response(&req, "legacy backup completion"))
+        }),
+    )));
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock-unmetered-backup",
+        "Unmetered Legacy Backup",
+        vec!["backup-model".into()],
+        Arc::new(move |req| {
+            *unmetered_counter.lock().unwrap() += 1;
+            Ok(response(&req, "unmetered backup completion"))
+        }),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    engine
+        .ingest_quota_snapshot(reserve_test_snapshot(
+            "mock-legacy-backup",
+            "acct-exhausted-legacy",
+            95.0,
+            "legacy@example.com",
+        ))
+        .await
+        .unwrap();
+    let agent = backup_chain_agent(
+        &engine,
+        &repo_path,
+        ModelTarget {
+            provider: "mock-legacy-backup".into(),
+            model: "backup-model".into(),
+            reasoning_effort: "high".into(),
+        },
+    )
+    .await;
+    let thread = engine
+        .create_root_thread(&agent.id, "legacy reserve failover", Some(&repo_path))
+        .await
+        .unwrap();
+
+    let err = engine
+        .execute_turn(&thread.id, "background backup", CreatedBy::System, false)
+        .await
+        .expect_err("unknown legacy host identity must not consume exhausted metered reserve");
+    assert!(
+        err.to_string().contains("identity needs verification"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(*backup_executions.lock().unwrap(), 0);
+    let failed_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ? AND provider = 'mock' AND usage_status = 'UNAVAILABLE'",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(failed_rows, 1);
+
+    engine
+        .execute_turn(&thread.id, "interactive backup", CreatedBy::User, false)
+        .await
+        .expect("interactive user turns retain the documented reserve exemption");
+    assert_eq!(*backup_executions.lock().unwrap(), 1);
+
+    let unmetered_agent = backup_chain_agent(
+        &engine,
+        &repo_path,
+        ModelTarget {
+            provider: "mock-unmetered-backup".into(),
+            model: "backup-model".into(),
+            reasoning_effort: "high".into(),
+        },
+    )
+    .await;
+    let unmetered_thread = engine
+        .create_root_thread(&unmetered_agent.id, "unmetered legacy backup", Some(&repo_path))
+        .await
+        .unwrap();
+    engine
+        .execute_turn(
+            &unmetered_thread.id,
+            "background unmetered backup",
+            CreatedBy::System,
+            false,
+        )
+        .await
+        .expect("providers with no metered account configuration retain offline fallback behavior");
+    assert_eq!(*unmetered_executions.lock().unwrap(), 1);
+}
