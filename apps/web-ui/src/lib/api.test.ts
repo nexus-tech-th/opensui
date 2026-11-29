@@ -83,12 +83,14 @@ describe('Wave 3 API wire contract', () => {
     expect(JSON.stringify(reply)).not.toContain('hunter2-raw');
   });
 
-  it('scrubs the secret from an error even if a server echoes it back', async () => {
-    fetchMock.mockResolvedValue(new Response('rejected value hunter2-raw: too short', { status: 400 }));
-    const failure = (await api.createSecret({ name: 'x', value: 'hunter2-raw' }).catch((error: unknown) => error)) as ApiError;
+  it('returns an opaque error without leaking raw or long echoed secrets', async () => {
+    const longSecret = `-----BEGIN PRIVATE KEY-----\n${'MIIEpAIBAAKCAQEA'.repeat(60)}\n-----END PRIVATE KEY-----`;
+    fetchMock.mockResolvedValue(new Response(`rejected value ${longSecret}: too short`, { status: 400 }));
+    const failure = (await api.createSecret({ name: 'x', value: longSecret }).catch((error: unknown) => error)) as ApiError;
     expect(failure.status).toBe(400);
-    expect(failure.message).not.toContain('hunter2-raw');
-    expect(failure.message).toContain('[redacted]');
+    expect(failure.message).not.toContain('BEGIN PRIVATE KEY');
+    expect(failure.message).not.toContain('MIIEpAIBAAKCAQEA');
+    expect(failure.message).toMatch(/rejected the secret/i);
   });
 
   it('refuses a secret reply that carries no vault reference', async () => {

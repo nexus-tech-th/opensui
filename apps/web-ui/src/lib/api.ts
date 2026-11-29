@@ -121,7 +121,7 @@ export function isUnauthorizedError(error: unknown): boolean {
 const MAX_ERROR_LENGTH = 400;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-function readErrorMessage(body: string, status: number, statusText: string): string {
+function readErrorMessage(body: string, status: number, statusText: string, redactSecrets?: string[]): string {
   let message = body;
   try {
     const parsed = JSON.parse(body) as { message?: unknown; error?: unknown };
@@ -131,7 +131,24 @@ function readErrorMessage(body: string, status: number, statusText: string): str
     // Plain-text error bodies are used as they are.
   }
   if (/^\s*<(!doctype|html)/i.test(message)) message = `The daemon returned an HTML error page (HTTP ${status})`;
-  return (message.trim() || statusText || `Request failed (HTTP ${status})`).slice(0, MAX_ERROR_LENGTH);
+  let cleaned = message.trim() || statusText || `Request failed (HTTP ${status})`;
+  if (redactSecrets) {
+    for (const secret of redactSecrets) {
+      cleaned = scrubSecret(cleaned, secret);
+    }
+  }
+  return cleaned.slice(0, MAX_ERROR_LENGTH);
+}
+
+function opaqueSecretError(status: number, fallback: string): ApiError {
+  if (status === 400) return new ApiError('The daemon rejected the secret (check minimum length and format).', status);
+  if (status === 401 || status === 403) return new ApiError('Daemon session is locked or unauthorized. Unlock and retry.', status);
+  if (status === 404) return new ApiError('This secret request no longer exists on the daemon.', status);
+  if (status === 409) return new ApiError('This secret request was already fulfilled or cancelled.', status);
+  if (status === 410) return new ApiError('This secret request has expired.', status);
+  if (status === 413) return new ApiError('The secret exceeds the daemon maximum size limit.', status);
+  if (status === 0) return new ApiError('Cannot reach the OpenSUI daemon vault.', 0);
+  return new ApiError(fallback, status);
 }
 
 interface AuthSessionMemory {
@@ -200,6 +217,10 @@ function csrfHeaderName(): 'x-opensui-csrf' {
 interface SendOptions {
   skipAuthorization?: boolean;
   idempotencyKey?: string;
+  /** Never retain raw server error body bytes in thrown ApiError messages (used for secret delivery). */
+  suppressErrorBody?: boolean;
+  /** Scrub exact secrets from raw response error text before any truncation. */
+  redactSecrets?: string[];
 }
 
 async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, options: SendOptions = {}): Promise<Response> {
@@ -237,9 +258,21 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
   }
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    const message = readErrorMessage(body, response.status, response.statusText);
+    const csrfRejected = response.status === 403 && (
+      body.trim() === 'csrf_required'
+      || (() => {
+        try {
+          const parsed = JSON.parse(body) as { error?: unknown; message?: unknown };
+          return parsed.error === 'csrf_required' || parsed.message === 'csrf_required';
+        } catch {
+          return false;
+        }
+      })()
+    );
+    const message = options.suppressErrorBody
+      ? `Request failed (HTTP ${response.status})`
+      : readErrorMessage(body, response.status, response.statusText, options.redactSecrets);
     const error = new ApiError(message, response.status);
-    const csrfRejected = error.status === 403 && message === 'csrf_required';
     if (error.status === 401 || csrfRejected) {
       // A later central rehydrate must probe the daemon again rather than reusing stale auth memory
       // or a rejected memory-only bearer token. Ordinary permission/scope 403s are operation
@@ -547,11 +580,10 @@ export const api = {
   createSecret: async (body: CreateSecretRequest): Promise<CreateSecretResponse> => {
     let reply: CreateSecretResponse;
     try {
-      reply = await post<CreateSecretResponse>('/api/secrets', body);
+      reply = await post<CreateSecretResponse>('/api/secrets', body, { suppressErrorBody: true });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Secret submission failed';
       const status = error instanceof ApiError ? error.status : 0;
-      throw new ApiError(scrubSecret(message, body.value), status);
+      throw opaqueSecretError(status, 'The daemon could not store the secret in the vault.');
     }
     if (!reply?.secret_ref) throw new ApiError('The daemon did not return a vault reference', 502);
     return reply;
@@ -636,7 +668,7 @@ export const api = {
   listNotificationWebhooks: async (): Promise<NotificationWebhookDto[]> =>
     unwrapArray<NotificationWebhookDto>(await request<unknown>('/api/notifications/webhooks'), ['webhooks']),
   createNotificationWebhook: (body: CreateNotificationWebhookRequest) =>
-    post<NotificationWebhookDto>('/api/notifications/webhooks', body),
+    post<NotificationWebhookDto>('/api/notifications/webhooks', body, { redactSecrets: [body.url] }),
   deleteNotificationWebhook: (id: string) => del<DeleteNotificationWebhookResponseDto>(`/api/notifications/webhooks/${encodeId(id)}`),
 
   listIcsTokens: async (): Promise<IcsFeedTokenDto[]> =>
@@ -688,11 +720,10 @@ export const api = {
     post<SecretRequestDto>('/api/secrets/requests', body),
   fulfillSecretRequest: async (requestId: string, value: string): Promise<SecretRequestDto> => {
     try {
-      return await post<SecretRequestDto>(`/api/secrets/requests/${encodeId(requestId)}/fulfill`, { value });
+      return await post<SecretRequestDto>(`/api/secrets/requests/${encodeId(requestId)}/fulfill`, { value }, { suppressErrorBody: true });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Secret fulfillment failed';
       const status = error instanceof ApiError ? error.status : 0;
-      throw new ApiError(scrubSecret(message, value), status);
+      throw opaqueSecretError(status, 'The daemon could not store the secret in the vault.');
     }
   },
   cancelSecretRequest: (requestId: string) =>

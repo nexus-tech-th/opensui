@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Bell,
@@ -8,6 +8,8 @@ import {
   CircleAlert,
   Clock3,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileDiff,
   KeyRound,
   Lock,
@@ -26,8 +28,10 @@ import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, RiskBadge, Stat } from '../../components/ui/primitives';
 import { checksTone, sortAttention, type Tone } from '../../lib/status';
 import { cx, timeAgo } from '../../lib/utils';
+import { api, ApiError } from '../../lib/api';
 import { useWorkspace } from '../../state/workspace';
-import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto } from '../../types/protocol';
+import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, SecretRequestDto } from '../../types/protocol';
+import { SecretRequestCard } from './SecretRequestCard';
 
 const kindMeta: Record<AttentionKind, { icon: typeof Bell; label: string; tone: Tone }> = {
   DIFF_APPROVAL: { icon: FileDiff, label: 'PR / Diff Approval', tone: 'good' },
@@ -49,6 +53,12 @@ export function attentionMeta(kind: string): { icon: typeof Bell; label: string;
 function SecretInput({ item }: { item: AttentionItem }) {
   const { state, provideSecret, retrySecretResolve } = useWorkspace();
   const inputRef = useRef<HTMLInputElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [tooShort, setTooShort] = useState(false);
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (input) input.type = visible ? 'text' : 'password';
+  }, [visible]);
   const busy = Boolean(state.busy[`attention:${item.id}`]);
   const storedAs = state.vaultReceipts[item.id];
 
@@ -59,7 +69,7 @@ function SecretInput({ item }: { item: AttentionItem }) {
         <span className="min-w-0 flex-1 text-xs text-ink">
           Stored in the vault as <b className="font-mono font-semibold break-all">{storedAs}</b>, but the request is still open. No need to paste it again.
         </span>
-        <button type="button" disabled={busy} onClick={() => void retrySecretResolve(item)} className="cute-button">
+        <button type="button" disabled={busy} onClick={() => void retrySecretResolve(item)} className="cute-button min-h-11">
           {busy ? 'Retrying…' : 'Retry resolving'}
         </button>
       </div>
@@ -67,38 +77,65 @@ function SecretInput({ item }: { item: AttentionItem }) {
   }
 
   return (
-    <form
-      className="mt-3 flex flex-col gap-2 sm:flex-row"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const input = inputRef.current;
-        if (!input?.value) return;
-        const submission = provideSecret(item, input.value);
-        input.value = '';
-        void submission;
-      }}
-    >
-      <label className="relative flex-1">
-        <span className="sr-only">Secret value for {item.title}</span>
-        <Lock className="absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ink-3" aria-hidden />
-        <input
-          ref={inputRef}
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="Paste once — sent to the daemon vault, never to chat"
-          className="field pl-9!"
-        />
-      </label>
-      <button type="submit" disabled={busy} className="cute-button min-h-9">
-        {busy ? 'Storing…' : 'Provide once'}
-      </button>
-    </form>
+    <>
+      <form
+        className="mt-3 flex flex-col gap-2 sm:flex-row"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const input = inputRef.current;
+          if (!input) return;
+          const value = input.value;
+          input.value = '';
+          setTooShort(false);
+          if (new TextEncoder().encode(value.trim()).length < 6) {
+            setTooShort(true);
+            input.focus();
+            return;
+          }
+          void provideSecret(item, value);
+        }}
+      >
+        <div className="relative flex-1">
+          <label htmlFor={`legacy-secret-value-${item.id}`} className="sr-only">Secret value for {item.title}</label>
+          <Lock className="absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ink-3" aria-hidden />
+          <input
+            id={`legacy-secret-value-${item.id}`}
+            ref={inputRef}
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Paste once — sent to the daemon vault, never to chat"
+            className="field min-h-11 pr-12 pl-9!"
+          />
+          <button
+            type="button"
+            aria-label={visible ? 'Hide secret' : 'Show secret'}
+            onClick={() => {
+              const input = inputRef.current;
+              if (!input) return;
+              input.type = input.type === 'password' ? 'text' : 'password';
+              setVisible(input.type === 'text');
+            }}
+            className="ghost-button absolute top-1/2 right-0.5 size-11 -translate-y-1/2"
+          >
+            {visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+          </button>
+        </div>
+        <button type="submit" disabled={busy} className="cute-button min-h-11">
+          {busy ? 'Storing…' : 'Provide once'}
+        </button>
+      </form>
+      {tooShort && (
+        <p role="alert" className="mt-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs font-medium text-warn">
+          Secrets must be at least 6 non-whitespace bytes. Nothing was sent.
+        </p>
+      )}
+    </>
   );
 }
 
 function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
-  const { state, loadPrGuide } = useWorkspace();
+  const { state, loadPrGuide, setPrGuide, notify } = useWorkspace();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const guide = state.prGuidesById[pr.id];
@@ -131,7 +168,7 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
             {pr.status !== 'open' && <span className="chip">{pr.status.replaceAll('_', ' ')}</span>}
           </div>
           {pr.url && /^https?:\/\//i.test(pr.url) && (
-            <a href={pr.url} target="_blank" rel="noreferrer noopener" className="ghost-button -mt-1 -mr-1 size-8 shrink-0" aria-label={`Open pull request #${pr.number}`}>
+            <a href={pr.url} target="_blank" rel="noreferrer noopener" className="ghost-button -mt-1 -mr-1 size-11 shrink-0" aria-label={`Open pull request #${pr.number}`}>
               <ExternalLink className="size-4" />
             </a>
           )}
@@ -146,7 +183,7 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
         {open && (
           <div className="inset mt-3 p-3">
             {loading && <div className="hint">Summoning the 60-second guide…</div>}
-            {!loading && guide && <PrGuide guide={guide} prRisk={pr.risk_level} />}
+            {!loading && guide && <PrGuide guide={guide} prRisk={pr.risk_level} onNotice={notify} onRegenerated={setPrGuide} />}
             {!loading && !guide && (
               <div className="hint">
                 No guide available. <button type="button" className="underline underline-offset-2" onClick={() => void loadPrGuide(pr.id)}>Retry</button>
@@ -157,7 +194,7 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <PrDecision pr={pr} />
-          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} className="ghost-button h-8 px-2 max-md:h-10">
+          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} className="ghost-button min-h-11 px-2">
             {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
             ดู 60s Review Guide
           </button>
@@ -224,7 +261,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
 
         {item.kind === 'DIFF_APPROVAL' && (
           <div className="mt-2">
-            <button type="button" onClick={() => setGuideOpen((open) => !open)} aria-expanded={guideOpen} className="ghost-button -ml-2 h-8 px-2 text-accent!">
+            <button type="button" onClick={() => setGuideOpen((open) => !open)} aria-expanded={guideOpen} className="ghost-button -ml-2 min-h-11 px-2 text-accent!">
               {guideOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
               How to review this in 60 seconds
             </button>
@@ -264,7 +301,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
                   }
                   void resolveAttention(item, option);
                 }}
-                className={cx(primary ? 'cute-button' : 'outline-button', 'max-md:min-h-10')}
+                className={cx(primary ? 'cute-button' : 'outline-button', 'max-md:min-h-11')}
                 data-tone={guarded ? 'warn' : undefined}
               >
                 {option}
@@ -272,7 +309,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
             );
           })}
           {item.thread_id && (
-            <button type="button" onClick={() => selectThread(item.thread_id ?? '')} className="ghost-button h-8 px-2 max-md:h-10">
+            <button type="button" onClick={() => selectThread(item.thread_id ?? '')} className="ghost-button min-h-11 px-2">
               Open thread
               <ArrowUpRight className="size-3.5" />
             </button>
@@ -291,12 +328,153 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
   );
 }
 
+type InboxFilter = 'all' | 'secrets' | 'prs' | 'approvals';
+
+const filterOrder: Array<{ id: InboxFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'secrets', label: 'Secrets' },
+  { id: 'prs', label: 'PRs' },
+  { id: 'approvals', label: 'Approvals' },
+];
+
+function attentionFilterKind(item: AttentionItem): Exclude<InboxFilter, 'all'> {
+  if (item.kind === 'SECRET_REQUEST') return 'secrets';
+  if (item.kind === 'DIFF_APPROVAL') return 'prs';
+  return 'approvals';
+}
+
+function secretExpiryRank(request: SecretRequestDto): number {
+  if (!request.expires_at) return Number.POSITIVE_INFINITY;
+  const parsed = Date.parse(request.expires_at);
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+}
+
+function prUrgencyRank(pr: ForgePrSummaryDto): number {
+  const risk = pr.risk_level.toLowerCase();
+  const checks = pr.checks_state.toLowerCase();
+  const riskRank = risk.includes('high') || risk.includes('critical') ? 0 : risk.includes('medium') ? 1 : risk.includes('low') ? 2 : 1;
+  const checksRank = checks.includes('fail') || checks.includes('error') ? 0 : checks.includes('pass') || checks.includes('success') ? 2 : 1;
+  return riskRank * 10 + checksRank;
+}
+
 export function NeedsYouInbox() {
   const { state } = useWorkspace();
+  const [filter, setFilter] = useState<InboxFilter>('all');
+  const [secretRequests, setSecretRequests] = useState<SecretRequestDto[]>([]);
+  const [secretLoadError, setSecretLoadError] = useState<string | null>(null);
+  const [secretReloadNonce, setSecretReloadNonce] = useState(0);
+  const [fulfilledReceipts, setFulfilledReceipts] = useState<Record<string, SecretRequestDto>>({});
+
   const openItems = sortAttention(state.attention.filter((item) => !item.resolved_at));
-  const openPrs = state.forgePrs.filter((pr) => isOpenPrStatus(pr.status));
-  const unknown = Boolean(state.panelErrors.attention || state.panelErrors.forge);
-  const split = openPrs.length > 0 && openItems.length > 0;
+  const attentionVersion = state.attention.map((item) => `${item.id}:${item.resolved_at ?? 'open'}`).join('|');
+
+  useEffect(() => {
+    if (state.connectionMode !== 'live') {
+      setSecretRequests([]);
+      setSecretLoadError(null);
+      setFulfilledReceipts({});
+      return undefined;
+    }
+    let cancelled = false;
+    api.listSecretRequests()
+      .then((requests) => {
+        if (cancelled) return;
+        setSecretRequests(requests);
+        setSecretLoadError(null);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        // A 404 means an older daemon simply does not know interactive secret requests yet.
+        if (error instanceof ApiError && error.status === 404) {
+          setSecretRequests([]);
+          setSecretLoadError(null);
+          return;
+        }
+        setSecretLoadError(error instanceof Error ? error.message : 'Secret requests could not be loaded');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [state.connectionMode, attentionVersion, secretReloadNonce]);
+
+  const handleSecretUpdated = (updated: SecretRequestDto) => {
+    setSecretRequests((current) => {
+      const exists = current.some((request) => request.id === updated.id);
+      return exists
+        ? current.map((request) => (request.id === updated.id ? updated : request))
+        : [updated, ...current];
+    });
+    if (updated.status === 'FULFILLED') {
+      setFulfilledReceipts((current) => ({ ...current, [updated.id]: updated }));
+    } else {
+      setFulfilledReceipts((current) => {
+        const next = { ...current };
+        delete next[updated.id];
+        return next;
+      });
+    }
+    setSecretReloadNonce((nonce) => nonce + 1);
+  };
+
+  const dismissSecretReceipt = (requestId: string) => {
+    setFulfilledReceipts((current) => {
+      const next = { ...current };
+      delete next[requestId];
+      return next;
+    });
+  };
+
+  const receiptSecrets = Object.values(fulfilledReceipts);
+  const receiptIds = new Set(receiptSecrets.map((request) => request.id));
+  const pendingSecrets = secretRequests
+    .filter((request) => request.status === 'PENDING' && !receiptIds.has(request.id))
+    .slice()
+    .sort((a, b) => secretExpiryRank(a) - secretExpiryRank(b) || a.created_at.localeCompare(b.created_at));
+  const secretCards = new Map<string, SecretRequestDto>();
+  for (const request of [...receiptSecrets, ...pendingSecrets]) {
+    const existing = secretCards.get(request.id);
+    const rank = request.status === 'PENDING' ? 2 : 1;
+    const existingRank = existing?.status === 'PENDING' ? 2 : 1;
+    if (!existing || rank > existingRank || (rank === existingRank && request.created_at > existing.created_at)) {
+      secretCards.set(request.id, request);
+    }
+  }
+  const visibleSecretCards = Array.from(secretCards.values())
+    .sort((a, b) => (a.status === 'PENDING' ? 0 : 1) - (b.status === 'PENDING' ? 0 : 1) || secretExpiryRank(a) - secretExpiryRank(b));
+
+  const dedupedOpenItems = openItems.filter((item) => {
+    if (item.kind !== 'SECRET_REQUEST') return true;
+    return !visibleSecretCards.some((request) =>
+      request.attention_item_id === item.id
+      && Boolean(item.thread_id)
+      && request.thread_id === item.thread_id,
+    );
+  });
+
+  const filteredAttention = dedupedOpenItems.filter((item) => filter === 'all' || attentionFilterKind(item) === filter);
+  const filteredSecrets = visibleSecretCards.filter(() => filter === 'all' || filter === 'secrets');
+  const openPrs = state.forgePrs
+    .filter((pr) => isOpenPrStatus(pr.status))
+    .map((pr, index) => ({ pr, index }))
+    .sort((a, b) => prUrgencyRank(a.pr) - prUrgencyRank(b.pr) || a.index - b.index)
+    .map((entry) => entry.pr);
+  const filteredPrs = openPrs.filter(() => filter === 'all' || filter === 'prs');
+
+  const secretAttentionCount = dedupedOpenItems.filter((item) => attentionFilterKind(item) === 'secrets').length;
+  const prAttentionCount = dedupedOpenItems.filter((item) => attentionFilterKind(item) === 'prs').length;
+  const approvalAttentionCount = dedupedOpenItems.filter((item) => attentionFilterKind(item) === 'approvals').length;
+  const counts: Record<InboxFilter, number> = {
+    all: dedupedOpenItems.length + visibleSecretCards.filter((request) => request.status === 'PENDING').length + openPrs.length,
+    secrets: secretAttentionCount + visibleSecretCards.filter((request) => request.status === 'PENDING').length,
+    prs: prAttentionCount + openPrs.length,
+    approvals: approvalAttentionCount,
+  };
+
+  const waitingCount = counts.all;
+  const visibleCount = filteredAttention.length + filteredSecrets.length + filteredPrs.length;
+  const anyCardsIncludingReceipts = waitingCount + receiptSecrets.length;
+  const unknown = Boolean(state.panelErrors.attention || state.panelErrors.forge || secretLoadError);
+  const split = filteredPrs.length > 0 && (filteredAttention.length + filteredSecrets.length) > 0;
 
   return (
     <Page width={split ? 'max-w-[1180px]' : 'max-w-[760px]'}>
@@ -305,7 +483,7 @@ export function NeedsYouInbox() {
         subtitle="Approvals, decisions, secrets and blockers, most urgent first. Each button acts on its own card only."
         actions={
           <>
-            <Stat value={state.panelErrors.attention && openItems.length === 0 ? '?' : openItems.length} label="waiting" tone={openItems.length > 0 ? 'bad' : undefined} />
+            <Stat value={(state.panelErrors.attention || secretLoadError) && waitingCount === 0 ? '?' : waitingCount} label="waiting" tone={waitingCount > 0 ? 'bad' : undefined} />
             <Stat value={state.panelErrors.forge && openPrs.length === 0 ? '?' : openPrs.length} label="open PRs" />
           </>
         }
@@ -313,26 +491,67 @@ export function NeedsYouInbox() {
 
       <PanelError panel="attention" />
       <PanelError panel="forge" />
+      {secretLoadError && (
+        <div role="alert" className="panel-error flex items-start gap-2 px-3 py-2 text-[13px] font-medium text-ink">
+          <CircleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
+          Secret requests could not be loaded, so this inbox may be incomplete. {secretLoadError}
+        </div>
+      )}
+
+      <div className="card flex max-w-full gap-1 overflow-x-auto p-1" aria-label="Needs You filters">
+        {filterOrder.map((tab) => {
+          const selected = filter === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => setFilter(tab.id)}
+              className={cx(
+                'min-h-11 shrink-0 rounded-[10px] px-3 text-[13px] font-semibold transition-colors',
+                selected ? 'bg-accent-soft text-accent shadow-[inset_0_0_0_1px_var(--accent-soft)]' : 'text-ink-2 hover:bg-hover hover:text-ink',
+              )}
+            >
+              {tab.label} <span className="ml-1 font-mono text-[11px] tabular-nums">{counts[tab.id]}</span>
+            </button>
+          );
+        })}
+      </div>
 
       <div className={cx('grid items-start gap-5', split && 'xl:grid-cols-[minmax(0,1fr)_400px]')}>
-        {openItems.length > 0 && (
+        {(filteredSecrets.length > 0 || filteredAttention.length > 0) && (
           <section className="flex min-w-0 flex-col gap-3">
             <h2 className="eyebrow">Waiting on you</h2>
-            {openItems.map((item) => (
+            {filteredSecrets.map((request) => (
+              <SecretRequestCard
+                key={request.id}
+                request={request}
+                agent={state.agents.find((agent) => agent.id === request.agent_id)}
+                onUpdated={handleSecretUpdated}
+                onDismiss={dismissSecretReceipt}
+              />
+            ))}
+            {filteredAttention.map((item) => (
               <AttentionCard key={item.id} item={item} agent={state.agents.find((agent) => agent.id === item.agent_id)} />
             ))}
           </section>
         )}
 
-        {openPrs.length > 0 && (
+        {filteredPrs.length > 0 && (
           <section className="flex min-w-0 flex-col gap-3">
             <h2 className="eyebrow">Tracked pull requests</h2>
-            {openPrs.map((pr) => <PullRequestCard key={pr.id} pr={pr} />)}
+            {filteredPrs.map((pr) => <PullRequestCard key={pr.id} pr={pr} />)}
           </section>
         )}
       </div>
 
-      {openItems.length === 0 && openPrs.length === 0 && !unknown && (
+      {anyCardsIncludingReceipts > 0 && visibleCount === 0 && (
+        <div className="inset p-4 text-center text-[13px] text-ink-2">
+          No cards in this filter. <button type="button" className="font-semibold text-accent underline underline-offset-2" onClick={() => setFilter('all')}>Show all</button>
+        </div>
+      )}
+
+      {anyCardsIncludingReceipts === 0 && !unknown && (
         <EmptyState title="Inbox zero — beautifully quiet" mascot="calm" mood="PAUSED">
           Nothing needs a decision. Your droplet is taking a little nap.
         </EmptyState>

@@ -188,7 +188,8 @@ interface WorkspaceContextValue {
   clearPairing: () => void;
   clearPairingResult: () => void;
   revokeDevice: (deviceId: string) => Promise<boolean>;
-  loadPrGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
+  loadPrGuide: (prId: string, force?: boolean) => Promise<ForgePrGuideDto | null>;
+  setPrGuide: (guide: ForgePrGuideDto) => void;
   reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string) => Promise<boolean>;
   previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
   scanKnowledge: (repoPath: string) => Promise<KnowledgeScanResultDto | null>;
@@ -1452,10 +1453,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [fail, notify, runExclusive],
   );
 
+  const setPrGuide = useCallback((guide: ForgePrGuideDto) => {
+    dispatch({ type: 'set-pr-guide', guide });
+  }, []);
+
   const loadPrGuide = useCallback(
-    async (prId: string): Promise<ForgePrGuideDto | null> => {
+    async (prId: string, force = false): Promise<ForgePrGuideDto | null> => {
       const cached = stateRef.current.prGuidesById[prId];
-      if (cached) return cached;
+      if (cached && !force) return cached;
       try {
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
         dispatch({ type: 'set-pr-guide', guide });
@@ -1603,6 +1608,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       clearPairingResult,
       revokeDevice,
       loadPrGuide,
+      setPrGuide,
       reviewPullRequest,
       previewRoute,
       scanKnowledge,
@@ -1669,6 +1675,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       clearPairingResult,
       revokeDevice,
       loadPrGuide,
+      setPrGuide,
       reviewPullRequest,
       previewRoute,
       scanKnowledge,

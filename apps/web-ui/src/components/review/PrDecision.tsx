@@ -42,10 +42,10 @@ export function PrDecision({ pr }: { pr: ForgePrSummaryDto }) {
           />
         </label>
         <div className="mt-2 flex flex-wrap gap-2">
-          <button type="submit" disabled={busy} className="danger-solid">
+          <button type="submit" disabled={busy} className="danger-solid min-h-11">
             {busy ? 'Sending…' : 'Send change request'}
           </button>
-          <button type="button" onClick={() => setCommenting(false)} className="outline-button">
+          <button type="button" onClick={() => setCommenting(false)} className="outline-button min-h-11">
             Back
           </button>
         </div>
@@ -55,10 +55,10 @@ export function PrDecision({ pr }: { pr: ForgePrSummaryDto }) {
 
   return (
     <>
-      <button type="button" disabled={busy} onClick={() => void reviewPullRequest(pr.id, 'approve')} className="cute-button max-md:min-h-10">
+      <button type="button" disabled={busy} onClick={() => void reviewPullRequest(pr.id, 'approve')} className="cute-button min-h-11">
         <Check className="size-4" /> {busy ? 'Sending…' : `Approve PR #${pr.number}`}
       </button>
-      <button type="button" disabled={busy} onClick={() => setCommenting(true)} className="outline-button max-md:min-h-10" data-tone="bad">
+      <button type="button" disabled={busy} onClick={() => setCommenting(true)} className="outline-button min-h-11" data-tone="bad">
         Request Changes
       </button>
     </>

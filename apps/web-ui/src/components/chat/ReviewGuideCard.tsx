@@ -10,7 +10,7 @@ function strings(value: unknown): string[] {
 }
 
 export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown> }) {
-  const { state, resolveAttention, loadPrGuide, setActiveView } = useWorkspace();
+  const { state, resolveAttention, loadPrGuide, setPrGuide, setActiveView, notify } = useWorkspace();
   const [expanded, setExpanded] = useState(false);
   const [loadingGuide, setLoadingGuide] = useState(false);
   const binding = resolveReviewBinding(metadata, state.attention, state.forgePrs);
@@ -65,7 +65,7 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
       {expanded && (
         <div className="mx-3 mb-3 border-t border-line pt-3 text-[13px] text-ink-2">
           {loadingGuide && <div>Fetching the review guide…</div>}
-          {guide && <PrGuide guide={guide} prRisk={binding.kind === 'pr' ? binding.pr.risk_level : undefined} />}
+          {guide && <PrGuide guide={guide} prRisk={binding.kind === 'pr' ? binding.pr.risk_level : undefined} onNotice={notify} onRegenerated={setPrGuide} />}
           {evidence.length > 0 ? (
             <div className={guide ? 'mt-3' : undefined}>
               <div className="font-semibold text-ink">Evidence attached to this message</div>
@@ -82,23 +82,23 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
       )}
 
       <div className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken/60 px-3 py-2.5">
-        <button type="button" onClick={() => void toggle()} aria-expanded={expanded} className="outline-button max-md:min-h-10">
+        <button type="button" onClick={() => void toggle()} aria-expanded={expanded} className="outline-button min-h-11">
           {expanded ? <ChevronUp className="size-4" /> : <Play className="size-3.5" />}
           ดู 60s Review Guide
         </button>
         {binding.kind === 'pr' && <PrDecision pr={binding.pr} />}
         {binding.kind === 'attention' && approve && (
-          <button type="button" disabled={attentionBusy} onClick={() => void resolveAttention(binding.item, approve)} className="cute-button max-md:min-h-10">
+          <button type="button" disabled={attentionBusy} onClick={() => void resolveAttention(binding.item, approve)} className="cute-button min-h-11">
             {attentionBusy ? 'Sending…' : approve}
           </button>
         )}
         {binding.kind === 'attention' && reject && (
-          <button type="button" disabled={attentionBusy} onClick={() => void resolveAttention(binding.item, reject)} className="outline-button max-md:min-h-10" data-tone="bad">
+          <button type="button" disabled={attentionBusy} onClick={() => void resolveAttention(binding.item, reject)} className="outline-button min-h-11" data-tone="bad">
             {reject}
           </button>
         )}
         {(binding.kind === 'unbound' || (binding.kind === 'attention' && !approve && !reject)) && (
-          <button type="button" onClick={() => setActiveView('attention')} className="outline-button max-md:min-h-10">
+          <button type="button" onClick={() => setActiveView('attention')} className="outline-button min-h-11">
             <Bell className="size-4" /> Open Needs You
           </button>
         )}

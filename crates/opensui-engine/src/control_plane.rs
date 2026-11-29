@@ -1479,6 +1479,34 @@ impl OrchestratorEngine {
         let decision: Value = serde_json::from_str(&row.get::<String, _>("decision_summary_json"))?;
         let stops: Value = serde_json::from_str(&row.get::<String, _>("stops_json"))?;
         let heat: Value = serde_json::from_str(&row.get::<String, _>("risk_heatmap_json"))?;
+        let architecture_flow: Value =
+            serde_json::from_str(&row.get::<String, _>("architecture_flow_json"))
+                .unwrap_or_else(|_| json!([]));
+        let verification_proof: Value =
+            serde_json::from_str(&row.get::<String, _>("verification_proof_json"))
+                .unwrap_or_else(|_| json!({}));
+        let mechanical_groups: Value =
+            serde_json::from_str(&row.get::<String, _>("mechanical_groups_json"))
+                .unwrap_or_else(|_| json!([]));
+        let coverage: Value = serde_json::from_str(&row.get::<String, _>("coverage_json"))
+            .unwrap_or_else(|_| json!({}));
+        let head_sha: String = row.get("head_sha");
+        let guide_version: i64 = row.get("guide_version");
+        let generated_at: Option<String> = row.try_get("generated_at").ok().flatten();
+        let unified_diff = sqlx::query_scalar::<_, String>(
+            "SELECT snapshot_json FROM pull_requests WHERE id = ? LIMIT 1",
+        )
+        .bind(pr_id)
+        .fetch_optional(self.db().pool())
+        .await?
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|snapshot| {
+            snapshot
+                .get("unified_diff")
+                .and_then(Value::as_str)
+                .filter(|diff| !diff.trim().is_empty())
+                .map(str::to_string)
+        });
         let risk = heat
             .as_array()
             .and_then(|a| a.first())
@@ -1501,16 +1529,31 @@ impl OrchestratorEngine {
         } else {
             "insufficient_diff_evidence"
         };
-        let out = json!({
+        let mut out = json!({
             "pr_id": pr_id,
+            "head_sha": head_sha,
+            "guide_version": guide_version,
+            "generated_at": generated_at,
             "summary": decision.get("one_liner").and_then(Value::as_str).unwrap_or("Review this pull request"),
             "risk_level": risk,
             "estimated_review_seconds": decision.get("estimated_review_seconds").and_then(Value::as_u64).unwrap_or(60),
+            "decision_summary": decision,
+            "risk_heatmap": heat,
+            "architecture_flow": architecture_flow,
+            "verification_proof": verification_proof,
+            "stops": stops,
+            "mechanical_groups": mechanical_groups,
+            "coverage": coverage,
             "walkthrough_steps": steps,
             "status": status,
             "coverage_complete": coverage_complete,
             "evidence_state": evidence_state,
         });
+        if let Some(diff) = unified_diff {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("unified_diff".to_string(), Value::String(diff));
+            }
+        }
         Ok(self.redaction().redact_json(&out))
     }
 
