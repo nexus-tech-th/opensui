@@ -261,6 +261,55 @@ impl McpServer {
             "wiki_list" => self.backend.wiki_list(caller, args).await,
             "pull_request_watch" => self.backend.pull_request_watch(caller, args).await,
             "quota_probe" => self.backend.quota_probe(caller, args).await,
+            "project_list" => self.backend.project_list(caller).await,
+            "project_request_confirmation" => {
+                let task_summary = req_str(&args, "task_summary")?;
+                let reason = req_str(&args, "reason")?;
+                let candidate_project_ids: Vec<String> = match args.get("candidate_project_ids") {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                        McpError::InvalidParams(
+                            "`candidate_project_ids` must be an array of strings".into(),
+                        )
+                    })?,
+                };
+                let normalized = json!({
+                    "project_id": opt_str(&args, "project_id")?,
+                    "candidate_project_ids": candidate_project_ids,
+                    "task_summary": task_summary,
+                    "reason": reason,
+                    "group_id": opt_str(&args, "group_id")?,
+                });
+                self.backend
+                    .project_request_confirmation(caller, normalized)
+                    .await
+            }
+            "channel_history_recent" => {
+                let group_id = req_str(&args, "group_id")?;
+                let limit = clamped_i64_arg(&args, "limit", 50, 1, 100)?;
+                let before_message_id = opt_str(&args, "before_message_id")?;
+                self.backend
+                    .channel_history_recent(caller, group_id, limit, before_message_id)
+                    .await
+            }
+            "channel_history_search" => {
+                let group_id = req_str(&args, "group_id")?;
+                let query = req_str(&args, "query")?;
+                let sender = opt_str(&args, "sender")?;
+                let limit = clamped_i64_arg(&args, "limit", 50, 1, 100)?;
+                self.backend
+                    .channel_history_search(caller, group_id, query, sender, limit)
+                    .await
+            }
+            "channel_history_around" => {
+                let group_id = req_str(&args, "group_id")?;
+                let message_id = req_str(&args, "message_id")?;
+                let before = clamped_i64_arg(&args, "before", 10, 0, 50)?;
+                let after = clamped_i64_arg(&args, "after", 10, 0, 50)?;
+                self.backend
+                    .channel_history_around(caller, group_id, message_id, before, after)
+                    .await
+            }
             other => Err(McpError::ToolNotAllowed {
                 tool: other.to_string(),
             }),
@@ -285,6 +334,32 @@ fn req_str<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a str, McpErr
     args.get(key)
         .and_then(|v| v.as_str())
         .ok_or_else(|| McpError::InvalidParams(format!("missing string field `{key}`")))
+}
+
+fn opt_str<'a>(args: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, McpError> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| McpError::InvalidParams(format!("`{key}` must be a string"))),
+    }
+}
+
+fn clamped_i64_arg(
+    args: &serde_json::Value,
+    key: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, McpError> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default.clamp(min, max)),
+        Some(value) => value
+            .as_i64()
+            .map(|number| number.clamp(min, max))
+            .ok_or_else(|| McpError::InvalidParams(format!("`{key}` must be an integer"))),
+    }
 }
 
 fn ok_resp(id: serde_json::Value, result: serde_json::Value) -> JsonRpcResponse {
@@ -316,6 +391,7 @@ fn plan_mode_denies_tool(name: &str) -> bool {
             | "thread_organize"
             | "send_teammate_message"
             | "channel_post"
+            | "project_request_confirmation"
             | "request_secret"
             | "pull_request_watch"
             | "quota_probe"
@@ -398,6 +474,41 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
             "inputSchema": { "type": "object", "required": ["channel_id", "body"], "properties": { "channel_id": { "type": "string" }, "body": { "type": "string" }, "reply_to_id": { "type": "string" }, "reply_required": { "type": "boolean" }, "causation_id": { "type": "string" } } }
         }),
         json!({
+            "name": "project_list",
+            "description": "List active team projects visible to this control-plane session for deterministic project routing.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "project_request_confirmation",
+            "description": "Create a durable project-selection confirmation request for an external channel when routing is absent or ambiguous. Owner/allowed-approver policy and single-winner resolution are enforced by the control plane.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_summary", "reason"],
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "candidate_project_ids": { "type": "array", "items": { "type": "string" } },
+                    "task_summary": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "group_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "channel_history_recent",
+            "description": "Read the canonical deduplicated recent history of an authorized external chat group in chronological order.",
+            "inputSchema": { "type": "object", "required": ["group_id"], "properties": { "group_id": { "type": "string" }, "limit": { "type": "integer" }, "before_message_id": { "type": "string" } } }
+        }),
+        json!({
+            "name": "channel_history_search",
+            "description": "Safely full-text search the canonical deduplicated history of an authorized external chat group, optionally filtered by sender.",
+            "inputSchema": { "type": "object", "required": ["group_id", "query"], "properties": { "group_id": { "type": "string" }, "query": { "type": "string" }, "sender": { "type": "string" }, "limit": { "type": "integer" } } }
+        }),
+        json!({
+            "name": "channel_history_around",
+            "description": "Read an exact chronological context window around one canonical external chat message for reply-quote and evidence inspection.",
+            "inputSchema": { "type": "object", "required": ["group_id", "message_id"], "properties": { "group_id": { "type": "string" }, "message_id": { "type": "string" }, "before": { "type": "integer" }, "after": { "type": "integer" } } }
+        }),
+        json!({
             "name": "request_secret",
             "description": "Request a private secret through a masked human card. The response later references only an opaque vault secret_ref; never ask for plaintext in chat.",
             "inputSchema": { "type": "object", "required": ["label", "reason"], "properties": { "label": { "type": "string" }, "reason": { "type": "string" }, "thread_id": { "type": "string" }, "expires_in_seconds": { "type": "integer" } } }
@@ -473,4 +584,557 @@ fn catalog_definitions() -> Vec<serde_json::Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::McpSessionRegistry;
+    use async_trait::async_trait;
+    use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct StubBackend {
+        calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    }
+
+    impl StubBackend {
+        fn record(
+            &self,
+            tool: &str,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.calls
+                .lock()
+                .expect("stub backend calls")
+                .push((tool.to_string(), args.clone()));
+            Ok(json!({ "tool": tool, "args": args }))
+        }
+
+        fn unsupported<T>() -> Result<T, McpError> {
+            Err(McpError::Internal("stub backend method not used".into()))
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().expect("stub backend calls").len()
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlaneBackend for StubBackend {
+        async fn orchestrator_capabilities(
+            &self,
+            _caller: &SessionClaims,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn delegate_task(
+            &self,
+            _caller: &SessionClaims,
+            _request: DelegateTaskRequest,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn task_status(
+            &self,
+            _caller: &SessionClaims,
+            _task_id: &str,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn task_cancel(
+            &self,
+            _caller: &SessionClaims,
+            _task_id: &str,
+            _reason: Option<&str>,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn submit_output(
+            &self,
+            _caller: &SessionClaims,
+            _output: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn thread_read(
+            &self,
+            _caller: &SessionClaims,
+            _thread_id: &str,
+            _after_seq: i64,
+            _limit: i64,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn thread_send(
+            &self,
+            _caller: &SessionClaims,
+            _thread_id: &str,
+            _message: &str,
+            _mode: QueueMode,
+            _fresh_context: bool,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn thread_transfer(
+            &self,
+            _caller: &SessionClaims,
+            _action: &str,
+            _source_thread_id: Option<&str>,
+            _target_thread_id: Option<&str>,
+            _title: Option<&str>,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn thread_organize(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn send_teammate_message(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn channel_post(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn request_secret(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn ask_user(
+            &self,
+            _caller: &SessionClaims,
+            _title: &str,
+            _summary: &str,
+            _options: Vec<String>,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn routine_no_update(
+            &self,
+            _caller: &SessionClaims,
+            _note: Option<&str>,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn mission_status(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn context_pack_get(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn directive_search(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn quota_status(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn forge_pr_status(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn forge_read_pr_guide(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn sandbox_capabilities(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn mission_dag(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn takeover_status(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn wiki_list(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn pull_request_watch(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn quota_probe(
+            &self,
+            _caller: &SessionClaims,
+            _args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            Self::unsupported()
+        }
+
+        async fn project_list(
+            &self,
+            _caller: &SessionClaims,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("project_list", json!({}))
+        }
+
+        async fn project_request_confirmation(
+            &self,
+            _caller: &SessionClaims,
+            args: serde_json::Value,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record("project_request_confirmation", args)
+        }
+
+        async fn channel_history_recent(
+            &self,
+            _caller: &SessionClaims,
+            group_id: &str,
+            limit: i64,
+            before_message_id: Option<&str>,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record(
+                "channel_history_recent",
+                json!({
+                    "group_id": group_id,
+                    "limit": limit,
+                    "before_message_id": before_message_id,
+                }),
+            )
+        }
+
+        async fn channel_history_search(
+            &self,
+            _caller: &SessionClaims,
+            group_id: &str,
+            query: &str,
+            sender: Option<&str>,
+            limit: i64,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record(
+                "channel_history_search",
+                json!({
+                    "group_id": group_id,
+                    "query": query,
+                    "sender": sender,
+                    "limit": limit,
+                }),
+            )
+        }
+
+        async fn channel_history_around(
+            &self,
+            _caller: &SessionClaims,
+            group_id: &str,
+            message_id: &str,
+            before: i64,
+            after: i64,
+        ) -> Result<serde_json::Value, McpError> {
+            self.record(
+                "channel_history_around",
+                json!({
+                    "group_id": group_id,
+                    "message_id": message_id,
+                    "before": before,
+                    "after": after,
+                }),
+            )
+        }
+    }
+
+    fn test_server() -> (McpServer, String, StubBackend) {
+        let sessions = McpSessionRegistry::new();
+        let backend = StubBackend::default();
+        let token = sessions.issue_token(
+            "thr_test",
+            "agt_test",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+        );
+        let server = McpServer::new(sessions, Arc::new(backend.clone()));
+        (server, token, backend)
+    }
+
+    async fn call_tool(
+        server: &McpServer,
+        token: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let response = server
+            .handle_rpc(
+                token,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "tools/call".into(),
+                    params: json!({ "name": name, "arguments": arguments }),
+                },
+            )
+            .await;
+        response.result.expect("tool call result")
+    }
+
+    #[tokio::test]
+    async fn tools_list_contains_all_project_and_channel_history_tools() {
+        let (server, token, _backend) = test_server();
+        let response = server
+            .handle_rpc(
+                &token,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "tools/list".into(),
+                    params: json!({}),
+                },
+            )
+            .await;
+        let tools = response
+            .result
+            .and_then(|result| result.get("tools").cloned())
+            .and_then(|tools| tools.as_array().cloned())
+            .expect("tools list array");
+        let names = tools
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
+            .collect::<Vec<_>>();
+        for expected in [
+            "project_list",
+            "project_request_confirmation",
+            "channel_history_recent",
+            "channel_history_search",
+            "channel_history_around",
+        ] {
+            assert!(names.contains(&expected), "missing MCP tool {expected}");
+        }
+
+        let confirmation = tools
+            .iter()
+            .find(|tool| {
+                tool.get("name").and_then(|name| name.as_str())
+                    == Some("project_request_confirmation")
+            })
+            .expect("confirmation schema");
+        let required = confirmation
+            .pointer("/inputSchema/required")
+            .and_then(|required| required.as_array())
+            .expect("confirmation required array");
+        assert!(required.iter().any(|value| value == "task_summary"));
+        assert!(required.iter().any(|value| value == "reason"));
+    }
+
+    #[tokio::test]
+    async fn project_and_channel_tools_validate_normalize_clamp_and_dispatch() {
+        let (server, token, backend) = test_server();
+
+        let project_list = call_tool(&server, &token, "project_list", json!({})).await;
+        assert!(project_list.get("isError").is_none());
+        assert_eq!(project_list["structuredContent"]["tool"], "project_list");
+
+        let confirmation = call_tool(
+            &server,
+            &token,
+            "project_request_confirmation",
+            json!({
+                "project_id": "prj_1",
+                "candidate_project_ids": ["prj_1", "prj_2"],
+                "task_summary": "Fix checkout regression",
+                "reason": "ambiguous project mention",
+                "group_id": "ecg_1"
+            }),
+        )
+        .await;
+        assert!(confirmation.get("isError").is_none());
+        assert_eq!(
+            confirmation["structuredContent"]["args"]["candidate_project_ids"],
+            json!(["prj_1", "prj_2"])
+        );
+        assert_eq!(
+            confirmation["structuredContent"]["args"]["task_summary"],
+            "Fix checkout regression"
+        );
+
+        let recent = call_tool(
+            &server,
+            &token,
+            "channel_history_recent",
+            json!({ "group_id": "ecg_1", "limit": 10_000, "before_message_id": "ecm_9" }),
+        )
+        .await;
+        assert_eq!(recent["structuredContent"]["args"]["limit"], 100);
+        assert_eq!(
+            recent["structuredContent"]["args"]["before_message_id"],
+            "ecm_9"
+        );
+
+        let search = call_tool(
+            &server,
+            &token,
+            "channel_history_search",
+            json!({ "group_id": "ecg_1", "query": "foo\" OR (bar*", "sender": "Alice", "limit": -10 }),
+        )
+        .await;
+        assert_eq!(search["structuredContent"]["args"]["limit"], 1);
+        assert_eq!(
+            search["structuredContent"]["args"]["query"],
+            "foo\" OR (bar*"
+        );
+
+        let around = call_tool(
+            &server,
+            &token,
+            "channel_history_around",
+            json!({ "group_id": "ecg_1", "message_id": "ecm_4", "before": 999, "after": -3 }),
+        )
+        .await;
+        assert_eq!(around["structuredContent"]["args"]["before"], 50);
+        assert_eq!(around["structuredContent"]["args"]["after"], 0);
+        assert_eq!(backend.call_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn project_and_channel_tools_reject_missing_or_mistyped_arguments_before_backend() {
+        let (server, token, backend) = test_server();
+        for (tool, arguments) in [
+            (
+                "project_request_confirmation",
+                json!({ "task_summary": "missing reason" }),
+            ),
+            (
+                "project_request_confirmation",
+                json!({ "task_summary": "x", "reason": "y", "candidate_project_ids": "not-array" }),
+            ),
+            ("channel_history_recent", json!({ "limit": 20 })),
+            (
+                "channel_history_recent",
+                json!({ "group_id": "ecg_1", "limit": "twenty" }),
+            ),
+            (
+                "channel_history_recent",
+                json!({ "group_id": "ecg_1", "before_message_id": 42 }),
+            ),
+            ("channel_history_search", json!({ "group_id": "ecg_1" })),
+            ("channel_history_around", json!({ "group_id": "ecg_1" })),
+        ] {
+            let result = call_tool(&server, &token, tool, arguments).await;
+            assert_eq!(
+                result.get("isError"),
+                Some(&json!(true)),
+                "tool {tool} must reject invalid input"
+            );
+            assert!(result["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid params"));
+        }
+        assert_eq!(backend.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_denies_project_confirmation_but_allows_read_only_history_tools() {
+        let sessions = McpSessionRegistry::new();
+        let backend = StubBackend::default();
+        let token = sessions.issue_token_with_mode(
+            "thr_plan",
+            "agt_plan",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            InteractionMode::Plan,
+        );
+        let server = McpServer::new(sessions, Arc::new(backend.clone()));
+
+        let denied = call_tool(
+            &server,
+            &token,
+            "project_request_confirmation",
+            json!({ "task_summary": "x", "reason": "y" }),
+        )
+        .await;
+        assert_eq!(denied.get("isError"), Some(&json!(true)));
+        assert!(denied["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Plan mode"));
+        assert_eq!(backend.call_count(), 0);
+
+        let allowed = call_tool(
+            &server,
+            &token,
+            "channel_history_recent",
+            json!({ "group_id": "ecg_1" }),
+        )
+        .await;
+        assert!(allowed.get("isError").is_none());
+        assert_eq!(backend.call_count(), 1);
+    }
 }
