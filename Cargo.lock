@@ -2089,6 +2089,7 @@ name = "opensui-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "blake3",
  "chrono",
  "futures-util",
@@ -2102,6 +2103,7 @@ dependencies = [
  "opensui-protocol",
  "opensui-quota",
  "opensui-vault",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
