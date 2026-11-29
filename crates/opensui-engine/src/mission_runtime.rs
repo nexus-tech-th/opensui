@@ -1149,6 +1149,24 @@ impl OrchestratorEngine {
             PlaybookIr::from_markdown(&markdown).map_err(EngineError::Mission)?
         };
         ir.validate().map_err(EngineError::Mission)?;
+        // Validate `thread_id` upfront BEFORE creating durable playbook state or running any
+        // node so forged/nonexistent IDs (including `"system"`) always fail closed immediately.
+        let validated_thread = match body.get("thread_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(tid)) => {
+                if tid.trim().is_empty() {
+                    return Err(EngineError::InvalidState(
+                        "playbook `thread_id` must not be empty".into(),
+                    ));
+                }
+                Some(self.db().get_thread(tid).await?)
+            }
+            Some(_) => {
+                return Err(EngineError::InvalidState(
+                    "playbook `thread_id` must be a string".into(),
+                ));
+            }
+        };
         let redaction = self.redaction();
         let inputs = body
             .get("inputs")
@@ -1169,17 +1187,17 @@ impl OrchestratorEngine {
                 .map_err(EngineError::Mission)?;
             (restored, steps)
         } else {
-            let thread_id = body
-                .get("thread_id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
             let mission_id = body
                 .get("mission_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let (run, steps) = PlaybookRun::start(ir, inputs, now).map_err(EngineError::Mission)?;
             self.mission_repo
-                .insert_playbook_run(mission_id.as_deref(), thread_id.as_deref(), &run)
+                .insert_playbook_run(
+                    mission_id.as_deref(),
+                    validated_thread.as_ref().map(|t| t.id.as_str()),
+                    &run,
+                )
                 .await?;
             (run, steps)
         };
@@ -1200,12 +1218,13 @@ impl OrchestratorEngine {
                     let agent = body
                         .get("agent_id")
                         .and_then(Value::as_str)
+                        .or_else(|| validated_thread.as_ref().map(|t| t.agent_id.as_str()))
                         .unwrap_or("system");
                     let item = self
                         .db()
                         .create_attention_item(
                             agent,
-                            body.get("thread_id").and_then(Value::as_str),
+                            validated_thread.as_ref().map(|t| t.id.as_str()),
                             None,
                             AttentionKind::DiffApproval,
                             &format!("Playbook gate: {}", node.id),
@@ -1226,12 +1245,9 @@ impl OrchestratorEngine {
                         .and_then(Value::as_str)
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."));
-                    let thread_id_opt = body.get("thread_id").and_then(Value::as_str);
-                    let (scope_thread_id, scope_agent_id) = if let Some(tid) = thread_id_opt {
-                        // Fail closed if `thread_id` does not exist (e.g. forged `"system"`):
-                        // never fall back to internal `"system"` scope.
-                        let thread = self.db().get_thread(tid).await?;
-                        (thread.id, thread.agent_id)
+                    let (scope_thread_id, scope_agent_id) = if let Some(thread) = &validated_thread
+                    {
+                        (thread.id.clone(), thread.agent_id.clone())
                     } else {
                         ("operator-global".to_string(), "system".to_string())
                     };
@@ -1277,7 +1293,7 @@ impl OrchestratorEngine {
                             let _ = crate::verifier::ClosedLoopVerifier::persist_evidence(
                                 self.db().pool(),
                                 evidence,
-                                body.get("thread_id").and_then(Value::as_str),
+                                validated_thread.as_ref().map(|t| t.id.as_str()),
                             )
                             .await;
                         }
@@ -1306,7 +1322,7 @@ impl OrchestratorEngine {
                     executed.push(node.id.clone());
                 }
                 PlaybookNodeKind::DelegatedAgents(_) => {
-                    if let Some(thread_id) = body.get("thread_id").and_then(Value::as_str) {
+                    if let Some(thread) = &validated_thread {
                         let req = DelegateTaskRequest {
                             client_request_id: Some(step.step_key.clone()),
                             title: format!("Playbook {}", node.id),
@@ -1326,7 +1342,7 @@ impl OrchestratorEngine {
                             output_schema: None,
                             mode: DelegationMode::Async,
                         };
-                        let task = self.spawn_delegated_task(thread_id, req).await?;
+                        let task = self.spawn_delegated_task(&thread.id, req).await?;
                         let outputs = port_outputs(&node, json!({"delegated_task_id": task.id}));
                         steps.extend(
                             run.complete_node(&step.node_id, outputs, Utc::now())

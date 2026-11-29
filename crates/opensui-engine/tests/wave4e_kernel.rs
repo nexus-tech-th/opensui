@@ -1112,8 +1112,8 @@ async fn short_secrets_are_rejected_at_fulfill() {
         err.unwrap_err().to_string().contains("at least 6 bytes"),
         "rejection must explain the redaction rationale"
     );
-    // Whitespace-padded short secrets must not bypass the 6-byte minimum.
-    for padded in ["  123  ", "\t12345\n", "      "] {
+    // Whitespace-padded short secrets (including interior whitespace) must not bypass the minimum.
+    for padded in ["  123  ", "\t12345\n", "      ", "ab    cd", "a b c d e"] {
         let padded_err = h
             .engine
             .fulfill_secret_request(&request.id, padded)

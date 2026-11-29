@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::redaction::RedactionRegistry;
+use crate::redaction::{has_minimum_secret_entropy, RedactionRegistry};
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -199,11 +199,11 @@ impl SecretBroker {
         ttl: Duration,
         one_use: bool,
     ) -> Result<SecretRef, VaultError> {
-        // Fail closed on secrets shorter than RedactionRegistry's 6-byte minimum so the
-        // vault can never broker a secret that redaction silently skips.
-        if plaintext.trim().len() < 6 || plaintext.len() > 16_384 {
+        // Fail closed on secrets below RedactionRegistry's strict 6 non-whitespace
+        // character minimum so the vault can never broker an unredacted secret.
+        if !has_minimum_secret_entropy(plaintext) {
             return Err(VaultError::InvalidSecret(
-                "secret value must be between 6 non-whitespace bytes and 16 KiB so redaction protection is guaranteed"
+                "secret value must have at least 6 non-whitespace characters and at most 16 KiB so redaction protection is guaranteed"
                     .into(),
             ));
         }
@@ -670,9 +670,34 @@ mod tests {
         );
         assert!(
             broker
-                .store_secret(scope, "   ab   ", Duration::minutes(5), false)
+                .store_secret(scope.clone(), "   ab   ", Duration::minutes(5), false)
                 .is_err()
         );
+        assert!(
+            broker
+                .store_secret(scope.clone(), "ab    cd", Duration::minutes(5), false)
+                .is_err(),
+            "interior whitespace must not satisfy the 6 non-whitespace character minimum"
+        );
+        assert!(
+            !crate::has_minimum_secret_entropy("a b c d e"),
+            "5 non-whitespace chars padded with spaces must fail closed"
+        );
+        assert!(
+            crate::has_minimum_secret_entropy("a b c d e f"),
+            "6 non-whitespace chars must satisfy minimum entropy"
+        );
+        registry.register_secret("ab    cd");
+        assert_eq!(
+            registry.redact_text("ab    cd"),
+            "ab    cd",
+            "redaction registry must skip sub-threshold interior-whitespace strings consistently"
+        );
+        let accepted = broker
+            .store_secret(scope, "a b c d e f", Duration::minutes(5), false)
+            .unwrap();
+        assert!(!accepted.id.is_empty());
+        assert!(registry.redact_text("a b c d e f").contains("[REDACTED_SECRET]"));
 
         let sys_ref = broker
             .store_secret(

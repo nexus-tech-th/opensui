@@ -352,3 +352,164 @@ async fn tauri_origin_cors_preflight_allowed_while_foreign_origin_blocked() {
         .get("access-control-allow-origin")
         .is_none());
 }
+
+#[tokio::test]
+async fn wave6d_secret_entropy_and_upfront_playbook_thread_validation() {
+    let (engine, router) = fixture().await;
+    let auth = loopback();
+
+    // 1. Interior-whitespace padded secret `"ab    cd"` (only 4 non-ws chars) must be rejected 400.
+    let (status, _) = request(
+        &router,
+        Method::POST,
+        "/api/secrets",
+        &auth,
+        Some(json!({"name": "PADDED", "value": "ab    cd"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Also test secret-request fulfillment rejects `"ab    cd"`.
+    let repo = tempfile::tempdir().unwrap();
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: "sec-agent".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: repo.path().to_string_lossy().to_string(),
+            standing_instructions: String::new(),
+            droplet_config: Default::default(),
+            primary_provider: "mock".into(),
+            primary_model: "mock-model".into(),
+            reasoning_effort: "medium".into(),
+            backup_models: vec![],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::WorkspaceOnly,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_root_thread(&agent.id, "sec-thread", Some(&repo.path().to_string_lossy()))
+        .await
+        .unwrap();
+    let secret_req = engine
+        .create_secret_request(&thread.id, &agent.id, "DEPLOY_KEY", "need token", Some(300))
+        .await
+        .unwrap();
+    let (status, _) = request(
+        &router,
+        Method::POST,
+        &format!("/api/secrets/requests/{}/fulfill", secret_req.id),
+        &auth,
+        Some(json!({"value": "ab    cd"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 2. `run_playbook` MUST validate `thread_id` upfront BEFORE inserting a playbook run or
+    // executing ANY node — even for a playbook with NO ClosedLoopVerify node (only HumanGate).
+    let (status, pb_text) = request(
+        &router,
+        Method::POST,
+        "/api/playbooks",
+        &auth,
+        Some(json!({
+            "slug": "gate-only-upfront-thread-check",
+            "title": "Gate Only Playbook",
+            "markdown": "# Gate Only Playbook\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+    let gate_only_ir = json!({
+        "id": pb_id,
+        "version": "1",
+        "inputs": [],
+        "nodes": {
+            "gate": {
+                "id": "gate",
+                "kind": {
+                    "type": "human_gate",
+                    "config": { "card": "review" }
+                },
+                "depends_on": [],
+                "input_ports": [],
+                "output_ports": []
+            }
+        },
+        "edges": []
+    });
+
+    let runs_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    let attention_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attention_items")
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+
+    for bad_tid in [json!("nonexistent-thread-id"), json!("system"), json!("   "), json!(123)] {
+        let (status, body) = request(
+            &router,
+            Method::POST,
+            &format!("/api/playbooks/{pb_id}/run"),
+            &auth,
+            Some(json!({
+                "ir": gate_only_ir,
+                "thread_id": bad_tid,
+            })),
+        )
+        .await;
+        assert!(
+            status.is_client_error(),
+            "expected client error for bad thread_id={bad_tid:?}, got {status}: {body}"
+        );
+    }
+
+    let runs_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    let attention_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attention_items")
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        runs_before, runs_after,
+        "invalid thread_id must fail BEFORE insert_playbook_run"
+    );
+    assert_eq!(
+        attention_before, attention_after,
+        "invalid thread_id must fail BEFORE executing HumanGate node"
+    );
+
+    // Positive control: the exact same gate-only playbook succeeds with a real thread_id.
+    let (status, ok_body) = request(
+        &router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &auth,
+        Some(json!({
+            "ir": gate_only_ir,
+            "thread_id": thread.id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "valid thread_id failed: {ok_body}");
+    let runs_valid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    let attention_valid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attention_items")
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(runs_valid, runs_before + 1);
+    assert_eq!(attention_valid, attention_before + 1);
+}

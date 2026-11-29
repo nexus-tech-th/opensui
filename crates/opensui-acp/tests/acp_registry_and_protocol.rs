@@ -1156,7 +1156,8 @@ async fn acp_stdio_agent_runs_interactively_inside_tier1_bwrap_when_available() 
         install_dir: None,
     };
     std::fs::write(workspace.join("input.txt"), "workspace-file").unwrap();
-    let mut req = protocol_request(workspace.clone(), AccessPolicy::WorkspaceOnly);
+    // AutonomousPr permits workspace writes (log/state files inside workspace) inside Tier-1.
+    let mut req = protocol_request(workspace.clone(), AccessPolicy::AutonomousPr);
     req.sandbox_tier = SandboxTier::Tier1OsSandbox;
     let response = AcpProtocolClient::with_timeout(std::time::Duration::from_secs(10))
         .execute_turn(&spec, req)
@@ -1165,6 +1166,87 @@ async fn acp_stdio_agent_runs_interactively_inside_tier1_bwrap_when_available() 
     assert_eq!(response.assistant_text, "Hello world");
     assert_eq!(response.provider_session_id, "fake-session-1");
     assert!(log_path.exists());
+}
+
+#[tokio::test]
+async fn acp_stdio_agent_tier1_workspace_only_enforces_readonly_workspace() {
+    if std::process::Command::new("bwrap")
+        .arg("--version")
+        .output()
+        .map(|output| !output.status.success())
+        .unwrap_or(true)
+    {
+        eprintln!("skipping Tier 1 WorkspaceOnly read-only test: bwrap unavailable");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let script = write_fake_acp_agent(&workspace);
+    std::fs::write(workspace.join("input.txt"), "workspace-file").unwrap();
+
+    // 1. Direct write to workspace inside Tier-1 WorkspaceOnly fails with EROFS:
+    let failing_spec = AcpCommandSpec {
+        program: script.to_string_lossy().to_string(),
+        args: vec![],
+        env: [(
+            "FAKE_ACP_LOG".to_string(),
+            workspace
+                .join("must-not-be-writable.jsonl")
+                .to_string_lossy()
+                .to_string(),
+        )]
+        .into_iter()
+        .collect(),
+        install_dir: None,
+    };
+    let mut failing_req = protocol_request(workspace.clone(), AccessPolicy::WorkspaceOnly);
+    failing_req.sandbox_tier = SandboxTier::Tier1OsSandbox;
+    assert!(
+        AcpProtocolClient::with_timeout(std::time::Duration::from_secs(10))
+            .execute_turn(&failing_spec, failing_req)
+            .await
+            .is_err(),
+        "ACP process writing directly to workspace in Tier-1 WorkspaceOnly must fail on ro-bind"
+    );
+    assert!(!workspace.join("must-not-be-writable.jsonl").exists());
+
+    // 2. Writing only to private /tmp succeeds while workspace remains read-only:
+    let ro_spec = AcpCommandSpec {
+        program: script.to_string_lossy().to_string(),
+        args: vec![],
+        env: [
+            ("FAKE_ACP_LOG".to_string(), "/tmp/tier1-ro-log.jsonl".to_string()),
+            ("FAKE_ACP_STATE".to_string(), "/tmp/tier1-ro-state".to_string()),
+            (
+                "FAKE_ACP_WORKSPACE".to_string(),
+                workspace.to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_ACP_READ_FILE".to_string(),
+                workspace.join("input.txt").to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_ACP_WRITE_FILE".to_string(),
+                workspace.join("written.txt").to_string_lossy().to_string(),
+            ),
+            (
+                "FAKE_ACP_OUTSIDE_FILE".to_string(),
+                tmp.path().join("outside.txt").to_string_lossy().to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        install_dir: None,
+    };
+    let mut ro_req = protocol_request(workspace.clone(), AccessPolicy::WorkspaceOnly);
+    ro_req.sandbox_tier = SandboxTier::Tier1OsSandbox;
+    let response = AcpProtocolClient::with_timeout(std::time::Duration::from_secs(10))
+        .execute_turn(&ro_spec, ro_req)
+        .await
+        .unwrap();
+    assert_eq!(response.assistant_text, "Hello world");
+    assert!(!workspace.join("written.txt").exists());
 }
 
 #[tokio::test]
@@ -1232,7 +1314,7 @@ async fn registry_installed_binary_is_immutably_executable_inside_tier1() {
             tmp.path().join("outside.txt").to_string_lossy().to_string(),
         ),
     ]);
-    let mut req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
+    let mut req = protocol_request(workspace, AccessPolicy::AutonomousPr);
     req.sandbox_tier = SandboxTier::Tier1OsSandbox;
     let response = AcpProtocolClient::with_timeout(std::time::Duration::from_secs(10))
         .execute_turn(&spec, req)

@@ -9,9 +9,10 @@ use opensui_worktree::SharedToolchainCachePool;
 
 use crate::backend::{
     cache_pool_for_lease, enforce_risk_decision, exec_result_from_raw, execution_environment,
-    probe_binary, resolve_cwd, resolve_workspace_path, shared_cache_mounts, write_file_no_follow,
-    BinaryProbe, ExecResult, ExecSpec, ExtraBindMount, NetworkMode, NetworkPolicy, SandboxBackend,
-    SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
+    forbidden_cache_roots, probe_binary, resolve_cwd, resolve_workspace_path, shared_cache_mounts,
+    write_file_no_follow, BinaryProbe, ExecResult, ExecSpec, ExtraBindMount, NetworkMode,
+    NetworkPolicy, SandboxBackend, SandboxBackendKind, SandboxCapabilities, SandboxLease,
+    SandboxSpec,
 };
 use crate::error::{SandboxError, SandboxResult};
 use crate::process::{run_process, run_process_streaming, SandboxStream};
@@ -355,8 +356,15 @@ pub fn build_bwrap_args(plan: &BwrapExecPlan) -> Vec<OsString> {
         plan.workspace_root.clone().into_os_string(),
     ]);
 
+    // In read-only Plan / WorkspaceOnly turns, shared caches are also mounted `--ro-bind`
+    // so the sandbox has zero persistent writable host directories.
+    let cache_bind = if plan.workspace_read_only {
+        "--ro-bind"
+    } else {
+        "--bind"
+    };
     for cache_dir in &plan.cache_dirs {
-        args.push(OsString::from("--bind"));
+        args.push(OsString::from(cache_bind));
         args.push(cache_dir.clone().into_os_string());
         args.push(cache_dir.clone().into_os_string());
     }
@@ -492,14 +500,19 @@ impl Tier1LinuxBwrapBackend {
         );
         enforce_risk_decision(&decision, spec.approval_id.as_deref())?;
         let cwd = resolve_cwd(&lease.workspace_root, spec.cwd.as_deref())?;
+        let base_cache_root = lease
+            .shared_cache_root
+            .as_deref()
+            .unwrap_or_else(|| self.cache_pool.root_dir());
         let cache_pool = cache_pool_for_lease(&self.cache_pool, lease);
         let env = execution_environment(&cache_pool, &spec).await?;
         let cache_dirs: Vec<PathBuf> = shared_cache_mounts(cache_pool.root_dir())
             .into_iter()
             .filter(|path| path.is_dir())
             .collect();
+        let forbidden_caches = forbidden_cache_roots(base_cache_root, SandboxTier::Tier1OsSandbox);
         for mount in &lease.extra_mounts {
-            validate_extra_mount_in_context(mount, &lease.workspace_root, &cache_dirs)?;
+            validate_extra_mount_in_context(mount, &lease.workspace_root, &forbidden_caches)?;
         }
         let plan = BwrapExecPlan {
             workspace_root: lease.workspace_root.clone(),
@@ -596,13 +609,13 @@ impl SandboxBackend for Tier1LinuxBwrapBackend {
             )));
         }
         let workspace = spec.workspace_root.canonicalize()?;
-        let cache_root = spec
+        let base_cache_root = spec
             .shared_cache_root
             .as_deref()
             .unwrap_or_else(|| self.cache_pool.root_dir());
-        let cache_dirs = shared_cache_mounts(cache_root);
+        let forbidden_caches = forbidden_cache_roots(base_cache_root, SandboxTier::Tier1OsSandbox);
         for mount in &spec.extra_mounts {
-            validate_extra_mount_in_context(mount, &workspace, &cache_dirs)?;
+            validate_extra_mount_in_context(mount, &workspace, &forbidden_caches)?;
         }
         Ok(SandboxLease::new(
             &spec,
@@ -620,14 +633,19 @@ impl SandboxBackend for Tier1LinuxBwrapBackend {
         enforce_risk_decision(&decision, spec.approval_id.as_deref())?;
 
         let cwd = resolve_cwd(&lease.workspace_root, spec.cwd.as_deref())?;
+        let base_cache_root = lease
+            .shared_cache_root
+            .as_deref()
+            .unwrap_or_else(|| self.cache_pool.root_dir());
         let cache_pool = cache_pool_for_lease(&self.cache_pool, lease);
         let env = execution_environment(&cache_pool, &spec).await?;
         let cache_dirs: Vec<PathBuf> = shared_cache_mounts(cache_pool.root_dir())
             .into_iter()
             .filter(|path| path.is_dir())
             .collect();
+        let forbidden_caches = forbidden_cache_roots(base_cache_root, SandboxTier::Tier1OsSandbox);
         for mount in &lease.extra_mounts {
-            validate_extra_mount_in_context(mount, &lease.workspace_root, &cache_dirs)?;
+            validate_extra_mount_in_context(mount, &lease.workspace_root, &forbidden_caches)?;
         }
         let plan = BwrapExecPlan {
             workspace_root: lease.workspace_root.clone(),
@@ -937,6 +955,83 @@ mod tests {
         assert!(
             rw_pos < ro_pos,
             "read-only binary mount must come AFTER writable ephemeral home mount"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/cache/cargo"),
+            "Plan/WorkspaceOnly must also mount cache_dirs --ro-bind: {args:?}"
+        );
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w[0] == "--bind" && w[1] == "/cache/cargo"),
+            "Plan/WorkspaceOnly must never rw-bind cache_dirs: {args:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tier1_isolates_cache_root_from_tier0_and_enforces_ro_cache_in_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_cache = tmp.path().join("caches");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&base_cache).unwrap();
+        std::fs::create_dir_all(base_cache.join("cargo")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let t0 = crate::tier_scoped_cache_root(&base_cache, SandboxTier::Tier0LocalTrusted);
+        let t1 = crate::tier_scoped_cache_root(&base_cache, SandboxTier::Tier1OsSandbox);
+        let t2 = crate::tier_scoped_cache_root(&base_cache, SandboxTier::Tier2RootlessContainer);
+        assert_eq!(t0, base_cache);
+        assert_eq!(t1, base_cache.join("tier1-isolated"));
+        assert_eq!(t2, base_cache.join("tier2-isolated"));
+        assert_eq!(
+            crate::tier_scoped_cache_root(&t1, SandboxTier::Tier1OsSandbox),
+            t1,
+            "tier_scoped_cache_root must be idempotent"
+        );
+
+        let Ok(backend) =
+            Tier1LinuxBwrapBackend::detect(SharedToolchainCachePool::new(&base_cache), RedactionRegistry::new())
+                .await
+        else {
+            return;
+        };
+
+        // Extra mounts targeting Tier-0 base cache root must be refused fail-closed.
+        let mut bad_spec = SandboxSpec::new("bad-cache-mount", &ws, SandboxTier::Tier1OsSandbox);
+        bad_spec.shared_cache_root = Some(base_cache.clone());
+        bad_spec.extra_mounts = vec![ExtraBindMount::read_write(
+            base_cache.join("cargo"),
+            base_cache.join("cargo"),
+        )];
+        assert!(
+            backend.prepare(bad_spec).await.is_err(),
+            "Tier-1 must refuse extra mounts overlapping Tier-0 base cache root"
+        );
+
+        // Real bwrap Plan execution: CARGO_HOME must be under tier1-isolated AND read-only.
+        let mut plan_spec = SandboxSpec::new("plan-cache-ro", &ws, SandboxTier::Tier1OsSandbox);
+        plan_spec.shared_cache_root = Some(base_cache.clone());
+        plan_spec.workspace_read_only = true;
+        let lease = backend.prepare(plan_spec).await.unwrap();
+        let res = backend
+            .exec(
+                &lease,
+                ExecSpec::new(
+                    "if touch \"$CARGO_HOME/config.toml\" 2>/dev/null; then c=WRITABLE; else c=READ_ONLY; fi; printf '%s|%s' \"$CARGO_HOME\" \"$c\"",
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(res.success, "bwrap exec failed: {}", res.stderr);
+        assert!(
+            res.stdout.contains("tier1-isolated/cargo|READ_ONLY"),
+            "expected isolated read-only CARGO_HOME in Plan mode, got: {}",
+            res.stdout
+        );
+        assert!(
+            !base_cache.join("cargo/config.toml").exists(),
+            "Tier-0 CARGO_HOME must remain completely untouched"
         );
     }
 }

@@ -4,6 +4,26 @@ use std::sync::{Arc, OnceLock, RwLock};
 use base64::Engine;
 use regex::Regex;
 
+/// Minimum non-whitespace character count required for any brokered secret so
+/// `RedactionRegistry` can guarantee total redaction without false positives.
+pub const MIN_SECRET_NON_WS_CHARS: usize = 6;
+/// Maximum byte length allowed for a single brokered secret.
+pub const MAX_SECRET_BYTES: usize = 16_384;
+
+/// Canonical secret entropy/length check shared across `SecretBroker`, `RedactionRegistry`,
+/// `OrchestratorEngine`, and `opensui-server`: counts non-whitespace characters strictly so
+/// interior padding like `"ab    cd"` cannot bypass the 6-character minimum.
+pub fn has_minimum_secret_entropy(secret: &str) -> bool {
+    let trimmed = secret.trim();
+    trimmed.len() >= MIN_SECRET_NON_WS_CHARS
+        && secret.len() <= MAX_SECRET_BYTES
+        && trimmed
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .count()
+            >= MIN_SECRET_NON_WS_CHARS
+}
+
 /// Centralized redaction registry. Registered secret literals (plus common encodings)
 /// and built-in high-confidence credential shapes are always scrubbed before data is
 /// persisted, broadcast, logged, or fed back to a model.
@@ -28,10 +48,10 @@ impl RedactionRegistry {
     }
 
     pub fn register_secret(&self, secret: &str) {
-        let trimmed = secret.trim();
-        if trimmed.len() < 6 {
+        if !has_minimum_secret_entropy(secret) {
             return;
         }
+        let trimmed = secret.trim();
         let mut guard = self.patterns.write().expect("redaction lock");
         for candidate in [secret, trimmed] {
             if candidate.len() < 6 {

@@ -150,6 +150,7 @@ pub struct ContainerExecPlan {
     pub runtime: ContainerRuntimeKind,
     pub image: String,
     pub workspace_root: PathBuf,
+    pub workspace_read_only: bool,
     pub cwd: PathBuf,
     pub command: String,
     pub env: BTreeMap<String, String>,
@@ -290,12 +291,23 @@ fn validate_mount_path(path: &Path, label: &str) -> SandboxResult<String> {
     Ok(text.to_string())
 }
 
-fn bind_mount_arg(source: &Path, target: &Path, label: &str) -> SandboxResult<OsString> {
+fn bind_mount_arg(
+    source: &Path,
+    target: &Path,
+    label: &str,
+    read_only: bool,
+) -> SandboxResult<OsString> {
     let source = validate_mount_path(source, label)?;
     let target = validate_mount_path(target, label)?;
-    Ok(OsString::from(format!(
-        "type=bind,source={source},target={target}"
-    )))
+    if read_only {
+        Ok(OsString::from(format!(
+            "type=bind,source={source},target={target},readonly"
+        )))
+    } else {
+        Ok(OsString::from(format!(
+            "type=bind,source={source},target={target}"
+        )))
+    }
 }
 
 fn validate_container_name(name: &str) -> SandboxResult<()> {
@@ -360,12 +372,18 @@ pub fn build_container_invocation(
             &plan.workspace_root,
             Path::new(CONTAINER_WORKSPACE_ROOT),
             "workspace",
+            plan.workspace_read_only,
         )?,
     ]);
 
     for cache_dir in &plan.cache_dirs {
         args.push(OsString::from("--mount"));
-        args.push(bind_mount_arg(cache_dir, cache_dir, "cache")?);
+        args.push(bind_mount_arg(
+            cache_dir,
+            cache_dir,
+            "cache",
+            plan.workspace_read_only,
+        )?);
     }
 
     let env_file = ContainerEnvFile::create(&plan.env)?;
@@ -542,6 +560,7 @@ impl Tier2RootlessContainerBackend {
             runtime: self.runtime_probe.kind,
             image,
             workspace_root: lease.workspace_root.clone(),
+            workspace_read_only: lease.workspace_read_only,
             cwd,
             command: spec.command.clone(),
             env,
@@ -698,6 +717,7 @@ impl SandboxBackend for Tier2RootlessContainerBackend {
             runtime: self.runtime_probe.kind,
             image,
             workspace_root: lease.workspace_root.clone(),
+            workspace_read_only: lease.workspace_read_only,
             cwd,
             command: spec.command.clone(),
             env,
@@ -757,6 +777,7 @@ mod tests {
             runtime: ContainerRuntimeKind::Podman,
             image: "docker.io/library/rust:1.82".to_string(),
             workspace_root: PathBuf::from("/work/repo"),
+            workspace_read_only: false,
             cwd: PathBuf::from("/work/repo/crates/app"),
             command: "cargo test".to_string(),
             env,
@@ -958,5 +979,18 @@ mod tests {
         assert!(err
             .to_string()
             .contains("requires approval or must be blocked"));
+    }
+
+    #[test]
+    fn workspace_read_only_mounts_workspace_and_caches_readonly() {
+        let mut ro_plan = plan(NetworkPolicy::disabled());
+        ro_plan.workspace_read_only = true;
+        let (_invocation, args) = invocation_args(&ro_plan);
+        assert!(args
+            .iter()
+            .any(|arg| arg == "type=bind,source=/work/repo,target=/workspace,readonly"));
+        assert!(args
+            .iter()
+            .any(|arg| arg == "type=bind,source=/cache/cargo,target=/cache/cargo,readonly"));
     }
 }

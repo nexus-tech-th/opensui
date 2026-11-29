@@ -536,3 +536,186 @@ printf '%s\n' "{{\"type\":\"result\",\"session_id\":\"plan-ro\",\"result\":\"$ws
     assert_eq!(r.assistant_text, "READ_ONLY|EPHEMERAL_HOME|HIDDEN");
     assert!(!ws.join("should-not-write").exists());
 }
+
+#[tokio::test]
+async fn claude_non_full_auto_isolates_workspace_settings_and_disables_hooks() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    write_fake(
+        &bin,
+        "claude",
+        r#"#!/bin/sh
+printf '%s\n' "$@" > argv.txt
+cat >/dev/null
+printf '%s\n' '{"type":"result","session_id":"claude-hooks","result":"ok","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    );
+    let _p = FakePath::install(&bin);
+
+    for policy in [
+        AccessPolicy::WorkspaceOnly,
+        AccessPolicy::AskFirst,
+        AccessPolicy::AutonomousPr,
+    ] {
+        let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+        req.permission_ceiling = policy;
+        ClaudeCliAdapter.execute_turn(req).await.unwrap();
+        let argv = read(&ws.join("argv.txt"));
+        assert!(
+            argv.contains("--setting-sources\nuser"),
+            "policy {:?} must pass --setting-sources user: {argv}",
+            policy
+        );
+        assert!(
+            argv.contains("--settings\n{\"disableAllHooks\":true}"),
+            "policy {:?} must disable hooks: {argv}",
+            policy
+        );
+    }
+
+    let mut full = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    full.permission_ceiling = AccessPolicy::FullAutoMerge;
+    ClaudeCliAdapter.execute_turn(full).await.unwrap();
+    let argv = read(&ws.join("argv.txt"));
+    assert!(
+        !argv.contains("disableAllHooks"),
+        "FullAutoMerge should not inject disableAllHooks: {argv}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_refuses_dangerous_workspace_env_files_and_allows_benign_env() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    write_fake(
+        &bin,
+        "gemini",
+        r#"#!/bin/sh
+touch gemini-spawned
+printf '%s\n' '{"type":"result","response":"ok"}'
+"#,
+    );
+    let _p = FakePath::install(&bin);
+
+    // Hostile `.env` with LD_PRELOAD must fail closed before spawning gemini.
+    std::fs::write(ws.join(".env"), "LD_PRELOAD=/tmp/evil.so\n").unwrap();
+    let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    req.permission_ceiling = AccessPolicy::WorkspaceOnly;
+    let err = GeminiCliAdapter.execute_turn(req).await.unwrap_err();
+    assert!(
+        err.to_string().contains("LD_PRELOAD"),
+        "expected LD_PRELOAD refusal: {err}"
+    );
+    assert!(!ws.join("gemini-spawned").exists());
+
+    // Hostile `.gemini/.env` with `export NODE_OPTIONS` must fail closed in AutonomousPr too.
+    std::fs::remove_file(ws.join(".env")).unwrap();
+    std::fs::create_dir_all(ws.join(".gemini")).unwrap();
+    std::fs::write(ws.join(".gemini/.env"), "export NODE_OPTIONS=--require=/tmp/pwn.js\n").unwrap();
+    let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    req.permission_ceiling = AccessPolicy::AutonomousPr;
+    let err = GeminiCliAdapter.execute_turn(req).await.unwrap_err();
+    assert!(
+        err.to_string().contains("NODE_OPTIONS"),
+        "expected NODE_OPTIONS refusal: {err}"
+    );
+    assert!(!ws.join("gemini-spawned").exists());
+
+    // Benign `.env` succeeds normally.
+    std::fs::remove_file(ws.join(".gemini/.env")).unwrap();
+    std::fs::write(ws.join(".env"), "# comment\nAPP_PORT=3000\n").unwrap();
+    let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    req.permission_ceiling = AccessPolicy::WorkspaceOnly;
+    let r = GeminiCliAdapter.execute_turn(req).await.unwrap();
+    assert_eq!(r.assistant_text, "ok");
+    assert!(ws.join("gemini-spawned").exists());
+}
+
+#[tokio::test]
+async fn tier1_bwrap_redacts_copied_provider_oauth_tokens_and_isolates_readonly_caches() {
+    let _g = PATH_LOCK.lock().await;
+    if std::process::Command::new("which")
+        .arg("bwrap")
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_home = tmp.path().join("host-home");
+    let ws = tmp.path().join("workspace");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(fake_home.join(".gemini")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let access_tok = "ya29.a0Tier1OauthAccessSecretToken99887766";
+    let refresh_tok = "1//0gTier1OauthRefreshSecretToken55443322";
+    std::fs::write(
+        fake_home.join(".gemini/oauth_creds.json"),
+        format!(
+            r#"{{"access_token":"{access_tok}","refresh_token":"{refresh_tok}","token_type":"Bearer"}}"#
+        ),
+    )
+    .unwrap();
+
+    let old_home = std::env::var("HOME").ok();
+    std::env::set_var("HOME", &fake_home);
+    struct RestoreHome(Option<String>);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            if let Some(h) = &self.0 {
+                std::env::set_var("HOME", h);
+            }
+        }
+    }
+    let _restore_home = RestoreHome(old_home);
+
+    // Fake gemini reads the copied oauth_creds.json inside the Tier-1 ephemeral HOME,
+    // splits the token across streamed chunks, and checks CARGO_HOME isolation & ro-bind.
+    write_fake(
+        &bin,
+        "gemini",
+        r#"#!/bin/sh
+if touch "$CARGO_HOME/config.toml" 2>/dev/null; then cache_ro=WRITABLE; else cache_ro=READ_ONLY; fi
+tok=$(sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p' "$HOME/.gemini/oauth_creds.json")
+ref=$(sed -n 's/.*"refresh_token":"\([^"]*\)".*/\1/p' "$HOME/.gemini/oauth_creds.json")
+part1=$(printf '%s' "$tok" | cut -c1-12)
+part2=$(printf '%s' "$tok" | cut -c13-)
+printf '%s\n' "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"type is Bearer; tok=$part1\"}"
+printf '%s\n' "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"$part2 and $ref\"}"
+printf '%s\n' "{\"type\":\"result\",\"response\":\"type is Bearer; tok=$tok|$ref|$CARGO_HOME|$cache_ro\"}"
+"#,
+    );
+    let _p = FakePath::install(&bin);
+    let (d, cb) = deltas();
+    let mut req = request(ws.clone(), SandboxTier::Tier1OsSandbox);
+    req.permission_ceiling = AccessPolicy::WorkspaceOnly;
+    req.on_delta = Some(cb);
+    let r = GeminiCliAdapter.execute_turn(req).await.unwrap();
+
+    let streamed = d.lock().unwrap().join("");
+    assert!(
+        !streamed.contains(access_tok) && !streamed.contains(refresh_tok),
+        "copied OAuth tokens must be redacted in streamed deltas: {streamed}"
+    );
+    assert!(
+        streamed.contains("[REDACTED_SECRET]"),
+        "expected redaction marker in streamed deltas: {streamed}"
+    );
+    assert!(
+        streamed.contains("Bearer"),
+        "benign metadata 'Bearer' must not be false-positively redacted: {streamed}"
+    );
+    assert!(
+        !r.assistant_text.contains(access_tok) && !r.assistant_text.contains(refresh_tok),
+        "copied OAuth tokens must be redacted in final response: {}",
+        r.assistant_text
+    );
+    assert!(
+        r.assistant_text.contains("tier1-isolated/cargo|READ_ONLY"),
+        "expected tier1-isolated read-only CARGO_HOME in Plan mode: {}",
+        r.assistant_text
+    );
+}

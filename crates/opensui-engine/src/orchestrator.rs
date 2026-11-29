@@ -191,9 +191,7 @@ impl Drop for TurnStateGuard {
                 if slot.active_turn_id.load(Ordering::SeqCst) != turn_id {
                     return;
                 }
-                let Ok(_lease_guard) = slot.lease.try_lock() else {
-                    return;
-                };
+                let _lease_guard = slot.lease.lock().await;
                 if slot.active_turn_id.load(Ordering::SeqCst) != turn_id {
                     return;
                 }
@@ -605,9 +603,11 @@ impl OrchestratorEngine {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             // P1-12 crash recovery: rows left RUNNING by a previous crashed process are
-            // immediately requeued at startup, then the visibility timeout reaper runs on
-            // every loop pass for workers stuck mid-execution.
+            // immediately requeued at startup, stale ephemeral Tier-1 sandbox homes from
+            // dead daemon PIDs are swept off the async worker pool, and the visibility
+            // timeout reaper runs on every loop pass for workers stuck mid-execution.
             let _ = engine.db.requeue_stale_running_outbox(0).await;
+            let _ = tokio::task::spawn_blocking(opensui_acp::sweep_stale_sandbox_homes).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
             loop {
                 interval.tick().await;
@@ -3530,9 +3530,9 @@ impl OrchestratorEngine {
         request_id: &str,
         value: &str,
     ) -> EngineResult<SecretRequest> {
-        if value.trim().len() < 6 || value.len() > 16_384 {
+        if !opensui_vault::has_minimum_secret_entropy(value) {
             return Err(EngineError::InvalidState(
-                "secret value must be at least 6 bytes (excluding leading/trailing whitespace) so redaction protection can safely guard it without false positives"
+                "secret value must be at least 6 bytes (6 non-whitespace characters) and at most 16 KiB so redaction protection can safely guard it without false positives"
                     .into(),
             ));
         }
@@ -5448,5 +5448,107 @@ fn minimize_quota_for_worker(value: &serde_json::Value) -> serde_json::Value {
             serde_json::Value::Object(out)
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod turn_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn turn_state_guard_recovers_after_transient_lease_contention_and_respects_fencing() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = OrchestratorEngine::new(
+            db.clone(),
+            ProviderRegistry::new(),
+            tmp.path().join("worktrees"),
+            RedactionRegistry::new(),
+            None,
+        );
+        let agent = engine
+            .create_agent(CreateAgentRequest {
+                name: "guard-agent".into(),
+                role_title: "Orchestrator".into(),
+                execution_role: ExecutionRole::Orchestrator,
+                workspace_path: tmp.path().to_string_lossy().to_string(),
+                standing_instructions: String::new(),
+                droplet_config: Default::default(),
+                primary_provider: "mock".into(),
+                primary_model: "mock-model".into(),
+                reasoning_effort: "medium".into(),
+                backup_models: vec![],
+                delegation_policy: Default::default(),
+                access_policy: AccessPolicy::WorkspaceOnly,
+                busy_message_mode: BusyMessageMode::Queue,
+                handoff_token_cap: 8000,
+                auto_compact_threshold_pct: 75,
+            })
+            .await
+            .unwrap();
+        let thread = engine
+            .create_root_thread(&agent.id, "guard-thread", Some(&tmp.path().to_string_lossy()))
+            .await
+            .unwrap();
+        db.update_thread_state(&thread.id, WorkState::Working)
+            .await
+            .unwrap();
+
+        let slot = engine.turn_slot(&thread.id);
+        slot.active_turn_id
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        // Simulate mailbox dispatcher transiently holding `slot.lease` when guard drops.
+        let held_lease = slot.lease.clone().lock_owned().await;
+        {
+            let _guard = TurnStateGuard {
+                db: db.clone(),
+                slot: Arc::clone(&slot),
+                turn_id: 1,
+                thread_id: thread.id.clone(),
+                armed: true,
+            };
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Working
+        );
+        // Release transient lease; cleanup task must now acquire the lease and recover to Idle.
+        drop(held_lease);
+        for _ in 0..40 {
+            if db.get_thread(&thread.id).await.unwrap().work_state == WorkState::Idle {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Idle
+        );
+
+        // Now verify generation fencing: if a replacement turn bumps active_turn_id while
+        // holding the lease, the stale guard from turn 1 must NOT overwrite Working.
+        db.update_thread_state(&thread.id, WorkState::Working)
+            .await
+            .unwrap();
+        let held_lease = slot.lease.clone().lock_owned().await;
+        {
+            let _stale_guard = TurnStateGuard {
+                db: db.clone(),
+                slot: Arc::clone(&slot),
+                turn_id: 1,
+                thread_id: thread.id.clone(),
+                armed: true,
+            };
+        }
+        slot.active_turn_id
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        drop(held_lease);
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Working,
+            "stale guard must not clobber replacement turn's Working state"
+        );
     }
 }

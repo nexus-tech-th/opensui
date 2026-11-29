@@ -1039,10 +1039,10 @@ async fn create_secret(
 ) -> ApiResult<impl IntoResponse> {
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let value = body.get("value").and_then(Value::as_str).unwrap_or("");
-    if name.trim().is_empty() || value.trim().len() < 6 || value.len() > 16_384 {
+    if name.trim().is_empty() || !opensui_vault::has_minimum_secret_entropy(value) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "secret name is required and secret value must be between 6 non-whitespace bytes and 16 KiB"
+            "secret name is required and secret value must have at least 6 non-whitespace characters and at most 16 KiB"
                 .into(),
         ));
     }
@@ -2018,10 +2018,10 @@ async fn fulfill_secret_request(
         .get("value")
         .and_then(Value::as_str)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing `value`".to_string()))?;
-    if value.trim().len() < 6 || value.len() > 16_384 {
+    if !opensui_vault::has_minimum_secret_entropy(value) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "secret value must be at least 6 bytes (excluding leading/trailing whitespace) so redaction protection can safely guard it without false positives"
+            "secret value must be at least 6 bytes (6 non-whitespace characters) and at most 16 KiB so redaction protection can safely guard it without false positives"
                 .to_string(),
         ));
     }

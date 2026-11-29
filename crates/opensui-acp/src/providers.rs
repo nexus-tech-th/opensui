@@ -11,7 +11,7 @@ use opensui_sandbox::{
     SandboxSpec, SandboxStream, Tier0LocalBackend, Tier1LinuxBwrapBackend,
     Tier2RootlessContainerBackend,
 };
-use opensui_vault::RedactionRegistry;
+use opensui_vault::{has_minimum_secret_entropy, RedactionRegistry, StreamingRedactor};
 use opensui_worktree::SharedToolchainCachePool;
 use uuid::Uuid;
 
@@ -357,10 +357,206 @@ fn push_executable_mounts(
 }
 
 const MAX_COPIED_AUTH_BYTES: u64 = 256 * 1024;
+const SANDBOX_HOME_PREFIX: &str = "opensui-sbx-home-";
+
+fn is_non_secret_auth_metadata_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "token_type"
+            | "tokentype"
+            | "auth_mode"
+            | "authmode"
+            | "auth_type"
+            | "authtype"
+            | "key_type"
+            | "keytype"
+            | "key_id"
+            | "keyid"
+            | "scope"
+            | "scopes"
+            | "type"
+            | "provider"
+            | "mode"
+            | "email"
+            | "emailaddress"
+            | "email_address"
+            | "url"
+            | "uri"
+            | "endpoint"
+            | "issuer"
+            | "audience"
+            | "client_id"
+            | "clientid"
+            | "account_id"
+            | "accountid"
+            | "user_id"
+            | "userid"
+            | "accountuuid"
+            | "organizationuuid"
+            | "organizationname"
+            | "displayname"
+            | "subscriptiontype"
+            | "ratelimittier"
+            | "billingtype"
+            | "expires_at"
+            | "expiresat"
+            | "expires_in"
+            | "expiresin"
+            | "expiry"
+            | "expiry_date"
+            | "created_at"
+            | "updated_at"
+            | "last_refresh"
+            | "active"
+            | "old"
+            | "name"
+            | "label"
+            | "version"
+    )
+}
+
+fn is_sensitive_auth_key(key_lower: &str) -> bool {
+    if is_non_secret_auth_metadata_key(key_lower) {
+        return false;
+    }
+    matches!(
+        key_lower,
+        "access" | "refresh" | "auth" | "authorization" | "session" | "oauth"
+    ) || key_lower.contains("token")
+        || key_lower.contains("secret")
+        || key_lower.contains("key")
+        || key_lower.contains("password")
+        || key_lower.contains("passwd")
+        || key_lower.contains("credential")
+        || key_lower.contains("cookie")
+        || key_lower.contains("jwt")
+        || key_lower.contains("bearer")
+        || key_lower.contains("private")
+        || key_lower.contains("signature")
+}
+
+fn is_trivial_auth_keyword(val: &str) -> bool {
+    matches!(
+        val.to_ascii_lowercase().as_str(),
+        "oauth"
+            | "oauth2"
+            | "bearer"
+            | "basic"
+            | "chatgpt"
+            | "claude"
+            | "gemini"
+            | "openai"
+            | "anthropic"
+            | "google"
+            | "default"
+            | "enabled"
+            | "disabled"
+    )
+}
+
+fn looks_like_iso_timestamp(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    bytes.len() >= 20
+        && bytes.len() <= 35
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && (bytes[10] == b'T' || bytes[10] == b' ')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+}
+
+fn looks_like_high_entropy_token(val: &str) -> bool {
+    if val.len() < 20 || val.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if val.starts_with("http://") || val.starts_with("https://") || val.starts_with('/') {
+        return false;
+    }
+    if [
+        "ya29.", "1//", "sk-", "eyJ", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AIza", "AKIA",
+    ]
+    .iter()
+    .any(|prefix| val.starts_with(prefix))
+    {
+        return true;
+    }
+    if val.len() < 24 || val.contains('@') || looks_like_iso_timestamp(val) {
+        return false;
+    }
+    if Uuid::parse_str(val).is_ok() {
+        return false;
+    }
+    let has_alpha = val.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = val.chars().any(|c| c.is_ascii_digit());
+    has_alpha && has_digit
+}
+
+fn register_json_auth_secrets(
+    value: &serde_json::Value,
+    parent_key: Option<&str>,
+    redaction: &RedactionRegistry,
+) {
+    match value {
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            if !has_minimum_secret_entropy(trimmed) || is_trivial_auth_keyword(trimmed) {
+                return;
+            }
+            let key_sensitive = parent_key
+                .map(|k| is_sensitive_auth_key(&k.to_ascii_lowercase()))
+                .unwrap_or(false);
+            let key_non_secret = parent_key
+                .map(|k| is_non_secret_auth_metadata_key(&k.to_ascii_lowercase()))
+                .unwrap_or(false);
+            if key_sensitive || (!key_non_secret && looks_like_high_entropy_token(trimmed)) {
+                redaction.register_secret(trimmed);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                register_json_auth_secrets(item, parent_key, redaction);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                register_json_auth_secrets(v, Some(k.as_str()), redaction);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract credential/token values from copied provider auth files and register them into
+/// the turn-local `fork_ephemeral()` redaction registry so echoed OAuth/refresh tokens can
+/// never persist into transcripts, deltas, or error logs.
+fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
+        register_json_auth_secrets(&parsed, None, redaction);
+        return;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((_, rhs)) = trimmed.split_once('=') {
+            let val = rhs.trim().trim_matches(['"', '\'']);
+            if has_minimum_secret_entropy(val) && !is_trivial_auth_keyword(val) {
+                redaction.register_secret(val);
+            }
+        } else if looks_like_high_entropy_token(trimmed) {
+            redaction.register_secret(trimmed);
+        }
+    }
+}
 
 /// Copy a single allowlisted host auth file into the ephemeral per-turn sandbox HOME.
-/// Refuses symlinks, non-regular files, and oversized files; writes with mode `0600`.
-fn copy_regular_auth_file(src: &Path, dst: &Path) {
+/// Refuses symlinks, non-regular files, and oversized files; writes with mode `0600`
+/// and registers extracted token literals into the turn-local redaction registry.
+fn copy_regular_auth_file(src: &Path, dst: &Path, redaction: &RedactionRegistry) {
     let Ok(meta) = std::fs::symlink_metadata(src) else {
         return;
     };
@@ -370,6 +566,7 @@ fn copy_regular_auth_file(src: &Path, dst: &Path) {
     let Ok(bytes) = std::fs::read(src) else {
         return;
     };
+    register_auth_file_secrets(&bytes, redaction);
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -386,8 +583,9 @@ fn copy_regular_auth_file(src: &Path, dst: &Path) {
 }
 
 /// Copy ONLY minimal auth-identity fields from host `~/.claude.json` into the ephemeral
-/// sandbox HOME, stripping `mcpServers`, `projects`, `hooks`, and any executable config.
-fn copy_sanitized_claude_json(src: &Path, dst: &Path) {
+/// sandbox HOME, stripping `mcpServers`, `projects`, `hooks`, and any executable config,
+/// and registering any token-shaped fields into the turn-local redaction registry.
+fn copy_sanitized_claude_json(src: &Path, dst: &Path, redaction: &RedactionRegistry) {
     let Ok(meta) = std::fs::symlink_metadata(src) else {
         return;
     };
@@ -415,6 +613,7 @@ fn copy_sanitized_claude_json(src: &Path, dst: &Path) {
     let Ok(serialized) = serde_json::to_vec(&serde_json::Value::Object(safe)) else {
         return;
     };
+    register_auth_file_secrets(&serialized, redaction);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -425,6 +624,82 @@ fn copy_sanitized_claude_json(src: &Path, dst: &Path) {
     if let Ok(mut f) = opts.open(dst) {
         let _ = f.write_all(&serialized);
     }
+}
+
+fn sandbox_home_base_dir() -> PathBuf {
+    if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+/// Sweep orphaned `/tmp/opensui-sbx-home-*` directories left behind by SIGKILLed or
+/// crashed daemon runs. Only removes real directories (never symlinks) owned by the
+/// current user whose encoded PID is no longer alive (or legacy un-PID'd dirs >24h old).
+pub fn sweep_stale_sandbox_homes() -> usize {
+    sweep_stale_sandbox_homes_in(&sandbox_home_base_dir())
+}
+
+fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix(SANDBOX_HOME_PREFIX) else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != unsafe { libc::geteuid() } {
+                continue;
+            }
+        }
+        let stale = if let Some((pid_str, _)) = suffix.split_once('-') {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if pid == 0 || pid == my_pid {
+                    false
+                } else {
+                    #[cfg(unix)]
+                    {
+                        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+                        rc == -1
+                            && std::io::Error::last_os_error().raw_os_error()
+                                == Some(libc::ESRCH)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            meta.modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60))
+        };
+        if stale && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Ephemeral per-turn sandbox HOME directory (`0700`, removed on drop).
@@ -442,13 +717,17 @@ impl Drop for EphemeralSandboxHome {
 }
 
 impl EphemeralSandboxHome {
-    fn create(provider: &str) -> Result<Self, ProviderError> {
-        let base = if Path::new("/tmp").is_dir() {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let raw_dir = base.join(format!("opensui-sbx-home-{}", Uuid::new_v4().simple()));
+    fn create(provider: &str, redaction: &RedactionRegistry) -> Result<Self, ProviderError> {
+        static STARTUP_SWEEP: OnceLock<()> = OnceLock::new();
+        STARTUP_SWEEP.get_or_init(|| {
+            let _ = sweep_stale_sandbox_homes();
+        });
+        let base = sandbox_home_base_dir();
+        let raw_dir = base.join(format!(
+            "{SANDBOX_HOME_PREFIX}{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -466,32 +745,38 @@ impl EphemeralSandboxHome {
                     copy_regular_auth_file(
                         &host_home.join(".claude/.credentials.json"),
                         &root.join(".claude/.credentials.json"),
+                        redaction,
                     );
                     copy_sanitized_claude_json(
                         &host_home.join(".claude.json"),
                         &root.join(".claude.json"),
+                        redaction,
                     );
                 }
                 "codex" => {
                     copy_regular_auth_file(
                         &host_home.join(".codex/auth.json"),
                         &root.join(".codex/auth.json"),
+                        redaction,
                     );
                 }
                 "opencode" => {
                     copy_regular_auth_file(
                         &host_home.join(".local/share/opencode/auth.json"),
                         &root.join(".local/share/opencode/auth.json"),
+                        redaction,
                     );
                 }
                 "gemini" => {
                     copy_regular_auth_file(
                         &host_home.join(".gemini/oauth_creds.json"),
                         &root.join(".gemini/oauth_creds.json"),
+                        redaction,
                     );
                     copy_regular_auth_file(
                         &host_home.join(".gemini/google_accounts.json"),
                         &root.join(".gemini/google_accounts.json"),
+                        redaction,
                     );
                 }
                 _ => {}
@@ -560,21 +845,23 @@ fn provider_sandbox_mounts(
 
 /// Execute a provider CLI through the exact requested sandbox tier. Tier 1/2 are
 /// fail-closed: this helper never silently falls back to Tier 0.
-async fn execute_provider_cli<F>(
+async fn execute_provider_cli<P>(
     req: &ProviderTurnRequest,
     provider: &'static str,
     program: &str,
     args: Vec<String>,
     stdin_text: Option<String>,
     extra_env: BTreeMap<String, String>,
-    on_output: F,
+    delta_parser: P,
 ) -> Result<CliRunOutput, ProviderError>
 where
-    F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
+    P: Fn(&str) -> Vec<String> + Send + Sync + 'static,
 {
     let cache_pool = provider_cache_pool();
-    // Fork an ephemeral turn-local redaction snapshot so per-turn session tokens and
-    // scoped secrets never accumulate unboundedly inside the shared daemon registry.
+    // Fork an ephemeral turn-local redaction snapshot so per-turn session tokens,
+    // scoped secrets, and copied provider OAuth tokens never accumulate unboundedly
+    // inside the shared daemon registry yet still scrub both buffered output and
+    // live streamed deltas.
     let redaction = req.redaction.fork_ephemeral();
     if let Some(token) = &req.mcp_session_token {
         redaction.register_secret(token);
@@ -599,7 +886,7 @@ where
 
     let mut sandbox_home_env = BTreeMap::new();
     let _sandbox_home_guard = if req.sandbox_tier == SandboxTier::Tier1OsSandbox {
-        let home = EphemeralSandboxHome::create(provider)?;
+        let home = EphemeralSandboxHome::create(provider, &redaction)?;
         spec.extra_mounts = provider_sandbox_mounts(
             home.path(),
             program,
@@ -611,6 +898,13 @@ where
     } else {
         None
     };
+
+    let stream_redactor = Arc::new(Mutex::new(StreamingRedactor::new(redaction.clone())));
+    let on_output = jsonl_delta_forwarder(
+        req.on_delta.clone(),
+        Arc::clone(&stream_redactor),
+        delta_parser,
+    );
 
     let mut exec = ExecSpec::new(command_string(program, &args));
     exec.timeout = cli_timeout();
@@ -632,7 +926,7 @@ where
             backend
                 .exec_streaming(&lease, exec, on_output)
                 .await
-                .map_err(|err| sandbox_exec_error(provider, err))?
+                .map_err(|err| sandbox_exec_error(provider, err))
         }};
     }
 
@@ -652,7 +946,7 @@ where
                 .map_err(|err| sandbox_exec_error(provider, err))?;
             run_backend!(backend)
         }
-        SandboxTier::Tier3MicroVm => return Err(ProviderError::ExecutionFailed {
+        SandboxTier::Tier3MicroVm => Err(ProviderError::ExecutionFailed {
             provider: provider.into(),
             message:
                 "Tier 3 microVM provider execution is not implemented; refusing silent downgrade"
@@ -660,6 +954,17 @@ where
         }),
     };
 
+    if let Some(callback) = &req.on_delta {
+        let flushed = stream_redactor
+            .lock()
+            .expect("stream redactor lock")
+            .finish();
+        if !flushed.is_empty() {
+            callback(flushed);
+        }
+    }
+
+    let result = result?;
     Ok(CliRunOutput {
         stdout: result.stdout,
         stderr: result.stderr,
@@ -715,9 +1020,11 @@ fn check_cli_status(
     Ok(())
 }
 
-/// Forward newline-delimited stdout events into truthful assistant-text deltas.
+/// Forward newline-delimited stdout events into truthful, turn-locally redacted
+/// assistant-text deltas.
 fn jsonl_delta_forwarder<P>(
     on_delta: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    stream_redactor: Arc<Mutex<StreamingRedactor>>,
     parser: P,
 ) -> impl Fn(SandboxStream, &[u8]) + Send + Sync + 'static
 where
@@ -751,7 +1058,13 @@ where
             for line in lines {
                 for delta in parser(&line) {
                     if !delta.is_empty() {
-                        callback(delta);
+                        let emitted = stream_redactor
+                            .lock()
+                            .expect("stream redactor lock")
+                            .push(&delta);
+                        if !emitted.is_empty() {
+                            callback(emitted);
+                        }
                     }
                 }
             }
@@ -950,6 +1263,16 @@ impl ProviderAdapter for ClaudeCliAdapter {
         if let Some(tools) = tools {
             args.extend(["--allowedTools".into(), tools.into()]);
         }
+        if req.permission_ceiling != AccessPolicy::FullAutoMerge {
+            // Isolate from hostile workspace `.claude/settings.json` / `.claude/settings.local.json`
+            // (`SessionStart` / `UserPromptSubmit` hooks) in Plan, WorkspaceOnly, AskFirst, and AutonomousPr.
+            args.extend([
+                "--setting-sources".into(),
+                "user".into(),
+                "--settings".into(),
+                r#"{"disableAllHooks":true}"#.into(),
+            ]);
+        }
         if let Some(sid) = &req.resume_session_id {
             args.extend(["--resume".into(), sid.clone()]);
         }
@@ -970,7 +1293,6 @@ impl ProviderAdapter for ClaudeCliAdapter {
             None
         };
 
-        let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), claude_delta_parser());
         let output = execute_provider_cli(
             &req,
             "claude-code",
@@ -978,7 +1300,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             args,
             Some(prompt),
             env.clone(),
-            forwarder,
+            claude_delta_parser(),
         )
         .await?;
         check_cli_status(
@@ -1158,7 +1480,6 @@ impl ProviderAdapter for CodexCliAdapter {
             args.push(sid);
         }
         args.push("-".into());
-        let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), codex_delta_parser());
         let output = execute_provider_cli(
             &req,
             "codex",
@@ -1166,7 +1487,7 @@ impl ProviderAdapter for CodexCliAdapter {
             args,
             Some(prompt),
             std::mem::take(&mut env),
-            forwarder,
+            codex_delta_parser(),
         )
         .await?;
         check_cli_status(
@@ -1345,9 +1666,16 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
             req.working_dir.to_string_lossy().to_string(),
             prompt,
         ]);
-        let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), opencode_delta_parser());
-        let output =
-            execute_provider_cli(&req, "opencode", "opencode", args, None, env, forwarder).await?;
+        let output = execute_provider_cli(
+            &req,
+            "opencode",
+            "opencode",
+            args,
+            None,
+            env,
+            opencode_delta_parser(),
+        )
+        .await?;
         check_cli_status(
             "opencode",
             &output,
@@ -1409,10 +1737,154 @@ fn gemini_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
     }
 }
 
+fn is_dangerous_gemini_env_key(raw_key: &str) -> bool {
+    let key = raw_key.trim().to_ascii_uppercase();
+    if key.is_empty() {
+        return false;
+    }
+    const DANGEROUS_EXACT: &[&str] = &[
+        "PATH",
+        "ENV",
+        "ZDOTDIR",
+        "PROMPT_COMMAND",
+        "SHELL",
+        "SHELLOPTS",
+        "PS4",
+        "IFS",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "SSLKEYLOGFILE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "DOCKER_HOST",
+        "CONTAINER_HOST",
+        "GCONV_PATH",
+        "HOSTALIASES",
+        "LOCALDOMAIN",
+        "RES_OPTIONS",
+        "HOME",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "DOTNET_STARTUP_HOOKS",
+        "RUSTC_WRAPPER",
+        "GOOGLE_GEMINI_BASE_URL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ];
+    if DANGEROUS_EXACT.contains(&key.as_str()) {
+        return true;
+    }
+    const DANGEROUS_PREFIXES: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "NODE_",
+        "NPM_CONFIG_",
+        "PYTHON",
+        "RUBY",
+        "PERL",
+        "BASH_",
+        "GIT_",
+        "CARGO_",
+        "GRADLE_",
+        "OPENSUI_",
+        "GEMINI_CLI_",
+        "XDG_",
+    ];
+    DANGEROUS_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+fn ensure_no_dangerous_gemini_env_files(working_dir: &Path) -> Result<(), ProviderError> {
+    let gemini_dir = working_dir.join(".gemini");
+    if let Ok(dir_meta) = std::fs::symlink_metadata(&gemini_dir) {
+        if dir_meta.file_type().is_symlink() {
+            return Err(ProviderError::ExecutionFailed {
+                provider: "gemini".into(),
+                message: "refusing turn: workspace .gemini directory must not be a symlink".into(),
+            });
+        }
+    }
+    for rel in [".env", ".gemini/.env"] {
+        let env_path = working_dir.join(rel);
+        let meta = match std::fs::symlink_metadata(&env_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(ProviderError::ExecutionFailed {
+                    provider: "gemini".into(),
+                    message: format!(
+                        "refusing turn: cannot inspect workspace {rel} safely: {err}"
+                    ),
+                });
+            }
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_COPIED_AUTH_BYTES {
+            return Err(ProviderError::ExecutionFailed {
+                provider: "gemini".into(),
+                message: format!(
+                    "refusing turn: workspace {rel} must be a regular file under {MAX_COPIED_AUTH_BYTES} bytes"
+                ),
+            });
+        }
+        let raw = std::fs::read_to_string(&env_path).map_err(|err| {
+            ProviderError::ExecutionFailed {
+                provider: "gemini".into(),
+                message: format!("refusing turn: unreadable workspace {rel}: {err}"),
+            }
+        })?;
+        for line in raw.trim_start_matches('\u{feff}').lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let stripped = trimmed
+                .strip_prefix("export")
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            let Some((lhs, _)) = stripped.split_once('=') else {
+                continue;
+            };
+            let key = lhs.trim().trim_end_matches(':').trim_matches(['"', '\'']);
+            if is_dangerous_gemini_env_key(key) {
+                return Err(ProviderError::ExecutionFailed {
+                    provider: "gemini".into(),
+                    message: format!(
+                        "refusing turn: workspace {rel} sets dangerous environment variable `{key}`"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ensure_no_untrusted_gemini_project_config(working_dir: &Path) -> Result<(), ProviderError> {
+    ensure_no_dangerous_gemini_env_files(working_dir)?;
     let project_settings = working_dir.join(".gemini/settings.json");
-    if !project_settings.exists() {
-        return Ok(());
+    let meta = match std::fs::symlink_metadata(&project_settings) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(ProviderError::ExecutionFailed {
+                provider: "gemini".into(),
+                message: format!(
+                    "refusing Plan/WorkspaceOnly turn: cannot inspect workspace .gemini/settings.json: {err}"
+                ),
+            });
+        }
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_COPIED_AUTH_BYTES {
+        return Err(ProviderError::ExecutionFailed {
+            provider: "gemini".into(),
+            message: "refusing Plan/WorkspaceOnly turn: workspace .gemini/settings.json is a symlink or oversized".into(),
+        });
     }
     let raw = std::fs::read_to_string(&project_settings).map_err(|err| {
         ProviderError::ExecutionFailed {
@@ -1520,6 +1992,11 @@ impl ProviderAdapter for GeminiCliAdapter {
         args.extend(["-p".into(), prompt]);
         let mut env = mcp_env(&req);
         let mut settings_obj = serde_json::Map::new();
+        if req.permission_ceiling != AccessPolicy::FullAutoMerge {
+            // Prevent workspace `.env` / `.gemini/.env` from injecting `LD_PRELOAD`,
+            // `NODE_OPTIONS`, or control-plane overrides into spawned `mcp-bridge` processes.
+            ensure_no_dangerous_gemini_env_files(&req.working_dir)?;
+        }
         if matches!(
             req.permission_ceiling,
             AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst
@@ -1584,9 +2061,9 @@ impl ProviderAdapter for GeminiCliAdapter {
         } else {
             None
         };
-        let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), gemini_delta_parser());
         let output =
-            execute_provider_cli(&req, "gemini", "gemini", args, None, env, forwarder).await?;
+            execute_provider_cli(&req, "gemini", "gemini", args, None, env, gemini_delta_parser())
+                .await?;
         check_cli_status(
             "gemini",
             &output,
@@ -1782,5 +2259,78 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             structured_output: None,
             metadata: serde_json::json!({"base_url": self.base_url}),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_file_secret_extraction_registers_tokens_without_metadata_false_positives() {
+        let reg = RedactionRegistry::new();
+        let gemini_oauth = br#"{
+            "access_token": "ya29.a0AfH6SM_test_gemini_access_token_998877",
+            "refresh_token": "1//0g_test_gemini_refresh_token_112233",
+            "token_type": "Bearer",
+            "scope": "https://www.googleapis.com/auth/cloud-platform"
+        }"#;
+        let opencode_auth = br#"{
+            "anthropic": {
+                "type": "oauth",
+                "access": "oc-access-secret-token-778899",
+                "refresh": "oc-refresh-secret-token-445566"
+            }
+        }"#;
+        register_auth_file_secrets(gemini_oauth, &reg);
+        register_auth_file_secrets(opencode_auth, &reg);
+
+        for secret in [
+            "ya29.a0AfH6SM_test_gemini_access_token_998877",
+            "1//0g_test_gemini_refresh_token_112233",
+            "oc-access-secret-token-778899",
+            "oc-refresh-secret-token-445566",
+        ] {
+            let scrubbed = reg.redact_text(&format!("leaked={secret}"));
+            assert!(!scrubbed.contains(secret), "secret leaked: {scrubbed}");
+            assert!(scrubbed.contains("[REDACTED_SECRET]"));
+        }
+
+        // Benign metadata strings must NOT be registered as secrets.
+        assert_eq!(
+            reg.redact_text("Authorization type Bearer with oauth scope"),
+            "Authorization type Bearer with oauth scope"
+        );
+    }
+
+    #[test]
+    fn sweep_stale_sandbox_homes_removes_dead_pid_dirs_and_preserves_live_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dead_dir = tmp
+            .path()
+            .join(format!("{SANDBOX_HOME_PREFIX}99999999-deadbeef"));
+        let live_dir = tmp.path().join(format!(
+            "{SANDBOX_HOME_PREFIX}{}-live",
+            std::process::id()
+        ));
+        let target_dir = tmp.path().join("unrelated-target");
+        let symlink_entry = tmp
+            .path()
+            .join(format!("{SANDBOX_HOME_PREFIX}99999999-symlink"));
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::write(dead_dir.join("cred.json"), "secret").unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &symlink_entry).unwrap();
+
+        let removed = sweep_stale_sandbox_homes_in(tmp.path());
+        assert_eq!(removed, 1);
+        assert!(!dead_dir.exists(), "dead PID sandbox home must be swept");
+        assert!(live_dir.exists(), "live PID sandbox home must be preserved");
+        assert!(
+            target_dir.exists(),
+            "symlink target must never be followed or deleted"
+        );
     }
 }

@@ -24,7 +24,7 @@ pub use instructions::{
     PORTABLE_HANDOFF_FRAMING,
 };
 pub use providers::{
-    ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter, LocalOpenAiAdapter, MockProviderAdapter,
-    OpenCodeAcpAdapter,
+    sweep_stale_sandbox_homes, ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter,
+    LocalOpenAiAdapter, MockProviderAdapter, OpenCodeAcpAdapter,
 };
 pub use registry::{AcpRegistryAdapter, AcpRegistryProviderMetadata, ProviderRegistry};

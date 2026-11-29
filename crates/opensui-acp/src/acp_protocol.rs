@@ -14,8 +14,8 @@ use opensui_protocol::{AccessPolicy, RiskLevel, SandboxTier};
 use opensui_sandbox::container::validate_cache_mount_root;
 use opensui_sandbox::{
     build_bwrap_args, build_container_invocation, detect_os_roots, probe_binary,
-    probe_container_runtime, BwrapExecPlan, ContainerExecPlan, ContainerRuntimeKind, NetworkPolicy,
-    ResourceLimits,
+    probe_container_runtime, tier_scoped_cache_root, BwrapExecPlan, ContainerExecPlan,
+    ContainerRuntimeKind, NetworkPolicy, ResourceLimits,
 };
 use opensui_vault::{CommandRiskClassifier, RedactionRegistry};
 use opensui_worktree::SharedToolchainCachePool;
@@ -121,6 +121,10 @@ impl AcpProtocolClient {
         }
         let context = SandboxExecutionContext {
             workspace_root: workspace.clone(),
+            workspace_read_only: matches!(
+                req.permission_ceiling,
+                AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst
+            ),
             execution_cwd: None,
             sandbox_tier: req.sandbox_tier,
             container_image: std::env::var("OPENSUI_PROVIDER_CONTAINER_IMAGE").ok(),
@@ -959,6 +963,7 @@ fn tail_chars(value: &str, max_chars: usize) -> String {
 #[derive(Clone)]
 struct SandboxExecutionContext {
     workspace_root: PathBuf,
+    workspace_read_only: bool,
     execution_cwd: Option<PathBuf>,
     sandbox_tier: SandboxTier,
     container_image: Option<String>,
@@ -1088,7 +1093,11 @@ async fn build_spawn_plan(
         }
     }
 
-    let cache_pool = provider_cache_pool();
+    let base_cache_pool = provider_cache_pool();
+    let cache_pool = SharedToolchainCachePool::new(tier_scoped_cache_root(
+        base_cache_pool.root_dir(),
+        context.sandbox_tier,
+    ));
     let mut full_env = safe_inherited_env();
     full_env.extend(
         cache_pool
@@ -1153,7 +1162,7 @@ fn configured_network_policy() -> Result<NetworkPolicy, String> {
 
 async fn build_tier1_plan(
     command: &AcpCommandSpec,
-    _context: &SandboxExecutionContext,
+    context: &SandboxExecutionContext,
     workspace: PathBuf,
     execution_cwd: PathBuf,
     command_line: String,
@@ -1173,7 +1182,7 @@ async fn build_tier1_plan(
         .collect();
     let plan = BwrapExecPlan {
         workspace_root: workspace.clone(),
-        workspace_read_only: false,
+        workspace_read_only: context.workspace_read_only,
         cwd: execution_cwd.clone(),
         command: command_line,
         env: BTreeMap::new(),
@@ -1232,6 +1241,7 @@ async fn build_tier2_plan(
         runtime: runtime.kind,
         image,
         workspace_root: workspace.clone(),
+        workspace_read_only: context.workspace_read_only,
         cwd: execution_cwd.clone(),
         command: command_line,
         env: BTreeMap::new(),
@@ -2999,6 +3009,10 @@ impl TerminalManager {
         };
         let context = SandboxExecutionContext {
             workspace_root: handler.workspace_root.clone(),
+            workspace_read_only: matches!(
+                handler.permission_ceiling,
+                AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst
+            ),
             execution_cwd: Some(cwd.clone()),
             sandbox_tier: handler.sandbox_tier,
             container_image: handler.container_image.clone(),
@@ -3496,6 +3510,7 @@ mod tests {
         };
         let context = SandboxExecutionContext {
             workspace_root: workspace,
+            workspace_read_only: false,
             execution_cwd: None,
             sandbox_tier: SandboxTier::Tier1OsSandbox,
             container_image: None,
@@ -3509,6 +3524,56 @@ mod tests {
                 .join(" ");
             assert!(!argv_text.contains("super-secret-value"), "{argv_text}");
             assert!(!argv_text.contains("--setenv"), "{argv_text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tier1_spawn_plan_honors_workspace_read_only_and_isolates_cache_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        let redaction = RedactionRegistry::new();
+        let command = AcpCommandSpec {
+            program: "/bin/echo".into(),
+            args: vec!["hello".into()],
+            env: BTreeMap::new(),
+            install_dir: None,
+        };
+        let context = SandboxExecutionContext {
+            workspace_root: workspace.clone(),
+            workspace_read_only: true,
+            execution_cwd: None,
+            sandbox_tier: SandboxTier::Tier1OsSandbox,
+            container_image: None,
+        };
+        if let Ok(plan) = build_spawn_plan(&command, &context, &redaction).await {
+            let args: Vec<String> = plan
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect();
+            let ws_str = workspace.to_string_lossy().to_string();
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--ro-bind" && w[1] == ws_str),
+                "ACP Tier-1 Plan must --ro-bind workspace: {args:?}"
+            );
+            assert!(
+                !args.windows(2).any(|w| w[0] == "--bind" && w[1] == ws_str),
+                "ACP Tier-1 Plan must never rw-bind workspace: {args:?}"
+            );
+            let cargo_home = plan
+                .env
+                .get("CARGO_HOME")
+                .expect("CARGO_HOME populated in Tier-1 ACP env");
+            assert!(
+                cargo_home.contains("tier1-isolated"),
+                "ACP Tier-1 CARGO_HOME must be tier-isolated: {cargo_home}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--ro-bind" && w[1] == *cargo_home),
+                "ACP Tier-1 Plan must --ro-bind isolated cache dir: {args:?}"
+            );
         }
     }
 

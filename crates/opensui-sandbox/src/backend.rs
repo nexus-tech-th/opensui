@@ -725,15 +725,41 @@ pub(crate) fn resolve_cwd(workspace_root: &Path, cwd: Option<&Path>) -> SandboxR
     }
 }
 
+/// Derive the tier-isolated toolchain cache root so sandboxed Tier >=1 executions
+/// NEVER share a writable `CARGO_HOME` / `GRADLE_USER_HOME` / `SCCACHE_DIR` root with
+/// unsandboxed Tier 0 runs (preventing `CARGO_HOME/config.toml` runner escapes).
+pub fn tier_scoped_cache_root(base: &Path, tier: SandboxTier) -> PathBuf {
+    let suffix = match tier {
+        SandboxTier::Tier0LocalTrusted => return base.to_path_buf(),
+        SandboxTier::Tier1OsSandbox => "tier1-isolated",
+        SandboxTier::Tier2RootlessContainer => "tier2-isolated",
+        SandboxTier::Tier3MicroVm => "tier3-isolated",
+    };
+    if base.file_name().and_then(|name| name.to_str()) == Some(suffix) {
+        base.to_path_buf()
+    } else {
+        base.join(suffix)
+    }
+}
+
+pub(crate) fn forbidden_cache_roots(base: &Path, tier: SandboxTier) -> Vec<PathBuf> {
+    let tier_root = tier_scoped_cache_root(base, tier);
+    let mut roots = vec![base.to_path_buf(), tier_root.clone()];
+    roots.extend(shared_cache_mounts(base));
+    roots.extend(shared_cache_mounts(&tier_root));
+    roots
+}
+
 pub(crate) fn cache_pool_for_lease(
     default_pool: &SharedToolchainCachePool,
     lease: &SandboxLease,
 ) -> SharedToolchainCachePool {
-    lease
+    let base = lease
         .shared_cache_root
         .as_ref()
-        .map(|root| SharedToolchainCachePool::new(root.clone()))
-        .unwrap_or_else(|| default_pool.clone())
+        .cloned()
+        .unwrap_or_else(|| default_pool.root_dir().to_path_buf());
+    SharedToolchainCachePool::new(tier_scoped_cache_root(&base, lease.tier))
 }
 
 pub(crate) fn shared_cache_mounts(root: &Path) -> Vec<PathBuf> {

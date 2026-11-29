@@ -5,5 +5,5 @@ pub mod risk;
 
 pub use audit::AuditLogger;
 pub use broker::{SecretBroker, SecretRef, SecretScope, VaultError};
-pub use redaction::{RedactionRegistry, StreamingRedactor};
+pub use redaction::{has_minimum_secret_entropy, RedactionRegistry, StreamingRedactor};
 pub use risk::CommandRiskClassifier;
