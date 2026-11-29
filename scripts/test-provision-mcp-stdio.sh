@@ -160,6 +160,12 @@ provision_fixture "$TARGET_ROOT" --force >"$TMPROOT/convert.out"
 [[ -L "$version_path" && -x "$BIN" ]] || fail 'legacy directory was not converted'
 pass 'an interrupted directory-format upgrade recovers before the next installation'
 
+printf '{' >"$version_path/opensui-provisioning.json"
+provision_fixture "$TARGET_ROOT" --force >"$TMPROOT/repair.out"
+provision_fixture "$TARGET_ROOT" >"$TMPROOT/recheck.out"
+assert_grep 'already provisioned' "$TMPROOT/recheck.out"
+pass 'force repairs a runtime with unreadable provisioning metadata'
+
 : >"$TMPROOT/npm.calls"
 provision_fixture "$TMPROOT/concurrent" >"$TMPROOT/concurrent-a.out" & first_pid=$!
 provision_fixture "$TMPROOT/concurrent" >"$TMPROOT/concurrent-b.out" & second_pid=$!

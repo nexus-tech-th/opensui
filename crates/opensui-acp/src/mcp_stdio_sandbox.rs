@@ -39,7 +39,7 @@ pub(crate) fn build_stdio_sandbox_plan(
     let home = Path::new("/tmp/opensui-home");
     let executable = resolve_executable(command)?;
     let mut mounts = Vec::new();
-    collect_executable_mounts(&executable, &mut mounts, 0)?;
+    let node_interpreter = collect_executable_mounts(&executable, &mut mounts, 0)?;
     for arg in args {
         collect_file_argument_mount(arg, &mut mounts)?;
     }
@@ -89,6 +89,9 @@ pub(crate) fn build_stdio_sandbox_plan(
     argv.push(OsString::from(format!("--nofile={STDIO_RLIMIT_NOFILE}")));
     argv.push(OsString::from("--core=0"));
     argv.push(OsString::from("--"));
+    // env's fixed-path Node may traverse host symlinks outside the namespace.
+    // Run the exact interpreter whose canonical path we mounted.
+    argv.extend(node_interpreter.map(PathBuf::into_os_string));
     argv.push(executable.into_os_string());
     argv.extend(args.iter().map(OsString::from));
 
@@ -318,18 +321,21 @@ fn collect_executable_mounts(
     executable: &Path,
     mounts: &mut Vec<ExtraBindMount>,
     depth: u8,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     if depth > 4 {
         return Err("stdio executable interpreter chain is too deep".into());
     }
     push_executable_mount(executable, mounts)?;
-    if let Some(interpreter) = read_shebang_interpreter(executable) {
-        let interpreter = resolve_executable(&interpreter)?;
+    if let Some((command, plain_env_node)) = read_shebang_interpreter(executable) {
+        let interpreter = resolve_executable(&command)?;
         if interpreter != executable {
             collect_executable_mounts(&interpreter, mounts, depth + 1)?;
+            if plain_env_node {
+                return Ok(Some(interpreter));
+            }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -430,28 +436,66 @@ fn runtime_package_root(executable: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_shebang_interpreter(path: &Path) -> Option<String> {
+fn read_shebang_interpreter(path: &Path) -> Option<(String, bool)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 256];
     let read = file.read(&mut buf).ok()?;
-    let header = std::str::from_utf8(&buf[..read]).ok()?;
-    let first_line = header.lines().next()?;
+    let line = buf[..read].split(|byte| *byte == b'\n').next()?;
+    let first_line = std::str::from_utf8(line).ok()?;
     let rest = first_line.strip_prefix("#!")?.trim();
     let mut parts = rest.split_whitespace();
     let interpreter = parts.next()?;
     if interpreter.ends_with("/env") || interpreter == "env" {
-        parts
-            .find(|part| !part.starts_with('-') && !part.contains('='))
-            .map(str::to_string)
+        let plain_env_node =
+            matches!(interpreter, "/usr/bin/env" | "/bin/env") && parts.clone().eq(["node"]);
+        let command = parts.find(|part| !part.starts_with('-') && !part.contains('='))?;
+        Some((command.to_string(), plain_env_node))
     } else {
-        Some(interpreter.to_string())
+        Some((interpreter.to_string(), false))
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_node_shebang_launches_the_canonical_interpreter_with_script_arguments() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server.js");
+        let entry = dir.path().join("catalog-bin");
+        std::fs::write(&script, "#!/usr/bin/env -S node --no-warnings\n").unwrap();
+        assert_eq!(
+            read_shebang_interpreter(&script),
+            Some(("node".into(), false))
+        );
+        std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+        assert_eq!(
+            read_shebang_interpreter(&script),
+            Some(("node".into(), true))
+        );
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&script, &entry).unwrap();
+        let Ok(node) = resolve_executable("node") else {
+            return;
+        };
+        if trusted_system_binary("/usr/bin/bwrap").is_err()
+            || trusted_system_binary("/usr/bin/prlimit").is_err()
+        {
+            return;
+        }
+        let plan =
+            build_stdio_sandbox_plan(entry.to_str().unwrap(), &["run".into()], false).unwrap();
+        assert!(plan.args.ends_with(&[
+            OsString::from("--"),
+            node.into_os_string(),
+            script.canonicalize().unwrap().into_os_string(),
+            OsString::from("run")
+        ]));
+        assert!(!plan.args.iter().any(|arg| arg == "--share-net"));
+    }
 
     #[test]
     fn app_credentials_are_absent_from_the_launcher_arguments_and_environment() {
