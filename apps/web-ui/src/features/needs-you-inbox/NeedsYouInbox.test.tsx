@@ -425,6 +425,25 @@ describe('one-thumb inbox filtering', () => {
 
 
 describe('LINE project confirmations', () => {
+  it('deduplicates the generic attention card when the interactive LINE action owns it', async () => {
+    daemon.data.forgePrs = [];
+    daemon.data.attention = [
+      attention({ id: 'att_line_pick', kind: 'ARCHITECTURE_QUESTION', title: 'Choose LINE project', summary: 'Generic duplicate picker attention' }),
+    ];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.data.projects = structuredClone(createDemoProjects());
+    daemon.data.pendingChannelActions = structuredClone(createDemoPendingChannelActions())
+      .filter((action) => action.kind === 'pick_project')
+      .map((action) => ({ ...action, attention_item_id: 'att_line_pick' }));
+
+    await renderInbox();
+
+    expect(await screen.findByText('@mizu please start the checkout investigation.')).toBeTruthy();
+    expect(screen.getByLabelText('Project for LINE action line_action_pick')).toBeTruthy();
+    expect(screen.queryByText('Choose LINE project')).toBeNull();
+    expect(screen.queryByText('Generic duplicate picker attention')).toBeNull();
+  });
+
   it('surfaces a pending LINE picker with project override and two-way Approve & Start resolution', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [];
@@ -435,7 +454,7 @@ describe('LINE project confirmations', () => {
 
     await renderInbox();
 
-    expect(await screen.findByText(/Mizu understood the request/)).toBeTruthy();
+    expect(await screen.findByText(/@mizu please start the checkout investigation./)).toBeTruthy();
     const picker = screen.getByLabelText('Project for LINE action line_action_pick') as HTMLSelectElement;
     expect(picker.value).toBe('proj_ops');
     fireEvent.change(picker, { target: { value: 'proj_parity' } });
@@ -444,8 +463,8 @@ describe('LINE project confirmations', () => {
     await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_pick/resolve')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/channels/actions/line_action_pick/resolve')[0].body).toEqual({
       decision: 'approve',
-      project_id: 'proj_parity',
+      selected_project_id: 'proj_parity',
     });
-    await waitFor(() => expect(screen.queryByText(/Mizu understood the request/)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/@mizu please start the checkout investigation./)).toBeNull());
   });
 });

@@ -83,9 +83,9 @@ export function usePendingLineActions(): PendingLineActionsController {
       if (state.connectionMode === 'live') {
         const reply = await api.resolvePendingChannelAction(action.id, {
           decision,
-          ...(projectId ? { project_id: projectId } : {}),
+          ...(projectId ? { selected_project_id: projectId } : {}),
         });
-        threadId = reply.thread_id;
+        threadId = reply.thread_id ?? undefined;
       }
       setActions((current) => current.filter((item) => item.id !== action.id));
       window.dispatchEvent(new CustomEvent(RESOLVED_EVENT, { detail: action.id }));
@@ -122,13 +122,13 @@ export function PendingLineActionCard({
   onResolve: (action: PendingChannelActionRecord, decision: 'approve' | 'reject', projectId?: string) => Promise<boolean>;
 }) {
   const candidates = pendingActionCandidates(action);
-  const [projectId, setProjectId] = useState(action.project_id ?? candidates[0] ?? '');
+  const [projectId, setProjectId] = useState(action.selected_project_id ?? candidates[0] ?? '');
   useEffect(() => {
-    setProjectId(action.project_id ?? candidates[0] ?? '');
-  }, [action.id, action.project_id, candidates.join('|')]);
+    setProjectId(action.selected_project_id ?? candidates[0] ?? '');
+  }, [action.id, action.selected_project_id, candidates.join('|')]);
   const requiresProject = action.kind === 'pick_project' || candidates.length > 0;
   const canApprove = !busy && (!requiresProject || Boolean(projectId));
-  const requester = action.requester_display_name ?? action.requester_user_id ?? 'LINE user';
+  const requester = action.requester_external_id ?? 'LINE user';
   return (
     <article className={cx('card p-3.5', compact && 'p-3')} aria-label={`LINE ${action.kind.replaceAll('_', ' ')}`}>
       <div className="flex flex-wrap items-center gap-1.5">
@@ -170,7 +170,7 @@ export function PendingLineActionsBanner({
   projectId?: string;
 }) {
   const actions = projectId
-    ? controller.actions.filter((action) => action.project_id === projectId || pendingActionCandidates(action).includes(projectId))
+    ? controller.actions.filter((action) => action.selected_project_id === projectId || pendingActionCandidates(action).includes(projectId))
     : controller.actions;
   if (controller.loading && actions.length === 0) return <div className="inset p-3 text-[13px] text-ink-2">Listening for LINE confirmations…</div>;
   if (actions.length === 0) return null;

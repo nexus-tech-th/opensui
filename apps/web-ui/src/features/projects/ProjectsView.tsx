@@ -36,7 +36,7 @@ export function ProjectsView() {
   const detailActionIds = new Set(
     selectedProject
       ? lineActions.actions
-        .filter((action) => action.project_id === selectedProject.id || pendingActionCandidates(action).includes(selectedProject.id))
+        .filter((action) => action.selected_project_id === selectedProject.id || pendingActionCandidates(action).includes(selectedProject.id))
         .map((action) => action.id)
       : [],
   );

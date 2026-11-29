@@ -1417,11 +1417,9 @@ export interface LineChannelRecord {
   allowed_group_ids: string[];
   approval_actor_policy: LineApprovalActorPolicy;
   default_confirmation_mode: LineConfirmationMode;
-  channel_secret_stored?: boolean;
-  channel_access_token_stored?: boolean;
-  has_channel_secret?: boolean;
-  has_channel_access_token?: boolean;
-  enabled?: boolean;
+  enabled: boolean;
+  has_channel_secret: boolean;
+  has_access_token: boolean;
   webhook_path?: string;
   webhook_url?: string;
   created_at: string;
@@ -1470,23 +1468,22 @@ export interface LineChannelResponse {
 
 export interface ExternalChatGroupRecord {
   id: string;
-  channel_id: string | null;
   platform: string;
   external_group_id: string;
-  display_name: string;
+  chat_type: string;
+  title: string;
   default_project_id: string | null;
   multi_project: boolean;
-  allowed_agent_ids: string[];
   retention_days: number;
-  message_count?: number;
-  deduplicated_message_count?: number;
-  deduped_message_count?: number;
-  last_message_at?: string | null;
+  allowed_agent_ids: string[];
+  message_count: number;
+  last_message_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
 export interface UpdateExternalChatGroupRequest {
+  title?: string;
   default_project_id?: string | null;
   multi_project?: boolean;
   allowed_agent_ids?: string[];
@@ -1504,13 +1501,15 @@ export interface ExternalChatGroupResponse {
 export interface ExternalChatMessageRecord {
   id: string;
   group_id: string;
-  external_message_id?: string | null;
-  sender_user_id: string | null;
+  external_message_id: string;
+  sender_external_id: string | null;
   sender_display_name: string | null;
-  content: string;
-  text?: string;
-  mentioned_agent_ids?: string[];
-  project_id?: string | null;
+  sender_agent_id: string | null;
+  message_type: string;
+  content_text: string;
+  quoted_message_id: string | null;
+  quote_token: string | null;
+  mentions: string[];
   created_at: string;
 }
 
@@ -1519,26 +1518,27 @@ export interface ListExternalChatMessagesResponse {
 }
 
 export type PendingChannelActionKind = 'confirm_project_start' | 'pick_project' | string;
-export type PendingChannelActionStatus = 'pending' | 'approved' | 'rejected' | string;
+export type PendingChannelActionStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED' | 'EXPIRED';
 
 export interface PendingChannelActionRecord {
   id: string;
-  kind: PendingChannelActionKind;
-  status: PendingChannelActionStatus;
+  platform: string;
   channel_id: string | null;
   group_id: string | null;
-  project_id: string | null;
+  external_chat_id: string | null;
   agent_id: string | null;
-  requester_user_id: string | null;
-  requester_display_name: string | null;
-  prompt: string;
-  summary?: string;
-  candidate_project_ids?: string[];
-  payload?: unknown;
-  resolution?: unknown;
+  requester_external_id: string | null;
+  kind: PendingChannelActionKind;
+  task_prompt: string;
+  candidate_project_ids: string[];
+  selected_project_id: string | null;
+  attention_item_id: string | null;
+  quote_token: string | null;
+  status: PendingChannelActionStatus;
+  resolved_by: string | null;
+  expires_at: string;
   created_at: string;
-  expires_at?: string | null;
-  resolved_at?: string | null;
+  resolved_at: string | null;
 }
 
 export interface ListPendingChannelActionsResponse {
@@ -1547,10 +1547,10 @@ export interface ListPendingChannelActionsResponse {
 
 export interface ResolvePendingChannelActionRequest {
   decision: 'approve' | 'reject';
-  project_id?: string;
+  selected_project_id?: string;
 }
 
 export interface ResolvePendingChannelActionResponse {
   action: PendingChannelActionRecord;
-  thread_id?: string;
+  thread_id?: string | null;
 }

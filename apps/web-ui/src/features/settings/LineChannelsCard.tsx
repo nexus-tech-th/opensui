@@ -198,7 +198,8 @@ function ChannelEditor({
           <input value={form.mentionAliases} onChange={(event) => patch({ mentionAliases: event.target.value })} placeholder="@mizu, @agent1" className="field" />
         </label>
         <label className="field-label">Allowed group IDs
-          <input value={form.allowedGroupIds} onChange={(event) => patch({ allowedGroupIds: event.target.value })} placeholder="Cgroup1, Cgroup2" className="field font-mono" />
+          <input aria-label="Allowed group IDs" value={form.allowedGroupIds} onChange={(event) => patch({ allowedGroupIds: event.target.value })} placeholder="Cgroup1, Cgroup2" className="field font-mono" />
+          <span className="mt-1 block text-[11.5px] leading-snug font-normal text-ink-3">Leave empty to allow any group that invites this bot. Approval buttons still stay Owner/Allowed Approvers Only by default.</span>
         </label>
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
@@ -353,15 +354,15 @@ function GroupTranscript({
           {loading && <p className="hint mt-2">Searching the deduplicated transcript…</p>}
           {error && <p role="alert" className="mt-2 rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{error}</p>}
           {!loading && !error && (
-            <ol className="mt-2 grid gap-2" aria-label={`Transcript for ${group.display_name}`}>
+            <ol className="mt-2 grid gap-2" aria-label={`Transcript for ${group.title}`}>
               {messages.map((message) => (
                 <li key={message.id} className="card p-2.5">
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-3">
-                    <span className="font-semibold text-ink-2">{message.sender_display_name ?? message.sender_user_id ?? 'LINE member'}</span>
+                    <span className="font-semibold text-ink-2">{message.sender_display_name ?? message.sender_external_id ?? 'LINE member'}</span>
                     <span>{timeAgo(message.created_at)}</span>
-                    {(message.mentioned_agent_ids ?? []).length > 0 && <span className="chip" data-tone="accent">mentions {(message.mentioned_agent_ids ?? []).length}</span>}
+                    {(message.mentions ?? []).length > 0 && <span className="chip" data-tone="accent">mentions {(message.mentions ?? []).length}</span>}
                   </div>
-                  <p className="mt-1 text-[13px] whitespace-pre-wrap break-words text-ink">{message.content ?? message.text ?? ''}</p>
+                  <p className="mt-1 text-[13px] whitespace-pre-wrap break-words text-ink">{message.content_text}</p>
                 </li>
               ))}
               {messages.length === 0 && <li className="hint px-1 py-3">No recorded messages match this search.</li>}
@@ -402,25 +403,25 @@ function GroupHistoryCard({
     else setRetention(String(group.retention_days));
   };
   return (
-    <article className="card min-w-0 p-3" aria-label={`Shared LINE group ${group.display_name}`}>
+    <article className="card min-w-0 p-3" aria-label={`Shared LINE group ${group.title}`}>
       <div className="flex min-w-0 flex-wrap items-start gap-2">
         <span className="chip grid size-9 shrink-0 place-items-center rounded-[10px]! p-0!" data-tone="iris"><History className="size-4" /></span>
         <div className="min-w-0 flex-1">
-          <h3 className="truncate text-[13.5px] font-semibold text-ink">{group.display_name}</h3>
+          <h3 className="truncate text-[13.5px] font-semibold text-ink">{group.title}</h3>
           <p className="truncate font-mono text-[11px] text-ink-3">{group.external_group_id}</p>
         </div>
         <span className="chip">{groupDeduplicatedMessageCount(group)} deduplicated messages</span>
       </div>
       <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_150px_130px]">
         <label className="field-label">Default project
-          <select value={group.default_project_id ?? ''} disabled={busy} onChange={(event) => void onUpdate(group.id, { default_project_id: event.target.value || null })} className="field" aria-label={`Default project for ${group.display_name}`}>
+          <select value={group.default_project_id ?? ''} disabled={busy} onChange={(event) => void onUpdate(group.id, { default_project_id: event.target.value || null })} className="field" aria-label={`Default project for ${group.title}`}>
             <option value="">No default project</option>
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>
         </label>
         <label className="field-label">Multi-project group
           <span className="chip min-h-9 justify-center" data-tone={group.multi_project ? 'iris' : undefined}>
-            <input type="checkbox" checked={group.multi_project} disabled={busy} onChange={(event) => void onUpdate(group.id, { multi_project: event.target.checked })} aria-label={`Multi-project group ${group.display_name}`} className="size-4 accent-[var(--accent)]" />
+            <input type="checkbox" checked={group.multi_project} disabled={busy} onChange={(event) => void onUpdate(group.id, { multi_project: event.target.checked })} aria-label={`Multi-project group ${group.title}`} className="size-4 accent-[var(--accent)]" />
             {group.multi_project ? 'Enabled' : 'Disabled'}
           </span>
         </label>
@@ -430,7 +431,7 @@ function GroupHistoryCard({
               event.preventDefault();
               saveRetention();
             }
-          }} aria-label={`Retention days for ${group.display_name}`} className="field" />
+          }} aria-label={`Retention days for ${group.title}`} className="field" />
         </label>
       </div>
       <fieldset className="mt-3">
@@ -440,7 +441,7 @@ function GroupHistoryCard({
             const checked = group.allowed_agent_ids.includes(agent.id);
             return (
               <label key={agent.id} className={cx('chip min-h-9', checked && 'border-transparent text-ink')} style={checked ? { background: `${agent.droplet_config.accent_color}18`, borderColor: `${agent.droplet_config.accent_color}55` } : undefined}>
-                <input type="checkbox" checked={checked} disabled={busy} onChange={(event) => toggleAgent(agent.id, event.target.checked)} aria-label={`Allow ${agent.name} history access in ${group.display_name}`} className="size-3.5 accent-[var(--accent)]" />
+                <input type="checkbox" checked={checked} disabled={busy} onChange={(event) => toggleAgent(agent.id, event.target.checked)} aria-label={`Allow ${agent.name} history access in ${group.title}`} className="size-3.5 accent-[var(--accent)]" />
                 {agent.name}
               </label>
             );

@@ -139,8 +139,8 @@ export function useLineChannelsData() {
         allowed_group_ids: input.allowed_group_ids,
         approval_actor_policy: input.approval_actor_policy,
         default_confirmation_mode: input.default_confirmation_mode,
-        channel_secret_stored: Boolean(input.channel_secret),
-        channel_access_token_stored: Boolean(input.channel_access_token),
+        has_channel_secret: Boolean(input.channel_secret),
+        has_access_token: Boolean(input.channel_access_token),
         enabled: true,
         webhook_path: `/webhooks/line/${id}`,
         created_at: now,
@@ -169,8 +169,8 @@ export function useLineChannelsData() {
       const updated: LineChannelRecord = {
         ...existing,
         ...safe,
-        channel_secret_stored: existing.channel_secret_stored || Boolean(input.channel_secret),
-        channel_access_token_stored: existing.channel_access_token_stored || Boolean(input.channel_access_token),
+        has_channel_secret: existing.has_channel_secret || Boolean(input.channel_secret),
+        has_access_token: existing.has_access_token || Boolean(input.channel_access_token),
         updated_at: isoNow(),
       };
       setChannels((current) => current.map((channel) => channel.id === channelId ? updated : channel));
@@ -208,7 +208,7 @@ export function useLineChannelsData() {
     const needle = q.trim().toLowerCase();
     return createDemoExternalChatMessages()
       .filter((message) => message.group_id === groupId)
-      .filter((message) => !needle || `${message.sender_display_name ?? ''} ${message.content}`.toLowerCase().includes(needle))
+      .filter((message) => !needle || `${message.sender_display_name ?? ''} ${message.content_text}`.toLowerCase().includes(needle))
       .slice(0, limit);
   }, [state.connectionMode]);
 

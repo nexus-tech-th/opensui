@@ -191,7 +191,7 @@ export function ProjectDetailPanel({
           {detail.bound_groups.map((group) => (
             <div key={group.id} className="card flex flex-wrap items-center gap-2 p-2.5">
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13px] font-medium text-ink">{group.display_name}</span>
+                <span className="block truncate text-[13px] font-medium text-ink">{group.title}</span>
                 <span className="block truncate font-mono text-[11px] text-ink-3">{group.external_group_id}</span>
               </span>
               <span className="chip" data-tone={group.multi_project ? 'iris' : 'good'}>{group.multi_project ? 'Multi-project group' : 'Default project'}</span>

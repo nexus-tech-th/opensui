@@ -67,7 +67,7 @@ describe('Wave 3 API wire contract', () => {
     { name: 'updates external chat group history settings', invoke: () => api.updateExternalChatGroup('group 1', updateGroupBody), path: '/api/channels/groups/group%201', method: 'PATCH', body: updateGroupBody },
     { name: 'searches external chat group messages', invoke: () => api.listExternalChatGroupMessages('group 1', { limit: 30, q: 'checkout rollout' }), path: '/api/channels/groups/group%201/messages?limit=30&q=checkout+rollout', method: 'GET' },
     { name: 'lists pending LINE channel actions', invoke: () => api.listPendingChannelActions(), path: '/api/channels/actions/pending', method: 'GET' },
-    { name: 'resolves a pending LINE channel action', invoke: () => api.resolvePendingChannelAction('action 1', { decision: 'approve', project_id: 'proj 1' }), path: '/api/channels/actions/action%201/resolve', method: 'POST', body: { decision: 'approve', project_id: 'proj 1' } },
+    { name: 'resolves a pending LINE channel action', invoke: () => api.resolvePendingChannelAction('action 1', { decision: 'approve', selected_project_id: 'proj 1' }), path: '/api/channels/actions/action%201/resolve', method: 'POST', body: { decision: 'approve', selected_project_id: 'proj 1' } },
     { name: 'lists missions', invoke: () => api.listMissions(), path: '/api/missions', method: 'GET' },
     { name: 'creates a mission with a canonical mode', invoke: () => api.createMission(createMissionBody), path: '/api/missions', method: 'POST', body: createMissionBody },
     { name: 'pauses a mission', invoke: () => api.pauseMission('mission 1'), path: '/api/missions/mission%201/pause', method: 'POST', body: {} },
@@ -164,6 +164,159 @@ describe('Wave 3 API wire contract', () => {
   it('reports an unreachable daemon as status 0', async () => {
     fetchMock.mockRejectedValue(new TypeError('connect refused'));
     await expect(api.listAgents()).rejects.toMatchObject({ status: 0 });
+  });
+});
+
+describe('Projects and LINE OA canonical wire DTOs', () => {
+  const canonicalAction = {
+    id: 'action_1',
+    platform: 'line',
+    channel_id: 'line_1',
+    group_id: 'group_1',
+    external_chat_id: 'Cgroup',
+    agent_id: 'agent_1',
+    requester_external_id: 'Urequester',
+    kind: 'pick_project',
+    task_prompt: '@mizu investigate checkout rollout',
+    candidate_project_ids: ['proj_ops', 'proj_parity'],
+    selected_project_id: null,
+    attention_item_id: 'att_line_1',
+    quote_token: 'quote_1',
+    status: 'PENDING',
+    resolved_by: null,
+    expires_at: '2026-11-29T10:00:00.000Z',
+    created_at: '2026-11-28T10:00:00.000Z',
+    resolved_at: null,
+  };
+  const canonicalChannel = {
+    id: 'line_1',
+    name: 'Ops OA',
+    routing_mode: 'group_hub',
+    agent_id: null,
+    bot_user_id: 'Ubot',
+    bot_display_name: 'OpenSUI Hub',
+    mention_aliases: ['@mizu'],
+    owner_user_ids: ['Uowner'],
+    allowed_approver_user_ids: ['Ulead'],
+    allowed_group_ids: [],
+    approval_actor_policy: 'owner_and_allowed_only',
+    default_confirmation_mode: 'always_confirm',
+    enabled: true,
+    has_channel_secret: true,
+    has_access_token: true,
+    created_at: '2026-11-28T10:00:00.000Z',
+    updated_at: '2026-11-28T10:00:00.000Z',
+  };
+  const canonicalGroup = {
+    id: 'group_1',
+    platform: 'line',
+    external_group_id: 'Cgroup',
+    chat_type: 'group',
+    title: 'Ops Group',
+    default_project_id: 'proj_ops',
+    multi_project: true,
+    retention_days: 30,
+    allowed_agent_ids: ['agent_1'],
+    message_count: 12,
+    last_message_at: '2026-11-28T10:00:00.000Z',
+    created_at: '2026-11-28T09:00:00.000Z',
+    updated_at: '2026-11-28T10:00:00.000Z',
+  };
+  const canonicalMessage = {
+    id: 'message_1',
+    group_id: 'group_1',
+    external_message_id: 'evt_1',
+    sender_external_id: 'Urequester',
+    sender_display_name: 'Owner',
+    sender_agent_id: null,
+    message_type: 'text',
+    content_text: '@mizu investigate checkout rollout',
+    quoted_message_id: null,
+    quote_token: 'quote_1',
+    mentions: ['Ubot'],
+    created_at: '2026-11-28T10:00:00.000Z',
+  };
+
+  it('unwraps canonical envelopes without renaming Rust DTO fields', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ actions: [canonicalAction] }));
+    const actions = await api.listPendingChannelActions();
+    expect(actions.actions).toEqual([canonicalAction]);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ channels: [canonicalChannel] }));
+    const channels = await api.listLineChannels();
+    expect(channels.channels).toEqual([canonicalChannel]);
+    expect(channels.channels[0].has_access_token).toBe(true);
+    expect(channels.channels[0]).not.toHaveProperty('has_channel_access_token');
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ groups: [canonicalGroup] }));
+    const groups = await api.listExternalChatGroups();
+    expect(groups.groups).toEqual([canonicalGroup]);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ messages: [canonicalMessage] }));
+    const messages = await api.listExternalChatGroupMessages('group_1');
+    expect(messages.messages).toEqual([canonicalMessage]);
+  });
+
+  it('resolves canonical actions and keeps the nullable thread_id contract', async () => {
+    const approved = { ...canonicalAction, status: 'APPROVED', selected_project_id: 'proj_ops', resolved_by: 'web_ui', resolved_at: '2026-11-28T10:01:00.000Z' };
+    fetchMock.mockResolvedValueOnce(jsonResponse({ action: approved, thread_id: null }));
+    const reply = await api.resolvePendingChannelAction('action_1', { decision: 'approve', selected_project_id: 'proj_ops' });
+    expect(reply.action).toEqual(approved);
+    expect(reply.thread_id).toBeNull();
+    expect(JSON.parse(lastCall()[1].body as string)).toEqual({ decision: 'approve', selected_project_id: 'proj_ops' });
+  });
+
+  it('defensively unwraps bare object detail and mutation responses during rollout', async () => {
+    const bareProject = {
+      id: 'proj_ops', slug: 'ops', name: 'Ops', description: 'Operations', repo_path: '/repo/ops', default_branch: 'main',
+      aliases: ['@ops'], tags: ['line'], start_confirmation_mode: 'always_confirm', created_at: '2026-11-28T09:00:00.000Z', updated_at: '2026-11-28T10:00:00.000Z',
+      agents: [{ project_id: 'proj_ops', agent_id: 'agent_1', role_in_project: 'Lead', is_primary: true, created_at: '2026-11-28T09:00:00.000Z' }],
+    };
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(bareProject));
+    const detail = await api.getProject('proj_ops');
+    expect(detail.project).toMatchObject({ id: 'proj_ops', name: 'Ops' });
+    expect(detail.agents).toHaveLength(1);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(bareProject));
+    const updatedProject = await api.updateProject('proj_ops', { name: 'Ops' });
+    expect(updatedProject.project).toMatchObject({ id: 'proj_ops', name: 'Ops' });
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(canonicalChannel));
+    const updatedChannel = await api.updateLineChannel('line_1', { name: 'Ops OA' });
+    expect(updatedChannel.channel).toEqual(canonicalChannel);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(canonicalGroup));
+    const updatedGroup = await api.updateExternalChatGroup('group_1', {});
+    expect(updatedGroup.group).toEqual(canonicalGroup);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(canonicalAction));
+    const resolved = await api.resolvePendingChannelAction('action_1', { decision: 'reject' });
+    expect(resolved.action).toEqual(canonicalAction);
+    expect(resolved.thread_id).toBeUndefined();
+  });
+
+  it('defensively unwraps bare rollout payloads and defaults missing group access/message counts', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse([{ ...canonicalChannel, has_access_token: undefined, has_channel_access_token: true }]));
+    const channels = await api.listLineChannels();
+    expect(channels.channels[0].has_access_token).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([{ ...canonicalGroup, allowed_agent_ids: undefined, message_count: undefined }]));
+    const groups = await api.listExternalChatGroups();
+    expect(groups.groups[0].allowed_agent_ids).toEqual([]);
+    expect(groups.groups[0].message_count).toBe(0);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse([{
+      project: {
+        id: 'proj_ops', slug: 'ops', name: 'Ops', description: 'Operations', repo_path: '/repo/ops', default_branch: 'main',
+        aliases: ['@ops'], tags: ['line'], start_confirmation_mode: 'always_confirm', created_at: '2026-11-28T09:00:00.000Z', updated_at: '2026-11-28T10:00:00.000Z',
+      },
+      agents: [{ project_id: 'proj_ops', agent_id: 'agent_1', role_in_project: 'Lead', is_primary: true, created_at: '2026-11-28T09:00:00.000Z' }],
+      thread_count: 2,
+      external_group_count: 1,
+    }]));
+    const projects = await api.listProjects();
+    expect(projects.projects[0]).toMatchObject({ id: 'proj_ops', name: 'Ops', agent_count: 1, active_thread_count: 2, bound_group_count: 1 });
   });
 });
 

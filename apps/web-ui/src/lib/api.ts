@@ -33,7 +33,9 @@ import type {
   CreateSecretResponse,
   DelegateTaskRequest,
   DelegatedTask,
+  ExternalChatGroupRecord,
   ExternalChatGroupResponse,
+  ExternalChatMessageRecord,
   DeleteNotificationWebhookResponseDto,
   ForgePrGuideDto,
   ForgePrGuideRegenerateResponseDto,
@@ -63,13 +65,16 @@ import type {
   OAuthTunnelStartRequest,
   PatchMemoryNoteRequest,
   PendingChannelActionRecord,
+  PendingChannelActionStatus,
   PauseAllAgentsResponse,
   PlaybookRunResponseDto,
   PlaybookSummaryDto,
   ProjectAgentsResponse,
+  ProjectAgentAssignment,
   ProjectAgentAssignmentInput,
   ProjectDetailResponse,
   ProjectResponse,
+  ProjectSummary,
   PostChannelMessageRequest,
   ProviderCapability,
   QueuedMailboxMessageDto,
@@ -90,6 +95,7 @@ import type {
   TakeoverResponseDto,
   TeammateMessageDto,
   Thread,
+  ThreadRecord,
   ThreadForkRequest,
   ThreadMessage,
   ThreadOrganizeRequest,
@@ -355,6 +361,197 @@ function unwrapArray<T>(payload: unknown, keys: string[]): T[] {
   return [];
 }
 
+type UnknownRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): UnknownRecord | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as UnknownRecord : null;
+}
+
+function unwrapNamedValue(payload: unknown, key: string): unknown {
+  const record = asRecord(payload);
+  return record && key in record ? record[key] : payload;
+}
+
+function arrayOf<T>(value: unknown): T[] {
+  return Array.isArray(value) ? value as T[] : [];
+}
+
+function text(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function nullableText(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+function numberValue(value: unknown, fallback = 0): number {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function booleanValue(value: unknown, fallback = false): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function firstPresent(...values: unknown[]): unknown {
+  return values.find((value) => value !== undefined);
+}
+
+function confirmationMode(value: unknown): ProjectSummary['start_confirmation_mode'] {
+  return value === 'confirm_when_unsure' || value === 'auto_start' ? value : 'always_confirm';
+}
+
+function normalizeProjectSummary(value: unknown): ProjectSummary {
+  const wrapper = asRecord(value);
+  const nested = wrapper ? asRecord(wrapper.project) : null;
+  const source = nested ?? wrapper ?? {};
+  const container = wrapper ?? {};
+  const agentArrayCount = Array.isArray(container.agents) ? container.agents.length : undefined;
+  const summary: ProjectSummary = {
+    id: text(source.id),
+    name: text(source.name),
+    slug: text(source.slug),
+    description: nullableText(source.description),
+    repo_path: text(source.repo_path),
+    default_branch: text(source.default_branch, 'main'),
+    aliases: stringArray(source.aliases),
+    tags: stringArray(source.tags),
+    start_confirmation_mode: confirmationMode(source.start_confirmation_mode),
+    created_at: text(source.created_at),
+    updated_at: text(source.updated_at),
+  };
+  const agentCount = firstPresent(container.agent_count, source.agent_count, agentArrayCount);
+  if (agentCount !== undefined) summary.agent_count = numberValue(agentCount);
+  const boundGroupCount = firstPresent(container.bound_group_count, source.bound_group_count, container.bound_groups_count, source.bound_groups_count, container.external_group_count, source.external_group_count);
+  if (boundGroupCount !== undefined) summary.bound_group_count = numberValue(boundGroupCount);
+  const activeThreadCount = firstPresent(container.active_thread_count, source.active_thread_count, container.thread_count, source.thread_count);
+  if (activeThreadCount !== undefined) summary.active_thread_count = numberValue(activeThreadCount);
+  if (typeof source.archived_at === 'string' || source.archived_at === null) summary.archived_at = nullableText(source.archived_at);
+  return summary;
+}
+
+function normalizeProjectDetail(payload: unknown): ProjectDetailResponse {
+  const root = asRecord(payload);
+  const projectValue = root && 'project' in root ? root.project : payload;
+  const projectRecord = asRecord(projectValue);
+  return {
+    project: normalizeProjectSummary(projectValue),
+    agents: arrayOf<ProjectAgentAssignment>(root?.agents ?? projectRecord?.agents),
+    bound_groups: arrayOf<unknown>(root?.bound_groups ?? projectRecord?.bound_groups).map(normalizeExternalChatGroup),
+    threads: arrayOf<ThreadRecord>(root?.threads ?? projectRecord?.threads),
+  };
+}
+
+function normalizeLineChannel(value: unknown): LineChannelRecord {
+  const record = asRecord(value) ?? {};
+  const channel: LineChannelRecord = {
+    id: text(record.id),
+    name: text(record.name),
+    routing_mode: record.routing_mode === 'group_hub' ? 'group_hub' : 'dedicated',
+    agent_id: nullableText(record.agent_id),
+    bot_user_id: nullableText(record.bot_user_id),
+    bot_display_name: nullableText(record.bot_display_name),
+    mention_aliases: stringArray(record.mention_aliases),
+    owner_user_ids: stringArray(record.owner_user_ids),
+    allowed_approver_user_ids: stringArray(record.allowed_approver_user_ids),
+    allowed_group_ids: stringArray(record.allowed_group_ids),
+    approval_actor_policy: record.approval_actor_policy === 'requester_or_allowed' ? 'requester_or_allowed' : 'owner_and_allowed_only',
+    default_confirmation_mode: confirmationMode(record.default_confirmation_mode),
+    enabled: booleanValue(record.enabled, true),
+    has_channel_secret: booleanValue(firstPresent(record.has_channel_secret, record.channel_secret_stored)),
+    has_access_token: booleanValue(firstPresent(record.has_access_token, record.has_channel_access_token, record.channel_access_token_stored)),
+    created_at: text(record.created_at),
+    updated_at: text(record.updated_at),
+  };
+  if (typeof record.webhook_path === 'string') channel.webhook_path = record.webhook_path;
+  if (typeof record.webhook_url === 'string') channel.webhook_url = record.webhook_url;
+  return channel;
+}
+
+function normalizeExternalChatGroup(value: unknown): ExternalChatGroupRecord {
+  const record = asRecord(value) ?? {};
+  const externalGroupId = text(record.external_group_id);
+  return {
+    id: text(record.id),
+    platform: text(record.platform, 'line'),
+    external_group_id: externalGroupId,
+    chat_type: text(record.chat_type, 'group'),
+    title: text(firstPresent(record.title, record.display_name)) || externalGroupId || 'LINE group',
+    default_project_id: nullableText(record.default_project_id),
+    multi_project: booleanValue(record.multi_project),
+    retention_days: numberValue(record.retention_days),
+    allowed_agent_ids: stringArray(record.allowed_agent_ids),
+    message_count: numberValue(firstPresent(record.message_count, record.deduplicated_message_count, record.deduped_message_count)),
+    last_message_at: nullableText(record.last_message_at),
+    created_at: text(record.created_at),
+    updated_at: text(record.updated_at),
+  };
+}
+
+function normalizeExternalChatMessage(value: unknown): ExternalChatMessageRecord {
+  const record = asRecord(value) ?? {};
+  return {
+    id: text(record.id),
+    group_id: text(record.group_id),
+    external_message_id: text(record.external_message_id),
+    sender_external_id: nullableText(firstPresent(record.sender_external_id, record.sender_user_id)),
+    sender_display_name: nullableText(record.sender_display_name),
+    sender_agent_id: nullableText(record.sender_agent_id),
+    message_type: text(record.message_type, 'text'),
+    content_text: text(firstPresent(record.content_text, record.content, record.text)),
+    quoted_message_id: nullableText(record.quoted_message_id),
+    quote_token: nullableText(record.quote_token),
+    mentions: stringArray(firstPresent(record.mentions, record.mentioned_agent_ids)),
+    created_at: text(record.created_at),
+  };
+}
+
+function normalizePendingChannelActionStatus(value: unknown): PendingChannelActionStatus {
+  switch (text(value).toUpperCase()) {
+    case 'PENDING': return 'PENDING';
+    case 'APPROVED': return 'APPROVED';
+    case 'REJECTED': return 'REJECTED';
+    case 'CANCELLED': return 'CANCELLED';
+    default: return 'EXPIRED';
+  }
+}
+
+function normalizePendingChannelAction(value: unknown): PendingChannelActionRecord {
+  const record = asRecord(value) ?? {};
+  return {
+    id: text(record.id),
+    platform: text(record.platform, 'line'),
+    channel_id: nullableText(record.channel_id),
+    group_id: nullableText(record.group_id),
+    external_chat_id: nullableText(record.external_chat_id),
+    agent_id: nullableText(record.agent_id),
+    requester_external_id: nullableText(firstPresent(record.requester_external_id, record.requester_user_id)),
+    kind: text(record.kind, 'pick_project'),
+    task_prompt: text(firstPresent(record.task_prompt, record.prompt, record.summary)),
+    candidate_project_ids: stringArray(record.candidate_project_ids),
+    selected_project_id: nullableText(firstPresent(record.selected_project_id, record.project_id)),
+    attention_item_id: nullableText(record.attention_item_id),
+    quote_token: nullableText(record.quote_token),
+    status: normalizePendingChannelActionStatus(record.status),
+    resolved_by: nullableText(record.resolved_by),
+    expires_at: text(record.expires_at),
+    created_at: text(record.created_at),
+    resolved_at: nullableText(record.resolved_at),
+  };
+}
+
+function normalizeResolvePendingChannelActionResponse(payload: unknown): ResolvePendingChannelActionResponse {
+  const root = asRecord(payload);
+  return {
+    action: normalizePendingChannelAction(root && 'action' in root ? root.action : payload),
+    ...(root && 'thread_id' in root ? { thread_id: nullableText(root.thread_id) } : {}),
+  };
+}
+
 function applySessionDto(dto: { session_id?: string | null; csrf_token?: string | null; expires_at?: string | null }): void {
   authMemory = {
     sessionId: typeof dto.session_id === 'string' ? dto.session_id : null,
@@ -592,43 +789,60 @@ export const api = {
     post<unknown>(`/api/delegations/${encodeId(taskId)}/cancel`, reason ? { reason } : {}),
   listCheckpoints: (threadId: string) => request<TurnCheckpoint[]>(`/api/threads/${encodeId(threadId)}/checkpoints`),
 
-  listProjects: () => request<ListProjectsResponse>('/api/projects'),
-  createProject: (body: CreateProjectRequest) => post<ProjectResponse>('/api/projects', body),
-  getProject: (projectId: string) => request<ProjectDetailResponse>(`/api/projects/${encodeId(projectId)}`),
-  updateProject: (projectId: string, body: UpdateProjectRequest) =>
-    patch<ProjectResponse>(`/api/projects/${encodeId(projectId)}`, body),
+  listProjects: async (): Promise<ListProjectsResponse> => ({
+    projects: unwrapArray<unknown>(await request<unknown>('/api/projects'), ['projects']).map(normalizeProjectSummary),
+  }),
+  createProject: async (body: CreateProjectRequest): Promise<ProjectResponse> => ({
+    project: normalizeProjectSummary(unwrapNamedValue(await post<unknown>('/api/projects', body), 'project')),
+  }),
+  getProject: async (projectId: string): Promise<ProjectDetailResponse> =>
+    normalizeProjectDetail(await request<unknown>(`/api/projects/${encodeId(projectId)}`)),
+  updateProject: async (projectId: string, body: UpdateProjectRequest): Promise<ProjectResponse> => ({
+    project: normalizeProjectSummary(unwrapNamedValue(await patch<unknown>(`/api/projects/${encodeId(projectId)}`, body), 'project')),
+  }),
   deleteProject: (projectId: string) => del<{ deleted: boolean }>(`/api/projects/${encodeId(projectId)}`),
-  setProjectAgents: (projectId: string, agents: ProjectAgentAssignmentInput[]) =>
-    request<ProjectAgentsResponse>(`/api/projects/${encodeId(projectId)}/agents`, {
+  setProjectAgents: async (projectId: string, agents: ProjectAgentAssignmentInput[]): Promise<ProjectAgentsResponse> => ({
+    agents: unwrapArray<ProjectAgentAssignment>(await request<unknown>(`/api/projects/${encodeId(projectId)}/agents`, {
       method: 'PUT',
       body: JSON.stringify({ agents }),
-    }),
+    }), ['agents']),
+  }),
   removeProjectAgent: (projectId: string, agentId: string) =>
     del<{ removed: boolean }>(`/api/projects/${encodeId(projectId)}/agents/${encodeId(agentId)}`),
 
-  listLineChannels: () => request<ListLineChannelsResponse>('/api/channels/line'),
-  createLineChannel: (body: CreateLineChannelRequest) =>
-    post<LineChannelResponse>('/api/channels/line', body, {
+  listLineChannels: async (): Promise<ListLineChannelsResponse> => ({
+    channels: unwrapArray<unknown>(await request<unknown>('/api/channels/line'), ['channels']).map(normalizeLineChannel),
+  }),
+  createLineChannel: async (body: CreateLineChannelRequest): Promise<LineChannelResponse> => ({
+    channel: normalizeLineChannel(unwrapNamedValue(await post<unknown>('/api/channels/line', body, {
       suppressErrorBody: true,
       redactSecrets: [body.channel_secret, body.channel_access_token].filter((value): value is string => Boolean(value)),
-    }),
-  updateLineChannel: (channelId: string, body: UpdateLineChannelRequest) =>
-    patch<LineChannelResponse>(`/api/channels/line/${encodeId(channelId)}`, body, {
+    }), 'channel')),
+  }),
+  updateLineChannel: async (channelId: string, body: UpdateLineChannelRequest): Promise<LineChannelResponse> => ({
+    channel: normalizeLineChannel(unwrapNamedValue(await patch<unknown>(`/api/channels/line/${encodeId(channelId)}`, body, {
       suppressErrorBody: true,
       redactSecrets: [body.channel_secret, body.channel_access_token].filter((value): value is string => Boolean(value)),
-    }),
+    }), 'channel')),
+  }),
   deleteLineChannel: (channelId: string) => del<{ deleted: boolean }>(`/api/channels/line/${encodeId(channelId)}`),
-  listExternalChatGroups: () => request<ListExternalChatGroupsResponse>('/api/channels/groups'),
-  updateExternalChatGroup: (groupId: string, body: UpdateExternalChatGroupRequest) =>
-    patch<ExternalChatGroupResponse>(`/api/channels/groups/${encodeId(groupId)}`, body),
-  listExternalChatGroupMessages: (groupId: string, options: { limit?: number; q?: string } = {}) =>
-    request<ListExternalChatMessagesResponse>(`/api/channels/groups/${encodeId(groupId)}/messages${query({
+  listExternalChatGroups: async (): Promise<ListExternalChatGroupsResponse> => ({
+    groups: unwrapArray<unknown>(await request<unknown>('/api/channels/groups'), ['groups']).map(normalizeExternalChatGroup),
+  }),
+  updateExternalChatGroup: async (groupId: string, body: UpdateExternalChatGroupRequest): Promise<ExternalChatGroupResponse> => ({
+    group: normalizeExternalChatGroup(unwrapNamedValue(await patch<unknown>(`/api/channels/groups/${encodeId(groupId)}`, body), 'group')),
+  }),
+  listExternalChatGroupMessages: async (groupId: string, options: { limit?: number; q?: string } = {}): Promise<ListExternalChatMessagesResponse> => ({
+    messages: unwrapArray<unknown>(await request<unknown>(`/api/channels/groups/${encodeId(groupId)}/messages${query({
       limit: options.limit == null ? null : String(options.limit),
       q: options.q ?? null,
-    })}`),
-  listPendingChannelActions: () => request<ListPendingChannelActionsResponse>('/api/channels/actions/pending'),
-  resolvePendingChannelAction: (actionId: string, body: ResolvePendingChannelActionRequest) =>
-    post<ResolvePendingChannelActionResponse>(`/api/channels/actions/${encodeId(actionId)}/resolve`, body),
+    })}`), ['messages']).map(normalizeExternalChatMessage),
+  }),
+  listPendingChannelActions: async (): Promise<ListPendingChannelActionsResponse> => ({
+    actions: unwrapArray<unknown>(await request<unknown>('/api/channels/actions/pending'), ['actions']).map(normalizePendingChannelAction),
+  }),
+  resolvePendingChannelAction: async (actionId: string, body: ResolvePendingChannelActionRequest): Promise<ResolvePendingChannelActionResponse> =>
+    normalizeResolvePendingChannelActionResponse(await post<unknown>(`/api/channels/actions/${encodeId(actionId)}/resolve`, body)),
 
   listAttention: () => request<AttentionItem[]>('/api/attention'),
   resolveAttention: (attentionId: string, payload: unknown) =>

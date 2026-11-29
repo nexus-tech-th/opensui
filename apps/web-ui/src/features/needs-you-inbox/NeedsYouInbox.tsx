@@ -444,7 +444,13 @@ export function NeedsYouInbox() {
   const visibleSecretCards = Array.from(secretCards.values())
     .sort((a, b) => (a.status === 'PENDING' ? 0 : 1) - (b.status === 'PENDING' ? 0 : 1) || secretExpiryRank(a) - secretExpiryRank(b));
 
+  const lineAttentionItemIds = new Set(
+    lineActions.actions
+      .map((action) => action.attention_item_id)
+      .filter((id): id is string => Boolean(id)),
+  );
   const dedupedOpenItems = openItems.filter((item) => {
+    if (lineAttentionItemIds.has(item.id)) return false;
     if (item.kind !== 'SECRET_REQUEST') return true;
     return !visibleSecretCards.some((request) =>
       request.attention_item_id === item.id

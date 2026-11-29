@@ -47,6 +47,8 @@ describe('LINE OA multi-agent channels settings', () => {
     await renderLineCard(daemon);
 
     let editor = within(screen.getByRole('form', { name: 'Add LINE OA channel' }));
+    expect(editor.getByText(/Leave empty to allow any group that invites this bot/)).toBeTruthy();
+    expect(editor.getByText(/Approval buttons still stay Owner\/Allowed Approvers Only by default/)).toBeTruthy();
     fillCommonChannelFields(editor, 'Ops Dedicated OA');
     fireEvent.change(editor.getByLabelText('Routing mode'), { target: { value: 'dedicated' } });
     fireEvent.change(editor.getByLabelText('Bound droplet'), { target: { value: 'agent_kori' } });
@@ -148,6 +150,7 @@ describe('LINE OA multi-agent channels settings', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('/webhooks/line/line_chan_dedicated'));
     expect(within(dedicated).getByText(/\/webhooks\/line\/line_chan_dedicated/)).toBeTruthy();
     expect(within(dedicated).getAllByText('Vault: Stored')).toHaveLength(2);
+    expect(daemon.data.lineChannels.find((channel) => channel.id === 'line_chan_dedicated')).toMatchObject({ has_channel_secret: true, has_access_token: true });
 
     const hub = screen.getByRole('article', { name: 'LINE OA channel Team Group Hub OA' });
     const tokenBadge = within(hub).getByLabelText('Vault token: Missing');
