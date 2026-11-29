@@ -361,6 +361,26 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         .to_string()
         .contains("meeting notes for"));
     assert!(success.to_string().contains("Monday"));
+    let organize = format!("/api/threads/{thread}/organize");
+    operator(
+        &router,
+        Method::PATCH,
+        &organize,
+        json!({"action":"set_interaction_mode","interaction_mode":"plan"}),
+    )
+    .await;
+    let after_mode_change = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
+    assert!(
+        after_mode_change["result"]["isError"] == true || after_mode_change["error"].is_object()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    operator(
+        &router,
+        Method::PATCH,
+        &organize,
+        json!({"action":"set_interaction_mode","interaction_mode":"default"}),
+    )
+    .await;
     for denied in [&outsider, &plan] {
         let response = mcp_tool(&router, denied, "app_call_tool", args.clone()).await;
         assert!(response["result"]["isError"] == true || response["error"].is_object());
@@ -438,7 +458,7 @@ async fn raw_header_catalog_install_survives_concurrent_retries_and_daemon_resta
     });
     let (first, concurrent) = tokio::join!(
         operator(&router, Method::POST, API, install.clone()),
-        operator(&router, Method::POST, API, install),
+        operator(&router, Method::POST, API, install.clone()),
     );
     let app = &first["application"];
     assert_eq!(app["id"], concurrent["application"]["id"]);
@@ -481,6 +501,30 @@ async fn raw_header_catalog_install_survives_concurrent_retries_and_daemon_resta
     )
     .await;
     assert!(status.is_client_error());
+    assert_eq!(vault_entry_count(root.path()), 1);
+    let removed_id = app["id"].as_str().unwrap();
+    operator(
+        &router,
+        Method::DELETE,
+        &format!("{API}/{removed_id}"),
+        Value::Null,
+    )
+    .await;
+    drop(router);
+    let router = build_router(engine(root.path()).await);
+    let (status, _) = request(&router, OPERATOR, Method::POST, API, install.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(vault_entry_count(root.path()), 0);
+    let directory = operator(&router, Method::GET, API, Value::Null).await;
+    assert!(!directory["applications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["id"] == removed_id));
+    let mut fresh = install;
+    fresh["client_request_id"] = json!(uuid::Uuid::new_v4());
+    let replacement = operator(&router, Method::POST, API, fresh).await;
+    assert_ne!(replacement["application"]["id"], removed_id);
     assert_eq!(vault_entry_count(root.path()), 1);
     assert_artifacts_are_redacted(root.path());
     server.abort();

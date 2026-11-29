@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use opensui_protocol::InstalledApplication;
+use opensui_protocol::{AccessPolicy, InstalledApplication, InteractionMode};
 use sqlx::Row;
 
 use crate::applications::{
@@ -77,13 +77,30 @@ impl Database {
         bindings: Option<&[NewApplicationCredentialBinding]>,
         invalidate_agent_tools: bool,
     ) -> DbResult<InstalledApplication> {
+        self.update_application_at_revision(application, bindings, invalidate_agent_tools, None)
+            .await
+    }
+
+    /// Apply the operator edit and its credential/grant changes to the revision it was based on.
+    pub async fn update_application_at_revision(
+        &self,
+        application: &InstalledApplication,
+        bindings: Option<&[NewApplicationCredentialBinding]>,
+        invalidate_agent_tools: bool,
+        expected_revision: Option<DateTime<Utc>>,
+    ) -> DbResult<InstalledApplication> {
         validate_application_row(application)?;
         if let Some(bindings) = bindings {
             validate_bindings(application, bindings)?;
         }
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let rows_affected = update_application_row(&mut tx, application).await?;
+        let rows_affected = update_application_row(&mut tx, application, expected_revision).await?;
         if rows_affected == 0 {
+            if expected_revision.is_some() {
+                return Err(DbError::Conflict(
+                    "Application changed while saving. Refresh and retry.".into(),
+                ));
+            }
             return Err(DbError::NotFound(format!("application {}", application.id)));
         }
         if let Some(bindings) = bindings {
@@ -162,27 +179,38 @@ impl Database {
             .collect()
     }
 
-    /// Check the grant and the application's revision in the same SQLite read.
+    /// Read the current grant, application revision and caller's durable policy together.
     pub async fn application_tool_grant_is_current(
         &self,
         application: &InstalledApplication,
         tool_name: &str,
         wiring_hash: &str,
+        thread_id: &str,
+        agent_id: &str,
     ) -> DbResult<bool> {
-        Ok(sqlx::query_scalar(
-            r#"SELECT EXISTS(
-                SELECT 1 FROM applications a
+        let policy: Option<(String, String, String)> = sqlx::query_as(
+            r#"SELECT t.interaction_mode, t.permission_ceiling, caller.access_policy
+                FROM applications a
                 JOIN application_agent_tool_grants g ON g.application_id = a.id
+                JOIN threads t ON t.id = ? AND t.agent_id = ?
+                JOIN agents caller ON caller.id = t.agent_id
                 WHERE a.id = ? AND a.enabled != 0 AND a.updated_at = ?
-                  AND g.tool_name = ? AND g.wiring_hash = ?
-            )"#,
+                  AND g.tool_name = ? AND g.wiring_hash = ?"#,
         )
+        .bind(thread_id)
+        .bind(agent_id)
         .bind(&application.id)
         .bind(application.updated_at.to_rfc3339())
         .bind(tool_name)
         .bind(wiring_hash)
-        .fetch_one(self.pool())
-        .await?)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(policy.is_some_and(|(mode, thread, agent)| {
+            mode == InteractionMode::Default.as_str()
+                && AccessPolicy::from_db(&thread)
+                    .stricter(AccessPolicy::from_db(&agent))
+                    .permits(AccessPolicy::AutonomousPr)
+        }))
     }
 
     /// Atomically replace operator grants only while the application row is still the exact
@@ -198,12 +226,11 @@ impl Database {
         validate_wiring_hash(wiring_hash)?;
         let expected = expected_updated_at.to_rfc3339();
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT updated_at FROM applications WHERE id = ?",
-        )
-        .bind(application_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT updated_at FROM applications WHERE id = ?")
+                .bind(application_id)
+                .fetch_optional(&mut *tx)
+                .await?;
         if current.as_deref() != Some(expected.as_str()) {
             return Ok(false);
         }
@@ -381,6 +408,43 @@ mod tests {
                     .into(),
             wiring_hash: "a".repeat(64),
         }
+    }
+
+    #[tokio::test]
+    async fn operator_patch_at_an_old_revision_cannot_erase_a_committed_probe_or_binding() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let mut previous = application();
+        db.create_application_with_credentials(&previous, &[binding()])
+            .await
+            .unwrap();
+        let probe_time = previous.updated_at + chrono::Duration::seconds(1);
+        let probed = db
+            .update_application_probe_if_current(
+                &previous.id,
+                previous.updated_at,
+                ApplicationStatus::Connected,
+                vec![],
+                probe_time,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = previous.updated_at;
+        previous.name = "Edited".into();
+        previous.updated_at = probe_time + chrono::Duration::seconds(1);
+        let lost = db
+            .update_application_at_revision(&previous, Some(&[]), true, Some(revision))
+            .await;
+        assert!(matches!(lost, Err(DbError::Conflict(_))));
+        assert_eq!(db.get_application(&previous.id).await.unwrap(), probed);
+        assert_eq!(
+            db.list_application_credential_bindings(&previous.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

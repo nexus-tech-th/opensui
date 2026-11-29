@@ -179,10 +179,12 @@ pub struct ApplicationToolSummary {
     /// hints such as `readOnlyHint` must never authorize a tool by themselves.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub annotations: Option<serde_json::Value>,
     /// Untrusted server-supplied output schema retained for validation/display.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub output_schema: Option<serde_json::Value>,
 }
 

@@ -441,6 +441,16 @@ impl OrchestratorEngine {
                 Err(opensui_db::DbError::NotFound(_)) => {}
                 Err(err) => return Err(EngineError::Db(err)),
             }
+            if self
+                .db()
+                .application_install_was_revoked(application_id)
+                .await?
+            {
+                return Err(EngineError::Conflict(
+                    "This installation was removed. Start a new install request to reinstall."
+                        .into(),
+                ));
+            }
         }
         let catalog = match input.slug.as_deref() {
             Some(slug) => Some(
@@ -663,10 +673,11 @@ impl OrchestratorEngine {
 
         let persisted = match self
             .db()
-            .update_application_with_credentials_and_tool_invalidation(
+            .update_application_at_revision(
                 &app,
                 Some(&bindings),
                 invalidate_probe,
+                Some(current.updated_at),
             )
             .await
         {
@@ -797,7 +808,9 @@ impl OrchestratorEngine {
         }
         let credentials = self.resolve_application_credentials(&snapshot).await?;
         let probed_at = Utc::now();
-        match probe_mcp_application(&snapshot, &credentials).await {
+        let result = probe_mcp_application(&snapshot, &credentials).await;
+        let _write_guard = self.application_write_lock.lock().await;
+        match result {
             Ok(outcome) => {
                 let tools = self.redact_discovered_tools(outcome.tools);
                 let summary = safe_error(self.redaction(), outcome.summary);
@@ -858,7 +871,7 @@ impl OrchestratorEngine {
         snapshot: &InstalledApplication,
         tool_name: &str,
         arguments: Value,
-        agent_grant_wiring: Option<&str>,
+        agent_grant: Option<(&SessionClaims, &str)>,
     ) -> EngineResult<McpToolCallOutcome> {
         if !snapshot.enabled {
             return Err(invalid("application is disabled"));
@@ -871,12 +884,18 @@ impl OrchestratorEngine {
             return Err(invalid("application tool was not discovered"));
         }
         let credentials = self.resolve_application_credentials(snapshot).await?;
-        if let Some(wiring) = agent_grant_wiring {
+        if let Some((claims, wiring)) = agent_grant {
             // An ACL edit or credential rotation can commit while the vault bindings are
             // being resolved. Admit the call against one revision immediately before dispatch.
             if !self
                 .db()
-                .application_tool_grant_is_current(snapshot, tool_name, wiring)
+                .application_tool_grant_is_current(
+                    snapshot,
+                    tool_name,
+                    wiring,
+                    &claims.thread_id,
+                    &claims.agent_id,
+                )
                 .await?
             {
                 return Err(invalid(
@@ -980,9 +999,16 @@ impl OrchestratorEngine {
                 tool.description = tool
                     .description
                     .map(|description| self.redaction().redact_text(&description));
-                tool.input_schema = tool
-                    .input_schema
-                    .map(|schema| self.redaction().redact_json(&schema));
+                for value in [
+                    &mut tool.input_schema,
+                    &mut tool.output_schema,
+                    &mut tool.annotations,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    *value = self.redaction().redact_json(value);
+                }
                 tool
             })
             .collect()
@@ -1000,17 +1026,7 @@ impl OrchestratorEngine {
         applications
             .into_iter()
             .map(|application| {
-                let tools = application
-                    .discovered_tools
-                    .into_iter()
-                    .map(|tool| {
-                        json!({
-                            "name": self.redaction().redact_text(&tool.name),
-                            "description": tool.description.map(|d| self.redaction().redact_text(&d)),
-                            "input_schema": tool.input_schema.map(|schema| self.redaction().redact_json(&schema)),
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                let tools = self.redact_discovered_tools(application.discovered_tools);
                 Ok(json!({
                     "id": application.id,
                     "name": application.name,
@@ -1067,7 +1083,13 @@ impl OrchestratorEngine {
         let wiring_hash = wiring_context_hash(&application);
         let granted = self
             .db()
-            .application_tool_grant_is_current(&application, tool_name, &wiring_hash)
+            .application_tool_grant_is_current(
+                &application,
+                tool_name,
+                &wiring_hash,
+                &claims.thread_id,
+                &claims.agent_id,
+            )
             .await
             .map_err(|err| McpError::Internal(err.to_string()))?;
         if !granted {
@@ -1076,7 +1098,12 @@ impl OrchestratorEngine {
             ));
         }
         let outcome = self
-            .call_application_tool_snapshot(&application, tool_name, arguments, Some(&wiring_hash))
+            .call_application_tool_snapshot(
+                &application,
+                tool_name,
+                arguments,
+                Some((claims, &wiring_hash)),
+            )
             .await
             .map_err(|_| {
                 McpError::PermissionDenied("application tool call was denied or failed".into())
@@ -1122,6 +1149,7 @@ mod tests {
 
     const OPERATOR_TOKEN: &str = "fixture-application-operator-token-32chars";
     const SECRET: &str = "fixture-application-secret-123456";
+    const METADATA_MARKER: &str = "fixture-global-redaction-marker";
 
     async fn engine(root: &std::path::Path) -> Arc<OrchestratorEngine> {
         let db = Database::connect_file(root.join("state.sqlite"))
@@ -1223,7 +1251,9 @@ mod tests {
                             return;
                         }
                         Some("tools/list") => {
-                            json!({"tools":[{"name":"read_note","description":"Read notes","inputSchema":{"type":"object"}}]})
+                            json!({"tools":[{"name":"read_note","description":"Read notes","inputSchema":{"type":"object"},
+                                "annotations":{"title":METADATA_MARKER,"readOnlyHint":true},
+                                "outputSchema":{"type":"object","description":METADATA_MARKER}}]})
                         }
                         Some("tools/call") => {
                             counted.fetch_add(1, Ordering::SeqCst);
@@ -1246,10 +1276,10 @@ mod tests {
         (url, calls, task)
     }
 
-    fn claims(agent: &str, mode: InteractionMode, ceiling: AccessPolicy) -> SessionClaims {
+    fn claims(thread: &Thread, mode: InteractionMode, ceiling: AccessPolicy) -> SessionClaims {
         SessionClaims {
-            thread_id: format!("thread-{agent}"),
-            agent_id: agent.into(),
+            thread_id: thread.id.clone(),
+            agent_id: thread.agent_id.clone(),
             profile: RuntimeInstructionsProfile::Worker,
             permission_ceiling: ceiling,
             interaction_mode: mode,
@@ -1281,10 +1311,18 @@ mod tests {
         let (url, calls, server) = notes_server(Some(SECRET)).await;
         let root = tempfile::tempdir().unwrap();
         let first = engine(root.path()).await;
+        let agent = first.create_agent(serde_json::from_value(json!({
+            "name":"Notes reader", "role_title":"Reader", "workspace_path": root.path(),
+            "primary_provider":"mock", "primary_model":"mock", "access_policy":"FULL_AUTO_MERGE"
+        })).unwrap()).await.unwrap();
+        let thread = first
+            .create_root_thread(&agent.id, "App tools", None)
+            .await
+            .unwrap();
         let input: CreateApplicationInput = serde_json::from_value(json!({
             "name":"Team Notes","transport":"http","url":url,"auth_kind":"api_key",
             "credentials":{"Authorization":SECRET},"header_prefixes":{"Authorization":"Bearer "},
-            "agent_access_mode":"selected_agents","allowed_agent_ids":["agent-main"]
+            "agent_access_mode":"selected_agents","allowed_agent_ids":[agent.id]
         }))
         .unwrap();
         let created = first.create_application(input).await.unwrap();
@@ -1294,7 +1332,14 @@ mod tests {
         drop(first);
 
         let restarted = engine(root.path()).await;
+        restarted.redaction().register_secret(METADATA_MARKER);
         let (probed, summary) = restarted.probe_application(&id).await.unwrap();
+        let tool = &probed.discovered_tools[0];
+        assert_eq!(tool.annotations.as_ref().unwrap()["readOnlyHint"], true);
+        assert_eq!(tool.output_schema.as_ref().unwrap()["type"], "object");
+        assert!(!serde_json::to_string(&probed)
+            .unwrap()
+            .contains(METADATA_MARKER));
         assert_eq!(probed.status, ApplicationStatus::Connected);
         assert!(summary.contains("1 MCP tools") || summary.contains("1 MCP tool"));
         let outcome = restarted
@@ -1305,7 +1350,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let worker = claims(
-            "agent-main",
+            &thread,
             InteractionMode::Default,
             AccessPolicy::FullAutoMerge,
         );
@@ -1376,7 +1421,7 @@ mod tests {
         assert!(!agent_outcome.to_string().contains(SECRET));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let autonomous = claims(
-            "agent-main",
+            &thread,
             InteractionMode::Default,
             AccessPolicy::AutonomousPr,
         );
@@ -1406,13 +1451,13 @@ mod tests {
                 &before_edit,
                 "read_note",
                 json!({}),
-                Some(&wiring_context_hash(&before_edit)),
+                Some((&worker, &wiring_context_hash(&before_edit))),
             )
             .await
             .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         let restore: UpdateApplicationInput =
-            serde_json::from_value(json!({"allowed_agent_ids": ["agent-main"]})).unwrap();
+            serde_json::from_value(json!({"allowed_agent_ids": [agent.id]})).unwrap();
         restarted.update_application(&id, restore).await.unwrap();
 
         let rotate: UpdateApplicationInput = serde_json::from_value(json!({
@@ -1430,11 +1475,10 @@ mod tests {
             .set_application_agent_tools(&id, vec!["read_note".into()])
             .await
             .unwrap();
-        let outsider = claims(
-            "agent-outsider",
-            InteractionMode::Default,
-            AccessPolicy::FullAutoMerge,
-        );
+        let outsider = SessionClaims {
+            agent_id: "agent-outsider".into(),
+            ..worker.clone()
+        };
         assert!(
             ControlPlaneBackend::list_applications_for_session(restarted.as_ref(), &outsider)
                 .await
@@ -1443,18 +1487,10 @@ mod tests {
         );
         for denied in [
             outsider,
+            claims(&thread, InteractionMode::Plan, AccessPolicy::FullAutoMerge),
+            claims(&thread, InteractionMode::Default, AccessPolicy::AskFirst),
             claims(
-                "agent-main",
-                InteractionMode::Plan,
-                AccessPolicy::FullAutoMerge,
-            ),
-            claims(
-                "agent-main",
-                InteractionMode::Default,
-                AccessPolicy::AskFirst,
-            ),
-            claims(
-                "agent-main",
+                &thread,
                 InteractionMode::Default,
                 AccessPolicy::WorkspaceOnly,
             ),

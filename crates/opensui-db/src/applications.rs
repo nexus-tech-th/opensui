@@ -94,7 +94,7 @@ impl Database {
     ) -> DbResult<InstalledApplication> {
         validate_application(application)?;
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let rows_affected = update_application_row(&mut tx, application).await?;
+        let rows_affected = update_application_row(&mut tx, application, None).await?;
         if rows_affected == 0 {
             return Err(DbError::NotFound(format!("application {}", application.id)));
         }
@@ -152,11 +152,8 @@ impl Database {
         probed_at: DateTime<Utc>,
         last_error: Option<&str>,
     ) -> DbResult<Option<InstalledApplication>> {
-        if discovered_tools.len() > 256 {
-            return Err(DbError::InvalidInput(
-                "application probe cannot persist more than 256 tools".into(),
-            ));
-        }
+        validate_discovered_tools(&discovered_tools)?;
+        validate_last_error(last_error)?;
         let tools_json = serde_json::to_string(&discovered_tools)?;
         let probed = probed_at.to_rfc3339();
         let expected = expected_updated_at.to_rfc3339();
@@ -182,6 +179,15 @@ impl Database {
             return Ok(None);
         }
         self.get_application(application_id).await.map(Some)
+    }
+
+    pub async fn application_install_was_revoked(&self, application_id: &str) -> DbResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM revoked_application_installs WHERE application_id = ?)",
+        )
+        .bind(application_id)
+        .fetch_one(self.pool())
+        .await?)
     }
 
     pub async fn delete_application(&self, application_id: &str) -> DbResult<bool> {
@@ -240,6 +246,7 @@ pub(crate) async fn insert_application_row(
 pub(crate) async fn update_application_row(
     tx: &mut sqlx::SqliteConnection,
     application: &InstalledApplication,
+    expected_revision: Option<DateTime<Utc>>,
 ) -> DbResult<u64> {
     let encoded = ApplicationRowEncoding::try_from(application)?;
     let result = sqlx::query(
@@ -250,7 +257,7 @@ pub(crate) async fn update_application_row(
             header_prefixes_json = ?, has_credentials = ?, enabled = ?, status = ?,
             agent_access_mode = ?, allowed_agent_ids_json = ?, discovered_tools_json = ?,
             last_probed_at = ?, last_error = ?, created_at = ?, updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND updated_at = COALESCE(?, updated_at)
         "#,
     )
     .bind(&application.slug)
@@ -275,6 +282,7 @@ pub(crate) async fn update_application_row(
     .bind(application.created_at.to_rfc3339())
     .bind(application.updated_at.to_rfc3339())
     .bind(&application.id)
+    .bind(expected_revision.map(|revision| revision.to_rfc3339()))
     .execute(&mut *tx)
     .await?;
     Ok(result.rows_affected())
@@ -633,7 +641,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 19);
+        assert_eq!(migration_count, 20);
 
         let columns = sqlx::query("PRAGMA table_info(applications)")
             .fetch_all(db.pool())
@@ -773,13 +781,25 @@ mod tests {
             .update_application_probe(
                 &app.id,
                 ApplicationStatus::Connected,
-                vec![tool],
+                vec![tool.clone()],
                 Utc::now(),
                 None,
             )
             .await
             .expect_err("oversized schema must be rejected");
         assert!(matches!(err, DbError::InvalidInput(_)), "{err}");
+        assert!(matches!(
+            db.update_application_probe_if_current(
+                &app.id,
+                app.updated_at,
+                ApplicationStatus::Connected,
+                vec![tool],
+                Utc::now(),
+                None
+            )
+            .await,
+            Err(DbError::InvalidInput(_))
+        ));
 
         let err = db
             .update_application_probe(
