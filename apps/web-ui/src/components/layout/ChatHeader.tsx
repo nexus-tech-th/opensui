@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { GitBranch, HeartHandshake, History, Menu, ShieldCheck, ShieldQuestion, Shrink, Sunrise, Wand2 } from 'lucide-react';
+import { GitBranch, HeartHandshake, ListChecks, Menu, ShieldCheck, ShieldQuestion, Shrink, Sparkles, Sunrise } from 'lucide-react';
 import { cx, percent, statusLabel } from '../../lib/utils';
 import { accessPolicyLabel, ACCESS_POLICY_LABELS, activeSandboxTierLabel, providerColor, sandboxTierShortName } from '../../lib/wire';
 import { useWorkspace, type WorkspaceState } from '../../state/workspace';
@@ -7,9 +7,8 @@ import type { AccessPolicy, DelegatedTask, Thread } from '../../types/protocol';
 import { DropletView } from '../sui-droplet-3d';
 import { StatusDot } from '../ui/primitives';
 import { useOrganizedThread } from './threadOrganization';
-import { PlanModeToggle, ThreadOrganizeMenu } from './ThreadOrganizeMenu';
+import { ThreadOrganizeMenu } from './ThreadOrganizeMenu';
 import { isActiveWorkState, NewThreadControl, ProjectBadge, ThreadExecutionSwitcher } from './ChatThreadControls';
-import { CheckpointsRecoveryModal } from './CheckpointsRecoveryModal';
 
 const ACTIVE_TAKEOVER_STATES = new Set(['HANDOFF_PENDING', 'HUMAN_CONTROL', 'RESUME_RECONCILIATION']);
 const ACCESS_POLICY_RANK: Record<AccessPolicy, number> = {
@@ -75,7 +74,6 @@ export function ChatHeader() {
     notify,
   } = useWorkspace();
   const [takeoverBusy, setTakeoverBusy] = useState(false);
-  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
   const tabs = agent ? threadTabs(state.threads, agent.id) : [];
   const canonicalThread = agent ? state.threads.find((item) => item.id === state.selectedThreadId) ?? tabs[0]?.thread : undefined;
@@ -148,9 +146,9 @@ export function ChatHeader() {
         <button
           type="button"
           onClick={() => openStudio(agent.id)}
-          className="relative size-10 shrink-0 rounded-xl hover:bg-hover"
+          className="group relative size-10 shrink-0 rounded-xl transition-colors hover:bg-accent-soft"
           aria-label={`Customize ${agent.name} in the 3D Droplet Studio`}
-          title="Open 3D Droplet Studio"
+          title={`Open 3D Droplet Studio — customize ${agent.name}`}
         >
           <DropletView
             size="md"
@@ -160,6 +158,9 @@ export function ChatHeader() {
             className="absolute inset-0"
             label={`${agent.name} living avatar`}
           />
+          <span className="pointer-events-none absolute -right-0.5 -bottom-0.5 grid size-4 place-items-center rounded-full border border-line bg-raised text-accent opacity-0 shadow-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 max-md:opacity-70" aria-hidden>
+            <Sparkles className="size-2.5" />
+          </span>
         </button>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-baseline gap-2">
@@ -169,6 +170,11 @@ export function ChatHeader() {
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11.5px] leading-tight whitespace-nowrap text-ink-3">
             <StatusDot status={agent.status} />
             <span className="text-ink-2">{statusLabel(agent.status)}</span>
+            {thread?.interaction_mode === 'plan' && (
+              <span className="chip shrink-0" data-tone="iris" title="Plan mode is on: read-only planning and architecture; write and shell tools are held back in Rust">
+                <ListChecks className="size-3" /> Plan
+              </span>
+            )}
             <span aria-hidden>·</span>
             <span className="truncate font-mono text-[11px] max-md:hidden" title={agent.primary_model}>{agent.primary_model}</span>
             {/* On a phone the access ceiling matters more than the model name. */}
@@ -178,7 +184,7 @@ export function ChatHeader() {
                 type="button"
                 disabled={Boolean(state.busy[`agent:${agent.id}`])}
                 onClick={() => void updateAgent(agent.id, { status: 'IDLE' })}
-                className="chip shrink-0 cursor-pointer"
+                className="chip-button shrink-0"
                 data-tone="accent"
               >
                 <Sunrise className="size-3" /> Wake
@@ -192,14 +198,13 @@ export function ChatHeader() {
             type="button"
             onClick={() => void startTakeover()}
             disabled={takeoverBusy}
-            className="ghost-button size-8 shrink-0 max-md:size-11"
+            className="ghost-button size-9 shrink-0 max-md:size-11"
             aria-label={`Take control of ${thread.title || 'thread'}`}
             title="Take human control; Rust holds agent writes while you edit"
           >
             <HeartHandshake className="size-4" />
           </button>
         )}
-        {thread && <PlanModeToggle thread={thread} className="max-[419px]:hidden" />}
         <div className="hidden shrink-0 items-center gap-2 md:flex" title="How full the model’s context window is">
           <span className="eyebrow hidden lg:inline">Context</span>
           <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-sunken ring-1 ring-line ring-inset lg:block" role="progressbar" aria-label="Context window used" aria-valuenow={utilization} aria-valuemin={0} aria-valuemax={100}>
@@ -212,16 +217,13 @@ export function ChatHeader() {
             type="button"
             onClick={() => void compactThread()}
             disabled={!thread || Boolean(state.busy.compact)}
-            className="icon-button h-8 min-w-8 px-2 lg:px-2.5"
+            className="icon-button h-9 min-w-9 px-2 lg:px-2.5"
             title="Compact provider context while preserving human-visible history"
           >
             <Shrink className="size-3.5" />
             <span className="max-lg:sr-only">{state.busy.compact ? 'Compacting…' : 'Compact'}</span>
           </button>
         </div>
-        <button type="button" onClick={() => openStudio(agent.id)} className="ghost-button size-8 shrink-0 max-md:hidden" aria-label="Customize droplet" title="Customize droplet">
-          <Wand2 className="size-4" />
-        </button>
         {thread && <ThreadOrganizeMenu thread={thread} />}
       </div>
 
@@ -237,7 +239,7 @@ export function ChatHeader() {
         </div>
       )}
 
-      <div className="flex h-10 items-stretch gap-2 px-3 md:h-9 md:px-4">
+      <div className="flex min-h-11 items-stretch gap-2 px-3 md:min-h-9 md:px-4">
         <div className="tab-strip flex min-w-0 flex-1 items-stretch gap-1 overflow-x-auto">
           <nav className="flex shrink-0 items-stretch gap-1" aria-label={`${agent.name} threads`}>
             {tabs.map((tab) => {
@@ -267,11 +269,6 @@ export function ChatHeader() {
         <div className="my-auto flex shrink-0 items-center gap-1.5">
           {thread && <ProjectBadge projectId={thread.project_id} />}
           {thread && <ThreadExecutionSwitcher thread={thread} agent={agent} />}
-          {thread && (
-            <button type="button" onClick={() => setRecoveryOpen(true)} className="ghost-button size-7 max-md:size-11" aria-label="Open checkpoints and worktree recovery" title="Checkpoints & worktree recovery">
-              <History className="size-4" />
-            </button>
-          )}
           <span className="chip whitespace-nowrap" data-tone={sandbox.known ? 'accent' : undefined} title={sandbox.title}>
             {sandbox.known ? <ShieldCheck className="size-3" /> : <ShieldQuestion className="size-3" />}
             <span className="max-lg:sr-only">{sandbox.text}</span>
@@ -282,7 +279,6 @@ export function ChatHeader() {
           </span>
         </div>
       </div>
-    {thread && <CheckpointsRecoveryModal thread={thread} open={recoveryOpen} onClose={() => setRecoveryOpen(false)} />}
     </header>
   );
 }

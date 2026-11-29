@@ -3,7 +3,7 @@ import { BellRing, ChevronDown, ChevronRight, CirclePause, Folder, FolderInput, 
 import { useDismissable } from '../../hooks/useDismissable';
 import { demoFolderTree } from '../../lib/demo-data';
 import { sortAttention } from '../../lib/status';
-import { cx, isActiveStatus, statusLabel, timeAgo } from '../../lib/utils';
+import { cx, statusLabel, timeAgo } from '../../lib/utils';
 import { effectivePinnedIds, useWorkspace, type WorkspaceState } from '../../state/workspace';
 import type { Agent, AgentStatus } from '../../types/protocol';
 import { DropletView, useDropletOccluder } from '../sui-droplet-3d';
@@ -14,17 +14,21 @@ import { NewThreadControl } from './ChatThreadControls';
 import { deriveWorkspaceFolders, findFolderForAgent, flattenFolders, moveAgentToFolder, type FlatFolder, type FolderNode } from './folders';
 import { ThemeToggle } from './ThemeToggle';
 
-const BUSY_STATUSES: AgentStatus[] = [
-  'ROUTINE_CHECKING',
+export const WORKING_NOW_STATUSES: AgentStatus[] = [
+  'CODING',
   'PLANNING',
+  'VERIFYING',
+  'SELF_HEALING',
+  'WAITING_FOR_CHILDREN',
+  'ROUTINE_CHECKING',
   'COMPACTING',
   'FAILOVER_SWITCHING',
   'RATE_LIMIT_WAITING',
   'WAITING_TEAMMATE',
 ];
 
-function isBusy(agent: Agent): boolean {
-  return isActiveStatus(agent.status) || BUSY_STATUSES.includes(agent.status);
+export function isWorkingNow(agent: Agent): boolean {
+  return WORKING_NOW_STATUSES.includes(agent.status);
 }
 
 function providerShortName(provider: string): string {
@@ -54,7 +58,7 @@ const rowSkin = (selected: boolean) =>
   selected ? 'border-line bg-surface shadow-[0_1px_2px_rgba(15,23,42,0.06)]' : 'border-transparent hover:bg-hover';
 
 /** A teammate: living droplet, name, one line of role, and a quiet status light. */
-function AgentRow({ agent }: { agent: Agent }) {
+function AgentRow({ agent, pinned = false }: { agent: Agent; pinned?: boolean }) {
   const { state, selectAgent } = useWorkspace();
   const selected = state.selectedAgentId === agent.id && state.activeView === 'home';
   return (
@@ -71,6 +75,7 @@ function AgentRow({ agent }: { agent: Agent }) {
         <span className="min-w-0 flex-1">
           <span className="flex items-baseline gap-1.5">
             <span className="truncate text-[13.5px] leading-tight font-semibold text-ink">{agent.name}</span>
+            {pinned && <Pin className="size-3 shrink-0 text-ink-3" aria-hidden />}
             <span className="shrink-0 font-mono text-[10px] text-ink-3">{providerShortName(agent.primary_provider)}</span>
           </span>
           <span className="mt-0.5 block truncate text-xs leading-tight text-ink-3">{agent.role_title}</span>
@@ -80,7 +85,7 @@ function AgentRow({ agent }: { agent: Agent }) {
           <span className="sr-only">{statusLabel(agent.status)}</span>
         </span>
       </button>
-      <PinButton agent={agent} pinned={false} className="top-1/2 right-2 -translate-y-1/2" />
+      <PinButton agent={agent} pinned={pinned} className="top-1/2 right-2 -translate-y-1/2" />
     </div>
   );
 }
@@ -141,7 +146,7 @@ interface FolderTreeInteractions {
 }
 
 function FolderAgentRow({ agent, depth, folderId, interactions }: { agent: Agent; depth: number; folderId: string; interactions: FolderTreeInteractions }) {
-  const { selectAgent } = useWorkspace();
+  const { selectAgent, togglePin } = useWorkspace();
   const open = interactions.moveOpenAgentId === agent.id;
   return (
     <div
@@ -149,6 +154,7 @@ function FolderAgentRow({ agent, depth, folderId, interactions }: { agent: Agent
       onDragStart={(event) => interactions.onDragStart(agent.id, event)}
       onDragEnd={interactions.onDragEnd}
       data-drag-agent={agent.id}
+      data-agent-row={agent.id}
       className="group rounded-md"
     >
       <div className="flex items-center">
@@ -162,6 +168,15 @@ function FolderAgentRow({ agent, depth, folderId, interactions }: { agent: Agent
           <span className="size-2 shrink-0 rounded-full" style={{ background: agent.droplet_config.primary_color }} aria-hidden />
           <span className="truncate">{agent.name}</span>
           <StatusDot status={agent.status} className="ml-auto" />
+        </button>
+        <button
+          type="button"
+          onClick={() => togglePin(agent.id)}
+          aria-label={`Pin ${agent.name}`}
+          title={`Pin ${agent.name}`}
+          className="ghost-button size-6 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 max-md:size-11 max-md:opacity-100"
+        >
+          <Pin className="size-3.5" />
         </button>
         <button
           type="button"
@@ -201,14 +216,24 @@ function FolderAgentRow({ agent, depth, folderId, interactions }: { agent: Agent
   );
 }
 
-function FolderNodeView({ node, depth, open, toggle, interactions }: { node: FolderNode; depth: number; open: Record<string, boolean>; toggle: (id: string, expanded: boolean) => void; interactions: FolderTreeInteractions }) {
+function visibleAgentCountInFolder(node: FolderNode, hiddenAgentIds: ReadonlySet<string>, knownAgentIds: ReadonlySet<string>): number {
+  const own = node.agentIds.filter((id) => !hiddenAgentIds.has(id) && knownAgentIds.has(id)).length;
+  return own + node.children.reduce((count, child) => count + visibleAgentCountInFolder(child, hiddenAgentIds, knownAgentIds), 0);
+}
+
+function FolderNodeView({ node, depth, open, toggle, interactions, hiddenAgentIds }: { node: FolderNode; depth: number; open: Record<string, boolean>; toggle: (id: string, expanded: boolean) => void; interactions: FolderTreeInteractions; hiddenAgentIds: ReadonlySet<string> }) {
   const { state } = useWorkspace();
   // The first two levels start open, so the workspace leaf is visible while grandchildren stay tucked away.
-  const expanded = open[node.id] ?? depth < 2;
+  const expanded = open[node.id] ?? (depth < 2 || node.agentIds.length > 0);
+  const knownAgentIds = useMemo(() => new Set(state.agents.map((agent) => agent.id)), [state.agents]);
+  const visibleCount = visibleAgentCountInFolder(node, hiddenAgentIds, knownAgentIds);
   const agents = node.agentIds
+    .filter((id) => !hiddenAgentIds.has(id))
     .map((id) => state.agents.find((agent) => agent.id === id))
     .filter((agent): agent is Agent => Boolean(agent));
   const Chevron = expanded ? ChevronDown : ChevronRight;
+
+  if (visibleCount === 0) return null;
 
   return (
     <div
@@ -228,11 +253,9 @@ function FolderNodeView({ node, depth, open, toggle, interactions }: { node: Fol
         <Chevron className="size-3.5 shrink-0 text-ink-3" />
         <Folder className="size-3.5 shrink-0 text-ink-3" />
         <span className="truncate">{node.name}</span>
-        {agents.length > 0 && (
-          <span className="ml-auto text-[10.5px] text-ink-3 tabular-nums" aria-hidden>
-            {agents.length}
-          </span>
-        )}
+        <span className="ml-auto text-[10.5px] text-ink-3 tabular-nums" aria-hidden>
+          {visibleCount}
+        </span>
       </button>
       {expanded && (
         <div>
@@ -240,7 +263,7 @@ function FolderNodeView({ node, depth, open, toggle, interactions }: { node: Fol
             <FolderAgentRow key={`${node.id}-${agent.id}`} agent={agent} depth={depth} folderId={node.id} interactions={interactions} />
           ))}
           {node.children.map((child) => (
-            <FolderNodeView key={child.id} node={child} depth={depth + 1} open={open} toggle={toggle} interactions={interactions} />
+            <FolderNodeView key={child.id} node={child} depth={depth + 1} open={open} toggle={toggle} interactions={interactions} hiddenAgentIds={hiddenAgentIds} />
           ))}
         </div>
       )}
@@ -378,12 +401,14 @@ export function Sidebar() {
   useDropletOccluder(asideRef, state.sidebarOpen);
 
   const pinnedIds = effectivePinnedIds(state);
-  const pinnedAgents = state.agents.filter((agent) => pinnedIds.includes(agent.id));
-  // Every droplet appears exactly once: pinned above, everyone else here, busy ones first.
-  const teammates = state.agents
-    .filter((agent) => !pinnedIds.includes(agent.id))
-    .sort((a, b) => Number(isBusy(b)) - Number(isBusy(a)));
-  const working = state.agents.filter(isBusy).length;
+  const pinnedIdSet = new Set(pinnedIds);
+  const workingAgents = state.agents.filter(isWorkingNow);
+  const workingAgentIds = new Set(workingAgents.map((agent) => agent.id));
+  // Pinned is a quiet long-lived shortcut, while Working Now is transient presence. A droplet in both
+  // appears only in Working Now and carries a small pin marker there instead of duplicating the tile.
+  const pinnedAgents = state.agents.filter((agent) => pinnedIdSet.has(agent.id) && !workingAgentIds.has(agent.id));
+  const sectionedAgentIds = new Set([...workingAgentIds, ...pinnedAgents.map((agent) => agent.id)]);
+  const remainingTeammateCount = state.agents.filter((agent) => !sectionedAgentIds.has(agent.id)).length;
   const [folderOverrides, setFolderOverrides] = useState<Record<string, string>>(readFolderOverrides);
   const [dragAgentId, setDragAgentId] = useState<string | null>(null);
   const [dropFolderId, setDropFolderId] = useState<string | null>(null);
@@ -509,6 +534,17 @@ export function Sidebar() {
           <PanelError panel="agents" className="mt-3" />
           <PanelError panel="threads" className="mt-3" />
 
+          <SectionHeading aside={workingAgents.length > 0 ? <span className="text-[11px] text-ink-3 tabular-nums">{workingAgents.length} active</span> : undefined}>Working Now</SectionHeading>
+          {workingAgents.length > 0 ? (
+            <div className="flex flex-col gap-0.5">
+              {workingAgents.map((agent) => (
+                <AgentRow key={agent.id} agent={agent} pinned={pinnedIdSet.has(agent.id)} />
+              ))}
+            </div>
+          ) : (
+            <Hint>No droplets are actively working right now.</Hint>
+          )}
+
           <SectionHeading>Pinned</SectionHeading>
           {pinnedAgents.length > 0 ? (
             <div className="grid grid-cols-2 gap-1.5">
@@ -516,34 +552,31 @@ export function Sidebar() {
                 <PinnedTile key={agent.id} agent={agent} />
               ))}
             </div>
+          ) : state.agents.some((agent) => pinnedIdSet.has(agent.id) && workingAgentIds.has(agent.id)) ? (
+            <Hint>Pinned droplets that are working appear above with a pin marker.</Hint>
           ) : (
             <Hint>Hover a teammate and tap the pin to keep it close.</Hint>
           )}
 
-          <SectionHeading aside={working > 0 ? <span className="text-[11px] text-ink-3 tabular-nums">{working} working</span> : undefined}>Teammates</SectionHeading>
-          <div className="flex flex-col gap-0.5">
-            {teammates.map((agent) => (
-              <AgentRow key={agent.id} agent={agent} />
-            ))}
-            {teammates.length === 0 && !state.panelErrors.agents && (
-              <Hint>{state.agents.length === 0 ? 'No droplets yet — summon one below.' : 'Everyone is pinned above.'}</Hint>
-            )}
+          <div className="mt-4 mb-1 flex items-center gap-1 px-1.5">
+            <button type="button" onClick={() => setTreeOpen((value) => !value)} aria-expanded={treeOpen} className="flex min-w-0 flex-1 items-center gap-1 rounded-md py-0.5 text-left hover:bg-hover">
+              <span className="eyebrow">{treeLabel}</span>
+              {treeOpen ? <ChevronDown className="size-3 text-ink-3" /> : <ChevronRight className="size-3 text-ink-3" />}
+            </button>
+            {remainingTeammateCount > 0 && <span className="text-[11px] text-ink-3 tabular-nums">{remainingTeammateCount}</span>}
           </div>
-
-          <ChannelsSection />
-
-          <button type="button" onClick={() => setTreeOpen((value) => !value)} aria-expanded={treeOpen} className="mt-4 mb-1 flex w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-left hover:bg-hover">
-            <span className="eyebrow">{treeLabel}</span>
-            {treeOpen ? <ChevronDown className="size-3 text-ink-3" /> : <ChevronRight className="size-3 text-ink-3" />}
-          </button>
           {treeOpen && (
             <div>
               {folders.map((node) => (
-                <FolderNodeView key={node.id} node={node} depth={0} open={openFolders} toggle={toggle} interactions={folderInteractions} />
+                <FolderNodeView key={node.id} node={node} depth={0} open={openFolders} toggle={toggle} interactions={folderInteractions} hiddenAgentIds={sectionedAgentIds} />
               ))}
-              {folders.length === 0 && <Hint>Folders appear from your droplets’ real workspace paths.</Hint>}
+              {remainingTeammateCount === 0 && (
+                <Hint>{state.agents.length === 0 ? 'Folders appear from your droplets’ real workspace paths.' : 'Every teammate is already represented above.'}</Hint>
+              )}
             </div>
           )}
+
+          <ChannelsSection />
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5 border-t border-line p-2.5 max-md:pb-[max(0.625rem,env(safe-area-inset-bottom))]">

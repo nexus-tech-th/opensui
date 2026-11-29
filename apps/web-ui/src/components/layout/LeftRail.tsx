@@ -1,8 +1,9 @@
 import { useRef, useState } from 'react';
-import { BarChart3, Check, FolderKanban, Inbox, MessageCircle, Palette, Settings, Smartphone, Target } from 'lucide-react';
+import { BarChart3, Check, FolderKanban, Inbox, MessageCircle, Palette, Search, Settings, Smartphone, Target } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace, type BackdropKey, type ThemeKey, type ViewKey } from '../../state/workspace';
+import { openCommandPalette } from '../CommandPalette';
 import { useDropletOccluder } from '../sui-droplet-3d';
 import { BrandMark } from '../ui/primitives';
 import { ThemeToggle } from './ThemeToggle';
@@ -19,12 +20,12 @@ export interface NavItem {
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  { key: 'home', label: 'Chats', short: 'Chat', icon: MessageCircle, mobile: true },
+  { key: 'home', label: 'Chats', short: 'Chats', icon: MessageCircle, mobile: true },
   { key: 'attention', label: 'Needs You', short: 'Needs You', icon: Inbox, mobile: true },
   { key: 'projects', label: 'Team Projects', short: 'Projects', icon: FolderKanban, mobile: true },
   { key: 'missions', label: 'Missions & Playbooks', short: 'Missions', icon: Target, also: ['playbooks'], mobile: true },
-  { key: 'quota', label: 'Quota & Usage', short: 'Quota', icon: BarChart3, mobile: true },
-  { key: 'connect', label: 'Connect & Security', short: 'Connect', icon: Smartphone, mobile: true },
+  { key: 'quota', label: 'Quota & Usage', short: 'Quota', icon: BarChart3, mobile: false },
+  { key: 'connect', label: 'Connect & Security', short: 'Connect', icon: Smartphone, mobile: false },
   { key: 'settings', label: 'Settings', short: 'Settings', icon: Settings, mobile: false },
 ];
 
@@ -120,6 +121,15 @@ export function LeftRail() {
         })}
       </div>
       <div className="relative flex flex-col items-center gap-1">
+        <button
+          type="button"
+          title="Search or command (⌘K)"
+          aria-label="Search or command (⌘K)"
+          onClick={openCommandPalette}
+          className="ghost-button size-10 rounded-[10px]"
+        >
+          <Search className="size-[18px]" />
+        </button>
         <ThemeToggle className="size-10 rounded-[10px]" />
         <button
           ref={triggerRef}

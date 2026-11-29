@@ -184,6 +184,22 @@ describe('composer', () => {
     expect(screen.getByText(/2 messages in flight/)).toBeTruthy();
   });
 
+  it('marks Restart as a fresh-session mode and keeps Send proportioned with a sm+ label', async () => {
+    await renderLive(<Composer />);
+    const modes = within(screen.getByRole('group', { name: 'Message mode' }));
+    const restart = modes.getByRole('button', { name: 'Restart' });
+    fireEvent.click(restart);
+    expect(restart.getAttribute('aria-pressed')).toBe('true');
+    expect(restart.className).toContain('bg-warn-soft');
+    expect(screen.getByText('Starts a fresh provider session')).toBeTruthy();
+
+    const send = screen.getByRole('button', { name: 'Send message' });
+    expect(send.textContent).toContain('Send');
+    expect(send.className).toContain('size-11');
+    expect(send.className).toContain('sm:h-9');
+    expect(send.className).toContain('sm:px-3.5');
+  });
+
   it('closes the mention menu with Escape and with an outside press', async () => {
     await renderLive(<Composer />);
     const trigger = screen.getByRole('button', { name: 'Mention a droplet' });

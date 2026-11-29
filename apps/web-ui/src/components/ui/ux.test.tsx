@@ -147,6 +147,13 @@ describe('layout regressions that only a real browser can see', () => {
     }
     // An unlayered `font: inherit` silently cancelled every `text-xs font-black` on a button.
     expect(css).not.toMatch(/^button,[\s\S]{0,60}font: inherit/m);
+    expect(css).toContain('--radius-control: 8px');
+    expect(css).toContain('--radius-card: 14px');
+    expect(css).toContain('--primary: #0b4f6c');
+    expect(css).toContain('--primary-hover: #083d54');
+    expect(css).toContain('@media (pointer: coarse)');
+    expect(css).toContain('.chip-button');
+    expect(css).not.toContain('background: #e11d48');
   });
 
   it('hides the rail on phones, so the drawer needs no offset that could shift the desktop sidebar', () => {

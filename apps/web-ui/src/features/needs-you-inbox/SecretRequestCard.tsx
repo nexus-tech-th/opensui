@@ -182,7 +182,7 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
                 <Clock3 className="size-3" /> {countdown}
               </span>
             )}
-            <span className="text-[11.5px] text-ink-3">{agent ? `${agent.name} · ` : ''}{timeAgo(effective.created_at)}</span>
+            <span className="text-xs text-ink-3">{agent ? `${agent.name} · ` : ''}{timeAgo(effective.created_at)}</span>
           </div>
           <h3 className="mt-1.5 text-[15px] leading-snug font-semibold tracking-[-0.005em] text-ink">{effective.label}</h3>
           <Markdown variant="chat" source={effective.reason} className="mt-1 text-[13.5px] text-ink-2" />
@@ -250,7 +250,7 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
               </button>
             </div>
           </form>
-          <div id={`secret-help-${effective.id}`} className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-ink-3">
+          <div id={`secret-help-${effective.id}`} className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
             <span>Minimum 6 non-whitespace bytes. The value is cleared before the network call finishes.</span>
             {expired && <span className="font-medium text-bad">This request expired; ask the agent to request it again.</span>}
           </div>
@@ -270,7 +270,7 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {effective.thread_id && (
-          <button type="button" onClick={() => selectThread(effective.thread_id)} className="ghost-button min-h-11 px-2">
+          <button type="button" onClick={() => selectThread(effective.thread_id)} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
             Open thread
             <ArrowUpRight className="size-3.5" />
           </button>

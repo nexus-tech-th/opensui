@@ -156,7 +156,7 @@ describe('thread organize menu and plan mode', () => {
       title: String((call.body as { title: string }).title),
     }), 201));
 
-    await renderLive(<ChatHeader />);
+    await renderLive(<><ChatHeader /><Composer /></>);
     fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
     await act(async () => {
       fireEvent.click(screen.getByRole('menuitem', { name: /Pin thread/ }));
@@ -251,6 +251,8 @@ describe('Sui Channels', () => {
     });
 
     await renderLive(<Sidebar />);
+    expect(screen.queryByRole('button', { name: /team-room/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Sui Channels/ }));
     fireEvent.click(await screen.findByRole('button', { name: /team-room/ }));
     expect(await screen.findByText('@Rin please re-check the loop')).toBeTruthy();
     expect(screen.getByText('hop 4')).toBeTruthy();
@@ -293,15 +295,14 @@ describe('three-level folders', () => {
 
   it('supports button moves and HTML5 drops in the sidebar', async () => {
     await renderLive(<Sidebar />);
-    fireEvent.click(screen.getByRole('button', { name: /service-api/ }));
+    const parent = document.querySelector('[data-folder-drop-target="dir:home/dev/code"]')!;
+    fireEvent.drop(parent, { dataTransfer: { getData: () => 'live_agent' } });
+    expect(JSON.parse(window.localStorage.getItem('opensui.folderAssignments') ?? '{}')).toEqual({ live_agent: 'dir:home/dev/code' });
+
     fireEvent.click(screen.getByRole('button', { name: 'Move Rin to folder' }));
     const group = screen.getByRole('group', { name: 'Move Rin to folder' });
     fireEvent.click(within(group).getByRole('button', { name: /^dev/ }));
     expect(JSON.parse(window.localStorage.getItem('opensui.folderAssignments') ?? '{}')).toEqual({ live_agent: 'dir:home/dev' });
-
-    const parent = document.querySelector('[data-folder-drop-target="dir:home/dev/code"]')!;
-    fireEvent.drop(parent, { dataTransfer: { getData: () => 'live_agent' } });
-    expect(JSON.parse(window.localStorage.getItem('opensui.folderAssignments') ?? '{}')).toEqual({ live_agent: 'dir:home/dev/code' });
   });
 });
 

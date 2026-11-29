@@ -62,7 +62,9 @@ describe('Chat thread daily-driver controls', () => {
 
   it('opens checkpoints recovery and requires confirmation before restoring', async () => {
     await renderHeader();
-    fireEvent.click(screen.getByRole('button', { name: 'Open checkpoints and worktree recovery' }));
+    expect(screen.queryByRole('button', { name: 'Open checkpoints and worktree recovery' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Checkpoints & recovery/ }));
     const dialog = within(await screen.findByRole('dialog', { name: /Checkpoints & Worktree Recovery/ }));
     expect(await dialog.findByText(/Turn 3 · 1 changed file/)).toBeTruthy();
     expect(dialog.getByText('refs/opensui/checkpoints/chk_live')).toBeTruthy();
@@ -83,7 +85,9 @@ describe('Chat thread daily-driver controls', () => {
       checkpoint: { git_ref: 'refs/opensui/checkpoints/dirty-work', commit_sha: 'abc', tree_sha: 'def', base_sha: 'ghi' },
     }));
     await renderHeader();
-    fireEvent.click(screen.getByRole('button', { name: 'Open checkpoints and worktree recovery' }));
+    expect(screen.queryByRole('button', { name: 'Open checkpoints and worktree recovery' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Checkpoints & recovery/ }));
     const dialog = within(await screen.findByRole('dialog', { name: /Checkpoints & Worktree Recovery/ }));
     fireEvent.click(await dialog.findByRole('button', { name: 'Safe Worktree Cleanup' }));
     fireEvent.click(dialog.getByRole('button', { name: 'Confirm safe cleanup' }));

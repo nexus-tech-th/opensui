@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { CommandPalette } from './CommandPalette';
+import { LeftRail } from './layout/LeftRail';
 import { installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../test/fake-daemon';
 
 let daemon: FakeDaemon;
@@ -24,6 +25,13 @@ describe('CommandPalette', () => {
     fireEvent.keyDown(window, { key: 'Enter' });
     expect(harness.value().state.selectedAgentId).toBe('live_agent');
     expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+  });
+
+  it('opens from the desktop rail search button', async () => {
+    const harness = renderWithWorkspace(<><LeftRail /><CommandPalette /></>);
+    await harness.ready('live');
+    fireEvent.click(screen.getByRole('button', { name: 'Search or command (⌘K)' }));
+    expect(await screen.findByRole('dialog', { name: 'Command palette' })).toBeTruthy();
   });
 
   it('opens with Cmd+K, supports arrow navigation, and closes with Escape', async () => {

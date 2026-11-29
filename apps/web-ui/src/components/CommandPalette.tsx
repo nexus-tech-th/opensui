@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bot, FileText, FolderKanban, Inbox, ListChecks, LucideIcon, MessageCircle, Plus, RefreshCw, Search, Settings, Smartphone, Target, Unlock, Webhook, Zap } from 'lucide-react';
 import { useWorkspace, type ViewKey } from '../state/workspace';
 import { api } from '../lib/api';
@@ -11,6 +11,13 @@ interface PaletteItem {
   keywords: string;
   icon: LucideIcon;
   run: () => void | Promise<void>;
+}
+
+export const OPEN_COMMAND_PALETTE_EVENT = 'opensui:open-command-palette';
+
+/** Ask the shell-level palette to open without coupling navigation chrome to React state. */
+export function openCommandPalette(): void {
+  window.dispatchEvent(new CustomEvent(OPEN_COMMAND_PALETTE_EVENT));
 }
 
 function fuzzyScore(query: string, text: string): number {
@@ -212,14 +219,14 @@ export function CommandPalette() {
     [sourceItems, query],
   );
 
-  const openPalette = () => {
+  const openPalette = useCallback(() => {
     restoreFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setOpen(true);
     setQuery('');
     setSelected(0);
-  };
+  }, []);
 
-  const closePalette = () => {
+  const closePalette = useCallback(() => {
     setOpen(false);
     const target = restoreFocusRef.current;
     window.setTimeout(() => {
@@ -227,7 +234,7 @@ export function CommandPalette() {
       const focusOrphaned = !active || active === document.body || active === document.documentElement;
       if (focusOrphaned && target?.isConnected) target.focus();
     }, 0);
-  };
+  }, []);
 
   const focusables = (): HTMLElement[] => {
     const root = dialogRef.current;
@@ -236,6 +243,12 @@ export function CommandPalette() {
       (element) => !element.hasAttribute('disabled') && element.getAttribute('aria-hidden') !== 'true',
     );
   };
+
+  useEffect(() => {
+    const onOpenRequest = () => openPalette();
+    window.addEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpenRequest);
+    return () => window.removeEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpenRequest);
+  }, [openPalette]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -275,7 +288,7 @@ export function CommandPalette() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [filtered, open, selected]);
+  }, [closePalette, filtered, open, openPalette, selected]);
 
   useEffect(() => {
     if (open) window.setTimeout(() => inputRef.current?.focus(), 0);
