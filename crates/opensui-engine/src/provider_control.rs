@@ -8,6 +8,7 @@ use opensui_acp::{
     ProviderAuthManager, ProviderError, ProviderTurnRequest, canonical_api_key_env_var,
 };
 use opensui_protocol::*;
+use opensui_quota::{ProviderAccount, QuotaSnapshot};
 use opensui_vault::{SecretScope, has_minimum_secret_entropy};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -154,6 +155,36 @@ pub struct CreateThreadExecutionOptions {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
 }
+
+/// Execution-time billing identity evidence for one concrete provider dispatch. The
+/// account id is populated only from provider identity evidence verified while that
+/// dispatch was being prepared; it must remain stable even if the mutable instance row
+/// is re-authenticated or deleted before the provider process exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderExecutionEvidence {
+    pub provider: String,
+    pub model: String,
+    pub provider_instance_id: Option<String>,
+    pub provider_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderInstanceInjection {
+    pub instance: ProviderInstance,
+    pub verified_account_id: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ProviderExecutionOutcome {
+    pub provider: String,
+    pub model: String,
+    pub response: opensui_acp::ProviderTurnResponse,
+    pub failed_over: bool,
+    pub evidence: ProviderExecutionEvidence,
+}
+
+pub(crate) type ProviderExecutionEvidenceSink =
+    Arc<std::sync::Mutex<Option<ProviderExecutionEvidence>>>;
 
 pub(crate) fn load_provider_api_key_id_index(path: Option<&Path>) -> HashMap<String, String> {
     let Some(path) = path else {
@@ -1639,7 +1670,7 @@ impl OrchestratorEngine {
         req: &mut ProviderTurnRequest,
         pinned_instance_id: Option<&str>,
         credential_key: &str,
-    ) -> EngineResult<Option<ProviderInstance>> {
+    ) -> EngineResult<Option<ProviderInstanceInjection>> {
         let Some(instance) = self
             .resolve_execution_provider_instance(&req.provider, pinned_instance_id)
             .await?
@@ -1692,7 +1723,16 @@ impl OrchestratorEngine {
         if let Some(base_url) = &instance.base_url {
             req.endpoint_url = Some(base_url.clone());
         }
-        Ok(Some(instance))
+        // Capture account evidence as the final step of dispatch preparation. Ledger
+        // attribution must use this snapshot even if the mutable instance row changes
+        // while the provider process is still running.
+        let verified_account_id = self
+            .verified_quota_account_id_for_instance(&instance)
+            .await?;
+        Ok(Some(ProviderInstanceInjection {
+            instance,
+            verified_account_id,
+        }))
     }
 
     async fn strip_provider_instance_credentials(
@@ -1723,6 +1763,23 @@ impl OrchestratorEngine {
         Ok(())
     }
 
+    async fn metered_snapshot_pairs(
+        &self,
+        provider_id: &str,
+    ) -> EngineResult<Vec<(ProviderAccount, QuotaSnapshot)>> {
+        let accounts = self
+            .quota_repo
+            .list_provider_accounts(Some(provider_id), true)
+            .await?;
+        let mut pairs = Vec::new();
+        for account in &accounts {
+            if let Some(stored) = self.quota_repo.latest_snapshot(&account.id).await? {
+                pairs.push((account.clone(), stored.snapshot));
+            }
+        }
+        Ok(pairs)
+    }
+
     /// Conservative reserve gate for a concrete backup instance. Quota reserve data is
     /// account-specific: when any metered account data exists for the provider, an instance
     /// whose executing account is missing, ambiguous, or has no fresh snapshot cannot be
@@ -1731,28 +1788,17 @@ impl OrchestratorEngine {
     async fn failover_instance_reserve_block_reason(
         &self,
         instance: &ProviderInstance,
+        verified_account_id: Option<&str>,
         interactive_exempt: bool,
     ) -> EngineResult<Option<String>> {
         if interactive_exempt {
             return Ok(None);
         }
-        let accounts = self
-            .quota_repo
-            .list_provider_accounts(Some(&instance.provider_id), true)
-            .await?;
-        let mut pairs = Vec::new();
-        for account in &accounts {
-            if let Some(stored) = self.quota_repo.latest_snapshot(&account.id).await? {
-                pairs.push((account.clone(), stored.snapshot));
-            }
-        }
+        let pairs = self.metered_snapshot_pairs(&instance.provider_id).await?;
         if pairs.is_empty() {
             return Ok(None);
         }
-        let Some(verified) = self
-            .verified_quota_account_id_for_instance(instance)
-            .await?
-        else {
+        let Some(verified) = verified_account_id else {
             return Ok(Some(
                 "provider account identity needs verification before human reserve accounting can be applied"
                     .into(),
@@ -1779,6 +1825,33 @@ impl OrchestratorEngine {
         }
     }
 
+    /// Legacy host-CLI backup execution has no provider-controlled account binding. Once
+    /// enabled metered account rows exist for that provider, an unknown host identity
+    /// must not be treated as headroom: the host CLI may still be logged in as an
+    /// exhausted account even when its latest snapshot is missing or stale. Providers
+    /// with no metered account configuration retain the existing unmetered/offline
+    /// fallback behavior, and interactive user turns retain their explicit exemption.
+    async fn legacy_failover_reserve_block_reason(
+        &self,
+        provider_id: &str,
+        interactive_exempt: bool,
+    ) -> EngineResult<Option<String>> {
+        if interactive_exempt {
+            return Ok(None);
+        }
+        let metered_accounts = self
+            .quota_repo
+            .list_provider_accounts(Some(provider_id), true)
+            .await?;
+        if metered_accounts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            "legacy host CLI provider account identity needs verification before human reserve accounting can be applied"
+                .into(),
+        ))
+    }
+
     /// Mirror ProviderRegistry's resume/failover semantics while re-resolving credentials
     /// for every backup provider. Provider instance API keys therefore never leak across
     /// a cross-provider failover boundary through cloned `secret_env`.
@@ -1789,44 +1862,45 @@ impl OrchestratorEngine {
         backup_chain: &[ModelTarget],
         credential_key: &str,
         pinned_instance_id: Option<&str>,
-        primary_instance_id: Option<String>,
+        primary_evidence: ProviderExecutionEvidence,
+        evidence_sink: ProviderExecutionEvidenceSink,
         interactive_reserve_exempt: bool,
         handoff_builder: F,
-    ) -> Result<
-        (
-            String,
-            String,
-            opensui_acp::ProviderTurnResponse,
-            bool,
-            Option<String>,
-        ),
-        ProviderError,
-    >
+    ) -> Result<ProviderExecutionOutcome, ProviderError>
     where
         F: Fn() -> String,
     {
+        fn record_dispatch(
+            sink: &ProviderExecutionEvidenceSink,
+            evidence: &ProviderExecutionEvidence,
+        ) {
+            *sink.lock().expect("provider execution evidence lock") = Some(evidence.clone());
+        }
+
         let primary_adapter = self.providers().get(&req.provider)?;
+        record_dispatch(&evidence_sink, &primary_evidence);
         match primary_adapter.execute_turn(req.clone()).await {
-            Ok(resp) => Ok((
-                req.provider,
-                req.model,
-                resp,
-                false,
-                primary_instance_id.clone(),
-            )),
+            Ok(resp) => Ok(ProviderExecutionOutcome {
+                provider: req.provider.clone(),
+                model: req.model.clone(),
+                response: resp,
+                failed_over: false,
+                evidence: primary_evidence,
+            }),
             Err(ProviderError::SessionExpired { .. }) => {
                 req.resume_session_id = None;
                 let handoff = handoff_builder();
                 opensui_acp::upsert_portable_handoff_delta(&mut req.turn_context_deltas, &handoff);
                 req.portable_handoff = Some(handoff);
+                record_dispatch(&evidence_sink, &primary_evidence);
                 let resp = primary_adapter.execute_turn(req.clone()).await?;
-                Ok((
-                    req.provider,
-                    req.model,
-                    resp,
-                    false,
-                    primary_instance_id.clone(),
-                ))
+                Ok(ProviderExecutionOutcome {
+                    provider: req.provider.clone(),
+                    model: req.model.clone(),
+                    response: resp,
+                    failed_over: false,
+                    evidence: primary_evidence,
+                })
             }
             Err(ProviderError::UsageLimitExceeded {
                 provider,
@@ -1873,7 +1947,7 @@ impl OrchestratorEngine {
                         last_err = provider_control_execution_error(&backup.provider, err);
                         continue;
                     }
-                    let backup_instance = match self
+                    let backup_injection = match self
                         .inject_provider_instance_credentials(
                             &mut backup_req,
                             if backup.provider == req.provider {
@@ -1891,37 +1965,57 @@ impl OrchestratorEngine {
                             continue;
                         }
                     };
-                    if let Some(instance) = &backup_instance {
-                        match self
-                            .failover_instance_reserve_block_reason(
-                                instance,
+                    let backup_evidence = ProviderExecutionEvidence {
+                        provider: backup.provider.clone(),
+                        model: backup.model.clone(),
+                        provider_instance_id: backup_injection
+                            .as_ref()
+                            .map(|injected| injected.instance.id.clone()),
+                        provider_account_id: backup_injection
+                            .as_ref()
+                            .and_then(|injected| injected.verified_account_id.clone()),
+                    };
+                    let reserve_block = match &backup_injection {
+                        Some(injected) => {
+                            self.failover_instance_reserve_block_reason(
+                                &injected.instance,
+                                injected.verified_account_id.as_deref(),
                                 interactive_reserve_exempt,
                             )
                             .await
-                        {
-                            Ok(None) => {}
-                            Ok(Some(reason)) => {
-                                last_err = ProviderError::ExecutionFailed {
-                                    provider: backup.provider.clone(),
-                                    message: format!("backup provider candidate skipped: {reason}"),
-                                };
-                                continue;
-                            }
-                            Err(err) => {
-                                last_err = provider_control_execution_error(&backup.provider, err);
-                                continue;
-                            }
+                        }
+                        None => {
+                            self.legacy_failover_reserve_block_reason(
+                                &backup.provider,
+                                interactive_reserve_exempt,
+                            )
+                            .await
+                        }
+                    };
+                    match reserve_block {
+                        Ok(None) => {}
+                        Ok(Some(reason)) => {
+                            last_err = ProviderError::ExecutionFailed {
+                                provider: backup.provider.clone(),
+                                message: format!("backup provider candidate skipped: {reason}"),
+                            };
+                            continue;
+                        }
+                        Err(err) => {
+                            last_err = provider_control_execution_error(&backup.provider, err);
+                            continue;
                         }
                     }
+                    record_dispatch(&evidence_sink, &backup_evidence);
                     match adapter.execute_turn(backup_req).await {
                         Ok(resp) => {
-                            return Ok((
-                                backup.provider.clone(),
-                                backup.model.clone(),
-                                resp,
-                                true,
-                                backup_instance.map(|instance| instance.id),
-                            ));
+                            return Ok(ProviderExecutionOutcome {
+                                provider: backup.provider.clone(),
+                                model: backup.model.clone(),
+                                response: resp,
+                                failed_over: true,
+                                evidence: backup_evidence,
+                            });
                         }
                         Err(err) => last_err = err,
                     }
