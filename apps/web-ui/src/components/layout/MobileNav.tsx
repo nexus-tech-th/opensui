@@ -6,9 +6,10 @@ import { NAV_ITEMS, isNavActive } from './LeftRail';
 export function MobileNav() {
   const { state, setActiveView, setSidebarOpen } = useWorkspace();
   const openAttention = state.attention.filter((item) => !item.resolved_at).length;
+  const mobileItems = NAV_ITEMS.filter((item) => item.mobile);
   return (
-    <nav className="relative z-30 grid shrink-0 grid-cols-5 border-t border-line bg-shell pb-[env(safe-area-inset-bottom)] md:hidden" aria-label="Mobile navigation">
-      {NAV_ITEMS.filter((item) => item.mobile).map((item) => {
+    <nav className="relative z-30 grid shrink-0 border-t border-line bg-shell pb-[env(safe-area-inset-bottom)] md:hidden" style={{ gridTemplateColumns: `repeat(${mobileItems.length}, minmax(0, 1fr))` }} aria-label="Mobile navigation">
+      {mobileItems.map((item) => {
         const Icon = item.icon;
         const active = isNavActive(item, state.activeView);
         const badge = item.key === 'attention' ? openAttention : 0;

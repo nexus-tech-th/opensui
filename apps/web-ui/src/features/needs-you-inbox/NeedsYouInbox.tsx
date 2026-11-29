@@ -32,6 +32,7 @@ import { api, ApiError } from '../../lib/api';
 import { useWorkspace } from '../../state/workspace';
 import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, SecretRequestDto } from '../../types/protocol';
 import { SecretRequestCard } from './SecretRequestCard';
+import { PendingLineActionCard, usePendingLineActions } from '../projects/line-actions';
 
 const kindMeta: Record<AttentionKind, { icon: typeof Bell; label: string; tone: Tone }> = {
   DIFF_APPROVAL: { icon: FileDiff, label: 'PR / Diff Approval', tone: 'good' },
@@ -359,6 +360,7 @@ function prUrgencyRank(pr: ForgePrSummaryDto): number {
 
 export function NeedsYouInbox() {
   const { state } = useWorkspace();
+  const lineActions = usePendingLineActions();
   const [filter, setFilter] = useState<InboxFilter>('all');
   const [secretRequests, setSecretRequests] = useState<SecretRequestDto[]>([]);
   const [secretLoadError, setSecretLoadError] = useState<string | null>(null);
@@ -452,6 +454,7 @@ export function NeedsYouInbox() {
   });
 
   const filteredAttention = dedupedOpenItems.filter((item) => filter === 'all' || attentionFilterKind(item) === filter);
+  const filteredLineActions = lineActions.actions.filter(() => filter === 'all' || filter === 'approvals');
   const filteredSecrets = visibleSecretCards.filter(() => filter === 'all' || filter === 'secrets');
   const openPrs = state.forgePrs
     .filter((pr) => isOpenPrStatus(pr.status))
@@ -464,16 +467,16 @@ export function NeedsYouInbox() {
   const prAttentionCount = dedupedOpenItems.filter((item) => attentionFilterKind(item) === 'prs').length;
   const approvalAttentionCount = dedupedOpenItems.filter((item) => attentionFilterKind(item) === 'approvals').length;
   const counts: Record<InboxFilter, number> = {
-    all: dedupedOpenItems.length + visibleSecretCards.filter((request) => request.status === 'PENDING').length + openPrs.length,
+    all: dedupedOpenItems.length + visibleSecretCards.filter((request) => request.status === 'PENDING').length + openPrs.length + lineActions.actions.length,
     secrets: secretAttentionCount + visibleSecretCards.filter((request) => request.status === 'PENDING').length,
     prs: prAttentionCount + openPrs.length,
-    approvals: approvalAttentionCount,
+    approvals: approvalAttentionCount + lineActions.actions.length,
   };
 
   const waitingCount = counts.all;
-  const visibleCount = filteredAttention.length + filteredSecrets.length + filteredPrs.length;
+  const visibleCount = filteredAttention.length + filteredSecrets.length + filteredPrs.length + filteredLineActions.length;
   const anyCardsIncludingReceipts = waitingCount + receiptSecrets.length;
-  const unknown = Boolean(state.panelErrors.attention || state.panelErrors.forge || secretLoadError);
+  const unknown = Boolean(state.panelErrors.attention || state.panelErrors.forge || secretLoadError || lineActions.error);
   const split = filteredPrs.length > 0 && (filteredAttention.length + filteredSecrets.length) > 0;
 
   return (
@@ -498,6 +501,13 @@ export function NeedsYouInbox() {
         </div>
       )}
 
+      {lineActions.error && (
+        <div role="alert" className="panel-error flex items-start gap-2 px-3 py-2 text-[13px] font-medium text-ink">
+          <CircleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
+          LINE project confirmations could not be loaded. {lineActions.error}
+        </div>
+      )}
+
       <div className="card flex max-w-full gap-1 overflow-x-auto p-1" aria-label="Needs You filters">
         {filterOrder.map((tab) => {
           const selected = filter === tab.id;
@@ -519,9 +529,12 @@ export function NeedsYouInbox() {
       </div>
 
       <div className={cx('grid items-start gap-5', split && 'xl:grid-cols-[minmax(0,1fr)_400px]')}>
-        {(filteredSecrets.length > 0 || filteredAttention.length > 0) && (
+        {(filteredSecrets.length > 0 || filteredAttention.length > 0 || filteredLineActions.length > 0) && (
           <section className="flex min-w-0 flex-col gap-3">
             <h2 className="eyebrow">Waiting on you</h2>
+            {filteredLineActions.map((action) => (
+              <PendingLineActionCard key={action.id} action={action} projects={lineActions.projects} busy={lineActions.resolvingId === action.id} compact onResolve={lineActions.resolve} />
+            ))}
             {filteredSecrets.map((request) => (
               <SecretRequestCard
                 key={request.id}

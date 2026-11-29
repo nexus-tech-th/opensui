@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { PrGuide } from '../../components/review/PrGuide';
+import { createDemoPendingChannelActions, createDemoProjects } from '../../lib/demo-data';
 import type { ForgePrGuideDto, SecretRequestDto } from '../../types/protocol';
 import { attention, installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import { NeedsYouInbox } from './NeedsYouInbox';
@@ -419,5 +420,32 @@ describe('one-thumb inbox filtering', () => {
     expect(screen.getByText('Review the parser diff')).toBeTruthy();
     expect(screen.getByText('Run migration command?')).toBeTruthy();
     expect(screen.getByText('Harden retry middleware')).toBeTruthy();
+  });
+});
+
+
+describe('LINE project confirmations', () => {
+  it('surfaces a pending LINE picker with project override and two-way Approve & Start resolution', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.data.projects = structuredClone(createDemoProjects());
+    daemon.data.pendingChannelActions = structuredClone(createDemoPendingChannelActions())
+      .filter((action) => action.kind === 'pick_project');
+
+    await renderInbox();
+
+    expect(await screen.findByText(/Mizu understood the request/)).toBeTruthy();
+    const picker = screen.getByLabelText('Project for LINE action line_action_pick') as HTMLSelectElement;
+    expect(picker.value).toBe('proj_ops');
+    fireEvent.change(picker, { target: { value: 'proj_parity' } });
+    fireEvent.click(screen.getByRole('button', { name: /Approve & Start/ }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_pick/resolve')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/channels/actions/line_action_pick/resolve')[0].body).toEqual({
+      decision: 'approve',
+      project_id: 'proj_parity',
+    });
+    await waitFor(() => expect(screen.queryByText(/Mizu understood the request/)).toBeNull());
   });
 });

@@ -9,6 +9,7 @@ describe('hash deep links', () => {
 
   it('parses every named workspace view', () => {
     expect(parseHashRoute('#/needs-you').view).toBe('attention');
+    expect(parseHashRoute('#/projects').view).toBe('projects');
     expect(parseHashRoute('#/missions/mission%201')).toEqual({ view: 'missions', missionId: 'mission 1' });
     expect(parseHashRoute('#/quota').view).toBe('quota');
     expect(parseHashRoute('#/studio/agent%201')).toEqual({ view: 'home', studioAgentId: 'agent 1' });
@@ -20,6 +21,7 @@ describe('hash deep links', () => {
   it('formats refresh-safe hashes with escaped identifiers', () => {
     expect(hashForRoute({ view: 'home', agentId: 'agent 1', threadId: 'thread/2' })).toBe('#/chat/agent%201/thread%2F2');
     expect(hashForRoute({ view: 'attention' })).toBe('#/needs-you');
+    expect(hashForRoute({ view: 'projects' })).toBe('#/projects');
     expect(hashForRoute({ view: 'playbooks' })).toBe('#/playbooks');
     expect(hashForRoute({ view: 'missions', missionId: 'm 1' })).toBe('#/missions/m%201');
     expect(hashForRoute({ view: 'home', studioAgentId: null })).toBe('#/studio');

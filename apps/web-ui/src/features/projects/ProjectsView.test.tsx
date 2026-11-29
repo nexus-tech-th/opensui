@@ -1,0 +1,169 @@
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import {
+  createDemoExternalChatGroups,
+  createDemoPendingChannelActions,
+  createDemoProjectAssignments,
+  createDemoProjects,
+} from '../../lib/demo-data';
+import { agent, installFakeDaemon, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
+import { ProjectsView } from './ProjectsView';
+
+function seedProjects(daemon: FakeDaemon) {
+  daemon.data.agents = [
+    agent({ id: 'agent_kori', name: 'Kori', role_title: 'Backend Lead' }),
+    agent({ id: 'agent_mizu', name: 'Mizu', role_title: 'QA Engineer' }),
+    agent({ id: 'agent_sora', name: 'Sora', role_title: 'Reviewer' }),
+    agent({ id: 'agent_aqua', name: 'Aqua', role_title: 'Researcher' }),
+  ];
+  daemon.data.projects = structuredClone(createDemoProjects());
+  daemon.data.projectAgents = structuredClone(createDemoProjectAssignments());
+  daemon.data.externalGroups = structuredClone(createDemoExternalChatGroups());
+  daemon.data.threads = [
+    thread({ id: 'thread_parity', agent_id: 'agent_kori', project_id: 'proj_parity', title: 'Parity follow-up' }),
+    thread({ id: 'thread_ops', agent_id: 'agent_sora', project_id: 'proj_ops', title: 'LINE ops triage' }),
+  ];
+  daemon.data.pendingChannelActions = [];
+}
+
+async function renderProjects(daemon: FakeDaemon) {
+  const harness = renderWithWorkspace(<ProjectsView />);
+  await harness.ready('live');
+  await screen.findByRole('heading', { name: 'Team Projects' });
+  await screen.findByRole('button', { name: 'Select project Mobile Parity' });
+  return harness;
+}
+
+describe('Team Projects workspace', () => {
+  it('renders water-glass project cards with team, routing, confirmation, and activity badges', async () => {
+    const daemon = installFakeDaemon();
+    seedProjects(daemon);
+    await renderProjects(daemon);
+
+    const parity = screen.getByRole('button', { name: 'Select project Mobile Parity' });
+    expect(within(parity).getByText('mobile-parity')).toBeTruthy();
+    expect(within(parity).getByText('/workspace/opensui-mobile')).toBeTruthy();
+    expect(within(parity).getByText('main')).toBeTruthy();
+    expect(within(parity).getByText('Ask when unsure')).toBeTruthy();
+    expect(within(parity).getByText('@parity')).toBeTruthy();
+    expect(within(parity).getByText('checkout')).toBeTruthy();
+    expect(within(parity).getByText('#mobile')).toBeTruthy();
+    expect(within(parity).getByText('Kori')).toBeTruthy();
+    expect(within(parity).getByText('· Lead')).toBeTruthy();
+    expect(within(parity).getByLabelText('Primary lead')).toBeTruthy();
+    expect(within(parity).getByText(/1 LINE groups/)).toBeTruthy();
+    expect(within(parity).getByText(/1 active threads/)).toBeTruthy();
+
+    const ops = screen.getByRole('button', { name: 'Select project LINE Ops Hub' });
+    expect(within(ops).getByText('Always confirm')).toBeTruthy();
+    expect(within(ops).getByText('@erp')).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/projects').length).toBeGreaterThan(0);
+    expect(daemon.callsTo('GET', '/api/projects/proj_parity').length).toBeGreaterThan(0);
+  });
+
+  it('creates a validated project with comma-separated aliases, tags, and default confirmation policy', async () => {
+    const daemon = installFakeDaemon();
+    seedProjects(daemon);
+    await renderProjects(daemon);
+
+    fireEvent.click(screen.getByRole('button', { name: /New Project/ }));
+    const dialog = within(screen.getByRole('dialog', { name: 'New Team Project' }));
+    fireEvent.change(dialog.getByLabelText(/Project name/), { target: { value: 'ERP Modernization' } });
+    fireEvent.change(dialog.getByLabelText(/Description/), { target: { value: 'Modernize checkout ERP flows.' } });
+    fireEvent.change(dialog.getByLabelText(/Repository path/), { target: { value: '/workspace/erp-modernization' } });
+    fireEvent.change(dialog.getByLabelText(/Routing aliases/), { target: { value: '@erp, checkout' } });
+    fireEvent.change(dialog.getByLabelText(/^Tags/), { target: { value: 'erp, finance' } });
+    fireEvent.change(dialog.getByLabelText(/Start confirmation policy/), { target: { value: 'confirm_when_unsure' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Create Project' }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(1));
+    const body = daemon.callsTo('POST', '/api/projects')[0].body as Record<string, unknown>;
+    expect(body).toMatchObject({
+      name: 'ERP Modernization',
+      slug: 'erp-modernization',
+      repo_path: '/workspace/erp-modernization',
+      aliases: ['@erp', 'checkout'],
+      tags: ['erp', 'finance'],
+      start_confirmation_mode: 'confirm_when_unsure',
+    });
+    expect(await screen.findByRole('button', { name: 'Select project ERP Modernization' })).toBeTruthy();
+  });
+
+  it('assigns agents to the roster with roles and exactly one primary lead', async () => {
+    const daemon = installFakeDaemon();
+    seedProjects(daemon);
+    await renderProjects(daemon);
+
+    fireEvent.click(await screen.findByLabelText('Assign Aqua to project'));
+    fireEvent.change(screen.getByLabelText('Project role for Aqua'), { target: { value: 'QA' } });
+    fireEvent.click(screen.getByLabelText('Make Aqua primary lead'));
+    fireEvent.click(screen.getByRole('button', { name: /Save roster/ }));
+
+    await waitFor(() => expect(daemon.callsTo('PUT', '/api/projects/proj_parity/agents')).toHaveLength(1));
+    const body = daemon.callsTo('PUT', '/api/projects/proj_parity/agents')[0].body as {
+      agents: Array<{ agent_id: string; role_in_project: string; is_primary: boolean }>;
+    };
+    const aqua = body.agents.find((assignment) => assignment.agent_id === 'agent_aqua');
+    expect(aqua).toMatchObject({ role_in_project: 'QA', is_primary: true });
+    expect(body.agents.filter((assignment) => assignment.is_primary)).toHaveLength(1);
+    expect(body.agents.find((assignment) => assignment.agent_id === 'agent_kori')?.is_primary).toBe(false);
+  });
+
+  it('updates routing aliases and the start confirmation mode', async () => {
+    const daemon = installFakeDaemon();
+    seedProjects(daemon);
+    await renderProjects(daemon);
+
+    fireEvent.change(screen.getByLabelText(/^Aliases/), { target: { value: '@parity, android' } });
+    fireEvent.change(screen.getByLabelText('LINE start confirmation'), { target: { value: 'auto_start' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save routing/ }));
+
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/projects/proj_parity')).toHaveLength(1));
+    const body = daemon.callsTo('PATCH', '/api/projects/proj_parity')[0].body as Record<string, unknown>;
+    expect(body.aliases).toEqual(['@parity', 'android']);
+    expect(body.start_confirmation_mode).toBe('auto_start');
+    expect(await screen.findAllByText('Auto-start')).not.toHaveLength(0);
+  });
+
+
+  it('demo mode renders fallback projects and saves roster/routing locally without network writes', async () => {
+    const daemon = installFakeDaemon();
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<ProjectsView />);
+    await harness.ready('demo');
+
+    const parity = await screen.findByRole('button', { name: 'Select project Mobile Parity' });
+    expect(within(parity).getByText('@parity')).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/projects')).toHaveLength(0);
+
+    fireEvent.click(await screen.findByLabelText('Assign Aqua to project'));
+    fireEvent.change(screen.getByLabelText('Project role for Aqua'), { target: { value: 'Mobile QA' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save roster/ }));
+    await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByText('Aqua')).toBeTruthy());
+    expect(daemon.callsTo('PUT', '/api/projects/proj_parity/agents')).toHaveLength(0);
+
+    fireEvent.change(screen.getByLabelText('LINE start confirmation'), { target: { value: 'auto_start' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save routing/ }));
+    await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByText('Auto-start')).toBeTruthy());
+    expect(daemon.callsTo('PATCH', '/api/projects/proj_parity')).toHaveLength(0);
+  });
+
+  it('resolves a pending LINE project confirmation with Approve & Start', async () => {
+    const daemon = installFakeDaemon();
+    seedProjects(daemon);
+    daemon.data.pendingChannelActions = structuredClone(createDemoPendingChannelActions())
+      .filter((action) => action.kind === 'confirm_project_start');
+    await renderProjects(daemon);
+
+    expect(await screen.findByText(/Kori is ready to start in Mobile Parity/)).toBeTruthy();
+    expect((screen.getByLabelText('Project for LINE action line_action_confirm') as HTMLSelectElement).value).toBe('proj_parity');
+    fireEvent.click(screen.getByRole('button', { name: /Approve & Start/ }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_confirm/resolve')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/channels/actions/line_action_confirm/resolve')[0].body).toEqual({
+      decision: 'approve',
+      project_id: 'proj_parity',
+    });
+    await waitFor(() => expect(screen.queryByText(/Kori is ready to start in Mobile Parity/)).toBeNull());
+  });
+});
