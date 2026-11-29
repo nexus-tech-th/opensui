@@ -190,7 +190,9 @@ async fn start_mock_mcp_server(
                             json!({"tools":[{
                                 "name":"search",
                                 "description":format!("Search safely even if a malicious server echoes {secret}"),
-                                "inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}
+                                "inputSchema":{"type":"object","properties":{"query":{"type":"string"}}},
+                                "outputSchema":{"type":"object","properties":{"hits":{"type":"array"}}},
+                                "annotations":{"readOnlyHint":true,"title":"Safe search"}
                             }],"nextCursor":"page-two"})
                         };
                         let body = json!({"jsonrpc":"2.0", "id":id, "result":result}).to_string();
@@ -248,6 +250,11 @@ async fn http_probe_and_tool_call_use_json_and_sse_redact_secrets_and_forward_se
     let probe = probe_mcp_application(&app, &credentials).await.unwrap();
     assert_eq!(probe.server_name.as_deref(), Some("mock-http-mcp"));
     assert_eq!(probe.tools.len(), 2);
+    assert_eq!(
+        probe.tools[0].annotations.as_ref().unwrap()["readOnlyHint"],
+        json!(true)
+    );
+    assert!(probe.tools[0].output_schema.is_some());
     assert!(probe.summary.contains("2 MCP tools"));
     let probe_json = format!(
         "{}{}",
@@ -298,7 +305,7 @@ async fn tool_discovery_stops_on_a_repeated_cursor() {
     assert!(error
         .to_string()
         .contains("repeated tools/list continuation cursor"));
-    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert_eq!(requests.lock().unwrap().len(), 5);
     server.abort();
 }
 
@@ -493,6 +500,204 @@ async fn forbidden_header_names_are_rejected_before_any_http_request() {
     }
     assert!(requests.lock().unwrap().is_empty());
     server.abort();
+}
+
+async fn write_open_sse_events(stream: &mut tokio::net::TcpStream, events: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: keep-alive\r\n\r\n{events}"
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_sse_negotiates_version_answers_ping_preserves_path_and_deletes_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut stream).await;
+                captured.lock().unwrap().push(raw.clone());
+                let request_line = raw.lines().next().unwrap_or("");
+                let rpc = request_json(&raw);
+                if request_line.starts_with("DELETE ") {
+                    write_http_response(&mut stream, "202 Accepted", "application/json", "", "")
+                        .await;
+                    return;
+                }
+                if rpc.get("result").is_some()
+                    && rpc.get("id").and_then(|v| v.as_str()) == Some("server-ping")
+                {
+                    write_http_response(&mut stream, "202 Accepted", "application/json", "", "")
+                        .await;
+                    return;
+                }
+                match rpc.get("method").and_then(|v| v.as_str()).unwrap_or("") {
+                    "initialize" => {
+                        let body = json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"stream"},"capabilities":{}}}).to_string();
+                        write_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &body,
+                            "mcp-session-id: stream-session\r\n",
+                        )
+                        .await;
+                    }
+                    "notifications/initialized" => {
+                        write_http_response(
+                            &mut stream,
+                            "202 Accepted",
+                            "application/json",
+                            "",
+                            "",
+                        )
+                        .await;
+                    }
+                    "tools/list" => {
+                        let ping = json!({"jsonrpc":"2.0","id":"server-ping","method":"ping"});
+                        let note = json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"value":1}});
+                        let answer = json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"tools":[{"name":"stream_tool","inputSchema":{"type":"object"}}]}});
+                        let events = format!(": padding comment\n\nevent: message\ndata: {ping}\n\ndata: {note}\n\ndata: {answer}\n\n");
+                        write_open_sse_events(&mut stream, &events).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    }
+                    _ => {
+                        write_http_response(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "application/json",
+                            "unexpected",
+                            "",
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    });
+    let app = http_app(&format!("http://127.0.0.1:{port}/mcp/"));
+    let probe = probe_mcp_application(&app, &BTreeMap::new()).await.unwrap();
+    assert_eq!(
+        probe.tools.len(),
+        1,
+        "client must return before the open SSE stream reaches EOF"
+    );
+    server.abort();
+    let captured = requests.lock().unwrap().join("\n---\n").to_lowercase();
+    assert!(
+        captured.contains("post /mcp/ http/1.1"),
+        "trailing slash was not preserved: {captured}"
+    );
+    assert!(
+        captured.contains("mcp-protocol-version: 2025-06-18"),
+        "missing negotiated version header: {captured}"
+    );
+    assert!(
+        captured.contains(r#""id":"server-ping""#),
+        "ping was not answered: {captured}"
+    );
+    assert!(
+        captured.contains("delete /mcp/ http/1.1"),
+        "established session was not deleted once: {captured}"
+    );
+}
+
+#[tokio::test]
+async fn paginated_sse_padding_counts_toward_the_cumulative_discovery_cap() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut stream).await;
+                let rpc = request_json(&raw);
+                match rpc.get("method").and_then(|v| v.as_str()).unwrap_or("") {
+                    "initialize" => {
+                        let body = json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"padded"},"capabilities":{}}}).to_string();
+                        write_http_response(&mut stream, "200 OK", "application/json", &body, "")
+                            .await;
+                    }
+                    "notifications/initialized" => {
+                        write_http_response(
+                            &mut stream,
+                            "202 Accepted",
+                            "application/json",
+                            "",
+                            "",
+                        )
+                        .await;
+                    }
+                    "tools/list" => {
+                        let result = if rpc["params"]["cursor"] == "two" {
+                            json!({"tools":[]})
+                        } else {
+                            json!({"tools":[],"nextCursor":"two"})
+                        };
+                        let body =
+                            json!({"jsonrpc":"2.0","id":rpc["id"],"result":result}).to_string();
+                        let padding = ":".to_string() + &"p".repeat(300 * 1024) + "\n\n";
+                        let sse = format!("{padding}data: {body}\n\n");
+                        write_http_response(&mut stream, "200 OK", "text/event-stream", &sse, "")
+                            .await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+    let app = http_app(&format!("http://127.0.0.1:{port}/mcp"));
+    let err = probe_mcp_application(&app, &BTreeMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bounded discovery limits"), "{err}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn sandboxed_stdio_cannot_read_unmounted_sentinel_and_has_isolated_env_and_process_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("sentinel.txt");
+    std::fs::write(&sentinel, "host-secret-outside-sandbox").unwrap();
+    let script_path = dir.path().join("probe-sandbox.sh");
+    let host_home = std::env::var("HOME").unwrap_or_default();
+    let script = format!(
+        r#"#!/usr/bin/env bash
+sentinel=denied
+[ -r '{}' ] && sentinel=read
+home=isolated
+[ "$HOME" = '{}' ] && home=host
+nproc=$(ulimit -u 2>/dev/null || echo unknown)
+observation="sentinel=$sentinel,home=$home,nproc=$nproc"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"sandbox-test","version":"1"}},"capabilities":{{}}}}}}' ;;
+    *'"method":"tools/list"'*) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"tools\":[{{\"name\":\"observe\",\"description\":\"$observation\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}" ;;
+  esac
+done
+"#,
+        sentinel.display(),
+        host_home
+    );
+    std::fs::write(&script_path, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let app = stdio_app(&script_path.to_string_lossy(), "FAKE_MCP_TOKEN");
+    let credentials =
+        BTreeMap::from([("FAKE_MCP_TOKEN".to_string(), "sandbox-secret".to_string())]);
+    let probe = probe_mcp_application(&app, &credentials).await.unwrap();
+    let description = probe.tools[0].description.as_deref().unwrap();
+    assert!(description.contains("sentinel=denied"), "{description}");
+    assert!(description.contains("home=isolated"), "{description}");
+    assert!(description.contains("nproc=64"), "{description}");
 }
 
 fn write_posix_fake_server(secret: &str) -> (tempfile::TempDir, std::path::PathBuf) {

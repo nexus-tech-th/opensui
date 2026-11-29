@@ -6,6 +6,8 @@ pub mod auth_runner;
 pub mod handoff;
 pub mod instructions;
 pub mod mcp_app_client;
+mod mcp_process_group;
+mod mcp_stdio_sandbox;
 pub mod providers;
 pub mod registry;
 
