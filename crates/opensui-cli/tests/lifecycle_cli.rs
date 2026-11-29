@@ -1,0 +1,111 @@
+use std::path::Path;
+
+use tokio::process::Command;
+
+async fn run_cli(data_dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_opensui"))
+        .env("OPENSUI_DATA_DIR", data_dir)
+        .args(args)
+        .output()
+        .await
+        .expect("run opensui cli")
+}
+
+fn stdout_success(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "CLI failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    stdout
+}
+
+#[tokio::test]
+async fn version_and_service_print_unit_expose_installer_contract() {
+    let temp = tempfile::tempdir().unwrap();
+    let version = run_cli(temp.path(), &["--version"]).await;
+    let stdout = stdout_success(&version);
+    assert!(stdout.starts_with("opensui 0.1.0"));
+
+    let unit = run_cli(
+        temp.path(),
+        &[
+            "service",
+            "install",
+            "--print-unit",
+            "--relay-url",
+            "wss://relay.example.com/opensui",
+        ],
+    )
+    .await;
+    let stdout = stdout_success(&unit);
+    assert!(stdout.contains("ExecStart="));
+    assert!(stdout.contains("NoNewPrivileges=yes"));
+    assert!(stdout.contains("PrivateTmp=yes"));
+    assert!(stdout.contains("UMask=0077"));
+    assert!(stdout.contains("Restart=on-failure"));
+    assert!(stdout.contains("wss://relay.example.com/opensui"));
+}
+
+#[tokio::test]
+async fn service_install_rejects_remote_bind_without_explicit_opt_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run_cli(
+        temp.path(),
+        &[
+            "service",
+            "install",
+            "--print-unit",
+            "--bind",
+            "0.0.0.0:4310",
+        ],
+    )
+    .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--allow-remote"), "stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn init_prints_detected_profile_web_ui_mode_and_headless_next_steps() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run_cli(temp.path(), &["init", "--profile", "server"]).await;
+    let stdout = stdout_success(&output);
+    assert!(
+        stdout.contains("Environment profile:  HeadlessServer"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Web UI PWA:          ["), "{stdout}");
+    assert!(
+        stdout.contains("opensui service install --start"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("ssh -N -L 4310:127.0.0.1:4310 <user>@<host>"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("opensui pair start"), "{stdout}");
+}
+
+#[tokio::test]
+async fn init_desktop_profile_prints_local_browser_next_steps() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run_cli(temp.path(), &["init", "--profile", "desktop"]).await;
+    let stdout = stdout_success(&output);
+    assert!(stdout.contains("Environment profile:  Desktop"), "{stdout}");
+    assert!(stdout.contains("opensui serve"), "{stdout}");
+    assert!(stdout.contains("http://127.0.0.1:4310/"), "{stdout}");
+}
+
+#[tokio::test]
+async fn doctor_prints_version_binary_environment_web_ui_and_service_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run_cli(temp.path(), &["doctor"]).await;
+    let stdout = stdout_success(&output);
+    assert!(stdout.contains("Version:              0.1.0"), "{stdout}");
+    assert!(stdout.contains("Binary:               "), "{stdout}");
+    assert!(stdout.contains("Environment profile:  "), "{stdout}");
+    assert!(stdout.contains("Background service:   "), "{stdout}");
+    assert!(stdout.contains("Web UI PWA:          ["), "{stdout}");
+}
