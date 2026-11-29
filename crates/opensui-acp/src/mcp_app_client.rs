@@ -11,23 +11,26 @@ use opensui_protocol::{
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 
-use crate::acp_protocol::read_bounded_line;
 use crate::mcp_process_group::ProcessGroupSupervisor;
 use crate::mcp_stdio_sandbox::build_stdio_sandbox_plan;
 #[cfg(target_os = "linux")]
 use crate::mcp_stdio_sandbox::STDIO_RLIMIT_NOFILE;
-use crate::providers::{
-    pinned_endpoint_client, read_response_bytes_capped, validate_endpoint_destination,
-};
+use crate::providers::{pinned_endpoint_client, validate_endpoint_destination};
 
-const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-const COMPATIBLE_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18", "2025-11-25"];
+const MCP_PROTOCOL_VERSION_2025_03_26: &str = "2025-03-26";
+const MCP_PROTOCOL_VERSION_2025_06_18: &str = "2025-06-18";
+const MCP_PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION_2025_06_18;
+const COMPATIBLE_MCP_PROTOCOL_VERSIONS: &[&str] = &[
+    MCP_PROTOCOL_VERSION_2025_03_26,
+    MCP_PROTOCOL_VERSION_2025_06_18,
+];
 const MCP_APP_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_TRANSPORT_INGRESS_BYTES: usize = 512 * 1024;
 const MAX_STDIO_LINE_BYTES: usize = 256 * 1024;
+const MAX_JSONRPC_BATCH_MESSAGES: usize = 64;
 const MAX_TOOL_ARGUMENT_BYTES: usize = 256 * 1024;
 const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 const MAX_DISCOVERED_TOOLS: usize = 256;
@@ -329,12 +332,65 @@ impl Deadline {
         }
     }
 
-    fn remaining(&self) -> Result<Duration, McpAppError> {
+    fn remaining_duration(&self) -> Duration {
         self.end
             .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| timeout_error("the 15 second MCP operation deadline expired"))
+            .unwrap_or(Duration::ZERO)
     }
+
+    fn remaining(&self) -> Result<Duration, McpAppError> {
+        let remaining = self.remaining_duration();
+        if remaining.is_zero() {
+            Err(timeout_error(
+                "the 15 second MCP operation deadline expired",
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct IngressBudget {
+    consumed: usize,
+    max: usize,
+}
+
+impl IngressBudget {
+    fn new(max: usize) -> Self {
+        Self { consumed: 0, max }
+    }
+
+    fn remaining(&self) -> usize {
+        self.max.saturating_sub(self.consumed)
+    }
+
+    fn consume(&mut self, bytes: usize) -> Result<(), String> {
+        let next = self.consumed.saturating_add(bytes);
+        if next > self.max {
+            self.consumed = self.max;
+            return Err(format!(
+                "MCP transport input exceeds bounded discovery limits ({} bytes)",
+                self.max
+            ));
+        }
+        self.consumed = next;
+        Ok(())
+    }
+}
+
+fn consume_ingress(
+    budget: &mut IngressBudget,
+    bytes: usize,
+    redaction: &RedactionRegistry,
+) -> Result<(), McpAppError> {
+    budget
+        .consume(bytes)
+        .map_err(|message| protocol_error(redaction, message))
+}
+
+fn jsonrpc_batches_allowed(negotiated_protocol_version: Option<&str>) -> bool {
+    negotiated_protocol_version == Some(MCP_PROTOCOL_VERSION_2025_03_26)
 }
 
 struct HttpMcpContext {
@@ -345,6 +401,41 @@ struct HttpMcpContext {
     negotiated_protocol_version: Option<String>,
     redaction: RedactionRegistry,
     deadline: Deadline,
+    ingress: IngressBudget,
+}
+
+impl Drop for HttpMcpContext {
+    fn drop(&mut self) {
+        let Some(session_id) = self.session_id.take() else {
+            return;
+        };
+        if self.deadline.remaining_duration().is_zero() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let credential_headers = self.credential_headers.clone();
+        let version = self.negotiated_protocol_version.clone();
+        let deadline = self.deadline;
+        handle.spawn(async move {
+            let remaining = deadline.remaining_duration().min(Duration::from_secs(1));
+            if remaining.is_zero() {
+                return;
+            }
+            let mut request = client.delete(&url);
+            for (name, value) in credential_headers {
+                request = request.header(name, value);
+            }
+            request = request.header("mcp-session-id", session_id);
+            if let Some(version) = version {
+                request = request.header("MCP-Protocol-Version", version);
+            }
+            let _ = tokio::time::timeout(remaining, request.send()).await;
+        });
+    }
 }
 
 async fn new_http_context(
@@ -388,6 +479,7 @@ async fn new_http_context(
         negotiated_protocol_version: None,
         redaction,
         deadline,
+        ingress: IngressBudget::new(MAX_TRANSPORT_INGRESS_BYTES),
     })
 }
 
@@ -487,9 +579,131 @@ fn bounded_tool_call_result(result: Value) -> McpToolCallOutcome {
     }
 }
 
+enum JsonRpcMessageKind<'a> {
+    Request { id: &'a Value, method: &'a str },
+    Notification,
+    Response,
+}
+
+fn valid_jsonrpc_id(id: &Value) -> bool {
+    id.is_string() || id.as_u64().is_some() || id.as_i64().is_some()
+}
+
+fn classify_jsonrpc_message(message: &Value) -> Result<JsonRpcMessageKind<'_>, String> {
+    let object = message
+        .as_object()
+        .ok_or_else(|| "JSON-RPC message is not an object".to_string())?;
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err("JSON-RPC message does not use version 2.0".into());
+    }
+    if let Some(method_value) = object.get("method") {
+        let method = method_value
+            .as_str()
+            .ok_or_else(|| "JSON-RPC request method is not a string".to_string())?;
+        if method.is_empty() {
+            return Err("JSON-RPC request method is empty".into());
+        }
+        if let Some(id) = object.get("id") {
+            if !valid_jsonrpc_id(id) {
+                return Err("JSON-RPC request id is not a string or integer".into());
+            }
+            return Ok(JsonRpcMessageKind::Request { id, method });
+        }
+        return Ok(JsonRpcMessageKind::Notification);
+    }
+
+    let id = object
+        .get("id")
+        .ok_or_else(|| "JSON-RPC response did not contain an id".to_string())?;
+    if !valid_jsonrpc_id(id) {
+        return Err("JSON-RPC response id is not a string or integer".into());
+    }
+    let has_result = object.contains_key("result");
+    let has_error = object.contains_key("error");
+    if has_result == has_error {
+        return Err("JSON-RPC response must contain exactly one of result or error".into());
+    }
+    if has_error && !object.get("error").is_some_and(Value::is_object) {
+        return Err("JSON-RPC error response is malformed".into());
+    }
+    Ok(JsonRpcMessageKind::Response)
+}
+
+struct JsonRpcEnvelope {
+    messages: Vec<Value>,
+    batched: bool,
+}
+
+fn parse_jsonrpc_envelope(value: Value, allow_batch: bool) -> Result<JsonRpcEnvelope, String> {
+    let (messages, batched) = match value {
+        Value::Array(messages) => (messages, true),
+        message => (vec![message], false),
+    };
+    if batched {
+        if !allow_batch {
+            return Err(
+                "JSON-RPC batching is illegal for the negotiated MCP protocol version".into(),
+            );
+        }
+        if messages.is_empty() {
+            return Err("JSON-RPC batch must not be empty".into());
+        }
+        if messages.len() > MAX_JSONRPC_BATCH_MESSAGES {
+            return Err(format!(
+                "JSON-RPC batch exceeds the {MAX_JSONRPC_BATCH_MESSAGES} message bound"
+            ));
+        }
+    }
+    let mut has_call = false;
+    let mut has_response = false;
+    for message in &messages {
+        match classify_jsonrpc_message(message)? {
+            JsonRpcMessageKind::Request { .. } | JsonRpcMessageKind::Notification => {
+                has_call = true;
+            }
+            JsonRpcMessageKind::Response => {
+                has_response = true;
+            }
+        }
+    }
+    if batched && has_call && has_response {
+        return Err("JSON-RPC batch illegally mixes calls and responses".into());
+    }
+    Ok(JsonRpcEnvelope { messages, batched })
+}
+
+fn server_initiated_control_response(method: &str, id: &Value) -> Value {
+    if method == "ping" {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {},
+        })
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": "OpenSUI does not implement server-initiated MCP requests"
+            }
+        })
+    }
+}
+
+fn grouped_control_responses(responses: Vec<Value>, batched: bool) -> Option<Value> {
+    if responses.is_empty() {
+        return None;
+    }
+    if batched {
+        Some(Value::Array(responses))
+    } else {
+        responses.into_iter().next()
+    }
+}
+
 struct HttpRpcOutcome {
     result: Option<Value>,
-    response_bytes: usize,
 }
 
 fn apply_http_context_headers(
@@ -543,21 +757,40 @@ fn capture_http_session_id(
 }
 
 async fn read_response_bytes_with_deadline(
-    context: &HttpMcpContext,
-    response: reqwest::Response,
+    context: &mut HttpMcpContext,
+    mut response: reqwest::Response,
     timeout_message: &'static str,
 ) -> Result<Vec<u8>, McpAppError> {
-    let remaining = context.deadline.remaining()?;
-    match tokio::time::timeout(
-        remaining,
-        read_response_bytes_capped(response, MAX_HTTP_RESPONSE_BYTES),
-    )
-    .await
+    if response
+        .content_length()
+        .is_some_and(|length| length > context.ingress.remaining() as u64)
     {
-        Err(_) => Err(timeout_error(timeout_message)),
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(err)) => Err(transport_error(&context.redaction, err)),
+        return Err(protocol_error(
+            &context.redaction,
+            "MCP transport input exceeds bounded discovery limits",
+        ));
     }
+    let mut bytes = Vec::new();
+    loop {
+        let remaining = context.deadline.remaining()?;
+        let chunk = match tokio::time::timeout(remaining, response.chunk()).await {
+            Err(_) => return Err(timeout_error(timeout_message)),
+            Ok(Ok(chunk)) => chunk,
+            Ok(Err(err)) => {
+                return Err(transport_error(
+                    &context.redaction,
+                    format!("failed to read response body: {err}"),
+                ))
+            }
+        };
+        let Some(chunk) = chunk else { break };
+        consume_ingress(&mut context.ingress, chunk.len(), &context.redaction)?;
+        bytes
+            .try_reserve_exact(chunk.len())
+            .map_err(|_| protocol_error(&context.redaction, "MCP response allocation failed"))?;
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn http_rpc(
@@ -617,18 +850,19 @@ async fn http_rpc(
     }
 
     let Some(expected_id) = id else {
-        return Ok(HttpRpcOutcome {
-            result: None,
-            response_bytes: 0,
-        });
+        read_response_bytes_with_deadline(
+            context,
+            response,
+            "timed out while reading the MCP HTTP acknowledgement body",
+        )
+        .await?;
+        return Ok(HttpRpcOutcome { result: None });
     };
 
     if content_type.contains("text/event-stream") {
-        let (message, response_bytes) =
-            read_streaming_sse_jsonrpc_response(context, response, expected_id).await?;
+        let message = read_streaming_sse_jsonrpc_response(context, response, expected_id).await?;
         return Ok(HttpRpcOutcome {
             result: Some(message),
-            response_bytes,
         });
     }
 
@@ -638,13 +872,33 @@ async fn http_rpc(
         "timed out while reading the MCP HTTP response body",
     )
     .await?;
-    let response_bytes = bytes.len();
     let body = String::from_utf8_lossy(&bytes);
-    let message =
-        parse_jsonrpc_response_body(&body, &content_type, expected_id, &context.redaction)?;
-    extract_jsonrpc_result(&message, expected_id, &context.redaction).map(|result| HttpRpcOutcome {
+    let values = parse_jsonrpc_response_values(&body, &content_type, &context.redaction)?;
+    let mut matched = None;
+    for value in values {
+        let envelope = parse_jsonrpc_envelope(
+            value,
+            jsonrpc_batches_allowed(context.negotiated_protocol_version.as_deref()),
+        )
+        .map_err(|message| protocol_error(&context.redaction, message))?;
+        if let Some(result) = handle_http_jsonrpc_envelope(context, envelope, expected_id).await? {
+            if matched.is_some() {
+                return Err(protocol_error(
+                    &context.redaction,
+                    "MCP response contained duplicate matching JSON-RPC response ids",
+                ));
+            }
+            matched = Some(result);
+        }
+    }
+    let result = matched.ok_or_else(|| {
+        protocol_error(
+            &context.redaction,
+            "MCP response stream did not contain the matching JSON-RPC response id",
+        )
+    })?;
+    Ok(HttpRpcOutcome {
         result: Some(result),
-        response_bytes,
     })
 }
 
@@ -748,14 +1002,13 @@ async fn send_jsonrpc_control_response(
     let response = send_context_request(context, request).await?;
     capture_http_session_id(context, &response)?;
     let status = response.status();
+    let bytes = read_response_bytes_with_deadline(
+        context,
+        response,
+        "timed out while reading the MCP control response body",
+    )
+    .await?;
     if !status.is_success() {
-        let bytes = read_response_bytes_with_deadline(
-            context,
-            response,
-            "timed out while reading the MCP control response body",
-        )
-        .await
-        .unwrap_or_default();
         let body = String::from_utf8_lossy(&bytes);
         return Err(transport_error(
             &context.redaction,
@@ -769,46 +1022,51 @@ async fn send_jsonrpc_control_response(
     Ok(())
 }
 
-async fn handle_streamed_sse_message(
+async fn handle_http_jsonrpc_envelope(
     context: &mut HttpMcpContext,
-    message: &Value,
+    envelope: JsonRpcEnvelope,
     expected_id: u64,
 ) -> Result<Option<Value>, McpAppError> {
-    if let Some(method) = message.get("method").and_then(Value::as_str) {
-        if let Some(server_request_id) = message.get("id").cloned() {
-            let response = if method == "ping" {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": server_request_id,
-                    "result": {},
-                })
-            } else {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": server_request_id,
-                    "error": {
-                        "code": -32601,
-                        "message": "OpenSUI does not implement server-initiated MCP requests"
+    let mut control_responses = Vec::new();
+    let mut matched = None;
+    for message in &envelope.messages {
+        match classify_jsonrpc_message(message)
+            .map_err(|message| protocol_error(&context.redaction, message))?
+        {
+            JsonRpcMessageKind::Request { id, method } => {
+                control_responses.push(server_initiated_control_response(method, id));
+            }
+            JsonRpcMessageKind::Notification => {}
+            JsonRpcMessageKind::Response => {
+                if message.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                    if matched.is_some() {
+                        return Err(protocol_error(
+                            &context.redaction,
+                            "MCP response contained duplicate matching JSON-RPC response ids",
+                        ));
                     }
-                })
-            };
-            send_jsonrpc_control_response(context, &response).await?;
+                    matched = Some(extract_jsonrpc_result(
+                        message,
+                        expected_id,
+                        &context.redaction,
+                    )?);
+                }
+            }
         }
-        return Ok(None);
     }
-    if message.get("id").and_then(Value::as_u64) == Some(expected_id) {
-        return extract_jsonrpc_result(message, expected_id, &context.redaction).map(Some);
+    if let Some(payload) = grouped_control_responses(control_responses, envelope.batched) {
+        send_jsonrpc_control_response(context, &payload).await?;
     }
-    Ok(None)
+    Ok(matched)
 }
 
 async fn read_streaming_sse_jsonrpc_response(
     context: &mut HttpMcpContext,
     mut response: reqwest::Response,
     expected_id: u64,
-) -> Result<(Value, usize), McpAppError> {
+) -> Result<Value, McpAppError> {
     let mut parser = SseJsonParser::new();
-    let mut response_bytes = 0usize;
+    let mut matched = None;
     loop {
         let remaining = context.deadline.remaining()?;
         let chunk = match tokio::time::timeout(remaining, response.chunk()).await {
@@ -821,37 +1079,58 @@ async fn read_streaming_sse_jsonrpc_response(
             Ok(Err(err)) => return Err(transport_error(&context.redaction, err.to_string())),
         };
         let Some(chunk) = chunk else {
-            let messages = parser
+            let values = parser
                 .finish()
                 .map_err(|message| protocol_error(&context.redaction, message))?;
-            for message in messages {
+            for value in values {
+                let envelope = parse_jsonrpc_envelope(
+                    value,
+                    jsonrpc_batches_allowed(context.negotiated_protocol_version.as_deref()),
+                )
+                .map_err(|message| protocol_error(&context.redaction, message))?;
                 if let Some(result) =
-                    handle_streamed_sse_message(context, &message, expected_id).await?
+                    handle_http_jsonrpc_envelope(context, envelope, expected_id).await?
                 {
-                    return Ok((result, response_bytes));
+                    if matched.is_some() {
+                        return Err(protocol_error(
+                            &context.redaction,
+                            "MCP response contained duplicate matching JSON-RPC response ids",
+                        ));
+                    }
+                    matched = Some(result);
                 }
             }
-            return Err(protocol_error(
-                &context.redaction,
-                "MCP response stream did not contain the matching JSON-RPC response id",
-            ));
+            return matched.ok_or_else(|| {
+                protocol_error(
+                    &context.redaction,
+                    "MCP response stream did not contain the matching JSON-RPC response id",
+                )
+            });
         };
-        if chunk.len() > MAX_HTTP_RESPONSE_BYTES.saturating_sub(response_bytes) {
-            return Err(protocol_error(
-                &context.redaction,
-                "MCP response stream exceeded the bounded byte limit",
-            ));
-        }
-        response_bytes += chunk.len();
-        let messages = parser
+        consume_ingress(&mut context.ingress, chunk.len(), &context.redaction)?;
+        let values = parser
             .feed(&chunk)
             .map_err(|message| protocol_error(&context.redaction, message))?;
-        for message in messages {
+        for value in values {
+            let envelope = parse_jsonrpc_envelope(
+                value,
+                jsonrpc_batches_allowed(context.negotiated_protocol_version.as_deref()),
+            )
+            .map_err(|message| protocol_error(&context.redaction, message))?;
             if let Some(result) =
-                handle_streamed_sse_message(context, &message, expected_id).await?
+                handle_http_jsonrpc_envelope(context, envelope, expected_id).await?
             {
-                return Ok((result, response_bytes));
+                if matched.is_some() {
+                    return Err(protocol_error(
+                        &context.redaction,
+                        "MCP response contained duplicate matching JSON-RPC response ids",
+                    ));
+                }
+                matched = Some(result);
             }
+        }
+        if let Some(result) = matched.take() {
+            return Ok(result);
         }
     }
 }
@@ -871,15 +1150,27 @@ async fn cleanup_http_session(context: &mut HttpMcpContext) {
     // Session deletion is intentionally single-shot and short. A refusal or network
     // ambiguity is never retried because the server-side state after such a failure
     // is unknowable; servers still retain their own session expiry as the backstop.
-    let _ = tokio::time::timeout(Duration::from_secs(1), request.send()).await;
+    let remaining = context
+        .deadline
+        .remaining_duration()
+        .min(Duration::from_secs(1));
+    if !remaining.is_zero() {
+        if let Ok(Ok(response)) = tokio::time::timeout(remaining, request.send()).await {
+            let _ = read_response_bytes_with_deadline(
+                context,
+                response,
+                "timed out while reading the MCP session cleanup response body",
+            )
+            .await;
+        }
+    }
 }
 
-fn parse_jsonrpc_response_body(
+fn parse_jsonrpc_response_values(
     body: &str,
     content_type: &str,
-    expected_id: u64,
     redaction: &RedactionRegistry,
-) -> Result<Value, McpAppError> {
+) -> Result<Vec<Value>, McpAppError> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err(protocol_error(
@@ -887,25 +1178,18 @@ fn parse_jsonrpc_response_body(
             "MCP response body was empty for a request that requires a result",
         ));
     }
-    let messages = if content_type.contains("text/event-stream") || trimmed.starts_with("data:") {
-        parse_sse_json_messages(trimmed).map_err(|message| protocol_error(redaction, message))?
-    } else {
-        vec![serde_json::from_str::<Value>(trimmed).map_err(|err| {
+    if content_type.contains("text/event-stream") || trimmed.starts_with("data:") {
+        return parse_sse_json_messages(trimmed)
+            .map_err(|message| protocol_error(redaction, message));
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .map(|value| vec![value])
+        .map_err(|err| {
             protocol_error(
                 redaction,
                 format!("MCP response body is not valid JSON-RPC: {err}"),
             )
-        })?]
-    };
-    for message in messages {
-        if message.get("id").and_then(Value::as_u64) == Some(expected_id) {
-            return Ok(message);
-        }
-    }
-    Err(protocol_error(
-        redaction,
-        "MCP response stream did not contain the matching JSON-RPC response id",
-    ))
+        })
 }
 
 fn parse_sse_json_messages(body: &str) -> Result<Vec<Value>, String> {
@@ -989,7 +1273,6 @@ async fn discover_tools(
     let mut seen_cursors = BTreeSet::new();
     let mut params = json!({});
     let mut id = 2;
-    let mut raw_response_bytes = 0usize;
     let mut pages = 0usize;
     let truncated = loop {
         if pages >= MAX_TOOLS_LIST_PAGES {
@@ -999,29 +1282,19 @@ async fn discover_tools(
             ));
         }
         pages += 1;
-        let (page, page_bytes) = match &mut transport {
+        let page = match &mut transport {
             ToolListTransport::Http(context) => {
                 let outcome = http_rpc(context, Some(id), "tools/list", params).await?;
-                (
-                    outcome.result.ok_or_else(|| {
-                        protocol_error(redaction, "tools/list did not return a response")
-                    })?,
-                    outcome.response_bytes,
-                )
+                outcome.result.ok_or_else(|| {
+                    protocol_error(redaction, "tools/list did not return a response")
+                })?
             }
             ToolListTransport::Stdio(session, deadline) => {
-                let outcome =
-                    stdio_rpc(session, id, "tools/list", params, deadline, redaction).await?;
-                (outcome.result, outcome.response_bytes)
+                stdio_rpc(session, id, "tools/list", params, deadline, redaction)
+                    .await?
+                    .result
             }
         };
-        raw_response_bytes = raw_response_bytes.saturating_add(page_bytes);
-        if raw_response_bytes > MAX_HTTP_RESPONSE_BYTES {
-            return Err(protocol_error(
-                redaction,
-                "MCP tool directory exceeds bounded discovery limits",
-            ));
-        }
         let remaining = MAX_DISCOVERED_TOOLS - tools.len();
         let (items, total) = parse_tool_summaries(&page, redaction, remaining)?;
         tools.extend(items);
@@ -1277,6 +1550,8 @@ struct StdioMcpSession {
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_task: tokio::task::JoinHandle<()>,
+    negotiated_protocol_version: Option<String>,
+    ingress: IngressBudget,
 }
 
 #[cfg(target_os = "linux")]
@@ -1301,6 +1576,7 @@ impl StdioMcpSession {
         app: &InstalledApplication,
         injection: &CredentialInjection,
         redaction: &RedactionRegistry,
+        deadline: &Deadline,
     ) -> Result<Self, McpAppError> {
         let command = app
             .command
@@ -1310,8 +1586,19 @@ impl StdioMcpSession {
         for key in injection.env.keys() {
             validate_env_key(key).map_err(invalid_config)?;
         }
-        let plan = build_stdio_sandbox_plan(command, &app.args, app.allow_stdio_network)
-            .map_err(|message| transport_error(redaction, message))?;
+        let command = command.to_owned();
+        let args = app.args.clone();
+        let allow_network = app.allow_stdio_network;
+        let plan = tokio::time::timeout(
+            deadline.remaining()?,
+            tokio::task::spawn_blocking(move || {
+                build_stdio_sandbox_plan(&command, &args, allow_network)
+            }),
+        )
+        .await
+        .map_err(|_| timeout_error("timed out while planning the stdio MCP sandbox"))?
+        .map_err(|_| transport_error(redaction, "failed to plan the stdio MCP sandbox"))?
+        .map_err(|message| transport_error(redaction, message))?;
         let mut process = Command::new(&plan.program);
         #[cfg(target_os = "linux")]
         let credential_fd =
@@ -1333,6 +1620,7 @@ impl StdioMcpSession {
         unsafe {
             process.pre_exec(apply_stdio_process_limits);
         }
+        deadline.remaining()?;
         let spawned = process.spawn();
         #[cfg(target_os = "linux")]
         drop(credential_fd);
@@ -1365,6 +1653,8 @@ impl StdioMcpSession {
             stdout: BufReader::new(stdout),
             stderr_tail,
             stderr_task,
+            negotiated_protocol_version: None,
+            ingress: IngressBudget::new(MAX_TRANSPORT_INGRESS_BYTES),
         })
     }
 
@@ -1373,13 +1663,34 @@ impl StdioMcpSession {
         bounded_redacted_text(redaction, tail.as_str())
     }
 
-    async fn shutdown(&mut self) {
+    async fn shutdown(&mut self, deadline: &Deadline) {
         if let Some(stdin) = self.stdin.take() {
             drop(stdin);
         }
-        self.process_group
-            .terminate(Duration::from_millis(100), Duration::from_secs(2))
-            .await;
+        let remaining = deadline.remaining_duration();
+        if remaining.is_zero() {
+            self.process_group
+                .terminate(Duration::ZERO, Duration::ZERO)
+                .await;
+        } else {
+            let grace = remaining.min(Duration::from_millis(100));
+            let reap = remaining.saturating_sub(grace).min(Duration::from_secs(2));
+            let termination = self.process_group.terminate(grace, reap);
+            if tokio::time::timeout(remaining, termination).await.is_err() {
+                self.process_group
+                    .terminate(Duration::ZERO, Duration::ZERO)
+                    .await;
+            }
+        }
+        self.stderr_task.abort();
+    }
+}
+
+impl Drop for StdioMcpSession {
+    fn drop(&mut self) {
+        if let Some(stdin) = self.stdin.take() {
+            drop(stdin);
+        }
         self.stderr_task.abort();
     }
 }
@@ -1430,9 +1741,93 @@ async fn write_stdio_message(
         .map_err(|err| transport_error(redaction, format!("failed to write MCP message: {err}")))
 }
 
+async fn read_stdio_line_bounded(
+    session: &mut StdioMcpSession,
+    deadline: &Deadline,
+    redaction: &RedactionRegistry,
+    method: &str,
+) -> Result<Option<Vec<u8>>, McpAppError> {
+    let mut bytes = Vec::new();
+    loop {
+        let remaining = deadline.remaining()?;
+        let available = match tokio::time::timeout(remaining, session.stdout.fill_buf()).await {
+            Err(_) => {
+                return Err(timeout_error(format!(
+                    "timed out waiting for stdio MCP response to {method}"
+                )))
+            }
+            Ok(Ok(available)) => available,
+            Ok(Err(err)) => {
+                return Err(transport_error(
+                    redaction,
+                    format!("stdio framing read failed: {err}"),
+                ))
+            }
+        };
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(bytes));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let chunk_len = newline.map(|index| index + 1).unwrap_or(available.len());
+        if bytes.len().saturating_add(chunk_len) > MAX_STDIO_LINE_BYTES {
+            return Err(transport_error(
+                redaction,
+                format!("stdio framing line exceeded {MAX_STDIO_LINE_BYTES} bytes"),
+            ));
+        }
+        consume_ingress(&mut session.ingress, chunk_len, redaction)?;
+        bytes
+            .try_reserve_exact(chunk_len)
+            .map_err(|_| transport_error(redaction, "stdio framing allocation failed"))?;
+        bytes.extend_from_slice(&available[..chunk_len]);
+        session.stdout.consume(chunk_len);
+        if newline.is_some() {
+            return Ok(Some(bytes));
+        }
+    }
+}
+
+async fn handle_stdio_jsonrpc_envelope(
+    session: &mut StdioMcpSession,
+    envelope: JsonRpcEnvelope,
+    expected_id: u64,
+    deadline: &Deadline,
+    redaction: &RedactionRegistry,
+) -> Result<Option<Value>, McpAppError> {
+    let mut control_responses = Vec::new();
+    let mut matched = None;
+    for message in &envelope.messages {
+        match classify_jsonrpc_message(message)
+            .map_err(|message| protocol_error(redaction, message))?
+        {
+            JsonRpcMessageKind::Request { id, method } => {
+                control_responses.push(server_initiated_control_response(method, id));
+            }
+            JsonRpcMessageKind::Notification => {}
+            JsonRpcMessageKind::Response => {
+                if message.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                    if matched.is_some() {
+                        return Err(protocol_error(
+                            redaction,
+                            "MCP response contained duplicate matching JSON-RPC response ids",
+                        ));
+                    }
+                    matched = Some(extract_jsonrpc_result(message, expected_id, redaction)?);
+                }
+            }
+        }
+    }
+    if let Some(payload) = grouped_control_responses(control_responses, envelope.batched) {
+        write_stdio_message(session, &payload, deadline, redaction).await?;
+    }
+    Ok(matched)
+}
+
 struct StdioRpcOutcome {
     result: Value,
-    response_bytes: usize,
 }
 
 async fn stdio_rpc(
@@ -1450,75 +1845,40 @@ async fn stdio_rpc(
         "params": params,
     });
     write_stdio_message(session, &payload, deadline, redaction).await?;
-    let mut response_bytes = 0usize;
-    let mut line = String::new();
     loop {
-        let remaining = deadline.remaining()?;
-        let read = tokio::time::timeout(
-            remaining,
-            read_bounded_line(&mut session.stdout, &mut line, MAX_STDIO_LINE_BYTES),
-        )
-        .await;
-        match read {
-            Err(_) => {
-                return Err(timeout_error(format!(
-                    "timed out waiting for stdio MCP response to {method}"
-                )))
-            }
-            Ok(Err(err)) => return Err(transport_error(redaction, err)),
-            Ok(Ok(None)) => {
-                let stderr = session.stderr_tail(redaction);
-                return Err(transport_error(
-                    redaction,
-                    if stderr.trim().is_empty() {
-                        "stdio MCP server closed stdout before responding".to_string()
-                    } else {
-                        format!(
-                            "stdio MCP server closed stdout before responding; stderr tail: {}",
-                            stderr.trim()
-                        )
-                    },
-                ));
-            }
-            Ok(Ok(Some(()))) => {}
-        }
-        response_bytes = response_bytes.saturating_add(line.len());
-        if line.trim().is_empty() {
+        let Some(bytes) = read_stdio_line_bounded(session, deadline, redaction, method).await?
+        else {
+            let stderr = session.stderr_tail(redaction);
+            return Err(transport_error(
+                redaction,
+                if stderr.trim().is_empty() {
+                    "stdio MCP server closed stdout before responding".to_string()
+                } else {
+                    format!(
+                        "stdio MCP server closed stdout before responding; stderr tail: {}",
+                        stderr.trim()
+                    )
+                },
+            ));
+        };
+        if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        let message = serde_json::from_str::<Value>(&line).map_err(|err| {
+        let value = serde_json::from_slice::<Value>(&bytes).map_err(|err| {
             protocol_error(
                 redaction,
                 format!("stdio MCP server emitted invalid JSON-RPC: {err}"),
             )
         })?;
-        if let Some(method) = message.get("method").and_then(Value::as_str) {
-            if let Some(server_request_id) = message.get("id").cloned() {
-                let response = if method == "ping" {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": server_request_id,
-                        "result": {},
-                    })
-                } else {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": server_request_id,
-                        "error": {
-                            "code": -32601,
-                            "message": "OpenSUI application probes do not implement server-initiated requests"
-                        }
-                    })
-                };
-                write_stdio_message(session, &response, deadline, redaction).await?;
-            }
-            continue;
-        }
-        if message.get("id").and_then(Value::as_u64) == Some(id) {
-            return extract_jsonrpc_result(&message, id, redaction).map(|result| StdioRpcOutcome {
-                result,
-                response_bytes,
-            });
+        let envelope = parse_jsonrpc_envelope(
+            value,
+            jsonrpc_batches_allowed(session.negotiated_protocol_version.as_deref()),
+        )
+        .map_err(|message| protocol_error(redaction, message))?;
+        if let Some(result) =
+            handle_stdio_jsonrpc_envelope(session, envelope, id, deadline, redaction).await?
+        {
+            return Ok(StdioRpcOutcome { result });
         }
     }
 }
@@ -1543,8 +1903,8 @@ async fn probe_stdio_application(
     redaction: RedactionRegistry,
     timeout: Duration,
 ) -> Result<McpProbeOutcome, McpAppError> {
-    let mut session = StdioMcpSession::spawn(app, &injection, &redaction).await?;
     let deadline = Deadline::new(timeout);
+    let mut session = StdioMcpSession::spawn(app, &injection, &redaction, &deadline).await?;
     let result = async {
         let initialize = stdio_rpc(
             &mut session,
@@ -1556,7 +1916,8 @@ async fn probe_stdio_application(
         )
         .await?
         .result;
-        validate_negotiated_protocol_version(&initialize, &redaction)?;
+        let negotiated = validate_negotiated_protocol_version(&initialize, &redaction)?;
+        session.negotiated_protocol_version = Some(negotiated);
         stdio_notify(
             &mut session,
             "notifications/initialized",
@@ -1572,7 +1933,7 @@ async fn probe_stdio_application(
         .await
     }
     .await;
-    session.shutdown().await;
+    session.shutdown(&deadline).await;
     result
 }
 
@@ -1584,8 +1945,8 @@ async fn call_stdio_application_tool(
     arguments: Value,
     timeout: Duration,
 ) -> Result<McpToolCallOutcome, McpAppError> {
-    let mut session = StdioMcpSession::spawn(app, &injection, &redaction).await?;
     let deadline = Deadline::new(timeout);
+    let mut session = StdioMcpSession::spawn(app, &injection, &redaction, &deadline).await?;
     let result = async {
         let initialize = stdio_rpc(
             &mut session,
@@ -1597,7 +1958,8 @@ async fn call_stdio_application_tool(
         )
         .await?
         .result;
-        validate_negotiated_protocol_version(&initialize, &redaction)?;
+        let negotiated = validate_negotiated_protocol_version(&initialize, &redaction)?;
+        session.negotiated_protocol_version = Some(negotiated);
         stdio_notify(
             &mut session,
             "notifications/initialized",
@@ -1622,7 +1984,7 @@ async fn call_stdio_application_tool(
         Ok::<_, McpAppError>(bounded_tool_call_result(result))
     }
     .await;
-    session.shutdown().await;
+    session.shutdown(&deadline).await;
     result
 }
 
@@ -1713,6 +2075,91 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0]["id"], json!(7));
+    }
+
+    #[test]
+    fn jsonrpc_batches_are_version_gated_bounded_and_must_not_mix_calls_with_responses() {
+        let calls = json!([
+            {"jsonrpc":"2.0","id":"ping","method":"ping"},
+            {"jsonrpc":"2.0","method":"notifications/progress","params":{}}
+        ]);
+        assert!(parse_jsonrpc_envelope(calls.clone(), true).unwrap().batched);
+        assert!(parse_jsonrpc_envelope(calls, false).is_err());
+        assert!(parse_jsonrpc_envelope(json!([]), true).is_err());
+        assert!(parse_jsonrpc_envelope(
+            json!([
+                {"jsonrpc":"2.0","id":"ping","method":"ping"},
+                {"jsonrpc":"2.0","id":2,"result":{}}
+            ]),
+            true,
+        )
+        .is_err());
+        let oversized = Value::Array(
+            (0..=MAX_JSONRPC_BATCH_MESSAGES)
+                .map(|index| json!({"jsonrpc":"2.0","method":"notifications/test","params":index}))
+                .collect(),
+        );
+        assert!(parse_jsonrpc_envelope(oversized, true).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn deadline_test_stdio_app(command: &str) -> InstalledApplication {
+        let now = chrono::Utc::now();
+        InstalledApplication {
+            id: "deadline-test".into(),
+            slug: Some("deadline-test".into()),
+            name: "Deadline test".into(),
+            tagline: "test".into(),
+            category: "coding".into(),
+            transport: ApplicationTransport::Stdio,
+            allow_stdio_network: false,
+            url: None,
+            command: Some(command.into()),
+            args: vec![],
+            auth_kind: opensui_protocol::ApplicationAuthKind::None,
+            credential_keys: vec![],
+            header_prefixes: BTreeMap::new(),
+            has_credentials: false,
+            enabled: true,
+            status: opensui_protocol::ApplicationStatus::NotTested,
+            agent_access_mode: opensui_protocol::ApplicationAgentAccessMode::AllAgents,
+            allowed_agent_ids: vec![],
+            discovered_tools: vec![],
+            last_probed_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stdio_public_deadline_includes_response_wait_and_process_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("silent-mcp.sh");
+        std::fs::write(&script, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let app = deadline_test_stdio_app(&script.to_string_lossy());
+        let injection = CredentialInjection {
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+        };
+        let start = Instant::now();
+        let err = probe_stdio_application(
+            &app,
+            injection,
+            RedactionRegistry::new(),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, McpAppError::Timeout(_)), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_millis(900),
+            "deadline cleanup blocked beyond the public operation budget: {:?}",
+            start.elapsed()
+        );
     }
 
     #[cfg(target_os = "linux")]
