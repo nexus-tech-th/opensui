@@ -448,14 +448,15 @@ fn read_or_create_master_key(master_key_path: &std::path::Path) -> std::io::Resu
     match std::fs::read_to_string(master_key_path) {
         Ok(existing) => validate_master_key_hex(ZeroizedString::new(existing)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut key = ZeroizedKey::new([0u8; 32]);
             rand::thread_rng().fill_bytes(key.as_mut_bytes());
-            let encoded = ZeroizedString::new(
-                key.as_bytes()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>(),
-            );
+            let mut hex = String::with_capacity(64);
+            for byte in key.as_bytes() {
+                hex.push(HEX[(byte >> 4) as usize] as char);
+                hex.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+            let encoded = ZeroizedString::new(hex);
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]

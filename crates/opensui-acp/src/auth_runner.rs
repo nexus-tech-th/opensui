@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -12,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 const SESSION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -74,6 +73,7 @@ pub struct ProviderAuthManager {
 
 struct ProviderAuthManagerInner {
     sessions: StdMutex<HashMap<String, AuthSessionEntry>>,
+    admission_lock: AsyncMutex<()>,
     command_overrides: StdRwLock<HashMap<String, String>>,
     ttl: Duration,
     max_active_sessions: usize,
@@ -81,13 +81,23 @@ struct ProviderAuthManagerInner {
 
 struct AuthSessionEntry {
     state: Arc<AsyncMutex<AuthSessionState>>,
-    pid: Arc<AtomicU32>,
+    cancel_tx: Arc<StdMutex<Option<oneshot::Sender<ProviderAuthSessionStatus>>>>,
+    done_rx: watch::Receiver<bool>,
+}
+
+impl AuthSessionEntry {
+    fn trigger_cancel(&self, status: ProviderAuthSessionStatus) {
+        if let Ok(mut slot) = self.cancel_tx.lock() {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(status);
+            }
+        }
+    }
 }
 
 struct AuthSessionState {
     public: ProviderAuthSessionPublic,
     stdin: Option<Arc<AsyncMutex<tokio::process::ChildStdin>>>,
-    cancel_tx: Option<oneshot::Sender<ProviderAuthSessionStatus>>,
     redaction: RedactionRegistry,
     stdin_secrets: Vec<String>,
     created_at: DateTime<Utc>,
@@ -97,9 +107,11 @@ struct AuthSessionState {
 
 impl Drop for ProviderAuthManagerInner {
     fn drop(&mut self) {
+        // Delegate process-group termination exclusively to each session's child-owning
+        // monitor task via cancel_tx so a numeric PID can never be signaled after reap.
         if let Ok(sessions) = self.sessions.lock() {
             for entry in sessions.values() {
-                kill_process_group(entry.pid.load(AtomicOrdering::SeqCst));
+                entry.trigger_cancel(ProviderAuthSessionStatus::Cancelled);
             }
         }
     }
@@ -116,6 +128,7 @@ impl ProviderAuthManager {
         Self {
             inner: Arc::new(ProviderAuthManagerInner {
                 sessions: StdMutex::new(HashMap::new()),
+                admission_lock: AsyncMutex::new(()),
                 command_overrides: StdRwLock::new(HashMap::new()),
                 ttl: SESSION_TTL,
                 max_active_sessions: MAX_ACTIVE_SESSIONS,
@@ -230,8 +243,9 @@ impl ProviderAuthManager {
                 "instance_id must not be empty".into(),
             ));
         }
-        self.sweep_expired_sessions().await;
         let spec = self.login_command_spec(provider_id, method)?;
+        let _admission = self.inner.admission_lock.lock().await;
+        self.sweep_expired_sessions().await;
         let active = self.active_session_count().await;
         if active >= self.inner.max_active_sessions {
             return Err(ProviderAuthError::TooManySessions);
@@ -261,7 +275,7 @@ impl ProviderAuthManager {
         let stdin = child.stdin.take().ok_or_else(|| {
             ProviderAuthError::StartFailed("provider login stdin was not piped".into())
         })?;
-        let pid = Arc::new(AtomicU32::new(child.id().unwrap_or(0)));
+        let child_pgid = child.id().unwrap_or(0);
 
         let now = Utc::now();
         let expires_at = now
@@ -269,6 +283,8 @@ impl ProviderAuthManager {
                 .unwrap_or_else(|_| chrono::Duration::minutes(10));
         let session_id = format("pas");
         let (cancel_tx, cancel_rx) = oneshot::channel();
+        let cancel_tx = Arc::new(StdMutex::new(Some(cancel_tx)));
+        let (done_tx, done_rx) = watch::channel(false);
         let public = ProviderAuthSessionPublic {
             session_id: session_id.clone(),
             instance_id: instance_id.to_string(),
@@ -288,7 +304,6 @@ impl ProviderAuthManager {
         let state = Arc::new(AsyncMutex::new(AuthSessionState {
             public: public.clone(),
             stdin: Some(Arc::new(AsyncMutex::new(stdin))),
-            cancel_tx: Some(cancel_tx),
             redaction: RedactionRegistry::new(),
             stdin_secrets: Vec::new(),
             created_at: now,
@@ -303,7 +318,8 @@ impl ProviderAuthManager {
                 session_id.clone(),
                 AuthSessionEntry {
                     state: Arc::clone(&state),
-                    pid: Arc::clone(&pid),
+                    cancel_tx: Arc::clone(&cancel_tx),
+                    done_rx,
                 },
             );
         self.sweep_expired_sessions().await;
@@ -312,8 +328,9 @@ impl ProviderAuthManager {
         let stderr_task = tokio::spawn(read_output_lines(stderr, Arc::clone(&state)));
         tokio::spawn(monitor_login_child(
             child,
-            pid,
+            child_pgid,
             cancel_rx,
+            done_tx,
             expires_at,
             self.inner.ttl,
             state,
@@ -382,7 +399,7 @@ impl ProviderAuthManager {
 
     pub async fn cancel_session(&self, session_id: &str) -> Result<bool, ProviderAuthError> {
         self.sweep_expired_sessions().await;
-        let entry = self
+        let mut entry = self
             .session_entry(session_id)
             .ok_or_else(|| ProviderAuthError::NotFound(session_id.into()))?;
         let mut state = entry.state.lock().await;
@@ -391,12 +408,16 @@ impl ProviderAuthManager {
         }
         if state.requested_terminal_status.is_none() {
             state.requested_terminal_status = Some(ProviderAuthSessionStatus::Cancelled);
-            if let Some(tx) = state.cancel_tx.take() {
-                let _ = tx.send(ProviderAuthSessionStatus::Cancelled);
-            }
         }
         drop(state);
-        kill_process_group(entry.pid.load(AtomicOrdering::SeqCst));
+        // Signal the child-owning monitor task exclusively so the process group is killed
+        // strictly before child.wait() reaps the PID, preventing reused-PID SIGKILL races.
+        entry.trigger_cancel(ProviderAuthSessionStatus::Cancelled);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            entry.done_rx.wait_for(|done| *done),
+        )
+        .await;
         Ok(true)
     }
 
@@ -413,12 +434,18 @@ impl ProviderAuthManager {
             .lock()
             .expect("provider auth sessions lock")
             .iter()
-            .map(|(id, entry)| (id.clone(), entry.state.clone()))
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    Arc::clone(&entry.state),
+                    Arc::clone(&entry.cancel_tx),
+                )
+            })
             .collect::<Vec<_>>();
         let total_sessions = entries.len();
         let mut remove = Vec::new();
         let mut terminal = Vec::new();
-        for (id, state) in entries {
+        for (id, state, cancel_tx) in entries {
             let mut guard = state.lock().await;
             if guard.public.status.is_terminal() {
                 let terminal_at = guard.terminal_at.unwrap_or_else(|| {
@@ -432,8 +459,10 @@ impl ProviderAuthManager {
                 }
             } else if guard.public.expires_at <= now && guard.requested_terminal_status.is_none() {
                 guard.requested_terminal_status = Some(ProviderAuthSessionStatus::Expired);
-                if let Some(tx) = guard.cancel_tx.take() {
-                    let _ = tx.send(ProviderAuthSessionStatus::Expired);
+                if let Ok(mut slot) = cancel_tx.lock() {
+                    if let Some(tx) = slot.take() {
+                        let _ = tx.send(ProviderAuthSessionStatus::Expired);
+                    }
                 }
             }
         }
@@ -523,7 +552,8 @@ impl ProviderAuthManager {
             .get(session_id)
             .map(|entry| AuthSessionEntryRef {
                 state: Arc::clone(&entry.state),
-                pid: Arc::clone(&entry.pid),
+                cancel_tx: Arc::clone(&entry.cancel_tx),
+                done_rx: entry.done_rx.clone(),
             })
     }
 
@@ -837,7 +867,18 @@ impl ProviderAuthManager {
 
 struct AuthSessionEntryRef {
     state: Arc<AsyncMutex<AuthSessionState>>,
-    pid: Arc<AtomicU32>,
+    cancel_tx: Arc<StdMutex<Option<oneshot::Sender<ProviderAuthSessionStatus>>>>,
+    done_rx: watch::Receiver<bool>,
+}
+
+impl AuthSessionEntryRef {
+    fn trigger_cancel(&self, status: ProviderAuthSessionStatus) {
+        if let Ok(mut slot) = self.cancel_tx.lock() {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(status);
+            }
+        }
+    }
 }
 
 struct LoginCommandSpec {
@@ -1079,8 +1120,9 @@ async fn append_output_line(state: &Arc<AsyncMutex<AuthSessionState>>, line: &st
 #[allow(clippy::too_many_arguments)]
 async fn monitor_login_child(
     mut child: Child,
-    pid: Arc<AtomicU32>,
+    child_pgid: u32,
     cancel_rx: oneshot::Receiver<ProviderAuthSessionStatus>,
+    done_tx: watch::Sender<bool>,
     expires_at: DateTime<Utc>,
     ttl: Duration,
     state: Arc<AsyncMutex<AuthSessionState>>,
@@ -1100,16 +1142,15 @@ async fn monitor_login_child(
     };
     let (final_status, exit_result) = match ended {
         Ended::Natural(result) => {
-            // Once wait() returns the OS PID is reaped and may be reused. Zero the
-            // killable process-group token before any output draining or final locking.
-            pid.store(0, AtomicOrdering::SeqCst);
+            // Natural exit: wait() already reaped the OS PID; never signal child_pgid.
             (None, Some(result))
         }
         Ended::Forced(status) => {
-            kill_process_group(pid.load(AtomicOrdering::SeqCst));
+            // Forced termination: child.wait() has NOT returned yet, so the child's PID
+            // cannot be reused by the OS until wait() completes below.
+            kill_process_group(child_pgid);
             let _ = child.start_kill();
             let result = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            pid.store(0, AtomicOrdering::SeqCst);
             (Some(status), result.ok())
         }
     };
@@ -1148,6 +1189,8 @@ async fn monitor_login_child(
     if guard.public.status.is_terminal() {
         clear_terminal_session_material(&mut guard);
     }
+    drop(guard);
+    let _ = done_tx.send(true);
 }
 
 fn kill_process_group(pid: u32) {
@@ -1366,7 +1409,6 @@ mod tests {
                 error: None,
             },
             stdin: None,
-            cancel_tx: None,
             redaction: RedactionRegistry::new(),
             stdin_secrets: Vec::new(),
             created_at: now,
@@ -1447,11 +1489,52 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let entry = manager.session_entry(&session.session_id).unwrap();
-        assert_eq!(entry.pid.load(AtomicOrdering::SeqCst), 0);
+        assert!(*entry.done_rx.borrow());
         let guard = entry.state.lock().await;
         assert!(guard.stdin_secrets.is_empty());
         assert!(guard.terminal_at.is_some());
         assert_eq!(guard.redaction.redact_text(secret), secret);
+    }
+
+    #[tokio::test]
+    async fn concurrent_login_starts_never_exceed_active_session_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("claude");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manager = ProviderAuthManager::new()
+            .with_command_override("claude-code", script.to_string_lossy().to_string());
+        let mut tasks = Vec::new();
+        for idx in 0..(MAX_ACTIVE_SESSIONS * 2) {
+            let mgr = manager.clone();
+            tasks.push(tokio::spawn(async move {
+                mgr.start_login_session(
+                    &format!("pinst_{idx}"),
+                    "claude-code",
+                    ProviderAuthMethod::OAuthBrowser,
+                    None,
+                )
+                .await
+            }));
+        }
+        let mut started = Vec::new();
+        let mut rejected = 0usize;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(session) => started.push(session.session_id),
+                Err(ProviderAuthError::TooManySessions) => rejected += 1,
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert_eq!(started.len(), MAX_ACTIVE_SESSIONS);
+        assert_eq!(rejected, MAX_ACTIVE_SESSIONS);
+        for session_id in started {
+            let _ = manager.cancel_session(&session_id).await;
+        }
     }
 
     #[tokio::test]
@@ -1466,11 +1549,13 @@ mod tests {
                 guard.created_at = now - chrono::Duration::milliseconds(index as i64);
                 guard.terminal_at = Some(now - chrono::Duration::milliseconds(index as i64));
             }
+            let (_done_tx, done_rx) = watch::channel(true);
             manager.inner.sessions.lock().unwrap().insert(
                 format!("pas_bound_{index}"),
                 AuthSessionEntry {
                     state,
-                    pid: Arc::new(AtomicU32::new(0)),
+                    cancel_tx: Arc::new(StdMutex::new(None)),
+                    done_rx,
                 },
             );
         }

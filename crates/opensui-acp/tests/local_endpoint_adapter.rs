@@ -202,3 +202,73 @@ async fn local_adapter_discards_oversized_sse_line_and_parses_following_line() {
         .unwrap();
     assert_eq!(response.assistant_text, "survived");
 }
+
+#[tokio::test]
+async fn local_adapter_rejects_nat64_and_6to4_embedded_metadata_addresses() {
+    for forbidden in [
+        "http://[64:ff9b::169.254.169.254]/v1",
+        "http://[64:ff9b:1::169.254.169.254]/v1",
+        "http://[::ffff:0:169.254.169.254]/v1",
+        "http://[2002:a9fe:a9fe::1]/v1",
+    ] {
+        let err = LocalOpenAiAdapter::with_base_url("http://127.0.0.1:1/unused")
+            .execute_turn(request(Some(forbidden.into())))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("forbidden"),
+            "expected forbidden error for {forbidden}, got: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_adapter_ignores_http_proxy_environment_so_dns_pinning_holds() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_hits = Arc::new(Mutex::new(0usize));
+    let proxy_hits_thread = Arc::clone(&proxy_hits);
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = proxy_listener.accept() {
+            *proxy_hits_thread.lock().unwrap() += 1;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 500 Proxy Trap\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+        }
+    });
+    struct EnvRestore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(prev) => std::env::set_var("HTTP_PROXY", prev),
+                None => std::env::remove_var("HTTP_PROXY"),
+            }
+            match &self.1 {
+                Some(prev) => std::env::set_var("ALL_PROXY", prev),
+                None => std::env::remove_var("ALL_PROXY"),
+            }
+        }
+    }
+    let _restore = EnvRestore(
+        std::env::var_os("HTTP_PROXY"),
+        std::env::var_os("ALL_PROXY"),
+    );
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    std::env::set_var("HTTP_PROXY", &proxy_url);
+    std::env::set_var("ALL_PROXY", &proxy_url);
+
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"direct-pinned\"}}]}\n\ndata: [DONE]\n\n"
+        .to_string();
+    let base = start_fixed_response_server("200 OK", body);
+    let response = LocalOpenAiAdapter::with_base_url("http://127.0.0.1:1/unused")
+        .execute_turn(request(Some(base)))
+        .await
+        .unwrap();
+    assert_eq!(response.assistant_text, "direct-pinned");
+    assert_eq!(
+        *proxy_hits.lock().unwrap(),
+        0,
+        "HTTP_PROXY/ALL_PROXY must never receive pinned endpoint traffic"
+    );
+}

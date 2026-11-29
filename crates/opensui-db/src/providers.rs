@@ -215,7 +215,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "UPDATE threads SET provider_instance_id = NULL, updated_at = ? WHERE provider_instance_id = ?",
+            "UPDATE threads SET provider_instance_id = NULL, provider_session_id = NULL, session_epoch = session_epoch + 1, updated_at = ? WHERE provider_instance_id = ?",
         )
         .bind(&now)
         .bind(instance_id)
