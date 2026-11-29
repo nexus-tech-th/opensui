@@ -121,23 +121,41 @@ impl AcpProtocolClient {
             redaction.register_secret(value);
             command.env.insert(key.clone(), value.clone());
         }
-        // Trusted local ACPs can discover host CLI logins through HOME. Other
-        // implemented tiers already provide a fresh private tmpfs at /tmp.
-        let isolated_home =
-            if !req.allow_host_auth_files && req.sandbox_tier == SandboxTier::Tier0LocalTrusted {
-                Some(EphemeralSandboxHome::create(provider, &redaction, false)?)
-            } else {
-                None
-            };
-        let mut home_env = BTreeMap::new();
-        if !req.allow_host_auth_files {
-            let root = isolated_home
-                .as_ref()
-                .map_or(Path::new("/tmp"), EphemeralSandboxHome::path);
-            home_env = provider_home_env(root);
-            if isolated_home.is_none() {
-                home_env.insert("TMPDIR".into(), "/tmp".into());
+        // Managed hosted identities use their exact persistent per-instance root. Legacy
+        // unpinned hosted execution keeps inherited host behavior; explicit API-key turns
+        // receive a throwaway private HOME as before.
+        let managed_home = if let Some(root) = req.managed_credential_root.as_deref() {
+            if !matches!(
+                req.sandbox_tier,
+                SandboxTier::Tier0LocalTrusted | SandboxTier::Tier1OsSandbox
+            ) {
+                return Err(ProviderError::ExecutionFailed {
+                    provider: provider.into(),
+                    message: "managed hosted ACP credentials cannot be mounted honestly inside Tier-2/3 execution; use Tier 0/1 or an API-key instance".into(),
+                });
             }
+            Some(crate::providers::prepare_managed_credential_home(root)?)
+        } else {
+            None
+        };
+        let isolated_home = if managed_home.is_none()
+            && !req.allow_host_auth_files
+            && req.sandbox_tier == SandboxTier::Tier0LocalTrusted
+        {
+            Some(EphemeralSandboxHome::create(provider, &redaction, false)?)
+        } else {
+            None
+        };
+        let mut home_env = BTreeMap::new();
+        if managed_home.is_some() || !req.allow_host_auth_files {
+            let root = managed_home
+                .as_deref()
+                .or_else(|| isolated_home.as_ref().map(EphemeralSandboxHome::path));
+            home_env = root.map(provider_home_env).unwrap_or_else(|| {
+                let mut env = provider_home_env(Path::new("/tmp"));
+                env.insert("TMPDIR".into(), "/tmp".into());
+                env
+            });
             command.env.extend(home_env.clone());
         }
         let context = SandboxExecutionContext {
@@ -149,6 +167,7 @@ impl AcpProtocolClient {
             execution_cwd: None,
             sandbox_tier: req.sandbox_tier,
             container_image: std::env::var("OPENSUI_PROVIDER_CONTAINER_IMAGE").ok(),
+            managed_credential_root: managed_home.clone(),
         };
         let spawned = spawn_sandboxed_command(&command, &context, &redaction)
             .await
@@ -990,6 +1009,7 @@ struct SandboxExecutionContext {
     execution_cwd: Option<PathBuf>,
     sandbox_tier: SandboxTier,
     container_image: Option<String>,
+    managed_credential_root: Option<PathBuf>,
 }
 
 struct EnvFileGuard {
@@ -1215,6 +1235,9 @@ async fn build_tier1_plan(
         extra_mounts: Vec::new(),
     };
     let mut args = build_bwrap_args(&plan);
+    if let Some(root) = &context.managed_credential_root {
+        insert_bwrap_read_write_mount(&mut args, root);
+    }
     if let Some(install_dir) = registry_install_mount(command) {
         insert_bwrap_read_only_mount(&mut args, &install_dir);
     }
@@ -1366,6 +1389,23 @@ fn insert_bwrap_read_only_mount(args: &mut Vec<OsString>, install_dir: &Path) {
     // Insert after the broad `/tmp`, workspace, and cache mounts so the exact
     // immutable install mount is not masked by them. Bubblewrap applies mounts
     // in command-line order.
+    let index = args
+        .iter()
+        .position(|arg| arg == OsStr::new("--setenv"))
+        .or_else(|| args.iter().position(|arg| arg == OsStr::new("--chdir")));
+    if let Some(index) = index {
+        for (offset, arg) in insertion.into_iter().enumerate() {
+            args.insert(index + offset, arg);
+        }
+    }
+}
+
+fn insert_bwrap_read_write_mount(args: &mut Vec<OsString>, root: &Path) {
+    let insertion = vec![
+        OsString::from("--bind"),
+        root.to_path_buf().into_os_string(),
+        root.to_path_buf().into_os_string(),
+    ];
     let index = args
         .iter()
         .position(|arg| arg == OsStr::new("--setenv"))
@@ -3042,6 +3082,7 @@ impl TerminalManager {
             execution_cwd: Some(cwd.clone()),
             sandbox_tier: handler.sandbox_tier,
             container_image: handler.container_image.clone(),
+            managed_credential_root: None,
         };
         let spawned = spawn_sandboxed_command(&spec, &context, &handler.redaction)
             .await
@@ -3540,6 +3581,7 @@ mod tests {
             execution_cwd: None,
             sandbox_tier: SandboxTier::Tier1OsSandbox,
             container_image: None,
+            managed_credential_root: None,
         };
         if let Ok(plan) = build_spawn_plan(&command, &context, &redaction).await {
             let argv_text = plan
@@ -3570,6 +3612,7 @@ mod tests {
             execution_cwd: None,
             sandbox_tier: SandboxTier::Tier1OsSandbox,
             container_image: None,
+            managed_credential_root: None,
         };
         if let Ok(plan) = build_spawn_plan(&command, &context, &redaction).await {
             let args: Vec<String> = plan

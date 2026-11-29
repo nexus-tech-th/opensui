@@ -27,6 +27,7 @@ struct CapturedTurn {
     env: BTreeMap<String, String>,
     endpoint: Option<String>,
     allow_host_auth_files: bool,
+    managed_credential_root: Option<std::path::PathBuf>,
 }
 
 type CapturedTurns = Arc<Mutex<Vec<CapturedTurn>>>;
@@ -98,6 +99,7 @@ fn mock_adapter(provider_id: &'static str, captured: CapturedTurns) -> MockProvi
                 env: req.secret_env.clone(),
                 endpoint: req.endpoint_url.clone(),
                 allow_host_auth_files: req.allow_host_auth_files,
+                managed_credential_root: req.managed_credential_root.clone(),
             });
             let echoed_secrets = req
                 .secret_env
@@ -494,7 +496,8 @@ async fn execution_injects_vault_key_and_base_url_redacts_echo_and_fails_closed_
             "api_key_env_var": "CUSTOM_LOCAL_KEY",
         })),
         StatusCode::CREATED
-    )["instance"].clone();
+    )["instance"]
+        .clone();
     let instance_id = instance["id"].as_str().unwrap().to_string();
     let agent = create_agent(&fixture).await;
     let agent_id = agent["id"].as_str().unwrap().to_string();
@@ -563,7 +566,6 @@ async fn execution_injects_vault_key_and_base_url_redacts_echo_and_fails_closed_
     assert_eq!(fixture.captured.lock().unwrap().len(), 1);
 }
 
-
 #[tokio::test]
 async fn failover_strips_primary_instance_secret_and_injects_backup_instance_secret() {
     let fixture = fixture().await;
@@ -585,7 +587,8 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
             "api_key_env_var": primary_custom_env,
         })),
         StatusCode::CREATED
-    )["instance"].clone();
+    )["instance"]
+        .clone();
     let primary_id = primary["id"].as_str().unwrap().to_string();
     let backup = api!(
         &fixture.router,
@@ -607,51 +610,75 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
     let update_engine = Arc::clone(&fixture.engine);
     let update_instance_id = primary_id.clone();
     let renamed_custom_env_owned = renamed_custom_env.to_string();
-    fixture.engine.providers().register(Arc::new(MockProviderAdapter::new(
-        "claude-code",
-        "Failing Claude",
-        vec!["claude-code-mock-model".into()],
-        Arc::new(move |req| {
-            captured.lock().unwrap().push(CapturedTurn {
-                provider: req.provider.clone(),
-                env: req.secret_env.clone(),
-                endpoint: req.endpoint_url.clone(),
-                allow_host_auth_files: req.allow_host_auth_files,
-            });
-            // Race the failover boundary: after the primary request has already been
-            // injected with the original custom environment variable, concurrently
-            // rename that metadata in SQLite before returning the rate-limit error.
-            // Credential stripping must use the turn's exact injection snapshot rather
-            // than trusting mutable provider-instance rows.
-            let engine = Arc::clone(&update_engine);
-            let instance_id = update_instance_id.clone();
-            let renamed = renamed_custom_env_owned.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(async move {
-                    let mut instance = engine.db().get_provider_instance(&instance_id).await.unwrap();
-                    instance.api_key_env_var = Some(renamed);
-                    engine.db().update_provider_instance(&instance).await.unwrap();
+    fixture
+        .engine
+        .providers()
+        .register(Arc::new(MockProviderAdapter::new(
+            "claude-code",
+            "Failing Claude",
+            vec!["claude-code-mock-model".into()],
+            Arc::new(move |req| {
+                captured.lock().unwrap().push(CapturedTurn {
+                    provider: req.provider.clone(),
+                    env: req.secret_env.clone(),
+                    endpoint: req.endpoint_url.clone(),
+                    allow_host_auth_files: req.allow_host_auth_files,
+                    managed_credential_root: req.managed_credential_root.clone(),
                 });
-                let _ = tx.send(());
-            });
-            rx.recv().unwrap();
-            Err(ProviderError::UsageLimitExceeded {
-                provider: "claude-code".into(),
-                resets_at: None,
-                message: "rate limited".into(),
-            })
-        }),
-    )));
+                // Race the failover boundary: after the primary request has already been
+                // injected with the original custom environment variable, concurrently
+                // rename that metadata in SQLite before returning the rate-limit error.
+                // Credential stripping must use the turn's exact injection snapshot rather
+                // than trusting mutable provider-instance rows.
+                let engine = Arc::clone(&update_engine);
+                let instance_id = update_instance_id.clone();
+                let renamed = renamed_custom_env_owned.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    runtime.block_on(async move {
+                        let mut instance = engine
+                            .db()
+                            .get_provider_instance(&instance_id)
+                            .await
+                            .unwrap();
+                        instance.api_key_env_var = Some(renamed);
+                        engine
+                            .db()
+                            .update_provider_instance(&instance)
+                            .await
+                            .unwrap();
+                    });
+                    let _ = tx.send(());
+                });
+                rx.recv().unwrap();
+                Err(ProviderError::UsageLimitExceeded {
+                    provider: "claude-code".into(),
+                    resets_at: None,
+                    message: "rate limited".into(),
+                })
+            }),
+        )));
 
-    let repo = fixture.tmp.path().join("repo").to_string_lossy().to_string();
+    let repo = fixture
+        .tmp
+        .path()
+        .join("repo")
+        .to_string_lossy()
+        .to_string();
     let mut agent_body = serde_json::to_value(agent_request(&repo)).unwrap();
-    agent_body["backup_models"] = json!([{ "provider": "codex", "model": "codex-mock-model", "reasoning_effort": "medium" }]);
-    let agent = api!(&fixture.router, Method::POST, "/api/agents", Some(agent_body), StatusCode::CREATED);
+    agent_body["backup_models"] =
+        json!([{ "provider": "codex", "model": "codex-mock-model", "reasoning_effort": "medium" }]);
+    let agent = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/agents",
+        Some(agent_body),
+        StatusCode::CREATED
+    );
     let thread = api!(
         &fixture.router,
         Method::POST,
@@ -668,7 +695,8 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
         Method::POST,
         &format!("/api/threads/{thread_id}/messages"),
         Some(json!({"content":"force failover isolation"})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "failover turn failed: {text}");
     assert!(!text.contains(primary_key));
     assert!(!text.contains(backup_key));
@@ -740,15 +768,19 @@ async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<Strin
     (port, rx)
 }
 
-fn write_fake_claude_cli(path: &Path, callback_port: u16) {
+fn write_fake_claude_cli(path: &Path, callback_port: u16, home_log: &Path) {
+    let home_log = home_log.to_string_lossy();
     let script = format!(
         r#"#!/bin/sh
+printf '%s\n' "$HOME" > '{home_log}'
 case "$*" in
   "auth status --json")
     printf '%s\n' '{{"loggedIn":true,"email":"e2e@example.com","orgName":"OpenSUI"}}'
     exit 0
     ;;
   "auth login")
+    mkdir -p "$HOME/.claude"
+    printf '%s\n' '{{"token":"instance-login"}}' > "$HOME/.claude/.credentials.json"
     printf '%s\n' 'Open https://auth.example.com/oauth/authorize?client_id=abc&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{callback_port}%2Fcallback&state=state-0123456789abcdef'
     printf '%s\n' 'Device code ABCD-EFGH'
     IFS= read -r line
@@ -778,7 +810,8 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
     let fixture = fixture().await;
     let (callback_port, callback_rx) = spawn_loopback_listener().await;
     let fake_cli = fixture.tmp.path().join("fake-claude");
-    write_fake_claude_cli(&fake_cli, callback_port);
+    let home_log = fixture.tmp.path().join("fake-claude-home.txt");
+    write_fake_claude_cli(&fake_cli, callback_port, &home_log);
     fixture
         .engine
         .provider_auth_manager()
@@ -809,6 +842,29 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
         .starts_with("oauth_"));
     let session_id = session["session_id"].as_str().unwrap().to_string();
     assert!(!start_text.contains(initial_key));
+    let credential_root = fixture
+        .tmp
+        .path()
+        .join("provider-credentials")
+        .join(&instance_id);
+    assert!(credential_root.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(&home_log).unwrap().trim(),
+        credential_root.canonicalize().unwrap().to_string_lossy()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&credential_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    assert!(!credential_root.starts_with(fixture.tmp.path().join("worktrees")));
 
     let oauth_code = "oauth-callback-code-secret-77x";
     let callback_url = format!(
@@ -872,6 +928,20 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
     assert!(logout["instance"]["account_label"].is_null());
     assert!(!logout_text.contains(initial_key));
     assert!(!vault_file_text(&fixture).contains(initial_key));
+    assert_eq!(
+        std::fs::read_to_string(&home_log).unwrap().trim(),
+        credential_root.canonicalize().unwrap().to_string_lossy()
+    );
+    assert!(credential_root.join(".claude/.credentials.json").is_file());
+    let deleted = api!(
+        &fixture.router,
+        Method::DELETE,
+        &format!("/api/provider-instances/{instance_id}"),
+        None,
+        StatusCode::OK
+    );
+    assert_eq!(deleted["deleted"], true);
+    assert!(!credential_root.exists());
 }
 
 #[tokio::test]
@@ -946,6 +1016,44 @@ async fn project_threads_and_execution_patch_derive_repo_reset_session_and_confl
     assert_eq!(patched["reasoning_effort"], "medium");
     assert!(patched["provider_session_id"].is_null());
     assert_eq!(patched["session_epoch"], epoch_before + 1);
+
+    fixture
+        .engine
+        .db()
+        .update_thread_session(
+            &thread_id,
+            "codex",
+            "codex-mock-model",
+            Some("sess-before-manual-reset"),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let epoch_after_provider_switch = fixture
+        .engine
+        .db()
+        .get_thread(&thread_id)
+        .await
+        .unwrap()
+        .session_epoch;
+    let manual_reset = api!(
+        &fixture.router,
+        Method::PATCH,
+        &format!("/api/threads/{thread_id}/execution"),
+        Some(json!({
+            "provider":"codex",
+            "model":"codex-mock-model",
+            "reasoning_effort":"medium",
+            "reset_session":true
+        })),
+        StatusCode::OK
+    );
+    assert!(manual_reset["provider_session_id"].is_null());
+    assert_eq!(
+        manual_reset["session_epoch"],
+        epoch_after_provider_switch + 1
+    );
 
     fixture
         .engine
@@ -1172,4 +1280,525 @@ async fn acp_uninstall_config_and_validate_dir_cover_real_git_and_missing_paths(
     assert_eq!(invalid["valid"], false);
     assert_eq!(invalid["exists"], false);
     assert_eq!(invalid["is_dir"], false);
+}
+
+#[tokio::test]
+async fn auth_methods_are_validated_inferred_and_never_store_unused_keys() {
+    let fixture = fixture().await;
+    let unused_key = "sk-unused-hosted-key-731afc";
+    let (status, text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id":"claude-code",
+            "display_name":"invalid unused key",
+            "auth_method":"cli_hosted",
+            "api_key":unused_key
+        })),
+    )
+    .await;
+    assert!(
+        !status.is_success(),
+        "unused hosted key was accepted: {text}"
+    );
+    assert!(text.contains("cannot use it"));
+    assert!(!text.contains(unused_key));
+
+    let (status, text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id":"claude-code",
+            "display_name":"unsupported method",
+            "auth_method":"local_endpoint"
+        })),
+    )
+    .await;
+    assert!(
+        !status.is_success(),
+        "unsupported method was accepted: {text}"
+    );
+    assert!(text.contains("not supported"));
+
+    let inferred_key = "sk-inferred-auth-method-64bc29";
+    let created = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id":"claude-code",
+            "display_name":"inferred key method",
+            "api_key":inferred_key
+        })),
+        StatusCode::CREATED
+    )["instance"]
+        .clone();
+    assert_eq!(created["auth_method"], "api_key");
+    assert_eq!(created["has_api_key"], true);
+    assert_sqlite_lacks(fixture.engine.db(), inferred_key).await;
+}
+
+#[tokio::test]
+async fn thread_creation_distinguishes_omitted_null_and_alternative_provider_pins() {
+    let fixture = fixture().await;
+    let (_text, instance) = create_instance(
+        &fixture,
+        "Pinned Claude",
+        Some("sk-pin-semantics-90210"),
+        None,
+    )
+    .await;
+    let instance_id = instance["id"].as_str().unwrap().to_string();
+    let agent = create_agent(&fixture).await;
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    api!(
+        &fixture.router,
+        Method::PATCH,
+        &format!("/api/agents/{agent_id}"),
+        Some(json!({"primary_provider_instance_id": instance_id})),
+        StatusCode::OK
+    );
+
+    let inherited = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({"agent_id":agent_id,"title":"omitted pin inherits"})),
+        StatusCode::CREATED
+    );
+    assert_eq!(inherited["provider_instance_id"], instance_id);
+
+    let explicit_null = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({"agent_id":agent_id,"title":"explicit null pin","provider_instance_id":null})),
+        StatusCode::CREATED
+    );
+    assert!(explicit_null["provider_instance_id"].is_null());
+
+    let alternative = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(
+            json!({"agent_id":agent_id,"title":"alternative provider omits pin","provider":"codex"})
+        ),
+        StatusCode::CREATED
+    );
+    assert_eq!(alternative["provider"], "codex");
+    assert!(alternative["provider_instance_id"].is_null());
+}
+
+#[tokio::test]
+async fn hosted_instance_execution_uses_private_managed_credential_root() {
+    let fixture = fixture().await;
+    let instance = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id":"claude-code",
+            "display_name":"Hosted isolated execution",
+            "auth_method":"cli_hosted",
+            "enabled":true,
+            "is_default":true
+        })),
+        StatusCode::CREATED
+    )["instance"]
+        .clone();
+    let instance_id = instance["id"].as_str().unwrap().to_string();
+    let agent = create_agent(&fixture).await;
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({
+            "agent_id":agent["id"],
+            "title":"hosted isolated root execution",
+            "provider_instance_id":instance_id
+        })),
+        StatusCode::CREATED
+    );
+    let reply = api!(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/threads/{}/messages", thread["id"].as_str().unwrap()),
+        Some(json!({"content":"run hosted root test"})),
+        StatusCode::OK
+    );
+    assert!(reply["content"]
+        .as_str()
+        .unwrap()
+        .contains("mock completed"));
+    let expected_root = fixture
+        .tmp
+        .path()
+        .join("provider-credentials")
+        .join(&instance_id)
+        .canonicalize()
+        .unwrap();
+    let captured = fixture.captured.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].managed_credential_root.as_deref(),
+        Some(expected_root.as_path())
+    );
+    assert!(captured[0].allow_host_auth_files);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&expected_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_response_discarded_by_takeover_still_records_exact_usage_only() {
+    let fixture = fixture().await;
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    fixture
+        .engine
+        .providers()
+        .register(Arc::new(MockProviderAdapter::new(
+            "claude-code",
+            "Blocking Claude",
+            vec!["claude-code-mock-model".into()],
+            Arc::new(move |req| {
+                let _ = started_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+                Ok(ProviderTurnResponse {
+                    provider_session_id: "sess-discarded-exact".into(),
+                    assistant_text: "assistant text that must not be committed".into(),
+                    usage: TokenUsage {
+                        uncached_input_tokens: 32,
+                        cached_input_tokens: 4,
+                        output_tokens: 24,
+                        reasoning_tokens: 2,
+                    },
+                    resumed_existing_session: req.resume_session_id.is_some(),
+                    structured_output: None,
+                    metadata: json!({"mock": true}),
+                })
+            }),
+        )));
+    let agent = create_agent(&fixture).await;
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({"agent_id":agent["id"],"title":"takeover usage accounting"})),
+        StatusCode::CREATED
+    );
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+    let router = fixture.router.clone();
+    let path = format!("/api/threads/{thread_id}/messages");
+    let turn_task = tokio::spawn(async move {
+        request(
+            &router,
+            Method::POST,
+            &path,
+            Some(json!({"content":"complete then discard"})),
+        )
+        .await
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO human_takeovers (id, thread_id, mission_item_id, status, before_checkpoint_ref, after_checkpoint_ref, takeover_delta_json, user_note, started_at, completed_at) VALUES (?, ?, NULL, 'HUMAN_CONTROL', NULL, NULL, NULL, ?, ?, NULL)",
+    )
+    .bind("takeover_exact_usage")
+    .bind(&thread_id)
+    .bind("test takeover")
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    release_tx.send(()).unwrap();
+    let (_status, _text, _) = turn_task.await.unwrap();
+
+    let rows = sqlx::query(
+        "SELECT uncached_input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, usage_status, turn_seq, metadata_json FROM usage_ledger WHERE thread_id = ?",
+    )
+    .bind(&thread_id)
+    .fetch_all(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.try_get::<i64, _>("uncached_input_tokens").unwrap(), 32);
+    assert_eq!(row.try_get::<i64, _>("cached_input_tokens").unwrap(), 4);
+    assert_eq!(row.try_get::<i64, _>("output_tokens").unwrap(), 24);
+    assert_eq!(row.try_get::<i64, _>("reasoning_tokens").unwrap(), 2);
+    assert_eq!(
+        row.try_get::<String, _>("usage_status").unwrap(),
+        "COMPLETE"
+    );
+    assert!(row.try_get::<Option<i64>, _>("turn_seq").unwrap().is_none());
+    let metadata: Value =
+        serde_json::from_str(&row.try_get::<String, _>("metadata_json").unwrap()).unwrap();
+    assert_eq!(metadata["discarded_by_takeover"], true);
+
+    let assistant_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant'",
+    )
+    .bind(&thread_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(assistant_count, 0);
+    let checkpoint_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM turn_checkpoints WHERE thread_id = ?")
+            .bind(&thread_id)
+            .fetch_one(fixture.engine.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(checkpoint_count, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_turn_records_usage_as_explicitly_unknown() {
+    let fixture = fixture().await;
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    fixture
+        .engine
+        .providers()
+        .register(Arc::new(MockProviderAdapter::new(
+            "claude-code",
+            "Slow Claude",
+            vec!["claude-code-mock-model".into()],
+            Arc::new(move |_req| {
+                let _ = started_tx.send(());
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                Ok(ProviderTurnResponse {
+                    provider_session_id: "sess-cancelled-unknown".into(),
+                    assistant_text: "late response that must not commit".into(),
+                    usage: TokenUsage {
+                        uncached_input_tokens: 99,
+                        cached_input_tokens: 0,
+                        output_tokens: 99,
+                        reasoning_tokens: 0,
+                    },
+                    resumed_existing_session: false,
+                    structured_output: None,
+                    metadata: json!({"mock": true}),
+                })
+            }),
+        )));
+    let agent = create_agent(&fixture).await;
+    let repo_dir = fixture.tmp.path().join("cancelled-turn-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(
+            json!({"agent_id":agent["id"],"title":"cancelled usage accounting","repo_path":repo_dir})
+        ),
+        StatusCode::CREATED
+    );
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+    let router = fixture.router.clone();
+    let path = format!("/api/threads/{thread_id}/messages");
+    let turn_task = tokio::spawn(async move {
+        request(
+            &router,
+            Method::POST,
+            &path,
+            Some(json!({"content":"cancel before completion"})),
+        )
+        .await
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    api!(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/takeovers"),
+        Some(json!({"user_note":"operator takes over before completion"})),
+        StatusCode::CREATED
+    );
+    let (_status, _text, _) = turn_task.await.unwrap();
+
+    let rows = sqlx::query(
+        "SELECT uncached_input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, usage_status, turn_seq, cost_usd FROM usage_ledger WHERE thread_id = ?",
+    )
+    .bind(&thread_id)
+    .fetch_all(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        row.try_get::<String, _>("usage_status").unwrap(),
+        "UNAVAILABLE"
+    );
+    for column in [
+        "uncached_input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+    ] {
+        assert_eq!(row.try_get::<i64, _>(column).unwrap(), 0, "{column}");
+    }
+    assert!(row.try_get::<Option<i64>, _>("turn_seq").unwrap().is_none());
+    assert_eq!(row.try_get::<f64, _>("cost_usd").unwrap(), 0.0);
+    let assistant_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant'",
+    )
+    .bind(&thread_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(assistant_count, 0);
+}
+
+#[tokio::test]
+async fn instance_usage_links_only_provider_verified_quota_account_identity() {
+    let fixture = fixture().await;
+    let now = chrono::Utc::now();
+    let account = opensui_quota::ProviderAccount {
+        id: "acct-verified-claude".into(),
+        provider: "claude-code".into(),
+        environment_id: "local".into(),
+        label: Some("Verified Claude".into()),
+        email: Some("verified@example.com".into()),
+        workspace_id: None,
+        plan: None,
+        auth_kind: opensui_quota::AuthKind::SubscriptionOAuth,
+        credential_ref: None,
+        credential_fingerprint: Some("acct-verified-fingerprint".into()),
+        pool_strategy: opensui_quota::PoolStrategy::LeastLoaded,
+        interactive_reserve_percent: 20.0,
+        enabled: true,
+        health_state: opensui_quota::ProviderHealthState::Ok,
+        health_message: None,
+        last_probe_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let quota_repo = opensui_quota::QuotaRepository::new(fixture.engine.db().clone());
+    quota_repo.upsert_provider_account(&account).await.unwrap();
+    quota_repo
+        .record_snapshot(&opensui_quota::QuotaSnapshot {
+            provider_account_id: account.id.clone(),
+            checked_at: now,
+            windows: vec![opensui_quota::QuotaWindow {
+                id: "session".into(),
+                kind: opensui_quota::QuotaWindowKind::Session,
+                label: "Session".into(),
+                used_percent: 10.0,
+                resets_at: None,
+                window_duration_mins: Some(300),
+                model_ids: None,
+                provider_ids: None,
+                unit: opensui_quota::QuotaUnit::PercentOnly,
+                used_amount: None,
+                limit_amount: None,
+            }],
+            reset_credits: None,
+            zero_spend_cap: false,
+            evidence: opensui_quota::ProbeEvidence::OAuthEndpoint,
+            staleness_seconds: 0,
+            unavailable: None,
+            raw_hash: None,
+        })
+        .await
+        .unwrap();
+
+    let instance = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id":"claude-code",
+            "display_name":"Hosted quota identity",
+            "auth_method":"cli_hosted",
+            "enabled":true,
+            "is_default":true
+        })),
+        StatusCode::CREATED
+    )["instance"]
+        .clone();
+    let instance_id = instance["id"].as_str().unwrap().to_string();
+    let agent = create_agent(&fixture).await;
+
+    let unverified_thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(
+            json!({"agent_id":agent["id"],"title":"unverified instance quota","provider_instance_id":instance_id})
+        ),
+        StatusCode::CREATED
+    );
+    let unverified_thread_id = unverified_thread["id"].as_str().unwrap().to_string();
+    api!(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/threads/{unverified_thread_id}/messages"),
+        Some(json!({"content":"unverified account remains null"})),
+        StatusCode::OK
+    );
+    let unverified_account: Option<String> = sqlx::query_scalar(
+        "SELECT provider_account_id FROM usage_ledger WHERE thread_id = ? ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(&unverified_thread_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(unverified_account, None);
+
+    fixture
+        .engine
+        .db()
+        .update_provider_instance_auth_probe(
+            &instance_id,
+            ProviderAuthState::SignedIn,
+            Some("verified@example.com / OpenSUI"),
+            chrono::Utc::now(),
+            None,
+        )
+        .await
+        .unwrap();
+    let verified_thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(
+            json!({"agent_id":agent["id"],"title":"verified instance quota","provider_instance_id":instance_id})
+        ),
+        StatusCode::CREATED
+    );
+    let verified_thread_id = verified_thread["id"].as_str().unwrap().to_string();
+    api!(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/threads/{verified_thread_id}/messages"),
+        Some(json!({"content":"verified account links exactly"})),
+        StatusCode::OK
+    );
+    let verified_account: Option<String> = sqlx::query_scalar(
+        "SELECT provider_account_id FROM usage_ledger WHERE thread_id = ? ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(&verified_thread_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(verified_account.as_deref(), Some(account.id.as_str()));
 }

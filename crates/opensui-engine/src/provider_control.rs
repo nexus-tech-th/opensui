@@ -125,7 +125,9 @@ impl std::fmt::Debug for ProviderLoginSubmitInput {
 pub struct CreateThreadExecutionOptions {
     pub project_id: Option<String>,
     pub provider: Option<String>,
-    pub provider_instance_id: Option<String>,
+    /// Outer `None` means the JSON field was omitted and legacy agent-primary inheritance
+    /// applies; `Some(None)` is explicit JSON null and means no provider-instance pin.
+    pub provider_instance_id: Option<Option<String>>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
 }
@@ -497,6 +499,105 @@ impl OrchestratorEngine {
             .find(|entry| entry.provider_id == provider_id)
     }
 
+    fn managed_hosted_auth_method(method: ProviderAuthMethod) -> bool {
+        matches!(
+            method,
+            ProviderAuthMethod::CliHosted
+                | ProviderAuthMethod::OAuthBrowser
+                | ProviderAuthMethod::DeviceCode
+        )
+    }
+
+    fn auth_method_uses_api_key(method: ProviderAuthMethod) -> bool {
+        matches!(
+            method,
+            ProviderAuthMethod::ApiKey | ProviderAuthMethod::LocalEndpoint
+        )
+    }
+
+    fn validate_auth_method_for_provider(
+        &self,
+        provider_id: &str,
+        method: ProviderAuthMethod,
+    ) -> EngineResult<()> {
+        let Some(entry) = self.catalog_entry(provider_id) else {
+            return Err(invalid(format!(
+                "provider '{provider_id}' is not present in the provider catalog"
+            )));
+        };
+        if !entry.supported_auth_methods.contains(&method) {
+            return Err(invalid(format!(
+                "auth method '{}' is not supported by provider '{}'; supported methods: {}",
+                method.as_str(),
+                provider_id,
+                entry
+                    .supported_auth_methods
+                    .iter()
+                    .map(ProviderAuthMethod::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_instance_id_for_credential_root(instance_id: &str) -> EngineResult<()> {
+        let valid = !instance_id.is_empty()
+            && instance_id.len() <= 96
+            && instance_id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'));
+        if valid {
+            Ok(())
+        } else {
+            Err(invalid(
+                "provider instance id is not safe for an isolated credential root",
+            ))
+        }
+    }
+
+    /// Return the exact private persistent HOME for an explicitly managed hosted identity.
+    /// The root is outside git worktrees, mode 0700, and is never the workstation HOME.
+    fn ensure_managed_credential_home(&self, instance_id: &str) -> EngineResult<PathBuf> {
+        Self::validate_instance_id_for_credential_root(instance_id)?;
+        let root = self.provider_credential_root.join(instance_id);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(&root)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&root) {
+            if !meta.file_type().is_dir() {
+                return Err(invalid(
+                    "managed provider credential root is not a real directory",
+                ));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        }
+        for sub in [".config", ".local/share", ".local/state", ".cache", ".tmp"] {
+            std::fs::create_dir_all(root.join(sub))?;
+        }
+        root.canonicalize().map_err(EngineError::Io)
+    }
+
+    fn cleanup_managed_credential_home(&self, instance_id: &str) {
+        if Self::validate_instance_id_for_credential_root(instance_id).is_err() {
+            return;
+        }
+        let root = self.provider_credential_root.join(instance_id);
+        // Remove only the exact child path derived from the validated instance id. This
+        // deliberately does not follow user-controlled paths and never touches host HOME.
+        if root.parent() == Some(self.provider_credential_root.as_path()) {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
     fn persist_provider_api_key_ids(&self) -> EngineResult<()> {
         let Some(path) = &self.provider_api_key_index_path else {
             return Ok(());
@@ -680,12 +781,25 @@ impl OrchestratorEngine {
         let catalog = self
             .catalog_entry(&input.provider_id)
             .expect("catalog checked above");
+        let auth_method = if input.auth_method.is_none() && input.api_key.is_some() {
+            // A supplied key is authoritative user intent. Infer api_key instead of the
+            // historical CLI-hosted default, which previously stored the key but never used it.
+            ProviderAuthMethod::ApiKey
+        } else {
+            input.auth_method.unwrap_or(catalog.default_auth_method)
+        };
+        self.validate_auth_method_for_provider(&input.provider_id, auth_method)?;
+        if input.api_key.is_some() && !Self::auth_method_uses_api_key(auth_method) {
+            return Err(invalid(
+                "api_key was supplied for an auth method that cannot use it; choose api_key/local_endpoint or omit the key",
+            ));
+        }
         let now = Utc::now();
         let instance = ProviderInstance {
             id: format!("pinst_{}", uuid::Uuid::new_v4().simple()),
             provider_id: input.provider_id.clone(),
             display_name: input.display_name.trim().to_string(),
-            auth_method: input.auth_method.unwrap_or(catalog.default_auth_method),
+            auth_method,
             auth_state: ProviderAuthState::SignedOut,
             account_label: None,
             base_url,
@@ -741,7 +855,23 @@ impl OrchestratorEngine {
             next.display_name = display_name.trim().to_string();
         }
         if let Some(method) = input.auth_method {
+            self.validate_auth_method_for_provider(&next.provider_id, method)?;
             next.auth_method = method;
+        }
+        if input.api_key.is_some() && !Self::auth_method_uses_api_key(next.auth_method) {
+            return Err(invalid(
+                "api_key was supplied for an auth method that cannot use it; choose api_key/local_endpoint or omit the key",
+            ));
+        }
+        if input.auth_method.is_some()
+            && !Self::auth_method_uses_api_key(next.auth_method)
+            && next.has_api_key
+            && input.api_key.is_none()
+            && !input.clear_api_key
+        {
+            return Err(invalid(
+                "changing to a non-key auth method would retain unused vault key material; pass clear_api_key=true explicitly",
+            ));
         }
         if let Some(value) = input.base_url {
             next.base_url = value.as_deref().map(validate_base_url).transpose()?;
@@ -855,6 +985,7 @@ impl OrchestratorEngine {
         let deleted = self.db().delete_provider_instance(instance_id).await?;
         if deleted {
             self.drop_provider_api_key(instance_id)?;
+            self.cleanup_managed_credential_home(instance_id);
             self.audit_provider_instance(
                 "provider_instance.delete",
                 instance_id,
@@ -882,13 +1013,19 @@ impl OrchestratorEngine {
         } else {
             None
         };
+        let credential_home = if Self::managed_hosted_auth_method(instance.auth_method) {
+            Some(self.ensure_managed_credential_home(instance_id)?)
+        } else {
+            None
+        };
         let mut outcome = self
             .provider_auth
-            .probe_provider_with_api_key(
+            .probe_provider_with_api_key_and_home(
                 &instance.provider_id,
                 vault_key_usable,
                 instance.base_url.as_deref(),
                 api_key.as_deref(),
+                credential_home.as_deref(),
             )
             .await;
         if instance.auth_method == ProviderAuthMethod::ApiKey {
@@ -1014,9 +1151,22 @@ impl OrchestratorEngine {
             )));
         }
         let method = method.unwrap_or(instance.auth_method);
+        self.validate_auth_method_for_provider(&instance.provider_id, method)?;
+        if !Self::managed_hosted_auth_method(method) {
+            return Err(invalid(
+                "interactive provider login is only supported for hosted/browser/device auth methods",
+            ));
+        }
+        let credential_home = self.ensure_managed_credential_home(instance_id)?;
         let initial = self
             .provider_auth
-            .start_login_session(instance_id, &instance.provider_id, method, None)
+            .start_login_session_with_home(
+                instance_id,
+                &instance.provider_id,
+                method,
+                None,
+                Some(credential_home.as_path()),
+            )
             .await?;
         self.track_provider_auth_session(instance_id, &initial.session_id);
         let session = self
@@ -1055,10 +1205,24 @@ impl OrchestratorEngine {
         method: ProviderAuthMethod,
     ) -> EngineResult<ProviderInstance> {
         let mut instance = self.db().get_provider_instance(instance_id).await?;
+        let mut clear_unused_key = false;
         if instance.auth_method != method {
             instance.auth_method = method;
             instance.updated_at = Utc::now();
+        }
+        if !Self::auth_method_uses_api_key(instance.auth_method) && instance.has_api_key {
+            // Completing an interactive hosted login replaces any prior key credential.
+            // Retaining it would be unused write-only secret material, so remove it as an
+            // explicit Rust policy rather than silently keeping a misleading credential.
+            instance.has_api_key = false;
+            clear_unused_key = true;
+        }
+        if clear_unused_key || instance.auth_method == method {
+            instance.updated_at = Utc::now();
             self.db().update_provider_instance(&instance).await?;
+        }
+        if clear_unused_key {
+            self.drop_provider_api_key(instance_id)?;
         }
         self.probe_provider_instance(instance_id).await.map(|v| v.0)
     }
@@ -1199,9 +1363,13 @@ impl OrchestratorEngine {
                 | ProviderAuthMethod::OAuthBrowser
                 | ProviderAuthMethod::DeviceCode
         ) {
+            let credential_home = self.ensure_managed_credential_home(instance_id)?;
             let _ = self
                 .provider_auth
-                .logout_provider_cli(&instance.provider_id)
+                .logout_provider_cli_with_home(
+                    &instance.provider_id,
+                    Some(credential_home.as_path()),
+                )
                 .await;
         }
         instance.has_api_key = false;
@@ -1280,6 +1448,52 @@ impl OrchestratorEngine {
         Ok(default)
     }
 
+    /// Link a provider instance to a quota account only when provider-supplied identity
+    /// evidence can identify exactly one account. Probe-derived hosted account labels are
+    /// evidence; synthetic labels such as "Vault API Key" and best-headroom guesses are not.
+    pub(crate) async fn verified_quota_account_id_for_instance(
+        &self,
+        instance: &ProviderInstance,
+    ) -> EngineResult<Option<String>> {
+        if !Self::managed_hosted_auth_method(instance.auth_method)
+            || instance.auth_state != ProviderAuthState::SignedIn
+        {
+            return Ok(None);
+        }
+        let Some(label) = instance.account_label.as_deref() else {
+            return Ok(None);
+        };
+        let evidence = label
+            .split('/')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<std::collections::HashSet<_>>();
+        if evidence.is_empty() {
+            return Ok(None);
+        }
+        let accounts = self
+            .quota_repo
+            .list_provider_accounts(Some(&instance.provider_id), true)
+            .await?;
+        let mut matches = accounts.into_iter().filter(|account| {
+            let email = account.email.as_deref().map(str::to_ascii_lowercase);
+            let workspace = account.workspace_id.as_deref().map(str::to_ascii_lowercase);
+            let account_label = account.label.as_deref().map(str::to_ascii_lowercase);
+            evidence.iter().any(|part| {
+                Some(part) == email.as_ref()
+                    || Some(part) == workspace.as_ref()
+                    || Some(part) == account_label.as_ref()
+            })
+        });
+        let first = matches.next();
+        if first.is_some() && matches.next().is_none() {
+            Ok(first.map(|account| account.id))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(crate) async fn inject_provider_instance_credentials(
         &self,
         req: &mut ProviderTurnRequest,
@@ -1292,11 +1506,13 @@ impl OrchestratorEngine {
         else {
             return Ok(None);
         };
-        let method_uses_api_key = matches!(
-            instance.auth_method,
-            ProviderAuthMethod::ApiKey | ProviderAuthMethod::LocalEndpoint
-        );
+        let method_uses_api_key = Self::auth_method_uses_api_key(instance.auth_method);
         req.allow_host_auth_files = !method_uses_api_key;
+        req.managed_credential_root = if Self::managed_hosted_auth_method(instance.auth_method) {
+            Some(self.ensure_managed_credential_home(&instance.id)?)
+        } else {
+            None
+        };
         if instance.auth_method == ProviderAuthMethod::ApiKey && !instance.has_api_key {
             return Err(invalid(format!(
                 "provider instance '{}' uses api_key authentication but has no vault-backed API key",
@@ -1343,6 +1559,7 @@ impl OrchestratorEngine {
         credential_key: &str,
     ) -> EngineResult<()> {
         req.endpoint_url = None;
+        req.managed_credential_root = None;
         // A backup without an explicit instance uses its own CLI login, just as
         // it would on a fresh turn. Injection below applies any backup override.
         req.allow_host_auth_files = true;
@@ -1375,20 +1592,41 @@ impl OrchestratorEngine {
         pinned_instance_id: Option<&str>,
         primary_instance_id: Option<String>,
         handoff_builder: F,
-    ) -> Result<(String, String, opensui_acp::ProviderTurnResponse, bool, Option<String>), ProviderError>
+    ) -> Result<
+        (
+            String,
+            String,
+            opensui_acp::ProviderTurnResponse,
+            bool,
+            Option<String>,
+        ),
+        ProviderError,
+    >
     where
         F: Fn() -> String,
     {
         let primary_adapter = self.providers().get(&req.provider)?;
         match primary_adapter.execute_turn(req.clone()).await {
-            Ok(resp) => Ok((req.provider, req.model, resp, false, primary_instance_id.clone())),
+            Ok(resp) => Ok((
+                req.provider,
+                req.model,
+                resp,
+                false,
+                primary_instance_id.clone(),
+            )),
             Err(ProviderError::SessionExpired { .. }) => {
                 req.resume_session_id = None;
                 let handoff = handoff_builder();
                 opensui_acp::upsert_portable_handoff_delta(&mut req.turn_context_deltas, &handoff);
                 req.portable_handoff = Some(handoff);
                 let resp = primary_adapter.execute_turn(req.clone()).await?;
-                Ok((req.provider, req.model, resp, false, primary_instance_id.clone()))
+                Ok((
+                    req.provider,
+                    req.model,
+                    resp,
+                    false,
+                    primary_instance_id.clone(),
+                ))
             }
             Err(ProviderError::UsageLimitExceeded {
                 provider,
@@ -1488,10 +1726,23 @@ impl OrchestratorEngine {
         let effective_repo = repo_path
             .map(str::to_string)
             .or_else(|| project.as_ref().and_then(|p| p.repo_path.clone()));
-        let instance_id = options
-            .provider_instance_id
-            .clone()
-            .or_else(|| agent.primary_provider_instance_id.clone());
+        let instance_id = match options.provider_instance_id.clone() {
+            Some(explicit) => explicit,
+            None => {
+                // Omitted preserves legacy agent-primary inheritance only for the agent's
+                // primary provider. Selecting a different provider must not silently inherit
+                // a stale pin belonging to the old provider.
+                if options
+                    .provider
+                    .as_deref()
+                    .is_some_and(|provider| provider != agent.primary_provider)
+                {
+                    None
+                } else {
+                    agent.primary_provider_instance_id.clone()
+                }
+            }
+        };
         let instance = if let Some(id) = instance_id.as_deref() {
             let instance = self.db().get_provider_instance(id).await?;
             if !instance.enabled {

@@ -1541,7 +1541,11 @@ struct CreateThreadBody {
     parent_thread_id: Option<String>,
     project_id: Option<String>,
     provider: Option<String>,
-    provider_instance_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opensui_protocol::projects::deserialize_double_option"
+    )]
+    provider_instance_id: Option<Option<String>>,
     model: Option<String>,
     reasoning_effort: Option<String>,
 }

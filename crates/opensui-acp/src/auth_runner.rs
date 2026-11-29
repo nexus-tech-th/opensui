@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -184,6 +185,26 @@ impl ProviderAuthManager {
         base_url: Option<&str>,
         api_key: Option<&str>,
     ) -> ProviderProbeOutcome {
+        self.probe_provider_with_api_key_and_home(
+            provider_id,
+            has_vault_api_key,
+            base_url,
+            api_key,
+            None,
+        )
+        .await
+    }
+
+    /// Probe using an optional managed credential root as the child process HOME.
+    /// `None` deliberately preserves legacy host-HOME behavior for unpinned providers.
+    pub async fn probe_provider_with_api_key_and_home(
+        &self,
+        provider_id: &str,
+        has_vault_api_key: bool,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        credential_home: Option<&Path>,
+    ) -> ProviderProbeOutcome {
         match canonical_provider_key(provider_id) {
             "claude-code" => {
                 self.probe_cli_json(
@@ -192,6 +213,7 @@ impl ProviderAuthManager {
                     &["auth", "status", "--json"],
                     has_vault_api_key,
                     parse_claude_probe,
+                    credential_home,
                 )
                 .await
             }
@@ -201,7 +223,8 @@ impl ProviderAuthManager {
                     "codex",
                     &["login", "status"],
                     has_vault_api_key,
-                    home_file_exists(".codex/auth.json"),
+                    home_file_exists_in(credential_home, ".codex/auth.json"),
+                    credential_home,
                 )
                 .await
             }
@@ -211,7 +234,8 @@ impl ProviderAuthManager {
                     "devin",
                     &["auth", "status"],
                     has_vault_api_key,
-                    devin_auth_file_exists(),
+                    devin_auth_file_exists_in(credential_home),
+                    credential_home,
                 )
                 .await
             }
@@ -222,10 +246,11 @@ impl ProviderAuthManager {
                     &["auth", "list"],
                     has_vault_api_key,
                     false,
+                    credential_home,
                 )
                 .await
             }
-            "gemini" => self.probe_gemini(has_vault_api_key).await,
+            "gemini" => self.probe_gemini(has_vault_api_key, credential_home).await,
             "local" => self.probe_local(base_url, api_key).await,
             other => self.probe_generic_acp(other, has_vault_api_key).await,
         }
@@ -237,6 +262,26 @@ impl ProviderAuthManager {
         provider_id: &str,
         method: ProviderAuthMethod,
         oauth_tunnel_session_id: Option<&str>,
+    ) -> Result<ProviderAuthSessionPublic, ProviderAuthError> {
+        self.start_login_session_with_home(
+            instance_id,
+            provider_id,
+            method,
+            oauth_tunnel_session_id,
+            None,
+        )
+        .await
+    }
+
+    /// Start login with an optional managed per-instance credential HOME. This is what
+    /// prevents two explicitly managed hosted identities from sharing CLI account state.
+    pub async fn start_login_session_with_home(
+        &self,
+        instance_id: &str,
+        provider_id: &str,
+        method: ProviderAuthMethod,
+        oauth_tunnel_session_id: Option<&str>,
+        credential_home: Option<&Path>,
     ) -> Result<ProviderAuthSessionPublic, ProviderAuthError> {
         if instance_id.trim().is_empty() {
             return Err(ProviderAuthError::InvalidInput(
@@ -261,6 +306,9 @@ impl ProviderAuthManager {
             .env("BROWSER", "true")
             .env("NO_BROWSER", "1")
             .kill_on_drop(true);
+        if let Some(home) = credential_home {
+            command.envs(crate::providers::provider_home_env(home));
+        }
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command.spawn().map_err(|err| {
@@ -413,11 +461,8 @@ impl ProviderAuthManager {
         // Signal the child-owning monitor task exclusively so the process group is killed
         // strictly before child.wait() reaps the PID, preventing reused-PID SIGKILL races.
         entry.trigger_cancel(ProviderAuthSessionStatus::Cancelled);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            entry.done_rx.wait_for(|done| *done),
-        )
-        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), entry.done_rx.wait_for(|done| *done))
+            .await;
         Ok(true)
     }
 
@@ -500,6 +545,16 @@ impl ProviderAuthManager {
         &self,
         provider_id: &str,
     ) -> Result<String, ProviderAuthError> {
+        self.logout_provider_cli_with_home(provider_id, None).await
+    }
+
+    /// Logout using an optional managed per-instance credential HOME. Legacy callers
+    /// pass `None` and continue to target the workstation host CLI account.
+    pub async fn logout_provider_cli_with_home(
+        &self,
+        provider_id: &str,
+        credential_home: Option<&Path>,
+    ) -> Result<String, ProviderAuthError> {
         let (binary, args) = match canonical_provider_key(provider_id) {
             "claude-code" => ("claude", vec!["auth", "logout"]),
             "codex" => ("codex", vec!["logout"]),
@@ -517,7 +572,13 @@ impl ProviderAuthManager {
         {
             return Ok(format!("{binary} CLI is not installed; nothing to log out"));
         }
-        let output = run_bounded_command(&program, &args, Duration::from_secs(10)).await;
+        let output = run_bounded_command_with_home(
+            &program,
+            &args,
+            Duration::from_secs(10),
+            credential_home,
+        )
+        .await;
         match output {
             Ok(out) => {
                 let redactor = RedactionRegistry::new();
@@ -618,6 +679,7 @@ impl ProviderAuthManager {
         args: &[&str],
         has_vault_api_key: bool,
         parser: impl Fn(&str, &str) -> (bool, Option<String>),
+        credential_home: Option<&Path>,
     ) -> ProviderProbeOutcome {
         let program = self.command_for(provider_id, binary);
         let binary_available =
@@ -632,7 +694,7 @@ impl ProviderAuthManager {
             }
             return outcome;
         }
-        match run_bounded_command(&program, args, PROBE_TIMEOUT).await {
+        match run_bounded_command_with_home(&program, args, PROBE_TIMEOUT, credential_home).await {
             Ok(output) if output.status.success() => {
                 let (logged_in, label) = parser(&output.stdout, &output.stderr);
                 if logged_in {
@@ -683,6 +745,7 @@ impl ProviderAuthManager {
         args: &[&str],
         has_vault_api_key: bool,
         auth_file_present: bool,
+        credential_home: Option<&Path>,
     ) -> ProviderProbeOutcome {
         self.probe_cli_json(
             provider_id,
@@ -700,14 +763,19 @@ impl ProviderAuthManager {
                     || auth_file_present;
                 (logged, extract_account_label(&text))
             },
+            credential_home,
         )
         .await
     }
 
-    async fn probe_gemini(&self, has_vault_api_key: bool) -> ProviderProbeOutcome {
+    async fn probe_gemini(
+        &self,
+        has_vault_api_key: bool,
+        credential_home: Option<&Path>,
+    ) -> ProviderProbeOutcome {
         let binary_available = crate::providers::binary_exists("gemini");
-        let file_auth = home_file_exists(".gemini/oauth_creds.json")
-            || home_file_exists(".gemini/google_accounts.json");
+        let file_auth = home_file_exists_in(credential_home, ".gemini/oauth_creds.json")
+            || home_file_exists_in(credential_home, ".gemini/google_accounts.json");
         let mut outcome =
             ProviderProbeOutcome::new(binary_available, "Gemini credential file probe");
         if file_auth {
@@ -938,10 +1006,11 @@ async fn finish_capped_reader(
     buffer.lock().await.clone()
 }
 
-async fn run_bounded_command(
+async fn run_bounded_command_with_home(
     program: &str,
     args: &[&str],
     timeout: Duration,
+    credential_home: Option<&Path>,
 ) -> Result<ProbeCommandOutput, String> {
     let mut command = Command::new(program);
     command
@@ -952,6 +1021,9 @@ async fn run_bounded_command(
         .env("BROWSER", "true")
         .env("NO_BROWSER", "1")
         .kill_on_drop(true);
+    if let Some(home) = credential_home {
+        command.envs(crate::providers::provider_home_env(home));
+    }
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
@@ -1218,13 +1290,16 @@ fn format(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
 }
 
-fn home_file_exists(rel: &str) -> bool {
+fn home_file_exists_in(credential_home: Option<&Path>, rel: &str) -> bool {
+    if let Some(home) = credential_home {
+        return home.join(rel).is_file();
+    }
     std::env::var_os("HOME")
         .map(|home| std::path::Path::new(&home).join(rel).is_file())
         .unwrap_or(false)
 }
 
-fn devin_auth_file_exists() -> bool {
+fn devin_auth_file_exists_in(credential_home: Option<&Path>) -> bool {
     [
         ".devin/auth.json",
         ".devin/credentials.json",
@@ -1234,7 +1309,7 @@ fn devin_auth_file_exists() -> bool {
         ".config/devin/cli/auth.json",
     ]
     .iter()
-    .any(|rel| home_file_exists(rel))
+    .any(|rel| home_file_exists_in(credential_home, rel))
 }
 
 fn parse_claude_probe(stdout: &str, _stderr: &str) -> (bool, Option<String>) {

@@ -97,6 +97,10 @@ pub struct ProviderTurnRequest {
     /// vault API-key instances set this false so host OAuth/account credentials cannot
     /// silently fallback, be exposed, or cross account boundaries.
     pub allow_host_auth_files: bool,
+    /// Persistent per-provider-instance credential home for managed hosted OAuth/device
+    /// identities. When set, this exact private root is the CLI HOME for execution;
+    /// legacy unpinned execution leaves it unset and preserves host-home behavior.
+    pub managed_credential_root: Option<PathBuf>,
     /// Optional incremental assistant-text observer. Providers emit truthful text
     /// deltas parsed from their JSONL/event streams; this is never raw stdout noise.
     pub on_delta: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -128,6 +132,13 @@ impl fmt::Debug for ProviderTurnRequest {
             .field(
                 "secret_env_keys",
                 &self.secret_env.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "managed_credential_root",
+                &self
+                    .managed_credential_root
+                    .as_ref()
+                    .map(|_| "<configured>"),
             )
             .field("on_delta", &self.on_delta.as_ref().map(|_| "<callback>"))
             .finish()

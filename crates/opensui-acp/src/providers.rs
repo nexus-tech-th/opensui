@@ -781,73 +781,73 @@ impl EphemeralSandboxHome {
         if allow_host_auth_files {
             if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
                 match provider {
-                "claude-code" => {
-                    copy_regular_auth_file(
-                        &host_home.join(".claude/.credentials.json"),
-                        &root.join(".claude/.credentials.json"),
-                        redaction,
-                    );
-                    copy_sanitized_claude_json(
-                        &host_home.join(".claude.json"),
-                        &root.join(".claude.json"),
-                        redaction,
-                    );
-                }
-                "codex" => {
-                    copy_regular_auth_file(
-                        &host_home.join(".codex/auth.json"),
-                        &root.join(".codex/auth.json"),
-                        redaction,
-                    );
-                }
-                "opencode" => {
-                    copy_regular_auth_file(
-                        &host_home.join(".local/share/opencode/auth.json"),
-                        &root.join(".local/share/opencode/auth.json"),
-                        redaction,
-                    );
-                }
-                "gemini" => {
-                    copy_regular_auth_file(
-                        &host_home.join(".gemini/oauth_creds.json"),
-                        &root.join(".gemini/oauth_creds.json"),
-                        redaction,
-                    );
-                    copy_regular_auth_file(
-                        &host_home.join(".gemini/google_accounts.json"),
-                        &root.join(".gemini/google_accounts.json"),
-                        redaction,
-                    );
-                }
-                "devin" => {
-                    // Devin CLI versions have used both the legacy `~/.devin` root and
-                    // XDG `~/.config/devin`. Copy only small regular auth/credential
-                    // files, never config/hooks/MCP files that can execute or exfiltrate.
-                    for (host_rel, sandbox_rel) in [
-                        (".devin/auth.json", ".devin/auth.json"),
-                        (".devin/credentials.json", ".devin/credentials.json"),
-                        (".devin/cli/auth.json", ".devin/cli/auth.json"),
-                        (".devin/cli/credentials.json", ".devin/cli/credentials.json"),
-                        (".config/devin/auth.json", ".config/devin/auth.json"),
-                        (
-                            ".config/devin/credentials.json",
-                            ".config/devin/credentials.json",
-                        ),
-                        (".config/devin/cli/auth.json", ".config/devin/cli/auth.json"),
-                        (
-                            ".config/devin/cli/credentials.json",
-                            ".config/devin/cli/credentials.json",
-                        ),
-                    ] {
+                    "claude-code" => {
                         copy_regular_auth_file(
-                            &host_home.join(host_rel),
-                            &root.join(sandbox_rel),
+                            &host_home.join(".claude/.credentials.json"),
+                            &root.join(".claude/.credentials.json"),
+                            redaction,
+                        );
+                        copy_sanitized_claude_json(
+                            &host_home.join(".claude.json"),
+                            &root.join(".claude.json"),
                             redaction,
                         );
                     }
+                    "codex" => {
+                        copy_regular_auth_file(
+                            &host_home.join(".codex/auth.json"),
+                            &root.join(".codex/auth.json"),
+                            redaction,
+                        );
+                    }
+                    "opencode" => {
+                        copy_regular_auth_file(
+                            &host_home.join(".local/share/opencode/auth.json"),
+                            &root.join(".local/share/opencode/auth.json"),
+                            redaction,
+                        );
+                    }
+                    "gemini" => {
+                        copy_regular_auth_file(
+                            &host_home.join(".gemini/oauth_creds.json"),
+                            &root.join(".gemini/oauth_creds.json"),
+                            redaction,
+                        );
+                        copy_regular_auth_file(
+                            &host_home.join(".gemini/google_accounts.json"),
+                            &root.join(".gemini/google_accounts.json"),
+                            redaction,
+                        );
+                    }
+                    "devin" => {
+                        // Devin CLI versions have used both the legacy `~/.devin` root and
+                        // XDG `~/.config/devin`. Copy only small regular auth/credential
+                        // files, never config/hooks/MCP files that can execute or exfiltrate.
+                        for (host_rel, sandbox_rel) in [
+                            (".devin/auth.json", ".devin/auth.json"),
+                            (".devin/credentials.json", ".devin/credentials.json"),
+                            (".devin/cli/auth.json", ".devin/cli/auth.json"),
+                            (".devin/cli/credentials.json", ".devin/cli/credentials.json"),
+                            (".config/devin/auth.json", ".config/devin/auth.json"),
+                            (
+                                ".config/devin/credentials.json",
+                                ".config/devin/credentials.json",
+                            ),
+                            (".config/devin/cli/auth.json", ".config/devin/cli/auth.json"),
+                            (
+                                ".config/devin/cli/credentials.json",
+                                ".config/devin/cli/credentials.json",
+                            ),
+                        ] {
+                            copy_regular_auth_file(
+                                &host_home.join(host_rel),
+                                &root.join(sandbox_rel),
+                                redaction,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
             }
         }
         Ok(Self { root })
@@ -866,6 +866,11 @@ pub(crate) fn provider_home_env(root: &Path) -> BTreeMap<String, String> {
         ("XDG_DATA_HOME", root.join(".local/share")),
         ("XDG_STATE_HOME", root.join(".local/state")),
         ("XDG_CACHE_HOME", root.join(".cache")),
+        // Provider-specific credential-root overrides must not be allowed to escape to
+        // host paths through inherited daemon environment variables. Point the known
+        // directory-style overrides at the same isolated root even when the host sets them.
+        ("CLAUDE_CONFIG_DIR", root.join(".claude")),
+        ("CODEX_HOME", root.join(".codex")),
         ("TMPDIR", root.join(".tmp")),
     ]
     .into_iter()
@@ -876,7 +881,8 @@ pub(crate) fn provider_home_env(root: &Path) -> BTreeMap<String, String> {
 /// Build the minimal, fail-closed set of Tier-1 Bubblewrap extra mounts required so real
 /// user-installed provider CLIs (`claude`, `codex`, `opencode`, `gemini`) and the
 /// `opensui mcp-bridge` binary work inside the default Tier-1 sandbox with ZERO read-write
-/// mounts into host `$HOME`. Only the ephemeral per-turn `sandbox_home` is writable.
+/// mounts into host `$HOME`. Only the selected credential home is writable: either an
+/// ephemeral per-turn home or one explicit managed per-instance persistent home.
 fn provider_sandbox_mounts(
     sandbox_home: &Path,
     program: &str,
@@ -898,6 +904,48 @@ fn provider_sandbox_mounts(
     }
 
     mounts
+}
+
+/// Prepare a persistent managed credential root and verify that the final component is
+/// a real directory (never a symlink). The engine creates these roots outside worktrees;
+/// execution re-validates before handing the path to a provider process.
+pub(crate) fn prepare_managed_credential_home(root: &Path) -> Result<PathBuf, ProviderError> {
+    if !root.is_absolute() || root == Path::new("/") {
+        return Err(ProviderError::ExecutionFailed {
+            provider: "provider".into(),
+            message: "managed provider credential root must be a non-root absolute path".into(),
+        });
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        if !meta.file_type().is_dir() {
+            return Err(ProviderError::ExecutionFailed {
+                provider: "provider".into(),
+                message: "managed provider credential root is not a real directory".into(),
+            });
+        }
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(true)
+        .create(root)
+        .map_err(|err| ProviderError::ExecutionFailed {
+            provider: "provider".into(),
+            message: format!("failed to create managed provider credential root: {err}"),
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    }
+    for sub in [".config", ".local/share", ".local/state", ".cache", ".tmp"] {
+        let _ = std::fs::create_dir_all(root.join(sub));
+    }
+    Ok(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
 }
 
 /// Execute a provider CLI through the exact requested sandbox tier. Tier 1/2 are
@@ -944,19 +992,43 @@ where
     );
 
     let mut sandbox_home_env = BTreeMap::new();
-    let isolate_host_auth = !req.allow_host_auth_files
+    let managed_home = if let Some(root) = req.managed_credential_root.as_deref() {
+        if !matches!(
+            req.sandbox_tier,
+            SandboxTier::Tier0LocalTrusted | SandboxTier::Tier1OsSandbox
+        ) {
+            return Err(ProviderError::ExecutionFailed {
+                provider: provider.into(),
+                message: "managed hosted provider credentials cannot be mounted honestly inside Tier-2/3 execution; use Tier 0/1 or an API-key instance".into(),
+            });
+        }
+        Some(prepare_managed_credential_home(root)?)
+    } else {
+        None
+    };
+    let isolate_host_auth = managed_home.is_none()
+        && !req.allow_host_auth_files
         && matches!(
             req.sandbox_tier,
             SandboxTier::Tier0LocalTrusted | SandboxTier::Tier1OsSandbox
         );
-    let needs_ephemeral_home =
-        req.sandbox_tier == SandboxTier::Tier1OsSandbox || isolate_host_auth;
-    let _sandbox_home_guard = if needs_ephemeral_home {
-        let home = EphemeralSandboxHome::create(
-            provider,
-            &redaction,
-            req.allow_host_auth_files,
-        )?;
+    let needs_ephemeral_home = managed_home.is_none()
+        && (req.sandbox_tier == SandboxTier::Tier1OsSandbox || isolate_host_auth);
+    let mut selected_sandbox_home: Option<PathBuf> = None;
+    let _sandbox_home_guard = if let Some(home_root) = managed_home.as_deref() {
+        if req.sandbox_tier == SandboxTier::Tier1OsSandbox {
+            spec.extra_mounts = provider_sandbox_mounts(
+                home_root,
+                program,
+                req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some(),
+                &req.working_dir,
+            );
+        }
+        sandbox_home_env = provider_home_env(home_root);
+        selected_sandbox_home = Some(home_root.to_path_buf());
+        None
+    } else if needs_ephemeral_home {
+        let home = EphemeralSandboxHome::create(provider, &redaction, req.allow_host_auth_files)?;
         if req.sandbox_tier == SandboxTier::Tier1OsSandbox {
             spec.extra_mounts = provider_sandbox_mounts(
                 home.path(),
@@ -966,6 +1038,7 @@ where
             );
         }
         sandbox_home_env = provider_home_env(home.path());
+        selected_sandbox_home = Some(home.path().to_path_buf());
         Some(home)
     } else {
         None
@@ -975,7 +1048,7 @@ where
         let guard = DevinPromptFileGuard::write(
             prompt,
             req.sandbox_tier,
-            _sandbox_home_guard.as_ref().map(|home| home.path()),
+            selected_sandbox_home.as_deref(),
         )?;
         let path = guard
             .path()
@@ -1013,7 +1086,7 @@ where
     let mut exec = ExecSpec::new(command_string(program, &args));
     exec.timeout = cli_timeout();
     exec.stdin_text = stdin_text;
-    // Inject ephemeral sandbox HOME + thread-scoped vault secrets into the scrubbed child
+    // Inject the selected credential HOME + thread-scoped vault secrets into the scrubbed child
     // environment, then overlay control-plane variables (MCP, config paths) last.
     let mut merged_env = sandbox_home_env;
     merged_env.extend(req.secret_env.clone());
@@ -1325,7 +1398,7 @@ impl DevinPromptFileGuard {
         if tier == SandboxTier::Tier1OsSandbox {
             let home = sandbox_home.ok_or_else(|| ProviderError::ExecutionFailed {
                 provider: "devin".into(),
-                message: "Tier-1 Devin execution missing ephemeral sandbox home".into(),
+                message: "Tier-1 Devin execution missing selected credential home".into(),
             })?;
             let file = SecureTempFile::write_text(prompt, "opensui-devin-prompt", home)?;
             return Ok(Self {

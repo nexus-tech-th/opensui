@@ -445,7 +445,7 @@ describe('provider accounts, execution, archive, and filesystem API contract', (
   it('uses the exact locked provider instance and thread execution routes', async () => {
     const createBody = { provider_id: 'claude-code', display_name: 'Claude', auth_method: 'api_key' as const, api_key: 'sk-secret' };
     const updateBody = { display_name: 'Claude Work', api_key: 'sk-rotated' };
-    const executionBody = { provider: 'claude-code', provider_instance_id: 'pi 1', model: 'claude-opus-5-5', reasoning_effort: 'xhigh', start_fresh_session: true };
+    const executionBody = { provider: 'claude-code', provider_instance_id: 'pi 1', model: 'claude-opus-5-5', reasoning_effort: 'xhigh', reset_session: true };
     const threadBody = { agent_id: 'agent 1', title: 'Project thread', repo_path: '/repo', project_id: 'proj 1', provider: 'claude-code', provider_instance_id: 'pi 1', model: 'claude-opus-5-5', reasoning_effort: 'high' };
     const cases: Array<{ invoke: () => Promise<unknown>; method: string; path: string; body?: unknown }> = [
       { invoke: () => api.listProviderInstances(), method: 'GET', path: '/api/provider-instances' },

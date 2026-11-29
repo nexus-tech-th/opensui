@@ -728,11 +728,11 @@ export function createFakeDaemon() {
       const body = (call.body ?? {}) as Record<string, unknown>;
       Object.assign(target, {
         provider: body.provider ?? target.provider,
-        provider_instance_id: body.provider_instance_id ?? null,
+        provider_instance_id: Object.prototype.hasOwnProperty.call(body, 'provider_instance_id') ? body.provider_instance_id : target.provider_instance_id,
         model: body.model ?? target.model,
         reasoning_effort: body.reasoning_effort ?? target.reasoning_effort,
-        provider_session_id: body.start_fresh_session ? null : target.provider_session_id,
-        session_epoch: body.start_fresh_session ? target.session_epoch + 1 : target.session_epoch,
+        provider_session_id: body.reset_session ? null : target.provider_session_id,
+        session_epoch: body.reset_session ? target.session_epoch + 1 : target.session_epoch,
         updated_at: now(),
       });
       return json(target);
