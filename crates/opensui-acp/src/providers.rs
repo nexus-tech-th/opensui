@@ -384,7 +384,6 @@ fn push_executable_mounts(
 const MAX_COPIED_AUTH_BYTES: u64 = 256 * 1024;
 const SANDBOX_HOME_PREFIX: &str = "opensui-sbx-home-";
 const DEVIN_PROMPT_DIR_PREFIX: &str = "opensui-devin-prompt-";
-const DEVIN_PROMPT_FILE_PLACEHOLDER: &str = "__OPENSUI_DEVIN_PROMPT_FILE__";
 
 fn is_non_secret_auth_metadata_key(key_lower: &str) -> bool {
     matches!(
@@ -1044,34 +1043,42 @@ where
         None
     };
 
-    let _prompt_file_guard = if let Some(prompt) = prompt_file_content {
-        let guard = DevinPromptFileGuard::write(
+    let _devin_files = if let Some(prompt) = prompt_file_content {
+        if req.permission_ceiling != AccessPolicy::FullAutoMerge {
+            check_devin_project_policy(&req.working_dir)?;
+        }
+        let prompt_file = DevinPromptFileGuard::write(
             prompt,
             req.sandbox_tier,
             selected_sandbox_home.as_deref(),
         )?;
-        let path = guard
-            .path()
-            .to_str()
-            .ok_or_else(|| ProviderError::ExecutionFailed {
-                provider: provider.into(),
-                message: "Devin prompt file path is not valid UTF-8".into(),
-            })?
-            .to_string();
-        let mut replaced = false;
-        for arg in &mut args {
-            if arg == DEVIN_PROMPT_FILE_PLACEHOLDER {
-                *arg = path.clone();
-                replaced = true;
-            }
-        }
-        if !replaced {
-            return Err(ProviderError::ExecutionFailed {
-                provider: provider.into(),
-                message: "Devin prompt file placeholder missing from CLI arguments".into(),
-            });
-        }
-        Some(guard)
+        let config = devin_permission_config(
+            req.permission_ceiling,
+            devin_permission_mode(req.permission_ceiling),
+        );
+        let config_file = SecureTempFile::write_json(
+            &config,
+            "opensui-devin-config",
+            prompt_file
+                .path()
+                .parent()
+                .expect("private prompt directory"),
+        )?;
+        let cli_path = |path: &Path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| ProviderError::ExecutionFailed {
+                    provider: "devin".into(),
+                    message: "Devin turn file path is not valid UTF-8".into(),
+                })
+        };
+        args.extend([
+            "--config".into(),
+            cli_path(&config_file.path)?,
+            "--prompt-file".into(),
+            cli_path(prompt_file.path())?,
+        ]);
+        Some((config_file, prompt_file))
     } else {
         None
     };
@@ -1172,6 +1179,21 @@ fn provider_throttle_text(lower: &str) -> bool {
         || lower.contains("billing limit")
 }
 
+fn cli_reports_status_429(lower: &str) -> bool {
+    lower.lines().any(|line| {
+        let mut previous = "";
+        line.split(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '=' | ',' | ';'))
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                let status = word == "429"
+                    && (matches!(previous, "http" | "error" | "status" | "code")
+                        || previous.starts_with("http/"));
+                previous = word;
+                status
+            })
+    })
+}
+
 fn json_key_is_error_status(key: &str) -> bool {
     matches!(
         key,
@@ -1239,12 +1261,15 @@ fn check_cli_status(
     resume_session_id: Option<&str>,
     redaction: &RedactionRegistry,
 ) -> Result<(), ProviderError> {
-    let lower = format!("{} {}", output.stdout, output.stderr).to_lowercase();
+    let lower = format!("{}\n{}", output.stdout, output.stderr).to_lowercase();
     // Provider throttling is an account signal, not a substring match over assistant text.
     // In particular, local stdout/disk failures (Linux EDQUOT/ENOSPC) must never trigger
     // cross-account failover, and successful answers mentioning quota or "429" are benign.
     let real_throttle = explicit_provider_throttle_frame(&output.stdout, &output.stderr)
-        || (output.exit_code != Some(0) && provider_throttle_text(&lower));
+        || (output.exit_code != Some(0) && provider_throttle_text(&lower))
+        || (output.exit_code.is_some_and(|code| code != 0)
+            && !is_local_storage_exhaustion(&lower)
+            && cli_reports_status_429(&lower));
     if real_throttle {
         return Err(ProviderError::UsageLimitExceeded {
             provider: provider.into(),
@@ -2557,6 +2582,46 @@ fn devin_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
     }
 }
 
+fn check_devin_project_policy(working_dir: &Path) -> Result<(), ProviderError> {
+    use std::io::ErrorKind;
+    let directory = working_dir.canonicalize()?;
+    let refuse = |path: &Path| {
+        ProviderError::ExecutionFailed {
+        provider: "devin".into(),
+        message: format!("Devin loads project configuration before OpenSUI's permission rules. This turn requires a workspace without {}.", path.display()),
+    }
+    };
+    for ancestor in directory.ancestors() {
+        let config_dir = ancestor.join(".devin");
+        match std::fs::symlink_metadata(&config_dir) {
+            Ok(metadata) if !metadata.is_dir() => return Err(refuse(&config_dir)),
+            Ok(_) => {
+                for name in [
+                    "config.json",
+                    "config.local.json",
+                    "mcp_config.json",
+                    "mcp_config.local.json",
+                ] {
+                    let path = config_dir.join(name);
+                    match std::fs::symlink_metadata(&path) {
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                        Ok(_) => return Err(refuse(&path)),
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // A worktree's .git can be a pointer file. Continue checking parents in
+        // that case so a file alone cannot truncate Devin's directory search.
+        if ancestor.join(".git").is_dir() || ancestor.join(".jj").is_dir() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn devin_permission_mode(policy: AccessPolicy) -> &'static str {
     // Values match the installed Devin CLI parser exactly: normal (alias auto),
     // accept-edits, smart, dangerous (aliases yolo/bypass), and autonomous. We deliberately
@@ -2581,16 +2646,20 @@ fn devin_permission_config(policy: AccessPolicy, mode: &str) -> serde_json::Valu
             "ask": ["edit", "exec", "Write(**)", "Fetch(**)", "mcp__*"],
             "deny": []
         },
-        // Devin project config cannot be disabled by the stable CLI. A turn-local user
-        // config is therefore the supported conservative ceiling: unknown host/user allow
-        // rules are not inherited, writes/execution/fetches require approval in restricted
-        // modes, and sandbox command exclusion is denied if a sandboxed CLI is used.
         "sandbox": {
             "excluded": {
                 "deny": ["Exec(**)"]
             }
         }
     });
+    if policy != AccessPolicy::FullAutoMerge {
+        // Native project settings have separate precedence and are checked at launch.
+        // Keep textual project instructions while disabling other clients' tool imports.
+        config["read_config_from"] = serde_json::json!({
+            "cursor": false, "windsurf": false, "claude": false, "copilot": false,
+            "codex": false, "kiro": false, "opencode": false, "zed": false, "cloud": false
+        });
+    }
     if restricted {
         // Read-only research is still an external effect in non-interactive WorkspaceOnly /
         // AskFirst execution because no human can adjudicate the prompt. These tool names are
@@ -2637,32 +2706,14 @@ impl ProviderAdapter for DevinCliAdapter {
             compose_cli_prompt(&req)
         );
         let permission_mode = devin_permission_mode(req.permission_ceiling);
-        let permission_config = devin_permission_config(req.permission_ceiling, permission_mode);
-        let config_guard = SecureTempFile::write_json(
-            &permission_config,
-            "opensui-devin-config",
-            &req.working_dir,
-        )?;
-        let config_path = config_guard
-            .path
-            .to_str()
-            .ok_or_else(|| ProviderError::ExecutionFailed {
-                provider: "devin".into(),
-                message: "Devin permission config path is not valid UTF-8".into(),
-            })?
-            .to_string();
         let mut args = vec![
             "--print".into(),
             "--model".into(),
             req.model.clone(),
-            "--config".into(),
-            config_path,
             "--permission-mode".into(),
             permission_mode.into(),
             "--respect-workspace-trust".into(),
-            "false".into(),
-            "--prompt-file".into(),
-            DEVIN_PROMPT_FILE_PLACEHOLDER.into(),
+            (req.permission_ceiling != AccessPolicy::FullAutoMerge).to_string(),
         ];
         if let Some(sid) = &req.resume_session_id {
             args.extend(["--resume".into(), sid.clone()]);
@@ -3193,6 +3244,37 @@ mod tests {
         };
         let err = check_cli_status("claude-code", &nonzero, None, &redaction).unwrap_err();
         assert!(matches!(err, ProviderError::UsageLimitExceeded { .. }));
+    }
+
+    #[test]
+    fn only_explicit_plain_http_statuses_on_failed_commands_trigger_quota_failover() {
+        let registry = RedactionRegistry::new();
+        for (message, throttle) in [
+            ("HTTP 429", true),
+            ("error: 429", true),
+            ("HTTP/1.1 429", true),
+            ("provider status=429", true),
+            ("error: 1429", false),
+            ("error: 4290", false),
+            ("failed reading line 429", false),
+            (
+                "disk quota exceeded (os error 122) while logging HTTP 429",
+                false,
+            ),
+        ] {
+            let output = CliRunOutput {
+                stderr: message.into(),
+                stdout: String::new(),
+                exit_code: Some(1),
+                timed_out: false,
+            };
+            let error = check_cli_status("devin", &output, None, &registry).unwrap_err();
+            assert_eq!(
+                matches!(error, ProviderError::UsageLimitExceeded { .. }),
+                throttle,
+                "{message}"
+            );
+        }
     }
 
     #[test]

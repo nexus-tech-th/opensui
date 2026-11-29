@@ -150,7 +150,7 @@ pub struct OrchestratorEngine {
     /// so concurrent login/probe/logout/delete operations cannot redirect or recreate the
     /// exact root while it is being validated or removed.
     pub(crate) provider_credential_locks:
-        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+        std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Serializes operator PATCH/DELETE credential binding read-modify-write cycles.
     /// Network and subprocess MCP I/O deliberately occurs outside this lock.
     pub(crate) application_write_lock: Arc<tokio::sync::Mutex<()>>,

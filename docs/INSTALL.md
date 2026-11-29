@@ -50,6 +50,10 @@ Choose API-key authentication and paste the key once. Keys such as `ANTHROPIC_AP
 
 Choose the local/OpenAI-compatible provider and enter its `base_url` — for example `http://127.0.0.1:11434/v1` for Ollama, `http://127.0.0.1:8000/v1` for a typical vLLM server, or `http://127.0.0.1:1234/v1` for LM Studio; custom OpenAI-compatible servers use the same `base_url` field. OpenSUI uses live `/models` discovery so the selectable model list reflects the endpoint that is actually running. If a private endpoint requires a token, store that token through the vault rather than pasting it into chat.
 
+### Devin workspace trust
+
+Devin turns with Workspace Only, Ask First, or Autonomous PR permissions honor the CLI's workspace trust setting. Devin print mode requires an already trusted working directory. OpenSUI checks for project-level Devin permission, hook, and MCP configuration before launching these turns because Devin gives those files precedence over the account configuration.
+
 ## 2. Installer modes and smart environment detection
 
 Mode selection is a convenience, not a security boundary. You can always choose the mode explicitly.

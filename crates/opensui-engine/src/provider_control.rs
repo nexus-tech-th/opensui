@@ -610,12 +610,21 @@ impl OrchestratorEngine {
     }
 
     fn provider_credential_lock(&self, instance_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.provider_credential_locks
+        let mut locks = self
+            .provider_credential_locks
             .lock()
-            .expect("provider credential locks")
-            .entry(instance_id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+            .expect("provider credential locks");
+        if let Some(lock) = locks.get(instance_id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(instance_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn lock_provider_credentials(&self, instance_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.provider_credential_lock(instance_id).lock_owned().await
     }
 
     fn ensure_provider_credential_base(&self) -> EngineResult<PathBuf> {
@@ -913,6 +922,7 @@ impl OrchestratorEngine {
         if input.api_key.is_some() && input.clear_api_key {
             return Err(invalid("api_key and clear_api_key cannot be used together"));
         }
+        let _guard = self.lock_provider_credentials(instance_id).await;
         let current = self.db().get_provider_instance(instance_id).await?;
         let mut next = current.clone();
         if let Some(display_name) = input.display_name {
@@ -1047,13 +1057,11 @@ impl OrchestratorEngine {
     /// Best-effort vendor revocation followed by mandatory exact-instance local cleanup.
     /// The vendor result is only evidence about the remote side; local credential material
     /// is removed even when the vendor CLI is missing, exits nonzero, or cannot be spawned.
-    async fn revoke_and_remove_managed_credentials(
+    async fn revoke_and_remove_managed_credentials_locked(
         &self,
         instance: &ProviderInstance,
     ) -> ProviderCredentialCleanupReport {
         let mut report = ProviderCredentialCleanupReport::default();
-        let lock = self.provider_credential_lock(&instance.id);
-        let _guard = lock.lock().await;
         // Validation failure (for example a symlink substituted for the exact instance root)
         // must not prevent unlinking that exact child. Vendor revocation runs only when a
         // real managed home can be established; local cleanup is attempted unconditionally.
@@ -1091,6 +1099,7 @@ impl OrchestratorEngine {
         &self,
         instance_id: &str,
     ) -> EngineResult<ProviderDeleteResult> {
+        let _guard = self.lock_provider_credentials(instance_id).await;
         let instance = self.db().get_provider_instance(instance_id).await?;
         self.cancel_provider_auth_sessions(instance_id).await;
         let deleted = self.db().delete_provider_instance(instance_id).await?;
@@ -1098,7 +1107,9 @@ impl OrchestratorEngine {
         if deleted {
             // Local revocation is intentionally performed before vault/index mutation. A
             // vault write failure can therefore never strand reusable CLI credential files.
-            credential_cleanup = self.revoke_and_remove_managed_credentials(&instance).await;
+            credential_cleanup = self
+                .revoke_and_remove_managed_credentials_locked(&instance)
+                .await;
             if let Err(err) = self.drop_provider_api_key(instance_id) {
                 credential_cleanup.vault_or_index_error = Some(err.to_string());
             }
@@ -1130,7 +1141,16 @@ impl OrchestratorEngine {
         &self,
         instance_id: &str,
     ) -> EngineResult<(ProviderInstance, Vec<String>, bool, String)> {
+        let _guard = self.lock_provider_credentials(instance_id).await;
         let instance = self.db().get_provider_instance(instance_id).await?;
+        self.probe_provider_instance_locked(instance).await
+    }
+
+    async fn probe_provider_instance_locked(
+        &self,
+        instance: ProviderInstance,
+    ) -> EngineResult<(ProviderInstance, Vec<String>, bool, String)> {
+        let instance_id = instance.id.as_str();
         let method_uses_api_key = matches!(
             instance.auth_method,
             ProviderAuthMethod::ApiKey | ProviderAuthMethod::LocalEndpoint
@@ -1273,6 +1293,7 @@ impl OrchestratorEngine {
         instance_id: &str,
         method: Option<ProviderAuthMethod>,
     ) -> EngineResult<ProviderAuthSessionPublic> {
+        let _guard = self.lock_provider_credentials(instance_id).await;
         let instance = self.db().get_provider_instance(instance_id).await?;
         if !instance.enabled {
             return Err(invalid(format!(
@@ -1287,20 +1308,17 @@ impl OrchestratorEngine {
                 "interactive provider login is only supported for hosted/browser/device auth methods",
             ));
         }
-        let initial = {
-            let credential_lock = self.provider_credential_lock(instance_id);
-            let _guard = credential_lock.lock().await;
-            let credential_home = self.ensure_managed_credential_home(instance_id)?;
-            self.provider_auth
-                .start_login_session_with_home(
-                    instance_id,
-                    &instance.provider_id,
-                    method,
-                    None,
-                    Some(credential_home.as_path()),
-                )
-                .await?
-        };
+        let credential_home = self.ensure_managed_credential_home(instance_id)?;
+        let initial = self
+            .provider_auth
+            .start_login_session_with_home(
+                instance_id,
+                &instance.provider_id,
+                method,
+                None,
+                Some(credential_home.as_path()),
+            )
+            .await?;
         self.track_provider_auth_session(instance_id, &initial.session_id);
         let session = self
             .wait_for_login_material(&initial.session_id, LOGIN_START_WAIT)
@@ -1357,7 +1375,35 @@ impl OrchestratorEngine {
         if clear_unused_key {
             self.drop_provider_api_key(instance_id)?;
         }
-        self.probe_provider_instance(instance_id).await.map(|v| v.0)
+        self.probe_provider_instance_locked(instance)
+            .await
+            .map(|v| v.0)
+    }
+
+    async fn tracked_provider_login(
+        &self,
+        instance_id: &str,
+        session_id: &str,
+    ) -> EngineResult<ProviderAuthSessionPublic> {
+        let missing = || {
+            EngineError::NotFound(format!(
+                "provider auth session {session_id} for instance {instance_id}"
+            ))
+        };
+        let tracked = self
+            .provider_auth_sessions
+            .lock()
+            .expect("provider auth session index lock")
+            .get(instance_id)
+            .is_some_and(|sessions| sessions.contains(session_id));
+        if !tracked {
+            return Err(missing());
+        }
+        self.provider_auth
+            .get_session(session_id)
+            .await
+            .filter(|session| session.instance_id == instance_id)
+            .ok_or_else(missing)
     }
 
     pub async fn poll_provider_login(
@@ -1365,16 +1411,8 @@ impl OrchestratorEngine {
         instance_id: &str,
         session_id: &str,
     ) -> EngineResult<(ProviderAuthSessionPublic, ProviderInstance)> {
-        let session = self
-            .provider_auth
-            .get_session(session_id)
-            .await
-            .ok_or_else(|| EngineError::NotFound(format!("provider auth session {session_id}")))?;
-        if session.instance_id != instance_id {
-            return Err(EngineError::NotFound(format!(
-                "provider auth session {session_id} for instance {instance_id}"
-            )));
-        }
+        let _guard = self.lock_provider_credentials(instance_id).await;
+        let session = self.tracked_provider_login(instance_id, session_id).await?;
         let session = self.ensure_oauth_tunnel_for_session(session).await?;
         let instance = if session.status == ProviderAuthSessionStatus::Completed {
             self.probe_completed_login_instance(instance_id, session.method)
@@ -1391,16 +1429,8 @@ impl OrchestratorEngine {
         session_id: &str,
         input: ProviderLoginSubmitInput,
     ) -> EngineResult<(ProviderAuthSessionPublic, ProviderInstance)> {
-        let mut session = self
-            .provider_auth
-            .get_session(session_id)
-            .await
-            .ok_or_else(|| EngineError::NotFound(format!("provider auth session {session_id}")))?;
-        if session.instance_id != instance_id {
-            return Err(EngineError::NotFound(format!(
-                "provider auth session {session_id} for instance {instance_id}"
-            )));
-        }
+        let _guard = self.lock_provider_credentials(instance_id).await;
+        let mut session = self.tracked_provider_login(instance_id, session_id).await?;
 
         if input.cancel {
             let _ = self.provider_auth.cancel_session(session_id).await?;
@@ -1488,9 +1518,12 @@ impl OrchestratorEngine {
         &self,
         instance_id: &str,
     ) -> EngineResult<ProviderLogoutResult> {
+        let _guard = self.lock_provider_credentials(instance_id).await;
         let mut instance = self.db().get_provider_instance(instance_id).await?;
         self.cancel_provider_auth_sessions(instance_id).await;
-        let mut credential_cleanup = self.revoke_and_remove_managed_credentials(&instance).await;
+        let mut credential_cleanup = self
+            .revoke_and_remove_managed_credentials_locked(&instance)
+            .await;
         instance.has_api_key = false;
         instance.auth_state = ProviderAuthState::SignedOut;
         instance.account_label = None;

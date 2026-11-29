@@ -783,6 +783,12 @@ fn write_fake_claude_cli(path: &Path, callback_port: u16, home_log: &Path) {
 printf '%s\n' "$HOME" > '{home_log}'
 case "$*" in
   "auth status --json")
+    if [ -f '{home_log}.hold' ]; then
+      : >'{home_log}.started'
+      while [ -f '{home_log}.hold' ]; do sleep 0.01; done
+      mkdir -p "$HOME/.claude"
+      : >"$HOME/.claude/status-cache"
+    fi
     printf '%s\n' '{{"loggedIn":true,"email":"e2e@example.com","orgName":"OpenSUI"}}'
     exit 0
     ;;
@@ -965,6 +971,14 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
         !credential_root.exists(),
         "managed logout must remove the exact instance credential root even when vendor logout succeeds"
     );
+    api!(
+        &fixture.router,
+        Method::GET,
+        &format!("/api/provider-instances/{instance_id}/login/{session_id}"),
+        None,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!credential_root.exists());
     let deleted = api!(
         &fixture.router,
         Method::DELETE,
@@ -974,6 +988,92 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
     );
     assert_eq!(deleted["deleted"], true);
     assert!(!credential_root.exists());
+}
+
+#[tokio::test]
+async fn hosted_probe_finishes_before_logout_or_delete_removes_its_home() {
+    use std::time::Duration;
+
+    for delete in [false, true] {
+        let fixture = fixture().await;
+        let cli = fixture.tmp.path().join("probe-cli");
+        let home_log = fixture.tmp.path().join("home");
+        let gate = home_log.with_extension("hold");
+        let started = home_log.with_extension("started");
+        write_fake_claude_cli(&cli, 1, &home_log);
+        fixture
+            .engine
+            .provider_auth_manager()
+            .set_command_override("claude-code", cli.to_str().unwrap());
+        let created = api!(
+            &fixture.router,
+            Method::POST,
+            "/api/provider-instances",
+            Some(
+                json!({"provider_id": "claude-code", "display_name": "Probe fixture", "auth_method": "cli_hosted"})
+            ),
+            StatusCode::CREATED
+        );
+        let id = created["instance"]["id"].as_str().unwrap();
+        let item = format!("/api/provider-instances/{id}");
+        let probe_path = format!("{item}/probe");
+        std::fs::write(&gate, "").unwrap();
+        let probe_router = fixture.router.clone();
+        let probe = tokio::spawn(async move {
+            request(&probe_router, Method::POST, &probe_path, Some(json!({}))).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !started.is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("probe must enter the fixture");
+        let cleanup = if delete {
+            item.clone()
+        } else {
+            format!("{item}/logout")
+        };
+        let mut removal = Box::pin(request(
+            &fixture.router,
+            if delete { Method::DELETE } else { Method::POST },
+            &cleanup,
+            if delete { None } else { Some(json!({})) },
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut removal)
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(gate).unwrap();
+        assert_eq!(probe.await.unwrap().0, StatusCode::OK);
+        let (status, _, receipt) = removal.await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            receipt["credential_cleanup"]["local_credentials_removed"],
+            true
+        );
+        if delete {
+            assert!(fixture.engine.probe_provider_instance(id).await.is_err());
+        } else {
+            assert_eq!(
+                fixture
+                    .engine
+                    .db()
+                    .get_provider_instance(id)
+                    .await
+                    .unwrap()
+                    .auth_state,
+                ProviderAuthState::SignedOut
+            );
+        }
+        assert!(!fixture
+            .tmp
+            .path()
+            .join("provider-credentials")
+            .join(id)
+            .exists());
+    }
 }
 
 #[tokio::test]

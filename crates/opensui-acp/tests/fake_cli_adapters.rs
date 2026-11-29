@@ -107,6 +107,14 @@ printf '%s\n' 'devin answer'
     assert!(r.provider_session_id.starts_with("devin_"));
     let argv = read(&ws.join("argv.txt"));
     assert!(argv.lines().any(|line| line == "--print"), "{argv}");
+    assert!(argv.contains("--respect-workspace-trust\ntrue\n"));
+    let argv_lines: Vec<_> = argv.lines().collect();
+    let config = argv_lines
+        .windows(2)
+        .find(|pair| pair[0] == "--config")
+        .unwrap()[1];
+    assert!(!Path::new(config).starts_with(&ws));
+    assert!(!Path::new(config).exists());
     assert!(argv.lines().any(|line| line == "--prompt-file"), "{argv}");
     assert!(!argv.contains("test prompt"), "{argv}");
     assert!(read(&ws.join("prompt-copy.txt")).contains("test prompt"));
@@ -119,6 +127,33 @@ printf '%s\n' 'devin answer'
             .file_name()
             .to_string_lossy()
             .starts_with(".opensui-devin-prompt-")));
+}
+
+#[tokio::test]
+async fn restricted_devin_turn_checks_project_local_policy_before_launch() {
+    let _guard = PATH_LOCK.lock().await;
+    let (_temporary, ws, bin) = fixture();
+    let nested = ws.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::create_dir(ws.join(".git")).unwrap();
+    std::fs::create_dir(ws.join(".devin")).unwrap();
+    write_fake(&bin, "devin", "#!/bin/sh\ntouch launched");
+    let _path = FakePath::install(&bin);
+    for (name, ceiling) in [
+        ("config.json", AccessPolicy::WorkspaceOnly),
+        ("config.local.json", AccessPolicy::AskFirst),
+        ("mcp_config.local.json", AccessPolicy::AutonomousPr),
+        ("mcp_config.json", AccessPolicy::AutonomousPr),
+    ] {
+        let file = ws.join(".devin").join(name);
+        std::fs::write(&file, "{}").unwrap();
+        let mut req = request(nested.clone(), SandboxTier::Tier0LocalTrusted);
+        req.permission_ceiling = ceiling;
+        let error = DevinCliAdapter.execute_turn(req).await.unwrap_err();
+        assert!(error.to_string().contains(name));
+        assert!(!nested.join("launched").exists());
+        std::fs::remove_file(file).unwrap();
+    }
 }
 
 #[tokio::test]
