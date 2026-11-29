@@ -818,10 +818,12 @@ impl OrchestratorEngine {
         req.channel_secret = None;
         req.channel_access_token = None;
 
-        // Rotation is crash-safe ordering: mint replacement vault handles first, commit SQLite
-        // metadata next, and only then retire superseded vault entries. If the SQLite write or
-        // any later mint fails, every replacement handle created here is rolled back and the old
-        // handle remains authoritative.
+        // Validate secrets upfront above, then commit SQLite metadata BEFORE minting any
+        // replacement vault handles. Because SQLite carries no secret columns, failed or
+        // in-flight metadata updates never persist unpublished secrets into the vault index,
+        // so neither empty-cache scans nor crash restarts can ever observe an uncommitted key.
+        let channel = self.db().update_line_channel(channel_id, req).await?;
+
         let mut rotations = Vec::new();
         for (key, secret) in [
             (LINE_SECRET_CHANNEL_SECRET, channel_secret.as_ref()),
@@ -842,21 +844,10 @@ impl OrchestratorEngine {
                 }
             }
         }
-
-        match self.db().update_line_channel(channel_id, req).await {
-            Ok(channel) => {
-                for rotation in &rotations {
-                    self.commit_line_secret_rotation(channel_id, rotation);
-                }
-                Ok(self.line_channel_view(channel).await)
-            }
-            Err(err) => {
-                for rotation in rotations.iter().rev() {
-                    self.rollback_line_secret_rotation(channel_id, rotation);
-                }
-                Err(EngineError::Db(err))
-            }
+        for rotation in &rotations {
+            self.commit_line_secret_rotation(channel_id, rotation);
         }
+        Ok(self.line_channel_view(channel).await)
     }
 
     pub async fn delete_line_channel(&self, channel_id: &str) -> EngineResult<bool> {
@@ -1205,10 +1196,12 @@ impl OrchestratorEngine {
                 continue;
             }
             summary.accepted_events += 1;
-            let processing_result = async {
+            let processing_result: Result<(), (EngineError, bool)> = async {
                 match event.event_type {
                     LineWebhookEventType::Message => {
-                        let outcome = self.process_line_message_event(&channel, &event).await?;
+                        let outcome = self
+                            .process_line_message_event(&channel, &event, &event_key)
+                            .await?;
                         summary.stored_messages += usize::from(outcome.stored_message);
                         summary.routed_messages += usize::from(outcome.routed);
                         summary.actions_created += usize::from(outcome.action_created);
@@ -1218,7 +1211,10 @@ impl OrchestratorEngine {
                         }
                     }
                     LineWebhookEventType::Postback => {
-                        let resolved = self.process_line_postback_event(&channel, &event).await?;
+                        let resolved = self
+                            .process_line_postback_event(&channel, &event)
+                            .await
+                            .map_err(|err| (err, false))?;
                         summary.postbacks_resolved += usize::from(resolved);
                     }
                     LineWebhookEventType::Join | LineWebhookEventType::Follow => {
@@ -1230,7 +1226,8 @@ impl OrchestratorEngine {
                                         LINE_PLATFORM,
                                         &external_id,
                                     )
-                                    .await?
+                                    .await
+                                    .map_err(|err| (EngineError::Db(err), false))?
                                     .is_some();
                                 let group = self
                                     .db()
@@ -1243,10 +1240,12 @@ impl OrchestratorEngine {
                                         multi_project: chat_type != "user",
                                         retention_days: 90,
                                     })
-                                    .await?;
+                                    .await
+                                    .map_err(|err| (EngineError::Db(err), false))?;
                                 if !existed {
                                     self.grant_channel_agents_group_access(&channel, &group.id)
-                                        .await?;
+                                        .await
+                                        .map_err(|err| (err, false))?;
                                 }
                             }
                         }
@@ -1254,16 +1253,18 @@ impl OrchestratorEngine {
                     }
                     _ => summary.ignored_events += 1,
                 }
-                Ok::<(), EngineError>(())
+                Ok(())
             }
             .await;
-            if let Err(err) = processing_result {
-                if let Err(rollback_err) = self
-                    .db()
-                    .delete_webhook_event_record(LINE_PLATFORM, &event_key)
-                    .await
-                {
-                    tracing::warn!(error = %rollback_err, webhook_event_id = %event_key, "failed to reopen webhook event after processing error");
+            if let Err((err, atomic_rollback_attempted)) = processing_result {
+                if !atomic_rollback_attempted {
+                    if let Err(rollback_err) = self
+                        .db()
+                        .delete_webhook_event_record(LINE_PLATFORM, &event_key)
+                        .await
+                    {
+                        tracing::warn!(error = %rollback_err, webhook_event_id = %event_key, "failed to reopen webhook event after processing error");
+                    }
                 }
                 return Err(LineWebhookError::internal(err));
             }
@@ -1352,7 +1353,8 @@ impl OrchestratorEngine {
         self: &Arc<Self>,
         channel: &LineChannelRecord,
         event: &LineWebhookEvent,
-    ) -> EngineResult<LineMessageOutcome> {
+        event_key: &str,
+    ) -> Result<LineMessageOutcome, (EngineError, bool)> {
         let mut outcome = LineMessageOutcome::default();
         let Some(message) = event.message.as_ref() else {
             return Ok(outcome);
@@ -1366,7 +1368,8 @@ impl OrchestratorEngine {
         let existed = self
             .db()
             .get_external_chat_group_by_external_id(LINE_PLATFORM, &external_chat_id)
-            .await?
+            .await
+            .map_err(|err| (EngineError::Db(err), false))?
             .is_some();
         let group = self
             .db()
@@ -1379,10 +1382,12 @@ impl OrchestratorEngine {
                 multi_project: chat_type != "user",
                 retention_days: 90,
             })
-            .await?;
+            .await
+            .map_err(|err| (EngineError::Db(err), false))?;
         if !existed {
             self.grant_channel_agents_group_access(channel, &group.id)
-                .await?;
+                .await
+                .map_err(|err| (err, false))?;
         }
 
         let raw_text = message.text.clone().unwrap_or_default();
@@ -1417,7 +1422,8 @@ impl OrchestratorEngine {
                 mentions,
                 created_at: line_event_time(event.timestamp),
             })
-            .await?;
+            .await
+            .map_err(|err| (EngineError::Db(err), false))?;
         outcome.stored_message = inserted;
         if !inserted {
             // LINE redelivers webhooks and large deployments may connect more than one OA channel
@@ -1439,19 +1445,29 @@ impl OrchestratorEngine {
         match processing_result {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
+                // Atomically compensate BOTH the newly inserted canonical message and the
+                // webhook delivery claim in one BEGIN IMMEDIATE transaction. If that atomic
+                // rollback fails, return `atomic_rollback_attempted = true` so the caller
+                // never deletes the webhook claim without also removing the message row.
                 if let Err(delete_err) = self
                     .db()
-                    .delete_external_chat_message_by_external_id(&group.id, &message.id)
+                    .delete_external_chat_message_and_webhook_event_tx(
+                        LINE_PLATFORM,
+                        event_key,
+                        &group.id,
+                        &message.id,
+                    )
                     .await
                 {
                     tracing::warn!(
                         group_id = %group.id,
                         external_message_id = %message.id,
+                        webhook_event_id = %event_key,
                         error = %delete_err,
-                        "failed to compensate newly inserted LINE message after routing failure"
+                        "failed to atomically compensate LINE message and webhook claim after routing failure"
                     );
                 }
-                Err(err)
+                Err((err, true))
             }
         }
     }
@@ -1515,15 +1531,19 @@ impl OrchestratorEngine {
                         "💧 น้องหยดน้ำยังไม่แน่ใจว่าต้องการ agent ตัวไหน กรุณาเมนชั่นชื่อ agent ให้ชัดเจนค่ะ",
                         None,
                     );
-                    self.send_line_messages(
-                        channel,
-                        external_chat_id,
-                        event.reply_token.as_deref(),
-                        &[text],
-                        None,
-                        Some(&group.id),
-                    )
-                    .await?;
+                    if let Err(err) = self
+                        .send_line_messages(
+                            channel,
+                            external_chat_id,
+                            event.reply_token.as_deref(),
+                            &[text],
+                            None,
+                            Some(&group.id),
+                        )
+                        .await
+                    {
+                        tracing::warn!(channel_id = %channel.id, error = %err, "failed to send LINE agent-selection hint");
+                    }
                     return Ok(outcome);
                 }
             }
@@ -1563,6 +1583,9 @@ impl OrchestratorEngine {
                 ProjectStartConfirmationMode::AlwaysConfirm,
                 Some(project_id),
             ) => {
+                // Perform all fallible DB reads BEFORE committing the durable action+attention
+                // transaction so no post-commit DB read can fail and trigger duplicate retries.
+                let project = self.db().get_project(&project_id).await?;
                 let action = self
                     .create_pending_project_action(
                         channel,
@@ -1571,13 +1594,12 @@ impl OrchestratorEngine {
                         &sender_external_id,
                         CONFIRM_PROJECT_START_ACTION,
                         &cleaned_prompt,
-                        vec![project_id.clone()],
+                        vec![project.id.clone()],
                         message.quote_token.clone(),
                     )
                     .await?;
                 outcome.action_created = true;
-                let project = self.db().get_project(&project_id).await?;
-                let card = build_project_confirm_flex(&LineProjectConfirmFlexInput {
+                match build_project_confirm_flex(&LineProjectConfirmFlexInput {
                     action_id: action.id.clone(),
                     agent_name: agent.name.clone(),
                     project_id: project.id.clone(),
@@ -1588,19 +1610,26 @@ impl OrchestratorEngine {
                         .unwrap_or_else(|| "(no repository)".to_string()),
                     task_summary: cleaned_prompt.clone(),
                     sender: sender_override_for(channel, Some(&agent)),
-                })
-                .map_err(|err| {
-                    EngineError::InvalidState(format!("cannot build LINE confirm card: {err}"))
-                })?;
-                self.send_line_messages(
-                    channel,
-                    external_chat_id,
-                    event.reply_token.as_deref(),
-                    &[card],
-                    Some(&agent),
-                    Some(&group.id),
-                )
-                .await?;
+                }) {
+                    Ok(card) => {
+                        if let Err(err) = self
+                            .send_line_messages(
+                                channel,
+                                external_chat_id,
+                                event.reply_token.as_deref(),
+                                &[card],
+                                Some(&agent),
+                                Some(&group.id),
+                            )
+                            .await
+                        {
+                            tracing::warn!(action_id = %action.id, error = %err, "failed to deliver LINE confirm card after durable action commit");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(action_id = %action.id, error = %err, "failed to build LINE confirm card after durable action commit");
+                    }
+                }
             }
             (ProjectConfidenceLevel::High, _, Some(project_id)) => {
                 self.start_project_bound_thread(
@@ -1626,7 +1655,7 @@ impl OrchestratorEngine {
                     // Even with zero assigned projects, the operator needs a durable Needs You
                     // trail instead of a vanished chat message. It cannot be approved until the
                     // roster is fixed, but it can be reviewed/rejected centrally.
-                    let _action = self
+                    let action = self
                         .create_pending_project_action(
                             channel,
                             group,
@@ -1643,15 +1672,19 @@ impl OrchestratorEngine {
                         "💧 ยังไม่มีโปรเจกต์ที่ assign ให้ agent นี้ กรุณาสร้างและ assign โปรเจกต์ใน OpenSUI ก่อนค่ะ",
                         None,
                     );
-                    self.send_line_messages(
-                        channel,
-                        external_chat_id,
-                        event.reply_token.as_deref(),
-                        &[text],
-                        Some(&agent),
-                        Some(&group.id),
-                    )
-                    .await?;
+                    if let Err(err) = self
+                        .send_line_messages(
+                            channel,
+                            external_chat_id,
+                            event.reply_token.as_deref(),
+                            &[text],
+                            Some(&agent),
+                            Some(&group.id),
+                        )
+                        .await
+                    {
+                        tracing::warn!(action_id = %action.id, error = %err, "failed to deliver LINE empty-roster notice after durable action commit");
+                    }
                     return Ok(outcome);
                 }
                 let action = self
@@ -1667,7 +1700,7 @@ impl OrchestratorEngine {
                     )
                     .await?;
                 outcome.action_created = true;
-                let card = self
+                match self
                     .build_project_picker_card(
                         &action,
                         &agent,
@@ -1675,16 +1708,27 @@ impl OrchestratorEngine {
                         resolution.candidates,
                         channel,
                     )
-                    .await?;
-                self.send_line_messages(
-                    channel,
-                    external_chat_id,
-                    event.reply_token.as_deref(),
-                    &[card],
-                    Some(&agent),
-                    Some(&group.id),
-                )
-                .await?;
+                    .await
+                {
+                    Ok(card) => {
+                        if let Err(err) = self
+                            .send_line_messages(
+                                channel,
+                                external_chat_id,
+                                event.reply_token.as_deref(),
+                                &[card],
+                                Some(&agent),
+                                Some(&group.id),
+                            )
+                            .await
+                        {
+                            tracing::warn!(action_id = %action.id, error = %err, "failed to deliver LINE project picker card after durable action commit");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(action_id = %action.id, error = %err, "failed to build LINE project picker card after durable action commit");
+                    }
+                }
             }
         }
         Ok(outcome)
@@ -2883,7 +2927,12 @@ mod tests {
         let providers = ProviderRegistry::new();
         providers.register(Arc::new(MockProviderAdapter::echo("mock")));
         let redaction = RedactionRegistry::new();
-        let vault = SecretBroker::new(redaction.clone());
+        let vault = SecretBroker::new_file_backed(
+            tmp.path().join("vault.key"),
+            tmp.path().join("vault-secrets.json"),
+            redaction.clone(),
+        )
+        .unwrap();
         let engine = OrchestratorEngine::new_with_security(
             db.clone(),
             providers,
@@ -3217,17 +3266,38 @@ mod tests {
                 .await
         });
 
-        // While SQLite metadata commit is write-blocked, concurrent readers must still see
-        // only the old authoritative id. The replacement vault handle is not publishable yet.
+        // While SQLite metadata commit is write-blocked, concurrent readers AND empty-cache/
+        // restart vault scans must NEVER see an uncommitted replacement handle in the vault index.
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let in_flight = fixture.engine.cached_line_secret_ids(&channel_id);
         assert_eq!(in_flight.channel_secret_id, before.channel_secret_id);
+        assert_eq!(
+            fixture
+                .engine
+                .load_line_secret_ids_from_vault_index(&channel_id)
+                .channel_secret_id,
+            before.channel_secret_id,
+            "uncommitted replacement secret must not be written to vault before SQLite commit"
+        );
 
         write_tx.rollback().await.unwrap();
         let failed = update_handle.await.unwrap();
         assert!(failed.is_err(), "fault-injected metadata update must fail");
-        let after_failure = fixture.engine.cached_line_secret_ids(&channel_id);
-        assert_eq!(after_failure.channel_secret_id, before.channel_secret_id);
+        // Clear the in-memory secret ID cache to simulate an empty-cache / crash-restart scan
+        // against the vault index and verify ONLY the original committed secret exists.
+        fixture
+            .engine
+            .line_channel_secret_ids
+            .write()
+            .unwrap()
+            .clear();
+        assert_eq!(
+            fixture
+                .engine
+                .load_line_secret_ids_from_vault_index(&channel_id)
+                .channel_secret_id,
+            before.channel_secret_id
+        );
         assert_eq!(
             fixture
                 .engine
@@ -3236,6 +3306,52 @@ mod tests {
                 .as_deref(),
             Some("rotation-old-secret")
         );
+        let after_failure = fixture.engine.cached_line_secret_ids(&channel_id);
+        assert_eq!(after_failure.channel_secret_id, before.channel_secret_id);
+
+        // Also test a channel starting with NO secret stored (empty cache): a failed rotation
+        // must leave ZERO handles in the vault index for that scope.
+        let empty_channel = fixture
+            .engine
+            .create_line_channel(CreateLineChannelRequest {
+                name: "empty-secret-channel".into(),
+                routing_mode: LineRoutingMode::Dedicated,
+                agent_id: None,
+                bot_user_id: None,
+                bot_display_name: None,
+                mention_aliases: Vec::new(),
+                owner_user_ids: Vec::new(),
+                allowed_approver_user_ids: Vec::new(),
+                allowed_group_ids: Vec::new(),
+                approval_actor_policy: ApprovalActorPolicy::OwnerAndAllowedOnly,
+                default_confirmation_mode: ProjectStartConfirmationMode::AlwaysConfirm,
+                channel_secret: None,
+                channel_access_token: None,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+        assert!(fixture
+            .engine
+            .update_line_channel(
+                &empty_channel.channel.id,
+                UpdateLineChannelRequest {
+                    channel_secret: Some(RedactedSecret::new("uncommitted-first-secret")),
+                    ..UpdateLineChannelRequest::default()
+                },
+            )
+            .await
+            .is_err());
+        assert!(fixture
+            .engine
+            .load_line_secret_ids_from_vault_index(&empty_channel.channel.id)
+            .channel_secret_id
+            .is_none());
+        assert!(fixture
+            .engine
+            .resolve_line_secret(&empty_channel.channel.id, LINE_SECRET_CHANNEL_SECRET)
+            .unwrap()
+            .is_none());
 
         sqlx::query("DROP TRIGGER fail_line_channel_update")
             .execute(fixture.db.pool())
@@ -3447,6 +3563,150 @@ mod tests {
         let set: UpdateExternalChatGroupRequest =
             serde_json::from_str(r#"{"default_project_id":"proj-1"}"#).unwrap();
         assert_eq!(set.default_project_id, Some(Some("proj-1".into())));
+    }
+
+    #[tokio::test]
+    async fn atomic_message_and_webhook_compensation_prevents_split_rollback_state() {
+        let fixture = engine_fixture().await;
+        let agent = create_agent(&fixture.db, "mizu-atomic-comp").await;
+        let project = create_project(&fixture.db, "shop-web", &fixture.repo_path).await;
+        fixture
+            .db
+            .set_project_agents(
+                &project.id,
+                &[ProjectAgentAssignmentInput {
+                    agent_id: agent.id.clone(),
+                    role_in_project: "lead".into(),
+                    is_primary: true,
+                }],
+            )
+            .await
+            .unwrap();
+        let channel =
+            create_line_channel(&fixture.engine, Some(agent.id.clone()), "atomic-comp-secret")
+                .await;
+        let body = serde_json::to_vec(&json!({
+            "destination": "Ubot",
+            "events": [{
+                "type": "message",
+                "webhookEventId": "evt-atomic-comp-1",
+                "timestamp": 1730000000000i64,
+                "source": { "type": "user", "userId": "Uowner" },
+                "message": { "id": "msg-atomic-comp-1", "type": "text", "text": "fix shop-web login" }
+            }]
+        }))
+        .unwrap();
+        let sig = sign("atomic-comp-secret", &body);
+
+        // Fail both action insertion AND message deletion so atomic compensation cannot commit.
+        // Neither external_chat_messages nor external_webhook_events may be half-deleted.
+        sqlx::query(
+            "CREATE TRIGGER fail_action_insert BEFORE INSERT ON pending_channel_actions BEGIN SELECT RAISE(ABORT,'fault injected action'); END",
+        )
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_msg_delete BEFORE DELETE ON external_chat_messages BEGIN SELECT RAISE(ABORT,'fault injected message delete'); END",
+        )
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+
+        let err = fixture
+            .engine
+            .ingest_line_webhook(&channel.channel.id, &body, &sig)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LineWebhookError::Internal(_)));
+
+        let msg_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_chat_messages WHERE external_message_id = 'msg-atomic-comp-1'",
+        )
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+        let claim_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_webhook_events WHERE webhook_event_id = 'evt-atomic-comp-1'",
+        )
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(msg_count, 1, "message stayed when atomic rollback failed");
+        assert_eq!(
+            claim_count, 1,
+            "webhook claim must NOT be deleted when message compensation failed"
+        );
+
+        // Now test a second event where message deletion succeeds: BOTH rows roll back
+        // atomically and a subsequent retry succeeds exactly once with 1 action & 1 message.
+        sqlx::query("DROP TRIGGER fail_msg_delete")
+            .execute(fixture.db.pool())
+            .await
+            .unwrap();
+        let body2 = serde_json::to_vec(&json!({
+            "destination": "Ubot",
+            "events": [{
+                "type": "message",
+                "webhookEventId": "evt-atomic-comp-2",
+                "timestamp": 1730000001000i64,
+                "source": { "type": "user", "userId": "Uowner" },
+                "message": { "id": "msg-atomic-comp-2", "type": "text", "text": "fix shop-web checkout" }
+            }]
+        }))
+        .unwrap();
+        let sig2 = sign("atomic-comp-secret", &body2);
+        assert!(matches!(
+            fixture
+                .engine
+                .ingest_line_webhook(&channel.channel.id, &body2, &sig2)
+                .await
+                .unwrap_err(),
+            LineWebhookError::Internal(_)
+        ));
+        let msg2_after_fail: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_chat_messages WHERE external_message_id = 'msg-atomic-comp-2'",
+        )
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+        let claim2_after_fail: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM external_webhook_events WHERE webhook_event_id = 'evt-atomic-comp-2'",
+        )
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(msg2_after_fail, 0);
+        assert_eq!(claim2_after_fail, 0);
+
+        sqlx::query("DROP TRIGGER fail_action_insert")
+            .execute(fixture.db.pool())
+            .await
+            .unwrap();
+        let retry = fixture
+            .engine
+            .ingest_line_webhook(&channel.channel.id, &body2, &sig2)
+            .await
+            .unwrap();
+        assert_eq!(retry.stored_messages, 1);
+        assert_eq!(retry.actions_created, 1);
+        // Redelivery after commit is deduplicated cleanly with zero duplicate actions.
+        let redelivery = fixture
+            .engine
+            .ingest_line_webhook(&channel.channel.id, &body2, &sig2)
+            .await
+            .unwrap();
+        assert_eq!(redelivery.duplicate_events, 1);
+        assert_eq!(redelivery.actions_created, 0);
+        assert_eq!(
+            fixture
+                .db
+                .list_pending_channel_actions(Some(PendingChannelActionStatus::Pending))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

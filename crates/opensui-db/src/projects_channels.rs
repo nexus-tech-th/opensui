@@ -941,6 +941,60 @@ impl Database {
         Ok(())
     }
 
+    /// Atomically compensate BOTH a newly inserted canonical external message AND its
+    /// webhook delivery claim in one `BEGIN IMMEDIATE` transaction. Either both rows are
+    /// removed together (allowing a clean provider retry) or neither is removed, preventing
+    /// a split state where a retry sees a surviving message as duplicate and drops routing.
+    pub async fn delete_external_chat_message_and_webhook_event_tx(
+        &self,
+        platform: &str,
+        webhook_event_id: &str,
+        group_id: &str,
+        external_message_id: &str,
+    ) -> DbResult<()> {
+        require_nonempty(platform, "webhook platform")?;
+        require_nonempty(webhook_event_id, "webhook event id")?;
+        let now = fmt_dt(Utc::now());
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let deleted = sqlx::query(
+            r#"
+            DELETE FROM external_chat_messages
+            WHERE group_id = ? AND external_message_id = ?
+            "#,
+        )
+        .bind(group_id)
+        .bind(external_message_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if deleted > 0 {
+            sqlx::query(
+                r#"
+                UPDATE external_chat_groups
+                SET last_message_at = (
+                        SELECT MAX(created_at) FROM external_chat_messages WHERE group_id = ?
+                    ),
+                    updated_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(group_id)
+            .bind(&now)
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "DELETE FROM external_webhook_events WHERE platform = ? AND webhook_event_id = ?",
+        )
+        .bind(platform)
+        .bind(webhook_event_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Return recent messages in chronological ascending order. When `before_message_id`
     /// is present, the window strictly precedes that stable `(created_at,rowid)` position.
     pub async fn list_recent_external_messages(
