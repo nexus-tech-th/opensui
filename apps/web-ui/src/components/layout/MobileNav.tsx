@@ -27,7 +27,7 @@ export function MobileNav() {
             <span className={cx('relative grid h-6 w-12 place-items-center rounded-full transition-colors', active && 'bg-accent-soft')}>
               <Icon className="size-5" strokeWidth={active ? 2.2 : 1.8} />
               {badge > 0 && (
-                <span className="absolute -top-1 right-1 grid h-4 min-w-4 place-items-center rounded-full bg-[#f43f5e] px-1 text-[10px] leading-none font-semibold text-white tabular-nums ring-2 ring-shell" aria-hidden>
+                <span className="absolute -top-1 right-1 grid h-4 min-w-4 place-items-center rounded-full bg-rose-700 px-1 text-[10px] leading-none font-semibold text-white tabular-nums ring-2 ring-shell" aria-hidden>
                   {badge}
                 </span>
               )}

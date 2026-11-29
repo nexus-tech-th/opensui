@@ -3109,6 +3109,13 @@ impl OrchestratorEngine {
                 "snooze requires snoozed_until".into(),
             ));
         }
+        if request.action == ThreadOrganizeAction::SetInteractionMode
+            && request.interaction_mode.is_none()
+        {
+            return Err(EngineError::InvalidState(
+                "set_interaction_mode requires interaction_mode".into(),
+            ));
+        }
         let thread = self
             .db
             .organize_thread(
@@ -4134,6 +4141,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
             "unarchive" => ThreadOrganizeAction::Unarchive,
             "mark_unread" => ThreadOrganizeAction::MarkUnread,
             "mark_read" => ThreadOrganizeAction::MarkRead,
+            "set_interaction_mode" => ThreadOrganizeAction::SetInteractionMode,
             other => {
                 return Err(McpError::InvalidParams(format!(
                     "unknown organize action '{other}'"

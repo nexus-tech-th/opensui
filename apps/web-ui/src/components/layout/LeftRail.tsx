@@ -110,7 +110,7 @@ export function LeftRail() {
               {active && <span className="absolute top-2.5 bottom-2.5 -left-2 w-[3px] rounded-r-full bg-accent-bright" aria-hidden />}
               <Icon className="size-[19px]" strokeWidth={active ? 2.2 : 1.8} />
               {badge > 0 && (
-                <span className="absolute top-1 right-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-[#f43f5e] px-1 text-[10px] leading-none font-semibold text-white tabular-nums ring-2 ring-shell" aria-hidden>
+                <span className="absolute top-1 right-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-rose-700 px-1 text-[10px] leading-none font-semibold text-white tabular-nums ring-2 ring-shell" aria-hidden>
                   {badge}
                 </span>
               )}

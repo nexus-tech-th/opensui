@@ -236,13 +236,34 @@ async fn thread_organize_search_and_fork_http_endpoints() {
         r,
         Method::PATCH,
         &organize,
-        Some(json!({"action": "pin", "interaction_mode": "plan"})),
+        Some(json!({"action": "set_interaction_mode", "interaction_mode": "plan"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let thread: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(thread["interaction_mode"], "plan");
     assert_eq!(thread["pinned"], true);
+
+    let (status, body) = request(
+        r,
+        Method::PATCH,
+        &organize,
+        Some(json!({"action": "set_interaction_mode", "interaction_mode": "default"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let thread: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(thread["interaction_mode"], "default");
+    assert_eq!(thread["pinned"], true);
+
+    let (status, _) = request(
+        r,
+        Method::PATCH,
+        &organize,
+        Some(json!({"action": "set_interaction_mode"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, _) = request(
         r,

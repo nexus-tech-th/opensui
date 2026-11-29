@@ -1830,6 +1830,7 @@ async fn organize_thread(
         "unarchive" => ThreadOrganizeAction::Unarchive,
         "mark_unread" => ThreadOrganizeAction::MarkUnread,
         "mark_read" => ThreadOrganizeAction::MarkRead,
+        "set_interaction_mode" => ThreadOrganizeAction::SetInteractionMode,
         other => {
             return Err((
                 StatusCode::BAD_REQUEST,

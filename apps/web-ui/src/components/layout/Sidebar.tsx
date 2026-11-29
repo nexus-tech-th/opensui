@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react';
-import { BellRing, ChevronDown, ChevronRight, CirclePause, Folder, Pin, PinOff, Plus, RefreshCw, Settings, X } from 'lucide-react';
+import { useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
+import { BellRing, ChevronDown, ChevronRight, CirclePause, Folder, FolderInput, Pin, PinOff, Plus, RefreshCw, Settings, X } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { demoFolderTree } from '../../lib/demo-data';
 import { sortAttention } from '../../lib/status';
@@ -9,7 +9,8 @@ import type { Agent, AgentStatus } from '../../types/protocol';
 import { DropletView, useDropletOccluder } from '../sui-droplet-3d';
 import { PanelError } from '../ui/PanelError';
 import { StatusDot } from '../ui/primitives';
-import { deriveWorkspaceFolders, type FolderNode } from './folders';
+import { ChannelsSection } from './ChannelsSection';
+import { deriveWorkspaceFolders, findFolderForAgent, flattenFolders, moveAgentToFolder, type FlatFolder, type FolderNode } from './folders';
 import { ThemeToggle } from './ThemeToggle';
 
 const BUSY_STATUSES: AgentStatus[] = [
@@ -39,7 +40,7 @@ function PinButton({ agent, pinned, className }: { agent: Agent; pinned: boolean
       aria-pressed={pinned}
       title={`${pinned ? 'Unpin' : 'Pin'} ${agent.name}`}
       className={cx(
-        'absolute grid size-6 place-items-center rounded-md border border-line bg-raised text-ink-3 opacity-0 shadow-sm transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:text-ink focus-visible:opacity-100',
+        'absolute grid size-6 place-items-center rounded-md border border-line bg-raised text-ink-3 opacity-0 shadow-sm transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100 hover:text-ink focus-visible:opacity-100',
         className,
       )}
     >
@@ -124,22 +125,103 @@ function Hint({ children }: { children: ReactNode }) {
   return <p className="hint px-1.5 py-1">{children}</p>;
 }
 
-function FolderNodeView({ node, depth, open, toggle }: { node: FolderNode; depth: number; open: Record<string, boolean>; toggle: (id: string, expanded: boolean) => void }) {
-  const { state, selectAgent } = useWorkspace();
-  // Only the top level starts open, so the tree stays a map rather than a second roster.
-  const expanded = open[node.id] ?? depth < 1;
+interface FolderTreeInteractions {
+  dragAgentId: string | null;
+  dropFolderId: string | null;
+  moveOpenAgentId: string | null;
+  options: FlatFolder[];
+  onDragStart: (agentId: string, event: DragEvent<HTMLElement>) => void;
+  onDragEnd: () => void;
+  onFolderDragOver: (folderId: string, event: DragEvent<HTMLElement>) => void;
+  onFolderDragLeave: (event: DragEvent<HTMLElement>) => void;
+  onFolderDrop: (folderId: string, event: DragEvent<HTMLElement>) => void;
+  onMoveOpen: (agentId: string | null) => void;
+  onMoveAgent: (agentId: string, folderId: string) => void;
+}
+
+function FolderAgentRow({ agent, depth, folderId, interactions }: { agent: Agent; depth: number; folderId: string; interactions: FolderTreeInteractions }) {
+  const { selectAgent } = useWorkspace();
+  const open = interactions.moveOpenAgentId === agent.id;
+  return (
+    <div
+      draggable
+      onDragStart={(event) => interactions.onDragStart(agent.id, event)}
+      onDragEnd={interactions.onDragEnd}
+      data-drag-agent={agent.id}
+      className="group rounded-md"
+    >
+      <div className="flex items-center">
+        <button
+          type="button"
+          onClick={() => selectAgent(agent.id)}
+          className="ghost-button h-7 min-w-0 flex-1 justify-start gap-2 pr-1 text-ink-2 max-md:min-h-11"
+          style={{ paddingLeft: `${depth * 14 + 28}px` }}
+          title={`Open ${agent.name}`}
+        >
+          <span className="size-2 shrink-0 rounded-full" style={{ background: agent.droplet_config.primary_color }} aria-hidden />
+          <span className="truncate">{agent.name}</span>
+          <StatusDot status={agent.status} className="ml-auto" />
+        </button>
+        <button
+          type="button"
+          onClick={() => interactions.onMoveOpen(open ? null : agent.id)}
+          aria-label={`Move ${agent.name} to folder`}
+          aria-expanded={open}
+          title={`Move ${agent.name} to folder`}
+          className="ghost-button mr-1 size-6 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 max-md:size-11 max-md:opacity-100"
+        >
+          <FolderInput className="size-3.5" />
+        </button>
+      </div>
+      {open && (
+        <div role="group" aria-label={`Move ${agent.name} to folder`} className="card mx-1 mb-1 p-1">
+          <div className="eyebrow px-1.5 py-1">Move to folder</div>
+          {interactions.options.map(({ node: target, depth: targetDepth }) => {
+            const current = target.id === folderId;
+            return (
+              <button
+                key={target.id}
+                type="button"
+                disabled={current}
+                onClick={() => interactions.onMoveAgent(agent.id, target.id)}
+                className="ghost-button h-7 w-full justify-start pr-2 text-xs text-ink-2 disabled:opacity-45 max-md:min-h-11"
+                style={{ paddingLeft: `${targetDepth * 12 + 6}px` }}
+                title={target.id}
+              >
+                <Folder className="size-3 shrink-0 text-ink-3" />
+                <span className="truncate">{target.name}</span>
+                {current && <span className="ml-auto text-[10px] text-ink-3">current</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FolderNodeView({ node, depth, open, toggle, interactions }: { node: FolderNode; depth: number; open: Record<string, boolean>; toggle: (id: string, expanded: boolean) => void; interactions: FolderTreeInteractions }) {
+  const { state } = useWorkspace();
+  // The first two levels start open, so the workspace leaf is visible while grandchildren stay tucked away.
+  const expanded = open[node.id] ?? depth < 2;
   const agents = node.agentIds
     .map((id) => state.agents.find((agent) => agent.id === id))
     .filter((agent): agent is Agent => Boolean(agent));
   const Chevron = expanded ? ChevronDown : ChevronRight;
 
   return (
-    <div className="select-none">
+    <div
+      className={cx('select-none rounded-lg transition-colors', interactions.dropFolderId === node.id && 'bg-accent-soft ring-1 ring-accent-line ring-inset')}
+      data-folder-drop-target={node.id}
+      onDragOver={(event) => interactions.onFolderDragOver(node.id, event)}
+      onDragLeave={interactions.onFolderDragLeave}
+      onDrop={(event) => interactions.onFolderDrop(node.id, event)}
+    >
       <button
         type="button"
         onClick={() => toggle(node.id, expanded)}
         aria-expanded={expanded}
-        className="ghost-button h-7 w-full justify-start gap-1.5 pr-2 text-ink-2"
+        className="ghost-button h-7 w-full justify-start gap-1.5 pr-2 text-ink-2 max-md:min-h-11"
         style={{ paddingLeft: `${depth * 14 + 6}px` }}
       >
         <Chevron className="size-3.5 shrink-0 text-ink-3" />
@@ -154,20 +236,10 @@ function FolderNodeView({ node, depth, open, toggle }: { node: FolderNode; depth
       {expanded && (
         <div>
           {agents.map((agent) => (
-            <button
-              key={`${node.id}-${agent.id}`}
-              type="button"
-              onClick={() => selectAgent(agent.id)}
-              className="ghost-button h-7 w-full justify-start gap-2 pr-2 text-ink-2"
-              style={{ paddingLeft: `${depth * 14 + 28}px` }}
-            >
-              <span className="size-2 shrink-0 rounded-full" style={{ background: agent.droplet_config.primary_color }} aria-hidden />
-              <span className="truncate">{agent.name}</span>
-              <StatusDot status={agent.status} className="ml-auto" />
-            </button>
+            <FolderAgentRow key={`${node.id}-${agent.id}`} agent={agent} depth={depth} folderId={node.id} interactions={interactions} />
           ))}
           {node.children.map((child) => (
-            <FolderNodeView key={child.id} node={child} depth={depth + 1} open={open} toggle={toggle} />
+            <FolderNodeView key={child.id} node={child} depth={depth + 1} open={open} toggle={toggle} interactions={interactions} />
           ))}
         </div>
       )}
@@ -199,7 +271,7 @@ function PauseAllControl() {
       <button
         ref={triggerRef}
         type="button"
-        className="ghost-button size-8 max-md:size-10"
+        className="ghost-button size-8 max-md:size-11"
         onClick={() => setConfirming((value) => !value)}
         disabled={state.agents.length === 0 || Boolean(state.busy['pause-all'])}
         aria-expanded={confirming}
@@ -260,7 +332,7 @@ function NeedsYouPill() {
         <span className="flex items-center gap-1.5">
           <span className="text-[13px] leading-tight font-semibold text-ink">Needs You</span>
           {waiting && (
-            <span className="grid h-4 min-w-4 place-items-center rounded-full bg-[#f43f5e] px-1 text-[10px] leading-none font-semibold text-white tabular-nums">
+            <span className="grid h-4 min-w-4 place-items-center rounded-full bg-rose-700 px-1 text-[10px] leading-none font-semibold text-white tabular-nums">
               {unknown ? '?' : open.length}
             </span>
           )}
@@ -272,6 +344,27 @@ function NeedsYouPill() {
       <ChevronRight className="size-4 shrink-0 text-ink-3" />
     </button>
   );
+}
+
+const FOLDER_OVERRIDES_KEY = 'opensui.folderAssignments';
+export const FOLDER_DRAG_MIME = 'application/x-opensui-agent-id';
+
+function readFolderOverrides(): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(FOLDER_OVERRIDES_KEY) ?? '{}');
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[0] === 'string' && typeof entry[1] === 'string'));
+  } catch {
+    return {};
+  }
+}
+
+function writeFolderOverrides(overrides: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(FOLDER_OVERRIDES_KEY, JSON.stringify(overrides));
+  } catch {
+    // Folder placement is a convenience preference; a full or unavailable store must not break the roster.
+  }
 }
 
 export function Sidebar() {
@@ -290,13 +383,76 @@ export function Sidebar() {
     .filter((agent) => !pinnedIds.includes(agent.id))
     .sort((a, b) => Number(isBusy(b)) - Number(isBusy(a)));
   const working = state.agents.filter(isBusy).length;
-  const folders = useMemo(
+  const [folderOverrides, setFolderOverrides] = useState<Record<string, string>>(readFolderOverrides);
+  const [dragAgentId, setDragAgentId] = useState<string | null>(null);
+  const [dropFolderId, setDropFolderId] = useState<string | null>(null);
+  const [moveOpenAgentId, setMoveOpenAgentId] = useState<string | null>(null);
+  const baseFolders = useMemo(
     () => (state.connectionMode === 'demo' ? demoFolderTree : deriveWorkspaceFolders(state.agents)),
     [state.connectionMode, state.agents],
   );
+  const folders = useMemo(() => {
+    let tree = baseFolders;
+    Object.entries(folderOverrides).forEach(([agentId, folderId]) => {
+      tree = moveAgentToFolder(tree, agentId, folderId);
+    });
+    return tree;
+  }, [baseFolders, folderOverrides]);
+  const folderOptions = useMemo(() => flattenFolders(folders), [folders]);
   const chip = connectionChip(state);
   const treeLabel = state.connectionMode === 'demo' ? 'Folders (demo)' : 'Workspaces';
   const toggle = (id: string, expanded: boolean) => setOpenFolders((current) => ({ ...current, [id]: !expanded }));
+
+  const moveAgentTo = (agentId: string, folderId: string) => {
+    const original = findFolderForAgent(baseFolders, agentId);
+    const next = { ...folderOverrides };
+    if (original?.id === folderId) delete next[agentId];
+    else next[agentId] = folderId;
+    writeFolderOverrides(next);
+    setFolderOverrides(next);
+    setMoveOpenAgentId(null);
+    setDropFolderId(null);
+    setDragAgentId(null);
+  };
+
+  const folderInteractions: FolderTreeInteractions = {
+    dragAgentId,
+    dropFolderId,
+    moveOpenAgentId,
+    options: folderOptions,
+    onDragStart: (agentId, event) => {
+      setDragAgentId(agentId);
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData(FOLDER_DRAG_MIME, agentId);
+        event.dataTransfer.setData('text/plain', agentId);
+      }
+    },
+    onDragEnd: () => {
+      setDragAgentId(null);
+      setDropFolderId(null);
+    },
+    onFolderDragOver: (folderId, event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+      if (dropFolderId !== folderId) setDropFolderId(folderId);
+    },
+    onFolderDragLeave: (event) => {
+      const related = event.relatedTarget;
+      if (!(related instanceof Node) || !event.currentTarget.contains(related)) setDropFolderId(null);
+    },
+    onFolderDrop: (folderId, event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const agentId = event.dataTransfer?.getData(FOLDER_DRAG_MIME) || event.dataTransfer?.getData('text/plain') || dragAgentId;
+      if (agentId) moveAgentTo(agentId, folderId);
+      setDragAgentId(null);
+      setDropFolderId(null);
+    },
+    onMoveOpen: setMoveOpenAgentId,
+    onMoveAgent: moveAgentTo,
+  };
 
   return (
     <>
@@ -331,7 +487,7 @@ export function Sidebar() {
             <PauseAllControl />
             <button
               type="button"
-              className="ghost-button size-8 max-md:size-10"
+              className="ghost-button size-8 max-md:size-11"
               onClick={() => void refreshWorkspace()}
               disabled={state.refreshing}
               aria-label="Refresh workspace data"
@@ -339,7 +495,7 @@ export function Sidebar() {
             >
               <RefreshCw className={cx('size-4', state.refreshing && 'animate-spin')} />
             </button>
-            <button type="button" className="ghost-button size-10 md:hidden" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar">
+            <button type="button" className="ghost-button size-11 md:hidden" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar">
               <X className="size-4" />
             </button>
           </div>
@@ -373,6 +529,8 @@ export function Sidebar() {
             )}
           </div>
 
+          <ChannelsSection />
+
           <button type="button" onClick={() => setTreeOpen((value) => !value)} aria-expanded={treeOpen} className="mt-4 mb-1 flex w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-left hover:bg-hover">
             <span className="eyebrow">{treeLabel}</span>
             {treeOpen ? <ChevronDown className="size-3 text-ink-3" /> : <ChevronRight className="size-3 text-ink-3" />}
@@ -380,7 +538,7 @@ export function Sidebar() {
           {treeOpen && (
             <div>
               {folders.map((node) => (
-                <FolderNodeView key={node.id} node={node} depth={0} open={openFolders} toggle={toggle} />
+                <FolderNodeView key={node.id} node={node} depth={0} open={openFolders} toggle={toggle} interactions={folderInteractions} />
               ))}
               {folders.length === 0 && <Hint>Folders appear from your droplets’ real workspace paths.</Hint>}
             </div>

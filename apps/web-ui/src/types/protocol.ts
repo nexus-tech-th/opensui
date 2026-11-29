@@ -1180,7 +1180,8 @@ export type ThreadOrganizeAction =
   | 'archive'
   | 'unarchive'
   | 'mark_unread'
-  | 'mark_read';
+  | 'mark_read'
+  | 'set_interaction_mode';
 
 export type InteractionMode = 'default' | 'plan';
 
@@ -1192,8 +1193,7 @@ export interface ThreadOrganizeRequest {
 
 export interface ThreadForkRequest {
   title?: string;
-  agent_id?: string;
-  source_point?: string;
+  up_to_message_id?: string;
 }
 
 export interface ThreadSearchHitDto {

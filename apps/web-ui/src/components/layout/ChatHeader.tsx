@@ -1,12 +1,16 @@
-import { GitBranch, Menu, Plus, ShieldCheck, ShieldQuestion, Shrink, Sunrise, Wand2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { GitBranch, HeartHandshake, Menu, Plus, ShieldCheck, ShieldQuestion, Shrink, Sunrise, Wand2 } from 'lucide-react';
 import { cx, percent, statusLabel } from '../../lib/utils';
 import { accessPolicyLabel, ACCESS_POLICY_LABELS, activeSandboxTierLabel, providerColor, sandboxTierShortName } from '../../lib/wire';
 import { useWorkspace, type WorkspaceState } from '../../state/workspace';
 import type { DelegatedTask, Thread } from '../../types/protocol';
 import { DropletView } from '../sui-droplet-3d';
 import { StatusDot } from '../ui/primitives';
+import { useOrganizedThread } from './threadOrganization';
+import { PlanModeToggle, ThreadOrganizeMenu } from './ThreadOrganizeMenu';
 
 const RUNNING_STATES: DelegatedTask['work_state'][] = ['working', 'waiting_for_children', 'compacting', 'rate_limit_waiting'];
+const ACTIVE_TAKEOVER_STATES = new Set(['HANDOFF_PENDING', 'HUMAN_CONTROL', 'RESUME_RECONCILIATION']);
 
 /** What we actually know: a probe of the daemon host, not a per-turn guarantee. `short` fits a phone. */
 export function sandboxBadge(
@@ -42,11 +46,61 @@ export function threadTabs(threads: Thread[], agentId: string): Array<{ thread: 
 }
 
 export function ChatHeader() {
-  const { state, selectThread, createSideThread, compactThread, openStudio, setSidebarOpen, updateAgent } = useWorkspace();
+  const {
+    state,
+    selectThread,
+    createSideThread,
+    compactThread,
+    openStudio,
+    setSidebarOpen,
+    updateAgent,
+    createTakeover,
+    releaseTakeover,
+    loadTakeovers,
+    notify,
+  } = useWorkspace();
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
+  const tabs = agent ? threadTabs(state.threads, agent.id) : [];
+  const canonicalThread = agent ? state.threads.find((item) => item.id === state.selectedThreadId) ?? tabs[0]?.thread : undefined;
+  const thread = useOrganizedThread(canonicalThread);
+
+  useEffect(() => {
+    if (state.connectionMode === 'live' && thread) void loadTakeovers(thread.id);
+  }, [state.connectionMode, thread, loadTakeovers]);
+
+  const activeTakeover = thread
+    ? state.takeovers
+        .filter((takeover) => takeover.thread_id === thread.id && ACTIVE_TAKEOVER_STATES.has(takeover.status))
+        .sort((a, b) => b.started_at.localeCompare(a.started_at))[0]
+    : undefined;
+
+  const startTakeover = async () => {
+    if (!thread) return;
+    if (state.connectionMode !== 'live') {
+      notify('Demo preview: human takeover is available when connected to a live daemon.', 'info');
+      return;
+    }
+    setTakeoverBusy(true);
+    try {
+      await createTakeover(thread.id);
+    } finally {
+      setTakeoverBusy(false);
+    }
+  };
+
+  const releaseActiveTakeover = async () => {
+    if (!activeTakeover) return;
+    setTakeoverBusy(true);
+    try {
+      await releaseTakeover(activeTakeover.id);
+    } finally {
+      setTakeoverBusy(false);
+    }
+  };
 
   const menu = (
-    <button type="button" className="ghost-button -ml-1.5 size-10 shrink-0 md:hidden" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
+    <button type="button" className="ghost-button -ml-1.5 size-11 shrink-0 md:hidden" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
       <Menu className="size-5" />
     </button>
   );
@@ -60,8 +114,6 @@ export function ChatHeader() {
     );
   }
 
-  const tabs = threadTabs(state.threads, agent.id);
-  const thread = state.threads.find((item) => item.id === state.selectedThreadId) ?? tabs[0]?.thread;
   const utilization = thread ? percent(thread.context_tokens_used, thread.context_tokens_limit) : 0;
   const sandbox = sandboxBadge(state);
   const running = (thread ? state.delegationsByThread[thread.id] ?? [] : []).filter((task) => RUNNING_STATES.includes(task.work_state));
@@ -89,16 +141,16 @@ export function ChatHeader() {
         </button>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-baseline gap-2">
-            <h1 className="shrink-0 text-[15px] leading-tight font-semibold tracking-[-0.01em] text-ink">{agent.name}</h1>
-            <span className="truncate text-[13px] leading-tight text-ink-3">{agent.role_title}</span>
+            <h1 className="min-w-0 truncate text-[15px] leading-tight font-semibold tracking-[-0.01em] text-ink" title={agent.name}>{agent.name}</h1>
+            <span className="min-w-0 flex-1 truncate text-[13px] leading-tight text-ink-3" title={agent.role_title}>{agent.role_title}</span>
           </div>
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11.5px] leading-tight whitespace-nowrap text-ink-3">
             <StatusDot status={agent.status} />
             <span className="text-ink-2">{statusLabel(agent.status)}</span>
             <span aria-hidden>·</span>
-            <span className="truncate font-mono text-[11px] max-md:hidden">{agent.primary_model}</span>
+            <span className="truncate font-mono text-[11px] max-md:hidden" title={agent.primary_model}>{agent.primary_model}</span>
             {/* On a phone the access ceiling matters more than the model name. */}
-            <span className={cx('truncate md:hidden', widest && 'font-semibold text-warn')}>{accessPolicyLabel(agent.access_policy)}</span>
+            <span className={cx('truncate md:hidden', widest && 'font-semibold text-warn')} title={accessPolicyLabel(agent.access_policy)}>{accessPolicyLabel(agent.access_policy)}</span>
             {agent.status === 'PAUSED' && (
               <button
                 type="button"
@@ -112,6 +164,20 @@ export function ChatHeader() {
             )}
           </div>
         </div>
+
+        {thread && !activeTakeover && (
+          <button
+            type="button"
+            onClick={() => void startTakeover()}
+            disabled={takeoverBusy}
+            className="ghost-button size-8 shrink-0 max-md:size-11"
+            aria-label={`Take control of ${thread.title || 'thread'}`}
+            title="Take human control; Rust holds agent writes while you edit"
+          >
+            <HeartHandshake className="size-4" />
+          </button>
+        )}
+        {thread && <PlanModeToggle thread={thread} />}
         <div className="hidden shrink-0 items-center gap-2 md:flex" title="How full the model’s context window is">
           <span className="eyebrow hidden lg:inline">Context</span>
           <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-sunken ring-1 ring-line ring-inset lg:block" role="progressbar" aria-label="Context window used" aria-valuenow={utilization} aria-valuemin={0} aria-valuemax={100}>
@@ -134,7 +200,20 @@ export function ChatHeader() {
         <button type="button" onClick={() => openStudio(agent.id)} className="ghost-button size-8 shrink-0 max-md:hidden" aria-label="Customize droplet" title="Customize droplet">
           <Wand2 className="size-4" />
         </button>
+        {thread && <ThreadOrganizeMenu thread={thread} />}
       </div>
+
+      {activeTakeover && (
+        <div role="status" className="flex min-h-10 items-center gap-2 border-t border-line bg-warn-soft px-3 py-1.5 text-[12px] text-warn md:px-4">
+          <HeartHandshake className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1 truncate font-medium">
+            {activeTakeover.status === 'HUMAN_CONTROL' ? 'You have control — agent writes are held back in Rust.' : 'Human takeover is handshaking — agent writes are being held back.'}
+          </span>
+          <button type="button" onClick={() => void releaseActiveTakeover()} disabled={takeoverBusy} className="outline-button h-7 shrink-0 px-2 text-[11.5px] max-md:min-h-11 max-md:px-3">
+            {takeoverBusy ? 'Releasing…' : 'Release control'}
+          </button>
+        </div>
+      )}
 
       <div className="flex h-10 items-stretch gap-2 px-3 md:h-9 md:px-4">
         <div className="tab-strip flex min-w-0 flex-1 items-stretch gap-1 overflow-x-auto">
@@ -147,7 +226,7 @@ export function ChatHeader() {
                   type="button"
                   onClick={() => selectThread(tab.thread.id)}
                   aria-current={selected ? 'page' : undefined}
-                  title={tab.thread.worktree_branch ?? tab.label}
+                  title={tab.thread.worktree_branch ? `${tab.label} — ${tab.thread.worktree_branch}` : tab.label}
                   className={cx(
                     'relative flex max-w-48 shrink-0 items-center gap-1.5 px-2 text-[12.5px] transition-colors',
                     selected ? 'font-semibold text-ink' : 'font-medium text-ink-3 hover:text-ink',
@@ -164,7 +243,7 @@ export function ChatHeader() {
             type="button"
             onClick={() => void createSideThread()}
             disabled={Boolean(state.busy.fork)}
-            className="ghost-button my-auto size-7 shrink-0 max-md:size-9"
+            className="ghost-button my-auto size-7 shrink-0 max-md:size-11"
             aria-label="Branch a side thread"
             title="Branch a side thread from this chat"
           >

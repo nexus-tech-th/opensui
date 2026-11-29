@@ -23,6 +23,7 @@ pub enum ThreadOrganizeAction {
     Unarchive,
     MarkUnread,
     MarkRead,
+    SetInteractionMode,
 }
 
 impl ThreadOrganizeAction {
@@ -38,6 +39,7 @@ impl ThreadOrganizeAction {
             Self::Unarchive => "unarchive",
             Self::MarkUnread => "mark_unread",
             Self::MarkRead => "mark_read",
+            Self::SetInteractionMode => "set_interaction_mode",
         }
     }
 }

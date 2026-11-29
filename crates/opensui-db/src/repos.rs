@@ -338,14 +338,14 @@ impl Database {
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::Unpin => {
                 sqlx::query("UPDATE threads SET pinned = 0, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::Snooze => {
                 let until = snoozed_until.ok_or_else(|| {
@@ -356,14 +356,14 @@ impl Database {
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::Unsnooze => {
                 sqlx::query("UPDATE threads SET snoozed_until = NULL, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::Settle => {
                 sqlx::query("UPDATE threads SET settled_at = ?, updated_at = ? WHERE id = ?")
@@ -371,44 +371,51 @@ impl Database {
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::Unsettle => {
                 sqlx::query("UPDATE threads SET settled_at = NULL, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::Archive => {
                 sqlx::query("UPDATE threads SET archived = 1, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::Unarchive => {
                 sqlx::query("UPDATE threads SET archived = 0, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::MarkUnread => {
                 sqlx::query("UPDATE threads SET unread_count = 1, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
             ThreadOrganizeAction::MarkRead => {
                 sqlx::query("UPDATE threads SET unread_count = 0, updated_at = ? WHERE id = ?")
                     .bind(&now)
                     .bind(thread_id)
                     .execute(self.pool())
-                    .await?
+                    .await?;
             }
-        };
+            ThreadOrganizeAction::SetInteractionMode => {
+                if interaction_mode.is_none() {
+                    return Err(DbError::InvalidInput(
+                        "set_interaction_mode requires interaction_mode".to_string(),
+                    ));
+                }
+            }
+        }
         if let Some(mode) = interaction_mode {
             sqlx::query("UPDATE threads SET interaction_mode = ?, updated_at = ? WHERE id = ?")
                 .bind(mode.as_str())
