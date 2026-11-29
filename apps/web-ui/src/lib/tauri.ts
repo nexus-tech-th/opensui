@@ -109,8 +109,8 @@ export async function openExternalUrl(url: string): Promise<void> {
     throw new Error('Only HTTPS URLs and loopback HTTP URLs can be opened externally');
   }
   if (isTauriRuntime()) {
-    await invokeTauri<void>('open_external_url', { url: target });
-    return;
+    const openedByDesktop = await invokeTauri<void>('open_external_url', { url: target }).then(() => true).catch(() => false);
+    if (openedByDesktop) return;
   }
   window.open(target, '_blank', 'noopener,noreferrer');
 }

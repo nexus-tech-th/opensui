@@ -115,6 +115,8 @@ describe('CommandPalette', () => {
     expect(screen.getByText(/database failover evidence/)).toBeTruthy();
     fireEvent.click(screen.getByText('Remote incident room'));
     expect(harness.value().state.selectedThreadId).toBe('thread_remote');
+    expect(harness.value().state.selectedAgentId).toBe(remote.agent_id);
+    expect(harness.value().state.threads.some((item) => item.id === remote.id)).toBe(true);
   });
 
 

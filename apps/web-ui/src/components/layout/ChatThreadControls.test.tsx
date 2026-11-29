@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createDemoProjects } from '../../lib/demo-data';
-import { installFakeDaemon, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import { ChatHeader } from './ChatHeader';
 
 let daemon: FakeDaemon;
@@ -73,4 +73,24 @@ describe('Chat thread daily-driver controls', () => {
     await waitFor(() => expect(daemon.callsTo('POST', '/api/threads/live_thread/checkpoints/chk_live/restore')).toHaveLength(1));
     expect(await dialog.findByText(/pre-restore safety checkpoint/)).toBeTruthy();
   });
+  it('reports canonical safe cleanup success with the captured checkpoint ref', async () => {
+    daemon.data.threads[0].worktree_path = '/home/dev/code/service-api/.worktrees/live';
+    daemon.data.threads[0].worktree_branch = 'opensui/live-thread';
+    daemon.on('POST /api/worktrees/cleanup', () => json({
+      removed_worktree: true,
+      branch_deleted: true,
+      branch_retained_reason: null,
+      checkpoint: { git_ref: 'refs/opensui/checkpoints/dirty-work', commit_sha: 'abc', tree_sha: 'def', base_sha: 'ghi' },
+    }));
+    await renderHeader();
+    fireEvent.click(screen.getByRole('button', { name: 'Open checkpoints and worktree recovery' }));
+    const dialog = within(await screen.findByRole('dialog', { name: /Checkpoints & Worktree Recovery/ }));
+    fireEvent.click(await dialog.findByRole('button', { name: 'Safe Worktree Cleanup' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Confirm safe cleanup' }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/worktrees/cleanup')).toHaveLength(1));
+    expect(await dialog.findByText(/Worktree cleaned safely/)).toBeTruthy();
+    expect(dialog.getByText(/refs\/opensui\/checkpoints\/dirty-work/)).toBeTruthy();
+  });
+
 });

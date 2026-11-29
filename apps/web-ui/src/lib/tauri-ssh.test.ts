@@ -76,6 +76,17 @@ describe('external URL safety bridge', () => {
     expect(invoke).toHaveBeenLastCalledWith('open_external_url', { url: 'https://example.com/device' });
   });
 
+
+  it('falls back to a noopener tab when a legacy desktop shell lacks the command', async () => {
+    (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    invoke.mockRejectedValueOnce(new Error('unknown command'));
+    await openExternalUrl('https://example.com/device');
+    expect(invoke).toHaveBeenLastCalledWith('open_external_url', { url: 'https://example.com/device' });
+    expect(open).toHaveBeenCalledWith('https://example.com/device', '_blank', 'noopener,noreferrer');
+    open.mockRestore();
+  });
+
   it('falls back to a noopener browser tab and rejects insecure remote HTTP before opening', async () => {
     const open = vi.spyOn(window, 'open').mockImplementation(() => null);
     await openExternalUrl('http://127.0.0.1:4310/callback');

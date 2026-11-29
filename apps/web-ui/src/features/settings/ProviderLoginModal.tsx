@@ -47,6 +47,8 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
   const dialogRef = useRef<HTMLDivElement>(null);
   const sessionRef = useRef<ProviderAuthSessionPublic | null>(null);
   const cancelInFlightRef = useRef(false);
+  const startInFlightRef = useRef(false);
+  const closeDuringStartRef = useRef(false);
   sessionRef.current = session;
 
   const active = session ? ACTIVE_STATUSES.has(session.status) : false;
@@ -66,6 +68,7 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
   }, []);
 
   const requestClose = useCallback(() => {
+    if (startInFlightRef.current) closeDuringStartRef.current = true;
     void cancelActiveSession().finally(onClose);
   }, [cancelActiveSession, onClose]);
 
@@ -108,14 +111,25 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
   if (!instance) return null;
 
   const startInteractive = async () => {
+    startInFlightRef.current = true;
+    closeDuringStartRef.current = false;
     setStarting(true);
     setError(null);
     try {
       const reply = await api.startProviderLogin(instance.id);
+      if (closeDuringStartRef.current) {
+        closeDuringStartRef.current = false;
+        if (ACTIVE_STATUSES.has(reply.session.status)) {
+          await api.submitProviderLogin(reply.session.instance_id, reply.session.session_id, { cancel: true }).catch(() => undefined);
+        }
+        return;
+      }
       setSession(reply.session);
     } catch (startError) {
-      setError(errorMessage(startError, 'The sign-in session could not be started.'));
+      if (!closeDuringStartRef.current) setError(errorMessage(startError, 'The sign-in session could not be started.'));
+      closeDuringStartRef.current = false;
     } finally {
+      startInFlightRef.current = false;
       setStarting(false);
     }
   };

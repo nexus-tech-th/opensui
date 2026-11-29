@@ -31,7 +31,7 @@ function fuzzyScore(query: string, text: string): number {
 /** Global `Cmd/Ctrl+K` launcher. It stays entirely out of the tree when closed. */
 export function CommandPalette() {
   const workspace = useWorkspace();
-  const { state, setActiveView, selectAgent, selectThread, openStudio, setTheme, notify } = workspace;
+  const { state, setActiveView, selectAgent, selectThread, openThread, openStudio, setTheme, notify } = workspace;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(0);
@@ -185,18 +185,22 @@ export function CommandPalette() {
     };
   }, [open, query, state.connectionMode]);
 
-  const backendItems = useMemo<PaletteItem[]>(() => backendHits
-    .filter((hit) => !state.threads.some((thread) => thread.id === hit.thread.id))
-    .map((hit) => ({
-      id: `backend-thread:${hit.thread.id}`,
-      title: hit.thread.title || 'Untitled thread',
-      subtitle: hit.snippet ? `Backend match · ${hit.snippet}` : `Backend thread · ${hit.matched_in}`,
-      keywords: `backend thread conversation search ${hit.thread.title} ${hit.snippet ?? ''}`,
-      icon: FileText,
-      run: () => selectThread(hit.thread.id),
-    })), [backendHits, selectThread, state.threads]);
+  const backendItems = useMemo<PaletteItem[]>(() => backendHits.map((hit) => ({
+    id: `backend-thread:${hit.thread.id}`,
+    title: hit.thread.title || 'Untitled thread',
+    subtitle: hit.snippet ? `Backend match · ${hit.snippet}` : `Backend thread · ${hit.matched_in}`,
+    keywords: `backend thread conversation search ${hit.thread.title} ${hit.snippet ?? ''}`,
+    icon: FileText,
+    run: () => openThread(hit.thread),
+  })), [backendHits, openThread]);
 
-  const sourceItems = useMemo(() => [...items, ...backendItems], [items, backendItems]);
+  const sourceItems = useMemo(() => {
+    const backendThreadIds = new Set(backendHits.map((hit) => hit.thread.id));
+    return [
+      ...items.filter((item) => !(item.id.startsWith('thread:') && backendThreadIds.has(item.id.slice('thread:'.length)))),
+      ...backendItems,
+    ];
+  }, [backendHits, items, backendItems]);
 
   const filtered = useMemo(
     () => sourceItems

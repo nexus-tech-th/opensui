@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { installFakeDaemon, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import { ProvidersHubCard } from './ProvidersHubCard';
 
 let daemon: FakeDaemon;
@@ -72,6 +72,43 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/login_live/submit')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/login_live/submit')[0].body).toEqual({ cancel: true });
     await waitFor(() => expect(screen.queryByRole('dialog', { name: /Sign in to Claude Code/ })).toBeNull());
+  });
+
+
+  it('cancels a login session that finishes starting after the modal was closed', async () => {
+    const releaseStart: Array<() => void> = [];
+    daemon.on('POST /api/provider-instances/pi_claude/login/start', () => new Promise<Response>((resolve) => {
+      releaseStart.push(() => resolve(json({
+        session: {
+          session_id: 'login_race',
+          instance_id: 'pi_claude',
+          provider_id: 'claude-code',
+          method: 'device_code',
+          status: 'awaiting_user',
+          authorization_url: 'https://provider.example/login',
+          device_code: 'RACE-CODE',
+          callback_port: null,
+          oauth_tunnel_session_id: null,
+          instructions: 'Open the link and enter the device code.',
+          output_tail: [],
+          account_label: null,
+          expires_at: '2099-01-01T00:00:00.000Z',
+          error: null,
+        },
+      })));
+    }));
+    await renderHub();
+    const card = screen.getByText('Claude Code').closest('[data-provider-instance]') as HTMLElement;
+    fireEvent.click(within(card).getByRole('button', { name: /Sign In/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: /Sign in to Claude Code/ }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Start Interactive Login' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Close provider sign-in' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Sign in to Claude Code/ })).toBeNull());
+
+    expect(releaseStart).toHaveLength(1);
+    releaseStart[0]();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/login_race/submit')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/login_race/submit')[0].body).toEqual({ cancel: true });
   });
 
   it('stores a vault key without echoing it back, probes, signs out, and removes an account after confirmation', async () => {

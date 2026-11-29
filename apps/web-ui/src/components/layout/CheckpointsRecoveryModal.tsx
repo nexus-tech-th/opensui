@@ -10,6 +10,16 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+type CleanupWorktreeResult = {
+  removed?: boolean;
+  removed_worktree?: boolean;
+  branch_deleted?: boolean;
+  branch_retained_reason?: string | null;
+  checkpoint?: { git_ref?: string | null } | null;
+  checkpoint_ref?: string | null;
+  blocked_reasons?: string[] | null;
+};
+
 function checkpointSummary(checkpoint: TurnCheckpoint): string {
   const files = checkpoint.changed_files.length;
   return `Turn ${checkpoint.turn_seq} · ${files} changed file${files === 1 ? '' : 's'}`;
@@ -90,14 +100,17 @@ export function CheckpointsRecoveryModal({ thread, open, onClose }: { thread: Th
         worktree_path: thread.worktree_path ?? '',
         branch: thread.worktree_branch ?? '',
         mode: 'checkpoint_if_dirty',
-      }) as { removed?: boolean; checkpoint_ref?: string | null; blocked_reasons?: string[] } | null;
-      if (!result?.removed) {
+      }) as CleanupWorktreeResult | null;
+      const removed = result?.removed ?? result?.removed_worktree ?? false;
+      const checkpointRef = result?.checkpoint_ref ?? result?.checkpoint?.git_ref ?? null;
+      const retained = result?.branch_retained_reason ? ` Branch retained: ${result.branch_retained_reason}.` : '';
+      if (!removed) {
         const reasons = result?.blocked_reasons?.length ? ` Blocked: ${result.blocked_reasons.join('; ')}` : '';
-        setNotice(`Worktree was not removed.${result?.checkpoint_ref ? ` A safety checkpoint was captured at ${result.checkpoint_ref}.` : ''}${reasons}`);
+        setNotice(`Worktree was not removed.${checkpointRef ? ` A safety checkpoint was captured at ${checkpointRef}.` : ''}${reasons}${retained}`);
       } else {
-        setNotice(`Worktree cleaned safely.${result.checkpoint_ref ? ` Dirty work was first captured at ${result.checkpoint_ref}.` : ''}`);
+        setNotice(`Worktree cleaned safely.${checkpointRef ? ` Dirty work was first captured at ${checkpointRef}.` : ''}${retained}`);
       }
-      notify(result?.removed ? 'Worktree cleanup finished safely.' : 'Worktree cleanup was blocked safely.', result?.removed ? 'success' : 'info');
+      notify(removed ? 'Worktree cleanup finished safely.' : 'Worktree cleanup was blocked safely.', removed ? 'success' : 'info');
       await refreshWorkspace();
     } catch (cleanupError) {
       setError(errorMessage(cleanupError, 'Unable to clean the worktree.'));

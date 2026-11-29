@@ -137,6 +137,7 @@ interface WorkspaceContextValue {
   setActiveView: (view: ViewKey) => void;
   selectAgent: (agentId: string) => void;
   selectThread: (threadId: string) => void;
+  openThread: (thread: Thread) => void;
   selectMission: (missionId: string | null) => void;
   setTheme: (theme: ThemeKey) => void;
   setBackdrop: (backdrop: BackdropKey) => void;
@@ -453,6 +454,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const setActiveView = useCallback((view: ViewKey) => dispatch({ type: 'set-view', view }), []);
   const selectAgent = useCallback((agentId: string) => dispatch({ type: 'select-agent', agentId }), []);
   const selectThread = useCallback((threadId: string) => dispatch({ type: 'select-thread', threadId }), []);
+  const openThread = useCallback((thread: Thread) => {
+    dispatch({ type: 'upsert-thread', thread });
+    dispatch({ type: 'select-thread', threadId: thread.id });
+  }, []);
   const selectMission = useCallback((missionId: string | null) => dispatch({ type: 'select-mission', missionId }), []);
   const setTheme = useCallback((theme: ThemeKey) => {
     writePref(THEME_PREF_KEY, theme);
@@ -794,6 +799,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           } else {
             created = await api.createThread({ agent_id: agent.id, title: 'Main Chat', repo_path: agent.workspace_path });
           }
+          if (projectId && created.project_id !== projectId) {
+            notify('The daemon created the thread but did not preserve its project linkage. Upgrade the daemon for project-aware threads.', 'error');
+          }
           dispatch({ type: 'upsert-thread', thread: created });
           dispatch({ type: 'select-thread', threadId: created.id });
           return true;
@@ -907,8 +915,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         }
         try {
           const reply: unknown = await api.updateAgent(agentId, patch);
-          if (isAgent(reply)) dispatch({ type: 'upsert-agent', agent: reply });
-          else await retryPanel('agents');
+          if (isAgent(reply)) {
+            const unsupported: string[] = [];
+            if (patch.workspace_path !== undefined && reply.workspace_path !== patch.workspace_path) unsupported.push('workspace path');
+            if (patch.standing_instructions !== undefined && reply.standing_instructions !== patch.standing_instructions) unsupported.push('standing instructions');
+            if (patch.backup_models !== undefined && JSON.stringify(reply.backup_models ?? []) !== JSON.stringify(patch.backup_models)) unsupported.push('backup failover models');
+            if (patch.primary_provider_instance_id !== undefined && (reply.primary_provider_instance_id ?? null) !== patch.primary_provider_instance_id) unsupported.push('primary provider instance');
+            if (unsupported.length > 0) {
+              notify(`The daemon ignored ${unsupported.join(', ')}. Upgrade the daemon before relying on those edits.`, 'error');
+              return false;
+            }
+            dispatch({ type: 'upsert-agent', agent: reply });
+          } else await retryPanel('agents');
           notify(`Saved ${patch.name ?? agent.name} to the daemon.`, 'success');
           return true;
         } catch (error) {
@@ -1574,6 +1592,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveView,
       selectAgent,
       selectThread,
+      openThread,
       selectMission,
       setTheme,
       setBackdrop,
@@ -1641,6 +1660,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveView,
       selectAgent,
       selectThread,
+      openThread,
       selectMission,
       setTheme,
       setBackdrop,

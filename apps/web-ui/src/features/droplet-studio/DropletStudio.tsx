@@ -320,6 +320,7 @@ function StudioDialog() {
     setChosenProvider(providerId);
     setChosenModel('default');
     setCustomModel(false);
+    setProviderInstanceId(null);
   };
 
   const validateWorkspacePath = async () => {
@@ -380,9 +381,11 @@ function StudioDialog() {
     }
     setArchiveBusy(true);
     try {
-      if (state.connectionMode === 'live') {
-        await api.archiveAgent(editing.id);
+      if (state.connectionMode !== 'live') {
+        notify('Demo preview: connect to a live daemon to archive droplets.', 'info');
+        return;
       }
+      await api.archiveAgent(editing.id);
       notify(`${editing.name} archived. Their threads and memory stay recoverable.`, 'success');
       await refreshWorkspace();
       closeStudio();
@@ -629,6 +632,7 @@ function StudioDialog() {
                         setChosenProvider(event.target.value);
                         setChosenModel(null);
                         setCustomModel(false);
+                        setProviderInstanceId(null);
                       }}
                       className="field"
                     >
