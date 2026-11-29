@@ -93,6 +93,10 @@ pub struct ProviderTurnRequest {
     /// Scoped secrets redeemed from `opensui-vault` for this thread's execution environment.
     /// Injected strictly via scrubbed child process environment (never in prompts, SQLite, or argv).
     pub secret_env: BTreeMap<String, String>,
+    /// Whether provider CLI execution may reuse minimal host CLI login files. Explicit
+    /// vault API-key instances set this false so host OAuth/account credentials cannot
+    /// silently fallback, be exposed, or cross account boundaries.
+    pub allow_host_auth_files: bool,
     /// Optional incremental assistant-text observer. Providers emit truthful text
     /// deltas parsed from their JSONL/event streams; this is never raw stdout noise.
     pub on_delta: Option<Arc<dyn Fn(String) + Send + Sync>>,

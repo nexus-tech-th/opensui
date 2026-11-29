@@ -34,6 +34,7 @@ use opensui_relay::{run_relay_server, RelayServerConfig};
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use zeroize::Zeroize;
 
 #[derive(Parser)]
 #[command(
@@ -121,6 +122,11 @@ enum Commands {
     Doctor,
     /// Print a concise live daemon control-plane dashboard
     Status,
+    /// Manage provider instances, credentials, and interactive provider login
+    Provider {
+        #[command(subcommand)]
+        action: ProviderAction,
+    },
     /// Manage persistent Sui Droplet agents through the live daemon
     Agent {
         #[command(subcommand)]
@@ -377,11 +383,68 @@ enum LineAction {
 }
 
 #[derive(Subcommand)]
+enum ProviderAction {
+    /// List configured provider instances and the provider catalog
+    List,
+    /// Add a provider instance; API keys are write-only and stored only in the daemon vault
+    Add {
+        provider_id: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long)]
+        auth_method: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        default_model: Option<String>,
+        #[arg(long)]
+        default_reasoning_effort: Option<String>,
+        #[arg(long)]
+        api_key_env_var: Option<String>,
+        /// Environment variable on THIS CLI process containing the API key
+        #[arg(long)]
+        api_key_env: Option<String>,
+        #[arg(long, default_value_t = false)]
+        set_default: bool,
+        #[arg(long, default_value_t = false)]
+        disabled: bool,
+    },
+    /// Probe binary/auth state for a provider instance
+    Probe { instance_id: String },
+    /// Start interactive login; optionally submit a manual code or loopback callback URL
+    Login {
+        instance_id: String,
+        #[arg(long)]
+        method: Option<String>,
+        /// Environment variable on THIS CLI process containing the loopback callback URL
+        #[arg(long)]
+        callback_url_env: Option<String>,
+        /// Prompt for the loopback callback URL without terminal echo
+        #[arg(long, default_value_t = false)]
+        manual_callback: bool,
+        /// Environment variable on THIS CLI process containing the manual login code/token
+        #[arg(long)]
+        code_env: Option<String>,
+        /// Prompt for the manual login code/token without terminal echo
+        #[arg(long, default_value_t = false)]
+        manual_code: bool,
+        #[arg(long, default_value_t = false)]
+        cancel: bool,
+    },
+    /// Log out and clear the instance's vault-backed API key
+    Logout { instance_id: String },
+    /// Remove a provider instance and clear thread/agent references
+    Remove { instance_id: String },
+}
+
+#[derive(Subcommand)]
 enum AgentAction {
     /// List agents from the live daemon; use --offline only for direct SQLite inspection
     List {
         #[arg(long, default_value_t = false)]
         offline: bool,
+        #[arg(long, default_value_t = false)]
+        include_archived: bool,
     },
     Create {
         #[arg(long)]
@@ -395,6 +458,14 @@ enum AgentAction {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// Archive an idle agent; use --force to checkpoint and archive active work
+    Archive {
+        agent_id: String,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Restore an archived agent
+    Restore { agent_id: String },
 }
 
 #[derive(Subcommand)]
@@ -612,12 +683,21 @@ async fn main() -> Result<()> {
             force,
         } => cmd_uninstall(&data_dir, yes, purge_data, system, force).await?,
         Commands::Status => cmd_status(&daemon_client(&data_dir)?).await?,
+        Commands::Provider { action } => cmd_provider(&data_dir, action).await?,
         Commands::Agent { action } => match action {
-            AgentAction::List { offline } => {
+            AgentAction::List {
+                offline,
+                include_archived,
+            } => {
                 if offline {
                     cmd_agent_list_offline(&db_path).await?;
                 } else {
-                    let value = daemon_client(&data_dir)?.get("/api/agents").await?;
+                    let suffix = if include_archived {
+                        "/api/agents?include_archived=true"
+                    } else {
+                        "/api/agents"
+                    };
+                    let value = daemon_client(&data_dir)?.get(suffix).await?;
                     print_agents_json(&value);
                 }
             }
@@ -629,6 +709,40 @@ async fn main() -> Result<()> {
                 workspace,
             } => {
                 cmd_agent_create(&data_dir, name, role, provider, model, workspace).await?;
+            }
+            AgentAction::Archive { agent_id, force } => {
+                let client = daemon_client(&data_dir)?;
+                let suffix = if force { "?force=true" } else { "" };
+                let value = client
+                    .delete(&format!(
+                        "/api/agents/{}{}",
+                        encode_uri_component(&agent_id),
+                        suffix
+                    ))
+                    .await?;
+                println!(
+                    "Archived droplet {} ({})",
+                    str_field(
+                        value.get("agent").unwrap_or(&Value::Null),
+                        "name",
+                        "unknown"
+                    ),
+                    str_field(value.get("agent").unwrap_or(&Value::Null), "id", "unknown")
+                );
+            }
+            AgentAction::Restore { agent_id } => {
+                let client = daemon_client(&data_dir)?;
+                let agent = client
+                    .post_empty(&format!(
+                        "/api/agents/{}/restore",
+                        encode_uri_component(&agent_id)
+                    ))
+                    .await?;
+                println!(
+                    "Restored droplet {} ({})",
+                    str_field(&agent, "name", "unknown"),
+                    str_field(&agent, "id", "unknown")
+                );
             }
         },
         Commands::Thread { action } => {
@@ -1434,6 +1548,356 @@ async fn cmd_agent_list_offline(db_path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn read_stdin_line_without_echo() -> Result<String> {
+    use std::io::Read;
+
+    let fd = 0;
+    let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+    let echo_disabled = unsafe {
+        if libc::tcgetattr(fd, original.as_mut_ptr()) == 0 {
+            let original = original.assume_init();
+            let mut no_echo = original;
+            no_echo.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &no_echo) == 0 {
+                Some(original)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut stdin = std::io::stdin().lock();
+    loop {
+        match stdin.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => bytes.push(byte[0]),
+            Err(err) => {
+                if let Some(termios) = echo_disabled {
+                    unsafe {
+                        libc::tcsetattr(fd, libc::TCSANOW, &termios);
+                    }
+                }
+                return Err(err.into());
+            }
+        }
+    }
+    if let Some(termios) = echo_disabled {
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &termios);
+        }
+        eprintln!();
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+#[cfg(not(unix))]
+fn read_stdin_line_without_echo() -> Result<String> {
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    Ok(input)
+}
+
+fn read_provider_api_key(api_key_env: Option<&str>) -> Result<Option<String>> {
+    if let Some(name) = api_key_env {
+        let value = std::env::var(name).with_context(|| {
+            format!("environment variable '{name}' selected by --api-key-env is not set")
+        })?;
+        if value.trim().is_empty() {
+            anyhow::bail!("environment variable '{name}' is empty");
+        }
+        return Ok(Some(value));
+    }
+    eprint!("Paste provider API key (leave empty for none; it will not be printed back): ");
+    let mut input = read_stdin_line_without_echo()?;
+    let trimmed = input.trim().to_string();
+    input.zeroize();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed))
+    }
+}
+
+async fn cmd_provider(data_dir: &Path, action: ProviderAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        ProviderAction::List => {
+            let value = client.get("/api/provider-instances").await?;
+            print_provider_instances(&value);
+        }
+        ProviderAction::Add {
+            provider_id,
+            display_name,
+            auth_method,
+            base_url,
+            default_model,
+            default_reasoning_effort,
+            api_key_env_var,
+            api_key_env,
+            set_default,
+            disabled,
+        } => {
+            let mut api_key = read_provider_api_key(api_key_env.as_deref())?;
+            let mut body = json!({
+                "provider_id": provider_id,
+                "display_name": display_name,
+                "enabled": !disabled,
+                "is_default": set_default,
+            });
+            if let Some(value) = auth_method {
+                body["auth_method"] = Value::String(value);
+            }
+            if let Some(value) = base_url {
+                body["base_url"] = Value::String(value);
+            }
+            if let Some(value) = default_model {
+                body["default_model"] = Value::String(value);
+            }
+            if let Some(value) = default_reasoning_effort {
+                body["default_reasoning_effort"] = Value::String(value);
+            }
+            if let Some(value) = api_key_env_var {
+                body["api_key_env_var"] = Value::String(value);
+            }
+            if let Some(value) = api_key.take() {
+                body["api_key"] = Value::String(value);
+            }
+            let response = client.post("/api/provider-instances", &body).await;
+            if let Some(Value::String(key)) = body.get_mut("api_key") {
+                key.zeroize();
+            }
+            let response = response?;
+            let instance = response.get("instance").unwrap_or(&Value::Null);
+            println!(
+                "Added provider instance {} ({}) for {} — vault key: {}",
+                str_field(instance, "display_name", "unknown"),
+                str_field(instance, "id", "unknown"),
+                str_field(instance, "provider_id", "unknown"),
+                if bool_field(instance, "has_api_key").unwrap_or(false) {
+                    "stored"
+                } else {
+                    "none"
+                }
+            );
+        }
+        ProviderAction::Probe { instance_id } => {
+            let value = client
+                .post_empty(&format!(
+                    "/api/provider-instances/{}/probe",
+                    encode_uri_component(&instance_id)
+                ))
+                .await?;
+            println!(
+                "{} — binary: {}, auth: {}, models: {}\n{}",
+                str_field(
+                    value.get("instance").unwrap_or(&Value::Null),
+                    "display_name",
+                    "unknown"
+                ),
+                bool_field(&value, "binary_available").unwrap_or(false),
+                str_field(
+                    value.get("instance").unwrap_or(&Value::Null),
+                    "auth_state",
+                    "unknown"
+                ),
+                array_field(&value, "discovered_models").len(),
+                str_field(&value, "summary", "")
+            );
+        }
+        ProviderAction::Login {
+            instance_id,
+            method,
+            callback_url_env,
+            manual_callback,
+            code_env,
+            manual_code,
+            cancel,
+        } => {
+            let path_prefix = format!(
+                "/api/provider-instances/{}",
+                encode_uri_component(&instance_id)
+            );
+            let start = client
+                .post(
+                    &format!("{path_prefix}/login/start"),
+                    &json!({ "method": method }),
+                )
+                .await?;
+            let session = start.get("session").unwrap_or(&Value::Null).clone();
+            print_login_session(&session);
+            let session_id = str_field(&session, "session_id", "");
+            if session_id.is_empty() {
+                anyhow::bail!("daemon did not return a provider login session id");
+            }
+            if manual_code && code_env.is_some() {
+                anyhow::bail!("use either --manual-code or --code-env, not both");
+            }
+            if manual_callback && callback_url_env.is_some() {
+                anyhow::bail!("use either --manual-callback or --callback-url-env, not both");
+            }
+            let callback_url = if let Some(name) = callback_url_env.as_deref() {
+                let value = std::env::var(name).with_context(|| {
+                    format!(
+                        "environment variable '{name}' selected by --callback-url-env is not set"
+                    )
+                })?;
+                if value.trim().is_empty() {
+                    anyhow::bail!("environment variable '{name}' is empty");
+                }
+                Some(value)
+            } else if manual_callback {
+                eprint!("Paste loopback callback URL (it will not be printed back): ");
+                let mut input = read_stdin_line_without_echo()?;
+                let trimmed = input.trim().to_string();
+                input.zeroize();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            } else {
+                None
+            };
+            let code = if let Some(name) = code_env.as_deref() {
+                let value = std::env::var(name).with_context(|| {
+                    format!("environment variable '{name}' selected by --code-env is not set")
+                })?;
+                if value.trim().is_empty() {
+                    anyhow::bail!("environment variable '{name}' is empty");
+                }
+                Some(value)
+            } else if manual_code {
+                eprint!("Paste manual login code/token (it will not be printed back): ");
+                let mut input = read_stdin_line_without_echo()?;
+                let trimmed = input.trim().to_string();
+                input.zeroize();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            } else {
+                None
+            };
+            if cancel || callback_url.is_some() || code.is_some() {
+                let mut submit_body = json!({
+                    "callback_url": callback_url,
+                    "code": code,
+                    "cancel": cancel,
+                });
+                let submit = client
+                    .post(
+                        &format!("{path_prefix}/login/{session_id}/submit"),
+                        &submit_body,
+                    )
+                    .await;
+                for key in ["callback_url", "code"] {
+                    if let Some(Value::String(secret)) = submit_body.get_mut(key) {
+                        secret.zeroize();
+                    }
+                }
+                let submit = submit?;
+                println!(
+                    "login status: {}",
+                    str_field(
+                        submit.get("session").unwrap_or(&Value::Null),
+                        "status",
+                        "unknown"
+                    )
+                );
+            }
+        }
+        ProviderAction::Logout { instance_id } => {
+            let value = client
+                .post_empty(&format!(
+                    "/api/provider-instances/{}/logout",
+                    encode_uri_component(&instance_id)
+                ))
+                .await?;
+            let instance = value.get("instance").unwrap_or(&Value::Null);
+            println!(
+                "Logged out {} — auth {}, vault key cleared",
+                str_field(instance, "display_name", "unknown"),
+                str_field(instance, "auth_state", "unknown")
+            );
+        }
+        ProviderAction::Remove { instance_id } => {
+            let value = client
+                .delete(&format!(
+                    "/api/provider-instances/{}",
+                    encode_uri_component(&instance_id)
+                ))
+                .await?;
+            println!(
+                "Removed provider instance {}",
+                str_field(&value, "instance_id", &instance_id)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_provider_instances(value: &Value) {
+    let instances = array_field(value, "instances");
+    if instances.is_empty() {
+        println!("No provider instances yet. Add one with `opensui provider add <provider> --display-name <name>`.");
+    }
+    for instance in instances {
+        println!(
+            "{}  {:<20} {:<14} auth={:<12} enabled={:<5} default={:<5} key={}",
+            str_field(instance, "id", "unknown"),
+            inline_text(str_field(instance, "display_name", "unknown"), 20),
+            str_field(instance, "provider_id", "unknown"),
+            str_field(instance, "auth_state", "unknown"),
+            bool_field(instance, "enabled").unwrap_or(false),
+            bool_field(instance, "is_default").unwrap_or(false),
+            if bool_field(instance, "has_api_key").unwrap_or(false) {
+                "vault"
+            } else {
+                "none"
+            }
+        );
+    }
+    let catalog = array_field(value, "catalog");
+    if !catalog.is_empty() {
+        println!("\nCatalog:");
+        for entry in catalog {
+            println!(
+                "  {:<18} {:<28} binary={} models={}",
+                str_field(entry, "provider_id", "unknown"),
+                inline_text(str_field(entry, "display_name", "unknown"), 28),
+                bool_field(entry, "binary_available").unwrap_or(false),
+                array_field(entry, "models").len()
+            );
+        }
+    }
+}
+
+fn print_login_session(session: &Value) {
+    println!(
+        "login session {}",
+        str_field(session, "session_id", "unknown")
+    );
+    if let Some(url) = session.get("authorization_url").and_then(Value::as_str) {
+        println!("open: {url}");
+    }
+    if let Some(code) = session.get("device_code").and_then(Value::as_str) {
+        println!("device code: {code}");
+    }
+    if session
+        .get("oauth_tunnel_session_id")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        println!("loopback callback tunnel registered");
+    }
 }
 
 async fn cmd_agent_create(

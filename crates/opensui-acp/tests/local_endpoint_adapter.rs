@@ -32,6 +32,7 @@ fn request(endpoint_url: Option<String>) -> ProviderTurnRequest {
         sandbox_tier: SandboxTier::Tier0LocalTrusted,
         redaction: RedactionRegistry::new(),
         secret_env,
+        allow_host_auth_files: true,
         on_delta: None,
     }
 }

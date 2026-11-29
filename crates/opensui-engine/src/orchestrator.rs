@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use opensui_acp::{
-    AcpRegistryManager, ContextHandoffService, ProviderError, ProviderRegistry, ProviderTurnRequest,
+    AcpRegistryManager, ContextHandoffService, ProviderAuthManager, ProviderError,
+    ProviderRegistry, ProviderTurnRequest,
 };
 use opensui_connect::{ConnectRepository, IdentityKeypair, OAuthTunnelManager, PairingEngine};
 use opensui_db::{Database, StreamBatcher};
@@ -81,6 +83,9 @@ pub(crate) struct TurnSlot {
     /// Monotonic turn generation counter used to fence async drop-cleanup tasks so a stale
     /// aborted turn can never overwrite a replacement turn's `WorkState`.
     pub active_turn_id: std::sync::atomic::AtomicU64,
+    /// Set before takeover metadata/checkpoint work begins so replacement turns cannot
+    /// slip through the gap before the durable takeover row exists.
+    pub takeover_intent: AtomicBool,
     /// Linearizes takeover insertion against turn commits: both `create_thread_takeover`
     /// and `execute_turn`'s final check-and-commit block hold this gate, so the takeover
     /// status re-check inside the gate is atomic with respect to takeover creation.
@@ -127,6 +132,18 @@ pub struct OrchestratorEngine {
     pub(crate) line_channel_secret_ids:
         Arc<std::sync::RwLock<HashMap<String, crate::projects_channels::LineChannelSecretIds>>>,
     pub(crate) line_channel_secret_index_path: Option<PathBuf>,
+    pub(crate) provider_auth: ProviderAuthManager,
+    pub(crate) provider_auth_sessions:
+        std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// Write-only vault secret-id index keyed by provider-instance id. The file contains
+    /// opaque ciphertext IDs only — never plaintext provider API keys.
+    pub(crate) provider_api_key_ids: std::sync::RwLock<HashMap<String, String>>,
+    pub(crate) provider_api_key_index_path: Option<PathBuf>,
+    /// Exact provider credential environment names injected for each active turn. This
+    /// turn-local snapshot makes failover stripping independent of concurrent provider
+    /// instance update/delete metadata changes.
+    pub(crate) turn_provider_credential_names:
+        std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
 }
 
 /// RAII cleanup for a turn's cancellation registration: once the turn ends (for any
@@ -263,6 +280,40 @@ pub(crate) fn secret_env_var_name(label: &str) -> String {
 
 /// Wait until a turn cancellation watch fires. If the sender is dropped without a cancel
 /// signal (turn finished normally), park forever so `tokio::select!` resolves the other branch.
+struct AbortOnDrop<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self { handle: Some(handle) }
+    }
+    fn as_mut(&mut self) -> &mut tokio::task::JoinHandle<T> {
+        self.handle.as_mut().expect("task handle present")
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct OutputCancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    redactor: Arc<std::sync::Mutex<opensui_vault::StreamingRedactor>>,
+}
+
+impl Drop for OutputCancelOnDrop {
+    fn drop(&mut self) {
+        if let Ok(_guard) = self.redactor.lock() {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 async fn wait_turn_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
     loop {
         if *rx.borrow() {
@@ -341,6 +392,12 @@ impl OrchestratorEngine {
         let worktrees_dir = worktrees_dir.into();
         let line_channel_secret_index_path =
             worktrees_dir.parent().map(|p| p.join("vault-secrets.json"));
+        let provider_api_key_index_path = worktrees_dir
+            .parent()
+            .map(|p| p.join("provider-secret-ids.json"));
+        let provider_api_key_ids = crate::provider_control::load_provider_api_key_id_index(
+            provider_api_key_index_path.as_deref(),
+        );
         let cognition_root = worktrees_dir
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -396,6 +453,11 @@ impl OrchestratorEngine {
             memory_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             line_channel_secret_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
             line_channel_secret_index_path,
+            provider_auth: ProviderAuthManager::new(),
+            provider_auth_sessions: std::sync::Mutex::new(HashMap::new()),
+            provider_api_key_ids: std::sync::RwLock::new(provider_api_key_ids),
+            provider_api_key_index_path,
+            turn_provider_credential_names: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -473,6 +535,7 @@ impl OrchestratorEngine {
                     lease: Arc::new(tokio::sync::Mutex::new(())),
                     cancel: std::sync::Mutex::new(None),
                     active_turn_id: std::sync::atomic::AtomicU64::new(0),
+                    takeover_intent: AtomicBool::new(false),
                     commit_gate: Arc::new(tokio::sync::Mutex::new(())),
                 })
             })
@@ -1243,6 +1306,11 @@ impl OrchestratorEngine {
                 "thread is write-locked by human takeover {takeover_id}"
             )));
         }
+        if slot.takeover_intent.load(Ordering::SeqCst) {
+            return Err(EngineError::PermissionDenied(
+                "thread is write-locked by a pending human takeover".into(),
+            ));
+        }
 
         let redacted_prompt = self.vault.redaction().redact_text(prompt);
 
@@ -1407,6 +1475,15 @@ impl OrchestratorEngine {
                 }
             }
         }
+
+        // Resolve the instance binding before any user-visible state transition so disabled,
+        // missing, or cross-provider bindings fail closed without writing a turn.
+        let _execution_instance = self
+            .resolve_execution_provider_instance(
+                &thread.provider,
+                thread.provider_instance_id.as_deref(),
+            )
+            .await?;
 
         let role = match created_by {
             CreatedBy::SubagentWakeup => MessageRole::SubagentResult,
@@ -1639,7 +1716,9 @@ impl OrchestratorEngine {
         let collector_thread = thread.id.clone();
         let collector_message = stream_message_id.clone();
         let collector_batcher = batcher.clone();
-        let stream_collector = tokio::spawn(async move {
+        let stream_write_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let collector_write_gate = Arc::clone(&stream_write_gate);
+        let mut stream_collector = AbortOnDrop::new(tokio::spawn(async move {
             let mut chunks = 0usize;
             while let Some(delta) = delta_rx.recv().await {
                 if let Some(chunk) = collector_batcher
@@ -1647,6 +1726,7 @@ impl OrchestratorEngine {
                     .await
                 {
                     let safe = collector_redaction.redact_text(&chunk.content);
+                    let _write_guard = collector_write_gate.lock().await;
                     let _ = collector_db
                         .append_event(
                             Some(&collector_thread),
@@ -1666,6 +1746,7 @@ impl OrchestratorEngine {
                 .await
             {
                 let safe = collector_redaction.redact_text(&chunk.content);
+                let _write_guard = collector_write_gate.lock().await;
                 let _ = collector_db
                     .append_event(
                         Some(&collector_thread),
@@ -1680,23 +1761,35 @@ impl OrchestratorEngine {
                 chunks += 1;
             }
             chunks
-        });
+        }));
+        // Provider API keys are turn-local: they are registered in this ephemeral fork and
+        // never expand the daemon-wide redaction registry across turns.
+        let turn_redaction = self.redaction().fork_ephemeral();
         // P0-1: stream redaction is boundary-aware. A registered or built-in secret split
         // across token deltas can never leak because `StreamingRedactor` holds back any
         // suffix that could still complete into a secret, emitting only provably safe text.
         let stream_redactor = Arc::new(std::sync::Mutex::new(
-            opensui_vault::StreamingRedactor::new(self.redaction().clone()),
+            opensui_vault::StreamingRedactor::new(turn_redaction.clone()),
         ));
+        let output_cancelled = Arc::new(AtomicBool::new(false));
         let ws_tx = self.ws_tx.clone();
         let ws_thread = thread.id.clone();
         let ws_message = stream_message_id.clone();
         let flush_tx = delta_tx.clone();
         let redactor_for_closure = Arc::clone(&stream_redactor);
+        let output_cancelled_for_delta = Arc::clone(&output_cancelled);
+        let slot_for_delta = Arc::clone(&slot);
         let on_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |delta| {
-            let emitted = redactor_for_closure
-                .lock()
-                .expect("stream redactor lock")
-                .push(&delta);
+            // Hold the redactor mutex across the cancellation check and both emissions.
+            // The takeover branch sets the cancellation flag under the same mutex, so a
+            // delta either finishes strictly before cancellation begins or is suppressed.
+            let mut redactor = redactor_for_closure.lock().expect("stream redactor lock");
+            if output_cancelled_for_delta.load(Ordering::SeqCst)
+                || slot_for_delta.takeover_intent.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let emitted = redactor.push(&delta);
             if emitted.is_empty() {
                 return;
             }
@@ -1711,11 +1804,16 @@ impl OrchestratorEngine {
         let flush_thread = thread.id.clone();
         let flush_message = stream_message_id.clone();
         let flush_redactor = Arc::clone(&stream_redactor);
+        let output_cancelled_for_flush = Arc::clone(&output_cancelled);
+        let slot_for_flush = Arc::clone(&slot);
         let flush_streaming = move || {
-            let remaining = flush_redactor
-                .lock()
-                .expect("stream redactor lock")
-                .finish();
+            let mut redactor = flush_redactor.lock().expect("stream redactor lock");
+            if output_cancelled_for_flush.load(Ordering::SeqCst)
+                || slot_for_flush.takeover_intent.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let remaining = redactor.finish();
             if !remaining.is_empty() {
                 let _ = flush_ws_tx.send(WsServerEvent::TokenDelta {
                     thread_id: flush_thread.clone(),
@@ -1726,7 +1824,7 @@ impl OrchestratorEngine {
             }
         };
 
-        let req = ProviderTurnRequest {
+        let mut req = ProviderTurnRequest {
             thread_id: thread.id.clone(),
             agent_id: agent.id.clone(),
             provider: thread.provider.clone(),
@@ -1744,37 +1842,122 @@ impl OrchestratorEngine {
             mcp_session_token: Some(mcp_token.clone()),
             permission_ceiling: effective_access_policy,
             sandbox_tier: thread.sandbox_tier,
-            redaction: self.redaction().clone(),
+            redaction: turn_redaction.clone(),
             secret_env,
+            allow_host_auth_files: true,
             on_delta: Some(on_delta),
         };
-
-        let execution = self
-            .providers
-            .execute_with_failover(req, &agent.backup_models, || {
-                handoff_svc
-                    .build_handoff(&thread_title, profile, &messages, &work_steps)
-                    .rendered_context
-            });
-        tokio::pin!(execution);
-        // P1-11: a human takeover cancels the in-flight provider turn. Dropping the
-        // execution future aborts the adapter's awaited work; regardless of adapter
-        // cleanup, the takeover re-check below guarantees no post-takeover commits.
-        let cancelled = tokio::select! {
-            res = &mut execution => {
-                Some(res)
+        // Redeem the effective instance's key only after the turn-local redactor exists,
+        // then register it before it can be passed to a child process. A configured custom
+        // base URL rides on `endpoint_url` for endpoint-aware adapters.
+        let credential_key = format!("{}:turn:{turn_id}", thread.id);
+        let primary_instance = self
+            .inject_provider_instance_credentials(
+                &mut req,
+                thread.provider_instance_id.as_deref(),
+                &credential_key,
+            )
+            .await?;
+        let primary_instance_id = primary_instance.map(|instance| instance.id);
+        // Run provider execution as its own cancellable task. Some CLI/mock adapters can
+        // perform non-yielding synchronous work internally; if the future were polled
+        // inline, `select!` could not observe a takeover until that blocking poll returned.
+        // An owned task lets the cancellation branch win promptly and prevents any output
+        // from being committed after human control begins.
+        let backup_chain = agent.backup_models.clone();
+        let pinned_instance_id_for_failover = thread.provider_instance_id.clone();
+        let primary_instance_id_for_usage = primary_instance_id.clone();
+        let handoff_engine = Arc::clone(self);
+        let handoff_svc_task = handoff_svc.clone();
+        let handoff_title_task = thread_title.clone();
+        let handoff_messages_task = messages.clone();
+        let handoff_steps_task = work_steps.clone();
+        let execution_provider_label = thread.provider.clone();
+        let credential_cleanup_engine = Arc::clone(self);
+        let credential_cleanup_key = credential_key.clone();
+        let mut execution = AbortOnDrop::new(tokio::spawn(async move {
+            struct InjectedCredentialCleanup {
+                engine: Arc<OrchestratorEngine>,
+                credential_key: String,
             }
+            impl Drop for InjectedCredentialCleanup {
+                fn drop(&mut self) {
+                    if let Ok(mut names) = self.engine.turn_provider_credential_names.lock() {
+                        names.remove(&self.credential_key);
+                    }
+                }
+            }
+            let _credential_cleanup = InjectedCredentialCleanup {
+                engine: credential_cleanup_engine,
+                credential_key: credential_cleanup_key,
+            };
+            handoff_engine
+                .execute_with_instance_failover(
+                    req,
+                    &backup_chain,
+                    &credential_key,
+                    pinned_instance_id_for_failover.as_deref(),
+                    primary_instance_id_for_usage,
+                    || {
+                        handoff_svc_task
+                            .build_handoff(
+                                &handoff_title_task,
+                                profile,
+                                &handoff_messages_task,
+                                &handoff_steps_task,
+                            )
+                            .rendered_context
+                    },
+                )
+                .await
+        }));
+        let _output_cancel_on_drop = OutputCancelOnDrop {
+            cancelled: Arc::clone(&output_cancelled),
+            redactor: Arc::clone(&stream_redactor),
+        };
+        // P1-11: a human takeover cancels the in-flight provider turn. Set the output
+        // cancellation flag while holding the stream-redactor mutex: callbacks emit under
+        // the same mutex, so no provider delta can cross the cancellation boundary even
+        // if an adapter keeps running after its task is aborted.
+        let output_cancelled_for_takeover = Arc::clone(&output_cancelled);
+        let redactor_for_takeover = Arc::clone(&stream_redactor);
+        let cancelled = tokio::select! {
+            biased;
             _ = wait_turn_cancelled(&mut cancel_rx) => {
+                {
+                    let _guard = redactor_for_takeover.lock().expect("stream redactor lock");
+                    output_cancelled_for_takeover.store(true, Ordering::SeqCst);
+                }
+                execution.as_mut().abort();
                 None
             }
+            res = execution.as_mut() => {
+                match res {
+                    Ok(result) => Some(result),
+                    Err(err) => Some(Err(ProviderError::ExecutionFailed {
+                        provider: execution_provider_label.clone(),
+                        message: format!("provider execution task failed: {err}"),
+                    })),
+                }
+            }
         };
-        // P0-1: flush any redaction holdback before the batcher collector closes, on BOTH
-        // the success and error/cancellation paths.
-        flush_streaming();
+        // P0-1: flush redaction holdback only when execution itself completed. A takeover
+        // must discard held-back provider text rather than emitting it after cancellation.
+        if cancelled.is_some() {
+            flush_streaming();
+        }
         drop(flush_streaming);
 
         if cancelled.is_none() {
             self.mcp_sessions.revoke(&mcp_token);
+            // Abort and await the batcher before recording cancellation. Joining the
+            // collector ensures any already-started SQLite write finishes strictly before
+            // `turn.cancelled`; no queued or late provider output can be persisted after
+            // the cancellation record even if the detached adapter task keeps running.
+            let _stream_write_guard = stream_write_gate.lock().await;
+            let mut stream_collector = stream_collector;
+            stream_collector.as_mut().abort();
+            let _ = stream_collector.as_mut().await;
             self.db
                 .update_thread_state(&thread.id, WorkState::Idle)
                 .await?;
@@ -1807,13 +1990,24 @@ impl OrchestratorEngine {
         .bind(thread_id)
         .fetch_optional(self.db.pool())
         .await?;
-        if let Some(takeover_id) = post_takeover {
+        let pending_takeover_intent = slot.takeover_intent.load(Ordering::SeqCst);
+        if let Some(takeover_id) = post_takeover.or_else(|| {
+            pending_takeover_intent.then(|| "pending-takeover-insert".to_string())
+        }) {
+            {
+                let _guard = stream_redactor.lock().expect("stream redactor lock");
+                output_cancelled.store(true, Ordering::SeqCst);
+            }
             self.mcp_sessions.revoke(&mcp_token);
             let _ = self
                 .db
                 .update_thread_state(&thread.id, WorkState::Idle)
                 .await;
             turn_state_guard.disarm();
+            let _stream_write_guard = stream_write_gate.lock().await;
+            let mut stream_collector = stream_collector;
+            stream_collector.as_mut().abort();
+            let _ = stream_collector.as_mut().await;
             let _ = self
                 .db
                 .append_event(
@@ -1828,7 +2022,7 @@ impl OrchestratorEngine {
         }
 
         self.mcp_sessions.revoke(&mcp_token);
-        let streamed_chunks = stream_collector.await.unwrap_or(0);
+        let streamed_chunks = (&mut *stream_collector.as_mut()).await.unwrap_or(0);
         if streamed_chunks > 0 {
             let _ = self
                 .db
@@ -1841,7 +2035,7 @@ impl OrchestratorEngine {
         }
 
         match result {
-            Ok((used_provider, used_model, resp, failed_over)) => {
+            Ok((used_provider, used_model, resp, failed_over, used_instance_id)) => {
                 if failed_over {
                     self.set_agent_status(&agent.id, AgentStatus::FailoverSwitching, &thread.id)
                         .await?;
@@ -1871,11 +2065,11 @@ impl OrchestratorEngine {
                     )
                     .await?;
 
-                let safe_reply = self.vault.redaction().redact_text(&resp.assistant_text);
+                let safe_reply = turn_redaction.redact_text(&resp.assistant_text);
                 let safe_structured_output = resp
                     .structured_output
                     .as_ref()
-                    .map(|val| self.vault.redaction().redact_json(val));
+                    .map(|val| turn_redaction.redact_json(val));
                 let assistant_msg = self
                     .db
                     .append_message(
@@ -1902,6 +2096,7 @@ impl OrchestratorEngine {
                     UsageLedgerEntry::new(&agent.id, &thread.id, &used_provider, &used_model);
                 usage_entry.turn_seq = Some(assistant_msg.seq);
                 usage_entry.delegated_task_id = child_task.as_ref().map(|task| task.id.clone());
+                usage_entry.provider_instance_id = used_instance_id;
                 usage_entry.provider_session_id = Some(resp.provider_session_id.clone());
                 usage_entry.native_session_id = Some(resp.provider_session_id.clone());
                 usage_entry.executed_model = Some(used_model.clone());

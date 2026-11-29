@@ -12,12 +12,17 @@ use axum::{extract::DefaultBodyLimit, Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use opensui_engine::orchestrator::EngineMcpBackend;
 use opensui_engine::projects_channels::{LineWebhookError, UpdateExternalChatGroupRequest};
+use opensui_engine::provider_control::{
+    CreateProviderInstanceInput, CreateThreadExecutionOptions, ProviderLoginSubmitInput,
+    UpdateProviderInstanceInput,
+};
 use opensui_engine::OrchestratorEngine;
 use opensui_mcp::{JsonRpcRequest, McpServer};
 use opensui_protocol::{
-    AgentStatus, CreateAgentRequest, CreateLineChannelRequest, CreateProjectRequest, CreatedBy,
-    DelegateTaskRequest, ProjectAgentAssignmentInput, ProjectSummary, QueueMode,
-    UpdateLineChannelRequest, UpdateProjectRequest, WorkState, WsServerEvent,
+    AcpAgentConfigUpdateRequest, AgentStatus, CreateAgentRequest, CreateLineChannelRequest,
+    CreateProjectRequest, CreatedBy, DelegateTaskRequest, ProjectAgentAssignmentInput,
+    ProjectSummary, ProviderAuthMethod, QueueMode, UpdateAgentRequest, UpdateLineChannelRequest,
+    UpdateProjectRequest, UpdateThreadExecutionRequest, WorkState, WsServerEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -496,10 +501,47 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/status", get(auth_status))
         .route("/api/providers", get(list_providers))
+        .route(
+            "/api/provider-instances",
+            get(list_provider_instances).post(create_provider_instance),
+        )
+        .route(
+            "/api/provider-instances/{instance_id}",
+            patch(update_provider_instance).delete(delete_provider_instance),
+        )
+        .route(
+            "/api/provider-instances/{instance_id}/probe",
+            post(probe_provider_instance),
+        )
+        .route(
+            "/api/provider-instances/{instance_id}/login/start",
+            post(start_provider_login),
+        )
+        .route(
+            "/api/provider-instances/{instance_id}/login/{session_id}",
+            get(poll_provider_login),
+        )
+        .route(
+            "/api/provider-instances/{instance_id}/login/{session_id}/submit",
+            post(submit_provider_login),
+        )
+        .route(
+            "/api/provider-instances/{instance_id}/logout",
+            post(logout_provider_instance),
+        )
+        .route("/api/fs/validate-dir", post(validate_directory))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/pause-all", post(pause_all_agents))
-        .route("/api/agents/{agent_id}", patch(update_agent))
+        .route(
+            "/api/agents/{agent_id}",
+            patch(update_agent).delete(archive_agent),
+        )
+        .route("/api/agents/{agent_id}/restore", post(restore_agent))
         .route("/api/threads", get(list_threads).post(create_thread))
+        .route(
+            "/api/threads/{thread_id}/execution",
+            patch(update_thread_execution),
+        )
         .route(
             "/api/threads/{thread_id}/messages",
             get(list_messages).post(send_message),
@@ -686,6 +728,14 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         .route(
             "/api/acp/registry/{agent_id}/rollback",
             post(rollback_acp_agent),
+        )
+        .route(
+            "/api/acp/registry/{agent_id}/uninstall",
+            post(uninstall_acp_agent),
+        )
+        .route(
+            "/api/acp/registry/{agent_id}/config",
+            patch(update_acp_agent_config),
         )
         .route(
             "/api/routines/tokens",
@@ -1231,6 +1281,16 @@ async fn update_agent(
     Path(agent_id): Path<String>,
     Json(patch): Json<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let typed_patch: UpdateAgentRequest = serde_json::from_value(patch.clone()).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid agent patch: {err}"),
+        )
+    })?;
+    let status_patch = patch
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let previous_policy = state
         .engine
         .db()
@@ -1238,12 +1298,21 @@ async fn update_agent(
         .await
         .ok()
         .map(|a| a.access_policy);
-    let agent = state
+    let mut agent = state
         .engine
-        .db()
-        .update_agent(&agent_id, &patch)
+        .update_agent(&agent_id, typed_patch)
         .await
         .map_err(|e| api_err(&state, e))?;
+    // Preserve the pre-existing status-control surface; execution/behavior fields use the
+    // typed daily-driver patch above.
+    if let Some(status) = status_patch {
+        agent = state
+            .engine
+            .db()
+            .update_agent(&agent_id, &json!({ "status": status }))
+            .await
+            .map_err(|e| api_err(&state, e))?;
+    }
     // If the operator lowered the agent's access policy, immediately cancel any active
     // turns so they cannot keep executing under their wider prior ceiling.
     if previous_policy.is_some_and(|prev| agent.access_policy < prev) {
@@ -1431,15 +1500,21 @@ async fn list_providers(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.engine.providers().list_capabilities())
 }
 
+#[derive(Default, Deserialize)]
+struct IncludeArchivedQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
 async fn list_agents(
     State(state): State<AppState>,
+    Query(query): Query<IncludeArchivedQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let agents = state
         .engine
-        .db()
-        .list_agents()
+        .list_agents_filtered(query.include_archived)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| api_err(&state, e))?;
     Ok(Json(agents))
 }
 
@@ -1461,6 +1536,11 @@ struct CreateThreadBody {
     title: String,
     repo_path: Option<String>,
     parent_thread_id: Option<String>,
+    project_id: Option<String>,
+    provider: Option<String>,
+    provider_instance_id: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 async fn list_threads(
@@ -1504,7 +1584,18 @@ async fn create_thread(
     }
     let thread = state
         .engine
-        .create_root_thread(&body.agent_id, &body.title, body.repo_path.as_deref())
+        .create_thread_with_options(
+            &body.agent_id,
+            &body.title,
+            body.repo_path.as_deref(),
+            CreateThreadExecutionOptions {
+                project_id: body.project_id,
+                provider: body.provider,
+                provider_instance_id: body.provider_instance_id,
+                model: body.model,
+                reasoning_effort: body.reasoning_effort,
+            },
+        )
         .await
         .map_err(|e| api_err(&state, e))?;
     Ok((StatusCode::CREATED, Json(thread)).into_response())
@@ -3152,6 +3243,224 @@ async fn line_webhook(
             "line_webhook_processing_failed",
         ),
     }
+}
+
+// ================= Provider instance control plane =================
+
+async fn list_provider_instances(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (instances, catalog) = state
+        .engine
+        .list_provider_instances()
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "instances": instances, "catalog": catalog })))
+}
+
+async fn create_provider_instance(
+    State(state): State<AppState>,
+    Json(input): Json<CreateProviderInstanceInput>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let instance = state
+        .engine
+        .create_provider_instance(input)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(json!({ "instance": instance }))))
+}
+
+async fn update_provider_instance(
+    State(state): State<AppState>,
+    Path(instance_id): Path<String>,
+    Json(input): Json<UpdateProviderInstanceInput>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let instance = state
+        .engine
+        .update_provider_instance(&instance_id, input)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "instance": instance })))
+}
+
+async fn delete_provider_instance(
+    State(state): State<AppState>,
+    Path(instance_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    state
+        .engine
+        .delete_provider_instance(&instance_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "deleted": true, "instance_id": instance_id })))
+}
+
+async fn probe_provider_instance(
+    State(state): State<AppState>,
+    Path(instance_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (instance, discovered_models, binary_available, summary) = state
+        .engine
+        .probe_provider_instance(&instance_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({
+        "instance": instance,
+        "discovered_models": discovered_models,
+        "binary_available": binary_available,
+        "summary": summary,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+struct ProviderLoginStartBody {
+    #[serde(default)]
+    method: Option<ProviderAuthMethod>,
+}
+
+async fn start_provider_login(
+    State(state): State<AppState>,
+    Path(instance_id): Path<String>,
+    body: Option<Json<ProviderLoginStartBody>>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let method = body.and_then(|Json(body)| body.method);
+    let session = state
+        .engine
+        .start_provider_login(&instance_id, method)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "session": session })))
+}
+
+async fn poll_provider_login(
+    State(state): State<AppState>,
+    Path((instance_id, session_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (session, instance) = state
+        .engine
+        .poll_provider_login(&instance_id, &session_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "session": session, "instance": instance })))
+}
+
+async fn submit_provider_login(
+    State(state): State<AppState>,
+    Path((instance_id, session_id)): Path<(String, String)>,
+    Json(input): Json<ProviderLoginSubmitInput>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (session, instance) = state
+        .engine
+        .submit_provider_login(&instance_id, &session_id, input)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "session": session, "instance": instance })))
+}
+
+async fn logout_provider_instance(
+    State(state): State<AppState>,
+    Path(instance_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let instance = state
+        .engine
+        .logout_provider_instance(&instance_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "instance": instance })))
+}
+
+async fn update_thread_execution(
+    State(state): State<AppState>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<UpdateThreadExecutionRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let thread = state
+        .engine
+        .update_thread_execution(&thread_id, req)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(thread))
+}
+
+#[derive(Default, Deserialize)]
+struct ArchiveAgentQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn archive_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Query(query): Query<ArchiveAgentQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let agent = state
+        .engine
+        .archive_agent(&agent_id, query.force)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "archived": true, "agent": agent })))
+}
+
+async fn restore_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let agent = state
+        .engine
+        .restore_agent(&agent_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(agent))
+}
+
+async fn uninstall_acp_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (uninstalled, catalog) = state
+        .engine
+        .uninstall_acp_agent(&agent_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({
+        "uninstalled": uninstalled,
+        "agent_id": agent_id,
+        "catalog": catalog,
+    })))
+}
+
+async fn update_acp_agent_config(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    Json(req): Json<AcpAgentConfigUpdateRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (override_entry, catalog) = state
+        .engine
+        .update_acp_agent_config(&agent_id, req)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({
+        "agent_id": agent_id,
+        "override": override_entry,
+        "catalog": catalog,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ValidateDirBody {
+    path: String,
+}
+
+async fn validate_directory(
+    State(state): State<AppState>,
+    Json(body): Json<ValidateDirBody>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let response = state
+        .engine
+        .validate_directory(&body.path)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(response))
 }
 
 fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String) {

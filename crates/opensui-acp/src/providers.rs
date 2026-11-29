@@ -745,7 +745,11 @@ impl Drop for EphemeralSandboxHome {
 }
 
 impl EphemeralSandboxHome {
-    fn create(provider: &str, redaction: &RedactionRegistry) -> Result<Self, ProviderError> {
+    fn create(
+        provider: &str,
+        redaction: &RedactionRegistry,
+        allow_host_auth_files: bool,
+    ) -> Result<Self, ProviderError> {
         static STARTUP_SWEEP: OnceLock<()> = OnceLock::new();
         STARTUP_SWEEP.get_or_init(|| {
             let _ = sweep_stale_sandbox_homes();
@@ -767,8 +771,9 @@ impl EphemeralSandboxHome {
         for sub in [".config", ".local/share", ".local/state", ".cache", ".tmp"] {
             let _ = std::fs::create_dir_all(root.join(sub));
         }
-        if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
-            match provider {
+        if allow_host_auth_files {
+            if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
+                match provider {
                 "claude-code" => {
                     copy_regular_auth_file(
                         &host_home.join(".claude/.credentials.json"),
@@ -835,6 +840,7 @@ impl EphemeralSandboxHome {
                     }
                 }
                 _ => {}
+            }
             }
         }
         Ok(Self { root })
@@ -940,14 +946,27 @@ where
     );
 
     let mut sandbox_home_env = BTreeMap::new();
-    let _sandbox_home_guard = if req.sandbox_tier == SandboxTier::Tier1OsSandbox {
-        let home = EphemeralSandboxHome::create(provider, &redaction)?;
-        spec.extra_mounts = provider_sandbox_mounts(
-            home.path(),
-            program,
-            req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some(),
-            &req.working_dir,
+    let isolate_host_auth = !req.allow_host_auth_files
+        && matches!(
+            req.sandbox_tier,
+            SandboxTier::Tier0LocalTrusted | SandboxTier::Tier1OsSandbox
         );
+    let needs_ephemeral_home =
+        req.sandbox_tier == SandboxTier::Tier1OsSandbox || isolate_host_auth;
+    let _sandbox_home_guard = if needs_ephemeral_home {
+        let home = EphemeralSandboxHome::create(
+            provider,
+            &redaction,
+            req.allow_host_auth_files,
+        )?;
+        if req.sandbox_tier == SandboxTier::Tier1OsSandbox {
+            spec.extra_mounts = provider_sandbox_mounts(
+                home.path(),
+                program,
+                req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some(),
+                &req.working_dir,
+            );
+        }
         sandbox_home_env = home.env_overrides();
         Some(home)
     } else {
