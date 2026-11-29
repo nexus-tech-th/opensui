@@ -12,6 +12,8 @@ pub enum WorktreeError {
     GitFailed { cmd: String, stderr: String },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid git ref name: {0}")]
+    InvalidGitRef(String),
     #[error("worktree at '{path}' has uncommitted changes; create a checkpoint or pass force=true before removing")]
     DirtyWorktree { path: String },
     #[error("worktree at '{path}' contains dirty or untracked excluded secret files that checkpoints cannot preserve: {}", files.join(", "))]
@@ -42,6 +44,42 @@ pub struct WorktreeCleanupOutcome {
     pub removed_worktree: bool,
     pub branch_deleted: bool,
     pub branch_retained_reason: Option<String>,
+}
+
+pub(crate) fn validate_git_ref_name(ref_name: &str) -> Result<(), WorktreeError> {
+    let reject = |reason: &str| Err(WorktreeError::InvalidGitRef(reason.to_string()));
+    if ref_name.is_empty() {
+        return reject("ref must not be empty");
+    }
+    if ref_name.starts_with('-') {
+        return reject("ref must not start with '-'");
+    }
+    if ref_name.contains("..") || ref_name.contains("@{") {
+        return reject("ref must not contain '..' or '@{' sequences");
+    }
+    if ref_name.starts_with('/')
+        || ref_name.ends_with('/')
+        || ref_name.ends_with('.')
+        || ref_name.contains("//")
+    {
+        return reject("ref has invalid slash or trailing-dot structure");
+    }
+    if ref_name == "@" {
+        return reject("bare '@' is not a valid ref");
+    }
+    if ref_name.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return reject("ref contains forbidden whitespace, control, or glob characters");
+    }
+    if ref_name.split('/').any(|component| {
+        component.is_empty() || component.starts_with('.') || component.ends_with(".lock")
+    }) {
+        return reject("ref contains an invalid path component");
+    }
+    Ok(())
 }
 
 fn is_checkpoint_excluded_secret_path(path: &str) -> bool {
@@ -128,6 +166,7 @@ impl WorktreeManager {
         tokio::fs::create_dir_all(&self.worktrees_base_dir).await?;
 
         let base = base_ref.unwrap_or("HEAD").to_string();
+        validate_git_ref_name(&base)?;
         let safe_slug: String = task_slug
             .chars()
             .map(|c| {
@@ -139,6 +178,7 @@ impl WorktreeManager {
             })
             .collect();
         let branch = format!("opensui/{safe_slug}");
+        validate_git_ref_name(&branch)?;
         let worktree_path = self.worktrees_base_dir.join(&safe_slug);
 
         run_git(
@@ -176,6 +216,8 @@ impl WorktreeManager {
         handle: &WorktreeHandle,
         mode: WorktreeCleanupMode,
     ) -> Result<WorktreeCleanupOutcome, WorktreeError> {
+        validate_git_ref_name(&handle.branch)?;
+        validate_git_ref_name(&handle.base_ref)?;
         let secret_files = if handle.worktree_path.exists() {
             dirty_checkpoint_excluded_secret_files(&handle.worktree_path).await?
         } else {
@@ -203,6 +245,7 @@ impl WorktreeManager {
                         handle.branch.replace('/', "-"),
                         Uuid::new_v4().simple()
                     );
+                    validate_git_ref_name(&namespace)?;
                     checkpoint = Some(
                         CheckpointManager::capture(&handle.worktree_path, &namespace, 0).await?,
                     );
@@ -336,5 +379,40 @@ mod tests {
     fn porcelain_rename_source_record_is_not_reparsed() {
         let parsed = parse_porcelain_z_paths("R  .env\0a.txt\0?? secrets/.env\0");
         assert_eq!(parsed, vec![".env", "secrets/.env"]);
+    }
+    #[test]
+    fn git_ref_validation_rejects_option_injection_and_forbidden_shapes() {
+        for bad in [
+            "",
+            "--upload-pack=evil",
+            "-branch",
+            "main..evil",
+            "main@{upstream}",
+            "white space",
+            "tilde~1",
+            "caret^1",
+            "colon:ref",
+            "glob*ref",
+            "question?ref",
+            "bracket[ref",
+            "back\\slash",
+            "trailing.",
+            "trailing/",
+            "/leading",
+            "double//slash",
+            ".hidden/component",
+            "refs/heads/foo.lock",
+        ] {
+            assert!(validate_git_ref_name(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "HEAD",
+            "main",
+            "origin/main",
+            "opensui/worker-1",
+            "refs/opensui/checkpoints/thr_abc/0",
+        ] {
+            assert!(validate_git_ref_name(good).is_ok(), "{good}");
+        }
     }
 }

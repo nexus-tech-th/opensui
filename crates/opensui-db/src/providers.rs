@@ -341,7 +341,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 15);
+        assert_eq!(migration_count, 16);
 
         let provider_columns = sqlx::query("PRAGMA table_info(provider_instances)")
             .fetch_all(db.pool())
@@ -397,6 +397,50 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(index_count, 2);
+        let unique_default_index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'provider_instances_one_default_per_provider'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(unique_default_index, 1);
+    }
+
+    #[tokio::test]
+    async fn migration_0016_unique_partial_index_enforces_one_default_per_provider() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let now = Utc::now().to_rfc3339();
+        for (id, is_default) in [("pinst_direct_a", 1), ("pinst_direct_b", 0)] {
+            sqlx::query(
+                "INSERT INTO provider_instances (id, provider_id, display_name, auth_method, auth_state, enabled, is_default, created_at, updated_at) VALUES (?, 'direct-provider', ?, 'cli_hosted', 'signed_out', 1, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(is_default)
+            .bind(&now)
+            .bind(&now)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        let err = sqlx::query(
+            "INSERT INTO provider_instances (id, provider_id, display_name, auth_method, auth_state, enabled, is_default, created_at, updated_at) VALUES ('pinst_direct_c', 'direct-provider', 'duplicate default', 'cli_hosted', 'signed_out', 1, 1, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .expect_err("second default for the same provider must violate the partial unique index");
+        assert!(err.to_string().contains("UNIQUE"), "{err}");
+
+        sqlx::query(
+            "INSERT INTO provider_instances (id, provider_id, display_name, auth_method, auth_state, enabled, is_default, created_at, updated_at) VALUES ('pinst_direct_other', 'other-provider', 'other default', 'cli_hosted', 'signed_out', 1, 1, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

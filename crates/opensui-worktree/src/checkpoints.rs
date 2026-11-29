@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::manager::{run_git, run_git_with_env, WorktreeError};
+use crate::manager::{run_git, run_git_with_env, validate_git_ref_name, WorktreeError};
 
 pub(crate) const CHECKPOINT_EXCLUDED_PATHSPECS: &[&str] = &[
     ":(exclude).env",
@@ -80,6 +80,7 @@ impl CheckpointManager {
         .to_string();
 
         let git_ref = format!("refs/opensui/checkpoints/{thread_id}/{turn_seq}");
+        validate_git_ref_name(&git_ref)?;
         run_git(cwd, &["update-ref", &git_ref, &commit_sha]).await?;
 
         Ok(CheckpointResult {
@@ -96,6 +97,7 @@ impl CheckpointManager {
         git_ref: &str,
     ) -> Result<(), WorktreeError> {
         let cwd = worktree_path.as_ref();
+        validate_git_ref_name(git_ref)?;
         run_git(cwd, &["read-tree", "--reset", "-u", git_ref]).await?;
         // Remove untracked files created after the checkpoint.
         run_git(cwd, &["clean", "-fd"]).await?;
