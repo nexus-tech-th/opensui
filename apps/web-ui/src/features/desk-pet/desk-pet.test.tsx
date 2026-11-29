@@ -1,13 +1,27 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App, { isDeskPetMode } from '../../App';
-import { agent, attention, FakeSocket, installFakeDaemon, text, type FakeDaemon } from '../../test/fake-daemon';
+import { invokeTauri, isTauriRuntime } from '../../lib/tauri';
+import { agent, attention, FakeSocket, installFakeDaemon, json, text, type FakeDaemon } from '../../test/fake-daemon';
 import { deriveDeskPet } from './mood';
+
+vi.mock('../../lib/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/tauri')>();
+  return {
+    ...actual,
+    invokeTauri: vi.fn(),
+    isTauriRuntime: vi.fn(() => false),
+    startWindowDrag: vi.fn(),
+  };
+});
 
 let daemon: FakeDaemon;
 
 beforeEach(() => {
   daemon = installFakeDaemon();
+  vi.mocked(isTauriRuntime).mockReturnValue(false);
+  vi.mocked(invokeTauri).mockReset();
+  vi.mocked(invokeTauri).mockResolvedValue(undefined);
   window.history.replaceState(null, '', '/?mode=desk-pet');
   return () => window.history.replaceState(null, '', '/');
 });
@@ -33,16 +47,53 @@ describe('?mode=desk-pet', () => {
     expect(document.documentElement.classList.contains('desk-pet-mode')).toBe(false);
   });
 
+  it('opens the main window from a keyboard-accessible button by click, Enter, or Space', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    render(<App />);
+    await waitFor(() => expect(pet().dataset.mood).toBe('needs_you'));
+
+    fireEvent.focus(screen.getByRole('button', { name: /Sui Droplet desk pet:/ }));
+    const open = await screen.findByRole('button', { name: 'Open main window' });
+    fireEvent.click(open);
+    expect(vi.mocked(invokeTauri)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(invokeTauri)).toHaveBeenLastCalledWith('open_main_window');
+
+    fireEvent.keyDown(open, { key: 'Enter' });
+    expect(vi.mocked(invokeTauri)).toHaveBeenCalledTimes(2);
+    fireEvent.keyUp(open, { key: ' ' });
+    expect(vi.mocked(invokeTauri)).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(invokeTauri)).toHaveBeenLastCalledWith('open_main_window');
+  });
+
   it('shows a counter pill, follows live events, and celebrates a cleared inbox', async () => {
     daemon.data.attention = [attention({ id: 'a1' }), attention({ id: 'a2' })];
     render(<App />);
     await waitFor(() => expect(screen.getByTestId('desk-pet-count').textContent).toBe('2'));
+    expect(screen.getByTestId('desk-pet-count').getAttribute('title')).toBe('2 need you');
     await waitFor(() => expect(FakeSocket.instances.length).toBeGreaterThan(0));
     await act(async () => FakeSocket.latest().emit({ type: 'attention_resolved', attention_id: 'a1' }));
     expect(screen.getByTestId('desk-pet-count').textContent).toBe('1');
     await act(async () => FakeSocket.latest().emit({ type: 'attention_resolved', attention_id: 'a2' }));
     expect(pet().dataset.mood).toBe('celebrating');
     expect(screen.queryByTestId('desk-pet-count')).toBeNull();
+  });
+
+  it('pauses active droplets from the revealed quick controls', async () => {
+    daemon.data.attention = [];
+    daemon.data.agents = [agent({ status: 'CODING' })];
+    daemon.on('POST /api/agents/pause-all', () => {
+      daemon.data.agents = daemon.data.agents.map((entry) => ({ ...entry, status: 'PAUSED' }));
+      return json({ paused_count: 1 });
+    });
+    render(<App />);
+    await waitFor(() => expect(pet().dataset.mood).toBe('working'));
+
+    fireEvent.focus(screen.getByRole('button', { name: /Sui Droplet desk pet:/ }));
+    const pause = await screen.findByRole('button', { name: 'Pause all agents' });
+    fireEvent.click(pause);
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/agents/pause-all')).toHaveLength(1));
+    await waitFor(() => expect(pet().dataset.mood).toBe('paused'));
   });
 
   it('works and naps according to real agent statuses', async () => {

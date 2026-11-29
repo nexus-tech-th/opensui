@@ -3,6 +3,7 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { View } from '@react-three/drei/web/View';
 import { NeutralToneMapping } from 'three';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
+import { disposeStudioEnvironment } from './environment';
 import {
   adaptiveFrameIntervalMs,
   boostFrameBudget,
@@ -12,6 +13,19 @@ import {
 } from './frameBudget';
 import { trackPointer } from './pointer';
 import { sweepDroplets } from './viewRegistry';
+
+function StudioEnvironmentLifecycle() {
+  const gl = useThree((state) => state.gl);
+  useEffect(() => {
+    const dispose = () => disposeStudioEnvironment(gl);
+    gl.domElement.addEventListener('webglcontextlost', dispose);
+    return () => {
+      gl.domElement.removeEventListener('webglcontextlost', dispose);
+      dispose();
+    };
+  }, [gl]);
+  return null;
+}
 
 /** Drives `frameloop="never"`: draws at the budgeted rate and stops dead when nothing is visible. */
 function FrameDriver() {
@@ -41,11 +55,14 @@ function FrameDriver() {
       running = true;
       frame = window.requestAnimationFrame(loop);
     };
-    const follow = () => boostFrameBudget();
+    const follow = () => {
+      if (!shouldRenderDroplets(document.hidden)) sweepDroplets();
+      boostFrameBudget();
+    };
 
     const unsubscribe = subscribeFrameBudget(wake);
     const untrack = trackPointer();
-    document.addEventListener('visibilitychange', wake);
+    document.addEventListener('visibilitychange', follow);
     document.addEventListener('transitionend', follow, true);
     window.addEventListener('scroll', follow, { capture: true, passive: true });
     window.addEventListener('resize', follow, { passive: true });
@@ -55,7 +72,7 @@ function FrameDriver() {
       window.cancelAnimationFrame(frame);
       unsubscribe();
       untrack();
-      document.removeEventListener('visibilitychange', wake);
+      document.removeEventListener('visibilitychange', follow);
       document.removeEventListener('transitionend', follow, true);
       window.removeEventListener('scroll', follow, { capture: true });
       window.removeEventListener('resize', follow);
@@ -106,6 +123,7 @@ export default function SharedDropletCanvasImpl({ eventSource }: { eventSource: 
     >
       <FrameDriver />
       <SweepAndClear />
+      <StudioEnvironmentLifecycle />
       <View.Port />
     </Canvas>
   );

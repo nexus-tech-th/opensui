@@ -5,7 +5,7 @@
  */
 import * as THREE from 'three';
 
-const cache = new WeakMap<THREE.WebGLRenderer, THREE.Texture | null>();
+const cache = new WeakMap<THREE.WebGLRenderer, THREE.WebGLRenderTarget | null>();
 
 function createStudioScene(): { scene: THREE.Scene; dispose: () => void } {
   const scene = new THREE.Scene();
@@ -56,17 +56,25 @@ function createStudioScene(): { scene: THREE.Scene; dispose: () => void } {
 /** Baked once per renderer and shared by every droplet view. Returns `null` if baking fails. */
 export function getStudioEnvironment(renderer: THREE.WebGLRenderer): THREE.Texture | null {
   const cached = cache.get(renderer);
-  if (cached !== undefined) return cached;
-  let texture: THREE.Texture | null = null;
+  if (cached !== undefined) return cached?.texture ?? null;
+  let target: THREE.WebGLRenderTarget | null = null;
+  let studio: ReturnType<typeof createStudioScene> | null = null;
+  let generator: THREE.PMREMGenerator | null = null;
   try {
-    const studio = createStudioScene();
-    const generator = new THREE.PMREMGenerator(renderer);
-    texture = generator.fromScene(studio.scene, 0.03).texture;
-    generator.dispose();
-    studio.dispose();
+    studio = createStudioScene();
+    generator = new THREE.PMREMGenerator(renderer);
+    target = generator.fromScene(studio.scene, 0.03);
   } catch (error) {
     console.warn('OpenSUI could not bake the droplet studio lighting', error);
+  } finally {
+    generator?.dispose();
+    studio?.dispose();
   }
-  cache.set(renderer, texture);
-  return texture;
+  cache.set(renderer, target);
+  return target?.texture ?? null;
+}
+
+export function disposeStudioEnvironment(renderer: THREE.WebGLRenderer): void {
+  cache.get(renderer)?.dispose();
+  cache.delete(renderer);
 }

@@ -5,9 +5,9 @@ import { cx, isActiveStatus } from '../../lib/utils';
 import { CssDroplet } from './CssDroplet';
 import { DropletScene } from './DropletScene';
 import type { DropletViewProps } from './DropletView';
-import { registerDropletFrameNeeds, type FrameRegistration } from './frameBudget';
+import { registerDropletFrameNeeds, shouldRenderDroplets, type FrameRegistration } from './frameBudget';
 import { DropletSuspendContext } from './suspend';
-import { createDropletRecord, registerDroplet } from './viewRegistry';
+import { createDropletRecord, registerDroplet, sweepDroplets } from './viewRegistry';
 
 export default function DropletViewImpl({
   config,
@@ -59,6 +59,16 @@ export default function DropletViewImpl({
   }, []);
 
   useEffect(() => {
+    const element = container.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (!shouldRenderDroplets(document.hidden)) sweepDroplets();
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
     const handle = registerDropletFrameNeeds({ active: false, hovered: false, visible: false });
     registration.current = handle;
     return () => {
@@ -68,8 +78,8 @@ export default function DropletViewImpl({
   }, []);
 
   useEffect(() => {
-    registration.current?.update({ active, hovered, visible });
-  }, [active, hovered, visible]);
+    registration.current?.update({ active, hovered, visible: drawing });
+  }, [active, hovered, drawing]);
 
   return (
     <div

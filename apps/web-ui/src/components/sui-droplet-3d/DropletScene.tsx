@@ -19,6 +19,7 @@ import {
 } from './particles';
 import { gazeAngles } from './pointer';
 import { profileBounds } from './profiles';
+import { SharedGeometry } from './SharedGeometry';
 import type { DropletRecord } from './viewRegistry';
 
 export interface DropletSceneProps {
@@ -182,7 +183,8 @@ function RimLight({ config, geometry }: { config: SuiDropletConfig; geometry: TH
     };
   }, [config.material, config.core_glow_color, config.accent_color]);
   return (
-    <mesh geometry={geometry} scale={1.004} renderOrder={2} dispose={null}>
+    <mesh scale={1.004} renderOrder={2}>
+      <SharedGeometry geometry={geometry} />
       <shaderMaterial key={`${config.material}-${config.core_glow_color}-${config.accent_color}`} args={[shader]} transparent depthWrite={false} />
     </mesh>
   );
@@ -448,7 +450,8 @@ export function DropletScene({
       <directionalLight position={[-3.4, 0.2, 2.2]} intensity={0.5} color={config.core_glow_color} />
       <directionalLight position={[-1.6, 2.2, -3.2]} intensity={1.5} color={mixHex(config.accent_color, '#ffffff', 0.5)} />
       <group ref={root}>
-        <mesh geometry={geometry} dispose={null}>
+        <mesh>
+          <SharedGeometry geometry={geometry} />
           <BodyMaterial config={config} detail={detail} />
         </mesh>
         <RimLight config={config} geometry={geometry} />
