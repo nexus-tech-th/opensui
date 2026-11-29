@@ -23,6 +23,16 @@ pub enum ApplicationAction {
     Update { application_id: String },
     /// Connect to an installed application and discover its tools
     Probe { application_id: String },
+    /// Show or replace the tools assigned Droplets may call
+    Permissions {
+        application_id: String,
+        /// Replace the grant list with these discovered tool names (repeat for each tool)
+        #[arg(long, value_name = "TOOL", conflicts_with = "clear")]
+        allow: Vec<String>,
+        /// Revoke all tool grants for this application
+        #[arg(long)]
+        clear: bool,
+    },
     /// Invoke one of an installed application's tools as the operator
     Call {
         application_id: String,
@@ -98,6 +108,18 @@ pub async fn run(client: &DaemonClient, action: ApplicationAction) -> Result<()>
             client
                 .post_empty(&format!("{}/probe", application_path(&application_id)?))
                 .await?
+        }
+        ApplicationAction::Permissions {
+            application_id,
+            allow,
+            clear,
+        } => {
+            let path = format!("{}/agent-tools", application_path(&application_id)?);
+            if clear || !allow.is_empty() {
+                client.put(&path, &json!({ "tools": allow })).await?
+            } else {
+                client.get(&path).await?
+            }
         }
         ApplicationAction::Call {
             application_id,

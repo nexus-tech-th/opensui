@@ -107,6 +107,12 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
             StatusCode::CREATED,
             json!({"application":{"id":"app_notes"}}),
         ),
+        ("GET", "/api/applications/app_notes/agent-tools") => {
+            json_response(StatusCode::OK, json!({"tools":["read_note"]}))
+        }
+        ("PUT", "/api/applications/app_notes/agent-tools") => {
+            json_response(StatusCode::OK, serde_json::from_slice(&bytes).unwrap())
+        }
         ("PATCH", "/api/applications/app_notes") => json_response(
             StatusCode::BAD_REQUEST,
             json!({"error":"rejected fixture-value-7218"}),
@@ -262,6 +268,49 @@ async fn apps_cli_uses_catalog_slug_and_keeps_write_only_responses_private() {
         assert!(!stderr.contains("fixture-value-7218"));
     }
     assert!(server.requests().iter().all(|r| r.path != "/unexpected"));
+}
+
+#[tokio::test]
+async fn apps_cli_reads_replaces_and_revokes_droplet_tool_grants() {
+    let server = MockDaemon::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    write_daemon_token(temp.path());
+    for (flags, method, expected) in [
+        (vec![], "GET", json!({"tools":["read_note"]})),
+        (
+            vec!["--allow", "read_note", "--allow", "find_notes"],
+            "PUT",
+            json!({"tools":["read_note","find_notes"]}),
+        ),
+        (vec!["--clear"], "PUT", json!({"tools":[]})),
+    ] {
+        let mut args = vec!["apps", "permissions", "app_notes"];
+        args.extend(flags);
+        let output = run_cli(temp.path(), &server.url, &args).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&assert_success(&output)).unwrap(),
+            expected
+        );
+        let request = server.requests().pop().unwrap();
+        assert_eq!(request.method, method);
+        assert_eq!(request.path, "/api/applications/app_notes/agent-tools");
+    }
+
+    let conflict = run_cli(
+        temp.path(),
+        &server.url,
+        &[
+            "apps",
+            "permissions",
+            "app_notes",
+            "--allow",
+            "read_note",
+            "--clear",
+        ],
+    )
+    .await;
+    assert!(!conflict.status.success());
+    assert_eq!(server.requests().len(), 3);
 }
 
 #[tokio::test]
