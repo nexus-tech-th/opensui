@@ -111,9 +111,11 @@ export function registerDroplet(record: DropletRecord): () => void {
 
 export function registerOccluder(element: HTMLElement): () => void {
   occluders.add(element);
+  sweepDroplets();
   boostFrameBudget(400);
   return () => {
     occluders.delete(element);
+    sweepDroplets();
     boostFrameBudget(400);
   };
 }

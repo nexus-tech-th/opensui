@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import type { AgentStatus, SuiDropletConfig } from '../../types/protocol';
 import { mixHex } from '../../lib/utils';
 import { DragonFeatures, DropletEyewearMesh, DropletHeadgearMesh } from './accessories';
-import { getStudioEnvironment } from './environment';
+import { getStudioEnvironment, subscribeStudioEnvironment } from './environment';
 import { DropletFace } from './expressions';
 import { eyeExpression, eyeStyle, isWorkingStatus } from './eyes';
 import { getDropletGeometry, getFeltTexture, getSoftGlowTexture, type DropletDetail } from './geometry';
@@ -19,6 +19,7 @@ import {
 } from './particles';
 import { gazeAngles } from './pointer';
 import { profileBounds } from './profiles';
+import { SharedGeometry } from './SharedGeometry';
 import type { DropletRecord } from './viewRegistry';
 
 export interface DropletSceneProps {
@@ -182,7 +183,8 @@ function RimLight({ config, geometry }: { config: SuiDropletConfig; geometry: TH
     };
   }, [config.material, config.core_glow_color, config.accent_color]);
   return (
-    <mesh geometry={geometry} scale={1.004} renderOrder={2} dispose={null}>
+    <mesh scale={1.004} renderOrder={2}>
+      <SharedGeometry geometry={geometry} />
       <shaderMaterial key={`${config.material}-${config.core_glow_color}-${config.accent_color}`} args={[shader]} transparent depthWrite={false} />
     </mesh>
   );
@@ -195,16 +197,26 @@ const CORE_STRENGTH: Record<SuiDropletConfig['material'], number> = {
   cyber_mercury: 0.2,
 };
 
-/** Attaches the shared studio lighting to this view's private scene. */
+/** Attaches the shared studio lighting to this view's private scene, recovering on WebGL context restore. */
 function StudioEnvironment() {
   const gl = useThree((state) => state.gl);
   const scene = useThree((state) => state.scene);
   useLayoutEffect(() => {
-    const environment = getStudioEnvironment(gl);
-    if (!environment) return;
-    scene.environment = environment;
-    scene.environmentIntensity = 0.82;
+    const attach = () => {
+      const environment = getStudioEnvironment(gl);
+      scene.environment = environment;
+      if (environment) scene.environmentIntensity = 0.82;
+    };
+    attach();
+    const unsubscribe = subscribeStudioEnvironment(gl, (event) => {
+      if (event === 'lost') {
+        scene.environment = null;
+      } else {
+        attach();
+      }
+    });
     return () => {
+      unsubscribe();
       scene.environment = null;
     };
   }, [gl, scene]);
@@ -448,7 +460,8 @@ export function DropletScene({
       <directionalLight position={[-3.4, 0.2, 2.2]} intensity={0.5} color={config.core_glow_color} />
       <directionalLight position={[-1.6, 2.2, -3.2]} intensity={1.5} color={mixHex(config.accent_color, '#ffffff', 0.5)} />
       <group ref={root}>
-        <mesh geometry={geometry} dispose={null}>
+        <mesh>
+          <SharedGeometry geometry={geometry} />
           <BodyMaterial config={config} detail={detail} />
         </mesh>
         <RimLight config={config} geometry={geometry} />

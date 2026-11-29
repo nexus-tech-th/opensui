@@ -3,6 +3,7 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { getMiniDropGeometry, getSoftGlowTexture } from './geometry';
 import { useDropletMotion, useMotionClock } from './motion';
+import { SharedGeometry } from './SharedGeometry';
 
 function seeded(index: number, salt: number): number {
   const value = Math.sin(index * 127.1 + salt * 311.7) * 43758.5453;
@@ -102,7 +103,8 @@ export function OrbitMiniDroplets({ colors, active = true }: { colors: string[];
   return (
     <group ref={group}>
       {drops.map((color, index) => (
-        <mesh key={`${color}-${index}`} geometry={geometry} renderOrder={5} dispose={null}>
+        <mesh key={`${color}-${index}`} renderOrder={5}>
+          <SharedGeometry geometry={geometry} />
           <meshPhysicalMaterial
             color={color}
             emissive={color}
@@ -152,7 +154,8 @@ export function NeedsYouAlert() {
         <planeGeometry args={[0.5, 0.5]} />
         <meshBasicMaterial map={getSoftGlowTexture()} color="#ffb020" transparent opacity={0.8} depthWrite={false} />
       </mesh>
-      <mesh geometry={getMiniDropGeometry()} renderOrder={6} dispose={null}>
+      <mesh renderOrder={6}>
+        <SharedGeometry geometry={getMiniDropGeometry()} />
         <meshPhysicalMaterial color="#ffab1f" emissive="#ff9500" emissiveIntensity={0.55} roughness={0.14} clearcoat={1} transparent />
       </mesh>
     </group>

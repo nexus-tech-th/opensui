@@ -7,6 +7,7 @@ import type { AgentStatus, DropletHeadgear, DropletShape, SuiDropletConfig } fro
 import { eyeStyle } from './eyes';
 import { getEyePlacement, getMiniDropGeometry } from './geometry';
 import { SHAPE_SPECS, profileBounds, radiusAt } from './profiles';
+import { SharedGeometry } from './SharedGeometry';
 
 export function DropletHeadgearMesh({ shape, headgear, accentColor }: { shape: DropletShape; headgear: DropletHeadgear; accentColor: string }) {
   if (headgear === 'none') return null;
@@ -173,7 +174,8 @@ export function DragonFeatures({ accentColor }: { accentColor: string }) {
           <meshPhysicalMaterial transparent color={accentColor} roughness={0.24} clearcoat={1} />
         </mesh>
       ))}
-      <mesh position={[0.92, -0.5, -0.22]} rotation={[0, 0, -1.02]} scale={1.9} geometry={getMiniDropGeometry()} dispose={null}>
+      <mesh position={[0.92, -0.5, -0.22]} rotation={[0, 0, -1.02]} scale={1.9}>
+        <SharedGeometry geometry={getMiniDropGeometry()} />
         <meshPhysicalMaterial transparent color={accentColor} roughness={0.24} clearcoat={1} />
       </mesh>
     </group>

@@ -3,6 +3,7 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { View } from '@react-three/drei/web/View';
 import { NeutralToneMapping } from 'three';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
+import { disposeStudioEnvironment, restoreStudioEnvironment } from './environment';
 import {
   adaptiveFrameIntervalMs,
   boostFrameBudget,
@@ -12,6 +13,46 @@ import {
 } from './frameBudget';
 import { trackPointer } from './pointer';
 import { sweepDroplets } from './viewRegistry';
+
+/** Observes DOM/style mutations while the shared canvas is dormant so cleared occluders wake it. */
+export function observeDormantOcclusionRecovery(onDormantMutation: () => void): () => void {
+  if (typeof MutationObserver === 'undefined' || !document.body) return () => {};
+  let scheduled = false;
+  const observer = new MutationObserver(() => {
+    if (scheduled || shouldRenderDroplets(document.hidden)) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (!shouldRenderDroplets(document.hidden)) onDormantMutation();
+    });
+  });
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'data-state'],
+  });
+  return () => observer.disconnect();
+}
+
+function StudioEnvironmentLifecycle() {
+  const gl = useThree((state) => state.gl);
+  useEffect(() => {
+    const onLost = () => disposeStudioEnvironment(gl);
+    const onRestored = () => {
+      restoreStudioEnvironment(gl);
+      boostFrameBudget();
+    };
+    gl.domElement.addEventListener('webglcontextlost', onLost);
+    gl.domElement.addEventListener('webglcontextrestored', onRestored);
+    return () => {
+      gl.domElement.removeEventListener('webglcontextlost', onLost);
+      gl.domElement.removeEventListener('webglcontextrestored', onRestored);
+      onLost();
+    };
+  }, [gl]);
+  return null;
+}
 
 /** Drives `frameloop="never"`: draws at the budgeted rate and stops dead when nothing is visible. */
 function FrameDriver() {
@@ -41,11 +82,18 @@ function FrameDriver() {
       running = true;
       frame = window.requestAnimationFrame(loop);
     };
-    const follow = () => boostFrameBudget();
+    const follow = () => {
+      if (!shouldRenderDroplets(document.hidden)) sweepDroplets();
+      boostFrameBudget();
+    };
 
     const unsubscribe = subscribeFrameBudget(wake);
     const untrack = trackPointer();
-    document.addEventListener('visibilitychange', wake);
+    const unobserveDom = observeDormantOcclusionRecovery(() => {
+      sweepDroplets();
+      boostFrameBudget();
+    });
+    document.addEventListener('visibilitychange', follow);
     document.addEventListener('transitionend', follow, true);
     window.addEventListener('scroll', follow, { capture: true, passive: true });
     window.addEventListener('resize', follow, { passive: true });
@@ -55,7 +103,8 @@ function FrameDriver() {
       window.cancelAnimationFrame(frame);
       unsubscribe();
       untrack();
-      document.removeEventListener('visibilitychange', wake);
+      unobserveDom();
+      document.removeEventListener('visibilitychange', follow);
       document.removeEventListener('transitionend', follow, true);
       window.removeEventListener('scroll', follow, { capture: true });
       window.removeEventListener('resize', follow);
@@ -106,6 +155,7 @@ export default function SharedDropletCanvasImpl({ eventSource }: { eventSource: 
     >
       <FrameDriver />
       <SweepAndClear />
+      <StudioEnvironmentLifecycle />
       <View.Port />
     </Canvas>
   );

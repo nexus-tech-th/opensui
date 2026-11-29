@@ -40,7 +40,7 @@ export function applyDeskPetEvent(feed: Feed, event: WsServerEvent): Feed {
   }
 }
 
-export function useDeskPetStatus(): DeskPetPresentation {
+export function useDeskPetStatus(): DeskPetPresentation & { refresh: () => Promise<void> } {
   const [feed, setFeed] = useState<Feed>(INITIAL);
   const [celebrating, setCelebrating] = useState(false);
   const celebrationTimer = useRef<number | undefined>(undefined);
@@ -137,5 +137,5 @@ export function useDeskPetStatus(): DeskPetPresentation {
 
   useTauriEvent(TAURI_EVENT_AGENTS_PAUSED, () => void refresh());
 
-  return deriveDeskPet({ ...feed, celebrating });
+  return { ...deriveDeskPet({ ...feed, celebrating }), refresh };
 }

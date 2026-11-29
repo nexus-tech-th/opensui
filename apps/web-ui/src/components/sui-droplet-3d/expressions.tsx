@@ -8,6 +8,7 @@ import { getEyePlacement, getSoftGlowTexture, surfacePatch } from './geometry';
 import { useDropletMotion } from './motion';
 import type { Gaze } from './pointer';
 import { SHAPE_SPECS } from './profiles';
+import { SharedGeometry } from './SharedGeometry';
 
 interface DropletFaceProps {
   shape: DropletShape;
@@ -106,7 +107,8 @@ export function DropletFace({ shape, expression, status, accentColor, gaze, cele
     <group>
       {eyes.map((eye, index) => (
         <group key={index} ref={index === 0 ? leftEye : rightEye} position={eye.patch.center} quaternion={eye.patch.quaternion}>
-          <mesh geometry={eye.geometry} renderOrder={4} dispose={null}>
+          <mesh renderOrder={4}>
+            <SharedGeometry geometry={eye.geometry} />
             <EyeMaterial />
           </mesh>
         </group>

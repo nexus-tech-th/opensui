@@ -1,11 +1,40 @@
-import { useEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FocusEvent, type KeyboardEvent, type PointerEvent, type RefObject } from 'react';
+import { CirclePause, ExternalLink } from 'lucide-react';
 import { DropletView, SharedDropletCanvas } from '../../components/sui-droplet-3d';
+import { useReducedMotion } from '../../hooks/useReducedMotion';
+import { api } from '../../lib/api';
 import { defaultDroplet } from '../../lib/demo-data';
 import { invokeTauri, isTauriRuntime, startWindowDrag } from '../../lib/tauri';
 import { useDeskPetStatus } from './useDeskPetStatus';
 
 const DRAG_THRESHOLD_PX = 4;
 const PEEK_MS = 3_500;
+
+const CONTROL_BUTTON_STYLE: CSSProperties = {
+  width: 28,
+  height: 28,
+  border: '1px solid rgba(255, 255, 255, 0.34)',
+  borderRadius: 999,
+  background: 'rgba(15, 23, 42, 0.72)',
+  boxShadow: '0 5px 16px rgba(2, 6, 23, 0.28)',
+  color: '#f8fafc',
+  cursor: 'pointer',
+  display: 'grid',
+  padding: 0,
+  placeItems: 'center',
+  backdropFilter: 'blur(10px)',
+  WebkitBackdropFilter: 'blur(10px)',
+};
+
+function activateFromKeyboard(event: KeyboardEvent<HTMLButtonElement>, action: () => void): void {
+  if (event.repeat) return;
+  const activation =
+    (event.type === 'keydown' && event.key === 'Enter') ||
+    (event.type === 'keyup' && event.key === ' ');
+  if (!activation) return;
+  event.preventDefault();
+  action();
+}
 
 /**
  * The whole 180×180 floating window: one sculptural droplet on a transparent background, reacting
@@ -14,8 +43,13 @@ const PEEK_MS = 3_500;
 export function DeskPetView() {
   const rootRef = useRef<HTMLElement>(null);
   const pet = useDeskPetStatus();
+  const reducedMotion = useReducedMotion();
   const [peek, setPeek] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focusWithin, setFocusWithin] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const controlsRevealed = hovered || focusWithin;
   const press = useRef<{ x: number; y: number } | null>(null);
   const dragged = useRef(false);
 
@@ -61,10 +95,72 @@ export function DeskPetView() {
     setGrabbing(false);
   };
 
+  const openMainWindow = useCallback(async () => {
+    if (isTauriRuntime()) {
+      try {
+        await invokeTauri('open_main_window');
+      } catch (error) {
+        console.warn('OpenSUI desk pet could not open main window', error);
+      }
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.delete('mode');
+    url.hash = '';
+    window.location.assign(url.toString());
+  }, []);
+
+  const pauseDisabled = pauseBusy || pet.focus === null || ['connecting', 'offline', 'locked', 'paused'].includes(pet.mood);
+  const refreshDeskPet = pet.refresh;
+  const pauseAllAgents = useCallback(async () => {
+    if (pauseDisabled) return;
+    setPauseBusy(true);
+    try {
+      await api.pauseAllAgents();
+      await refreshDeskPet();
+      setPeek(true);
+    } catch (error) {
+      console.warn('OpenSUI desk pet could not pause agents', error);
+    } finally {
+      setPauseBusy(false);
+    }
+  }, [pauseDisabled, refreshDeskPet]);
+
+  const handleBlur = (event: FocusEvent<HTMLElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocusWithin(false);
+  };
+
   const countLabel = pet.attentionCount > 99 ? '99+' : String(pet.attentionCount);
+  const controlsStyle: CSSProperties = {
+    position: 'fixed',
+    top: 10,
+    left: 10,
+    zIndex: 61,
+    display: 'flex',
+    gap: 6,
+    opacity: controlsRevealed ? 1 : 0,
+    visibility: controlsRevealed ? 'visible' : 'hidden',
+    transform: reducedMotion || controlsRevealed ? 'none' : 'translateY(-4px)',
+    transition: reducedMotion ? 'none' : `opacity 160ms ease, transform 160ms ease, visibility 0s linear ${controlsRevealed ? '0s' : '160ms'}`,
+    pointerEvents: controlsRevealed ? 'auto' : 'none',
+  };
+  const pauseButtonStyle: CSSProperties = {
+    ...CONTROL_BUTTON_STYLE,
+    cursor: pauseDisabled ? 'default' : 'pointer',
+    opacity: pauseDisabled ? 0.45 : 1,
+  };
 
   return (
-    <main ref={rootRef} className="desk-pet" data-testid="desk-pet" data-mood={pet.mood}>
+    <main
+      ref={rootRef}
+      className="desk-pet"
+      data-testid="desk-pet"
+      data-mood={pet.mood}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocusWithin(true)}
+      onBlur={handleBlur}
+    >
       <span className="desk-pet-glow" aria-hidden />
       <button
         type="button"
@@ -80,13 +176,7 @@ export function DeskPetView() {
           if (dragged.current) dragged.current = false;
           else setPeek((open) => !open);
         }}
-        onDoubleClick={() => {
-          if (isTauriRuntime()) {
-            invokeTauri('open_main_window').catch((error: unknown) =>
-              console.warn('OpenSUI desk pet could not open main window', error),
-            );
-          }
-        }}
+        onDoubleClick={() => void openMainWindow()}
       >
         <span className="droplet-floor" aria-hidden />
         <DropletView
@@ -102,7 +192,7 @@ export function DeskPetView() {
         />
       </button>
       {pet.mood === 'needs_you' && (
-        <span className="desk-pet-pill" data-testid="desk-pet-count" aria-hidden>
+        <span className="desk-pet-pill" data-testid="desk-pet-count" role="img" aria-label={pet.caption} title={pet.caption}>
           {pet.attentionCount > 0 ? countLabel : '!'}
         </span>
       )}
@@ -113,6 +203,32 @@ export function DeskPetView() {
           <i>✦</i>
         </span>
       )}
+      <div className="desk-pet-controls" style={controlsStyle} data-testid="desk-pet-controls">
+        <button
+          type="button"
+          style={CONTROL_BUTTON_STYLE}
+          aria-label="Open main window"
+          title="Open main window"
+          onClick={() => void openMainWindow()}
+          onKeyDown={(event) => activateFromKeyboard(event, () => void openMainWindow())}
+          onKeyUp={(event) => activateFromKeyboard(event, () => void openMainWindow())}
+        >
+          <ExternalLink size={14} strokeWidth={2.2} aria-hidden />
+        </button>
+        <button
+          type="button"
+          style={pauseButtonStyle}
+          aria-label="Pause all agents"
+          title="Pause all agents"
+          disabled={pauseDisabled}
+          aria-busy={pauseBusy}
+          onClick={() => void pauseAllAgents()}
+          onKeyDown={(event) => activateFromKeyboard(event, () => void pauseAllAgents())}
+          onKeyUp={(event) => activateFromKeyboard(event, () => void pauseAllAgents())}
+        >
+          <CirclePause size={15} strokeWidth={2.1} aria-hidden />
+        </button>
+      </div>
       <span className="desk-pet-grip" aria-hidden />
       <div role="status" aria-live="polite" className={peek ? 'desk-pet-peek' : 'sr-only'}>
         {pet.caption}
