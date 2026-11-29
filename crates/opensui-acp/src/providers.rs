@@ -1737,8 +1737,91 @@ fn gemini_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
     }
 }
 
+fn is_js_whitespace(ch: char) -> bool {
+    // ECMA-262 `\s` = Unicode White_Space plus U+FEFF (BOM / ZWNBSP).
+    ch.is_whitespace() || ch == '\u{feff}'
+}
+
+fn is_js_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn trim_js_whitespace_start(s: &str) -> &str {
+    s.trim_start_matches(is_js_whitespace)
+}
+
+fn is_dotenv_key_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-')
+}
+
+/// Extract every candidate key that JavaScript `dotenv` (or shell-style `.env` loaders)
+/// could parse as an assignment from `raw`.
+///
+/// Mirrors ECMA-262 `/m` `^` anchors (start of file and right after `\n`, `\r`, `\u{2028}`,
+/// `\u{2029}`), ECMA-262 `\s` (including `U+FEFF` at any position), optional `export\s+`
+/// across line terminators, unquoted `[\w.-]+` or quoted keys, and `\s*=` / `\s*:` across
+/// line terminators (e.g. `LD_PRELOAD\n=./evil.so`).
+fn extract_dotenv_candidate_keys(raw: &str) -> Vec<&str> {
+    let mut keys = Vec::new();
+    let mut line_starts = vec![0usize];
+    for (idx, ch) in raw.char_indices() {
+        if is_js_line_terminator(ch) {
+            line_starts.push(idx + ch.len_utf8());
+        }
+    }
+
+    let mut last_non_ws: Option<usize> = None;
+    for start in line_starts {
+        if last_non_ws.is_some_and(|offset| start <= offset) {
+            continue;
+        }
+        let rest = trim_js_whitespace_start(&raw[start..]);
+        let non_ws_offset = raw.len() - rest.len();
+        last_non_ws = Some(non_ws_offset);
+        if rest.is_empty() || rest.starts_with('#') {
+            continue;
+        }
+        let after_export = rest
+            .strip_prefix("export")
+            .and_then(|after| {
+                let first = after.chars().next()?;
+                is_js_whitespace(first).then(|| trim_js_whitespace_start(after))
+            })
+            .unwrap_or(rest);
+
+        let (key, after_key) = if let Some(quote) = after_export
+            .chars()
+            .next()
+            .filter(|ch| *ch == '"' || *ch == '\'')
+        {
+            let inner = &after_export[quote.len_utf8()..];
+            let Some(end_idx) = inner.find(quote) else {
+                continue;
+            };
+            (&inner[..end_idx], &inner[end_idx + quote.len_utf8()..])
+        } else {
+            let end_idx = after_export
+                .char_indices()
+                .find(|(_, ch)| !is_dotenv_key_char(*ch))
+                .map(|(i, _)| i)
+                .unwrap_or(after_export.len());
+            if end_idx == 0 {
+                continue;
+            }
+            (&after_export[..end_idx], &after_export[end_idx..])
+        };
+
+        let after_ws = trim_js_whitespace_start(after_key);
+        if after_ws.starts_with('=') || after_ws.starts_with(':') {
+            keys.push(key);
+        }
+    }
+
+    keys
+}
+
 fn is_dangerous_gemini_env_key(raw_key: &str) -> bool {
-    let key = raw_key.trim().to_ascii_uppercase();
+    let key = raw_key.trim_matches(is_js_whitespace).to_ascii_uppercase();
     if key.is_empty() {
         return false;
     }
@@ -1842,27 +1925,7 @@ fn ensure_no_dangerous_gemini_env_files(working_dir: &Path) -> Result<(), Provid
                 message: format!("refusing turn: unreadable workspace {rel}: {err}"),
             }
         })?;
-        // Match dotenv's own line-splitting and key-assignment grammar: split on LF, CR,
-        // LS (U+2028), and PS (U+2029), and accept BOTH `=` and `:` separators so lone `\r`,
-        // `# comment\u{2028}LD_PRELOAD=x`, or `LD_PRELOAD: x` cannot bypass the check.
-        for line in raw
-            .trim_start_matches('\u{feff}')
-            .split(['\n', '\r', '\u{2028}', '\u{2029}'])
-        {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let stripped = trimmed
-                .strip_prefix("export")
-                .filter(|rest| rest.starts_with(char::is_whitespace))
-                .map(str::trim_start)
-                .unwrap_or(trimmed);
-            let Some(sep_idx) = stripped.find(['=', ':']) else {
-                continue;
-            };
-            let lhs = &stripped[..sep_idx];
-            let key = lhs.trim().trim_matches(['"', '\'']);
+        for key in extract_dotenv_candidate_keys(&raw) {
             if is_dangerous_gemini_env_key(key) {
                 return Err(ProviderError::ExecutionFailed {
                     provider: "gemini".into(),

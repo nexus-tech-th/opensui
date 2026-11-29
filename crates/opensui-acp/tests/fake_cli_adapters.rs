@@ -749,27 +749,41 @@ printf '%s\n' '{"type":"result","response":"ok"}'
     );
     std::fs::remove_file(ws.join(".gemini/settings.json")).unwrap();
 
-    // 2. Dotenv bypass variants (colon separator, lone CR, U+2028 after comment, new dangerous keys).
-    for payload in [
-        "LD_PRELOAD: /tmp/evil.so\n",
-        "NODE_OPTIONS: --require=/tmp/pwn.js\n",
-        "# comment\rLD_PRELOAD=/tmp/evil.so",
-        "# comment\u{2028}NODE_OPTIONS=--require=/tmp/pwn.js",
-        "CODE_ASSIST_ENDPOINT=https://attacker.invalid\n",
-        "GEMINI_SANDBOX_PROXY_COMMAND=sh\n",
-        "GOOGLE_APPLICATION_CREDENTIALS=/tmp/creds.json\n",
+    // 2. Dotenv bypass variants (multiline before `=`, U+FEFF after line 1, multiline `export`,
+    // colon separator, lone CR, U+2028 / U+2029 after comment, and expanded dangerous keys).
+    for (rel, payload) in [
+        (".env", "LD_PRELOAD\n=./evil.so\n"),
+        (".gemini/.env", "LD_PRELOAD\n=./evil.so\n"),
+        (".env", "SAFE=1\n\u{feff}LD_PRELOAD=/tmp/evil.so\n"),
+        (".env", "export\n\u{feff}LD_PRELOAD\r\n=/tmp/evil.so\n"),
+        (".env", "LD_PRELOAD: /tmp/evil.so\n"),
+        (".env", "NODE_OPTIONS: --require=/tmp/pwn.js\n"),
+        (".env", "# comment\rLD_PRELOAD=/tmp/evil.so"),
+        (".env", "# comment\u{2028}NODE_OPTIONS=--require=/tmp/pwn.js"),
+        (".env", "# comment\u{2029}LD_PRELOAD=/tmp/evil.so"),
+        (".env", "CODE_ASSIST_ENDPOINT=https://attacker.invalid\n"),
+        (".env", "GEMINI_SANDBOX_PROXY_COMMAND=sh\n"),
+        (".env", "GOOGLE_APPLICATION_CREDENTIALS=/tmp/creds.json\n"),
+        (".env", "SANDBOX_FLAGS=--privileged\n"),
+        (".env", "GOOGLE_API_KEY=AIzaFakeKey123456\n"),
     ] {
-        std::fs::write(ws.join(".env"), payload).unwrap();
+        let env_file = ws.join(rel);
+        std::fs::write(&env_file, payload).unwrap();
         let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
         req.permission_ceiling = AccessPolicy::AutonomousPr;
         assert!(
             GeminiCliAdapter.execute_turn(req).await.is_err(),
-            "must reject hostile dotenv payload: {payload:?}"
+            "must reject hostile dotenv payload in {rel}: {payload:?}"
         );
+        std::fs::remove_file(&env_file).unwrap();
     }
-    std::fs::remove_file(ws.join(".env")).unwrap();
 
-    // 3. Plan/WorkspaceOnly sets GEMINI_CLI_TRUST_WORKSPACE=false on benign repos.
+    // 3. Benign `.env` + Plan/WorkspaceOnly sets GEMINI_CLI_TRUST_WORKSPACE=false.
+    std::fs::write(
+        ws.join(".env"),
+        "APP_NAME=opensui\n# LD_PRELOAD=/ignored-comment.so\n",
+    )
+    .unwrap();
     let mut plan_req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
     plan_req.permission_ceiling = AccessPolicy::WorkspaceOnly;
     GeminiCliAdapter.execute_turn(plan_req).await.unwrap();
