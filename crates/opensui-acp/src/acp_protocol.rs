@@ -27,6 +27,8 @@ use uuid::Uuid;
 
 use crate::adapter::{ProviderError, ProviderTurnRequest, ProviderTurnResponse, TokenUsage};
 
+use crate::providers::{provider_home_env, EphemeralSandboxHome};
+
 const DEFAULT_PROTOCOL_TIMEOUT_SECS: u64 = 600;
 const MAX_STDERR_CHARS: usize = 64 * 1024;
 const MAX_FILE_WRITE_BYTES: usize = 16 * 1024 * 1024;
@@ -119,6 +121,25 @@ impl AcpProtocolClient {
             redaction.register_secret(value);
             command.env.insert(key.clone(), value.clone());
         }
+        // Trusted local ACPs can discover host CLI logins through HOME. Other
+        // implemented tiers already provide a fresh private tmpfs at /tmp.
+        let isolated_home =
+            if !req.allow_host_auth_files && req.sandbox_tier == SandboxTier::Tier0LocalTrusted {
+                Some(EphemeralSandboxHome::create(provider, &redaction, false)?)
+            } else {
+                None
+            };
+        let mut home_env = BTreeMap::new();
+        if !req.allow_host_auth_files {
+            let root = isolated_home
+                .as_ref()
+                .map_or(Path::new("/tmp"), EphemeralSandboxHome::path);
+            home_env = provider_home_env(root);
+            if isolated_home.is_none() {
+                home_env.insert("TMPDIR".into(), "/tmp".into());
+            }
+            command.env.extend(home_env.clone());
+        }
         let context = SandboxExecutionContext {
             workspace_root: workspace.clone(),
             workspace_read_only: matches!(
@@ -137,13 +158,15 @@ impl AcpProtocolClient {
             })?;
         let child = spawned.child;
 
-        let handler = Arc::new(ClientRequestHandler::new(
+        let mut handler = ClientRequestHandler::new(
             workspace.clone(),
             req.permission_ceiling,
             req.sandbox_tier,
             context.container_image.clone(),
             redaction.clone(),
-        ));
+        );
+        handler.home_env = home_env;
+        let handler = Arc::new(handler);
         let mut connection = AcpConnection::spawn(
             child,
             Arc::clone(&handler),
@@ -1971,6 +1994,7 @@ fn command_string(program: &str, args: &[String]) -> String {
 }
 
 struct ClientRequestHandler {
+    home_env: BTreeMap<String, String>,
     workspace_root: PathBuf,
     permission_ceiling: AccessPolicy,
     sandbox_tier: SandboxTier,
@@ -1997,6 +2021,7 @@ impl ClientRequestHandler {
                 .to_string(),
         );
         Self {
+            home_env: BTreeMap::new(),
             workspace_root,
             permission_ceiling,
             sandbox_tier,
@@ -2994,7 +3019,8 @@ impl TerminalManager {
         if !cwd.is_dir() {
             return Err((-32602, "terminal cwd is not a directory".into()));
         }
-        let env = parse_env_variables(params.get("env"))?;
+        let mut env = parse_env_variables(params.get("env"))?;
+        env.extend(handler.home_env.clone());
         let output_limit = params
             .get("outputByteLimit")
             .and_then(Value::as_u64)

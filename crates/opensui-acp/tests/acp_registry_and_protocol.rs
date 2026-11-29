@@ -753,6 +753,7 @@ for line in sys.stdin:
     mid = msg.get('id')
     params = msg.get('params') or {}
     if method == 'initialize':
+        log({'credentialHome': os.environ['HOME'], 'homeExists': os.path.isdir(os.environ['HOME'])})
         response(mid, {'protocolVersion':1,'agentCapabilities':{'loadSession':True,'sessionCapabilities':{'systemPrompt':{}}},'agentInfo':{'name':'fake-acp','version':'1.0.0'},'authMethods':[]})
     elif method == 'session/new':
         try:
@@ -924,6 +925,33 @@ fn read_jsonl(path: &Path) -> Vec<Value> {
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect()
+}
+
+#[tokio::test]
+async fn explicit_api_key_acp_turn_uses_a_temporary_credential_home() {
+    let (_tmp, workspace, log_path, spec) = fake_protocol_fixture();
+    std::fs::write(workspace.join("input.txt"), "workspace-file").unwrap();
+    let mut req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
+    req.allow_host_auth_files = false;
+    AcpProtocolClient::with_timeout(std::time::Duration::from_secs(10))
+        .execute_turn(&spec, req)
+        .await
+        .unwrap();
+    let log = read_jsonl(&log_path);
+    let home = log
+        .iter()
+        .find(|row| row.get("credentialHome").is_some())
+        .unwrap();
+    assert_eq!(home["homeExists"], true);
+    let path = Path::new(home["credentialHome"].as_str().unwrap());
+    assert_ne!(
+        Some(path),
+        std::env::var_os("HOME").as_deref().map(Path::new)
+    );
+    assert!(
+        !path.exists(),
+        "isolated HOME should be removed after the ACP exits"
+    );
 }
 
 #[tokio::test]

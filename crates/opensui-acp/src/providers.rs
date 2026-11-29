@@ -741,7 +741,7 @@ fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
 /// Isolates Tier-1 provider CLIs completely from host `$HOME` so an agent can NEVER
 /// write host hooks (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.cache/opencode/packages`)
 /// or read other projects' transcripts, while still copying only minimal auth files.
-struct EphemeralSandboxHome {
+pub(crate) struct EphemeralSandboxHome {
     root: PathBuf,
 }
 
@@ -752,7 +752,7 @@ impl Drop for EphemeralSandboxHome {
 }
 
 impl EphemeralSandboxHome {
-    fn create(
+    pub(crate) fn create(
         provider: &str,
         redaction: &RedactionRegistry,
         allow_host_auth_files: bool,
@@ -853,35 +853,24 @@ impl EphemeralSandboxHome {
         Ok(Self { root })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.root
     }
+}
 
-    fn env_overrides(&self) -> BTreeMap<String, String> {
-        let mut env = BTreeMap::new();
-        env.insert("HOME".into(), self.root.to_string_lossy().to_string());
-        env.insert(
-            "XDG_CONFIG_HOME".into(),
-            self.root.join(".config").to_string_lossy().to_string(),
-        );
-        env.insert(
-            "XDG_DATA_HOME".into(),
-            self.root.join(".local/share").to_string_lossy().to_string(),
-        );
-        env.insert(
-            "XDG_STATE_HOME".into(),
-            self.root.join(".local/state").to_string_lossy().to_string(),
-        );
-        env.insert(
-            "XDG_CACHE_HOME".into(),
-            self.root.join(".cache").to_string_lossy().to_string(),
-        );
-        env.insert(
-            "TMPDIR".into(),
-            self.root.join(".tmp").to_string_lossy().to_string(),
-        );
-        env
-    }
+// HOME and XDG locations must refer to the same per-turn directory for each CLI.
+pub(crate) fn provider_home_env(root: &Path) -> BTreeMap<String, String> {
+    [
+        ("HOME", root.to_path_buf()),
+        ("XDG_CONFIG_HOME", root.join(".config")),
+        ("XDG_DATA_HOME", root.join(".local/share")),
+        ("XDG_STATE_HOME", root.join(".local/state")),
+        ("XDG_CACHE_HOME", root.join(".cache")),
+        ("TMPDIR", root.join(".tmp")),
+    ]
+    .into_iter()
+    .map(|(key, path)| (key.to_string(), path.to_string_lossy().into_owned()))
+    .collect()
 }
 
 /// Build the minimal, fail-closed set of Tier-1 Bubblewrap extra mounts required so real
@@ -976,7 +965,7 @@ where
                 &req.working_dir,
             );
         }
-        sandbox_home_env = home.env_overrides();
+        sandbox_home_env = provider_home_env(home.path());
         Some(home)
     } else {
         None

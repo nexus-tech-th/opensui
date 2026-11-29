@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
@@ -1963,6 +1964,12 @@ async fn rollback_acp_agent(
 
 type ApiResult<T> = Result<T, (StatusCode, String)>;
 
+// JSON type errors may include submitted strings. Secret-bearing routes only
+// expose the status and a fixed message, including when deserialization fails.
+fn private_json_error(err: JsonRejection) -> (StatusCode, String) {
+    (err.status(), "Invalid request body".into())
+}
+
 /// Unauthenticated loopback HMAC proof used by the Desktop app to verify that the daemon
 /// it adopted really is the OpenSUI control plane holding the configured daemon token.
 /// The endpoint never echoes the token; it only returns a keyed HMAC over the caller's
@@ -3260,8 +3267,9 @@ async fn list_provider_instances(
 
 async fn create_provider_instance(
     State(state): State<AppState>,
-    Json(input): Json<CreateProviderInstanceInput>,
+    body: Result<Json<CreateProviderInstanceInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let Json(input) = body.map_err(private_json_error)?;
     let instance = state
         .engine
         .create_provider_instance(input)
@@ -3273,8 +3281,9 @@ async fn create_provider_instance(
 async fn update_provider_instance(
     State(state): State<AppState>,
     Path(instance_id): Path<String>,
-    Json(input): Json<UpdateProviderInstanceInput>,
+    body: Result<Json<UpdateProviderInstanceInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let Json(input) = body.map_err(private_json_error)?;
     let instance = state
         .engine
         .update_provider_instance(&instance_id, input)
@@ -3321,9 +3330,11 @@ struct ProviderLoginStartBody {
 async fn start_provider_login(
     State(state): State<AppState>,
     Path(instance_id): Path<String>,
-    body: Option<Json<ProviderLoginStartBody>>,
+    body: Result<Option<Json<ProviderLoginStartBody>>, JsonRejection>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let method = body.and_then(|Json(body)| body.method);
+    let method = body
+        .map_err(private_json_error)?
+        .and_then(|Json(body)| body.method);
     let session = state
         .engine
         .start_provider_login(&instance_id, method)
@@ -3347,8 +3358,9 @@ async fn poll_provider_login(
 async fn submit_provider_login(
     State(state): State<AppState>,
     Path((instance_id, session_id)): Path<(String, String)>,
-    Json(input): Json<ProviderLoginSubmitInput>,
+    body: Result<Json<ProviderLoginSubmitInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let Json(input) = body.map_err(private_json_error)?;
     let (session, instance) = state
         .engine
         .submit_provider_login(&instance_id, &session_id, input)

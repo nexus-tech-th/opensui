@@ -21,7 +21,15 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-type CapturedTurns = Arc<Mutex<Vec<(String, BTreeMap<String, String>, Option<String>)>>>;
+#[derive(Clone)]
+struct CapturedTurn {
+    provider: String,
+    env: BTreeMap<String, String>,
+    endpoint: Option<String>,
+    allow_host_auth_files: bool,
+}
+
+type CapturedTurns = Arc<Mutex<Vec<CapturedTurn>>>;
 
 struct Fixture {
     tmp: TempDir,
@@ -85,11 +93,12 @@ fn mock_adapter(provider_id: &'static str, captured: CapturedTurns) -> MockProvi
         format!("Mock {provider_id}"),
         vec![format!("{provider_id}-mock-model")],
         Arc::new(move |req| {
-            captured.lock().unwrap().push((
-                req.provider.clone(),
-                req.secret_env.clone(),
-                req.endpoint_url.clone(),
-            ));
+            captured.lock().unwrap().push(CapturedTurn {
+                provider: req.provider.clone(),
+                env: req.secret_env.clone(),
+                endpoint: req.endpoint_url.clone(),
+                allow_host_auth_files: req.allow_host_auth_files,
+            });
             let echoed_secrets = req
                 .secret_env
                 .values()
@@ -314,6 +323,33 @@ fn provider_index_secret_id(fixture: &Fixture, instance_id: &str) -> Option<Stri
 #[tokio::test]
 async fn provider_instance_crud_vault_rotation_and_delete_are_write_only() {
     let fixture = fixture().await;
+    let private_value = "private-fixture-in-wrong-field";
+    for (method, route, input) in [
+        (
+            Method::POST,
+            "/api/provider-instances",
+            json!({"provider_id": "codex", "display_name": "test", "auth_method": private_value}),
+        ),
+        (
+            Method::PATCH,
+            "/api/provider-instances/test",
+            json!({"auth_method": private_value}),
+        ),
+        (
+            Method::POST,
+            "/api/provider-instances/test/login/start",
+            json!({"method": private_value}),
+        ),
+        (
+            Method::POST,
+            "/api/provider-instances/test/login/session/submit",
+            json!({"cancel": private_value}),
+        ),
+    ] {
+        let (status, diagnostic, _) = request(&fixture.router, method, route, Some(input)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}");
+        assert!(!diagnostic.contains(private_value));
+    }
     let key_one = "sk-provider-one-7f3a9c-secret";
     let key_two = "sk-provider-two-91bc42-rotated";
     let (create_text, instance) =
@@ -455,6 +491,7 @@ async fn execution_injects_vault_key_and_base_url_redacts_echo_and_fails_closed_
             "enabled": true,
             "is_default": true,
             "api_key": api_key,
+            "api_key_env_var": "CUSTOM_LOCAL_KEY",
         })),
         StatusCode::CREATED
     )["instance"].clone();
@@ -490,12 +527,16 @@ async fn execution_injects_vault_key_and_base_url_redacts_echo_and_fails_closed_
         .contains("[REDACTED_SECRET]"));
     let captured = fixture.captured.lock().unwrap().clone();
     assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].0, "local");
+    assert_eq!(captured[0].provider, "local");
     assert_eq!(
-        captured[0].1.get("OPENAI_API_KEY").map(String::as_str),
+        captured[0].env.get("OPENAI_API_KEY").map(String::as_str),
         Some(api_key)
     );
-    assert_eq!(captured[0].2.as_deref(), Some(base_url));
+    assert_eq!(
+        captured[0].env.get("CUSTOM_LOCAL_KEY").map(String::as_str),
+        Some(api_key)
+    );
+    assert_eq!(captured[0].endpoint.as_deref(), Some(base_url));
     assert_sqlite_lacks(fixture.engine.db(), api_key).await;
 
     let disabled = api!(
@@ -566,34 +607,19 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
     let update_engine = Arc::clone(&fixture.engine);
     let update_instance_id = primary_id.clone();
     let renamed_custom_env_owned = renamed_custom_env.to_string();
-    fixture.engine.providers().register(Arc::new(MockProviderAdapter::new(
-        "claude-code",
-        "Failing Claude",
-        vec!["claude-code-mock-model".into()],
-        Arc::new(move |req| {
-            captured.lock().unwrap().push((
-                req.provider.clone(),
-                req.secret_env.clone(),
-                req.endpoint_url.clone(),
-            ));
-            // Race the failover boundary: after the primary request has already been
-            // injected with the original custom environment variable, concurrently
-            // rename that metadata in SQLite before returning the rate-limit error.
-            // Credential stripping must use the turn's exact injection snapshot rather
-            // than trusting mutable provider-instance rows.
-            let engine = Arc::clone(&update_engine);
-            let instance_id = update_instance_id.clone();
-            let renamed = renamed_custom_env_owned.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                runtime.block_on(async move {
-                    let mut instance = engine.db().get_provider_instance(&instance_id).await.unwrap();
-                    instance.api_key_env_var = Some(renamed);
-                    engine.db().update_provider_instance(&instance).await.unwrap();
+    fixture
+        .engine
+        .providers()
+        .register(Arc::new(MockProviderAdapter::new(
+            "claude-code",
+            "Failing Claude",
+            vec!["claude-code-mock-model".into()],
+            Arc::new(move |req| {
+                captured.lock().unwrap().push(CapturedTurn {
+                    provider: req.provider.clone(),
+                    env: req.secret_env.clone(),
+                    endpoint: req.endpoint_url.clone(),
+                    allow_host_auth_files: req.allow_host_auth_files,
                 });
                 let _ = tx.send(());
             });
@@ -633,17 +659,51 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
 
     let captured = fixture.captured.lock().unwrap().clone();
     assert_eq!(captured.len(), 2, "expected primary and backup turns");
-    assert_eq!(captured[0].0, "claude-code");
-    assert_eq!(captured[0].1.get(primary_custom_env).map(String::as_str), Some(primary_key));
-    assert!(!captured[0].1.contains_key("ANTHROPIC_API_KEY"));
-    assert_eq!(captured[0].2.as_deref(), None);
-    assert_eq!(captured[1].0, "codex");
-    assert_eq!(captured[1].1.get("OPENAI_API_KEY").map(String::as_str), Some(backup_key));
-    assert_eq!(captured[1].2.as_deref(), None);
-    assert!(!captured[1].1.contains_key("ANTHROPIC_API_KEY"));
-    assert!(!captured[1].1.contains_key(primary_custom_env));
-    assert!(!captured[1].1.contains_key(renamed_custom_env));
-    assert!(!captured[1].1.values().any(|value| value == primary_key));
+    assert_eq!(captured[0].provider, "claude-code");
+    assert_eq!(
+        captured[0].env.get(primary_custom_env).map(String::as_str),
+        Some(primary_key)
+    );
+    assert!(!captured[0].env.contains_key("ANTHROPIC_API_KEY"));
+    assert_eq!(captured[0].endpoint.as_deref(), None);
+    assert_eq!(captured[1].provider, "codex");
+    assert_eq!(
+        captured[1].env.get("OPENAI_API_KEY").map(String::as_str),
+        Some(backup_key)
+    );
+    assert_eq!(captured[1].endpoint.as_deref(), None);
+    assert!(!captured[1].env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!captured[1].env.contains_key(primary_custom_env));
+    assert!(!captured[1].env.contains_key(renamed_custom_env));
+    assert!(!captured[1].env.values().any(|value| value == primary_key));
+    assert!(!captured[0].allow_host_auth_files);
+    assert!(!captured[1].allow_host_auth_files);
+
+    // Without a configured backup instance, the backup uses its legacy hosted login.
+    fixture
+        .engine
+        .delete_provider_instance(backup["instance"]["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({"agent_id": agent["id"], "title": "hosted backup"})),
+        StatusCode::CREATED
+    );
+    api!(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/threads/{}/messages", thread["id"].as_str().unwrap()),
+        Some(json!({"content": "run with hosted backup"})),
+        StatusCode::OK
+    );
+    let turns = fixture.captured.lock().unwrap();
+    assert_eq!(turns.len(), 4);
+    assert_eq!(turns[3].provider, "codex");
+    assert!(turns[3].allow_host_auth_files);
+    assert!(turns[3].env.is_empty());
 }
 
 async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<String>) {

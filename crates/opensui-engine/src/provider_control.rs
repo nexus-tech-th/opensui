@@ -852,29 +852,7 @@ impl OrchestratorEngine {
     pub async fn delete_provider_instance(&self, instance_id: &str) -> EngineResult<bool> {
         self.db().get_provider_instance(instance_id).await?;
         self.cancel_provider_auth_sessions(instance_id).await;
-        let now = Utc::now().to_rfc3339();
-        let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query(
-            "UPDATE threads SET provider_instance_id = NULL, provider_session_id = NULL, session_epoch = session_epoch + 1, updated_at = ? WHERE provider_instance_id = ?",
-        )
-        .bind(&now)
-        .bind(instance_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE agents SET primary_provider_instance_id = NULL, updated_at = ? WHERE primary_provider_instance_id = ?",
-        )
-        .bind(&now)
-        .bind(instance_id)
-        .execute(&mut *tx)
-        .await?;
-        let deleted = sqlx::query("DELETE FROM provider_instances WHERE id = ?")
-            .bind(instance_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            > 0;
-        tx.commit().await?;
+        let deleted = self.db().delete_provider_instance(instance_id).await?;
         if deleted {
             self.drop_provider_api_key(instance_id)?;
             self.audit_provider_instance(
@@ -1345,6 +1323,12 @@ impl OrchestratorEngine {
                 .entry(credential_key.to_string())
                 .or_default()
                 .insert(env_var.clone());
+            // The built-in HTTP adapter reads the OpenAI bearer slot. Keep the
+            // operator's custom name too for alternative local adapters.
+            if instance.provider_id == "local" && env_var != "OPENAI_API_KEY" {
+                req.secret_env
+                    .insert("OPENAI_API_KEY".into(), secret.clone());
+            }
             req.secret_env.insert(env_var, secret);
         }
         if let Some(base_url) = &instance.base_url {
@@ -1359,6 +1343,9 @@ impl OrchestratorEngine {
         credential_key: &str,
     ) -> EngineResult<()> {
         req.endpoint_url = None;
+        // A backup without an explicit instance uses its own CLI login, just as
+        // it would on a fresh turn. Injection below applies any backup override.
+        req.allow_host_auth_files = true;
         let mut names = canonical_env_names();
         for instance in self.db().list_provider_instances().await? {
             if let Some(custom) = instance.api_key_env_var {
