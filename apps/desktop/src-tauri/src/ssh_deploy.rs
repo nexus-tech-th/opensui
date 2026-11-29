@@ -32,6 +32,11 @@ const TUNNEL_HEALTH_RESPONSE_LIMIT_BYTES: u64 = 8 * 1024;
 const TUNNEL_STDERR_CAPTURE_LIMIT_BYTES: usize = 8 * 1024;
 const TUNNEL_STDERR_JOIN_GRACE: Duration = Duration::from_millis(250);
 const INSTALL_READER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const BOUNDED_READER_JOIN_GRACE: Duration = Duration::from_millis(250);
+const REMOTE_TOKEN_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const REMOTE_TOKEN_OUTPUT_LIMIT_BYTES: usize = 4 * 1024;
+const MIN_REMOTE_DAEMON_TOKEN_BYTES: usize = 32;
+const MAX_REMOTE_DAEMON_TOKEN_BYTES: usize = 256;
 const DEFAULT_REMOTE_PORT: u16 = 4310;
 const OPENSUI_INSTALL_URL: &str =
     "https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh";
@@ -72,6 +77,32 @@ printf 'OPENSUI_PROBE_SYSTEMD=%s\n' "$systemd"
 printf 'OPENSUI_PROBE_BIN=%s\n' "$bin"
 printf 'OPENSUI_PROBE_VERSION=%s\n' "$version"
 printf 'OPENSUI_PROBE_DAEMON_HEALTHY=%s\n' "$healthy"
+"#;
+
+pub const REMOTE_DAEMON_TOKEN_PROBE_SCRIPT: &str = r#"#!/bin/sh
+if [ -z "${HOME:-}" ]; then
+    exit 71
+fi
+tok=${HOME%/}/.opensui/daemon.token
+[ ! -L "$tok" ] || exit 72
+[ -f "$tok" ] || exit 73
+mode=
+if command -v stat >/dev/null 2>&1; then
+    mode=$(stat -c '%a' "$tok" 2>/dev/null || stat -f '%Lp' "$tok" 2>/dev/null || printf '')
+fi
+if [ -n "$mode" ]; then
+    case $mode in
+        *00) ;;
+        *) exit 74 ;;
+    esac
+else
+    listing=$(ls -ld "$tok" 2>/dev/null) || exit 75
+    case $listing in
+        ????------*) ;;
+        *) exit 76 ;;
+    esac
+fi
+cat "$tok" 2>/dev/null
 "#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1027,6 +1058,7 @@ fn run_command_bounded(
     timeout: Duration,
     output_limit: usize,
 ) -> io::Result<BoundedCommandOutput> {
+    configure_isolated_process_group(command);
     let mut child = spawn_command_with_executable_busy_retry(command)?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1034,11 +1066,14 @@ fn run_command_bounded(
     let stderr_reader = stderr.map(|pipe| spawn_bounded_reader(pipe, output_limit));
 
     let (status, timed_out) = wait_child_with_timeout(&mut child, timeout)?;
+    if !timed_out {
+        signal_child_process_group_kill(&child);
+    }
     let stdout = stdout_reader
-        .and_then(|reader| reader.join().ok())
+        .map(|reader| finish_bounded_reader(reader, BOUNDED_READER_JOIN_GRACE))
         .unwrap_or_default();
     let stderr = stderr_reader
-        .and_then(|reader| reader.join().ok())
+        .map(|reader| finish_bounded_reader(reader, BOUNDED_READER_JOIN_GRACE))
         .unwrap_or_default();
     Ok(BoundedCommandOutput {
         status,
@@ -1048,27 +1083,50 @@ fn run_command_bounded(
     })
 }
 
-fn spawn_bounded_reader<R>(mut reader: R, limit: usize) -> JoinHandle<Vec<u8>>
+struct BoundedReaderCapture {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    done_rx: mpsc::Receiver<()>,
+}
+
+fn spawn_bounded_reader<R>(mut reader: R, limit: usize) -> BoundedReaderCapture
 where
     R: Read + Send + 'static,
 {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::clone(&buffer);
+    let (done_tx, done_rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut retained = Vec::with_capacity(limit.min(4096));
-        let mut buffer = [0_u8; 4096];
+        let mut chunk = [0_u8; 4096];
         loop {
-            match reader.read(&mut buffer) {
+            match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(read) => {
+                    let mut retained = shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let remaining = limit.saturating_sub(retained.len());
                     if remaining > 0 {
-                        retained.extend_from_slice(&buffer[..read.min(remaining)]);
+                        retained.extend_from_slice(&chunk[..read.min(remaining)]);
                     }
                 }
                 Err(_) => break,
             }
         }
-        retained
-    })
+        zeroize_bytes(&mut chunk);
+        let _ = done_tx.send(());
+    });
+    BoundedReaderCapture { buffer, done_rx }
+}
+
+fn finish_bounded_reader(capture: BoundedReaderCapture, grace: Duration) -> Vec<u8> {
+    let _ = capture.done_rx.recv_timeout(grace);
+    let mut retained = capture
+        .buffer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let output = retained.clone();
+    zeroize_bytes(retained.as_mut_slice());
+    output
 }
 
 fn wait_child_with_timeout(
@@ -1081,12 +1139,110 @@ fn wait_child_with_timeout(
             return Ok((Some(status), false));
         }
         if started.elapsed() >= timeout {
+            signal_child_process_group_kill(child);
             let _ = child.kill();
             let status = child.wait()?;
             return Ok((Some(status), true));
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+struct ZeroizingToken(String);
+
+impl ZeroizingToken {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingToken {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+fn zeroize_string(value: &mut String) {
+    unsafe {
+        zeroize_bytes(value.as_mut_vec());
+    }
+}
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::hint::black_box(bytes.as_ptr());
+}
+
+fn fetch_remote_daemon_token(target: &str, ssh_binary: &Path) -> Result<ZeroizingToken, String> {
+    let mut command = Command::new(ssh_binary);
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("--")
+        .arg(target)
+        .arg(REMOTE_DAEMON_TOKEN_PROBE_SCRIPT)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = run_command_bounded(
+        &mut command,
+        REMOTE_TOKEN_PROBE_TIMEOUT,
+        REMOTE_TOKEN_OUTPUT_LIMIT_BYTES,
+    )
+    .map_err(|_| "failed to launch ssh while reading the remote OpenSUI daemon token".to_owned())?;
+    if output.timed_out {
+        return Err(
+            "timed out while reading the remote OpenSUI daemon token over authenticated SSH"
+                .to_owned(),
+        );
+    }
+    let exit_code = output.status.and_then(|status| status.code());
+    if exit_code != Some(0) {
+        let detail = exit_code
+            .map(|code| format!(" (remote probe exit code {code})"))
+            .unwrap_or_default();
+        return Err(format!(
+            "the remote OpenSUI daemon token could not be read securely{detail}; ensure OpenSUI is installed on the remote host and ~/.opensui/daemon.token is a regular owner-only file"
+        ));
+    }
+    parse_remote_daemon_token(output.stdout)
+}
+
+fn parse_remote_daemon_token(stdout: Vec<u8>) -> Result<ZeroizingToken, String> {
+    let mut raw = match String::from_utf8(stdout) {
+        Ok(raw) => raw,
+        Err(error) => {
+            let mut bytes = error.into_bytes();
+            zeroize_bytes(&mut bytes);
+            return Err(invalid_remote_daemon_token_error());
+        }
+    };
+    let trimmed = raw.trim();
+    let valid = (MIN_REMOTE_DAEMON_TOKEN_BYTES..=MAX_REMOTE_DAEMON_TOKEN_BYTES)
+        .contains(&trimmed.len())
+        && trimmed.bytes().all(|byte| byte.is_ascii_graphic());
+    if !valid {
+        zeroize_string(&mut raw);
+        return Err(invalid_remote_daemon_token_error());
+    }
+
+    let token = ZeroizingToken(trimmed.to_owned());
+    zeroize_string(&mut raw);
+    Ok(token)
+}
+
+fn invalid_remote_daemon_token_error() -> String {
+    "the remote OpenSUI daemon token is missing, empty, or malformed; run `opensui init` on the remote host to repair it"
+        .to_owned()
 }
 
 pub fn install_opensui_over_ssh<F>(
@@ -1141,6 +1297,8 @@ where
         .arg("BatchMode=yes")
         .arg("-o")
         .arg("ConnectTimeout=15")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=yes")
         .arg("--")
         .arg(&request.target)
         .arg(remote_script)
@@ -1614,6 +1772,21 @@ impl SshTunnelSupervisor {
             if state.starting.contains_key(target) {
                 return Err(format!("SSH tunnel for {target} is already starting"));
             }
+            if let Some(port) = requested_local_port {
+                if state
+                    .tunnels
+                    .values()
+                    .any(|tunnel| tunnel.info.local_port == port)
+                    || state
+                        .starting
+                        .values()
+                        .any(|starting_port| *starting_port == port)
+                {
+                    return Err(format!(
+                        "local tunnel port {port} is already used by another managed tunnel"
+                    ));
+                }
+            }
             state
                 .tunnels
                 .values()
@@ -1623,10 +1796,12 @@ impl SshTunnelSupervisor {
         };
 
         let local_port = match requested_local_port {
-            Some(port) => port,
-            None => select_free_loopback_port(&excluded_ports)?,
+            Some(port) => {
+                ensure_loopback_port_available(port)?;
+                port
+            }
+            None => select_available_loopback_port(&excluded_ports)?,
         };
-
         {
             let mut state = self.lock_state();
             reap_exited_tunnels(&mut state.tunnels);
@@ -1652,6 +1827,14 @@ impl SshTunnelSupervisor {
             state.starting.insert(target.to_owned(), local_port);
         }
 
+        let remote_token = match fetch_remote_daemon_token(target, &self.ssh_binary) {
+            Ok(token) => token,
+            Err(error) => {
+                self.lock_state().starting.remove(target);
+                return Err(error);
+            }
+        };
+
         let forwarding = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
         let mut command = Command::new(&self.ssh_binary);
         command
@@ -1667,6 +1850,8 @@ impl SshTunnelSupervisor {
             .arg("ServerAliveCountMax=3")
             .arg("-o")
             .arg("ConnectTimeout=10")
+            .arg("-o")
+            .arg("StrictHostKeyChecking=yes")
             .arg("-L")
             .arg(forwarding)
             .arg("--")
@@ -1675,7 +1860,8 @@ impl SshTunnelSupervisor {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         configure_isolated_process_group(&mut command);
-        let started_tunnel = spawn_tunnel_child_when_ready(&mut command, local_port);
+        let started_tunnel =
+            spawn_tunnel_child_when_ready(&mut command, local_port, remote_token.as_str());
 
         let mut state = self.lock_state();
         state.starting.remove(target);
@@ -1781,6 +1967,23 @@ enum TunnelHealthProbeOutcome {
     Rejected(String),
 }
 
+fn probe_tunnel_identity(local_port: u16, remote_daemon_token: &str) -> TunnelHealthProbeOutcome {
+    let adoption_proof_url = crate::daemon::DaemonBind::loopback(local_port).adoption_proof_url();
+    match crate::daemon::verify_daemon_ownership_with_token(
+        &adoption_proof_url,
+        remote_daemon_token,
+        TUNNEL_HEALTH_PROBE_TIMEOUT,
+    ) {
+        Ok(()) => probe_tunnel_health(local_port),
+        Err(crate::daemon::DaemonOwnershipProofError::ProofEndpointUnavailable) => {
+            TunnelHealthProbeOutcome::NotReady
+        }
+        Err(error) => TunnelHealthProbeOutcome::Rejected(format!(
+            "remote daemon ownership proof failed: {error}"
+        )),
+    }
+}
+
 fn probe_tunnel_health(local_port: u16) -> TunnelHealthProbeOutcome {
     let health_url = url::Url::parse(&format!("http://127.0.0.1:{local_port}/health"))
         .expect("a numeric loopback tunnel port always forms a valid health URL");
@@ -1832,11 +2035,9 @@ fn is_opensui_tunnel_health_response(
 fn spawn_tunnel_child_when_ready(
     command: &mut Command,
     local_port: u16,
+    remote_daemon_token: &str,
 ) -> Result<StartedTunnelChild, String> {
-    let availability_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).map_err(|error| {
-        format!("local tunnel port {local_port} cannot be bound because it is already in use: {error}")
-    })?;
-    drop(availability_probe);
+    ensure_loopback_port_available(local_port)?;
 
     let mut child = spawn_command_with_executable_busy_retry(command)
         .map_err(|error| format!("failed to launch ssh tunnel: {error}"))?;
@@ -1869,7 +2070,7 @@ fn spawn_tunnel_child_when_ready(
             return Err(tunnel_start_timeout_error(local_port, &stderr));
         }
 
-        match probe_tunnel_health(local_port) {
+        match probe_tunnel_identity(local_port, remote_daemon_token) {
             TunnelHealthProbeOutcome::Ready => match child.try_wait() {
                 Ok(Some(status)) => {
                     kill_tunnel_process_group(&mut child);
@@ -1945,6 +2146,14 @@ fn tunnel_start_timeout_error(local_port: u16, stderr: &str) -> String {
     format!("timed out waiting for SSH tunnel on 127.0.0.1:{local_port}: {detail}")
 }
 
+fn ensure_loopback_port_available(local_port: u16) -> Result<(), String> {
+    let availability_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).map_err(|error| {
+        format!("local tunnel port {local_port} cannot be bound because it is already in use: {error}")
+    })?;
+    drop(availability_probe);
+    Ok(())
+}
+
 fn reap_exited_tunnels(tunnels: &mut HashMap<String, ManagedTunnel>) {
     let exited = tunnels
         .iter_mut()
@@ -1959,6 +2168,19 @@ fn reap_exited_tunnels(tunnels: &mut HashMap<String, ManagedTunnel>) {
             join_tunnel_stderr_reader(tunnel.stderr_reader);
         }
     }
+}
+
+fn select_available_loopback_port(excluded_ports: &HashSet<u16>) -> Result<u16, String> {
+    let mut last_error = None;
+    for _ in 0..8 {
+        let port = select_free_loopback_port(excluded_ports)?;
+        match ensure_loopback_port_available(port) {
+            Ok(()) => return Ok(port),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| "could not reserve a non-privileged loopback tunnel port".to_owned()))
 }
 
 fn select_free_loopback_port(excluded_ports: &HashSet<u16>) -> Result<u16, String> {
@@ -2039,19 +2261,20 @@ fn configure_isolated_process_group(command: &mut Command) {
 fn configure_isolated_process_group(_command: &mut Command) {}
 
 #[cfg(unix)]
-fn kill_tunnel_process_group(child: &mut Child) {
+fn signal_child_process_group_kill(child: &Child) {
     let pid = child.id();
     if pid > 0 && pid <= i32::MAX as u32 {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(not(unix))]
+fn signal_child_process_group_kill(_child: &Child) {}
+
 fn kill_tunnel_process_group(child: &mut Child) {
+    signal_child_process_group_kill(child);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -2614,8 +2837,36 @@ Host dup second
     }
 
     #[cfg(unix)]
-    fn fake_ssh_tunnel_listener_body() -> &'static str {
-        r#"forwarding=
+    const TEST_REMOTE_DAEMON_TOKEN: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[cfg(unix)]
+    fn fake_ssh_token_bootstrap_success_body() -> String {
+        r#"last=
+for arg in "$@"; do
+    last=$arg
+done
+case $last in
+    *daemon.token*)
+        printf '%s\n' '__OPENSUI_TEST_TOKEN__'
+        exit 0
+        ;;
+esac
+"#
+        .replace("__OPENSUI_TEST_TOKEN__", TEST_REMOTE_DAEMON_TOKEN)
+    }
+
+    #[cfg(unix)]
+    fn fake_ssh_tunnel_listener_body(request_capture_dir: &Path) -> String {
+        fake_ssh_tunnel_listener_body_with_proof_mode(request_capture_dir, "valid")
+    }
+
+    #[cfg(unix)]
+    fn fake_ssh_tunnel_listener_body_with_proof_mode(
+        request_capture_dir: &Path,
+        proof_mode: &str,
+    ) -> String {
+        let template = r#"forwarding=
 previous=
 for arg in "$@"; do
     if [ "$previous" = "-L" ]; then
@@ -2628,27 +2879,128 @@ done
 rest=${forwarding#127.0.0.1:}
 local_port=${rest%%:*}
 [ -n "$local_port" ] || exit 2
-exec python3 -c 'import socket, sys
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", int(sys.argv[1])))
-s.listen(16)
-health_body = b"{\"status\":\"ok\",\"service\":\"opensui\",\"version\":\"0.1.0\"}"
-while True:
-    connection, _ = s.accept()
+request_capture_dir=__REQUEST_CAPTURE_DIR__
+mkdir -p "$request_capture_dir" 2>/dev/null || exit 2
+printf '%s' "$$" > "$request_capture_dir/tunnel-shell.pid"
+exec python3 - "$local_port" "$request_capture_dir" "__PROOF_MODE__" <<'PY'
+import hashlib
+import hmac
+import json
+import os
+import socket
+import sys
+
+port = int(sys.argv[1])
+request_capture_dir = sys.argv[2]
+proof_mode = sys.argv[3]
+token = b"__OPENSUI_TEST_TOKEN__"
+
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", port))
+server.listen(16)
+
+
+def read_request(connection):
+    data = b""
+    while b"\r\n\r\n" not in data and len(data) < 8192:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    header, separator, rest = data.partition(b"\r\n\r\n")
+    if not separator:
+        return data
+    content_length = 0
+    for line in header.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            try:
+                content_length = int(value.strip())
+            except ValueError:
+                content_length = 0
+    while len(rest) < content_length:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        rest += chunk
+    return header + separator + rest
+
+
+def flip_first_hex_char(value):
+    return ("1" if value[0] == "0" else "0") + value[1:]
+
+
+def daemon_response(request):
+    request_line = request.split(b"\r\n", 1)[0].split()
+    method = request_line[0].decode("ascii") if len(request_line) > 0 else ""
+    target = request_line[1].decode("ascii") if len(request_line) > 1 else ""
+    if method == "GET" and target == "/health":
+        return 200, {
+            "status": "ok",
+            "service": "opensui-server",
+            "version": "0.1.0",
+        }
+    if method != "POST" or target != "/api/auth/adoption-proof":
+        return 404, {"error": "not_found"}
+    if proof_mode == "missing-proof":
+        return 404, {"error": "not_found"}
+    body = request.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in request else b""
     try:
-        connection.settimeout(1)
-        request = connection.recv(8192)
-        if request.startswith(b"GET /health "):
-            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + health_body)
-        else:
-            connection.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{}")
+        nonce = json.loads(body.decode("utf-8")).get("nonce")
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        nonce = None
+    if not isinstance(nonce, str) or len(nonce) != 64 or any(
+        character not in "0123456789abcdef" for character in nonce
+    ):
+        return 400, {"error": "invalid_nonce"}
+    proof = hmac.new(
+        token, ("opensui-adoption-v1:" + nonce).encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if proof_mode == "wrong-proof":
+        proof = flip_first_hex_char(proof)
+    return 200, {
+        "service": "opensui-server",
+        "version": "test-tunnel",
+        "nonce": nonce,
+        "proof": proof,
+    }
+
+
+reasons = {200: "OK", 400: "Bad Request", 404: "Not Found"}
+request_index = 0
+while True:
+    connection, _ = server.accept()
+    try:
+        connection.settimeout(2)
+        request = read_request(connection)
+        request_index += 1
+        with open(
+            os.path.join(request_capture_dir, "request-%d" % request_index), "wb"
+        ) as capture:
+            capture.write(request)
+        status, body = daemon_response(request)
+        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        response = (
+            "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+            % (status, reasons.get(status, "Error"), len(payload))
+        ).encode("ascii") + payload
+        connection.sendall(response)
     except OSError:
         pass
     finally:
         connection.close()
-' "$local_port"
-"#
+PY
+"#;
+        fake_ssh_token_bootstrap_success_body()
+            + "\n"
+            + &template
+                .replace(
+                    "__REQUEST_CAPTURE_DIR__",
+                    &shell_quote_path(request_capture_dir),
+                )
+                .replace("__PROOF_MODE__", proof_mode)
+                .replace("__OPENSUI_TEST_TOKEN__", TEST_REMOTE_DAEMON_TOKEN)
     }
 
     #[cfg(unix)]
@@ -2693,6 +3045,46 @@ while True:
     }
 
     #[cfg(unix)]
+    fn assert_strict_host_key_checking_before_separator(args: &[String]) {
+        let separator = args
+            .iter()
+            .position(|argument| argument == "--")
+            .expect("ssh argv contains an explicit `--` separator");
+        assert!(
+            args[..separator]
+                .windows(2)
+                .any(|window| { window[0] == "-o" && window[1] == "StrictHostKeyChecking=yes" }),
+            "ssh argv must pass `-o StrictHostKeyChecking=yes` before `--`: {args:?}"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|argument| argument.contains("StrictHostKeyChecking=accept-new")),
+            "ssh argv must never enable accept-new host key trust: {args:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_tunnel_http_requests_never_carry_token(request_capture: &Path) {
+        let proof = fs::read_to_string(request_capture.join("request-1"))
+            .expect("ownership proof request was captured");
+        let health = fs::read_to_string(request_capture.join("request-2"))
+            .expect("health request was captured");
+        assert!(proof.starts_with("POST /api/auth/adoption-proof HTTP/1.1"));
+        assert!(health.starts_with("GET /health HTTP/1.1"));
+        for request in [proof, health] {
+            assert!(
+                !request.contains(TEST_REMOTE_DAEMON_TOKEN),
+                "loopback tunnel request transmitted the remote daemon token"
+            );
+            let lowercase = request.to_ascii_lowercase();
+            assert!(!lowercase.contains("\r\nauthorization:"));
+            assert!(!lowercase.contains("\r\nx-opensui-token:"));
+            assert!(!lowercase.contains("\r\ncookie:"));
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn probe_ssh_host_parses_remote_probe_and_uses_safe_explicit_argv() {
         let temp = TestTempDir::new("probe-success");
@@ -2730,9 +3122,7 @@ while True:
                 "--"
             ]
         );
-        assert!(!args
-            .iter()
-            .any(|argument| argument == "StrictHostKeyChecking=accept-new"));
+        assert_strict_host_key_checking_before_separator(&args);
         assert_eq!(args[7], "server");
         assert!(args[8].contains("OPENSUI_PROBE_OS"));
         assert!(args[8].contains("OPENSUI_PROBE_DAEMON_HEALTHY"));
@@ -2869,11 +3259,20 @@ while True:
 
         let args = read_captured_args(&capture);
         assert_eq!(
-            args[..5],
-            ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--"]
+            args[..7],
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "--"
+            ]
         );
-        assert_eq!(args[5], "server");
-        let remote_script = &args[6];
+        assert_strict_host_key_checking_before_separator(&args);
+        assert_eq!(args[7], "server");
+        let remote_script = &args[8];
         assert!(remote_script.contains(
             "url='https://raw.githubusercontent.com/nexus-tech-th/opensui/v1.2.3/scripts/install.sh'"
         ));
@@ -3150,15 +3549,73 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    fn remote_daemon_token_bootstrap_uses_strict_argv() {
+        let temp = TestTempDir::new("remote-token-argv");
+        let capture = prepare_capture(&temp);
+        let fake = write_fake_ssh(
+            &temp.path,
+            &format!(
+                "{}\nprintf '%s\\n' '{}'\nexit 0\n",
+                capture_prefix(&capture),
+                TEST_REMOTE_DAEMON_TOKEN
+            ),
+        );
+
+        let token = fetch_remote_daemon_token("server", &fake)
+            .expect("fake remote token bootstrap succeeds");
+        assert_eq!(token.as_str(), TEST_REMOTE_DAEMON_TOKEN);
+
+        let args = read_captured_args(&capture);
+        assert_eq!(
+            args[..7],
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "--"
+            ]
+        );
+        assert_strict_host_key_checking_before_separator(&args);
+        assert_eq!(args[7], "server");
+        assert!(args[8].contains(".opensui/daemon.token"));
+        assert!(args[8].contains("[ ! -L \"$tok\" ]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_daemon_token_bootstrap_errors_never_echo_token_like_stderr() {
+        let temp = TestTempDir::new("remote-token-error-redaction");
+        let fake = write_fake_ssh(
+            &temp.path,
+            &format!("printf '%s' '{}' >&2\nexit 72\n", TEST_REMOTE_DAEMON_TOKEN),
+        );
+
+        let error = match fetch_remote_daemon_token("server", &fake) {
+            Ok(_) => panic!("remote token probe failure must be surfaced"),
+            Err(error) => error,
+        };
+        assert!(error.contains("could not be read securely"));
+        assert!(
+            !error.contains(TEST_REMOTE_DAEMON_TOKEN),
+            "remote token bootstrap error echoed secret-like stderr: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn tunnel_supervisor_starts_lists_deduplicates_and_stops_fake_tunnel() {
         let temp = TestTempDir::new("tunnel-lifecycle");
         let capture = prepare_capture(&temp);
+        let request_capture = temp.path.join("requests");
         let fake = write_fake_ssh(
             &temp.path,
             &format!(
                 "{}\n{}",
                 capture_prefix(&capture),
-                fake_ssh_tunnel_listener_body()
+                fake_ssh_tunnel_listener_body(&request_capture)
             ),
         );
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
@@ -3184,9 +3641,9 @@ exit 0
 
         wait_for_capture(&capture);
         let args = read_captured_args(&capture);
-        assert_eq!(args.len(), 16);
+        assert_eq!(args.len(), 18);
         assert_eq!(
-            args[..13],
+            args[..15],
             [
                 "-N",
                 "-T",
@@ -3200,15 +3657,19 @@ exit 0
                 "ServerAliveCountMax=3",
                 "-o",
                 "ConnectTimeout=10",
+                "-o",
+                "StrictHostKeyChecking=yes",
                 "-L"
             ]
         );
+        assert_strict_host_key_checking_before_separator(&args);
         assert_eq!(
-            args[13],
+            args[15],
             format!("127.0.0.1:{}:127.0.0.1:4310", info.local_port)
         );
-        assert_eq!(args[14], "--");
-        assert_eq!(args[15], "server");
+        assert_eq!(args[16], "--");
+        assert_eq!(args[17], "server");
+        assert_tunnel_http_requests_never_carry_token(&request_capture);
 
         assert!(supervisor.stop_tunnel("server").expect("fake tunnel stops"));
         assert!(supervisor.list_tunnels().is_empty());
@@ -3221,7 +3682,10 @@ exit 0
     #[test]
     fn tunnel_supervisor_rejects_reusing_a_managed_local_port_for_another_target() {
         let temp = TestTempDir::new("tunnel-port-conflict");
-        let fake = write_fake_ssh(&temp.path, fake_ssh_tunnel_listener_body());
+        let fake = write_fake_ssh(
+            &temp.path,
+            &fake_ssh_tunnel_listener_body(&temp.path.join("requests")),
+        );
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
         let first_port = select_free_loopback_port(&HashSet::new())
             .expect("test can reserve an initial loopback port");
@@ -3240,7 +3704,10 @@ exit 0
     #[test]
     fn tunnel_supervisor_reaps_exited_children_before_reusing_target() {
         let temp = TestTempDir::new("tunnel-reap");
-        let fake = write_fake_ssh(&temp.path, fake_ssh_tunnel_listener_body());
+        let fake = write_fake_ssh(
+            &temp.path,
+            &fake_ssh_tunnel_listener_body(&temp.path.join("requests")),
+        );
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
 
         let first = supervisor
@@ -3270,7 +3737,10 @@ exit 0
         let temp = TestTempDir::new("tunnel-auth-failure");
         let fake = write_fake_ssh(
             &temp.path,
-            "echo 'Permission denied (publickey)' >&2\nexit 255\n",
+            &format!(
+                "{}\necho 'Permission denied (publickey)' >&2\nexit 255\n",
+                fake_ssh_token_bootstrap_success_body()
+            ),
         );
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
 
@@ -3291,7 +3761,8 @@ exit 0
         let fake = write_fake_ssh(
             &temp.path,
             &format!(
-                "printf '%s' \"$$\" > {}\nexec sleep 30\n",
+                "{}\nprintf '%s' \"$$\" > {}\nexec sleep 30\n",
+                fake_ssh_token_bootstrap_success_body(),
                 shell_quote_path(&pid_file)
             ),
         );
@@ -3331,44 +3802,54 @@ exit 0
 
     #[cfg(unix)]
     #[test]
-    fn tunnel_supervisor_rejects_rogue_non_opensui_listener_and_reaps_child() {
-        let temp = TestTempDir::new("tunnel-rogue-listener");
-        let pid_file = temp.path.join("rogue-ssh.pid");
-        let rogue_listener = fake_ssh_tunnel_listener_body().replace(
-            "opensui\\\",\\\"version",
-            "definitely-not-opensui\\\",\\\"version",
-        );
-        assert!(rogue_listener.contains("definitely-not-opensui"));
-        let fake = write_fake_ssh(
-            &temp.path,
-            &format!(
-                "printf '%s' \"$$\" > {}\n{}",
-                shell_quote_path(&pid_file),
-                rogue_listener
-            ),
-        );
-        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+    fn tunnel_supervisor_rejects_static_health_impersonator_without_valid_proof_and_reaps_child() {
+        for proof_mode in ["wrong-proof", "missing-proof"] {
+            let temp = TestTempDir::new(&format!("tunnel-rogue-{proof_mode}"));
+            let request_capture = temp.path.join("requests");
+            let fake = write_fake_ssh(
+                &temp.path,
+                &fake_ssh_tunnel_listener_body_with_proof_mode(&request_capture, proof_mode),
+            );
+            let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
 
-        let error = supervisor
-            .start_tunnel("rogue-listener", None, Some(4310))
-            .expect_err("a non-OpenSUI listener must never be trusted as a tunnel");
+            let error = supervisor
+                .start_tunnel("rogue-listener", None, Some(4310))
+                .expect_err("static health JSON without a valid ownership proof must be rejected");
 
-        assert!(
-            error.contains("refusing to trust the listener")
-                && error.contains("did not identify as an OpenSUI daemon health response"),
-            "unexpected rogue listener error: {error}"
-        );
-        assert!(supervisor.list_tunnels().is_empty());
-        let pid = fs::read_to_string(&pid_file)
-            .expect("rogue fake ssh pid was captured")
-            .trim()
-            .parse::<u32>()
-            .expect("rogue fake ssh pid is numeric");
-        #[cfg(target_os = "linux")]
-        assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "rogue tunnel child pid {pid} was not killed and reaped"
-        );
+            assert!(
+                error.contains("refusing to trust the listener")
+                    && error.contains("remote daemon ownership proof failed"),
+                "unexpected rogue listener error: {error}"
+            );
+            assert!(
+                !error.contains(TEST_REMOTE_DAEMON_TOKEN),
+                "tunnel rejection error leaked the remote daemon token"
+            );
+            assert!(supervisor.list_tunnels().is_empty());
+
+            let captured = fs::read_to_string(request_capture.join("request-1"))
+                .expect("rogue listener captured the ownership proof request");
+            assert!(captured.starts_with("POST /api/auth/adoption-proof HTTP/1.1"));
+            assert!(
+                !captured.contains(TEST_REMOTE_DAEMON_TOKEN),
+                "ownership proof request transmitted the remote daemon token"
+            );
+            let lowercase = captured.to_ascii_lowercase();
+            assert!(!lowercase.contains("\r\nauthorization:"));
+            assert!(!lowercase.contains("\r\nx-opensui-token:"));
+            assert!(!lowercase.contains("\r\ncookie:"));
+
+            let pid = fs::read_to_string(request_capture.join("tunnel-shell.pid"))
+                .expect("rogue fake ssh pid was captured")
+                .trim()
+                .parse::<u32>()
+                .expect("rogue fake ssh pid is numeric");
+            #[cfg(target_os = "linux")]
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "rogue tunnel child pid {pid} was not killed and reaped"
+            );
+        }
     }
 
     #[test]
@@ -3385,7 +3866,10 @@ exit 0
     #[test]
     fn tunnel_supervisor_treats_zero_local_port_as_safe_automatic_selection() {
         let temp = TestTempDir::new("tunnel-zero-local-port");
-        let fake = write_fake_ssh(&temp.path, fake_ssh_tunnel_listener_body());
+        let fake = write_fake_ssh(
+            &temp.path,
+            &fake_ssh_tunnel_listener_body(&temp.path.join("requests")),
+        );
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
 
         let info = supervisor
@@ -3404,7 +3888,10 @@ exit 0
     #[test]
     fn tunnel_supervisor_stop_all_and_drop_clean_up_fake_children() {
         let temp = TestTempDir::new("tunnel-drop");
-        let fake = write_fake_ssh(&temp.path, fake_ssh_tunnel_listener_body());
+        let fake = write_fake_ssh(
+            &temp.path,
+            &fake_ssh_tunnel_listener_body(&temp.path.join("requests")),
+        );
         {
             let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
             let first = supervisor
@@ -3464,6 +3951,10 @@ exit 0
         for (name, script) in [
             ("probe.sh", REMOTE_PROBE_SCRIPT.to_owned()),
             (
+                "token-probe.sh",
+                REMOTE_DAEMON_TOKEN_PROBE_SCRIPT.to_owned(),
+            ),
+            (
                 "install.sh",
                 build_remote_install_script(&install_request("server")),
             ),
@@ -3485,11 +3976,55 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    fn run_command_bounded_timeout_kills_process_group_and_never_hangs_on_inherited_stderr() {
+        let temp = TestTempDir::new("bounded-command-grandchild");
+        let child_pid_file = temp.path.join("grandchild.pid");
+        let script = format!(
+            "sleep 60 &\necho $! > \"{}\"\necho 'bounded stderr before hang' >&2\nexec sleep 60\n",
+            child_pid_file.display()
+        );
+        let fake_command = temp.path.join("hung-command");
+        write_executable_script(&fake_command, &script);
+        let mut command = Command::new(&fake_command);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let output = run_command_bounded(&mut command, Duration::from_millis(100), 1024)
+            .expect("bounded command returns after killing the timed-out process group");
+
+        assert!(output.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "bounded command hung on inherited stdout/stderr: elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("bounded stderr before hang"));
+
+        #[cfg(target_os = "linux")]
+        {
+            let grandchild_pid = fs::read_to_string(&child_pid_file)
+                .expect("grandchild pid was captured")
+                .trim()
+                .to_owned();
+            thread::sleep(Duration::from_millis(120));
+            assert!(
+                !Path::new(&format!("/proc/{grandchild_pid}")).exists(),
+                "grandchild pid {grandchild_pid} survived process-group SIGKILL"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn tunnel_timeout_with_lingering_grandchild_holding_stderr_never_hangs() {
         let temp = TestTempDir::new("tunnel-grandchild-stderr");
         let child_pid_file = temp.path.join("grandchild.pid");
         let script = format!(
-            "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\necho 'proxy command hanging' >&2\nexec sleep 60\n",
+            "#!/bin/sh\n{}\nsleep 60 &\necho $! > \"{}\"\necho 'proxy command hanging' >&2\nexec sleep 60\n",
+            fake_ssh_token_bootstrap_success_body(),
             child_pid_file.display()
         );
         let fake_ssh = temp.path.join("fake-ssh-hung-proxy");
@@ -3531,8 +4066,8 @@ exit 0
     fn reap_exited_tunnels_kills_process_group_descendants_after_natural_ssh_exit() {
         let temp = TestTempDir::new("tunnel-natural-exit-reap");
         let child_pid_file = temp.path.join("descendant.pid");
-        let script = format!(
-            r#"#!/bin/sh
+        let script = r#"#!/bin/sh
+__TOKEN_BOOTSTRAP__
 port=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-L" ]; then
@@ -3542,28 +4077,109 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 sleep 60 &
-echo $! > "{}"
+echo $! > "__CHILD_PID_FILE__"
 python3 - "$port" <<'PY'
-import socket, sys, time
+import hashlib
+import hmac
+import json
+import socket
+import sys
+import time
+
 port = int(sys.argv[1])
+token = b"__OPENSUI_TEST_TOKEN__"
+
+
+def read_request(connection):
+    data = b""
+    while b"\r\n\r\n" not in data and len(data) < 8192:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    header, separator, rest = data.partition(b"\r\n\r\n")
+    if not separator:
+        return data
+    content_length = 0
+    for line in header.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            try:
+                content_length = int(value.strip())
+            except ValueError:
+                content_length = 0
+    while len(rest) < content_length:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        rest += chunk
+    return header + separator + rest
+
+
+def write_response(connection, status, body):
+    payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    reason = {200: "OK", 400: "Bad Request", 404: "Not Found"}.get(status, "Error")
+    connection.sendall(
+        (
+            "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+            % (status, reason, len(payload))
+        ).encode("ascii")
+        + payload
+    )
+
+
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", port))
 s.listen(4)
-conn, _ = s.accept()
-conn.settimeout(1)
-request = conn.recv(8192)
-if request.startswith(b"GET /health "):
-    body = b"{{\"status\":\"ok\",\"service\":\"opensui\",\"version\":\"0.1.0\"}}"
-    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
-conn.close()
+health_seen = False
+while not health_seen:
+    conn, _ = s.accept()
+    conn.settimeout(1)
+    request = read_request(conn)
+    request_line = request.split(b"\r\n", 1)[0].split()
+    method = request_line[0].decode("ascii") if len(request_line) > 0 else ""
+    target = request_line[1].decode("ascii") if len(request_line) > 1 else ""
+    if method == "POST" and target == "/api/auth/adoption-proof":
+        body = request.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in request else b""
+        try:
+            nonce = json.loads(body.decode("utf-8")).get("nonce")
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            nonce = None
+        if not isinstance(nonce, str):
+            write_response(conn, 400, {"error": "invalid_nonce"})
+        else:
+            proof = hmac.new(
+                token, ("opensui-adoption-v1:" + nonce).encode("ascii"), hashlib.sha256
+            ).hexdigest()
+            write_response(
+                conn,
+                200,
+                {
+                    "service": "opensui-server",
+                    "version": "test-tunnel",
+                    "nonce": nonce,
+                    "proof": proof,
+                },
+            )
+    elif method == "GET" and target == "/health":
+        write_response(
+            conn,
+            200,
+            {"status": "ok", "service": "opensui-server", "version": "0.1.0"},
+        )
+        health_seen = True
+    else:
+        write_response(conn, 404, {"error": "not_found"})
+    conn.close()
 s.close()
 time.sleep(0.15)
 PY
 exit 0
-"#,
-            child_pid_file.display()
-        );
+"#
+        .replace("__TOKEN_BOOTSTRAP__", &fake_ssh_token_bootstrap_success_body())
+        .replace("__CHILD_PID_FILE__", &child_pid_file.to_string_lossy())
+        .replace("__OPENSUI_TEST_TOKEN__", TEST_REMOTE_DAEMON_TOKEN);
         let fake_ssh = temp.path.join("fake-ssh-natural-exit");
         write_executable_script(&fake_ssh, &script);
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake_ssh);

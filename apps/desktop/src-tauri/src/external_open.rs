@@ -8,50 +8,92 @@ use url::Url;
 
 const MAX_EXTERNAL_URL_BYTES: usize = 4096;
 const MAX_INFLIGHT_EXTERNAL_OPENS: usize = 8;
+const MAX_EXTERNAL_OPEN_REAPER_ENTRIES: usize = 64;
 const EXTERNAL_OPEN_REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EXTERNAL_OPEN_WAIT_GRACE: Duration = Duration::from_secs(5);
 
 struct ExternalOpenLimiter {
     inflight: AtomicUsize,
+    reaper_entries: AtomicUsize,
 }
 
 impl ExternalOpenLimiter {
     const fn new() -> Self {
         Self {
             inflight: AtomicUsize::new(0),
+            reaper_entries: AtomicUsize::new(0),
         }
     }
 
-    fn try_acquire(&self) -> Result<ExternalOpenSlot<'_>, String> {
-        let mut inflight = self.inflight.load(Ordering::Acquire);
-        loop {
-            if inflight >= MAX_INFLIGHT_EXTERNAL_OPENS {
-                return Err(format!(
+    fn try_acquire(&self) -> Result<ExternalOpenPermit<'_>, String> {
+        let inflight_slot = acquire_external_open_counter(
+            &self.inflight,
+            MAX_INFLIGHT_EXTERNAL_OPENS,
+            || {
+                format!(
                     "too many external URL open operations are already in flight; at most {MAX_INFLIGHT_EXTERNAL_OPENS} browser openers may be pending"
-                ));
-            }
-            match self.inflight.compare_exchange_weak(
-                inflight,
-                inflight + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(ExternalOpenSlot { limiter: self });
-                }
-                Err(actual) => inflight = actual,
-            }
+                )
+            },
+        )?;
+        let reaper_slot = acquire_external_open_counter(
+            &self.reaper_entries,
+            MAX_EXTERNAL_OPEN_REAPER_ENTRIES,
+            || {
+                format!(
+                    "too many external URL opener processes are still tracked for reaping; at most {MAX_EXTERNAL_OPEN_REAPER_ENTRIES} may be retained"
+                )
+            },
+        )?;
+        Ok(ExternalOpenPermit {
+            inflight_slot: Some(inflight_slot),
+            _reaper_slot: reaper_slot,
+        })
+    }
+}
+
+fn acquire_external_open_counter<'a, F>(
+    counter: &'a AtomicUsize,
+    limit: usize,
+    error_message: F,
+) -> Result<ExternalOpenSlot<'a>, String>
+where
+    F: FnOnce() -> String,
+{
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return Err(error_message());
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Ok(ExternalOpenSlot { counter }),
+            Err(actual) => current = actual,
         }
     }
 }
 
 struct ExternalOpenSlot<'a> {
-    limiter: &'a ExternalOpenLimiter,
+    counter: &'a AtomicUsize,
 }
 
 impl Drop for ExternalOpenSlot<'_> {
     fn drop(&mut self) {
-        self.limiter.inflight.fetch_sub(1, Ordering::AcqRel);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ExternalOpenPermit<'a> {
+    inflight_slot: Option<ExternalOpenSlot<'a>>,
+    _reaper_slot: ExternalOpenSlot<'a>,
+}
+
+impl ExternalOpenPermit<'_> {
+    fn release_inflight_slot(&mut self) {
+        drop(self.inflight_slot.take());
     }
 }
 
@@ -61,7 +103,8 @@ struct ExternalOpenChild<'a> {
     child: Child,
     program: &'static str,
     spawned_at: Instant,
-    _slot: ExternalOpenSlot<'a>,
+    permit: ExternalOpenPermit<'a>,
+    inspection_error_logged: bool,
 }
 
 fn external_open_reaper_sender() -> Result<SyncSender<ExternalOpenChild<'static>>, String> {
@@ -69,7 +112,7 @@ fn external_open_reaper_sender() -> Result<SyncSender<ExternalOpenChild<'static>
         OnceLock::new();
     REAPER_SENDER
         .get_or_init(|| {
-            let (sender, receiver) = sync_channel(MAX_INFLIGHT_EXTERNAL_OPENS);
+            let (sender, receiver) = sync_channel(MAX_EXTERNAL_OPEN_REAPER_ENTRIES);
             thread::Builder::new()
                 .name("opensui-external-open-reaper".to_owned())
                 .spawn(move || external_open_reaper_loop(receiver))
@@ -94,8 +137,7 @@ fn external_open_reaper_loop(receiver: Receiver<ExternalOpenChild<'static>>) {
     }
 
     for mut tracked in pending {
-        let _ = tracked.child.kill();
-        let _ = tracked.child.wait();
+        tracked.permit.release_inflight_slot();
     }
 }
 
@@ -115,34 +157,25 @@ fn reap_external_open_children(pending: &mut Vec<ExternalOpenChild<'_>>) {
                     true
                 }
                 Ok(None) if tracked.spawned_at.elapsed() >= EXTERNAL_OPEN_WAIT_GRACE => {
-                    eprintln!(
-                        "system browser opener `{}` exceeded its bounded wait grace; terminating it",
-                        tracked.program
-                    );
-                    if let Err(error) = tracked.child.kill() {
+                    if tracked.permit.inflight_slot.is_some() {
                         eprintln!(
-                            "failed to terminate hung system browser opener `{}`: {error}",
+                            "system browser opener `{}` exceeded its bounded wait grace; releasing its rate-limit slot while continuing to reap it in the background",
                             tracked.program
                         );
+                        tracked.permit.release_inflight_slot();
                     }
-                    match tracked.child.wait() {
-                        Ok(_) => {}
-                        Err(error) => eprintln!(
-                            "failed to reap system browser opener `{}` after termination: {error}",
-                            tracked.program
-                        ),
-                    }
-                    true
+                    false
                 }
                 Ok(None) => false,
                 Err(error) => {
-                    eprintln!(
-                        "failed to inspect system browser opener `{}`: {error}",
-                        tracked.program
-                    );
-                    let _ = tracked.child.kill();
-                    let _ = tracked.child.wait();
-                    true
+                    if !tracked.inspection_error_logged {
+                        eprintln!(
+                            "failed to inspect system browser opener `{}`: {error}",
+                            tracked.program
+                        );
+                        tracked.inspection_error_logged = true;
+                    }
+                    false
                 }
             }
         };
@@ -229,7 +262,7 @@ pub fn build_open_command_spec(validated_url: &str) -> (&'static str, Vec<String
 pub fn open_external_url_blocking(raw: &str) -> Result<(), String> {
     let validated_url = validate_external_url(raw)?;
     let reaper = external_open_reaper_sender()?;
-    let slot = EXTERNAL_OPEN_LIMITER.try_acquire()?;
+    let permit = EXTERNAL_OPEN_LIMITER.try_acquire()?;
     let (program, args) = build_open_command_spec(&validated_url);
     let child = Command::new(program)
         .args(args)
@@ -243,7 +276,8 @@ pub fn open_external_url_blocking(raw: &str) -> Result<(), String> {
         child,
         program,
         spawned_at: Instant::now(),
-        _slot: slot,
+        permit,
+        inspection_error_logged: false,
     };
     if let Err(error) = reaper.send(tracked) {
         let mut tracked = error.0;
@@ -424,11 +458,52 @@ mod tests {
         assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
     }
 
+    #[test]
+    fn reaper_table_stays_bounded_after_inflight_slots_are_released() {
+        let limiter = ExternalOpenLimiter::new();
+        let mut permits = Vec::new();
+        for _ in 0..MAX_EXTERNAL_OPEN_REAPER_ENTRIES {
+            let mut permit = limiter
+                .try_acquire()
+                .expect("reaper entry within the bound is acquired");
+            permit.release_inflight_slot();
+            permits.push(permit);
+        }
+        assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
+        assert_eq!(
+            limiter.reaper_entries.load(Ordering::Acquire),
+            MAX_EXTERNAL_OPEN_REAPER_ENTRIES
+        );
+
+        let error = match limiter.try_acquire() {
+            Ok(_) => panic!("the bounded reaper table must reject excess tracking"),
+            Err(error) => error,
+        };
+        assert!(error.contains("still tracked for reaping"));
+        assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
+
+        drop(permits.pop());
+        assert_eq!(
+            limiter.reaper_entries.load(Ordering::Acquire),
+            MAX_EXTERNAL_OPEN_REAPER_ENTRIES - 1
+        );
+        permits.push(
+            limiter
+                .try_acquire()
+                .expect("a reaped table entry can be reused"),
+        );
+        drop(permits);
+        assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
+        assert_eq!(limiter.reaper_entries.load(Ordering::Acquire), 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn reaper_reaps_exited_opener_and_releases_its_slot() {
         let limiter = ExternalOpenLimiter::new();
-        let slot = limiter.try_acquire().expect("test opener slot is acquired");
+        let permit = limiter
+            .try_acquire()
+            .expect("test opener permit is acquired");
         let child = Command::new("/bin/sh")
             .arg("-c")
             .arg("exit 0")
@@ -441,7 +516,8 @@ mod tests {
             child,
             program: "test-opener",
             spawned_at: Instant::now(),
-            _slot: slot,
+            permit,
+            inspection_error_logged: false,
         }];
 
         for _ in 0..100 {
@@ -458,17 +534,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reaper_terminates_and_reaps_opener_after_bounded_wait_grace() {
+    fn reaper_releases_slot_without_killing_long_running_opener_and_reaps_it_later() {
         let limiter = ExternalOpenLimiter::new();
-        let slot = limiter.try_acquire().expect("test opener slot is acquired");
+        let permit = limiter
+            .try_acquire()
+            .expect("test opener permit is acquired");
         let child = Command::new("/bin/sleep")
             .arg("30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("hanging test opener spawns");
-        let pid = child.id();
+            .expect("long-running test opener spawns");
         let spawned_at = Instant::now()
             .checked_sub(EXTERNAL_OPEN_WAIT_GRACE + Duration::from_millis(1))
             .expect("test monotonic clock can represent an expired opener");
@@ -476,18 +553,34 @@ mod tests {
             child,
             program: "test-opener",
             spawned_at,
-            _slot: slot,
+            permit,
+            inspection_error_logged: false,
         }];
 
         reap_external_open_children(&mut pending);
 
-        assert!(pending.is_empty(), "expired opener was not terminated");
-        assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
-        #[cfg(target_os = "linux")]
-        assert!(
-            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
-            "expired opener pid {pid} survived or remained as an unreaped zombie"
+        assert_eq!(
+            pending.len(),
+            1,
+            "a live opener must not be killed or synchronously discarded after the grace period"
         );
+        assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
+        assert_eq!(limiter.reaper_entries.load(Ordering::Acquire), 1);
+
+        pending[0]
+            .child
+            .kill()
+            .expect("test opener cleanup signal is sent");
+        for _ in 0..100 {
+            reap_external_open_children(&mut pending);
+            if pending.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(pending.is_empty(), "exited opener was not reaped");
+        assert_eq!(limiter.reaper_entries.load(Ordering::Acquire), 0);
     }
 
     #[test]
