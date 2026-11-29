@@ -22,9 +22,7 @@ use opensui_cli::self_update::{
     perform_self_update, purge_data_dir, remove_installed_binary, SelfUpdateOptions,
     DEFAULT_RELEASE_REPOSITORY,
 };
-use opensui_cli::service::{
-    self, background_service_status, install_config_from_host, install_service,
-};
+use opensui_cli::service::{self, background_service_status, install_service};
 use opensui_connect::IdentityKeypair;
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
@@ -73,6 +71,13 @@ enum Commands {
         /// Zero-knowledge relay WebSocket URL used by the daemon's outbound relay client
         #[arg(long)]
         relay_url: Option<String>,
+        /// Explicit hostname or host:port allowed for remote/Tailscale/reverse-proxy access
+        #[arg(
+            long = "allowed-host",
+            env = "OPENSUI_ALLOWED_HOSTS",
+            value_delimiter = ','
+        )]
+        allowed_hosts: Vec<String>,
     },
     /// Install, start, inspect, and remove the OpenSUI background service
     Service {
@@ -228,6 +233,19 @@ enum ServiceAction {
         /// Zero-knowledge relay WebSocket URL used by the daemon's outbound relay client
         #[arg(long)]
         relay_url: Option<String>,
+        /// Explicit hostname or host:port allowed for remote/Tailscale/reverse-proxy access
+        #[arg(
+            long = "allowed-host",
+            env = "OPENSUI_ALLOWED_HOSTS",
+            value_delimiter = ','
+        )]
+        allowed_hosts: Vec<String>,
+        /// Unprivileged account used by a Linux --system systemd service
+        #[arg(long)]
+        service_user: Option<String>,
+        /// Optional group used by a Linux --system systemd service (defaults to service user)
+        #[arg(long)]
+        service_group: Option<String>,
         /// Install as a system service instead of a user service (Linux systemd only)
         #[arg(long, default_value_t = false)]
         system: bool,
@@ -565,6 +583,9 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let data_dir_explicit = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--data-dir" || arg.to_string_lossy().starts_with("--data-dir="));
     let data_dir = resolve_data_dir(cli.data_dir);
     let db_path = data_dir.join("state.sqlite");
 
@@ -576,8 +597,9 @@ async fn main() -> Result<()> {
             bind,
             allow_remote,
             relay_url,
-        } => cmd_serve(&data_dir, bind, allow_remote, relay_url).await?,
-        Commands::Service { action } => cmd_service(&data_dir, action).await?,
+            allowed_hosts,
+        } => cmd_serve(&data_dir, bind, allow_remote, relay_url, allowed_hosts).await?,
+        Commands::Service { action } => cmd_service(&data_dir, data_dir_explicit, action).await?,
         Commands::Update {
             check,
             version,
@@ -1002,17 +1024,37 @@ fn print_service_lines(lines: Vec<String>) {
     }
 }
 
-async fn cmd_service(data_dir: &Path, action: ServiceAction) -> Result<()> {
+async fn cmd_service(
+    data_dir: &Path,
+    data_dir_explicit: bool,
+    action: ServiceAction,
+) -> Result<()> {
     match action {
         ServiceAction::Install {
             bind,
             allow_remote,
             relay_url,
+            allowed_hosts,
+            service_user,
+            service_group,
             system,
             start,
             print_unit,
         } => {
-            let config = install_config_from_host(data_dir, bind, allow_remote, relay_url, system)?;
+            let options = service::ServiceInstallExtraOptions {
+                allowed_hosts,
+                service_user,
+                service_group,
+                use_system_data_dir_default: system && !data_dir_explicit,
+            };
+            let config = service::install_config_from_host_with_options(
+                data_dir,
+                bind,
+                allow_remote,
+                relay_url,
+                system,
+                options,
+            )?;
             print_service_lines(install_service(&config, start, print_unit).await?);
         }
         ServiceAction::Start { system } => {
@@ -1230,6 +1272,7 @@ async fn cmd_serve(
     bind: SocketAddr,
     allow_remote: bool,
     relay_url: Option<String>,
+    allowed_hosts: Vec<String>,
 ) -> Result<()> {
     if !bind.ip().is_loopback() && !allow_remote {
         anyhow::bail!(
@@ -1246,6 +1289,14 @@ async fn cmd_serve(
             .map_err(|err| anyhow::anyhow!("invalid --relay-url: {err}"))?;
         std::env::set_var("OPENSUI_RELAY_URL", &relay);
         println!("Relay client: OPENSUI_RELAY_URL is configured for this daemon process");
+    }
+    let allowed_hosts = opensui_server::AllowedHosts::parse(allowed_hosts)
+        .map_err(|err| anyhow::anyhow!("invalid --allowed-host: {err}"))?;
+    if !allowed_hosts.is_empty() {
+        println!(
+            "Remote host allowlist: {}",
+            allowed_hosts.canonical_entries().join(", ")
+        );
     }
 
     let environment = detect_environment();
@@ -1270,7 +1321,8 @@ async fn cmd_serve(
         "Daemon authentication enabled; token file: {}",
         data_dir.join("daemon.token").display()
     );
-    opensui_server::serve_with_web_dist(bind, engine, web_dist).await?;
+    opensui_server::serve_with_web_dist_and_allowed_hosts(bind, engine, web_dist, allowed_hosts)
+        .await?;
     Ok(())
 }
 

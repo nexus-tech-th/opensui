@@ -295,3 +295,64 @@ fn tar_extraction_reads_only_the_top_level_expected_binary() {
     let extracted = extract_release_binary(&archive, ArchiveKind::TarGz, "opensui").unwrap();
     assert_eq!(extracted, b"expected-binary");
 }
+
+#[tokio::test]
+async fn newer_dev_build_is_not_offered_a_downgrade_but_explicit_version_allows_one() {
+    let files = HashMap::from([(
+        "/latest.json".to_string(),
+        br#"{"tag_name":"v0.3.0"}"#.to_vec(),
+    )]);
+    let server = spawn_release_server(files).await;
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("opensui");
+    std::fs::write(&target, b"original").unwrap();
+
+    let mut options = update_options(&server, target.clone(), None, true);
+    options.current_version = "0.4.0-dev.1+dirty".to_string();
+    let outcome = perform_self_update(&options).await.unwrap();
+    assert!(!outcome.check.update_available);
+
+    let mut options = update_options(&server, target, Some("v0.2.0".to_string()), true);
+    options.current_version = "0.3.0".to_string();
+    let outcome = perform_self_update(&options).await.unwrap();
+    assert!(outcome.check.update_available);
+}
+
+#[tokio::test]
+async fn build_metadata_does_not_make_the_same_release_look_like_an_update() {
+    let files = HashMap::from([(
+        "/latest.json".to_string(),
+        br#"{"tag_name":"v0.3.0"}"#.to_vec(),
+    )]);
+    let server = spawn_release_server(files).await;
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("opensui");
+    std::fs::write(&target, b"original").unwrap();
+
+    let mut options = update_options(&server, target, None, true);
+    options.current_version = "0.3.0+localbuild".to_string();
+    let outcome = perform_self_update(&options).await.unwrap();
+    assert!(!outcome.check.update_available);
+}
+
+#[tokio::test]
+async fn package_manager_owned_binary_fails_before_mutating_or_downloading() {
+    let server = spawn_release_server(HashMap::new()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp
+        .path()
+        .join("homebrew")
+        .join("Cellar")
+        .join("opensui")
+        .join("0.1.0")
+        .join("bin")
+        .join("opensui");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"brew-owned").unwrap();
+    let mut options = update_options(&server, target.clone(), Some("v0.2.0".to_string()), false);
+    options.current_version = "0.1.0".to_string();
+    let err = perform_self_update(&options).await.unwrap_err();
+    assert!(err.to_string().contains("brew upgrade opensui"), "{err}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"brew-owned");
+    assert!(server.requests.lock().unwrap().is_empty());
+}
