@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use opensui_db::{NewExternalChatMessage, NewPendingChannelAction, UpsertExternalChatGroupInput};
+use opensui_db::{
+    DbError, NewExternalChatMessage, NewPendingChannelAction, UpdateExternalChatGroupInput,
+    UpsertExternalChatGroupInput,
+};
 use opensui_notify::line::{
     build_project_confirm_flex, build_project_picker_flex, chunk_line_text, verify_line_signature,
     AgentAliasBinding, LineAccessToken, LineMessage, LineMessagingClient, LinePostbackAction,
@@ -20,7 +23,7 @@ use opensui_protocol::*;
 use opensui_vault::SecretScope;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::Row;
+use thiserror::Error;
 use uuid::Uuid;
 
 use crate::error::{EngineError, EngineResult};
@@ -41,6 +44,13 @@ pub(crate) struct LineChannelSecretIds {
     pub access_token_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct LineSecretRotation {
+    key: &'static str,
+    new_id: String,
+    old_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LineChannelView {
     #[serde(flatten)]
@@ -52,9 +62,32 @@ pub struct LineChannelView {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct UpdateExternalChatGroupRequest {
     pub title: Option<String>,
-    pub default_project_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_project_id: Option<Option<String>>,
     pub multi_project: Option<bool>,
     pub retention_days: Option<u32>,
+    pub allowed_agent_ids: Option<Vec<String>>,
+}
+
+/// Typed webhook ingestion failure boundary. `Unauthorized` is reserved for authentication or
+/// channel admissibility failures; every durable-state/processing failure is `Internal` so the
+/// caller can let LINE retry instead of permanently acknowledging a lost event.
+#[derive(Debug, Error)]
+pub enum LineWebhookError {
+    #[error("unauthorized LINE webhook: {0}")]
+    Unauthorized(String),
+    #[error("internal LINE webhook error: {0}")]
+    Internal(String),
+}
+
+impl LineWebhookError {
+    fn internal(err: impl std::fmt::Display) -> Self {
+        Self::Internal(err.to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,9 +245,21 @@ pub fn resolve_project_confidence(
         scored.push((ix, project, score, reasons));
     }
 
+    // Explicit project identity is not just another weighted evidence term. Keep explicit
+    // matches at the front of the candidate ordering before score truncation so a stronger
+    // group-default/keyword score can never bury the project the human actually named.
     scored.sort_by(|(a_ix, a, a_score, _), (b_ix, b, b_score, _)| {
-        b_score
-            .cmp(a_score)
+        let a_explicit = explicit_project_ids
+            .iter()
+            .position(|id| id == &a.id)
+            .unwrap_or(usize::MAX);
+        let b_explicit = explicit_project_ids
+            .iter()
+            .position(|id| id == &b.id)
+            .unwrap_or(usize::MAX);
+        a_explicit
+            .cmp(&b_explicit)
+            .then_with(|| b_score.cmp(a_score))
             .then_with(|| a.slug.cmp(&b.slug))
             .then_with(|| a_ix.cmp(b_ix))
     });
@@ -283,6 +328,31 @@ pub fn resolve_project_confidence(
             score: 0,
             reason: "assigned project; no deterministic match evidence".to_string(),
         });
+    }
+
+    // An explicitly named project is a direct human routing instruction, not evidence to be
+    // outweighed by defaults or tags. Multiple explicit identities are always ambiguous and
+    // require the picker; exactly one wins unconditionally and is presented first.
+    if explicit_project_ids.len() > 1 {
+        return ProjectConfidenceResolution {
+            level: ProjectConfidenceLevel::Ambiguous,
+            selected_project_id: None,
+            candidates,
+        };
+    }
+    if let Some(explicit_project_id) = explicit_project_ids.first() {
+        if let Some(position) = candidates
+            .iter()
+            .position(|candidate| &candidate.project_id == explicit_project_id)
+        {
+            let explicit = candidates.remove(position);
+            candidates.insert(0, explicit);
+        }
+        return ProjectConfidenceResolution {
+            level: ProjectConfidenceLevel::High,
+            selected_project_id: Some(explicit_project_id.clone()),
+            candidates,
+        };
     }
 
     let best = candidates[0].score;
@@ -369,20 +439,6 @@ fn line_channel_scope(channel_id: &str, key: &str) -> SecretScope {
     }
 }
 
-fn parse_db_dt(raw: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
-}
-
-fn parse_opt_db_dt(raw: Option<String>) -> Option<DateTime<Utc>> {
-    raw.as_deref().and_then(|value| {
-        DateTime::parse_from_rfc3339(value)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc))
-    })
-}
-
 fn line_event_time(timestamp_ms: u64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(timestamp_ms as i64).unwrap_or_else(Utc::now)
 }
@@ -439,6 +495,28 @@ fn action_status_from_decision(decision: &str) -> EngineResult<PendingChannelAct
         other => Err(EngineError::InvalidState(format!(
             "channel action decision must be approve or reject, got {other}"
         ))),
+    }
+}
+
+fn postback_choice_allowed(kind: &str, choice: LinePostbackChoice) -> bool {
+    match kind {
+        CONFIRM_PROJECT_START_ACTION => matches!(
+            choice,
+            LinePostbackChoice::Approve
+                | LinePostbackChoice::Reject
+                | LinePostbackChoice::SwitchProject
+        ),
+        PICK_PROJECT_ACTION => matches!(
+            choice,
+            LinePostbackChoice::Pick
+                | LinePostbackChoice::Reject
+                | LinePostbackChoice::LoadMoreHistory
+        ),
+        "attention_approval" => matches!(
+            choice,
+            LinePostbackChoice::Approve | LinePostbackChoice::Reject
+        ),
+        _ => false,
     }
 }
 
@@ -557,12 +635,18 @@ impl OrchestratorEngine {
         }
     }
 
-    async fn store_line_secret(
+    async fn store_line_secret_replacement(
         &self,
         channel_id: &str,
-        key: &str,
+        key: &'static str,
         plaintext: &str,
-    ) -> EngineResult<()> {
+    ) -> EngineResult<LineSecretRotation> {
+        let prior = self.cached_line_secret_ids(channel_id);
+        let old_id = match key {
+            LINE_SECRET_CHANNEL_SECRET => prior.channel_secret_id,
+            LINE_SECRET_ACCESS_TOKEN => prior.access_token_id,
+            _ => None,
+        };
         let scope = line_channel_scope(channel_id, key);
         let secret_ref = self
             .vault()
@@ -573,16 +657,39 @@ impl OrchestratorEngine {
                 false,
             )
             .map_err(EngineError::Vault)?;
-        let old_id = self.cached_line_secret_ids(channel_id);
         self.update_line_secret_id(channel_id, key, Some(secret_ref.id.clone()));
-        let replaced = match key {
-            LINE_SECRET_CHANNEL_SECRET => old_id.channel_secret_id,
-            LINE_SECRET_ACCESS_TOKEN => old_id.access_token_id,
-            _ => None,
-        };
-        if let Some(old) = replaced.filter(|old| old != &secret_ref.id) {
-            let _ = self.vault().drop_secret(&old);
+        Ok(LineSecretRotation {
+            key,
+            new_id: secret_ref.id,
+            old_id,
+        })
+    }
+
+    fn rollback_line_secret_rotation(&self, channel_id: &str, rotation: &LineSecretRotation) {
+        let _ = self.vault().drop_secret(&rotation.new_id);
+        self.update_line_secret_id(channel_id, rotation.key, rotation.old_id.clone());
+    }
+
+    fn commit_line_secret_rotation(&self, rotation: &LineSecretRotation) {
+        if let Some(old) = rotation
+            .old_id
+            .as_deref()
+            .filter(|old| *old != rotation.new_id)
+        {
+            let _ = self.vault().drop_secret(old);
         }
+    }
+
+    async fn store_line_secret(
+        &self,
+        channel_id: &str,
+        key: &'static str,
+        plaintext: &str,
+    ) -> EngineResult<()> {
+        let rotation = self
+            .store_line_secret_replacement(channel_id, key, plaintext)
+            .await?;
+        self.commit_line_secret_rotation(&rotation);
         Ok(())
     }
 
@@ -708,20 +815,46 @@ impl OrchestratorEngine {
         }
         req.channel_secret = None;
         req.channel_access_token = None;
-        if let Some(secret) = channel_secret.as_ref() {
-            self.store_line_secret(
-                channel_id,
-                LINE_SECRET_CHANNEL_SECRET,
-                secret.expose_secret(),
-            )
-            .await?;
+
+        // Rotation is crash-safe ordering: mint replacement vault handles first, commit SQLite
+        // metadata next, and only then retire superseded vault entries. If the SQLite write or
+        // any later mint fails, every replacement handle created here is rolled back and the old
+        // handle remains authoritative.
+        let mut rotations = Vec::new();
+        for (key, secret) in [
+            (LINE_SECRET_CHANNEL_SECRET, channel_secret.as_ref()),
+            (LINE_SECRET_ACCESS_TOKEN, access_token.as_ref()),
+        ] {
+            if let Some(secret) = secret {
+                match self
+                    .store_line_secret_replacement(channel_id, key, secret.expose_secret())
+                    .await
+                {
+                    Ok(rotation) => rotations.push(rotation),
+                    Err(err) => {
+                        for rotation in rotations.iter().rev() {
+                            self.rollback_line_secret_rotation(channel_id, rotation);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
         }
-        if let Some(token) = access_token.as_ref() {
-            self.store_line_secret(channel_id, LINE_SECRET_ACCESS_TOKEN, token.expose_secret())
-                .await?;
+
+        match self.db().update_line_channel(channel_id, req).await {
+            Ok(channel) => {
+                for rotation in &rotations {
+                    self.commit_line_secret_rotation(rotation);
+                }
+                Ok(self.line_channel_view(channel).await)
+            }
+            Err(err) => {
+                for rotation in rotations.iter().rev() {
+                    self.rollback_line_secret_rotation(channel_id, rotation);
+                }
+                Err(EngineError::Db(err))
+            }
         }
-        let channel = self.db().update_line_channel(channel_id, req).await?;
-        Ok(self.line_channel_view(channel).await)
     }
 
     pub async fn delete_line_channel(&self, channel_id: &str) -> EngineResult<bool> {
@@ -745,12 +878,61 @@ impl OrchestratorEngine {
     // ------------------------- External groups and redacted history -------------------------
 
     pub async fn list_external_chat_groups(&self) -> EngineResult<Vec<ExternalChatGroupRecord>> {
-        let rows = sqlx::query(
-            "SELECT * FROM external_chat_groups ORDER BY last_message_at DESC NULLS LAST, updated_at DESC",
-        )
-        .fetch_all(self.db().pool())
-        .await?;
-        rows.into_iter().map(row_to_external_group).collect()
+        Ok(self.db().list_external_chat_groups().await?)
+    }
+
+    async fn external_chat_group_view(
+        &self,
+        group: ExternalChatGroupRecord,
+    ) -> EngineResult<ExternalChatGroupView> {
+        let allowed_agent_ids = self.db().list_external_group_agent_ids(&group.id).await?;
+        let message_count = self
+            .db()
+            .count_external_messages_for_group(&group.id)
+            .await?;
+        Ok(ExternalChatGroupView::from_record(
+            group,
+            allowed_agent_ids,
+            message_count,
+        ))
+    }
+
+    pub async fn list_external_chat_groups_with_details(
+        &self,
+    ) -> EngineResult<Vec<ExternalChatGroupView>> {
+        let groups = self.db().list_external_chat_groups().await?;
+        let mut out = Vec::with_capacity(groups.len());
+        for group in groups {
+            out.push(self.external_chat_group_view(group).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_external_chat_group_with_details(
+        &self,
+        group_id: &str,
+    ) -> EngineResult<ExternalChatGroupView> {
+        let group = self.db().get_external_chat_group(group_id).await?;
+        self.external_chat_group_view(group).await
+    }
+
+    pub async fn list_groups_bound_to_project(
+        &self,
+        project_id: &str,
+    ) -> EngineResult<Vec<ExternalChatGroupView>> {
+        let groups = self
+            .db()
+            .list_external_chat_groups_for_project(project_id)
+            .await?;
+        let mut out = Vec::with_capacity(groups.len());
+        for group in groups {
+            out.push(self.external_chat_group_view(group).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn list_threads_for_project(&self, project_id: &str) -> EngineResult<Vec<Thread>> {
+        Ok(self.db().list_threads_for_project(project_id).await?)
     }
 
     pub async fn update_external_chat_group(
@@ -758,26 +940,19 @@ impl OrchestratorEngine {
         group_id: &str,
         req: UpdateExternalChatGroupRequest,
     ) -> EngineResult<ExternalChatGroupRecord> {
-        let current = self.db().get_external_chat_group(group_id).await?;
-        let title = req.title.or(current.title);
-        let default_project_id = req.default_project_id.or(current.default_project_id);
-        if let Some(project_id) = default_project_id.as_deref() {
-            self.db().get_project(project_id).await?;
-        }
-        let multi_project = req.multi_project.unwrap_or(current.multi_project);
-        let retention_days = req.retention_days.unwrap_or(current.retention_days);
-        sqlx::query(
-            "UPDATE external_chat_groups SET title = ?, default_project_id = ?, multi_project = ?, retention_days = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(title)
-        .bind(default_project_id)
-        .bind(if multi_project { 1i64 } else { 0i64 })
-        .bind(retention_days as i64)
-        .bind(Utc::now().to_rfc3339())
-        .bind(group_id)
-        .execute(self.db().pool())
-        .await?;
-        Ok(self.db().get_external_chat_group(group_id).await?)
+        Ok(self
+            .db()
+            .update_external_chat_group(
+                group_id,
+                UpdateExternalChatGroupInput {
+                    title: req.title,
+                    default_project_id: req.default_project_id,
+                    multi_project: req.multi_project,
+                    retention_days: req.retention_days,
+                    allowed_agent_ids: req.allowed_agent_ids,
+                },
+            )
+            .await?)
     }
 
     pub fn redact_external_messages(
@@ -980,28 +1155,36 @@ impl OrchestratorEngine {
         channel_id: &str,
         raw_body: &[u8],
         signature: &str,
-    ) -> EngineResult<LineWebhookIngestSummary> {
-        let channel = self
-            .db()
-            .get_line_channel(channel_id)
-            .await
-            .map_err(|_| EngineError::PermissionDenied("unknown LINE channel".to_string()))?;
+    ) -> Result<LineWebhookIngestSummary, LineWebhookError> {
+        let channel = match self.db().get_line_channel(channel_id).await {
+            Ok(channel) => channel,
+            Err(DbError::NotFound(_)) => {
+                return Err(LineWebhookError::Unauthorized(
+                    "unknown LINE channel".to_string(),
+                ));
+            }
+            Err(err) => return Err(LineWebhookError::internal(err)),
+        };
         if !channel.enabled {
-            return Err(EngineError::PermissionDenied(
+            return Err(LineWebhookError::Unauthorized(
                 "LINE channel is disabled".to_string(),
             ));
         }
-        let Some(secret) = self.resolve_line_secret(channel_id, LINE_SECRET_CHANNEL_SECRET)? else {
-            return Err(EngineError::PermissionDenied(
-                "LINE channel signing secret is unavailable".to_string(),
-            ));
-        };
+        let secret = self
+            .resolve_line_secret(channel_id, LINE_SECRET_CHANNEL_SECRET)
+            .map_err(LineWebhookError::internal)?
+            .ok_or_else(|| {
+                LineWebhookError::Unauthorized(
+                    "LINE channel signing secret is unavailable".to_string(),
+                )
+            })?;
         if !verify_line_signature(&secret, raw_body, signature) {
-            return Err(EngineError::PermissionDenied(
+            return Err(LineWebhookError::Unauthorized(
                 "invalid LINE webhook signature".to_string(),
             ));
         }
-        let body: LineWebhookBody = serde_json::from_slice(raw_body)?;
+        let body: LineWebhookBody =
+            serde_json::from_slice(raw_body).map_err(LineWebhookError::internal)?;
         let mut summary = LineWebhookIngestSummary::default();
         for event in body.events {
             let event_key = if event.webhook_event_id.trim().is_empty() {
@@ -1013,56 +1196,74 @@ impl OrchestratorEngine {
             let first = self
                 .db()
                 .record_webhook_event_once(LINE_PLATFORM, &event_key, Some(channel_id))
-                .await?;
+                .await
+                .map_err(LineWebhookError::internal)?;
             if !first {
                 summary.duplicate_events += 1;
                 continue;
             }
             summary.accepted_events += 1;
-            match event.event_type {
-                LineWebhookEventType::Message => {
-                    let outcome = self.process_line_message_event(&channel, &event).await?;
-                    summary.stored_messages += usize::from(outcome.stored_message);
-                    summary.routed_messages += usize::from(outcome.routed);
-                    summary.actions_created += usize::from(outcome.action_created);
-                    summary.threads_started += usize::from(outcome.thread_started);
-                    if !outcome.routed && !outcome.action_created && !outcome.thread_started {
-                        summary.ignored_events += 1;
-                    }
-                }
-                LineWebhookEventType::Postback => {
-                    let resolved = self.process_line_postback_event(&channel, &event).await?;
-                    summary.postbacks_resolved += usize::from(resolved);
-                }
-                LineWebhookEventType::Join | LineWebhookEventType::Follow => {
-                    if let Some((external_id, chat_type)) = line_external_chat_id(&event) {
-                        if self.line_group_allowed(&channel, &external_id, chat_type) {
-                            let existed = self
-                                .db()
-                                .get_external_chat_group_by_external_id(LINE_PLATFORM, &external_id)
-                                .await?
-                                .is_some();
-                            let group = self
-                                .db()
-                                .upsert_external_chat_group(UpsertExternalChatGroupInput {
-                                    platform: LINE_PLATFORM.to_string(),
-                                    external_group_id: external_id,
-                                    chat_type: chat_type.to_string(),
-                                    title: None,
-                                    default_project_id: None,
-                                    multi_project: chat_type != "user",
-                                    retention_days: 90,
-                                })
-                                .await?;
-                            if !existed {
-                                self.grant_channel_agents_group_access(&channel, &group.id)
-                                    .await?;
-                            }
+            let processing_result = async {
+                match event.event_type {
+                    LineWebhookEventType::Message => {
+                        let outcome = self.process_line_message_event(&channel, &event).await?;
+                        summary.stored_messages += usize::from(outcome.stored_message);
+                        summary.routed_messages += usize::from(outcome.routed);
+                        summary.actions_created += usize::from(outcome.action_created);
+                        summary.threads_started += usize::from(outcome.thread_started);
+                        if !outcome.routed && !outcome.action_created && !outcome.thread_started {
+                            summary.ignored_events += 1;
                         }
                     }
-                    summary.ignored_events += 1;
+                    LineWebhookEventType::Postback => {
+                        let resolved = self.process_line_postback_event(&channel, &event).await?;
+                        summary.postbacks_resolved += usize::from(resolved);
+                    }
+                    LineWebhookEventType::Join | LineWebhookEventType::Follow => {
+                        if let Some((external_id, chat_type)) = line_external_chat_id(&event) {
+                            if self.line_group_allowed(&channel, &external_id, chat_type) {
+                                let existed = self
+                                    .db()
+                                    .get_external_chat_group_by_external_id(
+                                        LINE_PLATFORM,
+                                        &external_id,
+                                    )
+                                    .await?
+                                    .is_some();
+                                let group = self
+                                    .db()
+                                    .upsert_external_chat_group(UpsertExternalChatGroupInput {
+                                        platform: LINE_PLATFORM.to_string(),
+                                        external_group_id: external_id,
+                                        chat_type: chat_type.to_string(),
+                                        title: None,
+                                        default_project_id: None,
+                                        multi_project: chat_type != "user",
+                                        retention_days: 90,
+                                    })
+                                    .await?;
+                                if !existed {
+                                    self.grant_channel_agents_group_access(&channel, &group.id)
+                                        .await?;
+                                }
+                            }
+                        }
+                        summary.ignored_events += 1;
+                    }
+                    _ => summary.ignored_events += 1,
                 }
-                _ => summary.ignored_events += 1,
+                Ok::<(), EngineError>(())
+            }
+            .await;
+            if let Err(err) = processing_result {
+                if let Err(rollback_err) = self
+                    .db()
+                    .delete_webhook_event_record(LINE_PLATFORM, &event_key)
+                    .await
+                {
+                    tracing::warn!(error = %rollback_err, webhook_event_id = %event_key, "failed to reopen webhook event after processing error");
+                }
+                return Err(LineWebhookError::internal(err));
             }
         }
         Ok(summary)
@@ -1222,6 +1423,12 @@ impl OrchestratorEngine {
             // may update bookkeeping above, but it must never route a second agent turn/action.
             return Ok(outcome);
         }
+        let Some(sender_external_id) = sender_external_id else {
+            // A message may be archived without a user identity, but it must never create a
+            // requester-linked approval. Fabricating a sentinel identity would let a later
+            // identity-less postback satisfy RequesterOrAllowed authorization.
+            return Ok(outcome);
+        };
 
         let quoted_sender_agent_id =
             if let Some(quoted_external_id) = message.quoted_message_id.as_deref() {
@@ -1317,7 +1524,7 @@ impl OrchestratorEngine {
                         channel,
                         &group,
                         &agent,
-                        sender_external_id.as_deref().unwrap_or("unknown-line-user"),
+                        &sender_external_id,
                         CONFIRM_PROJECT_START_ACTION,
                         &cleaned_prompt,
                         vec![project_id.clone()],
@@ -1358,7 +1565,7 @@ impl OrchestratorEngine {
                     &agent,
                     &project_id,
                     &cleaned_prompt,
-                    sender_external_id.as_deref().unwrap_or("unknown-line-user"),
+                    &sender_external_id,
                     None,
                     message.quote_token.as_deref(),
                 )
@@ -1380,7 +1587,7 @@ impl OrchestratorEngine {
                             channel,
                             &group,
                             &agent,
-                            sender_external_id.as_deref().unwrap_or("unknown-line-user"),
+                            &sender_external_id,
                             PICK_PROJECT_ACTION,
                             &cleaned_prompt,
                             Vec::new(),
@@ -1408,7 +1615,7 @@ impl OrchestratorEngine {
                         channel,
                         &group,
                         &agent,
-                        sender_external_id.as_deref().unwrap_or("unknown-line-user"),
+                        &sender_external_id,
                         PICK_PROJECT_ACTION,
                         &cleaned_prompt,
                         candidate_ids,
@@ -1689,8 +1896,7 @@ impl OrchestratorEngine {
         let actor_external_id = event
             .source
             .as_ref()
-            .and_then(|source| source.user_id.clone())
-            .unwrap_or_else(|| "unknown-line-user".to_string());
+            .and_then(|source| source.user_id.clone());
         let Ok(postback_action) = LinePostbackAction::decode(&postback.data) else {
             let text = LineMessage::text("💧 ปุ่มนี้หมดอายุหรือข้อมูลไม่ถูกต้องแล้วค่ะ", None);
             self.send_line_messages(
@@ -1738,7 +1944,23 @@ impl OrchestratorEngine {
                 return Ok(false);
             }
         }
-        if !self.line_actor_may_resolve(channel, &action, &actor_external_id) {
+        if !postback_choice_allowed(&action.kind, postback_action.choice) {
+            let text = LineMessage::text(
+                "💧 ปุ่มนี้ไม่ตรงกับประเภทคำขอแล้วค่ะ กรุณาใช้การ์ดล่าสุดหรือจัดการใน OpenSUI",
+                None,
+            );
+            self.send_line_messages(
+                channel,
+                &external_chat_id,
+                event.reply_token.as_deref(),
+                &[text],
+                None,
+                action.group_id.as_deref(),
+            )
+            .await?;
+            return Ok(false);
+        }
+        if !self.line_actor_may_resolve(channel, &action, actor_external_id.as_deref()) {
             let text = LineMessage::text("🙏 ขออภัย ปุ่มอนุมัตินี้สำหรับเจ้าของหรือผู้ที่ได้รับอนุญาตเท่านั้นค่ะ", None);
             self.send_line_messages(
                 channel,
@@ -1751,6 +1973,9 @@ impl OrchestratorEngine {
             .await?;
             return Ok(false);
         }
+        let Some(actor_external_id) = actor_external_id else {
+            return Ok(false);
+        };
         let group = match action.group_id.as_deref() {
             Some(group_id) => self.db().get_external_chat_group(group_id).await.ok(),
             None => None,
@@ -1871,8 +2096,11 @@ impl OrchestratorEngine {
         &self,
         channel: &LineChannelRecord,
         action: &PendingChannelActionRecord,
-        actor_external_id: &str,
+        actor_external_id: Option<&str>,
     ) -> bool {
+        let Some(actor_external_id) = actor_external_id else {
+            return false;
+        };
         let owner_or_allowed = channel
             .owner_user_ids
             .iter()
@@ -1899,6 +2127,45 @@ impl OrchestratorEngine {
             "opensui-owner",
         )
         .await
+    }
+
+    /// Unified Needs You -> pending-channel-action resolution path. Both operator surfaces must
+    /// enter through this method (or through the action-id wrapper above) so exactly one winner
+    /// can consume the durable action and close its linked attention item.
+    pub async fn resolve_attention_item_unified(
+        self: &Arc<Self>,
+        attention_id: &str,
+        decision: &str,
+        selected_project_id: Option<&str>,
+        actor: &str,
+    ) -> EngineResult<ChannelActionResolutionOutcome> {
+        self.resolve_linked_channel_action_for_attention(
+            attention_id,
+            decision,
+            selected_project_id,
+            actor,
+        )
+        .await
+    }
+
+    pub async fn resolve_linked_channel_action_for_attention(
+        self: &Arc<Self>,
+        attention_id: &str,
+        decision: &str,
+        selected_project_id: Option<&str>,
+        actor: &str,
+    ) -> EngineResult<ChannelActionResolutionOutcome> {
+        let action = self
+            .db()
+            .get_pending_channel_action_by_attention_item(attention_id)
+            .await?
+            .ok_or_else(|| {
+                EngineError::InvalidState(format!(
+                    "attention item {attention_id} has no linked channel action"
+                ))
+            })?;
+        self.resolve_channel_action_internal(&action.id, decision, selected_project_id, actor)
+            .await
     }
 
     async fn resolve_channel_action_internal(
@@ -1956,7 +2223,14 @@ impl OrchestratorEngine {
                 ));
             };
             let agent = self.db().get_agent(agent_id).await?;
-            self.db().get_project(&project_id).await?;
+            let project = self.db().get_project(&project_id).await?;
+            if let Some(repo_path) = project.repo_path.as_deref() {
+                if repo_path.trim().is_empty() || !std::path::Path::new(repo_path).is_dir() {
+                    return Err(EngineError::InvalidState(
+                        "approved channel action project repository path is unavailable".into(),
+                    ));
+                }
+            }
             let channel = match existing.channel_id.as_deref() {
                 Some(channel_id) => Some(self.db().get_line_channel(channel_id).await?),
                 None => None,
@@ -1996,7 +2270,7 @@ impl OrchestratorEngine {
 
         let mut thread_id = None;
         if let Some((channel, group, agent, project_id)) = approval_plan {
-            let thread = if let (Some(channel), Some(group)) = (channel, group) {
+            let thread_result = if let (Some(channel), Some(group)) = (channel, group) {
                 self.start_project_bound_thread(
                     &channel,
                     &group,
@@ -2007,7 +2281,7 @@ impl OrchestratorEngine {
                     Some(&action.id),
                     action.quote_token.as_deref(),
                 )
-                .await?
+                .await
             } else {
                 self.start_standalone_project_thread(
                     &agent,
@@ -2016,13 +2290,32 @@ impl OrchestratorEngine {
                     &action.requester_external_id,
                     Some(&action.id),
                 )
-                .await?
+                .await
+            };
+            let thread = match thread_result {
+                Ok(thread) => thread,
+                Err(err) => {
+                    match self
+                        .db()
+                        .reopen_pending_channel_action_to_pending(&action.id)
+                        .await
+                    {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            tracing::error!(action_id = %action.id, "failed to reopen approved channel action: row was no longer APPROVED")
+                        }
+                        Err(rollback_err) => {
+                            tracing::error!(action_id = %action.id, error = %rollback_err, "failed to roll back approved channel action after thread creation failure")
+                        }
+                    }
+                    return Err(err);
+                }
             };
             thread_id = Some(thread.id);
         }
 
         if let Some(attention_id) = action.attention_item_id.as_deref() {
-            let _ = self
+            match self
                 .db()
                 .resolve_attention_item(
                     attention_id,
@@ -2035,7 +2328,13 @@ impl OrchestratorEngine {
                         "resolved_by": resolved_by,
                     }),
                 )
-                .await;
+                .await
+            {
+                Ok(_) => {}
+                Err(DbError::InvalidTimestamp(message)) if message.contains("already resolved") => {
+                }
+                Err(err) => return Err(EngineError::Db(err)),
+            }
         }
         self.notify_line_action_resolution(&action, thread_id.as_deref())
             .await;
@@ -2506,25 +2805,127 @@ struct LineMessageOutcome {
     thread_started: bool,
 }
 
-fn row_to_external_group(row: sqlx::sqlite::SqliteRow) -> EngineResult<ExternalChatGroupRecord> {
-    Ok(ExternalChatGroupRecord {
-        id: row.try_get("id")?,
-        platform: row.try_get("platform")?,
-        external_group_id: row.try_get("external_group_id")?,
-        chat_type: row.try_get("chat_type")?,
-        title: row.try_get("title")?,
-        default_project_id: row.try_get("default_project_id")?,
-        multi_project: row.try_get::<i64, _>("multi_project")? != 0,
-        retention_days: u32::try_from(row.try_get::<i64, _>("retention_days")?).unwrap_or(0),
-        last_message_at: parse_opt_db_dt(row.try_get("last_message_at")?),
-        created_at: parse_db_dt(&row.try_get::<String, _>("created_at")?),
-        updated_at: parse_db_dt(&row.try_get::<String, _>("updated_at")?),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use hmac::{Hmac, Mac};
+    use opensui_acp::{MockProviderAdapter, ProviderRegistry};
+    use opensui_db::Database;
+    use opensui_mcp::{ControlPlaneBackend, SessionClaims};
+    use opensui_vault::{RedactionRegistry, SecretBroker};
+    use sha2::Sha256;
+
+    use crate::orchestrator::EngineMcpBackend;
+
+    struct EngineFixture {
+        _tmp: tempfile::TempDir,
+        db: Database,
+        engine: Arc<OrchestratorEngine>,
+        repo_path: String,
+    }
+
+    async fn engine_fixture() -> EngineFixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let db = Database::connect_file(tmp.path().join("engine.db"))
+            .await
+            .unwrap();
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+        let redaction = RedactionRegistry::new();
+        let vault = SecretBroker::new(redaction.clone());
+        let engine = OrchestratorEngine::new_with_security(
+            db.clone(),
+            providers,
+            tmp.path().join("worktrees"),
+            redaction,
+            None,
+            None,
+            None,
+            Some(vault),
+            None,
+        );
+        EngineFixture {
+            _tmp: tmp,
+            db,
+            engine,
+            repo_path: repo.to_string_lossy().to_string(),
+        }
+    }
+
+    async fn create_agent(db: &Database, name: &str) -> Agent {
+        db.create_agent(CreateAgentRequest {
+            name: name.into(),
+            role_title: "Test Agent".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: format!("/tmp/{name}"),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_model: "mock-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: DelegationPolicy::default(),
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 16_000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn create_project(db: &Database, name: &str, repo_path: &str) -> ProjectRecord {
+        db.create_project(CreateProjectRequest {
+            slug: name.into(),
+            name: name.into(),
+            description: format!("{name} project"),
+            repo_path: Some(repo_path.into()),
+            default_branch: "main".into(),
+            aliases: vec![name.into()],
+            tags: vec![],
+            default_access_policy: AccessPolicy::AskFirst,
+            start_confirmation_mode: ProjectStartConfirmationMode::AlwaysConfirm,
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn create_line_channel(
+        engine: &OrchestratorEngine,
+        agent_id: Option<String>,
+        channel_secret: &str,
+    ) -> LineChannelView {
+        engine
+            .create_line_channel(CreateLineChannelRequest {
+                name: "LINE OA".into(),
+                routing_mode: LineRoutingMode::Dedicated,
+                agent_id,
+                bot_user_id: None,
+                bot_display_name: None,
+                mention_aliases: vec![],
+                owner_user_ids: vec![],
+                allowed_approver_user_ids: vec![],
+                allowed_group_ids: vec![],
+                approval_actor_policy: ApprovalActorPolicy::RequesterOrAllowed,
+                default_confirmation_mode: ProjectStartConfirmationMode::AlwaysConfirm,
+                enabled: true,
+                channel_secret: Some(RedactedSecret::new(channel_secret)),
+                channel_access_token: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    fn sign(secret: &str, body: &[u8]) -> String {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body);
+        BASE64.encode(mac.finalize().into_bytes())
+    }
 
     fn project(id: &str, slug: &str, tags: &[&str]) -> ProjectRecord {
         ProjectRecord {
@@ -2559,6 +2960,44 @@ mod tests {
         });
         assert_eq!(resolution.level, ProjectConfidenceLevel::High);
         assert_eq!(resolution.selected_project_id.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn explicit_project_wins_even_when_group_default_plus_tags_scores_higher() {
+        let mut explicit = project("p1", "billing", &[]);
+        explicit.tags = vec!["invoice".into()];
+        let mut default = project("p2", "ops", &["billing", "invoice"]);
+        default.description = "billing invoice payment webhook operations".into();
+        let projects = vec![explicit, default];
+        let resolution = resolve_project_confidence(ProjectConfidenceInput {
+            prompt: "please fix billing invoice operations in mobile context, but use billing",
+            recent_messages: &[],
+            projects: &projects,
+            default_project_id: Some("p2"),
+            multi_project: false,
+        });
+        assert_eq!(resolution.level, ProjectConfidenceLevel::High);
+        assert_eq!(resolution.selected_project_id.as_deref(), Some("p1"));
+        assert_eq!(resolution.candidates[0].project_id, "p1");
+    }
+
+    #[test]
+    fn two_explicit_projects_are_always_ambiguous() {
+        let projects = vec![
+            project("p1", "billing", &["invoice"]),
+            project("p2", "mobile", &["ios"]),
+        ];
+        let resolution = resolve_project_confidence(ProjectConfidenceInput {
+            prompt: "compare billing with mobile before fixing it",
+            recent_messages: &[],
+            projects: &projects,
+            default_project_id: Some("p1"),
+            multi_project: false,
+        });
+        assert_eq!(resolution.level, ProjectConfidenceLevel::Ambiguous);
+        assert_eq!(resolution.selected_project_id, None);
+        assert_eq!(resolution.candidates[0].project_id, "p1");
+        assert_eq!(resolution.candidates[1].project_id, "p2");
     }
 
     #[test]
@@ -2604,6 +3043,275 @@ mod tests {
             multi_project: false,
         });
         assert_eq!(resolution.candidates[0].project_id, "p1");
+    }
+
+    #[tokio::test]
+    async fn group_details_are_projected_and_acl_revocation_fails_history_closed() {
+        let fixture = engine_fixture().await;
+        let agent = create_agent(&fixture.db, "history-agent").await;
+        let group = fixture
+            .db
+            .upsert_external_chat_group(UpsertExternalChatGroupInput {
+                platform: "line".into(),
+                external_group_id: "Cdetail".into(),
+                chat_type: "group".into(),
+                title: Some("Detail".into()),
+                default_project_id: None,
+                multi_project: true,
+                retention_days: 90,
+            })
+            .await
+            .unwrap();
+        fixture
+            .db
+            .set_external_group_agent_access(&group.id, std::slice::from_ref(&agent.id))
+            .await
+            .unwrap();
+        assert!(fixture
+            .db
+            .insert_external_chat_message_dedup(NewExternalChatMessage {
+                group_id: group.id.clone(),
+                external_message_id: "m-detail".into(),
+                sender_external_id: Some("U1".into()),
+                sender_display_name: Some("User One".into()),
+                sender_agent_id: None,
+                message_type: "text".into(),
+                content_text: Some("history body".into()),
+                quoted_message_id: None,
+                quote_token: None,
+                mentions: vec![],
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap());
+        let detail = fixture
+            .engine
+            .get_external_chat_group_with_details(&group.id)
+            .await
+            .unwrap();
+        assert_eq!(detail.allowed_agent_ids, vec![agent.id.clone()]);
+        assert_eq!(detail.message_count, 1);
+
+        let mcp = EngineMcpBackend(fixture.engine.clone());
+        let claims = SessionClaims {
+            thread_id: "thread-test".into(),
+            agent_id: agent.id.clone(),
+            profile: RuntimeInstructionsProfile::Worker,
+            permission_ceiling: AccessPolicy::WorkspaceOnly,
+            interaction_mode: InteractionMode::Default,
+            pinned_tools: vec![],
+        };
+        mcp.channel_history_recent(&claims, &group.id, 10, None)
+            .await
+            .unwrap();
+        fixture
+            .engine
+            .update_external_chat_group(
+                &group.id,
+                UpdateExternalChatGroupRequest {
+                    allowed_agent_ids: Some(vec![]),
+                    ..UpdateExternalChatGroupRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(mcp
+            .channel_history_recent(&claims, &group.id, 10, None)
+            .await
+            .is_err());
+        assert!(mcp
+            .channel_history_search(&claims, &group.id, "history", None, 10)
+            .await
+            .is_err());
+        assert!(mcp
+            .channel_history_around(&claims, &group.id, "m-detail", 2, 2)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_thread_creation_reopens_approval_and_unified_attention_path_retries() {
+        let fixture = engine_fixture().await;
+        let agent = create_agent(&fixture.db, "approval-agent").await;
+        let project = create_project(&fixture.db, "approval-project", &fixture.repo_path).await;
+        fixture
+            .db
+            .set_project_agents(
+                &project.id,
+                &[ProjectAgentAssignmentInput {
+                    agent_id: agent.id.clone(),
+                    role_in_project: "lead".into(),
+                    is_primary: true,
+                }],
+            )
+            .await
+            .unwrap();
+        let attention = fixture
+            .db
+            .create_attention_item(
+                &agent.id,
+                None,
+                None,
+                AttentionKind::DiffApproval,
+                "Approve project start",
+                "summary",
+                &[],
+            )
+            .await
+            .unwrap();
+        let action = fixture
+            .db
+            .create_pending_channel_action(NewPendingChannelAction {
+                platform: "line".into(),
+                channel_id: None,
+                group_id: None,
+                external_chat_id: None,
+                agent_id: Some(agent.id.clone()),
+                requester_external_id: "Urequester".into(),
+                kind: CONFIRM_PROJECT_START_ACTION.into(),
+                task_prompt: "start work".into(),
+                candidate_project_ids: vec![project.id.clone()],
+                attention_item_id: Some(attention.id.clone()),
+                quote_token: None,
+                expires_at: Some(Utc::now() + Duration::minutes(10)),
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_thread_insert BEFORE INSERT ON threads BEGIN SELECT RAISE(ABORT,'fault injected'); END",
+        )
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+        assert!(fixture
+            .engine
+            .resolve_channel_action_operator(&action.id, "approve", None)
+            .await
+            .is_err());
+        let reopened = fixture
+            .db
+            .get_pending_channel_action(&action.id)
+            .await
+            .unwrap();
+        assert_eq!(reopened.status, PendingChannelActionStatus::Pending);
+        sqlx::query("DROP TRIGGER fail_thread_insert")
+            .execute(fixture.db.pool())
+            .await
+            .unwrap();
+        let outcome = fixture
+            .engine
+            .resolve_attention_item_unified(&attention.id, "approve", None, "operator")
+            .await
+            .unwrap();
+        assert!(outcome.thread_id.is_some());
+        let final_action = fixture
+            .db
+            .get_pending_channel_action(&action.id)
+            .await
+            .unwrap();
+        assert_eq!(final_action.status, PendingChannelActionStatus::Approved);
+        assert!(fixture
+            .db
+            .get_attention_item(&attention.id)
+            .await
+            .unwrap()
+            .resolved_at
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn transient_webhook_processing_failure_reopens_dedupe_claim_for_retry() {
+        let fixture = engine_fixture().await;
+        let channel = create_line_channel(&fixture.engine, None, "retry-secret").await;
+        let body = br#"{"destination":"Ubot","events":[{"type":"message","webhookEventId":"evt-transient","timestamp":1770000000000,"source":{"type":"user","userId":"U1"},"replyToken":"reply","message":{"id":"m1","type":"text","text":"hello"}}]}"#;
+        sqlx::query(
+            "CREATE TRIGGER fail_external_message_insert BEFORE INSERT ON external_chat_messages BEGIN SELECT RAISE(ABORT,'fault injected'); END",
+        )
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+        let first = fixture
+            .engine
+            .ingest_line_webhook(&channel.channel.id, body, &sign("retry-secret", body))
+            .await;
+        assert!(matches!(first, Err(LineWebhookError::Internal(_))));
+        sqlx::query("DROP TRIGGER fail_external_message_insert")
+            .execute(fixture.db.pool())
+            .await
+            .unwrap();
+        let retry = fixture
+            .engine
+            .ingest_line_webhook(&channel.channel.id, body, &sign("retry-secret", body))
+            .await
+            .unwrap();
+        assert_eq!(retry.accepted_events, 1);
+        assert_eq!(retry.stored_messages, 1);
+        let duplicate = fixture
+            .engine
+            .ingest_line_webhook(&channel.channel.id, body, &sign("retry-secret", body))
+            .await
+            .unwrap();
+        assert_eq!(duplicate.duplicate_events, 1);
+    }
+
+    #[test]
+    fn postback_choice_matrix_is_explicit_per_action_kind() {
+        assert!(postback_choice_allowed(
+            CONFIRM_PROJECT_START_ACTION,
+            LinePostbackChoice::Approve
+        ));
+        assert!(postback_choice_allowed(
+            CONFIRM_PROJECT_START_ACTION,
+            LinePostbackChoice::Reject
+        ));
+        assert!(postback_choice_allowed(
+            CONFIRM_PROJECT_START_ACTION,
+            LinePostbackChoice::SwitchProject
+        ));
+        assert!(!postback_choice_allowed(
+            CONFIRM_PROJECT_START_ACTION,
+            LinePostbackChoice::Pick
+        ));
+        assert!(postback_choice_allowed(
+            PICK_PROJECT_ACTION,
+            LinePostbackChoice::Pick
+        ));
+        assert!(postback_choice_allowed(
+            PICK_PROJECT_ACTION,
+            LinePostbackChoice::Reject
+        ));
+        assert!(postback_choice_allowed(
+            PICK_PROJECT_ACTION,
+            LinePostbackChoice::LoadMoreHistory
+        ));
+        assert!(!postback_choice_allowed(
+            PICK_PROJECT_ACTION,
+            LinePostbackChoice::Approve
+        ));
+        assert!(postback_choice_allowed(
+            "attention_approval",
+            LinePostbackChoice::Approve
+        ));
+        assert!(postback_choice_allowed(
+            "attention_approval",
+            LinePostbackChoice::Reject
+        ));
+        assert!(!postback_choice_allowed(
+            "attention_approval",
+            LinePostbackChoice::Pick
+        ));
+    }
+
+    #[test]
+    fn group_patch_request_distinguishes_absent_null_and_value_for_default_project() {
+        let absent: UpdateExternalChatGroupRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.default_project_id, None);
+        let clear: UpdateExternalChatGroupRequest =
+            serde_json::from_str(r#"{"default_project_id":null}"#).unwrap();
+        assert_eq!(clear.default_project_id, Some(None));
+        let set: UpdateExternalChatGroupRequest =
+            serde_json::from_str(r#"{"default_project_id":"proj-1"}"#).unwrap();
+        assert_eq!(set.default_project_id, Some(Some("proj-1".into())));
     }
 
     #[test]

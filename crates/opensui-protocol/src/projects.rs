@@ -1,7 +1,7 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ts_rs::TS;
 
 use crate::agent::AccessPolicy;
@@ -211,6 +211,26 @@ fn default_project_access_policy() -> AccessPolicy {
     AccessPolicy::AskFirst
 }
 
+/// Serde helper for nullable PATCH fields. Combined with `#[serde(default)]`, it preserves
+/// the three required states: absent => outer `None` (leave unchanged), JSON `null` =>
+/// `Some(None)` (write NULL), and a present value => `Some(Some(value))`.
+pub fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+mod double_option_string {
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        super::deserialize_double_option(deserializer)
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UpdateProjectRequest {
@@ -321,14 +341,23 @@ fn default_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, TS)]
 #[ts(export)]
 pub struct UpdateLineChannelRequest {
     pub name: Option<String>,
     pub routing_mode: Option<LineRoutingMode>,
-    pub agent_id: Option<String>,
-    pub bot_user_id: Option<String>,
-    pub bot_display_name: Option<String>,
+    #[serde(default, with = "double_option_string")]
+    #[ts(type = "string | null")]
+    #[ts(optional)]
+    pub agent_id: Option<Option<String>>,
+    #[serde(default, with = "double_option_string")]
+    #[ts(type = "string | null")]
+    #[ts(optional)]
+    pub bot_user_id: Option<Option<String>>,
+    #[serde(default, with = "double_option_string")]
+    #[ts(type = "string | null")]
+    #[ts(optional)]
+    pub bot_display_name: Option<Option<String>>,
     pub mention_aliases: Option<Vec<String>>,
     pub owner_user_ids: Option<Vec<String>>,
     pub allowed_approver_user_ids: Option<Vec<String>>,
@@ -346,6 +375,54 @@ pub struct UpdateLineChannelRequest {
     pub channel_access_token: Option<RedactedSecret>,
 }
 
+impl Serialize for UpdateLineChannelRequest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut len = 0usize;
+        len += usize::from(self.name.is_some());
+        len += usize::from(self.routing_mode.is_some());
+        len += usize::from(self.agent_id.is_some());
+        len += usize::from(self.bot_user_id.is_some());
+        len += usize::from(self.bot_display_name.is_some());
+        len += usize::from(self.mention_aliases.is_some());
+        len += usize::from(self.owner_user_ids.is_some());
+        len += usize::from(self.allowed_approver_user_ids.is_some());
+        len += usize::from(self.allowed_group_ids.is_some());
+        len += usize::from(self.approval_actor_policy.is_some());
+        len += usize::from(self.default_confirmation_mode.is_some());
+        len += usize::from(self.enabled.is_some());
+        len += usize::from(self.channel_secret.is_some());
+        len += usize::from(self.channel_access_token.is_some());
+        let mut out = serializer.serialize_struct("UpdateLineChannelRequest", len)?;
+        macro_rules! field {
+            ($name:literal, $value:expr) => {
+                if let Some(value) = $value {
+                    out.serialize_field($name, value)?;
+                }
+            };
+        }
+        field!("name", &self.name);
+        field!("routing_mode", &self.routing_mode);
+        field!("agent_id", &self.agent_id);
+        field!("bot_user_id", &self.bot_user_id);
+        field!("bot_display_name", &self.bot_display_name);
+        field!("mention_aliases", &self.mention_aliases);
+        field!("owner_user_ids", &self.owner_user_ids);
+        field!("allowed_approver_user_ids", &self.allowed_approver_user_ids);
+        field!("allowed_group_ids", &self.allowed_group_ids);
+        field!("approval_actor_policy", &self.approval_actor_policy);
+        field!("default_confirmation_mode", &self.default_confirmation_mode);
+        field!("enabled", &self.enabled);
+        field!("channel_secret", &self.channel_secret);
+        field!("channel_access_token", &self.channel_access_token);
+        out.end()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ExternalChatGroupRecord {
@@ -360,6 +437,50 @@ pub struct ExternalChatGroupRecord {
     pub last_message_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Operator-facing external group projection. The durable group row remains small, while
+/// this view joins the current agent ACL and canonical-history cardinality for management UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ExternalChatGroupView {
+    pub id: String,
+    pub platform: String,
+    pub external_group_id: String,
+    pub chat_type: String,
+    pub title: Option<String>,
+    pub default_project_id: Option<String>,
+    pub multi_project: bool,
+    pub retention_days: u32,
+    pub last_message_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub allowed_agent_ids: Vec<String>,
+    pub message_count: i64,
+}
+
+impl ExternalChatGroupView {
+    pub fn from_record(
+        record: ExternalChatGroupRecord,
+        allowed_agent_ids: Vec<String>,
+        message_count: i64,
+    ) -> Self {
+        Self {
+            id: record.id,
+            platform: record.platform,
+            external_group_id: record.external_group_id,
+            chat_type: record.chat_type,
+            title: record.title,
+            default_project_id: record.default_project_id,
+            multi_project: record.multi_project,
+            retention_days: record.retention_days,
+            last_message_at: record.last_message_at,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+            allowed_agent_ids,
+            message_count,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -462,5 +583,34 @@ mod tests {
                 .map(RedactedSecret::expose_secret),
             Some("raw-access-token")
         );
+    }
+
+    #[test]
+    fn nullable_line_channel_patch_fields_decode_absent_null_and_value_distinctly() {
+        let absent: UpdateLineChannelRequest = serde_json::from_str(r#"{"name":"LINE"}"#).unwrap();
+        assert_eq!(absent.agent_id, None);
+        assert_eq!(absent.bot_user_id, None);
+        assert_eq!(absent.bot_display_name, None);
+        let serialized_absent = serde_json::to_value(&absent).unwrap();
+        assert!(serialized_absent.get("agent_id").is_none());
+        assert!(serialized_absent.get("bot_user_id").is_none());
+        assert!(serialized_absent.get("bot_display_name").is_none());
+
+        let cleared: UpdateLineChannelRequest =
+            serde_json::from_str(r#"{"agent_id":null,"bot_user_id":null,"bot_display_name":null}"#)
+                .unwrap();
+        assert_eq!(cleared.agent_id, Some(None));
+        assert_eq!(cleared.bot_user_id, Some(None));
+        assert_eq!(cleared.bot_display_name, Some(None));
+        let serialized_cleared = serde_json::to_value(&cleared).unwrap();
+        assert!(serialized_cleared.get("agent_id").unwrap().is_null());
+
+        let set: UpdateLineChannelRequest = serde_json::from_str(
+            r#"{"agent_id":"agent-1","bot_user_id":"Ubot","bot_display_name":"Sui"}"#,
+        )
+        .unwrap();
+        assert_eq!(set.agent_id, Some(Some("agent-1".to_string())));
+        assert_eq!(set.bot_user_id, Some(Some("Ubot".to_string())));
+        assert_eq!(set.bot_display_name, Some(Some("Sui".to_string())));
     }
 }

@@ -226,6 +226,16 @@ impl Database {
         rows.into_iter().map(row_to_thread).collect()
     }
 
+    pub async fn list_threads_for_project(&self, project_id: &str) -> DbResult<Vec<Thread>> {
+        let rows = sqlx::query(
+            "SELECT * FROM threads WHERE project_id = ? ORDER BY updated_at DESC, created_at DESC",
+        )
+        .bind(project_id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_thread).collect()
+    }
+
     pub async fn update_thread_state(
         &self,
         thread_id: &str,
