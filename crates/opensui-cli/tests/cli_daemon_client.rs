@@ -120,6 +120,10 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
         ("PUT", "/api/applications/app_notes/agent-tools") => {
             json_response(StatusCode::OK, serde_json::from_slice(&bytes).unwrap())
         }
+        ("GET", "/api/applications/app_notes" | "/api/applications/redirect") => json_response(
+            StatusCode::OK,
+            json!({"application":{"updated_at":"2026-01-30T12:00:00Z"}}),
+        ),
         ("PATCH", "/api/applications/app_notes") => json_response(
             StatusCode::BAD_REQUEST,
             json!({"error":"rejected fixture-value-7218"}),
@@ -272,6 +276,14 @@ async fn apps_cli_uses_catalog_slug_and_keeps_write_only_responses_private() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains(expected_status));
         assert!(!stderr.contains("fixture-value-7218"));
+    }
+    for patch in server
+        .requests()
+        .iter()
+        .filter(|request| request.method == "PATCH")
+    {
+        let body: serde_json::Value = serde_json::from_str(&patch.body).unwrap();
+        assert_eq!(body["base_revision"], "2026-01-30T12:00:00Z");
     }
     assert!(server.requests().iter().all(|r| r.path != "/unexpected"));
 }

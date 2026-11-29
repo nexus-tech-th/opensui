@@ -144,7 +144,7 @@ pub(crate) fn pass_app_environment(
     credentials: &BTreeMap<String, String>,
 ) -> std::io::Result<Option<std::fs::File>> {
     use std::io::{Seek, Write};
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     if credentials.is_empty() {
         return Ok(None);
@@ -153,8 +153,18 @@ pub(crate) fn pass_app_environment(
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // memfd_create returned a new descriptor owned exclusively by this File.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // Tokio installs pipes at descriptors 0..=2 during spawn. Keep the credential
+    // descriptor outside that range even if the daemon started with a closed stream.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut file = if fd < 3 {
+        let safe_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if safe_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { std::fs::File::from_raw_fd(safe_fd) }
+    } else {
+        std::fs::File::from(owned)
+    };
     for (key, value) in credentials {
         if key.as_bytes().contains(&0) || value.as_bytes().contains(&0) {
             return Err(std::io::Error::new(
@@ -462,6 +472,38 @@ mod tests {
         let mut payload = Vec::new();
         file.read_to_end(&mut payload).unwrap();
         assert_eq!(payload, b"--setenv\0APP_TOKEN\0fixture-sandbox-access\0");
+    }
+
+    #[test]
+    fn credential_descriptor_survives_closed_standard_streams() {
+        use std::os::fd::AsRawFd;
+        const MARK: &str = "OPENSUI_TEST_CLOSED_STDIO";
+        if std::env::var_os(MARK).is_some() {
+            // This branch runs only in a separate test process.
+            unsafe {
+                libc::close(0);
+                libc::close(2);
+            }
+            let mut launcher = tokio::process::Command::new("/usr/bin/bwrap");
+            let file = pass_app_environment(
+                &mut launcher,
+                &BTreeMap::from([("APP_TOKEN".into(), "fixture".into())]),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(file.as_raw_fd() >= 3);
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp_stdio_sandbox::tests::credential_descriptor_survives_closed_standard_streams",
+                "--quiet",
+            ])
+            .env(MARK, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

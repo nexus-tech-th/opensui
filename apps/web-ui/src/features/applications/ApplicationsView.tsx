@@ -344,7 +344,7 @@ function ApplicationsPanel() {
       setBusyAction(null);
     }
   };
-  const toggleEnabled = (application: InstalledApplication) => run(`toggle:${application.id}`, `${application.name} ${application.enabled ? 'disabled' : 'enabled'}.`, () => applicationsData.updateApplication(application.id, { enabled: !application.enabled }));
+  const toggleEnabled = (application: InstalledApplication) => run(`toggle:${application.id}`, `${application.name} ${application.enabled ? 'disabled' : 'enabled'}.`, () => applicationsData.updateApplication(application.id, { base_revision: application.updated_at, enabled: !application.enabled }));
   const remove = (application: InstalledApplication) => run(`remove:${application.id}`, `${application.name} removed.`, () => applicationsData.deleteApplication(application.id));
   const copyPrompt = async (prompt: string) => {
     try {
@@ -451,6 +451,7 @@ function ApplicationsPanel() {
           catalog={catalog}
           agents={state.agents}
           onClose={() => setEditor(null)}
+          reload={applicationsData.reload}
           createApplication={applicationsData.createApplication}
           updateApplication={applicationsData.updateApplication}
           probeApplication={applicationsData.probeApplication}

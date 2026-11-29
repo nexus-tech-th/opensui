@@ -1,4 +1,4 @@
-import { applicationNetworkAfterPatch, applicationWiringChanged } from '../../lib/wire';
+import { applicationNetworkAfterPatch, applicationWiringChanged, nextDemoApplicationRevision } from '../../lib/wire';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../lib/api';
 import { isExplicitlyLocked } from '../../lib/runtime-config';
@@ -50,11 +50,9 @@ function upsertApplication(items: InstalledApplication[], application: Installed
     : [application, ...items];
 }
 
-function withoutSecretFields(body: UpdateApplicationRequest): Omit<UpdateApplicationRequest, 'credentials' | 'clear_credentials'> {
-  const clean = { ...body };
-  delete clean.credentials;
-  delete clean.clear_credentials;
-  return clean;
+function applicationMetadata(body: UpdateApplicationRequest) {
+  const { credentials: _credentials, clear_credentials: _clear, base_revision: _revision, ...metadata } = body;
+  return metadata;
 }
 
 function sortedExactTools(tools: string[]): string[] {
@@ -192,6 +190,7 @@ export function useApplicationsData(): ApplicationsData {
     if (state.connectionMode !== 'demo') throw unavailableInMode();
     const existing = applications.find((item) => item.id === appId);
     if (!existing) throw new Error('This application is no longer installed.');
+    if (existing.updated_at !== body.base_revision) throw new ApiError('This application has changed.', 409);
     invalidatePendingListResponses();
     const rotated = Object.values(body.credentials ?? {}).some(Boolean);
     if (body.clear_credentials && rotated) throw new Error('Choose either clearing or replacing the stored keys.');
@@ -199,12 +198,12 @@ export function useApplicationsData(): ApplicationsData {
     const resetTools = wiringChanged || rotated || body.clear_credentials;
     const updated: InstalledApplication = {
       ...existing,
-      ...withoutSecretFields(body),
+      ...applicationMetadata(body),
       allow_stdio_network: applicationNetworkAfterPatch(existing, body),
       credential_keys: [...new Set([...existing.credential_keys, ...Object.keys(body.credentials ?? {}), ...Object.keys(body.header_prefixes ?? {})])],
       has_credentials: !body.clear_credentials && (rotated || (!wiringChanged && existing.has_credentials)),
       ...(resetTools ? { discovered_tools: [], last_probed_at: null, last_error: null } : {}),
-      updated_at: isoNow(),
+      updated_at: nextDemoApplicationRevision(existing.updated_at),
     };
     updated.status = deriveStatus(updated);
     if (resetTools) delete demoAgentToolsRef.current[appId];
@@ -244,7 +243,7 @@ export function useApplicationsData(): ApplicationsData {
       status: 'connected',
       last_probed_at: isoNow(),
       last_error: null,
-      updated_at: isoNow(),
+      updated_at: nextDemoApplicationRevision(existing.updated_at),
     };
     setApplications((current) => current.map((item) => (item.id === appId ? application : item)));
     return { application, tools, summary: `${application.name} connected — ${tools.length} tools discovered.` };

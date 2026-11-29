@@ -87,6 +87,8 @@ impl fmt::Debug for CreateApplicationInput {
 #[serde(deny_unknown_fields)]
 pub struct UpdateApplicationInput {
     #[serde(default)]
+    pub base_revision: Option<chrono::DateTime<Utc>>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub tagline: Option<String>,
@@ -586,6 +588,14 @@ impl OrchestratorEngine {
         }
         let _write_guard = self.application_write_lock.lock().await;
         let current = self.db().get_application(application_id).await?;
+        if input
+            .base_revision
+            .is_some_and(|base| base != current.updated_at)
+        {
+            return Err(EngineError::Conflict(
+                "The application was changed. Reload its settings before saving.".into(),
+            ));
+        }
         let mut app = current.clone();
         if let Some(name) = input.name {
             app.name = name;
@@ -688,7 +698,8 @@ impl OrchestratorEngine {
                 }));
         let invalidate_probe = wiring_changed || clear || !rotated.is_empty();
         app.has_credentials = !bindings.is_empty();
-        app.updated_at = Utc::now();
+        app.updated_at =
+            opensui_db::applications::next_application_revision(current.updated_at, Utc::now())?;
         finish_status(&mut app, complete, invalidate_probe);
 
         let persisted = match self

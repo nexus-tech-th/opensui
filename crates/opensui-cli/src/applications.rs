@@ -151,9 +151,15 @@ pub async fn run(client: &DaemonClient, action: ApplicationAction) -> Result<()>
         }
         ApplicationAction::Update { application_id } => {
             let path = application_path(&application_id)?;
-            let response = client
-                .write_private(Method::PATCH, &path, &read_object()?)
-                .await?;
+            let mut patch = read_object()?;
+            if patch.get("base_revision").is_none() {
+                let current = client.get(&path).await?;
+                patch["base_revision"] = json!(current
+                    .pointer("/application/updated_at")
+                    .and_then(Value::as_str)
+                    .context("The daemon did not return the current application revision.")?);
+            }
+            let response = client.write_private(Method::PATCH, &path, &patch).await?;
             check_receipt(&response)?;
             println!("Application saved. Run `opensui apps list` to see its ID and status.");
             return Ok(());

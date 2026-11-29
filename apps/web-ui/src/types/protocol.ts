@@ -473,6 +473,7 @@ export interface CreateApplicationRequest {
 }
 
 export interface UpdateApplicationRequest {
+  base_revision: string;
   name?: string;
   tagline?: string;
   category?: string;

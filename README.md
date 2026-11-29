@@ -213,6 +213,8 @@ Local commands start with a private network namespace and a 64 MiB temporary hom
 
 If an install receipt is lost, repeat `apps install` or `apps add` with the same `--request-id <UUID>` to recover the installation. After uninstalling, use a new request ID to reinstall.
 
+The web editor and `apps update` check the application revision before saving. REST clients read `GET /api/applications/{id}` and send the returned `application.updated_at` as `base_revision` in the PATCH body. HTTP 409 means another edit or probe advanced the revision. Review the current settings before retrying.
+
 When developing from a checkout without installing the binary, prefix these as `cargo run -p opensui-cli -- ...`. If a command reports that an endpoint is missing, restart the daemon from the same commit as the CLI; the client intentionally fails closed instead of emulating control-plane writes offline.
 
 The only direct-SQLite inspection escape hatch is:

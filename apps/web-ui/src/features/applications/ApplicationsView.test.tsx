@@ -323,6 +323,44 @@ describe('Applications Hub', () => {
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')[0].body).toMatchObject({ auth_kind: 'oauth_link', clear_credentials: true });
   });
 
+  it('reloads a conflicting edit without restoring access removed on another device', async () => {
+    await renderApplications();
+    fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
+    const app = daemon.data.applications.find((item) => item.id === 'app_github')!;
+    const previous = app.updated_at;
+    Object.assign(app, { enabled: false, agent_access_mode: 'selected_agents', allowed_agent_ids: [], updated_at: '2070-01-01T12:00:00Z' });
+    fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Stale edit' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    expect(await dialog.findByText(/Another change was saved first/)).toBeTruthy();
+    expect(daemon.callsTo('PATCH', '/api/applications/app_github')[0].body).toMatchObject({ base_revision: previous });
+    expect(app.enabled).toBe(false);
+    expect(app.allowed_agent_ids).toEqual([]);
+    expect((dialog.getByRole('button', { name: 'Save Changes' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(dialog.getByRole('button', { name: 'Reload directory' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1);
+  });
+
+  it('shows the access rules returned with a newer probe receipt before saving again', async () => {
+    await renderApplications();
+    daemon.on('POST /api/applications/app_github/probe', () => {
+      const app = daemon.data.applications.find((item) => item.id === 'app_github')!;
+      Object.assign(app, { enabled: false, agent_access_mode: 'selected_agents', allowed_agent_ids: [], updated_at: '2070-01-01T12:00:00Z' });
+      return json({ application: app, tools: [], summary: 'The application changed during discovery.' });
+    });
+    fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
+    fireEvent.click(dialog.getByRole('button', { name: /Save & Test Connection/ }));
+    await dialog.findByText(/application changed during discovery/);
+    expect(dialog.getByRole('radio', { name: 'Selected droplets' }).getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(2));
+    expect(daemon.callsTo('PATCH', '/api/applications/app_github')[1].body).toMatchObject({
+      base_revision: '2070-01-01T12:00:00Z', enabled: false, agent_access_mode: 'selected_agents', allowed_agent_ids: [],
+    });
+  });
+
   it('preserves explicitly empty raw header markers on older HTTP records', async () => {
     const github = daemon.data.applications.find((application) => application.id === 'app_github');
     expect(github).toBeTruthy();

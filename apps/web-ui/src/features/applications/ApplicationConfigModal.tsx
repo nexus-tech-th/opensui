@@ -5,6 +5,7 @@ import { isExplicitlyLocked } from '../../lib/runtime-config';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
 import { applicationWiringChanged } from '../../lib/wire';
+import { ApiError } from '../../lib/api';
 import { useWorkspace } from '../../state/workspace';
 import type {
   Agent,
@@ -30,6 +31,7 @@ interface ApplicationConfigModalProps {
   catalog: ApplicationCatalogEntry[];
   agents: Agent[];
   onClose: () => void;
+  reload: () => Promise<boolean>;
   createApplication: (body: CreateApplicationRequest) => Promise<InstalledApplication>;
   updateApplication: (appId: string, body: UpdateApplicationRequest) => Promise<InstalledApplication>;
   probeApplication: (application: InstalledApplication) => Promise<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>;
@@ -100,6 +102,7 @@ export function ApplicationConfigModal({
   catalog,
   agents,
   onClose,
+  reload,
   createApplication,
   updateApplication,
   probeApplication,
@@ -123,7 +126,8 @@ export function ApplicationConfigModal({
   const [clearStoredKeys, setClearStoredKeys] = useState(false);
   const [customCredentialKey, setCustomCredentialKey] = useState(transport === 'http' ? 'Authorization' : 'API_KEY');
   const [customHeaderPrefix, setCustomHeaderPrefix] = useState('Bearer ');
-  const [busy, setBusy] = useState<'save' | 'test' | null>(null);
+  const [busy, setBusy] = useState<'save' | 'test' | 'reload' | null>(null);
+  const [conflict, setConflict] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [probeSummary, setProbeSummary] = useState<string | null>(null);
   const credentialRefs = useRef<Record<string, HTMLInputElement | null>>({});
@@ -211,8 +215,28 @@ export function ApplicationConfigModal({
     return credentials;
   };
 
+  // Keep the displayed settings and their revision together. A probe can return
+  // a newer operator edit if the application changed while discovery was running.
+  const showSavedSettings = (app: InstalledApplication) => {
+    setName(app.name);
+    setTagline(app.tagline);
+    setCategory(app.category);
+    setTransport(app.transport);
+    setUrl(app.url ?? '');
+    setCommand(app.command ?? '');
+    setArgsText(app.args.join('\n'));
+    setAllowStdioNetwork(app.allow_stdio_network ?? false);
+    setAuthKind(app.auth_kind);
+    setEnabled(app.enabled);
+    setAccessMode(app.agent_access_mode);
+    setSelectedAgentIds([...app.allowed_agent_ids]);
+    setClearStoredKeys(false);
+    setEditing(app);
+  };
+
   const save = async (event: FormEvent | null, probeAfter: boolean) => {
     event?.preventDefault();
+    if (conflict) return;
     const validationError = validate();
     if (validationError) {
       setError(validationError);
@@ -236,6 +260,7 @@ export function ApplicationConfigModal({
       if (editing) {
         const body: UpdateApplicationRequest = {
           ...shared,
+          base_revision: editing.updated_at,
           ...(clearStoredKeys ? { clear_credentials: true } : Object.keys(credentials).length ? { credentials } : {}),
         };
         saved = await updateApplication(editing.id, body);
@@ -251,12 +276,11 @@ export function ApplicationConfigModal({
       if (!editorIsCurrent()) return;
       let tested = false;
       if (probeAfter) {
-        setEditing(saved);
-        setClearStoredKeys(false);
+        showSavedSettings(saved);
         try {
           const probe = await probeApplication(saved);
           if (!editorIsCurrent()) return;
-          setEditing(probe.application);
+          showSavedSettings(probe.application);
           tested = true;
           setProbeSummary(`${probe.summary} Discovered tools: ${probe.tools.map((tool) => tool.name).join(', ')}`);
         } catch (probeError) {
@@ -267,7 +291,13 @@ export function ApplicationConfigModal({
       notify(`${saved.name} saved${tested ? ' and tested' : ''}.`, 'success');
       if (!probeAfter) onClose();
     } catch (saveError) {
-      if (editorIsCurrent()) setError(applicationError(saveError, 'The application could not be saved.'));
+      if (!editorIsCurrent()) return;
+      if (editing && saveError instanceof ApiError && (saveError.status === 409 || saveError.status === 428)) {
+        setConflict(true);
+        setError('Another change was saved first. Reload the directory, then reopen this application to review its current settings.');
+      } else {
+        setError(applicationError(saveError, 'The application could not be saved.'));
+      }
     } finally {
       setBusy(null);
     }
@@ -448,10 +478,18 @@ export function ApplicationConfigModal({
           {probeSummary && <div role="status" className="rounded-xl bg-accent-soft px-3 py-2 text-[13px] text-accent">{probeSummary}</div>}
           <footer className="sticky bottom-0 -mx-4 mt-1 flex flex-wrap justify-end gap-2 border-t border-line bg-surface px-4 py-3">
             <button type="button" onClick={onClose} className="ghost-button min-h-11 px-3">Cancel</button>
-            <button type="button" disabled={busy !== null} onClick={() => void save(null, true)} className="outline-button min-h-11 px-3">
+            {conflict && <button type="button" disabled={busy !== null} className="cute-button min-h-11 px-4" onClick={async () => {
+              setBusy('reload');
+              const refreshed = await reload();
+              if (!editorIsCurrent()) return;
+              setBusy(null);
+              if (refreshed) onClose();
+              else setError('The directory could not be refreshed. Retry when the daemon is available.');
+            }}>Reload directory</button>}
+            <button type="button" disabled={busy !== null || conflict} onClick={() => void save(null, true)} className="outline-button min-h-11 px-3">
               {busy === 'test' ? <Loader2 className="size-3.5 animate-spin" /> : <FlaskConical className="size-3.5" />} Save &amp; Test Connection
             </button>
-            <button type="submit" disabled={busy !== null} className={cx('cute-button min-h-11 px-4', busy === 'save' && 'opacity-80')}>
+            <button type="submit" disabled={busy !== null || conflict} className={cx('cute-button min-h-11 px-4', busy === 'save' && 'opacity-80')}>
               {busy === 'save' ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />} {editing ? 'Save Changes' : installEntry ? 'Install App' : 'Add App'}
             </button>
           </footer>

@@ -499,7 +499,7 @@ describe('applications API wire contract and secret suppression', () => {
       agent_access_mode: 'selected_agents' as const,
       allowed_agent_ids: ['agent 1'],
     };
-    const updateBody = { enabled: false, credentials: { BRAVE_API_KEY: 'rotated-brave-secret' } };
+    const updateBody = { base_revision: '2026-01-30T12:00:00Z', enabled: false, credentials: { BRAVE_API_KEY: 'rotated-brave-secret' } };
     const callBody = { tool_name: 'brave_search', arguments: { query: 'mcp auth' } };
     const cases: Array<{ invoke: () => Promise<unknown>; method: string; path: string; body?: unknown }> = [
       { invoke: () => api.listApplications(), method: 'GET', path: '/api/applications' },
@@ -529,7 +529,7 @@ describe('applications API wire contract and secret suppression', () => {
     expect(JSON.parse(String(lastCall()[1].body)).credentials).toEqual({ BRAVE_API_KEY: 'brave-create-secret' });
 
     fetchMock.mockResolvedValue(new Response('daemon echoed brave-update-secret verbatim', { status: 400 }));
-    await expect(api.updateApplication('app_1', { credentials: { BRAVE_API_KEY: 'brave-update-secret' } }))
+    await expect(api.updateApplication('app_1', { base_revision: '2026-01-30T12:00:00Z', credentials: { BRAVE_API_KEY: 'brave-update-secret' } }))
       .rejects.toMatchObject({ status: 400, message: 'Request failed (HTTP 400)' });
     expect(JSON.parse(String(lastCall()[1].body)).credentials).toEqual({ BRAVE_API_KEY: 'brave-update-secret' });
   });

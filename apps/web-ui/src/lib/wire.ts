@@ -18,18 +18,24 @@ import {
   type ThreadMessage,
 } from '../types/protocol';
 
-function applicationProcessChanged(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
+type ApplicationChanges = Omit<UpdateApplicationRequest, 'base_revision'>;
+
+export function nextDemoApplicationRevision(previous: string): string {
+  return new Date(Math.max(Date.now(), Date.parse(previous) + 1)).toISOString();
+}
+
+function applicationProcessChanged(app: InstalledApplication, patch: ApplicationChanges): boolean {
   const { args } = patch;
   return (patch.transport !== undefined && patch.transport !== app.transport)
     || (patch.command !== undefined && patch.command !== app.command)
     || (args !== undefined && (args.length !== app.args.length || args.some((arg, i) => arg !== app.args[i])));
 }
 
-export function applicationNetworkAfterPatch(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
+export function applicationNetworkAfterPatch(app: InstalledApplication, patch: ApplicationChanges): boolean {
   return patch.allow_stdio_network ?? (Boolean(app.allow_stdio_network) && !applicationProcessChanged(app, patch));
 }
 
-export function applicationWiringChanged(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
+export function applicationWiringChanged(app: InstalledApplication, patch: ApplicationChanges): boolean {
   const prefixes = patch.header_prefixes;
   return applicationProcessChanged(app, patch)
     || (patch.allow_stdio_network !== undefined && patch.allow_stdio_network !== Boolean(app.allow_stdio_network))

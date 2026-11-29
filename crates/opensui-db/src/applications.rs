@@ -13,6 +13,20 @@ use crate::error::{DbError, DbResult};
 use crate::pool::Database;
 use crate::repos::{parse_dt, parse_opt_dt};
 
+/// `updated_at` doubles as the opaque edit revision. Even a backwards clock
+/// must give a new revision to each committed change to an application.
+pub fn next_application_revision(
+    previous: DateTime<Utc>,
+    observed: DateTime<Utc>,
+) -> DbResult<DateTime<Utc>> {
+    if observed > previous {
+        return Ok(observed);
+    }
+    previous
+        .checked_add_signed(chrono::Duration::nanoseconds(1))
+        .ok_or_else(|| DbError::InvalidInput("application revision is out of range".into()))
+}
+
 impl Database {
     /// Create one non-secret installed application row in an immediate write transaction.
     pub async fn create_application(
@@ -157,6 +171,7 @@ impl Database {
         let tools_json = serde_json::to_string(&discovered_tools)?;
         let probed = probed_at.to_rfc3339();
         let expected = expected_updated_at.to_rfc3339();
+        let revision = next_application_revision(expected_updated_at, probed_at)?.to_rfc3339();
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             r#"
@@ -169,7 +184,7 @@ impl Database {
         .bind(&tools_json)
         .bind(&probed)
         .bind(last_error)
-        .bind(&probed)
+        .bind(&revision)
         .bind(application_id)
         .bind(&expected)
         .execute(&mut *tx)
@@ -721,6 +736,14 @@ mod tests {
             .execute(&mut conn)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn edit_revision_advances_when_the_clock_repeats_or_moves_back() {
+        let previous = Utc::now();
+        let same = next_application_revision(previous, previous).unwrap();
+        let earlier = next_application_revision(same, previous).unwrap();
+        assert!(previous < same && same < earlier);
     }
 
     #[tokio::test]

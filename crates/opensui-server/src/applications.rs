@@ -1,7 +1,7 @@
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use opensui_engine::applications::{CreateApplicationInput, UpdateApplicationInput};
 use serde::Deserialize;
@@ -12,7 +12,10 @@ use crate::{api_err, ApiResult, AppState};
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/applications", get(list).post(install))
-        .route("/api/applications/{id}", patch(update).delete(uninstall))
+        .route(
+            "/api/applications/{id}",
+            get(show).patch(update).delete(uninstall),
+        )
         .route(
             "/api/applications/{id}/agent-tools",
             get(agent_tools).put(set_agent_tools),
@@ -55,14 +58,31 @@ async fn install(
     ))
 }
 
+async fn show(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let application = state
+        .engine
+        .db()
+        .get_application(&id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({"application": application})))
+}
+
 async fn update(
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Result<Json<UpdateApplicationInput>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
+    let body = input(body)?;
+    if body.base_revision.is_none() {
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            "Send the application's current updated_at as base_revision.".into(),
+        ));
+    }
     let application = state
         .engine
-        .update_application(&id, input(body)?)
+        .update_application(&id, body)
         .await
         .map_err(|e| api_err(&state, e))?;
     Ok(Json(json!({"application": application})))

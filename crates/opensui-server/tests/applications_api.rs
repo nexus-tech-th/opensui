@@ -107,7 +107,15 @@ async fn request(
     (status, value)
 }
 
-async fn operator(router: &Router, method: Method, path: &str, body: Value) -> Value {
+async fn operator(router: &Router, method: Method, path: &str, mut body: Value) -> Value {
+    if method == Method::PATCH
+        && path.starts_with("/api/applications/")
+        && body.get("base_revision").is_none()
+    {
+        let (status, current) = request(router, OPERATOR, Method::GET, path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        body["base_revision"] = current["application"]["updated_at"].clone();
+    }
     let (status, value) = request(router, OPERATOR, method, path, body).await;
     assert!(status.is_success(), "{path} returned {status}: {value}");
     value
@@ -152,6 +160,42 @@ fn vault_entry_count(root: &Path) -> usize {
     let bytes = std::fs::read(root.join("vault-secrets.json")).unwrap();
     let vault: Value = serde_json::from_slice(&bytes).unwrap();
     vault.as_object().unwrap().len()
+}
+
+#[tokio::test]
+async fn stale_edit_cannot_reenable_an_app_or_restore_droplet_access() {
+    let root = tempfile::tempdir().unwrap();
+    let router = build_router(engine(root.path()).await);
+    let first = operator(&router, Method::POST, API, json!({"slug":"github"})).await;
+    let before = &first["application"];
+    let path = format!("{API}/{}", before["id"].as_str().unwrap());
+    let revoked = operator(
+        &router,
+        Method::PATCH,
+        &path,
+        json!({
+            "enabled":false, "agent_access_mode":"selected_agents", "allowed_agent_ids":[]
+        }),
+    )
+    .await;
+    assert_ne!(before["updated_at"], revoked["application"]["updated_at"]);
+    let (missing, _) = request(
+        &router,
+        OPERATOR,
+        Method::PATCH,
+        &path,
+        json!({"enabled":true}),
+    )
+    .await;
+    assert_eq!(missing, StatusCode::PRECONDITION_REQUIRED);
+    let (stale, _) = request(&router, OPERATOR, Method::PATCH, &path, json!({
+        "name":"Old editor", "enabled":true, "agent_access_mode":"all_agents",
+        "allowed_agent_ids":[], "base_revision":before["updated_at"], "credentials":{"Authorization":APP_KEY}
+    })).await;
+    assert_eq!(stale, StatusCode::CONFLICT);
+    let current = operator(&router, Method::GET, &path, Value::Null).await;
+    assert_eq!(current, revoked);
+    assert_eq!(current["application"]["has_credentials"], false);
 }
 
 #[tokio::test]

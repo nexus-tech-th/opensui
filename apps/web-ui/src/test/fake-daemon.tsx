@@ -2,7 +2,7 @@
  * An in-memory stand-in for `opensui serve` that follows the Wave 3 wire contract, records every
  * request, and lets a test fail or replace any single route.
  */
-import { applicationNetworkAfterPatch, applicationWiringChanged } from '../lib/wire';
+import { applicationNetworkAfterPatch, applicationWiringChanged, nextDemoApplicationRevision } from '../lib/wire';
 import { render, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
@@ -508,6 +508,7 @@ export function createFakeDaemon() {
       const applicationId = decodeURIComponent(encodedApplicationId);
       const application = data.applications.find((item) => item.id === applicationId);
       if (!application) return json({ error: 'not_found' }, 404);
+      if (!action && call.method === 'GET') return json({ application });
       if (action === 'agent-tools') {
         if (call.method === 'GET') {
           return json({ tools: [...new Set(data.applicationToolGrants[applicationId] ?? [])].sort() });
@@ -527,6 +528,8 @@ export function createFakeDaemon() {
       }
       if (!action && call.method === 'PATCH') {
         const body = (call.body ?? {}) as UpdateApplicationRequest;
+        if (!body.base_revision) return json({ error: 'revision_required' }, 428);
+        if (body.base_revision !== application.updated_at) return json({ error: 'application_changed' }, 409);
         const credentials = body.credentials ?? {};
         const rotated = Object.values(credentials).some((value) => Boolean(value));
         if (body.clear_credentials && rotated) return json({ error: 'clear_and_replace_credentials' }, 400);
@@ -541,12 +544,13 @@ export function createFakeDaemon() {
         const scalarPatch = { ...body } as Record<string, unknown>;
         delete scalarPatch.credentials;
         delete scalarPatch.clear_credentials;
+        delete scalarPatch.base_revision;
         Object.assign(application, scalarPatch, {
           allow_stdio_network: applicationNetworkAfterPatch(application, body),
           id: application.id,
           credential_keys: credentialKeys,
           has_credentials: application.has_credentials,
-          updated_at: now(),
+          updated_at: nextDemoApplicationRevision(application.updated_at),
         });
         if (resetTools) {
           application.discovered_tools = [];
@@ -570,7 +574,7 @@ export function createFakeDaemon() {
         if (!application.enabled) return json({ error: 'application_disabled' }, 409);
         if ((application.auth_kind === 'api_key' || application.auth_kind === 'oauth_link') && !application.has_credentials) return json({ error: 'credentials_required' }, 409);
         const tools = createDemoApplicationTools(application);
-        Object.assign(application, { discovered_tools: tools, status: 'connected', last_probed_at: now(), last_error: null, updated_at: now() });
+        Object.assign(application, { discovered_tools: tools, status: 'connected', last_probed_at: now(), last_error: null, updated_at: nextDemoApplicationRevision(application.updated_at) });
         return json({ application, tools, summary: `${application.name} connected — ${tools.length} tools discovered.` });
       }
       if (action === 'call' && call.method === 'POST') {
