@@ -1,6 +1,7 @@
 pub mod config;
 pub mod daemon;
 pub mod loopback_http;
+pub mod ssh_deploy;
 pub mod tray;
 
 use config::{
@@ -13,6 +14,10 @@ use daemon::{
     DaemonProcessSupervisor,
 };
 use serde::Serialize;
+use ssh_deploy::{
+    SshHostEntry, SshHostProbeResult, SshInstallRequest, SshInstallResult, SshTunnelInfo,
+    SshTunnelSupervisor,
+};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -21,6 +26,7 @@ use tray::{TrayAction, TrayEffect};
 const EVENT_DESK_PET_STATE: &str = "opensui:desk-pet-state";
 const EVENT_OPEN_NEEDS_YOU: &str = "opensui://open-needs-you";
 const EVENT_AGENTS_PAUSED: &str = "opensui://agents-paused";
+const EVENT_SSH_INSTALL_LOG: &str = "opensui:ssh-install-log";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DesktopStatus {
@@ -49,6 +55,7 @@ struct DesktopCore {
 #[derive(Debug)]
 pub struct DesktopState {
     inner: Mutex<DesktopCore>,
+    ssh_tunnels: SshTunnelSupervisor,
 }
 
 impl DesktopState {
@@ -61,6 +68,7 @@ impl DesktopState {
                 daemon_lifecycle: DaemonLifecycleState::Stopped,
                 agents_paused: false,
             }),
+            ssh_tunnels: SshTunnelSupervisor::new(),
         }
     }
 
@@ -76,6 +84,10 @@ impl DesktopState {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn ssh_tunnels(&self) -> &SshTunnelSupervisor {
+        &self.ssh_tunnels
     }
 
     pub fn desk_pet(&self) -> DeskPetState {
@@ -225,6 +237,69 @@ fn get_desktop_status(state: tauri::State<'_, DesktopState>) -> DesktopStatus {
 #[tauri::command]
 fn open_main_window(app: AppHandle) {
     show_main_window(&app);
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct SshInstallLogEvent {
+    target: String,
+    stream: String,
+    line: String,
+}
+
+#[tauri::command]
+fn list_ssh_hosts() -> Result<Vec<SshHostEntry>, String> {
+    ssh_deploy::list_ssh_hosts()
+}
+
+#[tauri::command]
+async fn probe_ssh_host(target: String) -> Result<SshHostProbeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || ssh_deploy::probe_ssh_host(&target))
+        .await
+        .map_err(|error| format!("SSH probe worker failed: {error}"))
+}
+
+#[tauri::command]
+async fn install_opensui_over_ssh(
+    app: AppHandle,
+    request: SshInstallRequest,
+) -> Result<SshInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = request.target.clone();
+        ssh_deploy::install_opensui_over_ssh(&request, move |stream, line| {
+            let event = SshInstallLogEvent {
+                target: target.clone(),
+                stream: stream.to_owned(),
+                line: line.to_owned(),
+            };
+            if let Err(error) = app.emit(EVENT_SSH_INSTALL_LOG, event) {
+                eprintln!("failed to emit SSH installer log event: {error}");
+            }
+        })
+    })
+    .await
+    .map_err(|error| format!("SSH installer worker failed: {error}"))?
+}
+
+#[tauri::command]
+fn start_ssh_tunnel(
+    state: tauri::State<'_, DesktopState>,
+    target: String,
+    local_port: Option<u16>,
+    remote_port: Option<u16>,
+) -> Result<SshTunnelInfo, String> {
+    state
+        .ssh_tunnels()
+        .start_tunnel(&target, local_port, remote_port)
+}
+
+#[tauri::command]
+fn stop_ssh_tunnel(state: tauri::State<'_, DesktopState>, target: String) -> Result<bool, String> {
+    state.ssh_tunnels().stop_tunnel(&target)
+}
+
+#[tauri::command]
+fn list_ssh_tunnels(state: tauri::State<'_, DesktopState>) -> Vec<SshTunnelInfo> {
+    state.ssh_tunnels().list_tunnels()
 }
 
 fn emit_desk_pet_state(app: &AppHandle, state: &DeskPetState) {
@@ -422,6 +497,12 @@ fn shutdown_daemon(app: &AppHandle) {
     }
 }
 
+fn shutdown_ssh_tunnels(app: &AppHandle) {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.ssh_tunnels().stop_all();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -433,6 +514,12 @@ pub fn run() {
             get_daemon_connection,
             get_desktop_status,
             open_main_window,
+            list_ssh_hosts,
+            probe_ssh_host,
+            install_opensui_over_ssh,
+            start_ssh_tunnel,
+            stop_ssh_tunnel,
+            list_ssh_tunnels,
         ])
         .setup(|app| {
             setup_tray(app)?;
@@ -442,10 +529,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the OpenSUI desktop application");
 
-    app.run(|app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { .. } => {
+            shutdown_ssh_tunnels(app_handle);
+        }
+        tauri::RunEvent::Exit => {
+            shutdown_ssh_tunnels(app_handle);
             shutdown_daemon(app_handle);
         }
+        _ => {}
     });
 }
 

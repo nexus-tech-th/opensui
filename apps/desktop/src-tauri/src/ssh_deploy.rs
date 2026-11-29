@@ -1,0 +1,2714 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const MAX_SSH_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_INCLUDE_DEPTH: usize = 4;
+const PROBE_OUTPUT_LIMIT_BYTES: usize = 32 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const INSTALL_TIMEOUT_BINARY: Duration = Duration::from_secs(180);
+const INSTALL_TIMEOUT_SOURCE: Duration = Duration::from_secs(600);
+const INSTALL_TAIL_MAX_LINES: usize = 200;
+const INSTALL_TAIL_MAX_BYTES: usize = 64 * 1024;
+const INSTALL_LINE_MAX_BYTES: usize = 8 * 1024;
+const TUNNEL_STOP_GRACE: Duration = Duration::from_millis(700);
+const INSTALL_READER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const DEFAULT_REMOTE_PORT: u16 = 4310;
+const OPENSUI_INSTALL_URL: &str =
+    "https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh";
+
+pub const REMOTE_PROBE_SCRIPT: &str = r#"#!/bin/sh
+os=$(uname -s 2>/dev/null || printf 'unknown')
+arch=$(uname -m 2>/dev/null || printf 'unknown')
+
+systemd=no
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemd=yes
+fi
+
+bin=no
+version=
+if command -v opensui >/dev/null 2>&1; then
+    bin=yes
+    version=$(opensui --version 2>/dev/null | sed -n '1p')
+fi
+
+healthy=no
+health_body=
+if command -v curl >/dev/null 2>&1; then
+    health_body=$(curl -fsS --max-time 2 http://127.0.0.1:4310/health 2>/dev/null || printf '')
+elif command -v wget >/dev/null 2>&1; then
+    health_body=$(wget -qO- --timeout=2 http://127.0.0.1:4310/health 2>/dev/null || printf '')
+fi
+case $health_body in
+    *'"status":"ok"'*|*'"status": "ok"'*) healthy=yes ;;
+esac
+
+printf 'OPENSUI_PROBE_OS=%s\n' "$os"
+printf 'OPENSUI_PROBE_ARCH=%s\n' "$arch"
+printf 'OPENSUI_PROBE_SYSTEMD=%s\n' "$systemd"
+printf 'OPENSUI_PROBE_BIN=%s\n' "$bin"
+printf 'OPENSUI_PROBE_VERSION=%s\n' "$version"
+printf 'OPENSUI_PROBE_DAEMON_HEALTHY=%s\n' "$healthy"
+"#;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostEntry {
+    pub alias: String,
+    pub hostname: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+    pub source_file: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostProbeResult {
+    pub target: String,
+    pub reachable: bool,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub has_systemd: bool,
+    pub opensui_installed: bool,
+    pub opensui_version: Option<String>,
+    pub daemon_running: bool,
+    pub recommended_mode: String,
+    pub error: Option<String>,
+    pub hint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshInstallRequest {
+    pub target: String,
+    pub install_service: bool,
+    pub version: Option<String>,
+    pub from_source: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshInstallResult {
+    pub target: String,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub service_enabled: bool,
+    pub log_lines: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTunnelInfo {
+    pub target: String,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub pid: u32,
+}
+
+pub fn validate_ssh_target(target: &str) -> Result<(), String> {
+    if target.is_empty() {
+        return Err("SSH target must not be empty".to_owned());
+    }
+    if target.len() > 253 {
+        return Err("SSH target must not exceed 253 bytes".to_owned());
+    }
+    if target.starts_with('-') {
+        return Err(
+            "SSH target must not start with '-' because that can become an ssh option".to_owned(),
+        );
+    }
+    if !target.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'_' | b':' | b'@' | b'[' | b']' | b'-')
+    }) {
+        return Err(
+            "SSH target may only contain ASCII letters, digits, '.', '_', ':', '@', '[', ']', and '-'"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_release_version(version: &str) -> Result<(), String> {
+    let without_prefix = version
+        .strip_prefix('v')
+        .ok_or_else(|| "release version must start with 'v'".to_owned())?;
+    let (core, prerelease) = match without_prefix.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (without_prefix, None),
+    };
+
+    let core_parts: Vec<&str> = core.split('.').collect();
+    if core_parts.len() != 3
+        || !core_parts
+            .iter()
+            .all(|part| is_semver_numeric_identifier(part))
+    {
+        return Err("release version must use v<major>.<minor>.<patch>".to_owned());
+    }
+
+    if let Some(prerelease) = prerelease {
+        if prerelease.is_empty() {
+            return Err("release version prerelease must not be empty".to_owned());
+        }
+        for identifier in prerelease.split('.') {
+            if identifier.is_empty()
+                || !identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return Err(
+                    "release version prerelease may only contain dot-separated ASCII alphanumeric identifiers and '-'"
+                        .to_owned(),
+                );
+            }
+            if identifier.bytes().all(|byte| byte.is_ascii_digit())
+                && !is_semver_numeric_identifier(identifier)
+            {
+                return Err(
+                    "numeric prerelease identifiers must not contain leading zeroes".to_owned(),
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_semver_numeric_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value == "0" || !value.starts_with('0'))
+}
+
+pub fn list_ssh_hosts() -> Result<Vec<SshHostEntry>, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .ok_or_else(|| {
+            "could not determine the user home directory for SSH discovery".to_owned()
+        })?;
+    Ok(discover_ssh_hosts_from_dir(
+        &PathBuf::from(home).join(".ssh"),
+    ))
+}
+
+pub fn discover_ssh_hosts_from_dir(ssh_dir: &Path) -> Vec<SshHostEntry> {
+    let ssh_root = absolute_lexical_path(ssh_dir);
+    let main_config = ssh_root.join("config");
+    if !main_config.is_file() {
+        return Vec::new();
+    }
+
+    let mut lines = Vec::new();
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    collect_config_lines(
+        &main_config,
+        &ssh_root,
+        0,
+        &mut visiting,
+        &mut visited,
+        &mut lines,
+    );
+    interpret_config_lines(&lines)
+}
+
+#[derive(Debug)]
+struct ParsedConfigLine {
+    keyword: String,
+    args: Vec<String>,
+    source_file: PathBuf,
+}
+
+fn collect_config_lines(
+    path: &Path,
+    ssh_root: &Path,
+    depth: usize,
+    visiting: &mut HashSet<PathBuf>,
+    visited: &mut HashSet<PathBuf>,
+    output: &mut Vec<ParsedConfigLine>,
+) {
+    let normalized = absolute_lexical_path(path);
+    if visited.contains(&normalized) || !visiting.insert(normalized.clone()) {
+        return;
+    }
+
+    let metadata = match fs::metadata(&normalized) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            visiting.remove(&normalized);
+            return;
+        }
+    };
+    if !metadata.is_file() || metadata.len() > MAX_SSH_CONFIG_BYTES {
+        visiting.remove(&normalized);
+        return;
+    }
+    let content = match fs::read_to_string(&normalized) {
+        Ok(content) => content,
+        Err(_) => {
+            visiting.remove(&normalized);
+            return;
+        }
+    };
+
+    for raw_line in content.lines() {
+        let Some((keyword, args)) = parse_config_directive(raw_line) else {
+            continue;
+        };
+        if keyword == "include" {
+            if depth < MAX_INCLUDE_DEPTH {
+                for include_token in args {
+                    for include_path in resolve_include_paths(&include_token, ssh_root) {
+                        if include_path_has_symlink_component(ssh_root, &include_path) {
+                            continue;
+                        }
+                        collect_config_lines(
+                            &include_path,
+                            ssh_root,
+                            depth + 1,
+                            visiting,
+                            visited,
+                            output,
+                        );
+                    }
+                }
+            }
+        } else {
+            output.push(ParsedConfigLine {
+                keyword,
+                args,
+                source_file: normalized.clone(),
+            });
+        }
+    }
+
+    visited.insert(normalized.clone());
+    visiting.remove(&normalized);
+}
+
+fn parse_config_directive(line: &str) -> Option<(String, Vec<String>)> {
+    let uncommented = strip_config_comment(line);
+    let trimmed = uncommented.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let key_end = trimmed
+        .find(|character: char| character == '=' || character.is_whitespace())
+        .unwrap_or(trimmed.len());
+    let keyword = trimmed[..key_end].to_ascii_lowercase();
+    if keyword.is_empty() {
+        return None;
+    }
+
+    let mut rest = &trimmed[key_end..];
+    if rest.starts_with('=') {
+        rest = &rest[1..];
+    } else {
+        rest = rest.trim_start();
+        if rest.starts_with('=') {
+            rest = &rest[1..];
+        }
+    }
+    Some((keyword, split_config_words(rest.trim())))
+}
+
+fn strip_config_comment(line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+
+    for character in line.chars() {
+        if escaped {
+            output.push(character);
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && !in_single_quote {
+            output.push(character);
+            escaped = true;
+            continue;
+        }
+        if in_single_quote {
+            if character == '\'' {
+                in_single_quote = false;
+            }
+            output.push(character);
+            continue;
+        }
+        if in_double_quote {
+            if character == '"' {
+                in_double_quote = false;
+            }
+            output.push(character);
+            continue;
+        }
+        if character == '#' {
+            break;
+        }
+        if character == '\'' {
+            in_single_quote = true;
+        } else if character == '"' {
+            in_double_quote = true;
+        }
+        output.push(character);
+    }
+    output
+}
+
+fn split_config_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+
+    for character in input.chars() {
+        if escaped {
+            current.push(character);
+            token_started = true;
+            escaped = false;
+            continue;
+        }
+        if in_single_quote {
+            if character == '\'' {
+                in_single_quote = false;
+            } else {
+                current.push(character);
+            }
+            token_started = true;
+            continue;
+        }
+        if in_double_quote {
+            if character == '"' {
+                in_double_quote = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else {
+                current.push(character);
+            }
+            token_started = true;
+            continue;
+        }
+        if character == '\'' {
+            in_single_quote = true;
+            token_started = true;
+        } else if character == '"' {
+            in_double_quote = true;
+            token_started = true;
+        } else if character == '\\' {
+            escaped = true;
+            token_started = true;
+        } else if character.is_whitespace() {
+            if token_started {
+                words.push(std::mem::take(&mut current));
+                token_started = false;
+            }
+        } else {
+            current.push(character);
+            token_started = true;
+        }
+    }
+
+    if escaped {
+        current.push('\\');
+    }
+    if token_started {
+        words.push(current);
+    }
+    words
+}
+
+fn absolute_lexical_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    normalize_path_lexically(&absolute)
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn resolve_include_paths(include_token: &str, ssh_root: &Path) -> Vec<PathBuf> {
+    let Some(candidate) = include_token_to_path(include_token, ssh_root) else {
+        return Vec::new();
+    };
+    if !candidate.starts_with(ssh_root) {
+        return Vec::new();
+    }
+
+    let Ok(relative) = candidate.strip_prefix(ssh_root) else {
+        return Vec::new();
+    };
+    let has_wildcard = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .any(|part| part.contains('*') || part.contains('?'));
+    if !has_wildcard {
+        return vec![candidate];
+    }
+
+    let components: Vec<OsString> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut expanded = Vec::new();
+    expand_include_components(ssh_root, ssh_root, &components, &mut expanded);
+    expanded.sort();
+    expanded
+}
+
+fn include_token_to_path(include_token: &str, ssh_root: &Path) -> Option<PathBuf> {
+    if include_token.is_empty() || include_token.contains('\0') {
+        return None;
+    }
+
+    let (path, components_to_check): (PathBuf, Option<PathBuf>) = if include_token == "~" {
+        let home = ssh_root.parent()?.to_path_buf();
+        (home, None)
+    } else if let Some(rest) = include_token.strip_prefix("~/") {
+        let home = ssh_root.parent()?.to_path_buf();
+        let rest_path = PathBuf::from(rest);
+        (home.join(&rest_path), Some(rest_path))
+    } else {
+        let raw = PathBuf::from(include_token);
+        let path = if raw.is_absolute() {
+            raw.clone()
+        } else {
+            ssh_root.join(&raw)
+        };
+        (path, Some(raw))
+    };
+
+    if let Some(components_path) = components_to_check {
+        if components_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return None;
+        }
+    }
+    Some(normalize_path_lexically(&path))
+}
+
+fn expand_include_components(
+    ssh_root: &Path,
+    current: &Path,
+    components: &[OsString],
+    output: &mut Vec<PathBuf>,
+) {
+    let Some((component, remaining)) = components.split_first() else {
+        if current.is_file() {
+            output.push(current.to_path_buf());
+        }
+        return;
+    };
+
+    let component_text = component.to_string_lossy();
+    if !component_text.contains('*') && !component_text.contains('?') {
+        let next = current.join(component);
+        if !include_path_has_symlink_component(ssh_root, &next) {
+            expand_include_components(ssh_root, &next, remaining, output);
+        }
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    let mut matches = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .map(|file_name| wildcard_match(&component_text, &file_name.to_string_lossy()))
+                .unwrap_or(false)
+        })
+        .collect::<Vec<_>>();
+    matches.sort();
+    for path in matches {
+        if include_path_has_symlink_component(ssh_root, &path) {
+            continue;
+        }
+        expand_include_components(ssh_root, &path, remaining, output);
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let text = text.as_bytes();
+    let (mut pattern_index, mut text_index) = (0, 0);
+    let mut star_index = None;
+    let mut star_text_index = 0;
+
+    while text_index < text.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == b'?' || pattern[pattern_index] == text[text_index])
+        {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star_index = Some(pattern_index);
+            pattern_index += 1;
+            star_text_index = text_index;
+        } else if let Some(star) = star_index {
+            pattern_index = star + 1;
+            star_text_index += 1;
+            text_index = star_text_index;
+        } else {
+            return false;
+        }
+    }
+
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+fn include_path_has_symlink_component(ssh_root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(ssh_root) else {
+        return true;
+    };
+    let mut current = ssh_root.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        let Ok(metadata) = fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug, Default)]
+struct SshConfigValues {
+    hostname: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    identity_file: Option<String>,
+    proxy_jump: Option<String>,
+}
+
+impl SshConfigValues {
+    fn set_from_directive(&mut self, keyword: &str, args: &[String]) {
+        let Some(value) = args.first() else {
+            return;
+        };
+        match keyword {
+            "hostname" if self.hostname.is_none() => {
+                self.hostname = Some(value.clone());
+            }
+            "user" if self.user.is_none() => {
+                self.user = Some(value.clone());
+            }
+            "port" if self.port.is_none() => {
+                self.port = value.parse::<u16>().ok().filter(|port| *port != 0);
+            }
+            "identityfile" if self.identity_file.is_none() => {
+                self.identity_file = Some(value.clone());
+            }
+            "proxyjump" if self.proxy_jump.is_none() => {
+                self.proxy_jump = Some(value.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn merge_missing(&mut self, fallback: &SshConfigValues) {
+        if self.hostname.is_none() {
+            self.hostname = fallback.hostname.clone();
+        }
+        if self.user.is_none() {
+            self.user = fallback.user.clone();
+        }
+        if self.port.is_none() {
+            self.port = fallback.port;
+        }
+        if self.identity_file.is_none() {
+            self.identity_file = fallback.identity_file.clone();
+        }
+        if self.proxy_jump.is_none() {
+            self.proxy_jump = fallback.proxy_jump.clone();
+        }
+    }
+}
+
+struct HostBlock {
+    patterns: Vec<String>,
+    values: SshConfigValues,
+    source_file: PathBuf,
+}
+
+fn interpret_config_lines(lines: &[ParsedConfigLine]) -> Vec<SshHostEntry> {
+    let mut blocks = Vec::new();
+    let mut initial_values = SshConfigValues::default();
+    let mut current_block: Option<HostBlock> = None;
+    let mut in_match_block = false;
+
+    for line in lines {
+        if line.keyword == "host" {
+            if let Some(block) = current_block.take() {
+                blocks.push(block);
+            }
+            in_match_block = false;
+            current_block = Some(HostBlock {
+                patterns: line.args.clone(),
+                values: SshConfigValues::default(),
+                source_file: line.source_file.clone(),
+            });
+            continue;
+        }
+        if line.keyword == "match" {
+            if let Some(block) = current_block.take() {
+                blocks.push(block);
+            }
+            in_match_block = true;
+            continue;
+        }
+        if in_match_block {
+            continue;
+        }
+
+        if let Some(block) = current_block.as_mut() {
+            block.values.set_from_directive(&line.keyword, &line.args);
+        } else {
+            initial_values.set_from_directive(&line.keyword, &line.args);
+        }
+    }
+    if let Some(block) = current_block.take() {
+        blocks.push(block);
+    }
+
+    let mut global_values = initial_values;
+    for block in &blocks {
+        if block.patterns.iter().any(|pattern| pattern == "*") {
+            global_values.merge_missing(&block.values);
+        }
+    }
+
+    let mut seen_aliases = HashSet::new();
+    let mut entries = Vec::new();
+    for block in &blocks {
+        for pattern in &block.patterns {
+            if pattern.contains('*')
+                || pattern.contains('?')
+                || pattern.starts_with('!')
+                || !seen_aliases.insert(pattern.clone())
+            {
+                continue;
+            }
+            let explicit_hostname = block.values.hostname.clone();
+            let mut values = block.values.clone();
+            values.merge_missing(&global_values);
+            entries.push(SshHostEntry {
+                alias: pattern.clone(),
+                hostname: explicit_hostname.unwrap_or_else(|| pattern.clone()),
+                user: values.user,
+                port: values.port,
+                identity_file: values.identity_file,
+                proxy_jump: values.proxy_jump,
+                source_file: block.source_file.clone(),
+            });
+        }
+    }
+    entries
+}
+
+pub fn probe_ssh_host(target: &str) -> SshHostProbeResult {
+    probe_ssh_host_with_ssh_binary(target, Path::new("ssh"))
+}
+
+pub fn probe_ssh_host_with_ssh_binary(target: &str, ssh_binary: &Path) -> SshHostProbeResult {
+    if let Err(error) = validate_ssh_target(target) {
+        return probe_failure_result(
+            target,
+            error,
+            Some(
+                "Use an SSH alias from ~/.ssh/config or a user@host value; options and shell syntax are not accepted."
+                    .to_owned(),
+            ),
+        );
+    }
+
+    let mut command = Command::new(ssh_binary);
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=8")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("--")
+        .arg(target)
+        .arg(REMOTE_PROBE_SCRIPT)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = match run_command_bounded(&mut command, PROBE_TIMEOUT, PROBE_OUTPUT_LIMIT_BYTES) {
+        Ok(output) => output,
+        Err(error) => {
+            return probe_failure_result(
+                target,
+                format!("failed to launch ssh: {error}"),
+                Some(
+                    "Install OpenSSH and ensure the `ssh` executable is available on PATH."
+                        .to_owned(),
+                ),
+            );
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let values = parse_probe_key_values(&stdout);
+    let has_probe_identity =
+        values.contains_key("OPENSUI_PROBE_OS") || values.contains_key("OPENSUI_PROBE_ARCH");
+    let exited_successfully = output
+        .status
+        .as_ref()
+        .map(ExitStatus::success)
+        .unwrap_or(false);
+    let reachable = exited_successfully && has_probe_identity;
+
+    let opensui_version = values
+        .get("OPENSUI_PROBE_VERSION")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let opensui_installed = values
+        .get("OPENSUI_PROBE_BIN")
+        .map(|value| probe_output_truthy(value))
+        .unwrap_or(false);
+    let has_systemd = values
+        .get("OPENSUI_PROBE_SYSTEMD")
+        .map(|value| probe_output_truthy(value))
+        .unwrap_or(false);
+    let daemon_running = values
+        .get("OPENSUI_PROBE_DAEMON_HEALTHY")
+        .map(|value| probe_output_truthy(value))
+        .unwrap_or(false);
+
+    let error = if output.timed_out {
+        Some("SSH probe timed out after 15 seconds".to_owned())
+    } else if reachable {
+        None
+    } else {
+        let stderr_summary = first_nonempty_line(&stderr);
+        Some(stderr_summary.unwrap_or_else(|| {
+            format!(
+                "SSH probe failed{}",
+                output
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.code())
+                    .map(|code| format!(" with exit code {code}"))
+                    .unwrap_or_default()
+            )
+        }))
+    };
+    let hint = if reachable {
+        None
+    } else {
+        Some(probe_hint_for_failure(target, &stderr, output.timed_out))
+    };
+
+    SshHostProbeResult {
+        target: target.to_owned(),
+        reachable,
+        os: values.get("OPENSUI_PROBE_OS").cloned(),
+        arch: values.get("OPENSUI_PROBE_ARCH").cloned(),
+        has_systemd,
+        opensui_installed,
+        opensui_version,
+        daemon_running,
+        recommended_mode: recommended_mode(
+            reachable,
+            opensui_installed,
+            daemon_running,
+            has_systemd,
+        )
+        .to_owned(),
+        error,
+        hint,
+    }
+}
+
+fn probe_failure_result(target: &str, error: String, hint: Option<String>) -> SshHostProbeResult {
+    SshHostProbeResult {
+        target: target.to_owned(),
+        reachable: false,
+        os: None,
+        arch: None,
+        has_systemd: false,
+        opensui_installed: false,
+        opensui_version: None,
+        daemon_running: false,
+        recommended_mode: "unreachable".to_owned(),
+        error: Some(error),
+        hint,
+    }
+}
+
+fn parse_probe_key_values(stdout: &str) -> HashMap<String, String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .collect()
+}
+
+fn probe_output_truthy(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "no" | "false" | "off" | "unknown"
+    )
+}
+
+fn first_nonempty_line(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(240).collect())
+}
+
+fn probe_hint_for_failure(target: &str, stderr: &str, timed_out: bool) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("publickey") {
+        format!(
+            "Authentication failed for `{target}`. Add your public key with `ssh-copy-id {target}`, configure IdentityFile in ~/.ssh/config, or unlock the key in your SSH agent."
+        )
+    } else if lower.contains("host key verification failed") {
+        format!(
+            "The host key for `{target}` is not trusted yet. Connect once in a terminal with `ssh {target}` and verify the fingerprint, then retry."
+        )
+    } else if lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+    {
+        format!(
+            "`{target}` could not be resolved. Check the HostName in ~/.ssh/config, DNS, Tailscale, or your VPN connection."
+        )
+    } else if timed_out
+        || lower.contains("timed out")
+        || lower.contains("no route to host")
+        || lower.contains("connection refused")
+    {
+        format!(
+            "`{target}` is unreachable. Confirm the host is powered on, the network/VPN is connected, and TCP port 22 is reachable."
+        )
+    } else {
+        format!(
+            "Test the connection in a terminal with `ssh -o BatchMode=yes {target} true`, fix the reported SSH error, then retry."
+        )
+    }
+}
+
+fn recommended_mode(
+    reachable: bool,
+    opensui_installed: bool,
+    daemon_running: bool,
+    has_systemd: bool,
+) -> &'static str {
+    if !reachable {
+        "unreachable"
+    } else if !opensui_installed {
+        "install"
+    } else if daemon_running {
+        "connect"
+    } else if has_systemd {
+        "repair-service"
+    } else {
+        "inspect-daemon"
+    }
+}
+
+struct BoundedCommandOutput {
+    status: Option<ExitStatus>,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[cfg(unix)]
+fn is_executable_file_busy(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file_busy(_error: &io::Error) -> bool {
+    false
+}
+
+fn spawn_command_with_executable_busy_retry(command: &mut Command) -> io::Result<Child> {
+    for attempt in 0..=20 {
+        match command.spawn() {
+            Err(error) if is_executable_file_busy(&error) && attempt < 20 => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the retry loop always returns after the final spawn attempt")
+}
+
+fn run_command_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    output_limit: usize,
+) -> io::Result<BoundedCommandOutput> {
+    let mut child = spawn_command_with_executable_busy_retry(command)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = stdout.map(|pipe| spawn_bounded_reader(pipe, output_limit));
+    let stderr_reader = stderr.map(|pipe| spawn_bounded_reader(pipe, output_limit));
+
+    let (status, timed_out) = wait_child_with_timeout(&mut child, timeout)?;
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    Ok(BoundedCommandOutput {
+        status,
+        timed_out,
+        stdout,
+        stderr,
+    })
+}
+
+fn spawn_bounded_reader<R>(mut reader: R, limit: usize) -> JoinHandle<Vec<u8>>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut retained = Vec::with_capacity(limit.min(4096));
+        let mut buffer = [0_u8; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let remaining = limit.saturating_sub(retained.len());
+                    if remaining > 0 {
+                        retained.extend_from_slice(&buffer[..read.min(remaining)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        retained
+    })
+}
+
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> io::Result<(Option<ExitStatus>, bool)> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((Some(status), false));
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let status = child.wait()?;
+            return Ok((Some(status), true));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub fn install_opensui_over_ssh<F>(
+    request: &SshInstallRequest,
+    on_log: F,
+) -> Result<SshInstallResult, String>
+where
+    F: FnMut(&str, &str),
+{
+    let timeout = if request.from_source {
+        INSTALL_TIMEOUT_SOURCE
+    } else {
+        INSTALL_TIMEOUT_BINARY
+    };
+    install_opensui_over_ssh_internal(request, Path::new("ssh"), timeout, on_log)
+}
+
+pub fn install_opensui_over_ssh_with_ssh_binary<F>(
+    request: &SshInstallRequest,
+    ssh_binary: &Path,
+    on_log: F,
+) -> Result<SshInstallResult, String>
+where
+    F: FnMut(&str, &str),
+{
+    let timeout = if request.from_source {
+        INSTALL_TIMEOUT_SOURCE
+    } else {
+        INSTALL_TIMEOUT_BINARY
+    };
+    install_opensui_over_ssh_internal(request, ssh_binary, timeout, on_log)
+}
+
+fn install_opensui_over_ssh_internal<F>(
+    request: &SshInstallRequest,
+    ssh_binary: &Path,
+    timeout: Duration,
+    mut on_log: F,
+) -> Result<SshInstallResult, String>
+where
+    F: FnMut(&str, &str),
+{
+    validate_ssh_target(&request.target)?;
+    if let Some(version) = request.version.as_deref() {
+        validate_release_version(version)?;
+    }
+
+    let remote_script = build_remote_install_script(request);
+    let mut command = Command::new(ssh_binary);
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=15")
+        .arg("--")
+        .arg(&request.target)
+        .arg(remote_script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let outcome = run_installer_command(&mut command, timeout, &mut on_log)?;
+    let exit_code = outcome.status.and_then(|status| status.code());
+    let success = !outcome.timed_out
+        && outcome
+            .status
+            .map(|status| status.success())
+            .unwrap_or(false);
+    let error = if outcome.timed_out {
+        Some(format!(
+            "remote OpenSUI installation timed out after {} seconds",
+            timeout.as_secs()
+        ))
+    } else if success {
+        None
+    } else {
+        Some(match exit_code {
+            Some(code) => format!("remote OpenSUI installer exited with code {code}"),
+            None => "remote OpenSUI installer terminated without an exit code".to_owned(),
+        })
+    };
+
+    Ok(SshInstallResult {
+        target: request.target.clone(),
+        success,
+        exit_code,
+        service_enabled: success && request.install_service && !request.dry_run,
+        log_lines: outcome.tail.lines,
+        error,
+    })
+}
+
+fn build_remote_install_script(request: &SshInstallRequest) -> String {
+    let mut args = vec!["--mode", "server", "--yes"];
+    args.push(if request.install_service {
+        "--service"
+    } else {
+        "--no-service"
+    });
+    if let Some(version) = request.version.as_deref() {
+        args.push("--version");
+        args.push(version);
+    }
+    if request.from_source {
+        args.push("--from-source");
+    }
+    if request.dry_run {
+        args.push("--dry-run");
+    }
+    let install_args = args.join(" ");
+
+    format!(
+        "set -u\n\
+if command -v curl >/dev/null 2>&1; then\n\
+    curl -fsSL --proto '=https' --tlsv1.2 {OPENSUI_INSTALL_URL} | sh -s -- {install_args}\n\
+elif command -v wget >/dev/null 2>&1; then\n\
+    wget --https-only -qO- {OPENSUI_INSTALL_URL} | sh -s -- {install_args}\n\
+else\n\
+    echo 'OpenSUI install requires curl or wget on the remote host' >&2\n\
+    exit 127\n\
+fi\n"
+    )
+}
+
+struct InstallRunOutcome {
+    status: Option<ExitStatus>,
+    timed_out: bool,
+    tail: TailLog,
+}
+
+struct StreamLine {
+    stream: &'static str,
+    line: String,
+}
+
+fn run_installer_command<F>(
+    command: &mut Command,
+    timeout: Duration,
+    on_log: &mut F,
+) -> Result<InstallRunOutcome, String>
+where
+    F: FnMut(&str, &str),
+{
+    let mut child = spawn_command_with_executable_busy_retry(command)
+        .map_err(|error| format!("failed to launch ssh: {error}"))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (sender, receiver) = mpsc::sync_channel::<StreamLine>(256);
+    let mut readers = Vec::new();
+    if let Some(stdout) = stdout {
+        readers.push(spawn_install_line_reader("stdout", stdout, sender.clone()));
+    }
+    if let Some(stderr) = stderr {
+        readers.push(spawn_install_line_reader("stderr", stderr, sender));
+    }
+
+    let mut tail = TailLog::default();
+    let started = Instant::now();
+    let mut status = None;
+    let mut timed_out = false;
+
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok(line) => handle_stream_line(line, &mut tail, on_log),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(10)),
+        }
+        for _ in 0..64 {
+            match receiver.try_recv() {
+                Ok(line) => handle_stream_line(line, &mut tail, on_log),
+                Err(_) => break,
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(exit_status)) => {
+                status = Some(exit_status);
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to wait for ssh: {error}"));
+            }
+        }
+
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            timed_out = true;
+            break;
+        }
+    }
+
+    finish_install_line_readers(readers, &receiver, &mut tail, on_log);
+
+    Ok(InstallRunOutcome {
+        status,
+        timed_out,
+        tail,
+    })
+}
+
+fn handle_stream_line<F>(line: StreamLine, tail: &mut TailLog, on_log: &mut F)
+where
+    F: FnMut(&str, &str),
+{
+    tail.push(&line.line);
+    on_log(line.stream, &line.line);
+}
+
+fn drain_install_lines<F>(receiver: &mpsc::Receiver<StreamLine>, tail: &mut TailLog, on_log: &mut F)
+where
+    F: FnMut(&str, &str),
+{
+    while let Ok(line) = receiver.try_recv() {
+        handle_stream_line(line, tail, on_log);
+    }
+}
+
+fn finish_install_line_readers<F>(
+    readers: Vec<JoinHandle<()>>,
+    receiver: &mpsc::Receiver<StreamLine>,
+    tail: &mut TailLog,
+    on_log: &mut F,
+) where
+    F: FnMut(&str, &str),
+{
+    let deadline = Instant::now() + INSTALL_READER_SHUTDOWN_GRACE;
+    loop {
+        drain_install_lines(receiver, tail, on_log);
+        if readers.iter().all(JoinHandle::is_finished) || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    for reader in readers {
+        if reader.is_finished() {
+            let _ = reader.join();
+        }
+    }
+    drain_install_lines(receiver, tail, on_log);
+}
+
+fn spawn_install_line_reader<R>(
+    stream: &'static str,
+    mut reader: R,
+    sender: mpsc::SyncSender<StreamLine>,
+) -> JoinHandle<()>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut pending = Vec::new();
+        let mut discarding_long_line = false;
+        let mut buffer = [0_u8; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    for byte in &buffer[..read] {
+                        if *byte == b'\n' {
+                            emit_install_line(stream, &mut pending, &sender, true);
+                            discarding_long_line = false;
+                        } else if !discarding_long_line {
+                            if pending.len() < INSTALL_LINE_MAX_BYTES {
+                                pending.push(*byte);
+                            } else {
+                                discarding_long_line = true;
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        emit_install_line(stream, &mut pending, &sender, false);
+    })
+}
+
+fn emit_install_line(
+    stream: &'static str,
+    pending: &mut Vec<u8>,
+    sender: &mpsc::SyncSender<StreamLine>,
+    force: bool,
+) {
+    if pending.is_empty() && !force {
+        return;
+    }
+    if pending.last() == Some(&b'\r') {
+        pending.pop();
+    }
+    let line = String::from_utf8_lossy(pending).into_owned();
+    pending.clear();
+    let _ = sender.send(StreamLine { stream, line });
+}
+
+#[derive(Default)]
+struct TailLog {
+    lines: Vec<String>,
+    bytes: usize,
+}
+
+impl TailLog {
+    fn push(&mut self, line: &str) {
+        let mut line = line.to_owned();
+        if line.len() > INSTALL_TAIL_MAX_BYTES {
+            line = truncate_utf8(&line, INSTALL_TAIL_MAX_BYTES);
+        }
+        while self.lines.len() >= INSTALL_TAIL_MAX_LINES {
+            self.pop_front();
+        }
+        while self.bytes + line.len() > INSTALL_TAIL_MAX_BYTES && !self.lines.is_empty() {
+            self.pop_front();
+        }
+        if line.len() <= INSTALL_TAIL_MAX_BYTES {
+            self.bytes += line.len();
+            self.lines.push(line);
+        }
+    }
+
+    fn pop_front(&mut self) {
+        if !self.lines.is_empty() {
+            let removed = self.lines.remove(0);
+            self.bytes = self.bytes.saturating_sub(removed.len());
+        }
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+pub struct SshTunnelSupervisor {
+    ssh_binary: PathBuf,
+    state: Mutex<SshTunnelState>,
+}
+
+struct SshTunnelState {
+    accepting_new: bool,
+    tunnels: HashMap<String, ManagedTunnel>,
+}
+
+struct ManagedTunnel {
+    info: SshTunnelInfo,
+    child: Child,
+}
+
+impl std::fmt::Debug for SshTunnelSupervisor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SshTunnelSupervisor")
+            .field("ssh_binary", &self.ssh_binary)
+            .field("tunnel_count", &self.lock_state().tunnels.len())
+            .finish()
+    }
+}
+
+impl Default for SshTunnelSupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SshTunnelSupervisor {
+    pub fn new() -> Self {
+        Self::with_ssh_binary(Path::new("ssh"))
+    }
+
+    pub fn with_ssh_binary(ssh_binary: &Path) -> Self {
+        Self {
+            ssh_binary: ssh_binary.to_path_buf(),
+            state: Mutex::new(SshTunnelState {
+                accepting_new: true,
+                tunnels: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn start_tunnel(
+        &self,
+        target: &str,
+        local_port: Option<u16>,
+        remote_port: Option<u16>,
+    ) -> Result<SshTunnelInfo, String> {
+        validate_ssh_target(target)?;
+        let remote_port = remote_port.unwrap_or(DEFAULT_REMOTE_PORT);
+        if remote_port == 0 {
+            return Err("remote tunnel port must be between 1 and 65535".to_owned());
+        }
+        if let Some(local_port) = local_port {
+            if local_port < 1024 {
+                return Err(
+                    "local tunnel bind ports below 1024 are privileged and are not allowed"
+                        .to_owned(),
+                );
+            }
+        }
+
+        let mut state = self.lock_state();
+        reap_exited_tunnels(&mut state.tunnels);
+        if !state.accepting_new {
+            return Err("SSH tunnel supervisor is shutting down".to_owned());
+        }
+        if let Some(existing) = state.tunnels.get(target) {
+            return Ok(existing.info.clone());
+        }
+
+        let local_port = match local_port {
+            Some(port) => port,
+            None => select_free_loopback_port(
+                &state
+                    .tunnels
+                    .values()
+                    .map(|tunnel| tunnel.info.local_port)
+                    .collect(),
+            )?,
+        };
+        if state
+            .tunnels
+            .values()
+            .any(|tunnel| tunnel.info.local_port == local_port)
+        {
+            return Err(format!(
+                "local tunnel port {local_port} is already used by another managed tunnel"
+            ));
+        }
+        let forwarding = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
+        let mut command = Command::new(&self.ssh_binary);
+        command
+            .arg("-N")
+            .arg("-T")
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg("-o")
+            .arg("ExitOnForwardFailure=yes")
+            .arg("-o")
+            .arg("ServerAliveInterval=30")
+            .arg("-o")
+            .arg("ServerAliveCountMax=3")
+            .arg("-o")
+            .arg("ConnectTimeout=10")
+            .arg("-L")
+            .arg(forwarding)
+            .arg("--")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = spawn_command_with_executable_busy_retry(&mut command)
+            .map_err(|error| format!("failed to launch ssh tunnel: {error}"))?;
+        let info = SshTunnelInfo {
+            target: target.to_owned(),
+            local_port,
+            remote_port,
+            pid: child.id(),
+        };
+        state.tunnels.insert(
+            target.to_owned(),
+            ManagedTunnel {
+                info: info.clone(),
+                child,
+            },
+        );
+        Ok(info)
+    }
+
+    pub fn stop_tunnel(&self, target: &str) -> Result<bool, String> {
+        validate_ssh_target(target)?;
+        let tunnel = {
+            let mut state = self.lock_state();
+            reap_exited_tunnels(&mut state.tunnels);
+            state.tunnels.remove(target)
+        };
+        let Some(tunnel) = tunnel else {
+            return Ok(false);
+        };
+        terminate_tunnel_child(tunnel.child)?;
+        Ok(true)
+    }
+
+    pub fn stop_all(&self) {
+        let mut children = {
+            let mut state = self.lock_state();
+            state.accepting_new = false;
+            state
+                .tunnels
+                .drain()
+                .map(|(_, tunnel)| tunnel.child)
+                .collect::<Vec<_>>()
+        };
+        for child in &mut children {
+            if matches!(child.try_wait(), Ok(None)) {
+                request_child_termination(child);
+            }
+        }
+        for child in children {
+            let _ = wait_for_tunnel_child_exit(child);
+        }
+    }
+
+    pub fn list_tunnels(&self) -> Vec<SshTunnelInfo> {
+        let mut state = self.lock_state();
+        reap_exited_tunnels(&mut state.tunnels);
+        let mut infos = state
+            .tunnels
+            .values()
+            .map(|tunnel| tunnel.info.clone())
+            .collect::<Vec<_>>();
+        infos.sort_by(|left, right| left.target.cmp(&right.target));
+        infos
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, SshTunnelState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Drop for SshTunnelSupervisor {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+fn reap_exited_tunnels(tunnels: &mut HashMap<String, ManagedTunnel>) {
+    let exited = tunnels
+        .iter_mut()
+        .filter_map(|(target, tunnel)| match tunnel.child.try_wait() {
+            Ok(Some(_)) | Err(_) => Some(target.clone()),
+            Ok(None) => None,
+        })
+        .collect::<Vec<_>>();
+    for target in exited {
+        tunnels.remove(&target);
+    }
+}
+
+fn select_free_loopback_port(excluded_ports: &HashSet<u16>) -> Result<u16, String> {
+    for _ in 0..16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| format!("failed to reserve a loopback tunnel port: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| {
+                format!("failed to inspect the reserved loopback tunnel port: {error}")
+            })?
+            .port();
+        drop(listener);
+        if port >= 1024 && !excluded_ports.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err("could not reserve a non-privileged loopback tunnel port".to_owned())
+}
+
+fn terminate_tunnel_child(mut child: Child) -> Result<(), String> {
+    match child.try_wait() {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(error) => return Err(format!("failed to inspect ssh tunnel child: {error}")),
+    }
+
+    request_child_termination(&mut child);
+    wait_for_tunnel_child_exit(child)
+}
+
+fn wait_for_tunnel_child_exit(mut child: Child) -> Result<(), String> {
+    if let Err(error) = wait_child_with_timeout(&mut child, TUNNEL_STOP_GRACE) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed to stop ssh tunnel child: {error}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn request_child_termination(child: &mut Child) {
+    let pid = child.id();
+    if pid <= i32::MAX as u32 {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+    } else {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(not(unix))]
+fn request_child_termination(child: &mut Child) {
+    let _ = child.kill();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(name: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time is after Unix epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "opensui-ssh-deploy-{name}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("temporary test directory is created");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_test_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("test file parent directory is created");
+        }
+        fs::write(path, content).expect("test file is written");
+    }
+
+    fn ssh_root(temp: &TestTempDir) -> PathBuf {
+        let root = temp.path.join("home").join(".ssh");
+        fs::create_dir_all(&root).expect("temporary SSH root is created");
+        root
+    }
+
+    #[test]
+    fn ssh_config_parses_multi_alias_quoted_values_equals_and_comments() {
+        let temp = TestTempDir::new("parse-multi");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            r#"
+# full-line comment
+Host dev dev-alias
+    HostName=dev.example.com
+    User deploy_user
+    Port 2222
+    IdentityFile "~/.ssh/id ed25519" # inline comment
+    ProxyJump "bastion.example.com"
+
+Host other
+    HostName other.example.com
+"#,
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].alias, "dev");
+        assert_eq!(entries[0].hostname, "dev.example.com");
+        assert_eq!(entries[0].user.as_deref(), Some("deploy_user"));
+        assert_eq!(entries[0].port, Some(2222));
+        assert_eq!(
+            entries[0].identity_file.as_deref(),
+            Some("~/.ssh/id ed25519")
+        );
+        assert_eq!(
+            entries[0].proxy_jump.as_deref(),
+            Some("bastion.example.com")
+        );
+        assert_eq!(entries[0].source_file, root.join("config"));
+        assert_eq!(entries[1].alias, "dev-alias");
+        assert_eq!(entries[1].hostname, "dev.example.com");
+        assert_eq!(entries[2].alias, "other");
+        assert_eq!(entries[2].hostname, "other.example.com");
+    }
+
+    #[test]
+    fn ssh_config_applies_host_star_fallback_defaults_only_when_missing() {
+        let temp = TestTempDir::new("parse-defaults");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            r#"
+Host *
+    User ubuntu
+    Port 2222
+    IdentityFile ~/.ssh/id_default
+    ProxyJump jump.example.com
+
+Host exact
+    HostName exact.internal
+    User root
+
+Host inherits
+    HostName inherits.internal
+"#,
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        assert_eq!(entries.len(), 2);
+        let exact = entries.iter().find(|entry| entry.alias == "exact").unwrap();
+        assert_eq!(exact.user.as_deref(), Some("root"));
+        assert_eq!(exact.port, Some(2222));
+        assert_eq!(exact.identity_file.as_deref(), Some("~/.ssh/id_default"));
+        assert_eq!(exact.proxy_jump.as_deref(), Some("jump.example.com"));
+
+        let inherits = entries
+            .iter()
+            .find(|entry| entry.alias == "inherits")
+            .unwrap();
+        assert_eq!(inherits.user.as_deref(), Some("ubuntu"));
+        assert_eq!(inherits.port, Some(2222));
+    }
+
+    #[test]
+    fn ssh_config_skips_wildcard_and_negated_patterns_but_keeps_exact_aliases() {
+        let temp = TestTempDir::new("parse-wildcards");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            r#"
+Host *.example.com
+    User wildcard-user
+
+Host !bad good exact? wildcard*
+    User pattern-user
+
+Host *
+    User fallback
+"#,
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].alias, "good");
+        assert_eq!(entries[0].user.as_deref(), Some("pattern-user"));
+        assert!(!entries.iter().any(|entry| entry.alias.contains('*')));
+        assert!(!entries.iter().any(|entry| entry.alias.contains('?')));
+        assert!(!entries.iter().any(|entry| entry.alias.starts_with('!')));
+    }
+
+    #[test]
+    fn ssh_config_preserves_exact_alias_literals_that_are_not_wildcards() {
+        let temp = TestTempDir::new("parse-literals");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            "Host odd/alias percent%host
+    User literal-user
+",
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        let aliases = entries
+            .iter()
+            .map(|entry| entry.alias.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(aliases, ["odd/alias", "percent%host"]);
+    }
+
+    #[test]
+    fn ssh_config_match_blocks_do_not_leak_into_adjacent_host_entries() {
+        let temp = TestTempDir::new("parse-match");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            "Host exact\nMatch user ignored\n    User wrong-user\nHost after\n    User after-user\n",
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        let exact = entries.iter().find(|entry| entry.alias == "exact").unwrap();
+        let after = entries.iter().find(|entry| entry.alias == "after").unwrap();
+        assert_eq!(exact.user, None);
+        assert_eq!(after.user.as_deref(), Some("after-user"));
+    }
+
+    #[test]
+    fn ssh_config_host_star_does_not_override_implicit_alias_hostname() {
+        let temp = TestTempDir::new("parse-global-hostname");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            "Host *\n    HostName fallback.example.com\n    User ubuntu\n\nHost exact\n",
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].hostname, "exact");
+        assert_eq!(entries[0].user.as_deref(), Some("ubuntu"));
+    }
+
+    #[test]
+    fn ssh_config_deduplicates_aliases_in_config_order() {
+        let temp = TestTempDir::new("parse-dedup");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            r#"
+Host dup first
+    User first-user
+
+Host dup second
+    User second-user
+"#,
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        let aliases = entries
+            .iter()
+            .map(|entry| entry.alias.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(aliases, ["dup", "first", "second"]);
+        assert_eq!(entries[0].user.as_deref(), Some("first-user"));
+    }
+
+    #[test]
+    fn ssh_config_include_reads_ordered_files_inside_ssh_root() {
+        let temp = TestTempDir::new("include-basic");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            "Include config.d/extra.conf\nHost main\n",
+        );
+        write_test_file(
+            &root.join("config.d").join("extra.conf"),
+            "Host included\n    User included-user\n",
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].alias, "included");
+        assert_eq!(entries[0].user.as_deref(), Some("included-user"));
+        assert_eq!(
+            entries[0].source_file,
+            root.join("config.d").join("extra.conf")
+        );
+        assert_eq!(entries[1].alias, "main");
+    }
+
+    #[test]
+    fn ssh_config_include_accepts_absolute_and_tilde_paths_inside_ssh_root() {
+        let temp = TestTempDir::new("include-absolute-tilde");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &root.join("config"),
+            &format!(
+                "Include {}\nInclude ~/.ssh/tilde.conf\nHost main\n",
+                root.join("absolute.conf").display()
+            ),
+        );
+        write_test_file(&root.join("absolute.conf"), "Host absolute\n");
+        write_test_file(&root.join("tilde.conf"), "Host tilde\n");
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        let aliases = entries
+            .iter()
+            .map(|entry| entry.alias.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(aliases, ["absolute", "tilde", "main"]);
+    }
+
+    #[test]
+    fn ssh_config_include_handles_cycles_without_recursing_forever() {
+        let temp = TestTempDir::new("include-cycle");
+        let root = ssh_root(&temp);
+        write_test_file(&root.join("config"), "Include a.conf\n");
+        write_test_file(&root.join("a.conf"), "Host a\nInclude b.conf\n");
+        write_test_file(
+            &root.join("b.conf"),
+            "Host b\nInclude a.conf\nInclude config\n",
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        let aliases = entries
+            .iter()
+            .map(|entry| entry.alias.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(aliases, ["a", "b"]);
+    }
+
+    #[test]
+    fn ssh_config_include_rejects_parent_directory_traversal() {
+        let temp = TestTempDir::new("include-traversal");
+        let root = ssh_root(&temp);
+        write_test_file(
+            &temp.path.join("home").join("escape.conf"),
+            "Host escaped\n",
+        );
+        write_test_file(
+            &root.join("config"),
+            "Include ../escape.conf\nInclude ../../etc/passwd\nHost safe\n",
+        );
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].alias, "safe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_config_include_rejects_symlink_escape() {
+        let temp = TestTempDir::new("include-symlink");
+        let root = ssh_root(&temp);
+        write_test_file(&temp.path.join("outside.conf"), "Host escaped\n");
+        std::os::unix::fs::symlink(temp.path.join("outside.conf"), root.join("linked.conf"))
+            .expect("test symlink is created");
+        write_test_file(&root.join("config"), "Include linked.conf\nHost safe\n");
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].alias, "safe");
+    }
+
+    #[test]
+    fn ssh_config_include_skips_files_larger_than_one_mib() {
+        let temp = TestTempDir::new("include-large");
+        let root = ssh_root(&temp);
+        let mut large = "# padding\n".repeat(110_000);
+        large.push_str("Host too-large\n");
+        assert!(large.len() as u64 > MAX_SSH_CONFIG_BYTES);
+        write_test_file(&root.join("large.conf"), &large);
+        write_test_file(&root.join("config"), "Include large.conf\nHost safe\n");
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].alias, "safe");
+    }
+
+    #[test]
+    fn ssh_config_include_depth_is_bounded_at_four() {
+        let temp = TestTempDir::new("include-depth");
+        let root = ssh_root(&temp);
+        write_test_file(&root.join("config"), "Include inc1.conf\nHost root-host\n");
+        for depth in 1..=5 {
+            let mut content = format!("Host depth-{depth}\n");
+            if depth < 5 {
+                content.push_str(&format!("Include inc{}.conf\n", depth + 1));
+            }
+            write_test_file(&root.join(format!("inc{depth}.conf")), &content);
+        }
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        let aliases = entries
+            .iter()
+            .map(|entry| entry.alias.as_str())
+            .collect::<Vec<_>>();
+        assert!(aliases.contains(&"depth-4"));
+        assert!(!aliases.contains(&"depth-5"));
+    }
+
+    #[test]
+    fn ssh_config_include_supports_bounded_globs_inside_ssh_root() {
+        let temp = TestTempDir::new("include-glob");
+        let root = ssh_root(&temp);
+        write_test_file(&root.join("config"), "Include conf.d/*.conf\nHost main\n");
+        write_test_file(&root.join("conf.d").join("20-second.conf"), "Host second\n");
+        write_test_file(&root.join("conf.d").join("10-first.conf"), "Host first\n");
+        write_test_file(&root.join("conf.d").join("ignored.txt"), "Host ignored\n");
+
+        let entries = discover_ssh_hosts_from_dir(&root);
+        let aliases = entries
+            .iter()
+            .map(|entry| entry.alias.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(aliases, ["first", "second", "main"]);
+    }
+
+    #[test]
+    fn validate_ssh_target_accepts_aliases_users_and_ip_literals() {
+        for valid in [
+            "server",
+            "dev-box_1",
+            "user@host",
+            "192.0.2.10",
+            "user@[2001:db8::1]",
+            "[2001:db8::1]",
+            "a.b-example_c",
+        ] {
+            validate_ssh_target(valid).unwrap_or_else(|error| {
+                panic!("valid SSH target `{valid}` was rejected: {error}");
+            });
+        }
+    }
+
+    #[test]
+    fn validate_ssh_target_rejects_options_shell_metacharacters_and_control_chars() {
+        let long_target = "a".repeat(254);
+        for invalid in [
+            "",
+            "-oProxyCommand=touch-pwned",
+            "-host",
+            "host;rm -rf /",
+            "host`id`",
+            "host$(id)",
+            "host\nid",
+            "host\rid",
+            "host id",
+            "host\tid",
+            "host\u{1}",
+            "host\0id",
+            "host/id",
+            "host|id",
+            long_target.as_str(),
+        ] {
+            assert!(
+                validate_ssh_target(invalid).is_err(),
+                "invalid SSH target `{invalid:?}` was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_release_version_accepts_strict_v_semver_with_optional_prerelease() {
+        for valid in [
+            "v0.1.0",
+            "v1.2.3",
+            "v10.20.30",
+            "v1.2.3-rc.1",
+            "v1.2.3-alpha-beta",
+        ] {
+            validate_release_version(valid).unwrap_or_else(|error| {
+                panic!("valid release version `{valid}` was rejected: {error}");
+            });
+        }
+    }
+
+    #[test]
+    fn validate_release_version_rejects_non_strict_or_injectable_versions() {
+        for invalid in [
+            "",
+            "1.2.3",
+            "v1.2",
+            "v1.2.3.4",
+            "v01.2.3",
+            "v1.02.3",
+            "v1.2.3+build",
+            "v1.2.3-",
+            "v1.2.3-rc..1",
+            "v1.2.3-rc_1",
+            "v1.2.3;rm",
+            "v1.2.3`id`",
+            "v1.2.3 id",
+        ] {
+            assert!(
+                validate_release_version(invalid).is_err(),
+                "invalid release version `{invalid}` was accepted"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn shell_quote_path(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    fn write_fake_ssh(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("fake-ssh");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("fake ssh is written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&path)
+                .expect("fake ssh metadata is available")
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).expect("fake ssh is executable");
+        }
+        path
+    }
+
+    #[cfg(unix)]
+    fn capture_prefix(capture_dir: &Path) -> String {
+        format!(
+            "capture_dir={}\ni=0\nfor arg in \"$@\"; do\n    printf '%s' \"$arg\" > \"$capture_dir/arg-$i\"\n    i=$((i + 1))\ndone\nprintf '%s' \"$i\" > \"$capture_dir/count\"\n",
+            shell_quote_path(capture_dir)
+        )
+    }
+
+    #[cfg(unix)]
+    fn prepare_capture(temp: &TestTempDir) -> PathBuf {
+        let capture = temp.path.join("capture");
+        fs::create_dir_all(&capture).expect("capture directory is created");
+        capture
+    }
+
+    #[cfg(unix)]
+    fn wait_for_capture(capture_dir: &Path) {
+        for _ in 0..100 {
+            if capture_dir.join("count").exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("fake ssh did not capture argv within one second");
+    }
+
+    #[cfg(unix)]
+    fn read_captured_args(capture_dir: &Path) -> Vec<String> {
+        let count = fs::read_to_string(capture_dir.join("count"))
+            .expect("captured argv count exists")
+            .trim()
+            .parse::<usize>()
+            .expect("captured argv count is numeric");
+        (0..count)
+            .map(|index| {
+                fs::read_to_string(capture_dir.join(format!("arg-{index}")))
+                    .expect("captured argv entry exists")
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_ssh_host_parses_remote_probe_and_uses_safe_explicit_argv() {
+        let temp = TestTempDir::new("probe-success");
+        let capture = prepare_capture(&temp);
+        let fake = write_fake_ssh(
+            &temp.path,
+            &format!(
+                "{}\ncat <<'EOF'\nOPENSUI_PROBE_OS=Linux\nOPENSUI_PROBE_ARCH=x86_64\nOPENSUI_PROBE_SYSTEMD=yes\nOPENSUI_PROBE_BIN=yes\nOPENSUI_PROBE_VERSION=opensui 0.1.0\nOPENSUI_PROBE_DAEMON_HEALTHY=yes\nEOF\nexit 0\n",
+                capture_prefix(&capture)
+            ),
+        );
+
+        let result = probe_ssh_host_with_ssh_binary("server", &fake);
+        assert!(result.reachable, "probe unexpectedly failed: {result:?}");
+        assert_eq!(result.os.as_deref(), Some("Linux"));
+        assert_eq!(result.arch.as_deref(), Some("x86_64"));
+        assert!(result.has_systemd);
+        assert!(result.opensui_installed);
+        assert_eq!(result.opensui_version.as_deref(), Some("opensui 0.1.0"));
+        assert!(result.daemon_running);
+        assert_eq!(result.recommended_mode, "connect");
+        assert_eq!(result.error, None);
+        assert_eq!(result.hint, None);
+
+        let args = read_captured_args(&capture);
+        assert_eq!(
+            args[..7],
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "--"
+            ]
+        );
+        assert_eq!(args[7], "server");
+        assert!(args[8].contains("OPENSUI_PROBE_OS"));
+        assert!(args[8].contains("OPENSUI_PROBE_DAEMON_HEALTHY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_ssh_host_reports_unreachable_hosts_with_actionable_hint() {
+        let temp = TestTempDir::new("probe-unreachable");
+        let fake = write_fake_ssh(
+            &temp.path,
+            "echo 'ssh: connect to host example port 22: Connection timed out' >&2\nexit 255\n",
+        );
+
+        let result = probe_ssh_host_with_ssh_binary("server", &fake);
+        assert!(!result.reachable);
+        assert!(!result.opensui_installed);
+        assert_eq!(result.recommended_mode, "unreachable");
+        assert!(result
+            .error
+            .expect("error is present")
+            .contains("timed out"));
+        let hint = result.hint.expect("unreachable hint is present");
+        assert!(hint.contains("unreachable"));
+        assert!(hint.contains("TCP port 22"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_ssh_host_reports_authentication_failure_with_key_hint() {
+        let temp = TestTempDir::new("probe-auth");
+        let fake = write_fake_ssh(
+            &temp.path,
+            "echo 'server: Permission denied (publickey,password).' >&2\nexit 255\n",
+        );
+
+        let result = probe_ssh_host_with_ssh_binary("user@server", &fake);
+        assert!(!result.reachable);
+        let hint = result.hint.expect("authentication hint is present");
+        assert!(hint.contains("ssh-copy-id user@server"));
+        assert!(hint.contains("IdentityFile"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_ssh_host_rejects_invalid_target_without_launching_ssh() {
+        let temp = TestTempDir::new("probe-invalid");
+        let capture = prepare_capture(&temp);
+        let fake = write_fake_ssh(&temp.path, &capture_prefix(&capture));
+
+        let result = probe_ssh_host_with_ssh_binary("-oProxyCommand=bad", &fake);
+        assert!(!result.reachable);
+        assert!(result
+            .error
+            .expect("validation error is present")
+            .contains("SSH target"));
+        assert!(!capture.join("count").exists());
+    }
+
+    #[cfg(unix)]
+    fn install_request(target: &str) -> SshInstallRequest {
+        SshInstallRequest {
+            target: target.to_owned(),
+            install_service: true,
+            version: Some("v1.2.3".to_owned()),
+            from_source: false,
+            dry_run: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_over_ssh_uses_explicit_argv_streams_logs_and_builds_exact_remote_command() {
+        let temp = TestTempDir::new("install-success");
+        let capture = prepare_capture(&temp);
+        let fake = write_fake_ssh(
+            &temp.path,
+            &format!(
+                "{}printf 'downloading release\\n'\nprintf 'installer warning\\n' >&2\nprintf 'install complete\\n'\nexit 0\n",
+                capture_prefix(&capture)
+            ),
+        );
+        let request = install_request("server");
+        let mut events = Vec::new();
+
+        let result = install_opensui_over_ssh_with_ssh_binary(&request, &fake, |stream, line| {
+            events.push((stream.to_owned(), line.to_owned()));
+        })
+        .expect("installer runs through fake ssh");
+
+        assert!(result.success, "install unexpectedly failed: {result:?}");
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.service_enabled);
+        assert_eq!(result.error, None);
+        assert!(result
+            .log_lines
+            .iter()
+            .any(|line| line == "downloading release"));
+        assert!(result
+            .log_lines
+            .iter()
+            .any(|line| line == "installer warning"));
+        assert!(result
+            .log_lines
+            .iter()
+            .any(|line| line == "install complete"));
+        assert!(events
+            .iter()
+            .any(|(stream, line)| stream == "stdout" && line == "downloading release"));
+        assert!(events
+            .iter()
+            .any(|(stream, line)| stream == "stderr" && line == "installer warning"));
+
+        let args = read_captured_args(&capture);
+        assert_eq!(
+            args[..5],
+            ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--"]
+        );
+        assert_eq!(args[5], "server");
+        let remote_script = &args[6];
+        assert!(remote_script.contains(
+            "curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh -s -- --mode server --yes --service --version v1.2.3"
+        ));
+        assert!(remote_script.contains(
+            "wget --https-only -qO- https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh -s -- --mode server --yes --service --version v1.2.3"
+        ));
+        assert!(!remote_script.contains("--from-source"));
+        assert!(!remote_script.contains("--dry-run"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_over_ssh_includes_no_service_source_and_dry_run_flags_in_fixed_order() {
+        let temp = TestTempDir::new("install-flags");
+        let capture = prepare_capture(&temp);
+        let fake = write_fake_ssh(&temp.path, &capture_prefix(&capture));
+        let request = SshInstallRequest {
+            target: "user@server".to_owned(),
+            install_service: false,
+            version: Some("v2.0.1-rc.1".to_owned()),
+            from_source: true,
+            dry_run: true,
+        };
+
+        let result = install_opensui_over_ssh_with_ssh_binary(&request, &fake, |_, _| {})
+            .expect("fake installer succeeds");
+        assert!(result.success);
+        assert!(!result.service_enabled);
+
+        let args = read_captured_args(&capture);
+        let remote_script = args.last().expect("remote script argument exists");
+        assert!(remote_script.contains(
+            "--mode server --yes --no-service --version v2.0.1-rc.1 --from-source --dry-run"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_over_ssh_reports_nonzero_exit_and_retains_output_tail() {
+        let temp = TestTempDir::new("install-nonzero");
+        let fake = write_fake_ssh(&temp.path, "echo 'download failed' >&2\nexit 7\n");
+        let request = install_request("server");
+        let mut events = Vec::new();
+
+        let result = install_opensui_over_ssh_with_ssh_binary(&request, &fake, |stream, line| {
+            events.push((stream.to_owned(), line.to_owned()));
+        })
+        .expect("nonzero remote installer still returns a structured result");
+
+        assert!(!result.success);
+        assert_eq!(result.exit_code, Some(7));
+        assert!(!result.service_enabled);
+        assert!(result
+            .error
+            .expect("failure error is present")
+            .contains("code 7"));
+        assert_eq!(result.log_lines, ["download failed"]);
+        assert_eq!(
+            events,
+            [("stderr".to_owned(), "download failed".to_owned())]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_over_ssh_enforces_timeout_and_kills_child() {
+        let temp = TestTempDir::new("install-timeout");
+        let fake = write_fake_ssh(&temp.path, "exec sleep 30\n");
+        let request = install_request("server");
+        let started = Instant::now();
+
+        let result = install_opensui_over_ssh_internal(
+            &request,
+            &fake,
+            Duration::from_millis(100),
+            |_, _| {},
+        )
+        .expect("timeout returns a structured result");
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!result.success);
+        assert_eq!(result.exit_code, None);
+        assert!(result
+            .error
+            .expect("timeout error is present")
+            .contains("timed out"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_over_ssh_bounds_retained_tail_to_two_hundred_lines() {
+        let temp = TestTempDir::new("install-tail");
+        let fake = write_fake_ssh(
+            &temp.path,
+            "i=0\nwhile [ $i -lt 250 ]; do\n    echo line-$i\n    i=$((i + 1))\ndone\nexit 0\n",
+        );
+        let request = install_request("server");
+        let mut callback_lines = 0_usize;
+
+        let result = install_opensui_over_ssh_with_ssh_binary(&request, &fake, |_, _| {
+            callback_lines += 1;
+        })
+        .expect("fake installer succeeds");
+
+        assert!(result.success);
+        assert_eq!(callback_lines, 250);
+        assert_eq!(result.log_lines.len(), INSTALL_TAIL_MAX_LINES);
+        assert_eq!(
+            result.log_lines.first().map(String::as_str),
+            Some("line-50")
+        );
+        assert_eq!(
+            result.log_lines.last().map(String::as_str),
+            Some("line-249")
+        );
+        assert!(result.log_lines.iter().map(String::len).sum::<usize>() <= INSTALL_TAIL_MAX_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_over_ssh_drains_bounded_channel_when_output_floods() {
+        let temp = TestTempDir::new("install-flood");
+        let fake = write_fake_ssh(
+            &temp.path,
+            "i=0
+while [ $i -lt 1000 ]; do
+    echo flood-$i
+    i=$((i + 1))
+done
+exit 0
+",
+        );
+        let request = install_request("server");
+        let mut callback_lines = 0_usize;
+
+        let result =
+            install_opensui_over_ssh_internal(&request, &fake, Duration::from_secs(10), |_, _| {
+                callback_lines += 1;
+            })
+            .expect("flooding fake installer completes");
+
+        assert!(result.success);
+        assert_eq!(callback_lines, 1000);
+        assert_eq!(result.log_lines.len(), INSTALL_TAIL_MAX_LINES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_over_ssh_rejects_injectable_target_and_version_before_launching_ssh() {
+        let temp = TestTempDir::new("install-validation");
+        let capture = prepare_capture(&temp);
+        let fake = write_fake_ssh(&temp.path, &capture_prefix(&capture));
+        let mut bad_target = install_request("server;rm -rf /");
+        bad_target.version = Some("v1.2.3".to_owned());
+        assert!(install_opensui_over_ssh_with_ssh_binary(&bad_target, &fake, |_, _| {}).is_err());
+
+        let mut bad_version = install_request("server");
+        bad_version.version = Some("v1.2.3;rm".to_owned());
+        assert!(install_opensui_over_ssh_with_ssh_binary(&bad_version, &fake, |_, _| {}).is_err());
+        assert!(!capture.join("count").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_starts_lists_deduplicates_and_stops_fake_tunnel() {
+        let temp = TestTempDir::new("tunnel-lifecycle");
+        let capture = prepare_capture(&temp);
+        let fake = write_fake_ssh(
+            &temp.path,
+            &format!("{}exec sleep 30\n", capture_prefix(&capture)),
+        );
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+
+        let info = supervisor
+            .start_tunnel("server", None, Some(4310))
+            .expect("fake tunnel starts");
+        assert_eq!(info.target, "server");
+        assert_eq!(info.remote_port, 4310);
+        assert!(info.local_port >= 1024);
+        assert!(info.pid > 0);
+
+        let duplicate = supervisor
+            .start_tunnel("server", Some(49000), Some(9999))
+            .expect("active duplicate returns existing tunnel info");
+        assert_eq!(duplicate, info);
+        assert_eq!(supervisor.list_tunnels(), vec![info.clone()]);
+
+        wait_for_capture(&capture);
+        let args = read_captured_args(&capture);
+        assert_eq!(args.len(), 16);
+        assert_eq!(
+            args[..13],
+            [
+                "-N",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "ConnectTimeout=10",
+                "-L"
+            ]
+        );
+        assert_eq!(
+            args[13],
+            format!("127.0.0.1:{}:127.0.0.1:4310", info.local_port)
+        );
+        assert_eq!(args[14], "--");
+        assert_eq!(args[15], "server");
+
+        assert!(supervisor.stop_tunnel("server").expect("fake tunnel stops"));
+        assert!(supervisor.list_tunnels().is_empty());
+        assert!(!supervisor
+            .stop_tunnel("server")
+            .expect("stopping an absent tunnel is a clean false"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_rejects_reusing_a_managed_local_port_for_another_target() {
+        let temp = TestTempDir::new("tunnel-port-conflict");
+        let fake = write_fake_ssh(&temp.path, "exec sleep 30\n");
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+        let first = supervisor
+            .start_tunnel("server-a", Some(49152), None)
+            .expect("first tunnel starts");
+
+        let error = supervisor
+            .start_tunnel("server-b", Some(first.local_port), None)
+            .expect_err("second target cannot reuse the managed local port");
+        assert!(error.contains("already used"));
+        assert_eq!(supervisor.list_tunnels().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_reaps_exited_children_before_reusing_target() {
+        let temp = TestTempDir::new("tunnel-reap");
+        let fake = write_fake_ssh(&temp.path, "exit 0\n");
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+
+        supervisor
+            .start_tunnel("server", None, None)
+            .expect("short-lived fake tunnel starts");
+        for _ in 0..100 {
+            if supervisor.list_tunnels().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(supervisor.list_tunnels().is_empty());
+
+        supervisor
+            .start_tunnel("server", None, None)
+            .expect("target can be reused after child is reaped");
+    }
+
+    #[test]
+    fn tunnel_supervisor_rejects_invalid_targets_zero_remote_and_privileged_local_ports() {
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(Path::new("definitely-not-ssh"));
+        assert!(supervisor
+            .start_tunnel("-oProxyCommand=bad", None, None)
+            .is_err());
+        assert!(supervisor.start_tunnel("server", None, Some(0)).is_err());
+        assert!(supervisor.start_tunnel("server", Some(1023), None).is_err());
+        assert!(supervisor.start_tunnel("server", Some(0), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_stop_all_and_drop_clean_up_fake_children() {
+        let temp = TestTempDir::new("tunnel-drop");
+        let fake = write_fake_ssh(&temp.path, "exec sleep 30\n");
+        {
+            let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+            let first = supervisor
+                .start_tunnel("server-a", None, None)
+                .expect("first fake tunnel starts");
+            let second = supervisor
+                .start_tunnel("server-b", None, None)
+                .expect("second fake tunnel starts");
+            assert_eq!(supervisor.list_tunnels().len(), 2);
+            assert_ne!(first.pid, second.pid);
+            supervisor.stop_all();
+            assert!(supervisor.list_tunnels().is_empty());
+            assert!(supervisor.start_tunnel("server-a", None, None).is_err());
+        }
+
+        let pid;
+        {
+            let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+            let third = supervisor
+                .start_tunnel("server-c", None, None)
+                .expect("third fake tunnel starts");
+            assert!(third.pid > 0);
+            pid = third.pid;
+        }
+        let _ = pid;
+
+        #[cfg(target_os = "linux")]
+        {
+            thread::sleep(Duration::from_millis(80));
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "fake ssh child pid {pid} survived supervisor drop"
+            );
+        }
+    }
+
+    #[test]
+    fn tail_log_enforces_line_and_byte_bounds() {
+        let mut tail = TailLog::default();
+        for index in 0..210 {
+            tail.push(&format!("line-{index}"));
+        }
+        assert_eq!(tail.lines.len(), INSTALL_TAIL_MAX_LINES);
+        assert_eq!(tail.lines.first().map(String::as_str), Some("line-10"));
+        assert!(tail.bytes <= INSTALL_TAIL_MAX_BYTES);
+
+        let mut byte_tail = TailLog::default();
+        byte_tail.push(&"x".repeat(INSTALL_TAIL_MAX_BYTES + 100));
+        assert_eq!(byte_tail.lines.len(), 1);
+        assert!(byte_tail.bytes <= INSTALL_TAIL_MAX_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_probe_and_install_scripts_pass_posix_sh_syntax_check() {
+        let temp = TestTempDir::new("remote-script-syntax");
+        for (name, script) in [
+            ("probe.sh", REMOTE_PROBE_SCRIPT.to_owned()),
+            (
+                "install.sh",
+                build_remote_install_script(&install_request("server")),
+            ),
+        ] {
+            let path = temp.path.join(name);
+            write_test_file(&path, &script);
+            let output = std::process::Command::new("sh")
+                .arg("-n")
+                .arg(&path)
+                .output()
+                .expect("POSIX sh syntax checker runs");
+            assert!(
+                output.status.success(),
+                "{name} failed POSIX sh syntax check: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn remote_probe_script_is_fixed_read_only_sh_and_contains_required_keys() {
+        for key in [
+            "OPENSUI_PROBE_OS",
+            "OPENSUI_PROBE_ARCH",
+            "OPENSUI_PROBE_SYSTEMD",
+            "OPENSUI_PROBE_BIN",
+            "OPENSUI_PROBE_VERSION",
+            "OPENSUI_PROBE_DAEMON_HEALTHY",
+        ] {
+            assert!(
+                REMOTE_PROBE_SCRIPT.contains(key),
+                "probe script lacks {key}"
+            );
+        }
+        assert!(!REMOTE_PROBE_SCRIPT.contains("sudo"));
+        assert!(!REMOTE_PROBE_SCRIPT.contains("rm "));
+    }
+}
