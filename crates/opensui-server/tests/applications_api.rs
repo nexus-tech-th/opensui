@@ -154,13 +154,20 @@ fn vault_entry_count(root: &Path) -> usize {
     vault.as_object().unwrap().len()
 }
 
+#[derive(Clone)]
+struct NotesFixture {
+    calls: Arc<AtomicUsize>,
+    header: &'static str,
+    value: String,
+}
+
 async fn notes_server(
-    State(calls): State<Arc<AtomicUsize>>,
+    State(fixture): State<NotesFixture>,
     headers: HeaderMap,
     Json(rpc): Json<Value>,
 ) -> Response {
-    if headers.get("authorization").and_then(|v| v.to_str().ok())
-        != Some(&format!("Bearer {APP_KEY}"))
+    if headers.get(fixture.header).and_then(|v| v.to_str().ok()) != Some(fixture.value.as_str())
+        || (fixture.header != "authorization" && headers.contains_key("authorization"))
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -173,7 +180,7 @@ async fn notes_server(
             json!({"tools":[{"name":"read_note","description":"Read a note","inputSchema":{"type":"object"}}]})
         }
         Some("tools/call") if rpc["params"]["name"] == "read_note" => {
-            calls.fetch_add(1, Ordering::SeqCst);
+            fixture.calls.fetch_add(1, Ordering::SeqCst);
             json!({"content":[{"type":"text","text":format!("meeting notes for {} ({APP_KEY})", rpc["params"]["arguments"]["topic"])}]})
         }
         _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -181,16 +188,27 @@ async fn notes_server(
     Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":result})).into_response()
 }
 
-#[tokio::test]
-async fn applications_persist_and_enforce_droplet_access_at_call_time() {
+async fn serve_notes(
+    header: &'static str,
+    value: String,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let mock = Router::new()
         .route("/mcp", post(notes_server))
-        .with_state(calls.clone());
+        .with_state(NotesFixture {
+            calls: calls.clone(),
+            header,
+            value,
+        });
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    (url, calls, server)
+}
 
+#[tokio::test]
+async fn applications_persist_and_enforce_droplet_access_at_call_time() {
+    let (url, calls, server) = serve_notes("authorization", format!("Bearer {APP_KEY}")).await;
     let root = tempfile::tempdir().unwrap();
     let first = engine(root.path()).await;
     let (agent, thread) = droplet(&first, root.path(), "Notes").await;
@@ -405,6 +423,65 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(vault_entry_count(root.path()), 0);
+    assert_artifacts_are_redacted(root.path());
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_header_catalog_install_survives_concurrent_retries_and_daemon_restart() {
+    let (url, _, server) = serve_notes("x-api-key", APP_KEY.into()).await;
+    let root = tempfile::tempdir().unwrap();
+    let router = build_router(engine(root.path()).await);
+    let request_id = uuid::Uuid::new_v4();
+    let install = json!({
+        "slug": "exa", "url": url, "client_request_id": request_id, "credentials": {"x-api-key": APP_KEY}
+    });
+    let (first, concurrent) = tokio::join!(
+        operator(&router, Method::POST, API, install.clone()),
+        operator(&router, Method::POST, API, install),
+    );
+    let app = &first["application"];
+    assert_eq!(app["id"], concurrent["application"]["id"]);
+    assert_eq!(app["header_prefixes"]["x-api-key"], "");
+    assert_eq!(vault_entry_count(root.path()), 1);
+    drop(router);
+
+    // The browser has cleared its write-only input by the time it retries.
+    let router = build_router(engine(root.path()).await);
+    let replay = operator(
+        &router,
+        Method::POST,
+        API,
+        json!({"slug": "exa", "url": url, "client_request_id": request_id}),
+    )
+    .await;
+    assert_eq!(replay["application"]["id"], app["id"]);
+    assert_eq!(replay["application"]["has_credentials"], true);
+    let directory = operator(&router, Method::GET, API, Value::Null).await;
+    assert_eq!(directory["applications"].as_array().unwrap().len(), 1);
+    let path = format!("{API}/{}/probe", app["id"].as_str().unwrap());
+    let probe = operator(&router, Method::POST, &path, json!({})).await;
+    assert_eq!(probe["application"]["status"], "connected");
+    assert_eq!(probe["tools"][0]["name"], "read_note");
+
+    let second = operator(
+        &router,
+        Method::POST,
+        API,
+        json!({"slug": "exa", "client_request_id": uuid::Uuid::new_v4()}),
+    )
+    .await;
+    assert_ne!(app["id"], second["application"]["id"]);
+    let (status, _) = request(
+        &router,
+        OPERATOR,
+        Method::POST,
+        API,
+        json!({"slug": "exa", "client_request_id": APP_KEY}),
+    )
+    .await;
+    assert!(status.is_client_error());
+    assert_eq!(vault_entry_count(root.path()), 1);
     assert_artifacts_are_redacted(root.path());
     server.abort();
 }

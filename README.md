@@ -14,7 +14,7 @@ The current daily-driver slice already includes:
 - **Chat with Queue / Steer / Restart:** queue follow-ups first-in-first-out, steer the active turn, or restart with fresh provider context while keeping durable thread history.
 - **Provider Accounts Hub:** Settings → Providers & Accounts supports in-app browser OAuth, device-code sign-in, and vault-backed API keys rather than hand-editing daemon environment files.
 - **46-Agent ACP Registry:** sync, inspect, install, and auto-update the official cross-provider ACP agent catalog.
-- **Applications** connect Droplets that use an MCP-capable provider to tools over HTTP or a local stdio process. Open **Apps → App Directory** to install an application, store its credentials in the vault, choose the Droplets that may use it, and discover its tools. On a phone, open **More → Applications**.
+- **Applications** connect Droplets to MCP tools over HTTP or a local stdio process. Open **Apps → App Directory** to choose from 25 integrations or add a custom server. On a phone, open **More → Applications**.
 - **Per-Thread Model / Effort Switching:** choose the provider, model, and reasoning effort for each thread without rewriting the agent.
 - **Projects + LINE OA Multi-Agent:** group repositories into projects, assign agent rosters, and route LINE OA group or channel work to the right teammates.
 - **Missions DAG:** durable long-running mission graphs with visible dependencies, progress, and recovery state.
@@ -182,6 +182,8 @@ opensui status
 opensui apps catalog
 opensui apps install github
 opensui apps list
+opensui apps probe <application-id>
+opensui apps permissions <application-id> --allow <tool-name>
 opensui agent list
 opensui agent create --name Mizu
 opensui thread list
@@ -200,6 +202,8 @@ opensui pr list
 opensui pr guide <pr-id>
 opensui pr review <pr-id> --decision approve --comment "Looks good"
 ```
+
+For an application that requires a key or access token, obtain it from the provider and save it in the application's Vault field. Run **Test & Discover**, choose which Droplets may use the application, and grant them the individual tools they need. The daemon checks both permissions on each Droplet call.
 
 When developing from a checkout without installing the binary, prefix these as `cargo run -p opensui-cli -- ...`. If a command reports that an endpoint is missing, restart the daemon from the same commit as the CLI; the client intentionally fails closed instead of emulating control-plane writes offline.
 
