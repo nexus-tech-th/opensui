@@ -13,6 +13,10 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/applications", get(list).post(install))
         .route("/api/applications/{id}", patch(update).delete(uninstall))
+        .route(
+            "/api/applications/{id}/agent-tools",
+            get(agent_tools).put(set_agent_tools),
+        )
         .route("/api/applications/{id}/probe", post(probe))
         .route("/api/applications/{id}/call", post(call))
 }
@@ -77,6 +81,37 @@ async fn uninstall(
         return Err((StatusCode::NOT_FOUND, "Application not found".into()));
     }
     Ok(Json(json!({"deleted": true, "application_id": id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentToolGrants {
+    tools: Vec<String>,
+}
+
+async fn agent_tools(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let tools = state
+        .engine
+        .application_agent_tools(&id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "tools": tools })))
+}
+
+async fn set_agent_tools(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<AgentToolGrants>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let tools = state
+        .engine
+        .set_application_agent_tools(&id, input(body)?.tools)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "tools": tools })))
 }
 
 async fn probe(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {

@@ -232,6 +232,25 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
     let outsider = token(&other_thread, &other_agent, InteractionMode::Default);
     let plan = token(&thread, &agent, InteractionMode::Plan);
     let list = mcp_tool(&router, &worker, "app_list", json!({})).await;
+    let projected = list["result"]["structuredContent"]["applications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|app| app["id"] == id)
+        .unwrap();
+    for private_field in [
+        "url",
+        "args",
+        "command",
+        "credential_keys",
+        "header_prefixes",
+        "allowed_agent_ids",
+    ] {
+        assert!(
+            projected.get(private_field).is_none(),
+            "agent list exposed {private_field}"
+        );
+    }
     assert!(list["result"]["structuredContent"].to_string().contains(id));
     assert!(!mcp_tool(&router, &outsider, "app_list", json!({}))
         .await
@@ -244,6 +263,37 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         StatusCode::UNAUTHORIZED
     );
 
+    let agent_tools = format!("{path}/agent-tools");
+    assert_eq!(
+        operator(&router, Method::GET, &agent_tools, Value::Null).await["tools"],
+        json!([])
+    );
+    assert_eq!(
+        request(
+            &router,
+            &worker,
+            Method::PUT,
+            &agent_tools,
+            json!({"tools":["read_note"]})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(request(
+        &router,
+        OPERATOR,
+        Method::PUT,
+        &agent_tools,
+        json!({"tools":["unknown_tool"]})
+    )
+    .await
+    .0
+    .is_client_error());
+    let args = json!({"application_id":id,"tool_name":"read_note","arguments":{"topic":"Monday"}});
+    let no_grant = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
+    assert!(no_grant["result"]["isError"] == true || no_grant["error"].is_object());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     let call_path = format!("{path}/call");
     let body = json!({"tool_name":"read_note", "arguments":{"topic":"Tuesday"}});
     assert_eq!(
@@ -273,7 +323,21 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         .contains("Tuesday"));
     assert_eq!(vault_entry_count(root.path()), 1);
 
-    let args = json!({"application_id":id,"tool_name":"read_note","arguments":{"topic":"Monday"}});
+    assert_eq!(
+        operator(
+            &router,
+            Method::PUT,
+            &agent_tools,
+            json!({"tools":["read_note"]})
+        )
+        .await["tools"],
+        json!(["read_note"])
+    );
+    assert_eq!(
+        operator(&router, Method::GET, &agent_tools, Value::Null).await["tools"],
+        json!(["read_note"])
+    );
+
     let success = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
     assert!(success["result"]["structuredContent"]
         .to_string()
@@ -283,6 +347,18 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         let response = mcp_tool(&router, denied, "app_call_tool", args.clone()).await;
         assert!(response["result"]["isError"] == true || response["error"].is_object());
     }
+    operator(&router, Method::PUT, &agent_tools, json!({"tools":[]})).await;
+    let revoked_tool = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
+    assert!(revoked_tool["result"]["isError"] == true || revoked_tool["error"].is_object());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    operator(
+        &router,
+        Method::PUT,
+        &agent_tools,
+        json!({"tools":["read_note"]}),
+    )
+    .await;
+
     // Change the ACL after the worker token has successfully called the tool.
     operator(
         &router,
