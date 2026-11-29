@@ -155,6 +155,8 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "forge_pr_status",
             "forge_read_pr_guide",
             "sandbox_capabilities",
+            "app_list",
+            "app_call_tool",
         ],
         // Least-privilege worker catalog: read-only mission/takeover/wiki/forge visibility
         // strictly scoped by object-lineage authorization to the worker's own thread,
@@ -183,6 +185,8 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "forge_pr_status",
             "forge_read_pr_guide",
             "sandbox_capabilities",
+            "app_list",
+            "app_call_tool",
         ],
         RuntimeInstructionsProfile::Routine => vec![
             "routine_no_update",
@@ -195,6 +199,7 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
             "directive_search",
             "quota_status",
             "sandbox_capabilities",
+            "app_list",
         ],
     }
     .into_iter()
@@ -205,6 +210,21 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_tools_are_scoped_by_profile() {
+        for profile in [
+            RuntimeInstructionsProfile::Orchestrator,
+            RuntimeInstructionsProfile::Worker,
+        ] {
+            let tools = tools_for_profile(profile);
+            assert!(tools.iter().any(|tool| tool == "app_list"));
+            assert!(tools.iter().any(|tool| tool == "app_call_tool"));
+        }
+        let routine = tools_for_profile(RuntimeInstructionsProfile::Routine);
+        assert!(routine.iter().any(|tool| tool == "app_list"));
+        assert!(!routine.iter().any(|tool| tool == "app_call_tool"));
+    }
 
     #[test]
     fn expired_mcp_session_token_is_rejected() {

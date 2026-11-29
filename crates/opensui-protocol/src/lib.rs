@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod applications;
 pub mod collaboration;
 pub mod delegation;
 pub mod droplet;
@@ -12,6 +13,7 @@ pub mod thread;
 pub mod ws;
 
 pub use agent::*;
+pub use applications::*;
 pub use collaboration::*;
 pub use delegation::*;
 pub use droplet::*;

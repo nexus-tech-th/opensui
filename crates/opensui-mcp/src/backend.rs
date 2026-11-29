@@ -217,4 +217,23 @@ pub trait ControlPlaneBackend: Send + Sync {
     ) -> Result<serde_json::Value, McpError> {
         Err(McpError::Internal("not implemented by backend".into()))
     }
+
+    async fn list_applications_for_session(
+        &self,
+        _claims: &SessionClaims,
+    ) -> Result<Vec<serde_json::Value>, McpError> {
+        Ok(Vec::new())
+    }
+
+    async fn call_application_tool_for_session(
+        &self,
+        _claims: &SessionClaims,
+        _application_id: &str,
+        _tool_name: &str,
+        _arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal(
+            "applications gateway not enabled".into(),
+        ))
+    }
 }
