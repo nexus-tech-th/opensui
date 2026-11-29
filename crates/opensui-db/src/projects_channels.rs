@@ -37,6 +37,18 @@ pub struct UpsertExternalChatGroupInput {
     pub retention_days: u32,
 }
 
+/// Database-owned PATCH input for external group metadata and ACL replacement. Nested
+/// options are intentional patch semantics: outer `None` leaves the nullable value untouched,
+/// while `Some(None)` writes SQL NULL.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UpdateExternalChatGroupInput {
+    pub title: Option<String>,
+    pub default_project_id: Option<Option<String>>,
+    pub multi_project: Option<bool>,
+    pub retention_days: Option<u32>,
+    pub allowed_agent_ids: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewExternalChatMessage {
     pub group_id: String,
@@ -143,6 +155,15 @@ impl Database {
         project_id: &str,
         req: UpdateProjectRequest,
     ) -> DbResult<ProjectRecord> {
+        if req
+            .repo_path
+            .as_deref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            return Err(DbError::InvalidInput(
+                "project repo_path must not be empty".into(),
+            ));
+        }
         let current = self.get_project(project_id).await?;
         let slug = req.slug.unwrap_or(current.slug);
         let name = req.name.unwrap_or(current.name);
@@ -409,12 +430,21 @@ impl Database {
         let name = req.name.unwrap_or(current.name);
         require_nonempty(&name, "LINE channel name")?;
         let routing_mode = req.routing_mode.unwrap_or(current.routing_mode);
-        let agent_id = req.agent_id.or(current.agent_id);
+        let agent_id = match req.agent_id {
+            Some(patch) => patch,
+            None => current.agent_id,
+        };
         if let Some(agent_id) = &agent_id {
             self.get_agent(agent_id).await?;
         }
-        let bot_user_id = req.bot_user_id.or(current.bot_user_id);
-        let bot_display_name = req.bot_display_name.or(current.bot_display_name);
+        let bot_user_id = match req.bot_user_id {
+            Some(patch) => patch,
+            None => current.bot_user_id,
+        };
+        let bot_display_name = match req.bot_display_name {
+            Some(patch) => patch,
+            None => current.bot_display_name,
+        };
         let mention_aliases = req.mention_aliases.unwrap_or(current.mention_aliases);
         let owner_user_ids = req.owner_user_ids.unwrap_or(current.owner_user_ids);
         let allowed_approver_user_ids = req
@@ -494,6 +524,26 @@ impl Database {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Remove a webhook delivery claim after transient downstream processing failed. This
+    /// intentionally reopens exactly one provider event id so the platform's retry is not
+    /// swallowed as a duplicate; permanent ignore/duplicate success paths never call it.
+    pub async fn delete_webhook_event_record(
+        &self,
+        platform: &str,
+        webhook_event_id: &str,
+    ) -> DbResult<bool> {
+        require_nonempty(platform, "webhook platform")?;
+        require_nonempty(webhook_event_id, "webhook event id")?;
+        let result = sqlx::query(
+            "DELETE FROM external_webhook_events WHERE platform = ? AND webhook_event_id = ?",
+        )
+        .bind(platform)
+        .bind(webhook_event_id)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn upsert_external_chat_group(
         &self,
         input: UpsertExternalChatGroupInput,
@@ -562,6 +612,99 @@ impl Database {
         row.map(row_to_external_group).transpose()
     }
 
+    pub async fn list_external_chat_groups(&self) -> DbResult<Vec<ExternalChatGroupRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM external_chat_groups ORDER BY last_message_at DESC NULLS LAST, updated_at DESC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_external_group).collect()
+    }
+
+    pub async fn list_external_chat_groups_for_project(
+        &self,
+        project_id: &str,
+    ) -> DbResult<Vec<ExternalChatGroupRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM external_chat_groups
+            WHERE default_project_id = ?
+            ORDER BY last_message_at DESC NULLS LAST, updated_at DESC
+            "#,
+        )
+        .bind(project_id)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_external_group).collect()
+    }
+
+    pub async fn count_external_messages_for_group(&self, group_id: &str) -> DbResult<i64> {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM external_chat_messages WHERE group_id = ?",
+        )
+        .bind(group_id)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(count)
+    }
+
+    /// Atomically patch external-group metadata and, when supplied, replace its agent ACL in
+    /// the same immediate transaction. Nullable `default_project_id` uses double-option patch
+    /// semantics so `Some(None)` is a genuine SQL NULL write rather than an absent field.
+    pub async fn update_external_chat_group(
+        &self,
+        group_id: &str,
+        input: UpdateExternalChatGroupInput,
+    ) -> DbResult<ExternalChatGroupRecord> {
+        let current = self.get_external_chat_group(group_id).await?;
+        let title = input.title.or(current.title);
+        let default_project_id = match input.default_project_id {
+            Some(patch) => patch,
+            None => current.default_project_id,
+        };
+        if let Some(project_id) = default_project_id.as_deref() {
+            self.get_project(project_id).await?;
+        }
+        let multi_project = input.multi_project.unwrap_or(current.multi_project);
+        let retention_days = input.retention_days.unwrap_or(current.retention_days);
+
+        let access_replacement = input.allowed_agent_ids.map(|agent_ids| {
+            let mut unique = agent_ids;
+            unique.sort();
+            unique.dedup();
+            unique
+        });
+        if let Some(agent_ids) = access_replacement.as_deref() {
+            for agent_id in agent_ids {
+                self.get_agent(agent_id).await?;
+            }
+        }
+
+        let now = fmt_dt(Utc::now());
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            r#"
+            UPDATE external_chat_groups
+            SET title = ?, default_project_id = ?, multi_project = ?, retention_days = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(title)
+        .bind(default_project_id)
+        .bind(if multi_project { 1i64 } else { 0i64 })
+        .bind(retention_days as i64)
+        .bind(&now)
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(agent_ids) = access_replacement.as_deref() {
+            replace_external_group_agent_access_in_conn(&mut tx, group_id, agent_ids, &now)
+                .await?;
+        }
+        tx.commit().await?;
+        self.get_external_chat_group(group_id).await
+    }
+
     /// Replace the set of agents admitted to a group. Existing permission flags are
     /// preserved for members that remain; newly admitted members receive read+reply access.
     pub async fn set_external_group_agent_access(
@@ -579,37 +722,7 @@ impl Database {
 
         let now = fmt_dt(Utc::now());
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        if unique.is_empty() {
-            sqlx::query("DELETE FROM external_group_agent_access WHERE group_id = ?")
-                .bind(group_id)
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            let placeholders = vec!["?"; unique.len()].join(", ");
-            let delete_sql = format!(
-                "DELETE FROM external_group_agent_access WHERE group_id = ? AND agent_id NOT IN ({placeholders})"
-            );
-            let mut delete_query = sqlx::query(&delete_sql).bind(group_id);
-            for agent_id in &unique {
-                delete_query = delete_query.bind(agent_id);
-            }
-            delete_query.execute(&mut *tx).await?;
-        }
-        for agent_id in &unique {
-            sqlx::query(
-                r#"
-                INSERT INTO external_group_agent_access (
-                    group_id, agent_id, can_read_history, can_reply, created_at
-                ) VALUES (?, ?, 1, 1, ?)
-                ON CONFLICT(group_id, agent_id) DO NOTHING
-                "#,
-            )
-            .bind(group_id)
-            .bind(agent_id)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-        }
+        replace_external_group_agent_access_in_conn(&mut tx, group_id, &unique, &now).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1100,6 +1213,67 @@ impl Database {
         .await?;
         row.map(row_to_pending_action).transpose()
     }
+
+    /// Compensating rollback for a resolution winner whose downstream durable thread binding
+    /// failed. Only the atomic winner's `APPROVED` row can be reopened; already rejected,
+    /// cancelled, expired, or concurrently re-resolved rows are never mutated.
+    pub async fn reopen_pending_channel_action_to_pending(
+        &self,
+        action_id: &str,
+    ) -> DbResult<Option<PendingChannelActionRecord>> {
+        let row = sqlx::query(
+            r#"
+            UPDATE pending_channel_actions
+            SET status = 'PENDING', resolved_by = NULL, resolved_at = NULL
+            WHERE id = ? AND status = 'APPROVED'
+            RETURNING *
+            "#,
+        )
+        .bind(action_id)
+        .fetch_optional(self.pool())
+        .await?;
+        row.map(row_to_pending_action).transpose()
+    }
+}
+
+async fn replace_external_group_agent_access_in_conn(
+    conn: &mut sqlx::SqliteConnection,
+    group_id: &str,
+    agent_ids: &[String],
+    now: &str,
+) -> DbResult<()> {
+    if agent_ids.is_empty() {
+        sqlx::query("DELETE FROM external_group_agent_access WHERE group_id = ?")
+            .bind(group_id)
+            .execute(&mut *conn)
+            .await?;
+    } else {
+        let placeholders = vec!["?"; agent_ids.len()].join(", ");
+        let delete_sql = format!(
+            "DELETE FROM external_group_agent_access WHERE group_id = ? AND agent_id NOT IN ({placeholders})"
+        );
+        let mut delete_query = sqlx::query(&delete_sql).bind(group_id);
+        for agent_id in agent_ids {
+            delete_query = delete_query.bind(agent_id);
+        }
+        delete_query.execute(&mut *conn).await?;
+    }
+    for agent_id in agent_ids {
+        sqlx::query(
+            r#"
+            INSERT INTO external_group_agent_access (
+                group_id, agent_id, can_read_history, can_reply, created_at
+            ) VALUES (?, ?, 1, 1, ?)
+            ON CONFLICT(group_id, agent_id) DO NOTHING
+            "#,
+        )
+        .bind(group_id)
+        .bind(agent_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 fn row_to_project(row: sqlx::sqlite::SqliteRow) -> DbResult<ProjectRecord> {
@@ -1565,6 +1739,161 @@ mod tests {
         assert!(db.delete_line_channel(&channel.id).await.unwrap());
         assert!(db.delete_project(&project.id).await.unwrap());
         assert!(!db.delete_project(&project.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn nullable_patch_fields_preserve_existing_values_and_json_null_writes_sql_null() {
+        let (_dir, db) = wal_test_db().await;
+        let agent = create_test_agent(&db, "patch-agent").await;
+        let project = db
+            .create_project(project_request("patch-project"))
+            .await
+            .unwrap();
+        let channel = db
+            .create_line_channel(line_channel_request(Some(agent.id.clone())))
+            .await
+            .unwrap();
+        let group = create_group(&db, "Cpatch", Some(project.id.clone())).await;
+
+        let preserved_channel = db
+            .update_line_channel(&channel.id, UpdateLineChannelRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            preserved_channel.agent_id.as_deref(),
+            Some(agent.id.as_str())
+        );
+        assert_eq!(preserved_channel.bot_user_id.as_deref(), Some("Ubot"));
+        assert_eq!(
+            preserved_channel.bot_display_name.as_deref(),
+            Some("Sui Bot")
+        );
+
+        let cleared_channel = db
+            .update_line_channel(
+                &channel.id,
+                UpdateLineChannelRequest {
+                    agent_id: Some(None),
+                    bot_user_id: Some(None),
+                    bot_display_name: Some(None),
+                    ..UpdateLineChannelRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared_channel.agent_id, None);
+        assert_eq!(cleared_channel.bot_user_id, None);
+        assert_eq!(cleared_channel.bot_display_name, None);
+
+        let reset_channel = db
+            .update_line_channel(
+                &channel.id,
+                UpdateLineChannelRequest {
+                    agent_id: Some(Some(agent.id.clone())),
+                    bot_user_id: Some(Some("Ubot2".into())),
+                    bot_display_name: Some(Some("Sui Bot 2".into())),
+                    ..UpdateLineChannelRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_channel.agent_id.as_deref(), Some(agent.id.as_str()));
+        assert_eq!(reset_channel.bot_user_id.as_deref(), Some("Ubot2"));
+        assert_eq!(reset_channel.bot_display_name.as_deref(), Some("Sui Bot 2"));
+
+        let preserved_group = db
+            .update_external_chat_group(&group.id, UpdateExternalChatGroupInput::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            preserved_group.default_project_id.as_deref(),
+            Some(project.id.as_str())
+        );
+        let cleared_group = db
+            .update_external_chat_group(
+                &group.id,
+                UpdateExternalChatGroupInput {
+                    default_project_id: Some(None),
+                    ..UpdateExternalChatGroupInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared_group.default_project_id, None);
+        let reset_group = db
+            .update_external_chat_group(
+                &group.id,
+                UpdateExternalChatGroupInput {
+                    default_project_id: Some(Some(project.id.clone())),
+                    ..UpdateExternalChatGroupInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reset_group.default_project_id.as_deref(),
+            Some(project.id.as_str())
+        );
+
+        assert!(db
+            .update_project(
+                &project.id,
+                UpdateProjectRequest {
+                    repo_path: Some("   ".into()),
+                    ..UpdateProjectRequest::default()
+                },
+            )
+            .await
+            .is_err());
+        let unchanged_project = db.get_project(&project.id).await.unwrap();
+        assert_eq!(
+            unchanged_project.repo_path,
+            Some(format!("/repos/{}", project.slug))
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_event_claim_delete_reopens_retry_and_group_message_count_is_exact() {
+        let (_dir, db) = wal_test_db().await;
+        let group = create_group(&db, "Ccount", None).await;
+        assert!(db
+            .record_webhook_event_once("line", "evt-retry", None)
+            .await
+            .unwrap());
+        assert!(db
+            .delete_webhook_event_record("line", "evt-retry")
+            .await
+            .unwrap());
+        assert!(db
+            .record_webhook_event_once("line", "evt-retry", None)
+            .await
+            .unwrap());
+        assert!(!db
+            .record_webhook_event_once("line", "evt-retry", None)
+            .await
+            .unwrap());
+
+        assert_eq!(
+            db.count_external_messages_for_group(&group.id)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(db
+            .insert_external_chat_message_dedup(external_message(
+                &group.id,
+                "count-1",
+                "count me",
+                timestamp(1),
+            ))
+            .await
+            .unwrap());
+        assert_eq!(
+            db.count_external_messages_for_group(&group.id)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]
