@@ -348,7 +348,7 @@ describe('droplet studio', () => {
     const harness = await openStudio('live_agent');
     fireEvent.click(screen.getByRole('button', { name: 'Needs You' }));
     expect(harness.value().state.agents[0].status).toBe('IDLE');
-    expect(field(/Workspace path/).disabled).toBe(true);
+    expect(field(/Workspace path/).disabled).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: /Cyber Mercury/ }));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));

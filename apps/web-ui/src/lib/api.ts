@@ -28,6 +28,8 @@ import type {
   CreateNotificationWebhookRequest,
   CreatePlaybookRequest,
   CreateProjectRequest,
+  CreateProviderInstanceRequest,
+  CreateThreadRequest,
   CreateSecretRequest,
   CreateSecretRequestInput,
   CreateSecretResponse,
@@ -76,7 +78,10 @@ import type {
   ProjectResponse,
   ProjectSummary,
   PostChannelMessageRequest,
+  ProviderAuthSessionPublic,
   ProviderCapability,
+  ProviderCatalogEntry,
+  ProviderInstance,
   QueuedMailboxMessageDto,
   QuotaCostsResponse,
   QuotaLimitsResponse,
@@ -100,12 +105,17 @@ import type {
   ThreadMessage,
   ThreadOrganizeRequest,
   ThreadSearchHitDto,
+  StartProviderLoginRequest,
+  SubmitProviderLoginRequest,
   TrackForgePrRequest,
   TurnCheckpoint,
   UpdateAgentRequest,
+  UpdateProviderInstanceRequest,
+  UpdateThreadExecutionRequest,
   UpdateExternalChatGroupRequest,
   UpdateLineChannelRequest,
   UpdateProjectRequest,
+  ValidateDirResponse,
   WikiPageDetailDto,
   WikiPagesResponseDto,
   WikiRegenerateResponseDto,
@@ -751,14 +761,56 @@ export const api = {
   getAuthSessionSnapshot,
   subscribeAuthFailure,
 
-  listAgents: () => request<Agent[]>('/api/agents'),
+  listAgents: (includeArchived = false) => request<Agent[]>(`/api/agents${includeArchived ? '?include_archived=true' : ''}`),
   createAgent: (body: CreateAgentRequest) => post<Agent>('/api/agents', body),
   updateAgent: (agentId: string, body: UpdateAgentRequest) => patch<Agent>(`/api/agents/${encodeId(agentId)}`, body),
+  archiveAgent: (agentId: string, force = false) =>
+    request<{ archived: boolean; agent: Agent }>(`/api/agents/${encodeId(agentId)}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
+  restoreAgent: (agentId: string) => post<Agent>(`/api/agents/${encodeId(agentId)}/restore`),
   pauseAllAgents: () => post<PauseAllAgentsResponse>('/api/agents/pause-all'),
 
+  listProviderInstances: () =>
+    request<{ instances: ProviderInstance[]; catalog: ProviderCatalogEntry[] }>('/api/provider-instances'),
+  createProviderInstance: (body: CreateProviderInstanceRequest) =>
+    post<{ instance: ProviderInstance }>('/api/provider-instances', body, {
+      suppressErrorBody: true,
+      redactSecrets: body.api_key ? [body.api_key] : [],
+    }),
+  updateProviderInstance: (id: string, body: UpdateProviderInstanceRequest) =>
+    patch<{ instance: ProviderInstance }>(`/api/provider-instances/${encodeId(id)}`, body, {
+      suppressErrorBody: true,
+      redactSecrets: body.api_key ? [body.api_key] : [],
+    }),
+  deleteProviderInstance: (id: string) =>
+    del<{ deleted: boolean; instance_id: string }>(`/api/provider-instances/${encodeId(id)}`),
+  probeProviderInstance: (id: string) =>
+    post<{ instance: ProviderInstance; discovered_models: string[]; binary_available: boolean; summary: string }>(
+      `/api/provider-instances/${encodeId(id)}/probe`,
+    ),
+  startProviderLogin: (id: string, body: StartProviderLoginRequest = {}) =>
+    post<{ session: ProviderAuthSessionPublic }>(`/api/provider-instances/${encodeId(id)}/login/start`, body),
+  pollProviderLogin: (id: string, sessionId: string) =>
+    request<{ session: ProviderAuthSessionPublic; instance: ProviderInstance }>(
+      `/api/provider-instances/${encodeId(id)}/login/${encodeId(sessionId)}`,
+    ),
+  submitProviderLogin: (id: string, sessionId: string, body: SubmitProviderLoginRequest) =>
+    post<{ session: ProviderAuthSessionPublic; instance: ProviderInstance }>(
+      `/api/provider-instances/${encodeId(id)}/login/${encodeId(sessionId)}/submit`,
+      body,
+      {
+        suppressErrorBody: true,
+        redactSecrets: [body.callback_url, body.code].filter((value): value is string => Boolean(value)),
+      },
+    ),
+  logoutProviderInstance: (id: string) =>
+    post<{ instance: ProviderInstance }>(`/api/provider-instances/${encodeId(id)}/logout`),
+  validateDir: (path: string) => post<ValidateDirResponse>('/api/fs/validate-dir', { path }),
+
   listThreads: () => request<Thread[]>('/api/threads'),
-  createThread: (body: { agent_id: string; title: string; repo_path: string | null; parent_thread_id?: string }) =>
+  createThread: (body: CreateThreadRequest) =>
     post<Thread>('/api/threads', body),
+  updateThreadExecution: (threadId: string, body: UpdateThreadExecutionRequest) =>
+    patch<Thread>(`/api/threads/${encodeId(threadId)}/execution`, body),
   forkThread: (threadId: string, body: ThreadForkRequest = {}) =>
     post<Thread>(`/api/threads/${encodeId(threadId)}/fork`, body),
   listMessages: (threadId: string) => request<ThreadMessage[]>(`/api/threads/${encodeId(threadId)}/messages`),
@@ -935,6 +987,10 @@ export const api = {
   installAcpAgent: (id: string, opts: InstallAcpAgentOptions = {}) =>
     post<AcpAgentInstallResponseDto>(`/api/acp/registry/${encodeId(id)}/install`, opts),
   rollbackAcpAgent: (id: string) => post<AcpAgentInstallResponseDto>(`/api/acp/registry/${encodeId(id)}/rollback`),
+  uninstallAcpAgent: (id: string) =>
+    post<{ uninstalled: boolean; agent_id: string; catalog: AcpRegistryCatalogDto }>(`/api/acp/registry/${encodeId(id)}/uninstall`),
+  updateAcpAgentConfig: (id: string, body: unknown) =>
+    patch<{ agent_id: string; override: unknown; catalog: AcpRegistryCatalogDto }>(`/api/acp/registry/${encodeId(id)}/config`, body),
   autoUpdateAcpRegistry: () => postOrQueue<AcpSyncReportDto>('/api/acp/registry/auto-update'),
 
   listNotificationWebhooks: async (): Promise<NotificationWebhookDto[]> =>

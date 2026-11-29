@@ -10,6 +10,7 @@ import { DropletView, useDropletOccluder } from '../sui-droplet-3d';
 import { PanelError } from '../ui/PanelError';
 import { StatusDot } from '../ui/primitives';
 import { ChannelsSection } from './ChannelsSection';
+import { NewThreadControl } from './ChatThreadControls';
 import { deriveWorkspaceFolders, findFolderForAgent, flattenFolders, moveAgentToFolder, type FlatFolder, type FolderNode } from './folders';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -555,6 +556,10 @@ export function Sidebar() {
             <Plus className="size-4" />
             New Droplet
           </button>
+          {(() => {
+            const selectedAgent = state.agents.find((agent) => agent.id === state.selectedAgentId);
+            return selectedAgent ? <NewThreadControl agent={selectedAgent} compact /> : null;
+          })()}
           {/* The phone tab bar has no room for these, so they live with the drawer. */}
           <button type="button" onClick={() => setActiveView('settings')} className="icon-button size-11 md:hidden" aria-label="Open settings" title="Settings">
             <Settings className="size-[18px]" />

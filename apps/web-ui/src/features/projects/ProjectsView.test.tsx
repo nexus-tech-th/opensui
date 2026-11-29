@@ -6,7 +6,7 @@ import {
   createDemoProjectAssignments,
   createDemoProjects,
 } from '../../lib/demo-data';
-import { agent, installFakeDaemon, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
+import { agent, installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
 import { ProjectsView } from './ProjectsView';
 
 function seedProjects(daemon: FakeDaemon) {
@@ -167,4 +167,14 @@ describe('Team Projects workspace', () => {
     });
     await waitFor(() => expect(screen.queryByText(/@kori start the Login parity follow-up./)).toBeNull());
   });
+  it('uses clean upgrade copy without internal workstream codes when projects are unsupported', async () => {
+    const daemon = installFakeDaemon();
+    daemon.on('GET /api/projects', () => json({ error: 'not_found' }, 404));
+    const harness = renderWithWorkspace(<ProjectsView />);
+    await harness.ready('live');
+    expect(await screen.findByText('This daemon does not expose the Team Projects API yet. Upgrade the daemon to manage team projects here.')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('LP-W4');
+  });
+
+
 });

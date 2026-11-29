@@ -1,13 +1,14 @@
-import { useRef, useState, type ReactNode } from 'react';
-import { Copy, Plus, RotateCcw, Save, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, Loader2, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
 import { EyePair } from '../../components/sui-droplet-3d/CssDroplet';
 import { EYE_STYLES } from '../../components/sui-droplet-3d/eyes';
 import { silhouettePath } from '../../components/sui-droplet-3d/profiles';
 import { PanelError } from '../../components/ui/PanelError';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
+import { api } from '../../lib/api';
 import { defaultDroplet } from '../../lib/demo-data';
-import { cx, mixHex, statusLabel } from '../../lib/utils';
+import { cx, isActiveStatus, mixHex, statusLabel } from '../../lib/utils';
 import { ACCESS_POLICIES, ACCESS_POLICY_LABELS, firstAvailableProvider, isAbsoluteWorkspacePath } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import {
@@ -22,12 +23,15 @@ import {
   type DropletParticles,
   type DropletShape,
   type ExecutionRole,
+  type ModelTarget,
   type RestingExpression,
   type ProviderCapability,
   type SuiDropletConfig,
   type UpdateAgentRequest,
 } from '../../types/protocol';
 import { AcpRegistryPicker } from './AcpRegistryPicker';
+import { useProjectsList } from '../projects/useProjectsList';
+import { useProviderInstances } from '../providers/useProviderInstances';
 
 const shapes: Array<{ key: DropletShape; label: string; hint: string }> = [
   { key: 'classic_tear', label: 'Classic Tear', hint: 'soft timeless droplet' },
@@ -98,6 +102,15 @@ const ROLES: Array<{ key: ExecutionRole; label: string; hint: string }> = [
 ];
 
 const CUSTOM_MODEL = '__custom__';
+const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+function sameModelTargets(a: ModelTarget[], b: ModelTarget[]): boolean {
+  return a.length === b.length && a.every((item, index) => item.provider === b[index]?.provider && item.model === b[index]?.model && item.reasoning_effort === b[index]?.reasoning_effort);
+}
+
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
 
 function label(value: string): string {
   return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
@@ -110,15 +123,32 @@ export function defaultProvider(providers: ProviderCapability[]): ProviderCapabi
 
 export function buildAgentPatch(
   agent: Agent,
-  next: { name: string; roleTitle: string; config: SuiDropletConfig; provider: string; model: string; access: AccessPolicy },
+  next: {
+    name: string;
+    roleTitle: string;
+    config: SuiDropletConfig;
+    provider: string;
+    model: string;
+    access: AccessPolicy;
+    workspacePath?: string;
+    instructions?: string;
+    effort?: string;
+    backupModels?: ModelTarget[];
+    providerInstanceId?: string | null;
+  },
 ): UpdateAgentRequest {
   const patch: UpdateAgentRequest = {};
   if (next.name.trim() !== agent.name) patch.name = next.name.trim();
   if (next.roleTitle.trim() !== agent.role_title) patch.role_title = next.roleTitle.trim();
+  if (next.workspacePath != null && next.workspacePath.trim() !== agent.workspace_path) patch.workspace_path = next.workspacePath.trim();
+  if (next.instructions != null && next.instructions.trim() !== agent.standing_instructions) patch.standing_instructions = next.instructions.trim();
   const keys = Object.keys(next.config) as Array<keyof SuiDropletConfig>;
   if (keys.some((key) => next.config[key] !== agent.droplet_config[key])) patch.droplet_config = next.config;
   if (next.provider !== agent.primary_provider) patch.primary_provider = next.provider;
+  if (next.providerInstanceId !== undefined && next.providerInstanceId !== (agent.primary_provider_instance_id ?? null)) patch.primary_provider_instance_id = next.providerInstanceId;
   if (next.model.trim() !== agent.primary_model) patch.primary_model = next.model.trim();
+  if (next.effort && next.effort !== agent.reasoning_effort) patch.reasoning_effort = next.effort;
+  if (next.backupModels && !sameModelTargets(next.backupModels, agent.backup_models ?? [])) patch.backup_models = next.backupModels;
   if (next.access !== agent.access_policy) patch.access_policy = next.access;
   return patch;
 }
@@ -154,8 +184,81 @@ function Step({ number, title, children }: { number: number; title: string; chil
 
 const optional = 'font-normal text-ink-3';
 
+function ArchivedDropletsSection() {
+  const { state, refreshWorkspace, notify } = useWorkspace();
+  const [open, setOpen] = useState(false);
+  const [archived, setArchived] = useState<Agent[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [restoring, setRestoring] = useState<string | null>(null);
+  const live = state.connectionMode === 'live';
+
+  const load = async () => {
+    if (!live) return;
+    setLoading(true);
+    try {
+      const agents = await api.listAgents(true);
+      setArchived(agents.filter((agent) => agent.hidden_at));
+    } catch {
+      setArchived([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open) void load();
+  }, [open, live]);
+
+  const restore = async (agent: Agent) => {
+    setRestoring(agent.id);
+    try {
+      await api.restoreAgent(agent.id);
+      notify(`${agent.name} splashed back into the workspace.`, 'success');
+      await refreshWorkspace();
+      await load();
+    } catch (error) {
+      notify(errorMessage(error, `Unable to restore ${agent.name}`), 'error');
+    } finally {
+      setRestoring(null);
+    }
+  };
+
+  return (
+    <section className="mt-4 rounded-xl border border-line bg-surface" aria-labelledby="archived-droplets-title">
+      <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open} className="flex min-h-11 w-full items-center justify-between gap-2 px-3 py-2 text-left">
+        <span>
+          <span id="archived-droplets-title" className="block text-[13px] font-semibold text-ink">Archived droplets</span>
+          <span className="block text-[11.5px] text-ink-3">Restore dormant teammates without losing their workspace history.</span>
+        </span>
+        <span className="chip">{open ? 'Hide' : 'Show'}</span>
+      </button>
+      {open && (
+        <div className="border-t border-line p-3">
+          {!live && <p className="hint">Archived droplets are available when connected to a live daemon.</p>}
+          {live && loading && <p className="hint">Loading archived droplets…</p>}
+          {live && !loading && archived.length === 0 && <p className="inset p-3 text-center text-xs text-ink-3">No archived droplets right now.</p>}
+          <ul className="grid gap-2">
+            {archived.map((agent) => (
+              <li key={agent.id} className="inset flex flex-wrap items-center gap-2 p-2.5">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[13px] font-semibold text-ink">{agent.name}</span>
+                  <span className="block truncate text-[11.5px] text-ink-3">{agent.role_title} · archived {agent.hidden_at ? new Date(agent.hidden_at).toLocaleDateString() : 'recently'}</span>
+                </span>
+                <button type="button" onClick={() => void restore(agent)} disabled={restoring !== null} className="outline-button h-8 px-2.5 text-xs">
+                  {restoring === agent.id ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
+                  {restoring === agent.id ? 'Restoring…' : 'Restore'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function StudioDialog() {
-  const { state, closeStudio, openStudio, summonDroplet, updateAgent } = useWorkspace();
+  const { state, closeStudio, openStudio, summonDroplet, updateAgent, refreshWorkspace, notify } = useWorkspace();
   const editing = state.agents.find((agent) => agent.id === state.studioAgentId) ?? null;
   const preferred = defaultProvider(state.providers);
 
@@ -171,11 +274,20 @@ function StudioDialog() {
   const [chosenProvider, setChosenProvider] = useState<string | null>(editing?.primary_provider ?? null);
   const [chosenModel, setChosenModel] = useState<string | null>(editing?.primary_model ?? null);
   const [customModel, setCustomModel] = useState(false);
+  const [effort, setEffort] = useState(editing?.reasoning_effort ?? 'high');
+  const [backupModels, setBackupModels] = useState<ModelTarget[]>(editing?.backup_models ?? []);
+  const [providerInstanceId, setProviderInstanceId] = useState<string | null>(editing?.primary_provider_instance_id ?? null);
+  const [validation, setValidation] = useState<{ tone: 'good' | 'warn' | 'bad'; text: string } | null>(null);
+  const [validatingPath, setValidatingPath] = useState(false);
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [archiveBusy, setArchiveBusy] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const pressStartedOnBackdrop = useRef(false);
   useDialogFocus(true, closeStudio, dialogRef, closeRef);
+  const projects = useProjectsList(true);
+  const providerInstances = useProviderInstances(state.connectionMode === 'live');
 
   const provider = chosenProvider ?? preferred?.provider_id ?? '';
   const capability = state.providers.find((item) => item.provider_id === provider);
@@ -187,13 +299,17 @@ function StudioDialog() {
   const live = state.connectionMode === 'live';
   const busy = Boolean(state.busy.summon) || Boolean(editing && state.busy[`agent:${editing.id}`]);
 
+  useEffect(() => {
+    setValidation(null);
+  }, [workspacePath]);
+
   const missing = [
     !name.trim() && 'a name',
     !roleTitle.trim() && 'a role title',
     !provider && 'a provider',
     !model.trim() && 'a model',
-    !editing && !isAbsoluteWorkspacePath(workspacePath) && 'a workspace path',
-    !editing && !prompt.trim() && 'standing instructions',
+    !isAbsoluteWorkspacePath(workspacePath) && 'a workspace path',
+    !prompt.trim() && 'standing instructions',
   ].filter((item): item is string => Boolean(item));
 
   const update = <K extends keyof SuiDropletConfig>(key: K, value: SuiDropletConfig[K]) => {
@@ -204,12 +320,87 @@ function StudioDialog() {
     setChosenProvider(providerId);
     setChosenModel('default');
     setCustomModel(false);
+    setProviderInstanceId(null);
+  };
+
+  const validateWorkspacePath = async () => {
+    const path = workspacePath.trim();
+    if (!isAbsoluteWorkspacePath(path)) {
+      setValidation({ tone: 'bad', text: 'Use an absolute path before validating.' });
+      return;
+    }
+    if (state.connectionMode !== 'live') {
+      setValidation({ tone: 'warn', text: 'Demo mode cannot inspect the daemon filesystem.' });
+      return;
+    }
+    setValidatingPath(true);
+    try {
+      const result = await api.validateDir(path);
+      setValidation({
+        tone: result.valid ? 'good' : 'bad',
+        text: result.valid
+          ? result.is_git_repo
+            ? `Git repo (${result.git_branch ?? 'unknown branch'}) · ${result.canonical_path ?? path}`
+            : `Valid directory · ${result.canonical_path ?? path}`
+          : result.message || 'Path is not a usable directory.',
+      });
+    } catch (error) {
+      setValidation({ tone: 'bad', text: errorMessage(error, 'Path validation failed.') });
+    } finally {
+      setValidatingPath(false);
+    }
+  };
+
+  const updateBackup = (index: number, patch: Partial<ModelTarget>) => {
+    setBackupModels((current) => current.map((item, itemIndex) => (itemIndex === index ? { ...item, ...patch } : item)));
+  };
+
+  const moveBackup = (index: number, direction: -1 | 1) => {
+    setBackupModels((current) => {
+      const target = index + direction;
+      if (target < 0 || target >= current.length) return current;
+      const next = [...current];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  };
+
+  const addBackup = () => {
+    setBackupModels((current) => [...current, { provider, model: model.trim() || 'default', reasoning_effort: effort }]);
+  };
+
+  const archiveEditing = async () => {
+    if (!editing) return;
+    if (isActiveStatus(editing.status)) {
+      notify(`${editing.name} is mid-turn. Queue or wait for the active turn before archiving.`, 'error');
+      return;
+    }
+    if (!confirmArchive) {
+      setConfirmArchive(true);
+      return;
+    }
+    setArchiveBusy(true);
+    try {
+      if (state.connectionMode !== 'live') {
+        notify('Demo preview: connect to a live daemon to archive droplets.', 'info');
+        return;
+      }
+      await api.archiveAgent(editing.id);
+      notify(`${editing.name} archived. Their threads and memory stay recoverable.`, 'success');
+      await refreshWorkspace();
+      closeStudio();
+    } catch (error) {
+      notify(errorMessage(error, `Unable to archive ${editing.name}`), 'error');
+    } finally {
+      setArchiveBusy(false);
+      setConfirmArchive(false);
+    }
   };
 
   const submit = async () => {
     if (missing.length > 0) return;
     if (editing) {
-      const patch = buildAgentPatch(editing, { name, roleTitle, config, provider, model, access: accessPolicy });
+      const patch = buildAgentPatch(editing, { name, roleTitle, config, provider, model, access: accessPolicy, workspacePath, instructions: prompt, effort, backupModels, providerInstanceId });
       if (Object.keys(patch).length === 0 || (await updateAgent(editing.id, patch))) closeStudio();
       return;
     }
@@ -223,6 +414,9 @@ function StudioDialog() {
       executionRole,
       workspacePath: workspacePath.trim(),
       accessPolicy,
+      reasoningEffort: effort,
+      backupModels,
+      primaryProviderInstanceId: providerInstanceId,
     });
   };
 
@@ -388,23 +582,46 @@ function StudioDialog() {
                   </div>
                 </fieldset>
 
-                <label className="field-label mt-3">
-                  <span>Workspace path <span className={optional}>on the daemon host</span></span>
-                  <input
-                    value={workspacePath}
-                    onChange={(event) => setWorkspacePath(event.target.value)}
-                    disabled={Boolean(editing)}
-                    list="studio-workspace-paths"
-                    placeholder="/home/you/projects/my-repo"
-                    spellCheck={false}
-                    aria-invalid={Boolean(pathError)}
-                    className="field font-mono md:text-[12.5px]!"
-                  />
-                </label>
+                <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+                  <label className="field-label">
+                    <span>Project quick-fill <span className={optional}>optional</span></span>
+                    <select
+                      value=""
+                      onChange={(event) => {
+                        const project = projects.projects.find((item) => item.id === event.target.value);
+                        if (project) setWorkspacePath(project.repo_path);
+                      }}
+                      className="field"
+                    >
+                      <option value="">Choose a project repository…</option>
+                      {projects.projects.map((project) => <option key={project.id} value={project.id}>{project.name} · {project.repo_path}</option>)}
+                    </select>
+                  </label>
+                  <div className="hint flex items-center gap-1 pb-2"><FolderKanban className="size-3.5 text-accent" /> fills workspace path</div>
+                </div>
+                <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+                  <label className="field-label">
+                    <span>Workspace path <span className={optional}>on the daemon host</span></span>
+                    <input
+                      value={workspacePath}
+                      onChange={(event) => setWorkspacePath(event.target.value)}
+                      list="studio-workspace-paths"
+                      placeholder="/home/you/projects/my-repo"
+                      spellCheck={false}
+                      aria-invalid={Boolean(pathError)}
+                      className="field font-mono md:text-[12.5px]!"
+                    />
+                  </label>
+                  <button type="button" onClick={() => void validateWorkspacePath()} disabled={validatingPath || !workspacePath.trim()} className="outline-button h-10 px-3 text-xs max-md:min-h-11">
+                    {validatingPath ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />}
+                    {validatingPath ? 'Validating…' : 'Validate Path'}
+                  </button>
+                </div>
                 <datalist id="studio-workspace-paths">
                   {knownPaths.map((path) => <option key={path} value={path} />)}
                 </datalist>
-                {pathError && !editing && <p className="mt-1 text-xs text-bad">{pathError}</p>}
+                {pathError && <p className="mt-1 text-xs text-bad">{pathError}</p>}
+                {validation && <p role="status" className={cx('mt-1 rounded-lg px-2.5 py-1.5 text-xs', validation.tone === 'good' && 'bg-good-soft text-good', validation.tone === 'warn' && 'bg-warn-soft text-warn', validation.tone === 'bad' && 'bg-bad-soft text-bad')}>{validation.text}</p>}
 
                 <PanelError panel="providers" className="mt-3" />
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -415,6 +632,7 @@ function StudioDialog() {
                         setChosenProvider(event.target.value);
                         setChosenModel(null);
                         setCustomModel(false);
+                        setProviderInstanceId(null);
                       }}
                       className="field"
                     >
@@ -448,6 +666,65 @@ function StudioDialog() {
                     )}
                   </label>
                 </div>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <label className="field-label">Primary provider instance
+                    <select value={providerInstanceId ?? ''} onChange={(event) => {
+                      const nextId = event.target.value || null;
+                      setProviderInstanceId(nextId);
+                      const next = providerInstances.instances.find((item) => item.id === nextId);
+                      if (next) {
+                        setChosenProvider(next.provider_id);
+                        if (next.default_model) setChosenModel(next.default_model);
+                        if (next.default_reasoning_effort) setEffort(next.default_reasoning_effort);
+                      }
+                    }} className="field">
+                      <option value="">Legacy provider CLI</option>
+                      {providerInstances.instances.filter((item) => item.enabled).map((item) => (
+                        <option key={item.id} value={item.id}>{item.display_name} · {item.provider_id}{item.account_label ? ` · ${item.account_label}` : ''}</option>
+                      ))}
+                      {providerInstanceId && !providerInstances.instances.some((item) => item.id === providerInstanceId) && <option value={providerInstanceId}>Current provider instance</option>}
+                    </select>
+                  </label>
+                  <label className="field-label">Reasoning effort
+                    <select value={effort} onChange={(event) => setEffort(event.target.value)} className="field">
+                      {REASONING_EFFORTS.map((item) => <option key={item} value={item}>{item}</option>)}
+                    </select>
+                  </label>
+                </div>
+
+                <section className="mt-3 rounded-xl border border-line bg-surface p-3" aria-labelledby="backup-models-title">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 id="backup-models-title" className="text-[13px] font-semibold text-ink">Backup failover models</h4>
+                      <p className="hint mt-0.5">Tried in order when the primary provider is exhausted or unavailable.</p>
+                    </div>
+                    <button type="button" onClick={addBackup} className="outline-button h-8 px-2.5 text-xs"><Plus className="size-3.5" /> Add backup</button>
+                  </div>
+                  {backupModels.length === 0 && <p className="inset mt-2 p-2.5 text-xs text-ink-3">No failover chain yet — the primary model is the only target.</p>}
+                  <div className="mt-2 grid gap-2">
+                    {backupModels.map((target, index) => (
+                      <div key={index} className="grid gap-2 rounded-lg bg-sunken p-2 md:grid-cols-[1fr_1fr_0.7fr_auto] md:items-end">
+                        <label className="field-label text-[11px]">Provider
+                          <input value={target.provider} onChange={(event) => updateBackup(index, { provider: event.target.value })} spellCheck={false} className="field h-9 font-mono text-xs" />
+                        </label>
+                        <label className="field-label text-[11px]">Model
+                          <input value={target.model} onChange={(event) => updateBackup(index, { model: event.target.value })} spellCheck={false} className="field h-9 font-mono text-xs" />
+                        </label>
+                        <label className="field-label text-[11px]">Effort
+                          <select value={target.reasoning_effort} onChange={(event) => updateBackup(index, { reasoning_effort: event.target.value })} className="field h-9 text-xs">
+                            {REASONING_EFFORTS.map((item) => <option key={item} value={item}>{item}</option>)}
+                          </select>
+                        </label>
+                        <div className="flex gap-1 max-md:min-h-11">
+                          <button type="button" onClick={() => moveBackup(index, -1)} disabled={index === 0} className="ghost-button size-9" aria-label={`Move backup ${index + 1} up`}><ArrowUp className="size-3.5" /></button>
+                          <button type="button" onClick={() => moveBackup(index, 1)} disabled={index === backupModels.length - 1} className="ghost-button size-9" aria-label={`Move backup ${index + 1} down`}><ArrowDown className="size-3.5" /></button>
+                          <button type="button" onClick={() => setBackupModels((current) => current.filter((_, itemIndex) => itemIndex !== index))} className="ghost-button size-9 text-bad" aria-label={`Remove backup ${index + 1}`}><Trash2 className="size-3.5" /></button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
                 <AcpRegistryPicker currentProvider={provider} onUseAgent={useAcpProvider} />
                 {live && !preferred && !state.panelErrors.providers && (
                   <p role="alert" className="mt-2 rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn">
@@ -466,19 +743,25 @@ function StudioDialog() {
                   <textarea
                     value={prompt}
                     onChange={(event) => setPrompt(event.target.value)}
-                    disabled={Boolean(editing)}
                     placeholder="Verify mobile UI parity with browser and emulator evidence before asking me."
                     rows={3}
                     className="field resize-none"
                   />
                 </label>
-                {editing && <p className="hint mt-2">Execution role, workspace, and instructions are set at summon time and can’t be edited yet.</p>}
+                {editing && <p className="hint mt-2">Workspace, instructions, provider account, effort, and failover chain can be changed safely; execution role remains a summon-time security boundary.</p>}
+                <ArchivedDropletsSection />
               </section>
             </div>
           </div>
 
           {/* Outside every scroll container, so the way out and the way forward never leave the screen. */}
           <footer className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-line bg-surface px-3 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] md:px-5 md:py-3">
+            {editing && (
+              <button type="button" onClick={() => void archiveEditing()} disabled={archiveBusy} className={cx('outline-button h-9 px-2.5 max-md:h-11', confirmArchive && 'border-warn text-warn')} title="Archive this droplet without deleting its history">
+                {archiveBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Archive className="size-3.5" />}
+                {archiveBusy ? 'Archiving…' : confirmArchive ? 'Confirm Archive' : 'Archive Droplet'}
+              </button>
+            )}
             <button type="button" onClick={() => setConfig(defaultDroplet)} className="ghost-button h-9 px-2 max-md:h-11" title="Reset the droplet’s look to the default">
               <RotateCcw className="size-3.5" /> Reset look
             </button>

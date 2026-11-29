@@ -79,6 +79,42 @@ export async function invokeTauri<T>(command: string, args?: Record<string, unkn
   return invoke<T>(command, args);
 }
 
+function loopbackHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1') return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4) return false;
+  const octets = ipv4.slice(1).map((part) => Number(part));
+  return octets.every((part) => part >= 0 && part <= 255) && octets[0] === 127;
+}
+
+/** True only for HTTPS URLs and loopback HTTP development/tunnel URLs. */
+export function isExternalUrlAllowed(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'https:') return true;
+    return parsed.protocol === 'http:' && loopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opens a user-requested external page outside the webview. The daemon-owned callback or
+ * provider page can be sensitive, so non-HTTPS remote URLs are rejected before either bridge.
+ */
+export async function openExternalUrl(url: string): Promise<void> {
+  const target = url.trim();
+  if (!target || !isExternalUrlAllowed(target)) {
+    throw new Error('Only HTTPS URLs and loopback HTTP URLs can be opened externally');
+  }
+  if (isTauriRuntime()) {
+    const openedByDesktop = await invokeTauri<void>('open_external_url', { url: target }).then(() => true).catch(() => false);
+    if (openedByDesktop) return;
+  }
+  window.open(target, '_blank', 'noopener,noreferrer');
+}
+
 export async function listSshHosts(): Promise<SshHostEntry[]> {
   return invokeTauri<SshHostEntry[]>('list_ssh_hosts');
 }

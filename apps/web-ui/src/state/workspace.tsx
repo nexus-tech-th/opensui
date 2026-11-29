@@ -116,6 +116,9 @@ export interface SummonInput {
   executionRole: ExecutionRole;
   workspacePath: string;
   accessPolicy: AccessPolicy;
+  reasoningEffort?: string;
+  backupModels?: ModelTarget[];
+  primaryProviderInstanceId?: string | null;
 }
 
 export interface PairingCompletionInput {
@@ -124,11 +127,17 @@ export interface PairingCompletionInput {
   platform: string;
 }
 
+export interface CreateSideThreadOptions {
+  projectId?: string | null;
+  repoPath?: string | null;
+}
+
 interface WorkspaceContextValue {
   state: WorkspaceState;
   setActiveView: (view: ViewKey) => void;
   selectAgent: (agentId: string) => void;
   selectThread: (threadId: string) => void;
+  openThread: (thread: Thread) => void;
   selectMission: (missionId: string | null) => void;
   setTheme: (theme: ThemeKey) => void;
   setBackdrop: (backdrop: BackdropKey) => void;
@@ -152,7 +161,7 @@ interface WorkspaceContextValue {
   setThreadDraft: (threadId: string, draft: string) => void;
   retryPendingSend: (id: string) => Promise<boolean>;
   dismissPendingSend: (id: string) => void;
-  createSideThread: (title?: string) => Promise<Thread | null>;
+  createSideThread: (title?: string, options?: CreateSideThreadOptions) => Promise<Thread | null>;
   compactThread: () => Promise<boolean>;
   summonDroplet: (input: SummonInput) => Promise<boolean>;
   updateAgent: (agentId: string, patch: UpdateAgentRequest) => Promise<boolean>;
@@ -445,6 +454,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const setActiveView = useCallback((view: ViewKey) => dispatch({ type: 'set-view', view }), []);
   const selectAgent = useCallback((agentId: string) => dispatch({ type: 'select-agent', agentId }), []);
   const selectThread = useCallback((threadId: string) => dispatch({ type: 'select-thread', threadId }), []);
+  const openThread = useCallback((thread: Thread) => {
+    dispatch({ type: 'upsert-thread', thread });
+    dispatch({ type: 'select-thread', threadId: thread.id });
+  }, []);
   const selectMission = useCallback((missionId: string | null) => dispatch({ type: 'select-mission', missionId }), []);
   const setTheme = useCallback((theme: ThemeKey) => {
     writePref(THEME_PREF_KEY, theme);
@@ -753,18 +766,32 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const dismissPendingSend = useCallback((id: string) => dispatch({ type: 'pending-send-removed', id }), []);
 
   const createSideThread = useCallback(
-    async (title?: string): Promise<Thread | null> => {
+    async (title?: string, options?: CreateSideThreadOptions): Promise<Thread | null> => {
       const current = stateRef.current;
       const agent = current.agents.find((item) => item.id === current.selectedAgentId);
       if (!agent) return null;
       const base = current.threads.find((item) => item.id === current.selectedThreadId && item.agent_id === agent.id);
+      const projectId = options?.projectId ?? null;
+      const projectRepoPath = options?.repoPath?.trim() || null;
       const count = current.threads.filter((thread) => thread.agent_id === agent.id && thread.parent_thread_id).length + 1;
-      const threadTitle = title ?? `🧵 Side thread #${count}`;
+      const threadTitle = title ?? (projectId ? `📁 ${agent.name} project thread` : `🧵 Side thread #${count}`);
       let created: Thread | null = null;
       await runExclusive('fork', async () => {
         try {
           if (current.connectionMode !== 'live') {
-            created = makeDemoThread(agent, threadTitle, base?.id ?? null);
+            created = makeDemoThread(agent, threadTitle, projectId ? null : base?.id ?? null);
+            if (projectId) created = { ...created, project_id: projectId, repo_path: projectRepoPath ?? created.repo_path, worktree_path: projectRepoPath ?? created.worktree_path };
+          } else if (projectId) {
+            created = await api.createThread({
+              agent_id: agent.id,
+              title: threadTitle,
+              repo_path: projectRepoPath ?? agent.workspace_path,
+              project_id: projectId,
+              provider: agent.primary_provider,
+              provider_instance_id: agent.primary_provider_instance_id ?? null,
+              model: agent.primary_model,
+              reasoning_effort: agent.reasoning_effort,
+            });
           } else if (base) {
             const reply: unknown = await api.forkThread(base.id, { title: threadTitle });
             if (!isThread(reply)) throw new Error('The daemon did not return the forked thread');
@@ -772,11 +799,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           } else {
             created = await api.createThread({ agent_id: agent.id, title: 'Main Chat', repo_path: agent.workspace_path });
           }
+          if (projectId && created.project_id !== projectId) {
+            notify('The daemon created the thread but did not preserve its project linkage. Upgrade the daemon for project-aware threads.', 'error');
+          }
           dispatch({ type: 'upsert-thread', thread: created });
           dispatch({ type: 'select-thread', threadId: created.id });
           return true;
         } catch (error) {
-          fail('Could not branch a side thread', error);
+          fail(projectId ? 'Could not create the project thread' : 'Could not branch a side thread', error);
           return false;
         }
       });
@@ -830,8 +860,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         droplet_config: input.config,
         primary_provider: input.provider,
         primary_model: input.model,
-        reasoning_effort: 'high',
-        backup_models: [],
+        reasoning_effort: input.reasoningEffort ?? 'high',
+        backup_models: input.backupModels ?? [],
+        primary_provider_instance_id: input.primaryProviderInstanceId ?? null,
         delegation_policy: {
           max_concurrent_children: 4,
           allowed_providers: Array.from(new Set([input.provider, ...available])),
@@ -884,8 +915,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         }
         try {
           const reply: unknown = await api.updateAgent(agentId, patch);
-          if (isAgent(reply)) dispatch({ type: 'upsert-agent', agent: reply });
-          else await retryPanel('agents');
+          if (isAgent(reply)) {
+            const unsupported: string[] = [];
+            if (patch.workspace_path !== undefined && reply.workspace_path !== patch.workspace_path) unsupported.push('workspace path');
+            if (patch.standing_instructions !== undefined && reply.standing_instructions !== patch.standing_instructions) unsupported.push('standing instructions');
+            if (patch.backup_models !== undefined && JSON.stringify(reply.backup_models ?? []) !== JSON.stringify(patch.backup_models)) unsupported.push('backup failover models');
+            if (patch.primary_provider_instance_id !== undefined && (reply.primary_provider_instance_id ?? null) !== patch.primary_provider_instance_id) unsupported.push('primary provider instance');
+            if (unsupported.length > 0) {
+              notify(`The daemon ignored ${unsupported.join(', ')}. Upgrade the daemon before relying on those edits.`, 'error');
+              return false;
+            }
+            dispatch({ type: 'upsert-agent', agent: reply });
+          } else await retryPanel('agents');
           notify(`Saved ${patch.name ?? agent.name} to the daemon.`, 'success');
           return true;
         } catch (error) {
@@ -1551,6 +1592,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveView,
       selectAgent,
       selectThread,
+      openThread,
       selectMission,
       setTheme,
       setBackdrop,
@@ -1618,6 +1660,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveView,
       selectAgent,
       selectThread,
+      openThread,
       selectMission,
       setTheme,
       setBackdrop,

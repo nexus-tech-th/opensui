@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bot, FileText, FolderKanban, Inbox, ListChecks, LucideIcon, MessageCircle, Plus, RefreshCw, Search, Settings, Smartphone, Target, Unlock, Webhook, Zap } from 'lucide-react';
 import { useWorkspace, type ViewKey } from '../state/workspace';
+import { api } from '../lib/api';
 import { cx } from '../lib/utils';
 
 interface PaletteItem {
@@ -30,10 +31,11 @@ function fuzzyScore(query: string, text: string): number {
 /** Global `Cmd/Ctrl+K` launcher. It stays entirely out of the tree when closed. */
 export function CommandPalette() {
   const workspace = useWorkspace();
-  const { state, setActiveView, selectAgent, selectThread, openStudio, setTheme, notify } = workspace;
+  const { state, setActiveView, selectAgent, selectThread, openThread, openStudio, setTheme, notify } = workspace;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(0);
+  const [backendHits, setBackendHits] = useState<import('../types/protocol').ThreadSearchHitDto[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
@@ -161,14 +163,53 @@ export function CommandPalette() {
     return [...navigation, ...actions, ...agents, ...threads, ...missions];
   }, [notify, openStudio, selectAgent, selectThread, setActiveView, setTheme, state, workspace]);
 
+  useEffect(() => {
+    const needle = query.trim();
+    if (!open || state.connectionMode !== 'live' || needle.length < 2) {
+      setBackendHits([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api.searchThreads(needle, 10)
+        .then((hits) => {
+          if (!cancelled) setBackendHits(hits);
+        })
+        .catch(() => {
+          if (!cancelled) setBackendHits([]);
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, query, state.connectionMode]);
+
+  const backendItems = useMemo<PaletteItem[]>(() => backendHits.map((hit) => ({
+    id: `backend-thread:${hit.thread.id}`,
+    title: hit.thread.title || 'Untitled thread',
+    subtitle: hit.snippet ? `Backend match · ${hit.snippet}` : `Backend thread · ${hit.matched_in}`,
+    keywords: `backend thread conversation search ${hit.thread.title} ${hit.snippet ?? ''}`,
+    icon: FileText,
+    run: () => openThread(hit.thread),
+  })), [backendHits, openThread]);
+
+  const sourceItems = useMemo(() => {
+    const backendThreadIds = new Set(backendHits.map((hit) => hit.thread.id));
+    return [
+      ...items.filter((item) => !(item.id.startsWith('thread:') && backendThreadIds.has(item.id.slice('thread:'.length)))),
+      ...backendItems,
+    ];
+  }, [backendHits, items, backendItems]);
+
   const filtered = useMemo(
-    () => items
-      .map((item) => ({ item, score: fuzzyScore(query, `${item.title} ${item.subtitle ?? ''} ${item.keywords}`) }))
+    () => sourceItems
+      .map((item) => ({ item, score: fuzzyScore(query, `${item.title} ${item.subtitle ?? ''} ${item.keywords}`) || (item.id.startsWith('backend-thread:') ? 1 : 0) }))
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title))
       .map((entry) => entry.item)
       .slice(0, 12),
-    [items, query],
+    [sourceItems, query],
   );
 
   const openPalette = () => {

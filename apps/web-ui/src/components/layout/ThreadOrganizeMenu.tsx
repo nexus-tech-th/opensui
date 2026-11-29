@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { Check, ChevronDown, ChevronRight, Clock3, GitBranch, ListChecks, MoreHorizontal, Pin, PinOff, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Clock3, GitBranch, History, ListChecks, MoreHorizontal, Pin, PinOff, X } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type { Thread, ThreadOrganizeRequest } from '../../types/protocol';
 import { useDropletOccluder } from '../sui-droplet-3d';
 import { threadUnread, useOrganizedThread, useThreadOrganizeActions } from './threadOrganization';
+import { CheckpointsRecoveryModal } from './CheckpointsRecoveryModal';
 
 export function PlanModeToggle({ thread, className }: { thread: Thread; className?: string }) {
   const organized = useOrganizedThread(thread);
@@ -80,6 +81,7 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
   const { organize } = useThreadOrganizeActions();
   const [open, setOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [forkTitle, setForkTitle] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -219,6 +221,16 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
           </div>
 
           <div className="mt-1 border-t border-line pt-1">
+            <MenuRow
+              label="Checkpoints & recovery"
+              detail="Restore hidden checkpoints or clean the worktree safely"
+              icon={<History className="mt-0.5 size-4 shrink-0 text-ink-3" />}
+              disabled={busy}
+              onClick={() => {
+                setOpen(false);
+                setRecoveryOpen(true);
+              }}
+            />
             <button
               type="button"
               role="menuitem"
@@ -250,6 +262,7 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
           </div>
         </div>
       )}
+      <CheckpointsRecoveryModal thread={organized} open={recoveryOpen} onClose={() => setRecoveryOpen(false)} />
     </div>
   );
 }

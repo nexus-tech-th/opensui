@@ -14,6 +14,7 @@ import {
   KeyRound,
   Lock,
   MessageCircleQuestion,
+  Plus,
   ShieldCheck,
   Terminal,
   Wrench,
@@ -29,6 +30,7 @@ import { Page, PageHeader, RiskBadge, Stat } from '../../components/ui/primitive
 import { checksTone, sortAttention, type Tone } from '../../lib/status';
 import { cx, timeAgo } from '../../lib/utils';
 import { api, ApiError } from '../../lib/api';
+import { openExternalUrl } from '../../lib/tauri';
 import { useWorkspace } from '../../state/workspace';
 import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, SecretRequestDto } from '../../types/protocol';
 import { SecretRequestCard } from './SecretRequestCard';
@@ -169,9 +171,14 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
             {pr.status !== 'open' && <span className="chip">{pr.status.replaceAll('_', ' ')}</span>}
           </div>
           {pr.url && /^https?:\/\//i.test(pr.url) && (
-            <a href={pr.url} target="_blank" rel="noreferrer noopener" className="ghost-button -mt-1 -mr-1 size-11 shrink-0" aria-label={`Open pull request #${pr.number}`}>
+            <button
+              type="button"
+              onClick={() => void openExternalUrl(pr.url ?? '').catch(() => notify('OpenSUI only opens HTTPS pull request links externally.', 'error'))}
+              className="ghost-button -mt-1 -mr-1 size-11 shrink-0"
+              aria-label={`Open pull request #${pr.number}`}
+            >
               <ExternalLink className="size-4" />
-            </a>
+            </button>
           )}
         </div>
         <h3 className="mt-2 text-sm leading-snug font-semibold text-ink">
@@ -326,6 +333,74 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
         )}
       </div>
     </article>
+  );
+}
+
+function parsePrReference(input: string): { repo: string; number: number; url?: string } | null {
+  const value = input.trim();
+  const shorthand = value.match(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/);
+  if (shorthand) return { repo: shorthand[1], number: Number(shorthand[2]) };
+  try {
+    const url = new URL(value);
+    const match = url.pathname.match(/^\/([^/]+\/[^/]+)\/pull\/(\d+)\/?/);
+    if (!match || url.protocol !== 'https:') return null;
+    return { repo: match[1], number: Number(match[2]), url: url.toString() };
+  } catch {
+    return null;
+  }
+}
+
+function TrackPrForm() {
+  const { state, refreshWorkspace, notify } = useWorkspace();
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const parsed = parsePrReference(value);
+    if (!parsed) {
+      setError('Use a GitHub pull request URL or owner/repo#123.');
+      return;
+    }
+    if (state.connectionMode !== 'live') {
+      setError('Manual PR tracking needs a live daemon connection.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const pr = await api.trackForgePr(parsed);
+      notify(`Tracking PR #${pr.number}: ${pr.title}`, 'success');
+      setValue('');
+      setOpen(false);
+      await refreshWorkspace();
+    } catch (trackError) {
+      setError(trackError instanceof Error && trackError.message ? trackError.message : 'Unable to track that pull request.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="card p-2.5" aria-labelledby="track-pr-title">
+      <button type="button" onClick={() => setOpen((current) => !current)} aria-expanded={open} className="flex min-h-11 w-full items-center justify-between gap-2 px-1 text-left">
+        <span>
+          <span id="track-pr-title" className="block text-[13px] font-semibold text-ink"><Plus className="mr-1 inline size-3.5 text-accent" /> Track PR</span>
+          <span className="block text-[11.5px] text-ink-3">Paste a PR URL or owner/repo#123 to pull it into this inbox.</span>
+        </span>
+        {open ? <ChevronUp className="size-4 text-ink-3" /> : <ChevronDown className="size-4 text-ink-3" />}
+      </button>
+      {open && (
+        <form onSubmit={(event) => void submit(event)} className="grid gap-2 border-t border-line pt-2.5 sm:grid-cols-[minmax(0,1fr)_auto]">
+          <label className="sr-only" htmlFor="track-pr-reference">Pull request URL or owner/repository#number</label>
+          <input id="track-pr-reference" value={value} onChange={(event) => setValue(event.target.value)} spellCheck={false} placeholder="https://github.com/owner/repo/pull/123 or owner/repo#123" className="field min-h-11 font-mono text-[12.5px]" />
+          <button type="submit" disabled={busy || !value.trim()} className="cute-button min-h-11 px-4">{busy ? 'Tracking…' : 'Track PR'}</button>
+          {error && <p role="alert" className="text-xs text-bad sm:col-span-2">{error}</p>}
+        </form>
+      )}
+    </section>
   );
 }
 
@@ -533,6 +608,8 @@ export function NeedsYouInbox() {
           );
         })}
       </div>
+
+      {(filter === 'all' || filter === 'prs') && <TrackPrForm />}
 
       <div className={cx('grid items-start gap-5', split && 'xl:grid-cols-[minmax(0,1fr)_400px]')}>
         {(filteredSecrets.length > 0 || filteredAttention.length > 0 || filteredLineActions.length > 0) && (

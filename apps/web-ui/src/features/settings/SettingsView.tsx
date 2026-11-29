@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { CloudOff, KeyRound, Link2, Palette, ShieldCheck } from 'lucide-react';
+import { CloudOff, Link2, Palette, ShieldCheck } from 'lucide-react';
 import { BACKDROP_OPTIONS, THEME_OPTIONS } from '../../components/layout/LeftRail';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader } from '../../components/ui/primitives';
@@ -8,8 +8,8 @@ import { currentRuntimeConfig, type ApiConfigSource } from '../../lib/runtime-co
 import { cx } from '../../lib/utils';
 import { accessPolicyLabel, normalizeSandboxTier } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
-import { AcpSettingsCard } from './AcpSettingsCard';
 import { KnowledgeContextCard } from './KnowledgeContextCard';
+import { ProvidersHubCard } from './ProvidersHubCard';
 import { LineChannelsCard } from './LineChannelsCard';
 import { LivingWikiCard } from './LivingWikiCard';
 import { MemoryManagerCard } from './MemoryManagerCard';
@@ -59,37 +59,6 @@ function ConnectionCard() {
       <button type="button" className="outline-button mt-3" onClick={() => void signOut()}>
         Lock / Sign Out
       </button>
-    </div>
-  );
-}
-
-function ProvidersCard() {
-  const { state } = useWorkspace();
-  return (
-    <div className="card p-4">
-      <CardTitle icon={KeyRound}>Providers</CardTitle>
-      <PanelError panel="providers" className="mt-2" />
-      <ul className="mt-2 divide-y divide-line">
-        {state.providers.map((provider) => (
-          <li key={provider.provider_id} className="flex flex-wrap items-center gap-2 py-2">
-            <span className="min-w-0 flex-1">
-              <span className="block text-[13px] font-medium text-ink">{provider.display_name}</span>
-              <span className="block text-[11.5px] text-ink-3">
-                {provider.models.length} model{provider.models.length === 1 ? '' : 's'}
-                {provider.supports_resume ? ' · resume' : ''}
-                {provider.supports_mcp ? ' · MCP' : ''}
-              </span>
-            </span>
-            <span className="chip" data-tone={provider.binary_available ? 'good' : undefined}>
-              {provider.binary_available ? 'CLI detected' : 'not found'}
-            </span>
-          </li>
-        ))}
-      </ul>
-      {state.providers.length === 0 && !state.panelErrors.providers && <p className="hint">The daemon reported no providers.</p>}
-      <p className="hint mt-2">
-        {state.connectionMode === 'demo' ? 'Demo sample. ' : ''}“CLI detected” does not mean signed in. Sign in with each provider’s own CLI on the daemon host; in-app sign-in isn’t wired up yet.
-      </p>
     </div>
   );
 }
@@ -157,13 +126,12 @@ export function SettingsView() {
   return (
     <Page width="max-w-[960px]">
       <PageHeader title="Settings" subtitle="How you’re connected, which providers are installed, and what your droplets are allowed to do." />
+      <ProvidersHubCard />
       <div className="grid items-start gap-3 md:grid-cols-2">
         <MissionFitCard />
         <ConnectionCard />
-        <ProvidersCard />
         <TrustCard />
         <AppearanceCard />
-        <AcpSettingsCard />
       </div>
       <LineChannelsCard />
       <LivingWikiCard />
