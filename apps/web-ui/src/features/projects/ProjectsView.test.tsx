@@ -148,22 +148,23 @@ describe('Team Projects workspace', () => {
     expect(daemon.callsTo('PATCH', '/api/projects/proj_parity')).toHaveLength(0);
   });
 
-  it('resolves a pending LINE project confirmation with Approve & Start', async () => {
+  it('renders uppercase PENDING task_prompt and resolves it with selected_project_id', async () => {
     const daemon = installFakeDaemon();
     seedProjects(daemon);
     daemon.data.pendingChannelActions = structuredClone(createDemoPendingChannelActions())
       .filter((action) => action.kind === 'confirm_project_start');
+    expect(daemon.data.pendingChannelActions[0]).toMatchObject({ status: 'PENDING', task_prompt: '@kori start the Login parity follow-up.' });
     await renderProjects(daemon);
 
-    expect(await screen.findByText(/Kori is ready to start in Mobile Parity/)).toBeTruthy();
+    expect(await screen.findByText(/@kori start the Login parity follow-up./)).toBeTruthy();
     expect((screen.getByLabelText('Project for LINE action line_action_confirm') as HTMLSelectElement).value).toBe('proj_parity');
     fireEvent.click(screen.getByRole('button', { name: /Approve & Start/ }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_confirm/resolve')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/channels/actions/line_action_confirm/resolve')[0].body).toEqual({
       decision: 'approve',
-      project_id: 'proj_parity',
+      selected_project_id: 'proj_parity',
     });
-    await waitFor(() => expect(screen.queryByText(/Kori is ready to start in Mobile Parity/)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/@kori start the Login parity follow-up./)).toBeNull());
   });
 });

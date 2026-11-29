@@ -300,8 +300,8 @@ export function createFakeDaemon() {
       if (!channel) return json({ error: 'not_found' }, 404);
       if (call.method === 'PATCH') {
         const body = { ...(call.body ?? {}) } as Record<string, unknown>;
-        channel.channel_secret_stored = channel.channel_secret_stored || Boolean(body.channel_secret);
-        channel.channel_access_token_stored = channel.channel_access_token_stored || Boolean(body.channel_access_token);
+        channel.has_channel_secret = channel.has_channel_secret || Boolean(body.channel_secret);
+        channel.has_access_token = channel.has_access_token || Boolean(body.channel_access_token);
         delete body.channel_secret;
         delete body.channel_access_token;
         Object.assign(channel, body, { id: channel.id, updated_at: now() });
@@ -331,8 +331,8 @@ export function createFakeDaemon() {
           allowed_group_ids: (body.allowed_group_ids as string[] | undefined) ?? [],
           approval_actor_policy: (body.approval_actor_policy as LineChannelRecord['approval_actor_policy']) ?? 'owner_and_allowed_only',
           default_confirmation_mode: (body.default_confirmation_mode as LineChannelRecord['default_confirmation_mode']) ?? 'always_confirm',
-          channel_secret_stored: Boolean(body.channel_secret),
-          channel_access_token_stored: Boolean(body.channel_access_token),
+          has_channel_secret: Boolean(body.channel_secret),
+          has_access_token: Boolean(body.channel_access_token),
           enabled: true,
           webhook_path: `/webhooks/line/${id}`,
           created_at: stamp,
@@ -349,7 +349,7 @@ export function createFakeDaemon() {
       const q = (query.get('q') ?? '').trim().toLowerCase();
       const limit = Number.parseInt(query.get('limit') ?? '30', 10) || 30;
       const messages = (data.externalMessages[groupId] ?? [])
-        .filter((item) => !q || `${item.sender_display_name ?? ''} ${item.content}`.toLowerCase().includes(q))
+        .filter((item) => !q || `${item.sender_display_name ?? ''} ${item.content_text}`.toLowerCase().includes(q))
         .slice(0, limit);
       return json({ messages });
     }
@@ -365,17 +365,19 @@ export function createFakeDaemon() {
     }
     if (path === '/api/channels/groups' && call.method === 'GET') return json({ groups: data.externalGroups });
     if (path === '/api/channels/actions/pending' && call.method === 'GET') {
-      return json({ actions: data.pendingChannelActions.filter((action) => action.status === 'pending') });
+      return json({ actions: data.pendingChannelActions.filter((action) => action.status.toUpperCase() === 'PENDING') });
     }
     const actionResolveRoute = /^\/api\/channels\/actions\/([^/]+)\/resolve$/.exec(path);
     if (call.method === 'POST' && actionResolveRoute) {
       const [, actionId] = actionResolveRoute;
       const action = data.pendingChannelActions.find((item) => item.id === actionId);
       if (!action) return json({ error: 'not_found' }, 404);
-      const body = (call.body ?? {}) as { decision?: 'approve' | 'reject'; project_id?: string };
-      action.status = body.decision === 'approve' ? 'approved' : 'rejected';
+      const body = (call.body ?? {}) as { decision?: 'approve' | 'reject'; selected_project_id?: string; project_id?: string };
+      action.status = body.decision === 'approve' ? 'APPROVED' : 'REJECTED';
       action.resolved_at = now();
-      if (body.project_id) action.project_id = body.project_id;
+      action.resolved_by = 'web_ui_owner';
+      const selectedProjectId = body.selected_project_id ?? body.project_id;
+      if (selectedProjectId) action.selected_project_id = selectedProjectId;
       return json({ action, ...(body.decision === 'approve' ? { thread_id: `thread_${actionId}` } : {}) });
     }
     switch (key) {

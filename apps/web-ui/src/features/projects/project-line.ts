@@ -58,25 +58,26 @@ export function projectActiveThreadCount(project: ProjectSummary, loadedCount?: 
 }
 
 export function lineSecretStored(channel: LineChannelRecord, kind: 'secret' | 'token'): boolean {
-  if (kind === 'secret') return Boolean(channel.channel_secret_stored ?? channel.has_channel_secret);
-  return Boolean(channel.channel_access_token_stored ?? channel.has_channel_access_token);
+  return kind === 'secret' ? channel.has_channel_secret : channel.has_access_token;
 }
 
 export function groupDeduplicatedMessageCount(group: ExternalChatGroupRecord): number {
-  return group.deduplicated_message_count ?? group.deduped_message_count ?? group.message_count ?? 0;
+  return group.message_count;
 }
 
 export function pendingActionText(action: PendingChannelActionRecord): string {
-  return action.summary ?? action.prompt ?? '';
+  return action.task_prompt;
 }
 
 export function pendingActionCandidates(action: PendingChannelActionRecord): string[] {
-  const candidates = action.candidate_project_ids ?? [];
-  return Array.from(new Set([...(action.project_id ? [action.project_id] : []), ...candidates]));
+  return Array.from(new Set([
+    ...(action.selected_project_id ? [action.selected_project_id] : []),
+    ...action.candidate_project_ids,
+  ]));
 }
 
 export function isPendingChannelAction(action: PendingChannelActionRecord): boolean {
-  return !action.resolved_at && (!action.status || action.status === 'pending');
+  return !action.resolved_at && action.status.toUpperCase() === 'PENDING';
 }
 
 export function projectNameById(projects: ProjectSummary[], id: string | null | undefined): string {
