@@ -13,7 +13,7 @@ use opensui_engine::OrchestratorEngine;
 use opensui_protocol::*;
 use opensui_server::build_router;
 use opensui_vault::{RedactionRegistry, SecretBroker};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::Row;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -370,20 +370,16 @@ async fn provider_instance_crud_vault_rotation_and_delete_are_write_only() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(!list_text.contains(key_one));
-    assert!(
-        list["instances"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["id"] == instance_id)
-    );
-    assert!(
-        list["catalog"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["provider_id"] == "claude-code")
-    );
+    assert!(list["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == instance_id));
+    assert!(list["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["provider_id"] == "claude-code"));
     assert_sqlite_lacks(fixture.engine.db(), key_one).await;
     assert!(!vault_file_text(&fixture).contains(key_one));
     let old_secret_id = provider_index_secret_id(&fixture, &instance_id)
@@ -470,14 +466,12 @@ async fn provider_instance_crud_vault_rotation_and_delete_are_write_only() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        fixture
-            .engine
-            .db()
-            .get_provider_instance(&instance_id)
-            .await
-            .is_err()
-    );
+    assert!(fixture
+        .engine
+        .db()
+        .get_provider_instance(&instance_id)
+        .await
+        .is_err());
     assert!(!vault_secret_ids(&fixture).contains(&rotated_secret_id));
     assert_eq!(provider_index_secret_id(&fixture, &instance_id), None);
 }
@@ -530,12 +524,10 @@ async fn execution_injects_vault_key_and_base_url_redacts_echo_and_fails_closed_
     assert_eq!(status, StatusCode::OK, "turn failed: {reply_text}");
     assert!(!reply_text.contains(api_key));
     assert!(reply_text.contains("[REDACTED_SECRET]"));
-    assert!(
-        reply["content"]
-            .as_str()
-            .unwrap()
-            .contains("[REDACTED_SECRET]")
-    );
+    assert!(reply["content"]
+        .as_str()
+        .unwrap()
+        .contains("[REDACTED_SECRET]"));
     let captured = fixture.captured.lock().unwrap().clone();
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0].provider, "local");
@@ -844,20 +836,16 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
     .await;
     assert_eq!(status, StatusCode::OK, "login start: {start_text}");
     let session = &start["session"];
-    assert!(
-        session["authorization_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://auth.example.com/")
-    );
+    assert!(session["authorization_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://auth.example.com/"));
     assert_eq!(session["device_code"], "ABCD-EFGH");
     assert_eq!(session["callback_port"], callback_port);
-    assert!(
-        session["oauth_tunnel_session_id"]
-            .as_str()
-            .unwrap()
-            .starts_with("oauth_")
-    );
+    assert!(session["oauth_tunnel_session_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("oauth_"));
     let session_id = session["session_id"].as_str().unwrap().to_string();
     assert!(!start_text.contains(initial_key));
     let credential_root = fixture
@@ -903,11 +891,9 @@ async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout()
         .unwrap();
     assert!(replayed.starts_with("GET /callback?"));
     assert!(replayed.contains(oauth_code));
-    assert!(
-        callback_submit["session"]["oauth_tunnel_session_id"]
-            .as_str()
-            .is_some()
-    );
+    assert!(callback_submit["session"]["oauth_tunnel_session_id"]
+        .as_str()
+        .is_some());
 
     let manual_code = "manual-stdin-code-secret-991";
     let (status, manual_text, manual_submit) = request(
@@ -1282,13 +1268,11 @@ async fn agent_patch_archive_force_include_archived_and_restore_round_trip() {
         None,
         StatusCode::OK
     );
-    assert!(
-        !visible
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["id"] == agent_id)
-    );
+    assert!(!visible
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == agent_id));
     let all = api!(
         &fixture.router,
         Method::GET,
@@ -1296,12 +1280,11 @@ async fn agent_patch_archive_force_include_archived_and_restore_round_trip() {
         None,
         StatusCode::OK
     );
-    assert!(
-        all.as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["id"] == agent_id)
-    );
+    assert!(all
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == agent_id));
 
     let restored = api!(
         &fixture.router,
@@ -1347,13 +1330,11 @@ async fn acp_uninstall_config_and_validate_dir_cover_real_git_and_missing_paths(
     assert_eq!(configured["agent_id"], "demo-agent");
     assert_eq!(configured["override"]["disabled"], true);
     assert_eq!(configured["override"]["pinned_version"], "1.0.0");
-    assert!(
-        configured["catalog"]["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|agent| agent["id"] == "demo-agent")
-    );
+    assert!(configured["catalog"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|agent| agent["id"] == "demo-agent"));
 
     let reset = api!(
         &fixture.router,
@@ -1566,12 +1547,10 @@ async fn hosted_instance_execution_uses_private_managed_credential_root() {
         Some(json!({"content":"run hosted root test"})),
         StatusCode::OK
     );
-    assert!(
-        reply["content"]
-            .as_str()
-            .unwrap()
-            .contains("mock completed")
-    );
+    assert!(reply["content"]
+        .as_str()
+        .unwrap()
+        .contains("mock completed"));
     let expected_root = fixture
         .tmp
         .path()
@@ -1581,9 +1560,19 @@ async fn hosted_instance_execution_uses_private_managed_credential_root() {
         .unwrap();
     let captured = fixture.captured.lock().unwrap().clone();
     assert_eq!(captured.len(), 1);
-    assert_eq!(
-        captured[0].managed_credential_root.as_deref(),
-        Some(expected_root.as_path())
+    let captured_root = captured[0]
+        .managed_credential_root
+        .as_deref()
+        .expect("managed execution root");
+    assert_ne!(captured_root, expected_root.as_path());
+    assert_eq!(captured_root.parent(), expected_root.parent());
+    assert!(captured_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(".opensui-dispatch-")));
+    assert!(
+        !captured_root.exists(),
+        "dispatch credential snapshot is ephemeral"
     );
     assert!(captured[0].allow_host_auth_files);
     #[cfg(unix)]

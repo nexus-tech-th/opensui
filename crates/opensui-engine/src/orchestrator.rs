@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -30,10 +30,12 @@ use tokio::sync::broadcast;
 
 use crate::error::{EngineError, EngineResult};
 use crate::prompts::{
-    McpCallerProfile, PromptCompileInput, PromptCompiler, TurnContextInput,
-    prompt_profile_for_execution,
+    prompt_profile_for_execution, McpCallerProfile, PromptCompileInput, PromptCompiler,
+    TurnContextInput,
 };
-use crate::provider_control::{ProviderExecutionEvidence, ProviderExecutionOutcome};
+use crate::provider_control::{
+    PrimaryReserveBlock, ProviderExecutionEvidence, ProviderExecutionOutcome,
+};
 
 fn generate_daemon_token() -> String {
     use rand::RngCore;
@@ -337,6 +339,12 @@ async fn wait_turn_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UnavailableUsageCause {
+    CancelledBeforeCompletion,
+    TerminalProviderError(&'static str),
 }
 
 impl OrchestratorEngine {
@@ -697,6 +705,87 @@ impl OrchestratorEngine {
         usage_entry.dedupe_key = Some(format!("engine-turn:{}:{dedupe_seq}", thread.id));
         usage_entry.metadata = self.vault.redaction().redact_json(&metadata);
         usage_entry
+    }
+
+    /// Insert the single explicit unknown-usage receipt for an actual dispatched
+    /// provider attempt. An empty evidence sink means execution never reached an
+    /// adapter dispatch (or failed in preflight), so no usage row is invented.
+    /// `(provider, dedupe_key)` remains the exact idempotence boundary; duplicate
+    /// terminal/takeover paths collapse to one durable row without exposing provider
+    /// output or error text in metadata.
+    async fn record_unavailable_usage_if_dispatched(
+        &self,
+        agent_id: &str,
+        thread: &Thread,
+        delegated_task_id: Option<&str>,
+        dedupe_seq: i64,
+        evidence_sink: &crate::provider_control::ProviderExecutionEvidenceSink,
+        cause: UnavailableUsageCause,
+    ) -> EngineResult<bool> {
+        let Some(evidence) = evidence_sink
+            .lock()
+            .expect("provider execution evidence lock")
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let metadata = match cause {
+            UnavailableUsageCause::CancelledBeforeCompletion => json!({
+                "cancelled_before_completion": true,
+                "actual_usage_unknown": true,
+                "account_attribution": if evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
+            }),
+            UnavailableUsageCause::TerminalProviderError(failure_kind) => json!({
+                "terminal_provider_error": true,
+                "failure_kind": failure_kind,
+                "actual_usage_unknown": true,
+                "account_attribution": if evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
+            }),
+        };
+        let entry = self.unavailable_turn_usage_entry(
+            agent_id,
+            thread,
+            delegated_task_id,
+            dedupe_seq,
+            &evidence,
+            metadata,
+        );
+        Ok(self.quota_repo.insert_usage_ledger_entry(&entry).await?)
+    }
+
+    async fn background_reserve_deferral_error(
+        &self,
+        thread_id: &str,
+        redacted_prompt: &str,
+        created_by: CreatedBy,
+        block: PrimaryReserveBlock,
+    ) -> EngineResult<EngineError> {
+        let (kind, message) = match block {
+            PrimaryReserveBlock::IdentityUnverified => (
+                "quota-identity",
+                "background turn deferred: provider account identity needs verification before human reserve accounting can be applied",
+            ),
+            PrimaryReserveBlock::InsideHumanReserve => (
+                "quota-reserve",
+                "background turn deferred to preserve the 20% human quota reserve",
+            ),
+        };
+        let retry_key = format!(
+            "{}:{}:{}",
+            kind,
+            thread_id,
+            blake3::hash(redacted_prompt.as_bytes()).to_hex()
+        );
+        let _ = self
+            .db
+            .enqueue_outbox_idempotent(
+                OutboxKind::RetryRateLimit,
+                json!({"thread_id": thread_id, "prompt": redacted_prompt, "created_by": created_by.as_str()}),
+                Some(Utc::now() + Duration::seconds(60)),
+                &retry_key,
+            )
+            .await?;
+        Ok(EngineError::InvalidState(message.into()))
     }
 
     pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -2016,6 +2105,7 @@ impl OrchestratorEngine {
         // Redeem the effective instance's key only after the turn-local redactor exists,
         // then register it before it can be passed to a child process. A configured custom
         // base URL rides on `endpoint_url` for endpoint-aware adapters.
+        let redacted_prompt_for_reserve = req.prompt.clone();
         let credential_key = format!("{}:turn:{turn_id}", thread.id);
         let primary_injection = self
             .inject_provider_instance_credentials(
@@ -2024,6 +2114,26 @@ impl OrchestratorEngine {
                 &credential_key,
             )
             .await?;
+        if let Some(injected) = &primary_injection {
+            if let Some(block) = self
+                .primary_instance_reserve_block(
+                    &injected.instance,
+                    injected.verified_account_id.as_deref(),
+                    matches!(created_by, CreatedBy::User),
+                )
+                .await?
+            {
+                let err = self
+                    .background_reserve_deferral_error(
+                        &thread.id,
+                        &redacted_prompt_for_reserve,
+                        created_by,
+                        block,
+                    )
+                    .await?;
+                return Err(err);
+            }
+        }
         let primary_execution_evidence = ProviderExecutionEvidence {
             provider: req.provider.clone(),
             model: req.model.clone(),
@@ -2033,6 +2143,9 @@ impl OrchestratorEngine {
             provider_account_id: primary_injection
                 .as_ref()
                 .and_then(|injected| injected.verified_account_id.clone()),
+            instance_auth_generation: primary_injection
+                .as_ref()
+                .map(|injected| injected.auth_generation.clone()),
         };
         let execution_evidence = Arc::new(std::sync::Mutex::new(None));
         // Run provider execution as its own cancellable task. Some CLI/mock adapters can
@@ -2043,6 +2156,9 @@ impl OrchestratorEngine {
         let backup_chain = agent.backup_models.clone();
         let pinned_instance_id_for_failover = thread.provider_instance_id.clone();
         let primary_evidence_for_task = primary_execution_evidence.clone();
+        let primary_snapshot_for_task = primary_injection
+            .as_ref()
+            .and_then(|injected| injected.credential_snapshot.clone());
         let execution_evidence_for_task = Arc::clone(&execution_evidence);
         let handoff_engine = Arc::clone(self);
         let handoff_svc_task = handoff_svc.clone();
@@ -2068,6 +2184,11 @@ impl OrchestratorEngine {
                 engine: credential_cleanup_engine,
                 credential_key: credential_cleanup_key,
             };
+            // Keep the private credential byte snapshot alive for the full provider
+            // process lifetime, including a native session-expiry retry. Its Drop is
+            // the ephemeral cleanup boundary; provider token refreshes inside the
+            // snapshot are attempt-local and are intentionally not republished.
+            let _primary_credential_snapshot = primary_snapshot_for_task;
             handoff_engine
                 .execute_with_instance_failover(
                     req,
@@ -2152,30 +2273,17 @@ impl OrchestratorEngine {
             stream_collector.as_mut().abort();
             let _ = stream_collector.as_mut().await;
             // The provider was interrupted before producing a completed usage response.
-            // Record that fact explicitly as UNAVAILABLE; zero-valued numeric columns are
-            // placeholders constrained by the schema, not exact/zero measured usage.
-            let unknown_evidence = {
-                execution_evidence
-                    .lock()
-                    .expect("provider execution evidence lock")
-                    .clone()
-            }
-            .unwrap_or_else(|| primary_execution_evidence.clone());
-            let unavailable_usage = self.unavailable_turn_usage_entry(
-                &agent.id,
-                &thread,
-                child_task.as_ref().map(|task| task.id.as_str()),
-                user_msg.seq,
-                &unknown_evidence,
-                json!({
-                "cancelled_before_completion": true,
-                "actual_usage_unknown": true,
-                    "account_attribution": if unknown_evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
-                }),
-            );
+            // Record explicit unknown usage only when the immutable dispatch sink proves
+            // an adapter attempt really started; preflight cancellation never invents one.
             let _ = self
-                .quota_repo
-                .insert_usage_ledger_entry(&unavailable_usage)
+                .record_unavailable_usage_if_dispatched(
+                    &agent.id,
+                    &thread,
+                    child_task.as_ref().map(|task| task.id.as_str()),
+                    user_msg.seq,
+                    &execution_evidence,
+                    UnavailableUsageCause::CancelledBeforeCompletion,
+                )
                 .await?;
             self.db
                 .update_thread_state(&thread.id, WorkState::Idle)
@@ -2246,6 +2354,22 @@ impl OrchestratorEngine {
                     .await?;
                 self.quota_repo
                     .insert_usage_ledger_entry(&usage_entry)
+                    .await?;
+            } else if let Err(err) = &result {
+                let failure_kind = match err {
+                    ProviderError::UsageLimitExceeded { .. } => "usage_limit_exceeded",
+                    ProviderError::SessionExpired { .. } => "session_expired",
+                    _ => "execution_failed",
+                };
+                let _ = self
+                    .record_unavailable_usage_if_dispatched(
+                        &agent.id,
+                        &thread,
+                        child_task.as_ref().map(|task| task.id.as_str()),
+                        user_msg.seq,
+                        &execution_evidence,
+                        UnavailableUsageCause::TerminalProviderError(failure_kind),
+                    )
                     .await?;
             }
             let _ = self
@@ -2448,30 +2572,16 @@ impl OrchestratorEngine {
                 resets_at,
                 message,
             }) => {
-                let failed_evidence = {
-                    execution_evidence
-                        .lock()
-                        .expect("provider execution evidence lock")
-                        .clone()
-                };
-                if let Some(failed_evidence) = failed_evidence {
-                    let failed_usage = self.unavailable_turn_usage_entry(
+                let _ = self
+                    .record_unavailable_usage_if_dispatched(
                         &agent.id,
                         &thread,
                         child_task.as_ref().map(|task| task.id.as_str()),
                         user_msg.seq,
-                        &failed_evidence,
-                        json!({
-                            "terminal_provider_error": true,
-                            "failure_kind": "usage_limit_exceeded",
-                            "actual_usage_unknown": true,
-                            "account_attribution": if failed_evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
-                        }),
-                    );
-                    self.quota_repo
-                        .insert_usage_ledger_entry(&failed_usage)
-                        .await?;
-                }
+                        &execution_evidence,
+                        UnavailableUsageCause::TerminalProviderError("usage_limit_exceeded"),
+                    )
+                    .await?;
                 // Schedule durable system-authored auto-recovery (NEVER masquerading as user).
                 let retry_at = resets_at.unwrap_or_else(|| Utc::now() + Duration::minutes(5))
                     + Duration::seconds(30);
@@ -2503,30 +2613,16 @@ impl OrchestratorEngine {
                 }))
             }
             Err(other) => {
-                let failed_evidence = {
-                    execution_evidence
-                        .lock()
-                        .expect("provider execution evidence lock")
-                        .clone()
-                };
-                if let Some(failed_evidence) = failed_evidence {
-                    let failed_usage = self.unavailable_turn_usage_entry(
+                let _ = self
+                    .record_unavailable_usage_if_dispatched(
                         &agent.id,
                         &thread,
                         child_task.as_ref().map(|task| task.id.as_str()),
                         user_msg.seq,
-                        &failed_evidence,
-                        json!({
-                            "terminal_provider_error": true,
-                            "failure_kind": "execution_failed",
-                            "actual_usage_unknown": true,
-                            "account_attribution": if failed_evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
-                        }),
-                    );
-                    self.quota_repo
-                        .insert_usage_ledger_entry(&failed_usage)
-                        .await?;
-                }
+                        &execution_evidence,
+                        UnavailableUsageCause::TerminalProviderError("execution_failed"),
+                    )
+                    .await?;
                 self.db
                     .update_thread_state(&thread.id, WorkState::Failed)
                     .await?;
