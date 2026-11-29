@@ -18,7 +18,9 @@ use uuid::Uuid;
 
 use crate::acp_protocol::read_bounded_line;
 use crate::mcp_process_group::ProcessGroupSupervisor;
-use crate::mcp_stdio_sandbox::{build_stdio_sandbox_plan, STDIO_RLIMIT_NOFILE};
+use crate::mcp_stdio_sandbox::build_stdio_sandbox_plan;
+#[cfg(target_os = "linux")]
+use crate::mcp_stdio_sandbox::STDIO_RLIMIT_NOFILE;
 use crate::providers::{
     pinned_endpoint_client, read_response_bytes_capped, validate_endpoint_destination,
 };
@@ -1245,13 +1247,16 @@ fn validate_env_key(key: &str) -> Result<(), String> {
     {
         return Err("environment variable key must match [A-Z][A-Z0-9_]*".into());
     }
-    if key.starts_with("DYLD_")
+    if key.starts_with("LD_")
+        || key.starts_with("DYLD_")
+        || key.starts_with("XDG_")
         || matches!(
             key,
             "PATH"
-                | "LD_PRELOAD"
-                | "LD_LIBRARY_PATH"
                 | "HOME"
+                | "TMPDIR"
+                | "LOGNAME"
+                | "LANG"
                 | "SHELL"
                 | "USER"
                 | "RUSTFLAGS"
@@ -1343,10 +1348,15 @@ impl StdioMcpSession {
         }
         let home =
             EphemeralHome::create().map_err(|message| transport_error(redaction, message))?;
-        let plan = build_stdio_sandbox_plan(command, &app.args, &injection.env, &home.path)
+        let plan = build_stdio_sandbox_plan(command, &app.args, &home.path)
             .await
             .map_err(|message| transport_error(redaction, message))?;
         let mut process = Command::new(&plan.program);
+        #[cfg(target_os = "linux")]
+        let credential_fd =
+            crate::mcp_stdio_sandbox::pass_app_environment(&mut process, &injection.env).map_err(
+                |_| transport_error(redaction, "failed to prepare sandbox credential descriptor"),
+            )?;
         process
             .args(&plan.args)
             .current_dir(&plan.cwd)
@@ -1362,7 +1372,10 @@ impl StdioMcpSession {
         unsafe {
             process.pre_exec(apply_stdio_process_limits);
         }
-        let child = process.spawn().map_err(|err| {
+        let spawned = process.spawn();
+        #[cfg(target_os = "linux")]
+        drop(credential_fd);
+        let child = spawned.map_err(|err| {
             transport_error(
                 redaction,
                 format!(
@@ -1685,6 +1698,9 @@ mod tests {
             "PATH",
             "LD_PRELOAD",
             "LD_LIBRARY_PATH",
+            "LD_DEBUG",
+            "XDG_CONFIG_HOME",
+            "TMPDIR",
             "DYLD_INSERT_LIBRARIES",
             "HOME",
             "SHELL",
@@ -1739,7 +1755,7 @@ mod tests {
         assert_eq!(parsed[0]["id"], json!(7));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn unix_process_still_alive(pid: i32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => !stat.contains(") Z"),
@@ -1747,7 +1763,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn process_group_supervisor_kills_grandchildren_before_reaping_the_leader() {
         let dir = tempfile::tempdir().unwrap();

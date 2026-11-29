@@ -662,6 +662,7 @@ async fn paginated_sse_padding_counts_toward_the_cumulative_discovery_cap() {
     server.abort();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sandboxed_stdio_cannot_read_unmounted_sentinel_and_has_isolated_env_and_process_cap() {
     let dir = tempfile::tempdir().unwrap();
@@ -700,6 +701,7 @@ done
     assert!(description.contains("nproc=64"), "{description}");
 }
 
+#[cfg(target_os = "linux")]
 fn write_posix_fake_server(secret: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("fake-mcp.sh");
@@ -731,6 +733,7 @@ done
     (dir, script)
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stdio_probe_and_tool_call_inject_env_and_redact_secret_echoes() {
     let secret = "stdio-secret-1234567890";
@@ -769,6 +772,17 @@ async fn stdio_probe_and_tool_call_inject_env_and_redact_secret_echoes() {
         "stdio call leaked secret: {call_json}"
     );
     assert!(call_json.contains("[REDACTED_SECRET]"));
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn stdio_without_a_supported_sandbox_returns_a_configuration_error() {
+    let app = stdio_app("local-mcp", "APP_TOKEN");
+    let credentials = BTreeMap::from([("APP_TOKEN".into(), "fixture-secret".into())]);
+    let error = probe_mcp_application(&app, &credentials).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("require the Linux Bubblewrap sandbox"));
 }
 
 #[tokio::test]

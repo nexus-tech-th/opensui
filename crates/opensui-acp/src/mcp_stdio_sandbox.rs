@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use opensui_sandbox::{detect_os_roots, probe_binary, validate_extra_mount, ExtraBindMount};
 
+#[cfg(target_os = "linux")]
 pub(crate) const STDIO_RLIMIT_NPROC: u64 = 64;
+#[cfg(target_os = "linux")]
 pub(crate) const STDIO_RLIMIT_NOFILE: u64 = 256;
 
 #[derive(Debug, Clone)]
@@ -20,7 +22,6 @@ pub(crate) struct StdioSandboxPlan {
 pub(crate) async fn build_stdio_sandbox_plan(
     _command: &str,
     _args: &[String],
-    _injected_env: &BTreeMap<String, String>,
     _home: &Path,
 ) -> Result<StdioSandboxPlan, String> {
     Err("stdio MCP applications require the Linux Bubblewrap sandbox; no protective sandbox is available on this platform, so execution is refused".into())
@@ -30,7 +31,6 @@ pub(crate) async fn build_stdio_sandbox_plan(
 pub(crate) async fn build_stdio_sandbox_plan(
     command: &str,
     args: &[String],
-    injected_env: &BTreeMap<String, String>,
     home: &Path,
 ) -> Result<StdioSandboxPlan, String> {
     let probe = probe_binary("bwrap", &["--version"]).await;
@@ -92,7 +92,7 @@ pub(crate) async fn build_stdio_sandbox_plan(
     argv.push(executable.into_os_string());
     argv.extend(args.iter().map(OsString::from));
 
-    let mut env = BTreeMap::from([
+    let env = BTreeMap::from([
         ("PATH".into(), safe_child_path().to_string()),
         ("HOME".into(), home.to_string_lossy().into_owned()),
         ("TMPDIR".into(), "/tmp".into()),
@@ -108,7 +108,6 @@ pub(crate) async fn build_stdio_sandbox_plan(
         ("USER".into(), "opensui".into()),
         ("LOGNAME".into(), "opensui".into()),
     ]);
-    env.extend(injected_env.clone());
 
     Ok(StdioSandboxPlan {
         program: bwrap,
@@ -116,6 +115,53 @@ pub(crate) async fn build_stdio_sandbox_plan(
         cwd: home.to_path_buf(),
         env,
     })
+}
+
+/// Bubblewrap reads the app's environment from an anonymous descriptor. Its own
+/// executable starts with only the sandbox runtime environment.
+#[cfg(target_os = "linux")]
+pub(crate) fn pass_app_environment(
+    launcher: &mut tokio::process::Command,
+    credentials: &BTreeMap<String, String>,
+) -> std::io::Result<Option<std::fs::File>> {
+    use std::io::{Seek, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    if credentials.is_empty() {
+        return Ok(None);
+    }
+    let fd = unsafe { libc::memfd_create(c"opensui-mcp-env".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // memfd_create returned a new descriptor owned exclusively by this File.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    for (key, value) in credentials {
+        if key.as_bytes().contains(&0) || value.as_bytes().contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid credential field",
+            ));
+        }
+        file.write_all(b"--setenv\0")?;
+        file.write_all(key.as_bytes())?;
+        file.write_all(b"\0")?;
+        file.write_all(value.as_bytes())?;
+        file.write_all(b"\0")?;
+    }
+    file.rewind()?;
+    let fd = file.as_raw_fd();
+    launcher.arg("--args").arg(fd.to_string());
+    // Only the child inherits this descriptor. fcntl is async-signal-safe.
+    unsafe {
+        launcher.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(Some(file))
 }
 
 #[cfg(target_os = "linux")]
@@ -377,6 +423,27 @@ fn read_shebang_interpreter(path: &Path) -> Option<String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_credentials_are_absent_from_the_launcher_arguments_and_environment() {
+        use std::io::Read;
+        let mut launcher = tokio::process::Command::new("bwrap");
+        let token = "fixture-sandbox-access";
+        let mut file = pass_app_environment(
+            &mut launcher,
+            &BTreeMap::from([("APP_TOKEN".into(), token.into())]),
+        )
+        .unwrap()
+        .unwrap();
+        let args: Vec<_> = launcher.as_std().get_args().collect();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "--args");
+        assert!(args[1].to_str().unwrap().parse::<i32>().is_ok());
+        assert_eq!(launcher.as_std().get_envs().count(), 0);
+        let mut payload = Vec::new();
+        file.read_to_end(&mut payload).unwrap();
+        assert_eq!(payload, b"--setenv\0APP_TOKEN\0fixture-sandbox-access\0");
+    }
 
     #[test]
     fn bare_commands_resolve_only_from_the_fixed_system_path() {
