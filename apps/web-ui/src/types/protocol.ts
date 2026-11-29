@@ -397,6 +397,31 @@ export interface ApplicationPromptExample {
   text: string;
 }
 
+export interface ApplicationStdioProvisioning {
+  npm_package: string;
+  npm_version: string;
+  npm_bin_name: string;
+  npm_bin_path: string;
+  install_root: string;
+  install_dir: string;
+  executable_path: string;
+  minimum_node_version: string;
+  provision_command: string;
+}
+
+export type ApplicationStdioAvailabilityStatus = 'available' | 'missing_provisioning' | 'missing_runtime' | 'unsupported_platform';
+
+export interface ApplicationStdioAvailability {
+  status: ApplicationStdioAvailabilityStatus;
+  executable_present: boolean;
+  node_version: string | null;
+  node_meets_minimum: boolean;
+  bubblewrap_available: boolean;
+  prlimit_available: boolean;
+  user_namespaces_available: boolean;
+  detail: string;
+}
+
 export interface ApplicationCatalogEntry {
   slug: string;
   name: string;
@@ -415,6 +440,8 @@ export interface ApplicationCatalogEntry {
   prompts: ApplicationPromptExample[];
   website_url: string | null;
   docs_url: string | null;
+  stdio_provisioning?: ApplicationStdioProvisioning;
+  stdio_availability?: ApplicationStdioAvailability;
 }
 
 export interface ApplicationToolSummary {

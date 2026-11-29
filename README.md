@@ -209,7 +209,7 @@ For an application that requires a key or access token, obtain it from the provi
 
 The Apps screen asks you to reload if another operator changes the application or its grants while you are editing permissions. REST clients can use the same check on `PUT /api/applications/{id}/agent-tools` by sending `if_current` with the application's `updated_at` as `application_revision` and the previously loaded grant list as `tools`. A stale selection returns HTTP 409.
 
-Local stdio apps run on the daemon host. They require Linux with Bubblewrap, `prlimit` and user namespaces enabled.
+Local stdio apps run on the daemon host. They require Linux with Bubblewrap, `prlimit` and user namespaces enabled. Playwright, PostgreSQL, Discord and Brave Search use version-locked executables provisioned once on that host. See the [stdio provisioning guide](packaging/mcp-stdio/README.md).
 
 Local commands start with a private network namespace and a 64 MiB temporary home. To connect a trusted command to external services, enable **Allow this command to use the daemon host's network** in its settings, or send `"allow_stdio_network": true` in its operator configuration. This grants access to local services and the internet, including the ability to send credentials to any destination. Changing the command or arguments requires fresh network consent. Changing network access clears previous Vault bindings, tool discovery, and Droplet permissions.
 

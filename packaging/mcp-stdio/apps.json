@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "minimumNodeVersion": "22.0.0",
+  "installRoot": "/usr/local/lib/opensui/mcp",
+  "applications": [
+    {
+      "slug": "playwright",
+      "npmPackage": "@playwright/mcp",
+      "version": "0.0.86",
+      "binName": "playwright-mcp",
+      "binPath": "cli.js"
+    },
+    {
+      "slug": "postgresql",
+      "npmPackage": "@microsoft/postgres-mcp",
+      "version": "0.3.1",
+      "binName": "postgres-mcp",
+      "binPath": "bin/postgres-mcp.js"
+    },
+    {
+      "slug": "discord",
+      "npmPackage": "@pasympa/discord-mcp",
+      "version": "2.6.2",
+      "binName": "discord-mcp",
+      "binPath": "dist/index.js"
+    },
+    {
+      "slug": "brave-search",
+      "npmPackage": "@brave/brave-search-mcp-server",
+      "version": "2.2.0",
+      "binName": "brave-search-mcp-server",
+      "binPath": "dist/index.js"
+    }
+  ]
+}

@@ -59,6 +59,8 @@ describe('Applications Hub', () => {
     expect(Array.from(document.querySelectorAll('[data-catalog-slug]'), (card) => card.getAttribute('data-catalog-slug'))).toEqual(['brave-search']);
 
     const brave = catalogCard('brave-search');
+    expect(within(brave).getByText('Linux daemon host')).toBeTruthy();
+    expect(within(brave).getByText(/never downloads with npx at probe time/)).toBeTruthy();
     fireEvent.click(within(brave).getByRole('button', { name: /starter prompts/ }));
     fireEvent.click(within(brave).getByRole('button', { name: /Copy starter prompt: Research current best practices/ }));
     expect(writeText).toHaveBeenCalledWith('Research current best practices for MCP streamable HTTP authentication.');
@@ -78,6 +80,10 @@ describe('Applications Hub', () => {
     fireEvent.click(oauthDialog.getByRole('button', { name: 'Close application editor' }));
     fireEvent.click(within(catalogCard('brave-search')).getByRole('button', { name: /Install/ }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Install Brave Search' }));
+    expect(dialog.getByText(/OpenSUI daemon host/)).toBeTruthy();
+    expect(dialog.getByText(/never runs/)).toBeTruthy();
+    expect(dialog.getByText('sudo sh scripts/provision-mcp-stdio.sh --app brave-search')).toBeTruthy();
+    expect(dialog.getByText(/Linux user namespaces, Bubblewrap, and/)).toBeTruthy();
     const secretInput = dialog.getByLabelText(/Brave Search API key/) as HTMLInputElement;
     fireEvent.change(secretInput, { target: { value: 'brave-live-secret' } });
     fireEvent.click(dialog.getByRole('button', { name: /Save & Test Connection/ }));
@@ -88,8 +94,8 @@ describe('Applications Hub', () => {
     expect(body).toMatchObject({
       slug: 'brave-search',
       transport: 'stdio',
-      command: 'npx',
-      args: ['-y', '@brave/brave-search-mcp-server@2.2.0', '--transport', 'stdio'],
+      command: '/usr/local/lib/opensui/mcp/brave-search/2.2.0/node_modules/@brave/brave-search-mcp-server/dist/index.js',
+      args: ['--transport', 'stdio'],
       auth_kind: 'api_key',
       credentials: { BRAVE_API_KEY: 'brave-live-secret' },
       agent_access_mode: 'all_agents',

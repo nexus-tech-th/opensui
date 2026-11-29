@@ -144,6 +144,43 @@ pub struct ApplicationPromptExample {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
+pub struct ApplicationStdioProvisioning {
+    pub npm_package: String,
+    pub npm_version: String,
+    pub npm_bin_name: String,
+    pub npm_bin_path: String,
+    pub install_root: String,
+    pub install_dir: String,
+    pub executable_path: String,
+    pub minimum_node_version: String,
+    pub provision_command: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApplicationStdioAvailabilityStatus {
+    Available,
+    MissingProvisioning,
+    MissingRuntime,
+    UnsupportedPlatform,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplicationStdioAvailability {
+    pub status: ApplicationStdioAvailabilityStatus,
+    pub executable_present: bool,
+    pub node_version: Option<String>,
+    pub node_meets_minimum: bool,
+    pub bubblewrap_available: bool,
+    pub prlimit_available: bool,
+    pub user_namespaces_available: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct ApplicationCatalogEntry {
     pub slug: String,
     pub name: String,
@@ -162,6 +199,12 @@ pub struct ApplicationCatalogEntry {
     pub prompts: Vec<ApplicationPromptExample>,
     pub website_url: Option<String>,
     pub docs_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stdio_provisioning: Option<ApplicationStdioProvisioning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stdio_availability: Option<ApplicationStdioAvailability>,
 }
 
 pub const MAX_APPLICATION_ERROR_BYTES: usize = 4 * 1024;

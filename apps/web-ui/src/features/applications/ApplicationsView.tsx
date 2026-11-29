@@ -244,6 +244,16 @@ function StarterPrompts({ entry, onCopy }: { entry: ApplicationCatalogEntry; onC
   );
 }
 
+function stdioAvailabilityMeta(entry: ApplicationCatalogEntry): { label: string; tone?: 'good' | 'warn' | 'bad' | 'accent'; detail: string } {
+  const availability = entry.stdio_availability;
+  if (!entry.stdio_provisioning) return { label: 'Custom stdio', detail: 'Runs on the OpenSUI daemon host.' };
+  if (!availability) return { label: 'Daemon host check unavailable', tone: 'accent', detail: 'Provisioned runtime required on the daemon host.' };
+  if (availability.status === 'available') return { label: 'Ready on daemon', tone: 'good', detail: availability.detail };
+  if (availability.status === 'missing_provisioning') return { label: 'Provisioning required', tone: 'warn', detail: availability.detail };
+  if (availability.status === 'missing_runtime') return { label: 'Daemon runtime missing', tone: 'warn', detail: availability.detail };
+  return { label: 'Unsupported daemon OS', tone: 'bad', detail: availability.detail };
+}
+
 function CatalogCard({ entry, installed, onInstall, onCopy, onOpenDocs }: {
   entry: ApplicationCatalogEntry;
   installed: boolean;
@@ -264,6 +274,18 @@ function CatalogCard({ entry, installed, onInstall, onCopy, onOpenDocs }: {
         </div>
       </div>
       <p className="mt-2.5 text-[12.5px] leading-relaxed text-ink-2">{entry.tagline}</p>
+      {entry.transport === 'stdio' && entry.stdio_provisioning && (() => {
+        const availability = stdioAvailabilityMeta(entry);
+        return (
+          <div className="mt-2 rounded-xl border border-line bg-sunken/60 px-2.5 py-2" title={availability.detail}>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="chip" data-tone={availability.tone}>{availability.label}</span>
+              <span className="chip">Linux daemon host</span>
+            </div>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-ink-3">Runs where the daemon runs — not in this browser. Requires provisioned Node runtime, Bubblewrap, user namespaces, and prlimit; never downloads with npx at probe time.</p>
+          </div>
+        );
+      })()}
       <StarterPrompts entry={entry} onCopy={onCopy} />
       <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-3">
         {installed ? <span className="chip min-h-8" data-tone="good"><Check className="size-3" /> Installed</span> : (

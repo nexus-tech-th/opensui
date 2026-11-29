@@ -1582,12 +1582,21 @@ impl StdioMcpSession {
             .command
             .as_deref()
             .ok_or_else(|| invalid_config("stdio application is missing its command"))?;
-        validate_stdio_command(command, &app.args)?;
+        let resolved = crate::mcp_provisioned::resolve_canonical_npx(command, &app.args);
+        let command = resolved
+            .as_ref()
+            .map(|wiring| wiring.command.as_str())
+            .unwrap_or(command);
+        let args = resolved
+            .as_ref()
+            .map(|wiring| wiring.args.as_slice())
+            .unwrap_or(&app.args);
+        validate_stdio_command(command, args)?;
         for key in injection.env.keys() {
             validate_env_key(key).map_err(invalid_config)?;
         }
         let command = command.to_owned();
-        let args = app.args.clone();
+        let args = args.to_vec();
         let allow_network = app.allow_stdio_network;
         let plan = tokio::time::timeout(
             deadline.remaining()?,
@@ -1598,7 +1607,19 @@ impl StdioMcpSession {
         .await
         .map_err(|_| timeout_error("timed out while planning the stdio MCP sandbox"))?
         .map_err(|_| transport_error(redaction, "failed to plan the stdio MCP sandbox"))?
-        .map_err(|message| transport_error(redaction, message))?;
+        .map_err(|message| {
+            if let Some(wiring) = resolved.filter(|_| cfg!(target_os = "linux")) {
+                return transport_error(
+                    redaction,
+                    format!(
+                        "{message}. Provision {} on the daemon host with `{}`.",
+                        wiring.package_spec,
+                        crate::mcp_provisioned::MCP_STDIO_PROVISION_COMMAND
+                    ),
+                );
+            }
+            transport_error(redaction, message)
+        })?;
         let mut process = Command::new(&plan.program);
         #[cfg(target_os = "linux")]
         let credential_fd =

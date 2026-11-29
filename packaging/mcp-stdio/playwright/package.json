@@ -1,0 +1,13 @@
+{
+  "name": "opensui-mcp-stdio-playwright",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Locked provisioning manifest for the OpenSUI playwright MCP stdio runtime.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@playwright/mcp": "0.0.86"
+  }
+}

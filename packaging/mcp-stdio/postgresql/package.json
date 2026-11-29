@@ -1,0 +1,13 @@
+{
+  "name": "opensui-mcp-stdio-postgresql",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Locked provisioning manifest for the OpenSUI postgresql MCP stdio runtime.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@microsoft/postgres-mcp": "0.3.1"
+  }
+}
