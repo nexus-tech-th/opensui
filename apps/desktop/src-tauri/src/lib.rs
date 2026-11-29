@@ -1,5 +1,6 @@
 pub mod config;
 pub mod daemon;
+pub mod external_open;
 pub mod loopback_http;
 pub mod ssh_deploy;
 pub mod tray;
@@ -241,6 +242,13 @@ fn get_desktop_status(state: tauri::State<'_, DesktopState>) -> DesktopStatus {
 #[tauri::command]
 fn open_main_window(app: AppHandle) {
     show_main_window(&app);
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || external_open::open_external_url_blocking(&url))
+        .await
+        .map_err(|error| format!("external URL opener worker failed: {error}"))?
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -527,6 +535,7 @@ pub fn run() {
             get_daemon_connection,
             get_desktop_status,
             open_main_window,
+            open_external_url,
             list_ssh_hosts,
             probe_ssh_host,
             install_opensui_over_ssh,
