@@ -178,6 +178,50 @@ describe('honest 60-second PR guide', () => {
     ],
   } as ForgePrGuideDto & Record<string, unknown>;
 
+  it('renders ready evidence and syntax-tinted diff lines directly from the real Rust unified_diff wire payload', () => {
+    const wireGuide = {
+      pr_id: 'pr_live_wire',
+      head_sha: 'abcdef1234567890',
+      guide_version: 1,
+      summary: 'Real wire parser change.',
+      risk_level: 'medium',
+      estimated_review_seconds: 30,
+      status: 'ready',
+      coverage_complete: true,
+      evidence_state: 'diff_grounded',
+      coverage: { changed_files: 1, covered_files: 1, generated_excluded: 0, generated_excluded_files: [] },
+      stops: [{
+        id: 'stop-1',
+        title: 'Inspect parser fallback',
+        summary: 'The fallback now preserves ordering.',
+        excerpts: [{ path: 'src/parser.ts', side: 'new', start: 10, end: 13, caption: 'ordering fallback' }],
+        files: [{ path: 'src/parser.ts', note: 'modified' }],
+        notes: [],
+        questions: [],
+      }],
+      walkthrough_steps: [
+        { order: 1, title: 'Inspect parser fallback', file_path: 'src/parser.ts', explanation: 'The fallback now preserves ordering.', risk_note: null },
+      ],
+      unified_diff: [
+        'diff --git a/src/parser.ts b/src/parser.ts',
+        '--- a/src/parser.ts',
+        '+++ b/src/parser.ts',
+        '@@ -10,3 +10,4 @@',
+        ' const items = readItems();',
+        '-return items;',
+        '+return stableSort(items);',
+      ].join('\n'),
+    } as ForgePrGuideDto & Record<string, unknown>;
+
+    const { container } = render(<PrGuide guide={wireGuide} />);
+
+    expect(screen.getByText('ready · real git diff + citations')).toBeTruthy();
+    expect(screen.getByText('@@ -10,3 +10,4 @@')).toBeTruthy();
+    expect(container.querySelector('[data-diff-line="add"]')?.textContent).toContain('+return stableSort(items);');
+    expect(container.querySelector('[data-diff-line="remove"]')?.textContent).toContain('-return items;');
+    expect(screen.getByTestId('diff-hunk-scroll').classList.contains('overflow-x-auto')).toBe(true);
+  });
+
   it('renders ready evidence and syntax-tinted diff lines in a horizontally contained viewer', () => {
     const { container } = render(<PrGuide guide={readyGuide} />);
 

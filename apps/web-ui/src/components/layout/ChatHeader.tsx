@@ -177,7 +177,7 @@ export function ChatHeader() {
             <HeartHandshake className="size-4" />
           </button>
         )}
-        {thread && <PlanModeToggle thread={thread} />}
+        {thread && <PlanModeToggle thread={thread} className="max-[419px]:hidden" />}
         <div className="hidden shrink-0 items-center gap-2 md:flex" title="How full the model’s context window is">
           <span className="eyebrow hidden lg:inline">Context</span>
           <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-sunken ring-1 ring-line ring-inset lg:block" role="progressbar" aria-label="Context window used" aria-valuenow={utilization} aria-valuemin={0} aria-valuemax={100}>

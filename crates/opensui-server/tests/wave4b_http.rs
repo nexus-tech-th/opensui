@@ -803,58 +803,16 @@ async fn regenerate_pr_guide_without_real_diff_is_degraded() {
         .await
         .unwrap();
 
-    let detail_json = |head: &str, diff: Option<&str>| {
-        let mut raw = json!({});
-        if let Some(d) = diff {
-            raw = json!({"unified_diff": d});
-        }
-        json!({
-            "provider": "github",
-            "host": "github.com",
-            "repository": "nexus-tech-th/opensui",
-            "number": 99,
-            "url": "https://github.com/nexus-tech-th/opensui/pull/99",
-            "title": "Degraded guide test",
-            "body": "",
-            "author": null,
-            "head_branch": "wave4b/degraded",
-            "base_branch": "main",
-            "head_sha": head,
-            "state": "open",
-            "is_draft": false,
-            "mergeability": "unknown",
-            "rebase_required": null,
-            "review_decision": "unknown",
-            "checks": [],
-            "labels": [],
-            "reviewers": [],
-            "additions": 10,
-            "deletions": 2,
-            "changed_files": 1,
-            "files": [{"path":"crates/opensui-engine/src/orchestrator.rs","additions":10,"deletions":2,"status":"modified"}],
-            "updated_at": "2026-01-01T00:00:00Z",
-            "merged_at": null,
-            "closed_at": null,
-            "merge_commit_sha": null,
-            "merge_queue_removal_id": null,
-            "raw": raw
-        })
-    };
-    sqlx::query("UPDATE pull_requests SET snapshot_json = ? WHERE id = ?")
-        .bind(serde_json::to_string(&detail_json("degraded-head-1", None)).unwrap())
-        .bind(&pr.id)
-        .execute(fixture.engine.db().pool())
-        .await
-        .unwrap();
-
+    // Production snapshot written by track_forge_pr must support regenerate_pr_guide directly without manual SQL patching.
     let regen = fixture.engine.regenerate_pr_guide(&pr.id).await.unwrap();
     assert_eq!(regen["has_diff_evidence"], false);
 
     let guide = fixture.engine.read_pr_guide(&pr.id).await.unwrap();
     assert_eq!(guide["status"], "degraded");
     assert_eq!(guide["evidence_state"], "insufficient_diff_evidence");
+    assert!(guide.get("unified_diff").is_none());
 
-    // And the positive contract: real unified diff hunks yield ready + full coverage.
+    // And the positive contract: real unified diff hunks survive production upsert -> regenerate -> read_pr_guide.
     let diff = "diff --git a/crates/opensui-engine/src/orchestrator.rs b/crates/opensui-engine/src/orchestrator.rs\nindex 1111111..2222222 100644\n--- a/crates/opensui-engine/src/orchestrator.rs\n+++ b/crates/opensui-engine/src/orchestrator.rs\n@@ -1,3 +1,4 @@\n fn a() {}\n+fn added() {}\n fn b() {}\n";
     let pr2 = fixture
         .engine
@@ -869,15 +827,22 @@ async fn regenerate_pr_guide_without_real_diff_is_degraded() {
         }))
         .await
         .unwrap();
-    sqlx::query("UPDATE pull_requests SET snapshot_json = ? WHERE id = ?")
-        .bind(serde_json::to_string(&detail_json("ready-head-1", Some(diff))).unwrap())
-        .bind(&pr2.id)
-        .execute(fixture.engine.db().pool())
-        .await
-        .unwrap();
-    fixture.engine.regenerate_pr_guide(&pr2.id).await.unwrap();
+    let regen2 = fixture.engine.regenerate_pr_guide(&pr2.id).await.unwrap();
+    assert_eq!(regen2["has_diff_evidence"], true);
+    assert_eq!(regen2["coverage_complete"], true);
     let guide2 = fixture.engine.read_pr_guide(&pr2.id).await.unwrap();
     assert_eq!(guide2["status"], "ready", "real diff must produce ready: {guide2}");
     assert_eq!(guide2["coverage_complete"], true);
     assert_eq!(guide2["evidence_state"], "diff_grounded");
+    assert_eq!(guide2["head_sha"], "ready-head-1");
+    assert!(
+        guide2["unified_diff"]
+            .as_str()
+            .is_some_and(|text| text.contains("+fn added() {}")),
+        "expected production read_pr_guide to emit unified_diff: {guide2}"
+    );
+    assert!(
+        guide2["stops"].as_array().is_some_and(|stops| !stops.is_empty()),
+        "expected production read_pr_guide to emit stops: {guide2}"
+    );
 }

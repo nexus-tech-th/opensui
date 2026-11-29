@@ -1410,7 +1410,9 @@ impl OrchestratorEngine {
             closed_at: None,
             merge_commit_sha: None,
             merge_queue_removal_id: None,
-            raw: json!({"unified_diff": unified_diff}),
+            raw: self
+                .redaction()
+                .redact_json(&json!({"unified_diff": unified_diff})),
         };
         let repo_store = ForgeRepository::new(self.db());
         let pr_id = repo_store.upsert_pull_request(&detail).await?;
@@ -1502,8 +1504,10 @@ impl OrchestratorEngine {
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|snapshot| {
             snapshot
-                .get("unified_diff")
+                .get("raw")
+                .and_then(|r| r.get("unified_diff"))
                 .and_then(Value::as_str)
+                .or_else(|| snapshot.get("unified_diff").and_then(Value::as_str))
                 .filter(|diff| !diff.trim().is_empty())
                 .map(str::to_string)
         });

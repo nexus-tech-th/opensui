@@ -1277,6 +1277,15 @@ pub struct StackLayerInput {
 }
 
 fn pull_request_snapshot(detail: &PullRequestDetail) -> serde_json::Value {
+    let raw = match detail
+        .raw
+        .get("unified_diff")
+        .and_then(serde_json::Value::as_str)
+        .filter(|diff| !diff.trim().is_empty())
+    {
+        Some(diff) => serde_json::json!({ "unified_diff": diff }),
+        None => serde_json::json!({}),
+    };
     serde_json::json!({
         "schema_version": 1,
         "provider": detail.provider,
@@ -1285,6 +1294,8 @@ fn pull_request_snapshot(detail: &PullRequestDetail) -> serde_json::Value {
         "number": detail.number,
         "url": detail.url,
         "title": detail.title,
+        "body": detail.body,
+        "author": detail.author,
         "author_login": detail.author.as_ref().map(|actor| actor.login.clone()),
         "head_branch": detail.head_branch,
         "base_branch": detail.base_branch,
@@ -1299,6 +1310,12 @@ fn pull_request_snapshot(detail: &PullRequestDetail) -> serde_json::Value {
         "changed_files": detail.changed_files,
         "labels": detail.labels,
         "reviewers": detail.reviewers,
+        "updated_at": detail.updated_at,
+        "merged_at": detail.merged_at,
+        "closed_at": detail.closed_at,
+        "merge_commit_sha": detail.merge_commit_sha,
+        "merge_queue_removal_id": detail.merge_queue_removal_id,
+        "raw": raw,
         "checks": detail.checks.iter().map(|check| serde_json::json!({
             "name": check.name,
             "external_id": check.external_id,
@@ -1321,30 +1338,50 @@ fn pull_request_snapshot(detail: &PullRequestDetail) -> serde_json::Value {
 /// Sanitize provider-controlled JSON before durable storage. String leaves are capped and
 /// deterministic token-shaped secrets are replaced; object structure and provenance remain.
 fn sanitized_storage_json(value: &serde_json::Value) -> serde_json::Value {
-    fn sanitize(value: &serde_json::Value, scanner: &SecretScanner) -> serde_json::Value {
+    const DEFAULT_MAX_CHARS: usize = 4_096;
+    const DIFF_MAX_CHARS: usize = 65_536;
+
+    fn sanitize(
+        value: &serde_json::Value,
+        key: Option<&str>,
+        scanner: &SecretScanner,
+    ) -> serde_json::Value {
         match value {
             serde_json::Value::String(text) => {
                 let redacted = scanner.redact_text(text);
-                let truncated: String = redacted.chars().take(4_096).collect();
-                if redacted.chars().count() > 4_096 {
+                let limit = if key == Some("unified_diff") {
+                    DIFF_MAX_CHARS
+                } else {
+                    DEFAULT_MAX_CHARS
+                };
+                let truncated: String = redacted.chars().take(limit).collect();
+                if redacted.chars().count() > limit {
                     serde_json::Value::String(format!("{truncated}…[truncated]"))
                 } else {
                     serde_json::Value::String(truncated)
                 }
             }
             serde_json::Value::Array(values) => serde_json::Value::Array(
-                values.iter().map(|item| sanitize(item, scanner)).collect(),
+                values
+                    .iter()
+                    .map(|item| sanitize(item, None, scanner))
+                    .collect(),
             ),
             serde_json::Value::Object(object) => serde_json::Value::Object(
                 object
                     .iter()
-                    .map(|(key, item)| (key.clone(), sanitize(item, scanner)))
+                    .map(|(child_key, item)| {
+                        (
+                            child_key.clone(),
+                            sanitize(item, Some(child_key.as_str()), scanner),
+                        )
+                    })
                     .collect(),
             ),
             other => other.clone(),
         }
     }
-    sanitize(value, &SecretScanner::default())
+    sanitize(value, None, &SecretScanner::default())
 }
 
 fn checks_state_summary(detail: &PullRequestDetail) -> &'static str {
