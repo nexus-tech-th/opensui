@@ -60,7 +60,7 @@ export interface SshTunnelInfo {
   local_port: number;
   remote_port: number;
   local_url: string;
-  pid?: number | null;
+  pid: number;
   active: boolean;
 }
 

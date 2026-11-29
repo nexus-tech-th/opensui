@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -20,11 +20,22 @@ const INSTALL_TIMEOUT_SOURCE: Duration = Duration::from_secs(600);
 const INSTALL_TAIL_MAX_LINES: usize = 200;
 const INSTALL_TAIL_MAX_BYTES: usize = 64 * 1024;
 const INSTALL_LINE_MAX_BYTES: usize = 8 * 1024;
+const MAX_EMITTED_LOG_LINES: usize = 400;
+const MAX_TOTAL_LOG_BYTES: usize = 2 * 1024 * 1024;
+const INSTALL_LOG_TRUNCATED_LINE: &str =
+    "[opensui] live log stream truncated after 400 lines; showing final tail on completion";
 const TUNNEL_STOP_GRACE: Duration = Duration::from_millis(700);
+const TUNNEL_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+const TUNNEL_STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const TUNNEL_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+const TUNNEL_STDERR_CAPTURE_LIMIT_BYTES: usize = 8 * 1024;
 const INSTALL_READER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_REMOTE_PORT: u16 = 4310;
 const OPENSUI_INSTALL_URL: &str =
     "https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh";
+const OPENSUI_VERSIONED_INSTALL_URL_PREFIX: &str =
+    "https://raw.githubusercontent.com/nexus-tech-th/opensui/";
+const OPENSUI_INSTALL_URL_SUFFIX: &str = "/scripts/install.sh";
 
 pub const REMOTE_PROBE_SCRIPT: &str = r#"#!/bin/sh
 os=$(uname -s 2>/dev/null || printf 'unknown')
@@ -111,7 +122,9 @@ pub struct SshTunnelInfo {
     pub target: String,
     pub local_port: u16,
     pub remote_port: u16,
+    pub local_url: String,
     pub pid: u32,
+    pub active: bool,
 }
 
 pub fn validate_ssh_target(target: &str) -> Result<(), String> {
@@ -679,6 +692,24 @@ struct HostBlock {
     source_file: PathBuf,
 }
 
+fn host_pattern_matches(pattern: &str, host: &str) -> bool {
+    wildcard_match(&pattern.to_ascii_lowercase(), &host.to_ascii_lowercase())
+}
+
+fn host_block_matches(patterns: &[String], host: &str) -> bool {
+    let mut matched_positive = false;
+    for pattern in patterns {
+        if let Some(negative_pattern) = pattern.strip_prefix('!') {
+            if host_pattern_matches(negative_pattern, host) {
+                return false;
+            }
+        } else if host_pattern_matches(pattern, host) {
+            matched_positive = true;
+        }
+    }
+    matched_positive
+}
+
 fn interpret_config_lines(lines: &[ParsedConfigLine]) -> Vec<SshHostEntry> {
     let mut blocks = Vec::new();
     let mut initial_values = SshConfigValues::default();
@@ -719,13 +750,6 @@ fn interpret_config_lines(lines: &[ParsedConfigLine]) -> Vec<SshHostEntry> {
         blocks.push(block);
     }
 
-    let mut global_values = initial_values;
-    for block in &blocks {
-        if block.patterns.iter().any(|pattern| pattern == "*") {
-            global_values.merge_missing(&block.values);
-        }
-    }
-
     let mut seen_aliases = HashSet::new();
     let mut entries = Vec::new();
     for block in &blocks {
@@ -738,8 +762,12 @@ fn interpret_config_lines(lines: &[ParsedConfigLine]) -> Vec<SshHostEntry> {
                 continue;
             }
             let explicit_hostname = block.values.hostname.clone();
-            let mut values = block.values.clone();
-            values.merge_missing(&global_values);
+            let mut values = initial_values.clone();
+            for candidate_block in &blocks {
+                if host_block_matches(&candidate_block.patterns, pattern) {
+                    values.merge_missing(&candidate_block.values);
+                }
+            }
             entries.push(SshHostEntry {
                 alias: pattern.clone(),
                 hostname: explicit_hostname.unwrap_or_else(|| pattern.clone()),
@@ -1149,6 +1177,15 @@ where
     })
 }
 
+fn opensui_install_url(version: Option<&str>) -> String {
+    match version {
+        Some(version) => {
+            format!("{OPENSUI_VERSIONED_INSTALL_URL_PREFIX}{version}{OPENSUI_INSTALL_URL_SUFFIX}")
+        }
+        None => OPENSUI_INSTALL_URL.to_owned(),
+    }
+}
+
 fn build_remote_install_script(request: &SshInstallRequest) -> String {
     let mut args = vec!["--mode", "server", "--yes"];
     args.push(if request.install_service {
@@ -1167,17 +1204,25 @@ fn build_remote_install_script(request: &SshInstallRequest) -> String {
         args.push("--dry-run");
     }
     let install_args = args.join(" ");
+    let install_url = opensui_install_url(request.version.as_deref());
 
     format!(
-        "set -u\n\
-if command -v curl >/dev/null 2>&1; then\n\
-    curl -fsSL --proto '=https' --tlsv1.2 {OPENSUI_INSTALL_URL} | sh -s -- {install_args}\n\
-elif command -v wget >/dev/null 2>&1; then\n\
-    wget --https-only -qO- {OPENSUI_INSTALL_URL} | sh -s -- {install_args}\n\
-else\n\
-    echo 'OpenSUI install requires curl or wget on the remote host' >&2\n\
-    exit 127\n\
-fi\n"
+        r#"set -u
+url='{install_url}'
+tmp="$(mktemp)" || exit $?
+trap 'rm -f "$tmp"' EXIT
+if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$tmp" || exit $?
+elif command -v wget >/dev/null 2>&1; then
+    wget --https-only -qO "$tmp" "$url" || exit $?
+else
+    echo 'OpenSUI install requires curl or wget on the remote host' >&2
+    exit 127
+fi
+[ -s "$tmp" ] || {{ echo 'OpenSUI installer download was empty' >&2; exit 1; }}
+sh "$tmp" {install_args}
+exit $?
+"#
     )
 }
 
@@ -1190,6 +1235,50 @@ struct InstallRunOutcome {
 struct StreamLine {
     stream: &'static str,
     line: String,
+}
+
+#[derive(Default)]
+struct InstallLogEmissionBudget {
+    emitted_lines: usize,
+    emitted_bytes: usize,
+    truncation_emitted: bool,
+}
+
+impl InstallLogEmissionBudget {
+    fn emit<F>(&mut self, on_log: &mut F, stream: &str, line: &str)
+    where
+        F: FnMut(&str, &str),
+    {
+        if self.truncation_emitted {
+            return;
+        }
+        let next_bytes = self.emitted_bytes.saturating_add(line.len());
+        let byte_budget_exceeded =
+            next_bytes.saturating_add(INSTALL_LOG_TRUNCATED_LINE.len()) > MAX_TOTAL_LOG_BYTES;
+        if self.emitted_lines >= MAX_EMITTED_LOG_LINES || byte_budget_exceeded {
+            self.emit_truncation_marker(on_log);
+            return;
+        }
+
+        on_log(stream, line);
+        self.emitted_lines += 1;
+        self.emitted_bytes = next_bytes;
+    }
+
+    fn emit_truncation_marker<F>(&mut self, on_log: &mut F)
+    where
+        F: FnMut(&str, &str),
+    {
+        if self.truncation_emitted {
+            return;
+        }
+        on_log("stderr", INSTALL_LOG_TRUNCATED_LINE);
+        self.emitted_lines += 1;
+        self.emitted_bytes = self
+            .emitted_bytes
+            .saturating_add(INSTALL_LOG_TRUNCATED_LINE.len());
+        self.truncation_emitted = true;
+    }
 }
 
 fn run_installer_command<F>(
@@ -1214,19 +1303,20 @@ where
     }
 
     let mut tail = TailLog::default();
+    let mut emission_budget = InstallLogEmissionBudget::default();
     let started = Instant::now();
     let mut status = None;
     let mut timed_out = false;
 
     loop {
         match receiver.recv_timeout(Duration::from_millis(10)) {
-            Ok(line) => handle_stream_line(line, &mut tail, on_log),
+            Ok(line) => handle_stream_line(line, &mut tail, &mut emission_budget, on_log),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(10)),
         }
         for _ in 0..64 {
             match receiver.try_recv() {
-                Ok(line) => handle_stream_line(line, &mut tail, on_log),
+                Ok(line) => handle_stream_line(line, &mut tail, &mut emission_budget, on_log),
                 Err(_) => break,
             }
         }
@@ -1252,7 +1342,7 @@ where
         }
     }
 
-    finish_install_line_readers(readers, &receiver, &mut tail, on_log);
+    finish_install_line_readers(readers, &receiver, &mut tail, &mut emission_budget, on_log);
 
     Ok(InstallRunOutcome {
         status,
@@ -1261,20 +1351,28 @@ where
     })
 }
 
-fn handle_stream_line<F>(line: StreamLine, tail: &mut TailLog, on_log: &mut F)
-where
+fn handle_stream_line<F>(
+    line: StreamLine,
+    tail: &mut TailLog,
+    emission_budget: &mut InstallLogEmissionBudget,
+    on_log: &mut F,
+) where
     F: FnMut(&str, &str),
 {
     tail.push(&line.line);
-    on_log(line.stream, &line.line);
+    emission_budget.emit(on_log, line.stream, &line.line);
 }
 
-fn drain_install_lines<F>(receiver: &mpsc::Receiver<StreamLine>, tail: &mut TailLog, on_log: &mut F)
-where
+fn drain_install_lines<F>(
+    receiver: &mpsc::Receiver<StreamLine>,
+    tail: &mut TailLog,
+    emission_budget: &mut InstallLogEmissionBudget,
+    on_log: &mut F,
+) where
     F: FnMut(&str, &str),
 {
     while let Ok(line) = receiver.try_recv() {
-        handle_stream_line(line, tail, on_log);
+        handle_stream_line(line, tail, emission_budget, on_log);
     }
 }
 
@@ -1282,13 +1380,14 @@ fn finish_install_line_readers<F>(
     readers: Vec<JoinHandle<()>>,
     receiver: &mpsc::Receiver<StreamLine>,
     tail: &mut TailLog,
+    emission_budget: &mut InstallLogEmissionBudget,
     on_log: &mut F,
 ) where
     F: FnMut(&str, &str),
 {
     let deadline = Instant::now() + INSTALL_READER_SHUTDOWN_GRACE;
     loop {
-        drain_install_lines(receiver, tail, on_log);
+        drain_install_lines(receiver, tail, emission_budget, on_log);
         if readers.iter().all(JoinHandle::is_finished) || Instant::now() >= deadline {
             break;
         }
@@ -1299,7 +1398,7 @@ fn finish_install_line_readers<F>(
             let _ = reader.join();
         }
     }
-    drain_install_lines(receiver, tail, on_log);
+    drain_install_lines(receiver, tail, emission_budget, on_log);
 }
 
 fn spawn_install_line_reader<R>(
@@ -1406,11 +1505,13 @@ pub struct SshTunnelSupervisor {
 struct SshTunnelState {
     accepting_new: bool,
     tunnels: HashMap<String, ManagedTunnel>,
+    starting: HashMap<String, u16>,
 }
 
 struct ManagedTunnel {
     info: SshTunnelInfo,
     child: Child,
+    stderr_reader: Option<JoinHandle<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for SshTunnelSupervisor {
@@ -1440,6 +1541,7 @@ impl SshTunnelSupervisor {
             state: Mutex::new(SshTunnelState {
                 accepting_new: true,
                 tunnels: HashMap::new(),
+                starting: HashMap::new(),
             }),
         }
     }
@@ -1464,34 +1566,56 @@ impl SshTunnelSupervisor {
             }
         }
 
-        let mut state = self.lock_state();
-        reap_exited_tunnels(&mut state.tunnels);
-        if !state.accepting_new {
-            return Err("SSH tunnel supervisor is shutting down".to_owned());
-        }
-        if let Some(existing) = state.tunnels.get(target) {
-            return Ok(existing.info.clone());
-        }
+        let excluded_ports = {
+            let mut state = self.lock_state();
+            reap_exited_tunnels(&mut state.tunnels);
+            if !state.accepting_new {
+                return Err("SSH tunnel supervisor is shutting down".to_owned());
+            }
+            if let Some(existing) = state.tunnels.get(target) {
+                return Ok(existing.info.clone());
+            }
+            if state.starting.contains_key(target) {
+                return Err(format!("SSH tunnel for {target} is already starting"));
+            }
+            state
+                .tunnels
+                .values()
+                .map(|tunnel| tunnel.info.local_port)
+                .chain(state.starting.values().copied())
+                .collect::<HashSet<_>>()
+        };
 
         let local_port = match local_port {
             Some(port) => port,
-            None => select_free_loopback_port(
-                &state
-                    .tunnels
-                    .values()
-                    .map(|tunnel| tunnel.info.local_port)
-                    .collect(),
-            )?,
+            None => select_free_loopback_port(&excluded_ports)?,
         };
-        if state
-            .tunnels
-            .values()
-            .any(|tunnel| tunnel.info.local_port == local_port)
+
         {
-            return Err(format!(
-                "local tunnel port {local_port} is already used by another managed tunnel"
-            ));
+            let mut state = self.lock_state();
+            reap_exited_tunnels(&mut state.tunnels);
+            if !state.accepting_new {
+                return Err("SSH tunnel supervisor is shutting down".to_owned());
+            }
+            if let Some(existing) = state.tunnels.get(target) {
+                return Ok(existing.info.clone());
+            }
+            if state.starting.contains_key(target) {
+                return Err(format!("SSH tunnel for {target} is already starting"));
+            }
+            if state
+                .tunnels
+                .values()
+                .any(|tunnel| tunnel.info.local_port == local_port)
+                || state.starting.values().any(|port| *port == local_port)
+            {
+                return Err(format!(
+                    "local tunnel port {local_port} is already used by another managed tunnel"
+                ));
+            }
+            state.starting.insert(target.to_owned(), local_port);
         }
+
         let forwarding = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
         let mut command = Command::new(&self.ssh_binary);
         command
@@ -1513,20 +1637,32 @@ impl SshTunnelSupervisor {
             .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = spawn_command_with_executable_busy_retry(&mut command)
-            .map_err(|error| format!("failed to launch ssh tunnel: {error}"))?;
+            .stderr(Stdio::piped());
+        let started_tunnel = spawn_tunnel_child_when_ready(&mut command, local_port);
+
+        let mut state = self.lock_state();
+        state.starting.remove(target);
+        let started_tunnel = started_tunnel?;
+        if !state.accepting_new {
+            drop(state);
+            let _ = terminate_tunnel_child(started_tunnel.child, started_tunnel.stderr_reader);
+            return Err("SSH tunnel supervisor is shutting down".to_owned());
+        }
+
         let info = SshTunnelInfo {
             target: target.to_owned(),
             local_port,
             remote_port,
-            pid: child.id(),
+            local_url: format!("http://127.0.0.1:{local_port}"),
+            pid: started_tunnel.child.id(),
+            active: true,
         };
         state.tunnels.insert(
             target.to_owned(),
             ManagedTunnel {
                 info: info.clone(),
-                child,
+                child: started_tunnel.child,
+                stderr_reader: started_tunnel.stderr_reader,
             },
         );
         Ok(info)
@@ -1542,27 +1678,33 @@ impl SshTunnelSupervisor {
         let Some(tunnel) = tunnel else {
             return Ok(false);
         };
-        terminate_tunnel_child(tunnel.child)?;
+        terminate_tunnel_child(tunnel.child, tunnel.stderr_reader)?;
         Ok(true)
     }
 
     pub fn stop_all(&self) {
-        let mut children = {
+        let mut tunnels = {
             let mut state = self.lock_state();
             state.accepting_new = false;
             state
                 .tunnels
                 .drain()
-                .map(|(_, tunnel)| tunnel.child)
+                .map(|(_, tunnel)| tunnel)
                 .collect::<Vec<_>>()
         };
-        for child in &mut children {
-            if matches!(child.try_wait(), Ok(None)) {
-                request_child_termination(child);
+        for tunnel in &mut tunnels {
+            if matches!(tunnel.child.try_wait(), Ok(None)) {
+                request_child_termination(&mut tunnel.child);
             }
         }
-        for child in children {
+        for tunnel in tunnels {
+            let ManagedTunnel {
+                child,
+                stderr_reader,
+                ..
+            } = tunnel;
             let _ = wait_for_tunnel_child_exit(child);
+            join_tunnel_stderr_reader(stderr_reader);
         }
     }
 
@@ -1589,6 +1731,106 @@ impl Drop for SshTunnelSupervisor {
     fn drop(&mut self) {
         self.stop_all();
     }
+}
+
+struct StartedTunnelChild {
+    child: Child,
+    stderr_reader: Option<JoinHandle<Vec<u8>>>,
+}
+
+fn spawn_tunnel_child_when_ready(
+    command: &mut Command,
+    local_port: u16,
+) -> Result<StartedTunnelChild, String> {
+    let availability_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).map_err(|error| {
+        format!("local tunnel port {local_port} cannot be bound because it is already in use: {error}")
+    })?;
+    drop(availability_probe);
+
+    let mut child = spawn_command_with_executable_busy_retry(command)
+        .map_err(|error| format!("failed to launch ssh tunnel: {error}"))?;
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|stderr| spawn_bounded_reader(stderr, TUNNEL_STDERR_CAPTURE_LIMIT_BYTES));
+    let started_at = Instant::now();
+    let probe_address = SocketAddr::from(([127, 0, 0, 1], local_port));
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = capture_tunnel_stderr(stderr_reader);
+                return Err(tunnel_start_exit_error(local_port, status, &stderr));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stderr = capture_tunnel_stderr(stderr_reader);
+                return Err(format!(
+                    "failed to inspect ssh tunnel while waiting for 127.0.0.1:{local_port}: {error}: {stderr}"
+                ));
+            }
+        }
+
+        if started_at.elapsed() >= TUNNEL_STARTUP_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr = capture_tunnel_stderr(stderr_reader);
+            return Err(tunnel_start_timeout_error(local_port, &stderr));
+        }
+
+        if TcpStream::connect_timeout(&probe_address, TUNNEL_STARTUP_PROBE_TIMEOUT).is_ok() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let stderr = capture_tunnel_stderr(stderr_reader);
+                    return Err(tunnel_start_exit_error(local_port, status, &stderr));
+                }
+                Ok(None) => {
+                    return Ok(StartedTunnelChild {
+                        child,
+                        stderr_reader,
+                    });
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stderr = capture_tunnel_stderr(stderr_reader);
+                    return Err(format!(
+                        "failed to inspect ssh tunnel after 127.0.0.1:{local_port} opened: {error}: {stderr}"
+                    ));
+                }
+            }
+        }
+
+        thread::sleep(TUNNEL_STARTUP_POLL_INTERVAL);
+    }
+}
+
+fn capture_tunnel_stderr(stderr_reader: Option<JoinHandle<Vec<u8>>>) -> String {
+    let bytes = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+fn tunnel_start_exit_error(local_port: u16, status: ExitStatus, stderr: &str) -> String {
+    if stderr.is_empty() {
+        format!(
+            "ssh tunnel exited before opening 127.0.0.1:{local_port} ({status}); check SSH authentication, host key verification, and local port availability"
+        )
+    } else {
+        format!("ssh tunnel exited before opening 127.0.0.1:{local_port} ({status}): {stderr}")
+    }
+}
+
+fn tunnel_start_timeout_error(local_port: u16, stderr: &str) -> String {
+    let detail = if stderr.is_empty() {
+        "ssh did not open the local listener"
+    } else {
+        stderr
+    };
+    format!("timed out waiting for SSH tunnel on 127.0.0.1:{local_port}: {detail}")
 }
 
 fn reap_exited_tunnels(tunnels: &mut HashMap<String, ManagedTunnel>) {
@@ -1622,15 +1864,31 @@ fn select_free_loopback_port(excluded_ports: &HashSet<u16>) -> Result<u16, Strin
     Err("could not reserve a non-privileged loopback tunnel port".to_owned())
 }
 
-fn terminate_tunnel_child(mut child: Child) -> Result<(), String> {
-    match child.try_wait() {
-        Ok(Some(_)) => return Ok(()),
-        Ok(None) => {}
-        Err(error) => return Err(format!("failed to inspect ssh tunnel child: {error}")),
+fn terminate_tunnel_child(
+    mut child: Child,
+    stderr_reader: Option<JoinHandle<Vec<u8>>>,
+) -> Result<(), String> {
+    let (result, child_closed) = match child.try_wait() {
+        Ok(Some(_)) => (Ok(()), true),
+        Ok(None) => {
+            request_child_termination(&mut child);
+            (wait_for_tunnel_child_exit(child), true)
+        }
+        Err(error) => (
+            Err(format!("failed to inspect ssh tunnel child: {error}")),
+            false,
+        ),
+    };
+    if child_closed {
+        join_tunnel_stderr_reader(stderr_reader);
     }
+    result
+}
 
-    request_child_termination(&mut child);
-    wait_for_tunnel_child_exit(child)
+fn join_tunnel_stderr_reader(stderr_reader: Option<JoinHandle<Vec<u8>>>) {
+    if let Some(reader) = stderr_reader {
+        let _ = reader.join();
+    }
 }
 
 fn wait_for_tunnel_child_exit(mut child: Child) -> Result<(), String> {
@@ -1744,12 +2002,17 @@ Host other
     }
 
     #[test]
-    fn ssh_config_applies_host_star_fallback_defaults_only_when_missing() {
+    fn ssh_config_uses_openssh_first_match_wins_precedence_in_config_order() {
         let temp = TestTempDir::new("parse-defaults");
         let root = ssh_root(&temp);
         write_test_file(
             &root.join("config"),
             r#"
+Host early
+    HostName early.internal
+    User root
+    Port 2200
+
 Host *
     User ubuntu
     Port 2222
@@ -1766,9 +2029,15 @@ Host inherits
         );
 
         let entries = discover_ssh_hosts_from_dir(&root);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
+
+        let early = entries.iter().find(|entry| entry.alias == "early").unwrap();
+        assert_eq!(early.user.as_deref(), Some("root"));
+        assert_eq!(early.port, Some(2200));
+        assert_eq!(early.identity_file.as_deref(), Some("~/.ssh/id_default"));
+
         let exact = entries.iter().find(|entry| entry.alias == "exact").unwrap();
-        assert_eq!(exact.user.as_deref(), Some("root"));
+        assert_eq!(exact.user.as_deref(), Some("ubuntu"));
         assert_eq!(exact.port, Some(2222));
         assert_eq!(exact.identity_file.as_deref(), Some("~/.ssh/id_default"));
         assert_eq!(exact.proxy_jump.as_deref(), Some("jump.example.com"));
@@ -2117,25 +2386,101 @@ Host dup second
         }
     }
 
+    #[test]
+    fn ssh_tunnel_info_serializes_exact_cross_language_contract_keys() {
+        let info = SshTunnelInfo {
+            target: "builder".to_owned(),
+            local_port: 4510,
+            remote_port: 4310,
+            local_url: "http://127.0.0.1:4510".to_owned(),
+            pid: 991,
+            active: true,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&info).expect("tunnel info serializes to JSON text"),
+            "{\"target\":\"builder\",\"local_port\":4510,\"remote_port\":4310,\"local_url\":\"http://127.0.0.1:4510\",\"pid\":991,\"active\":true}"
+        );
+        let value = serde_json::to_value(&info).expect("tunnel info serializes to JSON");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "target": "builder",
+                "local_port": 4510,
+                "remote_port": 4310,
+                "local_url": "http://127.0.0.1:4510",
+                "pid": 991,
+                "active": true,
+            })
+        );
+        let mut keys = value
+            .as_object()
+            .expect("tunnel info serializes as an object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "active",
+                "local_port",
+                "local_url",
+                "pid",
+                "remote_port",
+                "target"
+            ]
+        );
+    }
+
     #[cfg(unix)]
     fn shell_quote_path(path: &Path) -> String {
         format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
 
     #[cfg(unix)]
+    fn write_executable_script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("executable script is written");
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path)
+            .expect("executable script metadata is available")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("executable script is executable");
+    }
+
+    #[cfg(unix)]
     fn write_fake_ssh(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("fake-ssh");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("fake ssh is written");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = fs::metadata(&path)
-                .expect("fake ssh metadata is available")
-                .permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&path, permissions).expect("fake ssh is executable");
-        }
+        write_executable_script(&path, body);
         path
+    }
+
+    #[cfg(unix)]
+    fn fake_ssh_tunnel_listener_body() -> &'static str {
+        r#"forwarding=
+previous=
+for arg in "$@"; do
+    if [ "$previous" = "-L" ]; then
+        forwarding=$arg
+        break
+    fi
+    previous=$arg
+done
+[ -n "$forwarding" ] || exit 2
+rest=${forwarding#127.0.0.1:}
+local_port=${rest%%:*}
+[ -n "$local_port" ] || exit 2
+exec python3 -c 'import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(16)
+while True:
+    connection, _ = s.accept()
+    connection.close()
+' "$local_port"
+"#
     }
 
     #[cfg(unix)]
@@ -2338,13 +2683,38 @@ Host dup second
         assert_eq!(args[5], "server");
         let remote_script = &args[6];
         assert!(remote_script.contains(
-            "curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh -s -- --mode server --yes --service --version v1.2.3"
+            "url='https://raw.githubusercontent.com/nexus-tech-th/opensui/v1.2.3/scripts/install.sh'"
         ));
+        assert!(remote_script.contains("tmp=\"$(mktemp)\" || exit $?"));
+        assert!(remote_script.contains("trap 'rm -f \"$tmp\"' EXIT"));
+        assert!(remote_script
+            .contains("curl -fsSL --proto '=https' --tlsv1.2 \"$url\" -o \"$tmp\" || exit $?"));
+        assert!(remote_script.contains("wget --https-only -qO \"$tmp\" \"$url\" || exit $?"));
         assert!(remote_script.contains(
-            "wget --https-only -qO- https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh -s -- --mode server --yes --service --version v1.2.3"
+            "[ -s \"$tmp\" ] || { echo 'OpenSUI installer download was empty' >&2; exit 1; }"
         ));
+        assert!(remote_script
+            .contains("sh \"$tmp\" --mode server --yes --service --version v1.2.3\nexit $?"));
+        assert!(!remote_script.contains("| sh"));
         assert!(!remote_script.contains("--from-source"));
         assert!(!remote_script.contains("--dry-run"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_install_script_pins_requested_release_and_uses_main_only_without_a_version() {
+        let versioned = build_remote_install_script(&install_request("server"));
+        assert!(versioned.contains(
+            "url='https://raw.githubusercontent.com/nexus-tech-th/opensui/v1.2.3/scripts/install.sh'"
+        ));
+
+        let mut unversioned_request = install_request("server");
+        unversioned_request.version = None;
+        let unversioned = build_remote_install_script(&unversioned_request);
+        assert!(unversioned.contains(
+            "url='https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh'"
+        ));
+        assert!(!unversioned.contains("--version"));
     }
 
     #[cfg(unix)]
@@ -2398,6 +2768,39 @@ Host dup second
             events,
             [("stderr".to_owned(), "download failed".to_owned())]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_over_ssh_fails_closed_when_remote_downloader_exits_nonzero_with_empty_stdout() {
+        let temp = TestTempDir::new("install-empty-nonzero");
+        let bin = temp.path.join("bin");
+        fs::create_dir_all(&bin).expect("fake remote downloader directory is created");
+        write_executable_script(&bin.join("curl"), "exit 7\n");
+        let fake = write_fake_ssh(
+            &temp.path,
+            &format!(
+                "PATH={}:$PATH\nexport PATH\nlast=\nfor arg in \"$@\"; do\n    last=$arg\ndone\nsh -c \"$last\"\nexit $?\n",
+                shell_quote_path(&bin)
+            ),
+        );
+        let request = install_request("server");
+        let mut events = Vec::new();
+
+        let result = install_opensui_over_ssh_with_ssh_binary(&request, &fake, |stream, line| {
+            events.push((stream.to_owned(), line.to_owned()));
+        })
+        .expect("failed remote downloader still returns a structured result");
+
+        assert!(!result.success);
+        assert!(!result.service_enabled);
+        assert_eq!(result.exit_code, Some(7));
+        assert!(result.log_lines.is_empty());
+        assert!(events.is_empty());
+        assert!(result
+            .error
+            .expect("failure error is present")
+            .contains("code 7"));
     }
 
     #[cfg(unix)]
@@ -2470,17 +2873,71 @@ exit 0
 ",
         );
         let request = install_request("server");
-        let mut callback_lines = 0_usize;
+        let mut events = Vec::new();
 
-        let result =
-            install_opensui_over_ssh_internal(&request, &fake, Duration::from_secs(10), |_, _| {
-                callback_lines += 1;
-            })
-            .expect("flooding fake installer completes");
+        let result = install_opensui_over_ssh_internal(
+            &request,
+            &fake,
+            Duration::from_secs(10),
+            |stream, line| {
+                events.push((stream.to_owned(), line.to_owned()));
+            },
+        )
+        .expect("flooding fake installer completes");
 
         assert!(result.success);
-        assert_eq!(callback_lines, 1000);
+        assert_eq!(events.len(), MAX_EMITTED_LOG_LINES + 1);
+        assert!(events.len() <= MAX_EMITTED_LOG_LINES + 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, line)| line == INSTALL_LOG_TRUNCATED_LINE)
+                .count(),
+            1
+        );
+        let (truncation_stream, truncation_line) = events.last().expect("truncation marker exists");
+        assert_eq!(truncation_stream, "stderr");
+        assert_eq!(truncation_line, INSTALL_LOG_TRUNCATED_LINE);
+        assert!(events[..MAX_EMITTED_LOG_LINES]
+            .iter()
+            .all(|(stream, line)| stream == "stdout" && line.starts_with("flood-")));
         assert_eq!(result.log_lines.len(), INSTALL_TAIL_MAX_LINES);
+        assert_eq!(
+            result.log_lines.first().map(String::as_str),
+            Some("flood-800")
+        );
+        assert_eq!(
+            result.log_lines.last().map(String::as_str),
+            Some("flood-999")
+        );
+    }
+
+    #[test]
+    fn install_log_emission_budget_enforces_byte_cap_with_one_truncation_marker() {
+        let mut budget = InstallLogEmissionBudget::default();
+        let mut events = Vec::new();
+        let mut emit_line = |stream: &str, line: &str| {
+            events.push((stream.to_owned(), line.to_owned()));
+        };
+        let large_line = "x".repeat(INSTALL_LINE_MAX_BYTES);
+
+        for _ in 0..300 {
+            budget.emit(&mut emit_line, "stdout", &large_line);
+        }
+
+        assert!(events.len() < 300);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(_, line)| line == INSTALL_LOG_TRUNCATED_LINE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.last().map(|(_, line)| line.as_str()),
+            Some(INSTALL_LOG_TRUNCATED_LINE)
+        );
+        assert!(events.iter().map(|(_, line)| line.len()).sum::<usize>() <= MAX_TOTAL_LOG_BYTES);
     }
 
     #[cfg(unix)]
@@ -2506,7 +2963,11 @@ exit 0
         let capture = prepare_capture(&temp);
         let fake = write_fake_ssh(
             &temp.path,
-            &format!("{}exec sleep 30\n", capture_prefix(&capture)),
+            &format!(
+                "{}\n{}",
+                capture_prefix(&capture),
+                fake_ssh_tunnel_listener_body()
+            ),
         );
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
 
@@ -2516,7 +2977,12 @@ exit 0
         assert_eq!(info.target, "server");
         assert_eq!(info.remote_port, 4310);
         assert!(info.local_port >= 1024);
+        assert_eq!(
+            info.local_url,
+            format!("http://127.0.0.1:{}", info.local_port)
+        );
         assert!(info.pid > 0);
+        assert!(info.active);
 
         let duplicate = supervisor
             .start_tunnel("server", Some(49000), Some(9999))
@@ -2563,10 +3029,12 @@ exit 0
     #[test]
     fn tunnel_supervisor_rejects_reusing_a_managed_local_port_for_another_target() {
         let temp = TestTempDir::new("tunnel-port-conflict");
-        let fake = write_fake_ssh(&temp.path, "exec sleep 30\n");
+        let fake = write_fake_ssh(&temp.path, fake_ssh_tunnel_listener_body());
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+        let first_port = select_free_loopback_port(&HashSet::new())
+            .expect("test can reserve an initial loopback port");
         let first = supervisor
-            .start_tunnel("server-a", Some(49152), None)
+            .start_tunnel("server-a", Some(first_port), None)
             .expect("first tunnel starts");
 
         let error = supervisor
@@ -2580,12 +3048,15 @@ exit 0
     #[test]
     fn tunnel_supervisor_reaps_exited_children_before_reusing_target() {
         let temp = TestTempDir::new("tunnel-reap");
-        let fake = write_fake_ssh(&temp.path, "exit 0\n");
+        let fake = write_fake_ssh(&temp.path, fake_ssh_tunnel_listener_body());
         let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
 
-        supervisor
+        let first = supervisor
             .start_tunnel("server", None, None)
-            .expect("short-lived fake tunnel starts");
+            .expect("fake tunnel starts");
+        unsafe {
+            libc::kill(first.pid as i32, libc::SIGTERM);
+        }
         for _ in 0..100 {
             if supervisor.list_tunnels().is_empty() {
                 break;
@@ -2594,9 +3065,76 @@ exit 0
         }
         assert!(supervisor.list_tunnels().is_empty());
 
-        supervisor
+        let second = supervisor
             .start_tunnel("server", None, None)
             .expect("target can be reused after child is reaped");
+        assert!(second.active);
+        assert_ne!(first.pid, second.pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_fails_fast_with_stderr_when_ssh_cannot_authenticate() {
+        let temp = TestTempDir::new("tunnel-auth-failure");
+        let fake = write_fake_ssh(
+            &temp.path,
+            "echo 'Permission denied (publickey)' >&2\nexit 255\n",
+        );
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+
+        let error = supervisor
+            .start_tunnel("server", None, None)
+            .expect_err("ssh authentication failure prevents tunnel registration");
+
+        assert!(error.contains("exited before opening 127.0.0.1:"));
+        assert!(error.contains("Permission denied (publickey)"));
+        assert!(supervisor.list_tunnels().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_times_out_kills_and_does_not_register_unbound_ssh() {
+        let temp = TestTempDir::new("tunnel-startup-timeout");
+        let pid_file = temp.path.join("fake-ssh.pid");
+        let fake = write_fake_ssh(
+            &temp.path,
+            &format!(
+                "printf '%s' \"$$\" > {}\nexec sleep 30\n",
+                shell_quote_path(&pid_file)
+            ),
+        );
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+
+        let error = supervisor
+            .start_tunnel("server", None, None)
+            .expect_err("unbound ssh tunnel times out");
+
+        assert!(error.contains("timed out waiting for SSH tunnel on 127.0.0.1:"));
+        assert!(supervisor.list_tunnels().is_empty());
+        let pid = fs::read_to_string(&pid_file)
+            .expect("fake ssh pid was captured")
+            .trim()
+            .parse::<i32>()
+            .expect("fake ssh pid is numeric");
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
+
+    #[test]
+    fn tunnel_supervisor_refuses_an_externally_occupied_local_port_before_probing_it() {
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("test can occupy a loopback port");
+        let occupied_port = listener
+            .local_addr()
+            .expect("occupied listener address is available")
+            .port();
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(Path::new("definitely-not-ssh"));
+
+        let error = supervisor
+            .start_tunnel("server", Some(occupied_port), None)
+            .expect_err("an externally occupied loopback port is not mistaken for ssh readiness");
+
+        assert!(error.contains("already in use"));
+        assert!(supervisor.list_tunnels().is_empty());
     }
 
     #[test]
@@ -2614,7 +3152,7 @@ exit 0
     #[test]
     fn tunnel_supervisor_stop_all_and_drop_clean_up_fake_children() {
         let temp = TestTempDir::new("tunnel-drop");
-        let fake = write_fake_ssh(&temp.path, "exec sleep 30\n");
+        let fake = write_fake_ssh(&temp.path, fake_ssh_tunnel_listener_body());
         {
             let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
             let first = supervisor
