@@ -27,6 +27,7 @@ import {
   type SuiDropletConfig,
   type UpdateAgentRequest,
 } from '../../types/protocol';
+import { AcpRegistryPicker } from './AcpRegistryPicker';
 
 const shapes: Array<{ key: DropletShape; label: string; hint: string }> = [
   { key: 'classic_tear', label: 'Classic Tear', hint: 'soft timeless droplet' },
@@ -197,6 +198,12 @@ function StudioDialog() {
 
   const update = <K extends keyof SuiDropletConfig>(key: K, value: SuiDropletConfig[K]) => {
     setConfig((current) => ({ ...current, [key]: value }));
+  };
+
+  const useAcpProvider = (providerId: string) => {
+    setChosenProvider(providerId);
+    setChosenModel('default');
+    setCustomModel(false);
   };
 
   const submit = async () => {
@@ -441,6 +448,7 @@ function StudioDialog() {
                     )}
                   </label>
                 </div>
+                <AcpRegistryPicker currentProvider={provider} onUseAgent={useAcpProvider} />
                 {live && !preferred && !state.panelErrors.providers && (
                   <p role="alert" className="mt-2 rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn">
                     No provider CLI was detected on the daemon host. Install one (for example Claude Code or Codex), then refresh.

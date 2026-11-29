@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BatteryCharging, Clock3, Coins, Cpu, HeartHandshake, TimerReset } from 'lucide-react';
+import { BatteryCharging, Clock3, Coins, Cpu, HeartHandshake, RefreshCw, TimerReset } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
@@ -7,6 +7,13 @@ import { cx, formatCompactNumber, formatPct, formatUsd } from '../../lib/utils';
 import { providerColor } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type { QuotaProviderLimitDto, RouterDecisionDto } from '../../types/protocol';
+import { SpendBreakdown } from './SpendBreakdown';
+
+function formatProbeTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+}
 
 function countdownReset(iso: string | null | undefined, now: number): string {
   if (!iso) return 'no reset reported';
@@ -178,18 +185,30 @@ function SmartRouterSimulator() {
 }
 
 export function QuotaDashboard() {
-  const { state } = useWorkspace();
+  const { state, probeQuotaNow } = useWorkspace();
   const [now, setNow] = useState(Date.now());
+  const [probing, setProbing] = useState(false);
+  const [lastProbeAt, setLastProbeAt] = useState<string | null>(null);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  const runProbe = async () => {
+    setProbing(true);
+    try {
+      if (await probeQuotaNow()) setLastProbeAt(new Date().toISOString());
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const providers = state.quotaLimits?.providers ?? [];
   const reservePct = state.quotaLimits?.global_human_reserve_pct ?? null;
   const measured = providers.filter((quota) => quota.status !== 'unknown');
   const averageUse = measured.length ? measured.reduce((sum, quota) => sum + quota.used_pct, 0) / measured.length : null;
   const costs = state.quotaCosts;
+  const probeAccountSummary = providers.length > 0 ? `${measured.length}/${providers.length} accounts measured` : 'no accounts reported yet';
 
   return (
     <Page>
@@ -198,6 +217,23 @@ export function QuotaDashboard() {
         subtitle="Subscription limits, reset times, and spend — with a slice kept back for your own chats."
         actions={
           <>
+            <button
+              type="button"
+              disabled={probing || state.connectionMode !== 'live'}
+              onClick={() => void runProbe()}
+              className="cute-button h-9 max-md:min-h-10"
+              title={state.connectionMode === 'live' ? 'Ask the daemon to measure every provider account now' : 'Needs a live daemon'}
+              aria-busy={probing}
+            >
+              <RefreshCw className={cx('size-4', probing && 'animate-spin')} aria-hidden />
+              {probing ? 'Probing…' : 'Probe Quota Now'}
+            </button>
+            {lastProbeAt && (
+              <>
+                <span className="chip" data-tone="accent" aria-live="polite">Last probe {formatProbeTimestamp(lastProbeAt)}</span>
+                <span className="chip" data-tone={measured.length > 0 ? 'good' : 'warn'}>{probeAccountSummary}</span>
+              </>
+            )}
             <Stat value={formatPct(averageUse)} label="average use" />
             {reservePct !== null && <Stat value={formatPct(reservePct)} label="human reserve" tone="accent" />}
           </>
@@ -235,6 +271,7 @@ export function QuotaDashboard() {
           </div>
         </div>
         <PanelError panel="quotaCosts" className="mb-3" />
+        {costs && costs.by_provider.length > 0 && <div className="mb-3"><SpendBreakdown costs={costs} /></div>}
         {costs && costs.by_provider.length > 0 && (
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
             {costs.by_provider.map((card) => (
