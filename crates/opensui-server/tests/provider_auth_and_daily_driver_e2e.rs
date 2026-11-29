@@ -607,19 +607,35 @@ async fn failover_strips_primary_instance_secret_and_injects_backup_instance_sec
     let update_engine = Arc::clone(&fixture.engine);
     let update_instance_id = primary_id.clone();
     let renamed_custom_env_owned = renamed_custom_env.to_string();
-    fixture
-        .engine
-        .providers()
-        .register(Arc::new(MockProviderAdapter::new(
-            "claude-code",
-            "Failing Claude",
-            vec!["claude-code-mock-model".into()],
-            Arc::new(move |req| {
-                captured.lock().unwrap().push(CapturedTurn {
-                    provider: req.provider.clone(),
-                    env: req.secret_env.clone(),
-                    endpoint: req.endpoint_url.clone(),
-                    allow_host_auth_files: req.allow_host_auth_files,
+    fixture.engine.providers().register(Arc::new(MockProviderAdapter::new(
+        "claude-code",
+        "Failing Claude",
+        vec!["claude-code-mock-model".into()],
+        Arc::new(move |req| {
+            captured.lock().unwrap().push(CapturedTurn {
+                provider: req.provider.clone(),
+                env: req.secret_env.clone(),
+                endpoint: req.endpoint_url.clone(),
+                allow_host_auth_files: req.allow_host_auth_files,
+            });
+            // Race the failover boundary: after the primary request has already been
+            // injected with the original custom environment variable, concurrently
+            // rename that metadata in SQLite before returning the rate-limit error.
+            // Credential stripping must use the turn's exact injection snapshot rather
+            // than trusting mutable provider-instance rows.
+            let engine = Arc::clone(&update_engine);
+            let instance_id = update_instance_id.clone();
+            let renamed = renamed_custom_env_owned.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let mut instance = engine.db().get_provider_instance(&instance_id).await.unwrap();
+                    instance.api_key_env_var = Some(renamed);
+                    engine.db().update_provider_instance(&instance).await.unwrap();
                 });
                 let _ = tx.send(());
             });
