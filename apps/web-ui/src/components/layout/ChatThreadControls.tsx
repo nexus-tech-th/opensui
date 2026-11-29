@@ -4,11 +4,17 @@ import { useDismissable } from '../../hooks/useDismissable';
 import { api } from '../../lib/api';
 import { cx } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
-import type { Agent, Thread } from '../../types/protocol';
+import type { Agent, Thread, WorkState } from '../../types/protocol';
 import { useProjectsList } from '../../features/projects/useProjectsList';
 import { useProviderInstances } from '../../features/providers/useProviderInstances';
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+export const ACTIVE_WORK_STATES: WorkState[] = ['working', 'waiting_for_children', 'compacting', 'rate_limit_waiting'];
+
+export function isActiveWorkState(state: WorkState): boolean {
+  return ACTIVE_WORK_STATES.includes(state);
+}
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
@@ -111,7 +117,7 @@ export function ThreadExecutionSwitcher({ thread, agent }: { thread: Thread; age
   const catalogEntry = providers.catalog.find((item) => item.provider_id === (instance?.provider_id ?? providerId)) ?? null;
   const legacy = state.providers.find((item) => item.provider_id === providerId) ?? null;
   const models = catalogEntry?.models.length ? catalogEntry.models : legacy?.models ?? [];
-  const working = thread.work_state === 'working';
+  const working = isActiveWorkState(thread.work_state);
   const label = `${instance?.display_name ?? providerId} · ${model} · ${effort}`;
 
   const chooseInstance = (nextId: string) => {
@@ -179,14 +185,18 @@ export function ThreadExecutionSwitcher({ thread, agent }: { thread: Thread; age
             <label className="field-label text-[11.5px]">Provider / instance
               <select value={instanceId} onChange={(event) => chooseInstance(event.target.value)} disabled={working} className="field h-9 text-xs">
                 <option value="">Legacy provider CLI</option>
-                {providers.instances.filter((item) => item.enabled).map((item) => (
-                  <option key={item.id} value={item.id}>{item.display_name} · {item.provider_id}{item.account_label ? ` · ${item.account_label}` : ''}</option>
+                {instanceId && !instance && <option value={instanceId}>{providers.loading ? 'Loading provider account…' : 'Missing provider account'} · current</option>}
+                {providers.instances.filter((item) => item.enabled || item.id === instanceId).map((item) => (
+                  <option key={item.id} value={item.id} disabled={!item.enabled}>{item.display_name} · {item.provider_id}{item.account_label ? ` · ${item.account_label}` : ''}{item.enabled ? '' : ' · disabled'}</option>
                 ))}
               </select>
             </label>
             {!instance && (
               <label className="field-label text-[11.5px]">Provider
-                <select value={providerId} onChange={(event) => setProviderId(event.target.value)} disabled={working} className="field h-9 text-xs">
+                <select value={providerId} onChange={(event) => {
+                  setProviderId(event.target.value);
+                  setInstanceId('');
+                }} disabled={working} className="field h-9 text-xs">
                   {state.providers.filter((provider) => provider.provider_id !== 'mock').map((provider) => <option key={provider.provider_id} value={provider.provider_id}>{provider.display_name}</option>)}
                   {!state.providers.some((provider) => provider.provider_id === providerId) && <option value={providerId}>{providerId} (current)</option>}
                 </select>

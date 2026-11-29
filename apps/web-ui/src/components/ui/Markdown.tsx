@@ -4,7 +4,7 @@
  */
 import type { ReactNode } from 'react';
 import { FileText } from 'lucide-react';
-import { openExternalUrl } from '../../lib/tauri';
+import { isExternalUrlAllowed, openExternalUrl } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
 
 type Block =
@@ -120,6 +120,13 @@ function renderInline(text: string, options: InlineOptions): ReactNode[] {
     if (link) {
       const [, label, href] = link;
       if (isSafeHref(href)) {
+        if (!isExternalUrlAllowed(href)) {
+          return (
+            <span key={index} className="md-link cursor-not-allowed opacity-70" title="Remote HTTP links are not opened because they are not encrypted">
+              {label}
+            </span>
+          );
+        }
         return (
           <a
             key={index}

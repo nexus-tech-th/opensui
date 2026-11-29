@@ -93,4 +93,29 @@ describe('Chat thread daily-driver controls', () => {
     expect(dialog.getByText(/refs\/opensui\/checkpoints\/dirty-work/)).toBeTruthy();
   });
 
+  it('clears a missing provider account when switching to a legacy provider', async () => {
+    daemon.data.threads[0].provider_instance_id = 'pi_missing';
+    await renderHeader();
+    fireEvent.click(screen.getByRole('button', { name: /Thread execution:/ }));
+    expect(await screen.findByText(/Missing provider account/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'codex' } });
+    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'gpt-5-codex' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply execution target' }));
+
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/live_thread/execution')).toHaveLength(1));
+    expect(daemon.callsTo('PATCH', '/api/threads/live_thread/execution')[0].body).toMatchObject({
+      provider: 'codex',
+      provider_instance_id: null,
+      model: 'gpt-5-codex',
+    });
+  });
+
+  it('locks execution switching while the thread is compacting or otherwise active', async () => {
+    daemon.data.threads[0].work_state = 'compacting';
+    await renderHeader();
+    fireEvent.click(screen.getByRole('button', { name: /Thread execution:/ }));
+    expect(await screen.findByText(/execution switching is temporarily locked/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Apply execution target' })).toHaveProperty('disabled', true);
+  });
+
 });

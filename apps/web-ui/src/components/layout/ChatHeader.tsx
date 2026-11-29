@@ -8,10 +8,9 @@ import { DropletView } from '../sui-droplet-3d';
 import { StatusDot } from '../ui/primitives';
 import { useOrganizedThread } from './threadOrganization';
 import { PlanModeToggle, ThreadOrganizeMenu } from './ThreadOrganizeMenu';
-import { NewThreadControl, ProjectBadge, ThreadExecutionSwitcher } from './ChatThreadControls';
+import { isActiveWorkState, NewThreadControl, ProjectBadge, ThreadExecutionSwitcher } from './ChatThreadControls';
 import { CheckpointsRecoveryModal } from './CheckpointsRecoveryModal';
 
-const RUNNING_STATES: DelegatedTask['work_state'][] = ['working', 'waiting_for_children', 'compacting', 'rate_limit_waiting'];
 const ACTIVE_TAKEOVER_STATES = new Set(['HANDOFF_PENDING', 'HUMAN_CONTROL', 'RESUME_RECONCILIATION']);
 const ACCESS_POLICY_RANK: Record<AccessPolicy, number> = {
   WORKSPACE_ONLY: 0,
@@ -133,7 +132,7 @@ export function ChatHeader() {
 
   const utilization = thread ? percent(thread.context_tokens_used, thread.context_tokens_limit) : 0;
   const sandbox = sandboxBadge(state);
-  const running = (thread ? state.delegationsByThread[thread.id] ?? [] : []).filter((task) => RUNNING_STATES.includes(task.work_state));
+  const running = (thread ? state.delegationsByThread[thread.id] ?? [] : []).filter((task) => isActiveWorkState(task.work_state));
   const effectivePolicy = effectiveAccessPolicy(agent.access_policy, thread);
   const widest = effectivePolicy === 'FULL_AUTO_MERGE';
   const policyHint = thread?.interaction_mode === 'plan'
