@@ -1532,6 +1532,13 @@ async fn run_playbook(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
+    if contains_raw_secret_field(&body) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "playbook inputs must use vault secret references (opensui-secret://...), never raw secrets"
+                .into(),
+        ));
+    }
     state
         .engine
         .run_playbook(&id, &body)
@@ -2326,7 +2333,22 @@ fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String
 fn contains_raw_secret_field(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, val)| {
-            let sensitive = matches!(key.as_str(), "secret" | "api_key" | "password" | "token");
+            let normalized = key.to_ascii_lowercase().replace('-', "_");
+            let sensitive = matches!(
+                normalized.as_str(),
+                "secret"
+                    | "api_key"
+                    | "apikey"
+                    | "password"
+                    | "passwd"
+                    | "pwd"
+                    | "token"
+                    | "access_token"
+                    | "refresh_token"
+                    | "client_secret"
+                    | "private_key"
+                    | "authorization"
+            );
             let exempt = val
                 .as_str()
                 .map(|s| s.starts_with("opensui-secret://") || s.starts_with("sec_"))

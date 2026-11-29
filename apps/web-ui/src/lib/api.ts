@@ -570,8 +570,12 @@ export const api = {
   runPlaybook: (playbookId: string, payload: RunPlaybookRequest = {}) =>
     post<PlaybookRunResponseDto>(`/api/playbooks/${encodeId(playbookId)}/run`, payload),
 
-  createTakeover: (threadId: string, reason?: string) =>
-    post<TakeoverResponseDto>(`/api/threads/${encodeId(threadId)}/takeovers`, reason ? { user_note: reason } : {}),
+  createTakeover: (threadId: string, reason?: string, missionItemId?: string) => {
+    const body: Record<string, string> = {};
+    if (reason) body.user_note = reason;
+    if (missionItemId) body.mission_item_id = missionItemId;
+    return post<TakeoverResponseDto>(`/api/threads/${encodeId(threadId)}/takeovers`, body);
+  },
   listTakeovers: async (threadId?: string): Promise<HumanTakeoverDto[]> =>
     unwrapArray<HumanTakeoverDto>(await request<unknown>(`/api/takeovers${query({ thread_id: threadId ?? null })}`), ['takeovers']),
   releaseTakeover: async (takeoverId: string, note?: string): Promise<TakeoverResponseDto> => {

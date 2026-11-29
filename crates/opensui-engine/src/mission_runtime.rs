@@ -1149,12 +1149,13 @@ impl OrchestratorEngine {
             PlaybookIr::from_markdown(&markdown).map_err(EngineError::Mission)?
         };
         ir.validate().map_err(EngineError::Mission)?;
+        let redaction = self.redaction();
         let inputs = body
             .get("inputs")
             .and_then(Value::as_object)
             .map(|obj| {
                 obj.iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .map(|(k, v)| (k.clone(), redact_json_value(redaction, v)))
                     .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
@@ -1355,6 +1356,24 @@ fn required_string<'a>(body: &'a Value, key: &str) -> EngineResult<&'a str> {
         .ok_or_else(|| EngineError::InvalidState(format!("{key} is required")))
 }
 
+
+fn redact_json_value(redaction: &opensui_vault::RedactionRegistry, value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redaction.redact_text(text)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json_value(redaction, item))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_json_value(redaction, v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
 
 #[cfg(test)]
 mod tests {
