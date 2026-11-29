@@ -119,12 +119,14 @@ pub struct OrchestratorEngine {
     /// channel wakeup executes, this map records `(wake_message_id, wake_hop_count)` for
     /// the executing thread. Agent-originated replies derive their hop count from this
     /// binding, so omitting `causation_id` can never reset a chain back to zero.
-    pub(crate) active_teammate_context:
-        Arc<std::sync::Mutex<HashMap<String, (String, u32)>>>,
+    pub(crate) active_teammate_context: Arc<std::sync::Mutex<HashMap<String, (String, u32)>>>,
     /// Serializes the entire memory note read-modify-write + Git commit critical section
     /// so concurrent POST/PATCH/DELETE requests can never lose updates or race the
     /// repository index lock.
     pub(crate) memory_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) line_channel_secret_ids:
+        Arc<std::sync::RwLock<HashMap<String, crate::projects_channels::LineChannelSecretIds>>>,
+    pub(crate) line_channel_secret_index_path: Option<PathBuf>,
 }
 
 /// RAII cleanup for a turn's cancellation registration: once the turn ends (for any
@@ -337,6 +339,8 @@ impl OrchestratorEngine {
     ) -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel(512);
         let worktrees_dir = worktrees_dir.into();
+        let line_channel_secret_index_path =
+            worktrees_dir.parent().map(|p| p.join("vault-secrets.json"));
         let cognition_root = worktrees_dir
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -390,6 +394,8 @@ impl OrchestratorEngine {
             mission_tick_locks: std::sync::Mutex::new(HashMap::new()),
             active_teammate_context: Arc::new(std::sync::Mutex::new(HashMap::new())),
             memory_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            line_channel_secret_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            line_channel_secret_index_path,
         })
     }
 
@@ -515,7 +521,7 @@ impl OrchestratorEngine {
             .clone()
     }
 
-    fn emit_ws(&self, ev: WsServerEvent) {
+    pub(crate) fn emit_ws(&self, ev: WsServerEvent) {
         let _ = self.ws_tx.send(ev);
     }
 
@@ -1163,8 +1169,16 @@ impl OrchestratorEngine {
     ) -> EngineResult<ThreadMessage> {
         let slot = self.turn_slot(thread_id);
         let guard = slot.lease.clone().lock_owned().await;
-        self.execute_turn_with_lease(thread_id, prompt, created_by, fresh_context, slot, guard, None)
-            .await
+        self.execute_turn_with_lease(
+            thread_id,
+            prompt,
+            created_by,
+            fresh_context,
+            slot,
+            guard,
+            None,
+        )
+        .await
     }
 
     /// Lease-holding variant of `execute_turn`. The caller proves exclusive turn ownership
@@ -2026,6 +2040,7 @@ impl OrchestratorEngine {
                             .min(100) as u8,
                     },
                 });
+                self.schedule_line_turn_response(&thread.id, &safe_reply);
 
                 Ok(assistant_msg)
             }
@@ -3727,16 +3742,17 @@ impl OrchestratorEngine {
     ) -> EngineResult<u32> {
         let mut effective: Option<u32> = None;
         if let Some(causation_id) = causation_id {
-            let parent = self
-                .db
-                .get_teammate_message(causation_id)
-                .await
-                .map_err(|err| match err {
-                    opensui_db::DbError::NotFound(_) => EngineError::PermissionDenied(
-                        "causation parent message was not addressed to the calling agent".into(),
-                    ),
-                    other => EngineError::Db(other),
-                })?;
+            let parent =
+                self.db
+                    .get_teammate_message(causation_id)
+                    .await
+                    .map_err(|err| match err {
+                        opensui_db::DbError::NotFound(_) => EngineError::PermissionDenied(
+                            "causation parent message was not addressed to the calling agent"
+                                .into(),
+                        ),
+                        other => EngineError::Db(other),
+                    })?;
             if let Some(sender) = from_agent_id {
                 let addressed = parent.to_agent_id.as_deref() == Some(sender)
                     || match parent.channel_id.as_deref() {
@@ -3745,8 +3761,7 @@ impl OrchestratorEngine {
                     };
                 if !addressed {
                     return Err(EngineError::PermissionDenied(
-                        "causation parent message was not addressed to the calling agent"
-                            .into(),
+                        "causation parent message was not addressed to the calling agent".into(),
                     ));
                 }
             }
@@ -4306,13 +4321,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
         }
         let updated = self
             .db
-            .update_delegated_task_result(
-                &task.id,
-                task.work_state,
-                None,
-                Some(&safe_output),
-                None,
-            )
+            .update_delegated_task_result(&task.id, task.work_state, None, Some(&safe_output), None)
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
         self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
@@ -5091,6 +5100,144 @@ impl ControlPlaneBackend for EngineMcpBackend {
     ) -> Result<serde_json::Value, McpError> {
         ControlPlaneBackend::quota_probe(self.0.as_ref(), caller, args).await
     }
+
+    async fn project_list(&self, caller: &SessionClaims) -> Result<serde_json::Value, McpError> {
+        let projects = self
+            .0
+            .mcp_project_list(&caller.agent_id)
+            .await
+            .map_err(|e| match e {
+                EngineError::PermissionDenied(m) => McpError::PermissionDenied(m),
+                other => McpError::Internal(other.to_string()),
+            })?;
+        let value =
+            serde_json::to_value(projects).map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(json!({ "projects": self.0.redaction().redact_json(&value) }))
+    }
+
+    async fn project_request_confirmation(
+        &self,
+        caller: &SessionClaims,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        let task_summary = args
+            .get("task_summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        let project_id = args.get("project_id").and_then(|v| v.as_str());
+        let group_id = args.get("group_id").and_then(|v| v.as_str());
+        let candidates = args
+            .get("candidate_project_ids")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let engine = self.0.clone();
+        let value = engine
+            .project_request_confirmation_for_thread(
+                &caller.thread_id,
+                &caller.agent_id,
+                task_summary,
+                reason,
+                project_id,
+                candidates,
+                group_id,
+            )
+            .await
+            .map_err(|e| match e {
+                EngineError::PermissionDenied(m) => McpError::PermissionDenied(m),
+                other => McpError::Internal(other.to_string()),
+            })?;
+        Ok(self.0.redaction().redact_json(&value))
+    }
+
+    async fn channel_history_recent(
+        &self,
+        caller: &SessionClaims,
+        group_id: &str,
+        limit: i64,
+        before_message_id: Option<&str>,
+    ) -> Result<serde_json::Value, McpError> {
+        let messages = self
+            .0
+            .list_external_group_messages_for_agent(
+                group_id,
+                &caller.agent_id,
+                limit,
+                before_message_id,
+            )
+            .await
+            .map_err(|e| match e {
+                EngineError::PermissionDenied(m) => McpError::PermissionDenied(m),
+                other => McpError::Internal(other.to_string()),
+            })?;
+        let value =
+            serde_json::to_value(messages).map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(json!({ "messages": self.0.redaction().redact_json(&value) }))
+    }
+
+    async fn channel_history_search(
+        &self,
+        caller: &SessionClaims,
+        group_id: &str,
+        query: &str,
+        sender: Option<&str>,
+        limit: i64,
+    ) -> Result<serde_json::Value, McpError> {
+        if !self
+            .0
+            .db()
+            .agent_can_read_external_group(group_id, &caller.agent_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?
+        {
+            return Err(McpError::PermissionDenied(
+                "agent is not authorized to read this external chat group".into(),
+            ));
+        }
+        let messages = self
+            .0
+            .search_external_group_messages(group_id, query, sender, limit)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let value =
+            serde_json::to_value(messages).map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(json!({ "messages": self.0.redaction().redact_json(&value) }))
+    }
+
+    async fn channel_history_around(
+        &self,
+        caller: &SessionClaims,
+        group_id: &str,
+        message_id: &str,
+        before: i64,
+        after: i64,
+    ) -> Result<serde_json::Value, McpError> {
+        if !self
+            .0
+            .db()
+            .agent_can_read_external_group(group_id, &caller.agent_id)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?
+        {
+            return Err(McpError::PermissionDenied(
+                "agent is not authorized to read this external chat group".into(),
+            ));
+        }
+        let messages = self
+            .0
+            .get_external_group_messages_around(group_id, message_id, before, after)
+            .await
+            .map_err(|e| McpError::Internal(e.to_string()))?;
+        let value =
+            serde_json::to_value(messages).map_err(|e| McpError::Internal(e.to_string()))?;
+        Ok(json!({ "messages": self.0.redaction().redact_json(&value) }))
+    }
 }
 
 impl OrchestratorEngine {
@@ -5487,7 +5634,11 @@ mod turn_guard_tests {
             .await
             .unwrap();
         let thread = engine
-            .create_root_thread(&agent.id, "guard-thread", Some(&tmp.path().to_string_lossy()))
+            .create_root_thread(
+                &agent.id,
+                "guard-thread",
+                Some(&tmp.path().to_string_lossy()),
+            )
             .await
             .unwrap();
         db.update_thread_state(&thread.id, WorkState::Working)

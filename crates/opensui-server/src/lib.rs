@@ -7,15 +7,17 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, patch, post};
-use axum::{Json, Router};
+use axum::routing::{any, delete, get, patch, post, put};
+use axum::{extract::DefaultBodyLimit, Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use opensui_engine::orchestrator::EngineMcpBackend;
+use opensui_engine::projects_channels::UpdateExternalChatGroupRequest;
 use opensui_engine::OrchestratorEngine;
 use opensui_mcp::{JsonRpcRequest, McpServer};
 use opensui_protocol::{
-    AgentStatus, CreateAgentRequest, CreatedBy, DelegateTaskRequest, QueueMode, WorkState,
-    WsServerEvent,
+    AgentStatus, CreateAgentRequest, CreateLineChannelRequest, CreateProjectRequest, CreatedBy,
+    DelegateTaskRequest, ProjectAgentAssignmentInput, QueueMode, UpdateLineChannelRequest,
+    UpdateProjectRequest, WorkState, WsServerEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -145,7 +147,9 @@ impl IdempotencyStore {
         }
         let (tx, _rx) = tokio::sync::watch::channel(false);
         let done_tx = Arc::new(tx);
-        guard.in_flight.insert(key.to_string(), Arc::clone(&done_tx));
+        guard
+            .in_flight
+            .insert(key.to_string(), Arc::clone(&done_tx));
         IdempotencyClaim::Acquired(IdempotencyGuard {
             store: self.clone(),
             key: key.to_string(),
@@ -276,6 +280,43 @@ pub fn build_router_with_web_dist(
             "/api/secrets/requests/{request_id}/cancel",
             post(cancel_secret_request),
         )
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/projects/{project_id}",
+            get(get_project)
+                .patch(update_project)
+                .delete(delete_project),
+        )
+        .route("/api/projects/{project_id}/agents", put(set_project_agents))
+        .route(
+            "/api/projects/{project_id}/agents/{agent_id}",
+            delete(remove_project_agent),
+        )
+        .route(
+            "/api/channels/line",
+            get(list_line_channels).post(create_line_channel),
+        )
+        .route(
+            "/api/channels/line/{channel_id}",
+            patch(update_line_channel).delete(delete_line_channel),
+        )
+        .route("/api/channels/groups", get(list_external_chat_groups))
+        .route(
+            "/api/channels/groups/{group_id}",
+            patch(update_external_chat_group),
+        )
+        .route(
+            "/api/channels/groups/{group_id}/messages",
+            get(list_external_group_messages),
+        )
+        .route(
+            "/api/channels/actions/pending",
+            get(list_pending_channel_actions),
+        )
+        .route(
+            "/api/channels/actions/{action_id}/resolve",
+            post(resolve_channel_action),
+        )
         .route("/api/channels", get(list_channels).post(create_channel))
         .route(
             "/api/channels/{channel_id}/messages",
@@ -399,6 +440,10 @@ pub fn build_router_with_web_dist(
             post(create_routine_token).get(list_routine_tokens),
         )
         .route("/api/routines/tokens/{token}", delete(revoke_routine_token))
+        .route(
+            "/webhooks/line/{channel_id}",
+            post(line_webhook).route_layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
         .route("/api/{*rest}", any(api_not_found))
         .route("/routines/{filename}", get(routine_ics_feed))
         .route("/mcp", post(handle_mcp))
@@ -447,7 +492,18 @@ async fn loopback_security_middleware(
     let query = req.uri().query().unwrap_or("").to_string();
     let headers = req.headers().clone();
 
-    if !valid_loopback_host(headers.get(header::HOST).and_then(|v| v.to_str().ok())) {
+    let signed_line_webhook = method == Method::POST
+        && path.starts_with("/webhooks/line/")
+        && headers.contains_key("x-line-signature");
+    if !valid_loopback_host(headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+        && !signed_line_webhook
+    {
+        // The public LINE webhook ingress is the sole reverse-proxy exception. Even an unsigned
+        // request to that exact ingress fails as a webhook authentication failure (never as an
+        // API/SPA route), while every other non-loopback Host remains DNS-rebinding-forbidden.
+        if method == Method::POST && path.starts_with("/webhooks/line/") {
+            return json_error(StatusCode::UNAUTHORIZED, "invalid_line_signature");
+        }
         return json_error(StatusCode::FORBIDDEN, "forbidden_host");
     }
 
@@ -509,7 +565,10 @@ async fn loopback_security_middleware(
                 format!("session:{}", session.session_id)
             }
         };
-        if matches!(method, Method::POST | Method::PATCH | Method::DELETE) {
+        if matches!(
+            method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        ) {
             if let AuthMode::Session(session) = auth_mode {
                 let csrf = headers
                     .get("x-opensui-csrf")
@@ -540,7 +599,10 @@ async fn loopback_security_middleware(
                                     .header("x-idempotency-replayed", "true")
                                     .body(axum::body::Body::from(cached.body))
                                     .unwrap_or_else(|_| {
-                                        json_error(StatusCode::INTERNAL_SERVER_ERROR, "replay_error")
+                                        json_error(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "replay_error",
+                                        )
                                     });
                                 if let Some(ct) = cached.content_type.and_then(|v| v.parse().ok()) {
                                     replay.headers_mut().insert(header::CONTENT_TYPE, ct);
@@ -635,11 +697,8 @@ async fn loopback_security_middleware(
                 // response stream intact and mark the key completed-oversized so retries cannot
                 // double-execute the mutation.
                 guard.complete_oversized();
-                let prefix_stream = futures_util::stream::iter(
-                    chunks
-                        .into_iter()
-                        .map(Ok::<Bytes, axum::Error>),
-                );
+                let prefix_stream =
+                    futures_util::stream::iter(chunks.into_iter().map(Ok::<Bytes, axum::Error>));
                 let full_body = axum::body::Body::from_stream(prefix_stream.chain(stream));
                 let mut rebuilt = axum::response::Response::builder()
                     .status(status)
@@ -814,7 +873,7 @@ fn tauri_preflight_response(origin: &str) -> Response {
     attach_tauri_cors_headers(&mut resp, origin);
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        header::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
+        header::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -912,10 +971,7 @@ async fn update_agent(
     // If the operator lowered the agent's access policy, immediately cancel any active
     // turns so they cannot keep executing under their wider prior ceiling.
     if previous_policy.is_some_and(|prev| agent.access_policy < prev) {
-        state
-            .engine
-            .cancel_active_turns_for_agent(&agent.id)
-            .await;
+        state.engine.cancel_active_turns_for_agent(&agent.id).await;
     }
     state
         .engine
@@ -1066,7 +1122,9 @@ async fn create_secret(
         "system".to_string()
     };
     let scope = opensui_vault::SecretScope {
-        thread_id: thread_id.clone().unwrap_or_else(|| "operator-global".into()),
+        thread_id: thread_id
+            .clone()
+            .unwrap_or_else(|| "operator-global".into()),
         agent_id,
         label: name.to_string(),
     };
@@ -1521,7 +1579,11 @@ async fn create_auth_session(
     // or via a trusted proxy header / non-loopback https origin). Plain loopback
     // http://127.0.0.1 development keeps working because browsers reject Secure
     // cookies over insecure http.
-    let secure_attr = if request_is_https(&headers) { "; Secure" } else { "" };
+    let secure_attr = if request_is_https(&headers) {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
         "opensui_browser_session={}; HttpOnly; SameSite=Strict; Path=/{secure_attr}",
         session.session_id
@@ -2284,7 +2346,6 @@ async fn delete_memory_note(
     }
 }
 
-
 /// `GET /api/auth/session`: lets a reloaded browser page recover its in-memory CSRF
 /// token from the valid `opensui_browser_session` cookie without ever persisting the
 /// daemon bearer token in browser storage. Bearer-only callers (CLI/scripts) receive
@@ -2353,9 +2414,8 @@ async fn list_routine_tokens(State(state): State<AppState>) -> ApiResult<impl In
     let projected: Vec<Value> = tokens
         .iter()
         .map(|token| {
-            let fingerprint = blake3::hash(token.token.as_bytes()).to_hex().as_str()
-                [..16]
-                .to_string();
+            let fingerprint =
+                blake3::hash(token.token.as_bytes()).to_hex().as_str()[..16].to_string();
             json!({
                 "id": fingerprint,
                 "agent_id": token.agent_id,
@@ -2367,6 +2427,305 @@ async fn list_routine_tokens(State(state): State<AppState>) -> ApiResult<impl In
         })
         .collect();
     Ok(Json(json!({ "tokens": projected })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SetProjectAgentsBody {
+    Object {
+        assignments: Vec<ProjectAgentAssignmentInput>,
+    },
+    Direct(Vec<ProjectAgentAssignmentInput>),
+}
+
+impl SetProjectAgentsBody {
+    fn into_assignments(self) -> Vec<ProjectAgentAssignmentInput> {
+        match self {
+            Self::Object { assignments } | Self::Direct(assignments) => assignments,
+        }
+    }
+}
+
+async fn list_projects(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    Ok(Json(
+        state
+            .engine
+            .list_projects_with_summary()
+            .await
+            .map_err(|e| api_err(&state, e))?,
+    ))
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    Json(req): Json<CreateProjectRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let project = state
+        .engine
+        .create_project(req)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+async fn get_project(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let summary = state
+        .engine
+        .db()
+        .get_project_summary(&project_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    let mut value = serde_json::to_value(&summary.project).map_err(|e| api_err(&state, e))?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "agents".into(),
+            serde_json::to_value(&summary.agents).map_err(|e| api_err(&state, e))?,
+        );
+        object.insert("thread_count".into(), json!(summary.thread_count));
+        object.insert(
+            "external_group_count".into(),
+            json!(summary.external_group_count),
+        );
+    }
+    Ok(Json(value))
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Json(req): Json<UpdateProjectRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    Ok(Json(
+        state
+            .engine
+            .update_project(&project_id, req)
+            .await
+            .map_err(|e| api_err(&state, e))?,
+    ))
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let deleted = state
+        .engine
+        .delete_project(&project_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Ok(json_error(StatusCode::NOT_FOUND, "not_found"))
+    }
+}
+
+async fn set_project_agents(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Json(body): Json<SetProjectAgentsBody>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    Ok(Json(
+        state
+            .engine
+            .set_project_agents(&project_id, &body.into_assignments())
+            .await
+            .map_err(|e| api_err(&state, e))?,
+    ))
+}
+
+async fn remove_project_agent(
+    State(state): State<AppState>,
+    Path((project_id, agent_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let deleted = state
+        .engine
+        .remove_project_agent(&project_id, &agent_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Ok(json_error(StatusCode::NOT_FOUND, "not_found"))
+    }
+}
+
+async fn list_line_channels(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    Ok(Json(
+        state
+            .engine
+            .list_line_channels()
+            .await
+            .map_err(|e| api_err(&state, e))?,
+    ))
+}
+
+async fn create_line_channel(
+    State(state): State<AppState>,
+    Json(req): Json<CreateLineChannelRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let channel = state
+        .engine
+        .create_line_channel(req)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok((StatusCode::CREATED, Json(channel)))
+}
+
+async fn update_line_channel(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+    Json(req): Json<UpdateLineChannelRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    Ok(Json(
+        state
+            .engine
+            .update_line_channel(&channel_id, req)
+            .await
+            .map_err(|e| api_err(&state, e))?,
+    ))
+}
+
+async fn delete_line_channel(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let deleted = state
+        .engine
+        .delete_line_channel(&channel_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Ok(json_error(StatusCode::NOT_FOUND, "not_found"))
+    }
+}
+
+async fn list_external_chat_groups(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    Ok(Json(
+        state
+            .engine
+            .list_external_chat_groups()
+            .await
+            .map_err(|e| api_err(&state, e))?,
+    ))
+}
+
+async fn update_external_chat_group(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+    Json(req): Json<UpdateExternalChatGroupRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    Ok(Json(
+        state
+            .engine
+            .update_external_chat_group(&group_id, req)
+            .await
+            .map_err(|e| api_err(&state, e))?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExternalMessagesQuery {
+    limit: Option<i64>,
+    before_id: Option<String>,
+    q: Option<String>,
+    sender: Option<String>,
+}
+
+async fn list_external_group_messages(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+    Query(query): Query<ExternalMessagesQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let messages = if let Some(search) = query.q.as_deref().filter(|q| !q.trim().is_empty()) {
+        state
+            .engine
+            .search_external_group_messages(&group_id, search, query.sender.as_deref(), limit)
+            .await
+    } else {
+        state
+            .engine
+            .list_external_group_messages(&group_id, limit, query.before_id.as_deref())
+            .await
+    }
+    .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "messages": messages })))
+}
+
+async fn list_pending_channel_actions(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let actions = state
+        .engine
+        .db()
+        .list_pending_channel_actions(Some(opensui_protocol::PendingChannelActionStatus::Pending))
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(json!({ "actions": actions })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveChannelActionBody {
+    decision: Option<String>,
+    selected_project_id: Option<String>,
+    project_id: Option<String>,
+}
+
+async fn resolve_channel_action(
+    State(state): State<AppState>,
+    Path(action_id): Path<String>,
+    Json(body): Json<ResolveChannelActionBody>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let decision = body.decision.as_deref().unwrap_or("approve");
+    let selected = body
+        .selected_project_id
+        .as_deref()
+        .or(body.project_id.as_deref());
+    let engine = state.engine.clone();
+    let outcome = engine
+        .resolve_channel_action_operator(&action_id, decision, selected)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    Ok(Json(outcome))
+}
+
+async fn line_webhook(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if body.len() > 1024 * 1024 {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    }
+    let Some(signature) = headers
+        .get("x-line-signature")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return json_error(StatusCode::UNAUTHORIZED, "invalid_line_signature");
+    };
+    match state
+        .engine
+        .clone()
+        .ingest_line_webhook(&channel_id, &body, signature)
+        .await
+    {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(_) => json_error(StatusCode::UNAUTHORIZED, "invalid_line_signature"),
+    }
 }
 
 fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String) {
@@ -2929,8 +3288,11 @@ mod idempotency_tests {
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         // Multi-chunk 300 KiB response (> 256 KiB cache cap).
-                        let chunks = (0..10).map(|_| Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'a'; 30 * 1024])));
-                        let body = axum::body::Body::from_stream(futures_util::stream::iter(chunks));
+                        let chunks = (0..10).map(|_| {
+                            Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'a'; 30 * 1024]))
+                        });
+                        let body =
+                            axum::body::Body::from_stream(futures_util::stream::iter(chunks));
                         axum::response::Response::builder()
                             .status(StatusCode::CREATED)
                             .header(header::CONTENT_TYPE, "application/octet-stream")

@@ -136,6 +136,18 @@ impl DaemonClient {
         self.send(Method::POST, path, Some(body)).await
     }
 
+    pub async fn put(&self, path: &str, body: &Value) -> Result<Value, DaemonError> {
+        self.send(Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn patch(&self, path: &str, body: &Value) -> Result<Value, DaemonError> {
+        self.send(Method::PATCH, path, Some(body)).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<Value, DaemonError> {
+        self.send(Method::DELETE, path, None).await
+    }
+
     pub async fn post_empty(&self, path: &str) -> Result<Value, DaemonError> {
         self.post(path, &serde_json::json!({})).await
     }

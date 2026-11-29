@@ -136,6 +136,16 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         fresh: bool,
     },
+    /// Manage team projects and repository routing through the live daemon
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+    /// Inspect LINE OA channels, groups, and pending approvals through the live daemon
+    Line {
+        #[command(subcommand)]
+        action: LineAction,
+    },
     /// Manage long-running mission control planes through the live daemon
     Mission {
         #[command(subcommand)]
@@ -278,6 +288,74 @@ enum AcpAction {
     Update { agent_id: Option<String> },
     /// Roll back one agent to its retained verified previous version
     Rollback { agent_id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ProjectConfirmMode {
+    Always,
+    Unsure,
+    Auto,
+}
+
+impl ProjectConfirmMode {
+    fn as_protocol(self) -> &'static str {
+        match self {
+            Self::Always => "always_confirm",
+            Self::Unsure => "confirm_when_unsure",
+            Self::Auto => "auto_start",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ProjectAction {
+    /// List projects with assigned agents and usage counts
+    List,
+    /// Create a team project
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, value_delimiter = ',')]
+        aliases: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long, value_enum, default_value_t = ProjectConfirmMode::Always)]
+        confirm: ProjectConfirmMode,
+    },
+    /// Assign an agent to a project roster without dropping existing assignments
+    Assign {
+        project_id: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long, default_value = "member")]
+        role: String,
+        #[arg(long, default_value_t = false)]
+        primary: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LineAction {
+    /// List configured LINE OA channels without exposing secret material
+    List,
+    /// List known external LINE groups/chats
+    Groups,
+    /// List pending LINE approval/project-picker actions
+    Pending,
+    /// Approve a pending action, optionally selecting a project
+    Approve {
+        action_id: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Reject a pending action
+    Reject { action_id: String },
 }
 
 #[derive(Subcommand)]
@@ -574,6 +652,8 @@ async fn main() -> Result<()> {
                 .await?;
             print_chat_reply(&reply);
         }
+        Commands::Project { action } => cmd_project(&data_dir, action).await?,
+        Commands::Line { action } => cmd_line(&data_dir, action).await?,
         Commands::Mission { action } => cmd_mission(&data_dir, action).await?,
         Commands::Quota { action } => {
             let client = daemon_client(&data_dir)?;
@@ -1400,6 +1480,282 @@ fn print_chat_reply(reply: &Value) {
     } else {
         println!("{content}");
     }
+}
+
+fn comma_items(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+async fn cmd_project(data_dir: &Path, action: ProjectAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        ProjectAction::List => {
+            let value = client.get("/api/projects").await?;
+            let Some(items) = value.as_array() else {
+                println!("No projects found.");
+                return Ok(());
+            };
+            if items.is_empty() {
+                println!("No projects found.");
+            }
+            for item in items {
+                let project = item.get("project").unwrap_or(item);
+                let agents = item
+                    .get("agents")
+                    .and_then(Value::as_array)
+                    .map(|agents| {
+                        agents
+                            .iter()
+                            .map(|agent| {
+                                let primary = agent
+                                    .get("is_primary")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                format!(
+                                    "{}{}{}",
+                                    str_field(agent, "agent_id", "unknown"),
+                                    if primary { " (primary)" } else { "" },
+                                    agent
+                                        .get("role")
+                                        .and_then(Value::as_str)
+                                        .map(|role| format!(" — {role}"))
+                                        .unwrap_or_default()
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "no agents".into());
+                println!(
+                    "{}  {}  repo:{}  agents:{}",
+                    str_field(project, "id", "unknown"),
+                    str_field(project, "name", "unnamed"),
+                    str_field(project, "repo_path", "none"),
+                    agents
+                );
+            }
+        }
+        ProjectAction::Create {
+            name,
+            repo,
+            slug,
+            description,
+            aliases,
+            tags,
+            confirm,
+        } => {
+            let slug = slug.unwrap_or_else(|| {
+                name.chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() {
+                            ch.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>()
+                    .split('-')
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-")
+            });
+            let body = json!({
+                "slug": slug,
+                "name": name,
+                "description": description,
+                "repo_path": repo.to_string_lossy(),
+                "aliases": comma_items(&aliases),
+                "tags": comma_items(&tags),
+                "start_confirmation_mode": confirm.as_protocol(),
+            });
+            let project = client.post("/api/projects", &body).await?;
+            println!(
+                "Created project {} — {} ({})",
+                str_field(&project, "id", "unknown"),
+                str_field(&project, "name", "unnamed"),
+                str_field(&project, "slug", "no-slug")
+            );
+        }
+        ProjectAction::Assign {
+            project_id,
+            agent,
+            role,
+            primary,
+        } => {
+            let project_path = format!("/api/projects/{}", encode_uri_component(&project_id));
+            let current = client.get(&project_path).await?;
+            let mut assignments = current
+                .get("agents")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|assignment| {
+                    Some(json!({
+                        "agent_id": assignment.get("agent_id")?.as_str()?,
+                        "role": assignment.get("role").and_then(Value::as_str).unwrap_or("member"),
+                        "is_primary": assignment.get("is_primary").and_then(Value::as_bool).unwrap_or(false),
+                    }))
+                })
+                .collect::<Vec<_>>();
+            assignments.retain(|assignment| {
+                assignment.get("agent_id").and_then(Value::as_str) != Some(agent.as_str())
+            });
+            let make_primary = primary || assignments.is_empty();
+            if make_primary {
+                for assignment in &mut assignments {
+                    if let Some(object) = assignment.as_object_mut() {
+                        object.insert("is_primary".into(), Value::Bool(false));
+                    }
+                }
+            }
+            assignments.push(json!({"agent_id": agent, "role": role, "is_primary": make_primary}));
+            let updated = client
+                .put(
+                    &format!("{project_path}/agents"),
+                    &json!({"assignments": assignments}),
+                )
+                .await?;
+            let count = updated.as_array().map(Vec::len).unwrap_or(0);
+            println!(
+                "Assigned agent to project {} ({} roster assignment{})",
+                project_id,
+                count,
+                if count == 1 { "" } else { "s" }
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_line(data_dir: &Path, action: LineAction) -> Result<()> {
+    let client = daemon_client(data_dir)?;
+    match action {
+        LineAction::List => {
+            let value = client.get("/api/channels/line").await?;
+            let items = value.as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                println!("No LINE channels configured.");
+            }
+            for channel in items {
+                println!(
+                    "{}  {}  mode:{}  enabled:{}  secret:{}  token:{}",
+                    str_field(&channel, "id", "unknown"),
+                    str_field(&channel, "name", "unnamed"),
+                    str_field(&channel, "routing_mode", "unknown"),
+                    bool_field(&channel, "enabled").unwrap_or(false),
+                    bool_field(&channel, "has_channel_secret").unwrap_or(false),
+                    bool_field(&channel, "has_access_token").unwrap_or(false)
+                );
+            }
+        }
+        LineAction::Groups => {
+            let value = client.get("/api/channels/groups").await?;
+            let items = value.as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                println!("No external LINE groups recorded.");
+            }
+            for group in items {
+                println!(
+                    "{}  {}  external:{}  default_project:{}  multi:{}",
+                    str_field(&group, "id", "unknown"),
+                    str_field(&group, "title", "untitled"),
+                    str_field(&group, "external_group_id", "unknown"),
+                    str_field(&group, "default_project_id", "none"),
+                    bool_field(&group, "multi_project").unwrap_or(false)
+                );
+            }
+        }
+        LineAction::Pending => {
+            let value = client.get("/api/channels/actions/pending").await?;
+            let items = value
+                .get("actions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if items.is_empty() {
+                println!("No pending LINE actions.");
+            }
+            for action in items {
+                println!(
+                    "{}  {}  agent:{}  status:{}  {}",
+                    str_field(&action, "id", "unknown"),
+                    str_field(&action, "kind", "unknown"),
+                    str_field(&action, "agent_id", "none"),
+                    str_field(&action, "status", "unknown"),
+                    inline_text(str_field(&action, "task_prompt", ""), 90)
+                );
+            }
+        }
+        LineAction::Approve { action_id, project } => {
+            let path = format!(
+                "/api/channels/actions/{}/resolve",
+                encode_uri_component(&action_id)
+            );
+            let outcome = client
+                .post(
+                    &path,
+                    &json!({"decision":"approve","selected_project_id":project}),
+                )
+                .await?;
+            println!(
+                "{} action {} ({}){}",
+                if outcome
+                    .get("already_resolved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "Already resolved"
+                } else {
+                    "Approved"
+                },
+                action_id,
+                str_field(
+                    outcome.get("action").unwrap_or(&Value::Null),
+                    "status",
+                    "unknown"
+                ),
+                outcome
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .map(|id| format!("; thread {id}"))
+                    .unwrap_or_default()
+            );
+        }
+        LineAction::Reject { action_id } => {
+            let path = format!(
+                "/api/channels/actions/{}/resolve",
+                encode_uri_component(&action_id)
+            );
+            let outcome = client.post(&path, &json!({"decision":"reject"})).await?;
+            println!(
+                "{} action {} ({})",
+                if outcome
+                    .get("already_resolved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "Already resolved"
+                } else {
+                    "Rejected"
+                },
+                action_id,
+                str_field(
+                    outcome.get("action").unwrap_or(&Value::Null),
+                    "status",
+                    "unknown"
+                )
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_mission(data_dir: &Path, action: MissionAction) -> Result<()> {
