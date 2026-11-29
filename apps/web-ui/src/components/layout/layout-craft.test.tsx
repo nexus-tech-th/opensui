@@ -1,0 +1,287 @@
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { ChannelSummaryDto, QueuedMailboxMessageDto, TeammateMessageDto } from '../../types/protocol';
+import { agent, installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
+import { ChatHeader } from './ChatHeader';
+import { Composer } from './Composer';
+import { deriveWorkspaceFolders, findFolderForAgent, flattenFolders, folderTreeDepth, moveAgentToFolder } from './folders';
+import { Sidebar } from './Sidebar';
+
+let daemon: FakeDaemon;
+
+beforeEach(() => {
+  daemon = installFakeDaemon();
+});
+
+async function renderLive(ui: React.ReactNode) {
+  const harness = renderWithWorkspace(ui);
+  await harness.ready('live');
+  return harness;
+}
+
+function queued(id: string, position: number, text: string): QueuedMailboxMessageDto {
+  return {
+    id,
+    thread_id: 'live_thread',
+    coalesce_key: null,
+    mode: 'QUEUE',
+    fresh_context: false,
+    created_by: 'user',
+    payload_text: text,
+    metadata: {},
+    status: 'PENDING',
+    queue_position: position,
+    created_at: '2026-11-28T10:00:00.000Z',
+    dispatched_at: null,
+  };
+}
+
+describe('@mention autocomplete', () => {
+  it('supports ArrowDown, Enter, and Escape with listbox semantics', async () => {
+    daemon.data.agents = [agent(), agent({ id: 'second', name: 'Mei', role_title: 'Reviewer' })];
+    await renderLive(<Composer />);
+    fireEvent.click(screen.getByRole('button', { name: 'Mention a droplet' }));
+    const listbox = screen.getByRole('listbox', { name: 'Droplet choices' });
+    expect(listbox.getAttribute('aria-activedescendant')).toContain('live_agent');
+
+    fireEvent.keyDown(listbox, { key: 'ArrowDown' });
+    expect(listbox.getAttribute('aria-activedescendant')).toContain('second');
+    expect(screen.getByRole('option', { name: /@Mei/ }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(listbox, { key: 'Enter' });
+    expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toContain('@Mei');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Mention a droplet' }));
+    fireEvent.keyDown(screen.getByRole('listbox', { name: 'Droplet choices' }), { key: 'Escape' });
+    expect(screen.queryByRole('listbox', { name: 'Droplet choices' })).toBeNull();
+  });
+});
+
+describe('queue control drawer', () => {
+  function installQueueRoutes() {
+    let queue = [queued('q1', 1, 'first queued'), queued('q2', 2, 'second queued')];
+    const resequence = () => queue.forEach((item, index) => { item.queue_position = index + 1; });
+    daemon.on('GET /api/threads/live_thread/queue', () => json({ queue }));
+    daemon.on('PATCH /api/threads/live_thread/queue/q1', (call) => {
+      queue = queue.map((item) => (item.id === 'q1' ? { ...item, payload_text: String((call.body as { content: string }).content) } : item));
+      return json(queue.find((item) => item.id === 'q1'));
+    });
+    daemon.on('POST /api/threads/live_thread/queue/reorder', (call) => {
+      const body = call.body as { msg_id: string; before_msg_id: string | null };
+      const moving = queue.find((item) => item.id === body.msg_id)!;
+      queue = queue.filter((item) => item.id !== body.msg_id);
+      const index = body.before_msg_id ? queue.findIndex((item) => item.id === body.before_msg_id) : queue.length;
+      queue.splice(index, 0, moving);
+      resequence();
+      return json({ queue });
+    });
+    daemon.on('POST /api/threads/live_thread/queue/q2/promote', () => {
+      const mailbox = queue.find((item) => item.id === 'q2')!;
+      queue = queue.filter((item) => item.id !== 'q2');
+      resequence();
+      return json({ mailbox, steering_message: { id: 'steered' } });
+    });
+    daemon.on('DELETE /api/threads/live_thread/queue/q1', () => {
+      const cancelled = queue.find((item) => item.id === 'q1')!;
+      queue = queue.filter((item) => item.id !== 'q1');
+      resequence();
+      return json(cancelled);
+    });
+  }
+
+  it('lists, edits, reorders, promotes, and cancels against the live queue API', async () => {
+    installQueueRoutes();
+    await renderLive(<Composer />);
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('button', { name: /Queued \(2\)/ }));
+    });
+    expect(screen.getByText('first queued')).toBeTruthy();
+    expect(screen.getByText('second queued')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit queued message 1' }));
+    fireEvent.change(screen.getByLabelText('Edit queued message 1'), { target: { value: 'edited first' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Save edit/ }));
+    });
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/live_thread/queue/q1')).toHaveLength(1));
+    expect((daemon.callsTo('PATCH', '/api/threads/live_thread/queue/q1')[0].body as { content: string }).content).toBe('edited first');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Move queued message 1 down' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/threads/live_thread/queue/reorder')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/threads/live_thread/queue/reorder')[0].body).toEqual({ msg_id: 'q1', before_msg_id: null });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Promote queued message 1 to steer' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/threads/live_thread/queue/q2/promote')).toHaveLength(1));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel queued message 1' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('DELETE', '/api/threads/live_thread/queue/q1')).toHaveLength(1));
+  });
+});
+
+describe('thread organize menu and plan mode', () => {
+  it('pins, snoozes, toggles Plan mode, and forks through the live API', async () => {
+    daemon.on('PATCH /api/threads/live_thread/organize', (call) => {
+      const body = call.body as { action: string; snoozed_until?: string; interaction_mode?: 'default' | 'plan' };
+      const base = daemon.data.threads[0];
+      return json({
+        ...base,
+        pinned: body.action === 'pin' ? true : body.action === 'unpin' ? false : base.pinned,
+        snoozed_until: body.action === 'snooze' ? body.snoozed_until : body.action === 'unsnooze' ? null : base.snoozed_until,
+        interaction_mode: body.interaction_mode ?? base.interaction_mode ?? 'default',
+        updated_at: '2026-11-28T10:05:00.000Z',
+      });
+    });
+    daemon.on('POST /api/threads/live_thread/fork', (call) => json(thread({
+      id: 'forked_thread',
+      parent_thread_id: 'live_thread',
+      relationship_to_parent: 'fork',
+      title: String((call.body as { title: string }).title),
+    }), 201));
+
+    await renderLive(<ChatHeader />);
+    fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('menuitem', { name: /Pin thread/ }));
+    });
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/live_thread/organize').some((call) => (call.body as { action: string }).action === 'pin')).toBe(true));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('menuitem', { name: '1h' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/live_thread/organize').some((call) => Boolean((call.body as { snoozed_until?: string }).snoozed_until))).toBe(true));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Switch to plan mode' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/live_thread/organize').some((call) => (call.body as { interaction_mode?: string }).interaction_mode === 'plan')).toBe(true));
+    expect(screen.getByRole('button', { name: 'Switch to default mode' }).getAttribute('aria-pressed')).toBe('true');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Fork thread/ }));
+    fireEvent.change(screen.getByLabelText('Fork title'), { target: { value: 'Review the fork' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create fork' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/threads/live_thread/fork')).toHaveLength(1));
+    expect((daemon.callsTo('POST', '/api/threads/live_thread/fork')[0].body as { title: string }).title).toBe('Review the fork');
+  });
+});
+
+describe('human takeover controls', () => {
+  it('starts a takeover, shows the live banner, and releases control', async () => {
+    const takeover = {
+      id: 'takeover_1',
+      thread_id: 'live_thread',
+      mission_item_id: null,
+      status: 'HUMAN_CONTROL',
+      before_checkpoint_ref: null,
+      after_checkpoint_ref: null,
+      takeover_delta: null,
+      user_note: null,
+      started_at: '2026-11-28T10:00:00.000Z',
+      completed_at: null,
+    };
+    daemon.on('GET /api/takeovers', () => json({ takeovers: [] }));
+    daemon.on('POST /api/threads/live_thread/takeovers', () => json({ takeover }, 201));
+    daemon.on('POST /api/takeovers/takeover_1/release', () => json({ takeover: { ...takeover, status: 'AGENT_CONTROL', completed_at: '2026-11-28T10:03:00.000Z' } }));
+
+    await renderLive(<ChatHeader />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Take control of Main Chat' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/threads/live_thread/takeovers')).toHaveLength(1));
+    expect(await screen.findByText(/You have control/)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Release control/ }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/takeovers/takeover_1/release')).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByText(/You have control/)).toBeNull());
+  });
+});
+
+describe('Sui Channels', () => {
+  const channel: ChannelSummaryDto = {
+    channel: { id: 'chn_team', name: 'team-room', description: 'Coordinate the release', lead_agent_id: 'live_agent', workspace_path: null, created_at: '2026-11-28T10:00:00.000Z', updated_at: '2026-11-28T10:00:00.000Z' },
+    members: [
+      { channel_id: 'chn_team', agent_id: 'live_agent', role: 'lead', joined_at: '2026-11-28T10:00:00.000Z' },
+      { channel_id: 'chn_team', agent_id: 'second', role: 'member', joined_at: '2026-11-28T10:00:00.000Z' },
+    ],
+  };
+  const rejected: TeammateMessageDto = {
+    id: 'tm_rejected', channel_id: 'chn_team', from_agent_id: 'second', body: '@Rin please re-check the loop', reply_required: true, hop_count: 4, status: 'REJECTED', created_at: '2026-11-28T10:01:00.000Z',
+  };
+
+  it('lists channels, renders hop and anti-loop badges, posts, and creates a channel', async () => {
+    daemon.data.agents = [agent(), agent({ id: 'second', name: 'Mei' })];
+    daemon.on('GET /api/channels', () => json({ channels: [channel] }));
+    daemon.on('GET /api/channels/chn_team/messages', () => json({ messages: [rejected] }));
+    daemon.on('POST /api/channels/chn_team/messages', (call) => json({ ...rejected, id: 'tm_posted', status: 'QUEUED', hop_count: 0, body: String((call.body as { body: string }).body) }, 201));
+    daemon.on('POST /api/channels', (call) => {
+      const body = call.body as { name: string; description: string; lead_agent_id: string; member_agent_ids: string[] };
+      return json({
+        channel: { id: 'chn_new', name: body.name, description: body.description, lead_agent_id: body.lead_agent_id, workspace_path: null, created_at: '2026-11-28T10:02:00.000Z', updated_at: '2026-11-28T10:02:00.000Z' },
+        members: body.member_agent_ids.map((agent_id) => ({ channel_id: 'chn_new', agent_id, role: agent_id === body.lead_agent_id ? 'lead' : 'member', joined_at: '2026-11-28T10:02:00.000Z' })),
+      }, 201);
+    });
+
+    await renderLive(<Sidebar />);
+    fireEvent.click(await screen.findByRole('button', { name: /team-room/ }));
+    expect(await screen.findByText('@Rin please re-check the loop')).toBeTruthy();
+    expect(screen.getByText('hop 4')).toBeTruthy();
+    expect(screen.getByText('REJECTED · anti-loop')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Message channel team-room'), { target: { value: 'Please review the release plan' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Post to team-room' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/chn_team/messages')).toHaveLength(1));
+    expect((daemon.callsTo('POST', '/api/channels/chn_team/messages')[0].body as { body: string }).body).toBe('Please review the release plan');
+
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    fireEvent.change(screen.getByLabelText('Channel name'), { target: { value: 'release-room' } });
+    fireEvent.change(screen.getByLabelText('Purpose'), { target: { value: 'Release coordination' } });
+    fireEvent.click(screen.getByLabelText('Mei'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create channel' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/channels')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/channels')[0].body).toMatchObject({
+      name: 'release-room',
+      description: 'Release coordination',
+      lead_agent_id: 'live_agent',
+      member_agent_ids: ['live_agent', 'second'],
+    });
+  });
+});
+
+describe('three-level folders', () => {
+  it('derives three levels and moves droplets immutably', () => {
+    const tree = deriveWorkspaceFolders([agent({ workspace_path: '/home/dev/code/service-api' })]);
+    expect(folderTreeDepth(tree)).toBe(3);
+    expect(flattenFolders(tree).map(({ node, depth }) => `${node.name}:${depth}`)).toEqual(['dev:0', 'code:1', 'service-api:2']);
+    const root = flattenFolders(tree).find(({ node }) => node.name === 'dev')!.node;
+    const moved = moveAgentToFolder(tree, 'live_agent', root.id);
+    expect(findFolderForAgent(moved, 'live_agent')?.id).toBe(root.id);
+    expect(findFolderForAgent(tree, 'live_agent')?.name).toBe('service-api');
+  });
+
+  it('supports button moves and HTML5 drops in the sidebar', async () => {
+    await renderLive(<Sidebar />);
+    fireEvent.click(screen.getByRole('button', { name: /service-api/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Move Rin to folder' }));
+    const group = screen.getByRole('group', { name: 'Move Rin to folder' });
+    fireEvent.click(within(group).getByRole('button', { name: /^dev/ }));
+    expect(JSON.parse(window.localStorage.getItem('opensui.folderAssignments') ?? '{}')).toEqual({ live_agent: 'dir:home/dev' });
+
+    const parent = document.querySelector('[data-folder-drop-target="dir:home/dev/code"]')!;
+    fireEvent.drop(parent, { dataTransfer: { getData: () => 'live_agent' } });
+    expect(JSON.parse(window.localStorage.getItem('opensui.folderAssignments') ?? '{}')).toEqual({ live_agent: 'dir:home/dev/code' });
+  });
+});

@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowUp, AtSign, AudioLines, CornerDownRight, ListOrdered, Mic, MicOff, RotateCcw } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type { MessageMode } from '../../types/protocol';
 import { useDropletOccluder } from '../sui-droplet-3d';
+import { QueueDrawer } from './QueueDrawer';
+import { useOrganizedThread } from './threadOrganization';
+import { PlanModeToggle } from './ThreadOrganizeMenu';
 
 interface RecognitionResultLike {
   isFinal: boolean;
@@ -42,20 +45,62 @@ const modes: Array<{ key: MessageMode; label: string; hint: string; icon: typeof
   { key: 'restart', label: 'Restart', hint: 'Starts over with a fresh provider context', icon: RotateCcw },
 ];
 
-function MentionMenu({ onPick, panelRef }: { onPick: (name: string) => void; panelRef: React.RefObject<HTMLDivElement | null> }) {
+function MentionMenu({
+  onPick,
+  panelRef,
+  listId,
+  activeIndex,
+  onActiveIndex,
+  onKeyDown,
+}: {
+  onPick: (name: string) => void;
+  panelRef: React.RefObject<HTMLDivElement | null>;
+  listId: string;
+  activeIndex: number;
+  onActiveIndex: (index: number) => void;
+  onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
+}) {
   const { state } = useWorkspace();
   useDropletOccluder(panelRef);
+  const active = state.agents[activeIndex];
+  const activeId = active ? `${listId}-option-${active.id}` : undefined;
   return (
     <div ref={panelRef} role="menu" aria-label="Mention a droplet" className="popover-panel absolute bottom-11 left-0 z-40 max-h-64 w-64 overflow-y-auto p-1.5">
       <div className="eyebrow px-2 py-1">Mention a teammate</div>
-      {state.agents.length === 0 && <div className="hint px-2 py-2">No droplets to mention yet.</div>}
-      {state.agents.map((item) => (
-        <button key={item.id} role="menuitem" type="button" onClick={() => onPick(item.name)} className="ghost-button h-9 w-full justify-start gap-2 px-2 text-[13px] text-ink max-md:h-11">
-          <span className="size-2.5 shrink-0 rounded-full" style={{ background: item.droplet_config.primary_color }} />
-          @{item.name}
-          <span className="ml-auto truncate pl-2 text-[11px] font-normal text-ink-3">{item.role_title}</span>
-        </button>
-      ))}
+      <div
+        id={listId}
+        role="listbox"
+        aria-label="Droplet choices"
+        aria-activedescendant={activeId}
+        tabIndex={-1}
+        ref={(node) => node?.focus({ preventScroll: true })}
+        onKeyDown={onKeyDown}
+        className="rounded-lg outline-none"
+      >
+        {state.agents.length === 0 && <div className="hint px-2 py-2">No droplets to mention yet.</div>}
+        {state.agents.map((item, index) => {
+          const id = `${listId}-option-${item.id}`;
+          const selected = index === activeIndex;
+          return (
+            <button
+              key={item.id}
+              id={id}
+              role="option"
+              aria-selected={selected}
+              type="button"
+              tabIndex={-1}
+              onMouseEnter={() => onActiveIndex(index)}
+              onFocus={() => onActiveIndex(index)}
+              onClick={() => onPick(item.name)}
+              className={cx('ghost-button h-9 w-full justify-start gap-2 px-2 text-[13px] text-ink max-md:h-11', selected && 'bg-accent-soft text-ink')}
+            >
+              <span className="size-2.5 shrink-0 rounded-full" style={{ background: item.droplet_config.primary_color }} />
+              @{item.name}
+              <span className="ml-auto truncate pl-2 text-[11px] font-normal text-ink-3">{item.role_title}</span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -64,6 +109,7 @@ export function Composer() {
   const { state, sendMessage, setThreadDraft, notify } = useWorkspace();
   const [mode, setMode] = useState<MessageMode>('queue');
   const [mentionsOpen, setMentionsOpen] = useState(false);
+  const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -73,7 +119,8 @@ export function Composer() {
   useDismissable(mentionsOpen, () => setMentionsOpen(false), mentionPanelRef, mentionTriggerRef);
 
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
-  const thread = state.threads.find((item) => item.id === state.selectedThreadId);
+  const selectedThread = state.threads.find((item) => item.id === state.selectedThreadId);
+  const thread = useOrganizedThread(selectedThread);
   const draftThreadId = thread?.id ?? 'no-thread';
   const content = state.draftsByThread[draftThreadId] ?? '';
   const setContent = (next: string | ((current: string) => string)) => {
@@ -83,8 +130,13 @@ export function Composer() {
   const inFlight = state.pendingSends.filter((send) => send.threadId === thread?.id && send.status === 'sending').length;
   const turnRunning = inFlight > 0 || thread?.work_state === 'working' || thread?.work_state === 'waiting_for_children';
   const voiceSupported = speechRecognition() !== null;
+  const mentionListId = 'composer-mention-listbox';
 
   useEffect(() => () => recognitionRef.current?.stop(), []);
+
+  useEffect(() => {
+    if (mentionsOpen) setActiveMentionIndex(0);
+  }, [mentionsOpen]);
 
   useEffect(() => {
     const seed = state.composerSeed;
@@ -98,6 +150,34 @@ export function Composer() {
     setContent((current) => `${current}${current.endsWith(' ') || current.length === 0 ? '' : ' '}@${name} `);
     setMentionsOpen(false);
     textareaRef.current?.focus();
+  };
+
+  const mentionKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const count = state.agents.length;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (count > 0) {
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        setActiveMentionIndex((current) => (current + delta + count) % count);
+      }
+      return;
+    }
+    if (event.key === 'Enter' || event.key === 'Tab') {
+      const active = state.agents[activeMentionIndex];
+      if (active) {
+        event.preventDefault();
+        event.stopPropagation();
+        insertMention(active.name);
+      }
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setMentionsOpen(false);
+      mentionTriggerRef.current?.focus();
+    }
   };
 
   const toggleVoice = () => {
@@ -144,9 +224,11 @@ export function Composer() {
 
   const activeMode = modes.find((item) => item.key === mode) ?? modes[0];
   const voiceTitle = voiceSupported ? 'Voice-to-Draft only; nothing is sent until you press Send' : VOICE_UNAVAILABLE;
+  const planMode = thread?.interaction_mode === 'plan';
 
-  const statusLine =
-    inFlight > 0
+  const statusLine = planMode
+    ? 'Plan mode — read-only planning & architecture; write/shell tools are held back in Rust'
+    : inFlight > 0
       ? `${inFlight} message${inFlight === 1 ? '' : 's'} in flight — you can still queue or steer.`
       : turnRunning
         ? 'A turn is running — queue behind it or steer it.'
@@ -154,6 +236,7 @@ export function Composer() {
 
   return (
     <footer className="z-20 shrink-0 px-3 pt-1 pb-2 md:px-6 md:pb-3">
+      {thread && <QueueDrawer threadId={thread.id} />}
       <div className="composer-shell card relative mx-auto max-w-[780px] rounded-2xl border-line-strong p-2 shadow-pop transition-[border-color,box-shadow]">
         <textarea
           ref={textareaRef}
@@ -171,50 +254,61 @@ export function Composer() {
           // Grows with the draft where the browser can; elsewhere it stays two lines and scrolls.
           className="block max-h-36 min-h-11 w-full resize-none bg-transparent px-2 pt-1 text-sm leading-[1.6] text-ink [field-sizing:content] placeholder:text-ink-3 md:min-h-[52px]"
         />
-        <div className="flex items-center gap-1">
-          <div className="relative">
+        <div className="flex flex-wrap items-center gap-1">
+          <div className="relative max-[419px]:order-1">
             <button
               ref={mentionTriggerRef}
               type="button"
               onClick={() => setMentionsOpen((open) => !open)}
-              className="ghost-button size-8 max-md:size-10"
+              className="ghost-button size-8 max-md:size-11"
               aria-label="Mention a droplet"
-              aria-haspopup="menu"
+              aria-haspopup="listbox"
               aria-expanded={mentionsOpen}
+              aria-controls={mentionsOpen ? mentionListId : undefined}
               title="Mention a droplet"
             >
               <AtSign className="size-[17px]" />
             </button>
-            {mentionsOpen && <MentionMenu onPick={insertMention} panelRef={mentionPanelRef} />}
+            {mentionsOpen && (
+              <MentionMenu
+                onPick={insertMention}
+                panelRef={mentionPanelRef}
+                listId={mentionListId}
+                activeIndex={activeMentionIndex}
+                onActiveIndex={setActiveMentionIndex}
+                onKeyDown={mentionKeyDown}
+              />
+            )}
           </div>
-          <span title={voiceTitle}>
+          <span title={voiceTitle} className="max-[419px]:order-2">
             <button
               type="button"
               onClick={toggleVoice}
               disabled={!voiceSupported}
-              className={cx('ghost-button size-8 max-md:size-10', listening && 'animate-pulse-soft bg-bad-soft text-bad')}
+              className={cx('ghost-button size-8 max-md:size-11', listening && 'animate-pulse-soft bg-bad-soft text-bad')}
               aria-label={voiceSupported ? (listening ? 'Stop voice drafting' : 'Start voice drafting') : VOICE_UNAVAILABLE}
               aria-pressed={voiceSupported ? listening : undefined}
             >
               {!voiceSupported ? <MicOff className="size-[17px]" /> : listening ? <AudioLines className="size-[17px]" /> : <Mic className="size-[17px]" />}
             </button>
           </span>
-          <div className="segmented ml-1" role="group" aria-label="Message mode">
+          <div className="segmented ml-1 max-[419px]:order-6 max-[419px]:ml-0 max-[419px]:mt-1 max-[419px]:w-full" role="group" aria-label="Message mode">
             {modes.map((item) => (
-              <button key={item.key} type="button" onClick={() => setMode(item.key)} aria-pressed={mode === item.key} title={item.hint} className="max-md:h-8! max-md:px-2.5!">
+              <button key={item.key} type="button" onClick={() => setMode(item.key)} aria-pressed={mode === item.key} title={item.hint} className="max-md:h-11! max-md:px-2.5! max-[419px]:flex-1">
                 <item.icon className="size-3.5 max-[419px]:hidden" />
                 {item.label}
               </button>
             ))}
           </div>
+          {thread && <PlanModeToggle thread={thread} className="max-[419px]:order-3" />}
           <span className="ml-auto hidden min-w-0 truncate pr-1.5 text-[11px] text-ink-3 lg:block">⌘/Ctrl ↵ to send</span>
-          <button type="button" onClick={submit} disabled={!content.trim() || !thread} className="cute-button size-8 shrink-0 px-0! max-lg:ml-auto max-md:size-10" aria-label="Send message" title="Send (Ctrl/Cmd+Enter)">
+          <button type="button" onClick={submit} disabled={!content.trim() || !thread} className="cute-button size-8 shrink-0 px-0! max-lg:ml-auto max-md:size-11 max-[419px]:order-4" aria-label="Send message" title="Send (Ctrl/Cmd+Enter)">
             <ArrowUp className="size-[18px]" strokeWidth={2.4} />
           </button>
         </div>
       </div>
-      <div className="mx-auto mt-1.5 flex max-w-[780px] items-center justify-between gap-3 px-2 text-[11px] text-ink-3">
-        <span role="status" className="min-w-0 truncate">
+      <div className="mx-auto mt-1.5 flex max-w-[780px] flex-wrap items-center justify-between gap-x-3 gap-y-0.5 px-2 text-[11px] text-ink-3">
+        <span role="status" className="min-w-0 flex-1 truncate max-[419px]:basis-full">
           {statusLine}
         </span>
         <span className="hidden shrink-0 sm:inline">{activeMode.hint}</span>
