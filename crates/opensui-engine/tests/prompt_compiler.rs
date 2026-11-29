@@ -270,6 +270,7 @@ async fn execute_turn_injects_budgeted_cognition_as_turn_delta_not_static_prompt
             standing_instructions: String::new(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "claude-code".into(),
+            primary_provider_instance_id: None,
             primary_model: "mock".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![],

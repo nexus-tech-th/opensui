@@ -2,6 +2,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
@@ -337,7 +339,30 @@ pub struct AcpRegistryCatalogSnapshot {
     pub last_synced_at: Option<DateTime<Utc>>,
     pub auto_update_enabled: bool,
     pub auto_update_mode: String,
+    #[serde(default)]
+    pub auto_install_on_use: bool,
     pub agents: Vec<AcpRegistryCatalogAgent>,
+}
+
+impl AcpRegistryCatalogSnapshot {
+    pub fn auto_install_on_use(&self) -> bool {
+        self.auto_install_on_use
+    }
+
+    pub fn set_auto_install_on_use(&mut self, enabled: bool) {
+        self.auto_install_on_use = enabled;
+    }
+}
+
+fn auto_install_on_use_from_env() -> bool {
+    matches!(
+        std::env::var("OPENSUI_ACP_AUTO_INSTALL_ON_USE")
+            .unwrap_or_else(|_| "false".into())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on" | "enabled"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +420,7 @@ pub struct AcpRegistryManager {
     max_archive_bytes: usize,
     allow_insecure_loopback_for_tests: bool,
     allow_unverified_hashless_binaries: bool,
+    auto_install_on_use: Arc<AtomicBool>,
 }
 
 impl AcpRegistryManager {
@@ -428,6 +454,7 @@ impl AcpRegistryManager {
             max_archive_bytes,
             allow_insecure_loopback_for_tests: false,
             allow_unverified_hashless_binaries: false,
+            auto_install_on_use: Arc::new(AtomicBool::new(auto_install_on_use_from_env())),
         }
     }
 
@@ -448,6 +475,15 @@ impl AcpRegistryManager {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn auto_install_on_use(&self) -> bool {
+        self.auto_install_on_use.load(AtomicOrdering::SeqCst)
+    }
+
+    pub fn set_auto_install_on_use(&self, enabled: bool) {
+        self.auto_install_on_use
+            .store(enabled, AtomicOrdering::SeqCst);
     }
 
     pub fn registry_dir(&self) -> PathBuf {
@@ -760,6 +796,7 @@ impl AcpRegistryManager {
             last_synced_at: state.fetched_at,
             auto_update_enabled: mode != AcpAutoUpdateMode::Disabled,
             auto_update_mode: mode.as_str().to_string(),
+            auto_install_on_use: self.auto_install_on_use(),
             agents,
         }
     }
@@ -960,6 +997,92 @@ impl AcpRegistryManager {
             .get(agent_id)
             .map(|record| record.active.clone())
             .ok_or_else(|| AcpRegistryError::NotInstalled(agent_id.to_string()))
+    }
+
+    /// Remove an installed agent record and delete only install directories that
+    /// canonicalize inside this registry root. Symlink escapes are rejected before
+    /// any recursive deletion is attempted.
+    pub fn uninstall_agent(&self, agent_id: &str) -> AcpRegistryResult<bool> {
+        validate_agent_id(agent_id)?;
+        let _registry_lock = self.lock_registry()?;
+        let mut installed = self.read_installed()?;
+        let Some(record) = installed.remove(agent_id) else {
+            return Ok(false);
+        };
+        let registry_root = self.registry_dir();
+        std::fs::create_dir_all(&registry_root)?;
+        let canonical_root = registry_root.canonicalize()?;
+        let mut dirs = Vec::new();
+        for launch in [Some(record.active), record.previous].into_iter().flatten() {
+            if let Some(dir) = launch.install_dir {
+                if dir.exists() {
+                    let canonical = dir.canonicalize()?;
+                    if canonical == canonical_root || !canonical.starts_with(&canonical_root) {
+                        return Err(AcpRegistryError::UnsafeArchive(format!(
+                            "refusing uninstall: install directory for '{agent_id}' escapes registry root"
+                        )));
+                    }
+                    dirs.push(canonical);
+                }
+            }
+        }
+        self.write_installed(&installed)?;
+        for dir in dirs {
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(true)
+    }
+
+    /// Persist local disable/pin overrides atomically. `pinned_version` uses the
+    /// same double-option contract as the HTTP request: outer None leaves it
+    /// unchanged, Some(None) clears it, and Some(Some(v)) pins v.
+    pub fn update_agent_override(
+        &self,
+        agent_id: &str,
+        disabled: Option<bool>,
+        pinned_version: Option<Option<String>>,
+        reset_override: bool,
+    ) -> AcpRegistryResult<Option<AcpAgentOverride>> {
+        validate_agent_id(agent_id)?;
+        let _registry_lock = self.lock_registry()?;
+        let mut overrides = self.read_overrides()?;
+        if reset_override {
+            let removed = overrides.agents.remove(agent_id);
+            self.write_overrides(&overrides)?;
+            return Ok(removed);
+        }
+        if disabled.is_none() && pinned_version.is_none() {
+            return Ok(overrides.agents.get(agent_id).cloned());
+        }
+        let entry = overrides.agents.entry(agent_id.to_string()).or_default();
+        if let Some(value) = disabled {
+            entry.disabled = value;
+        }
+        if let Some(pin) = pinned_version {
+            match pin {
+                Some(version) => {
+                    validate_version_component(&version)?;
+                    entry.pinned_version = Some(version);
+                    entry.version = None;
+                }
+                None => {
+                    entry.pinned_version = None;
+                    entry.version = None;
+                }
+            }
+        }
+        let result = if entry.is_user_managed()
+            || entry.command.is_some()
+            || entry.args.is_some()
+            || entry.env.is_some()
+        {
+            Some(entry.clone())
+        } else {
+            overrides.agents.remove(agent_id);
+            None
+        };
+        self.write_overrides(&overrides)?;
+        Ok(result)
     }
 
     /// Atomically swap the active launch with the retained previous launch.
@@ -1178,6 +1301,13 @@ impl AcpRegistryManager {
         write_file_atomic(
             &self.installed_file(),
             serde_json::to_string_pretty(installed)?.as_bytes(),
+        )
+    }
+
+    fn write_overrides(&self, overrides: &AcpRegistryOverrides) -> AcpRegistryResult<()> {
+        write_file_atomic(
+            &self.overrides_file(),
+            serde_json::to_string_pretty(overrides)?.as_bytes(),
         )
     }
 }

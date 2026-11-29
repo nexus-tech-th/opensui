@@ -11,7 +11,8 @@ use crate::adapter::{
     ProviderAdapter, ProviderCapabilities, ProviderError, ProviderTurnRequest, ProviderTurnResponse,
 };
 use crate::providers::{
-    ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter, LocalOpenAiAdapter, OpenCodeAcpAdapter,
+    ClaudeCliAdapter, CodexCliAdapter, DevinCliAdapter, GeminiCliAdapter, LocalOpenAiAdapter,
+    OpenCodeAcpAdapter,
 };
 
 fn intern_acp_provider_id(value: String) -> &'static str {
@@ -156,6 +157,15 @@ impl ProviderAdapter for AcpRegistryAdapter {
                 existing
             }
             Err(crate::acp_registry::AcpRegistryError::NotInstalled(_)) => {
+                if !self.manager.auto_install_on_use() {
+                    return Err(ProviderError::ExecutionFailed {
+                        provider: self.provider_id.into(),
+                        message: format!(
+                            "ACP registry agent '{}' is not installed; install it explicitly before use (auto_install_on_use is disabled)",
+                            self.agent_id
+                        ),
+                    });
+                }
                 let installed = self
                     .manager
                     .install_or_update_agent(&self.agent_id)
@@ -216,6 +226,7 @@ impl ProviderRegistry {
         reg.register(Arc::new(CodexCliAdapter));
         reg.register(Arc::new(GeminiCliAdapter));
         reg.register(Arc::new(OpenCodeAcpAdapter));
+        reg.register(Arc::new(DevinCliAdapter));
         reg.register(Arc::new(LocalOpenAiAdapter::default()));
         reg
     }

@@ -1730,6 +1730,7 @@ async fn insert_project_bound_thread_in_conn(
         permission_ceiling: input.permission_ceiling,
         sandbox_tier: SandboxTier::Tier1OsSandbox,
         provider: input.provider.clone(),
+        provider_instance_id: None,
         model: input.model.clone(),
         reasoning_effort: input.reasoning_effort.clone(),
         provider_session_id: None,
@@ -2038,6 +2039,7 @@ mod tests {
             standing_instructions: String::new(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
             primary_model: "mock-model".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![],
@@ -2131,7 +2133,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_0014_applies_as_fourteenth_wal_migration_without_secret_columns() {
+    async fn migration_0014_and_0015_apply_as_wal_migrations_without_secret_columns() {
         let (_dir, db) = wal_test_db().await;
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(db.pool())
@@ -2143,7 +2145,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 14);
+        assert_eq!(migration_count, 15);
 
         let columns = sqlx::query("PRAGMA table_info(line_channels)")
             .fetch_all(db.pool())

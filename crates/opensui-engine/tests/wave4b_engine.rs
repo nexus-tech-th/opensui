@@ -79,6 +79,7 @@ async fn agent_and_thread(
             standing_instructions: "Prefer verified implementation.".into(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
             primary_model: "mock-model".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![],
@@ -1517,6 +1518,7 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
             standing_instructions: String::new(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
             primary_model: "mock-model".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![ModelTarget {
@@ -1608,6 +1610,7 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
             standing_instructions: String::new(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "mock-backup".into(),
+            primary_provider_instance_id: None,
             primary_model: "mock-model".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![],

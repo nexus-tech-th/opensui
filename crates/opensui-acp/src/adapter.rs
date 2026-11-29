@@ -63,6 +63,9 @@ pub struct ProviderTurnRequest {
     pub provider: String,
     pub model: String,
     pub reasoning_effort: String,
+    /// Optional provider-instance-specific HTTP endpoint. Local/OpenAI-compatible
+    /// adapters validate this as http/https before use; CLI providers ignore it.
+    pub endpoint_url: Option<String>,
     pub working_dir: PathBuf,
     pub system_instructions: String,
     pub profile: RuntimeInstructionsProfile,
@@ -103,6 +106,7 @@ impl fmt::Debug for ProviderTurnRequest {
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("endpoint_url", &self.endpoint_url)
             .field("working_dir", &self.working_dir)
             .field("system_instructions", &self.system_instructions)
             .field("profile", &self.profile)

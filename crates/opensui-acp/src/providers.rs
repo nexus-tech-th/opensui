@@ -137,7 +137,7 @@ fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
     None
 }
 
-fn binary_exists(bin: &str) -> bool {
+pub(crate) fn binary_exists(bin: &str) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     // Keying by PATH as well as the binary name prevents a host probe from poisoning
@@ -152,6 +152,20 @@ fn binary_exists(bin: &str) -> bool {
         .expect("provider probe cache")
         .insert(key, found);
     found
+}
+
+/// Canonical environment variable used when an operator stores a provider API key
+/// in the vault. The value itself is never persisted in provider instance metadata.
+pub fn canonical_api_key_env_var(provider_id: &str) -> Option<&'static str> {
+    match provider_id {
+        "claude-code" => Some("ANTHROPIC_API_KEY"),
+        "codex" => Some("OPENAI_API_KEY"),
+        "gemini" => Some("GEMINI_API_KEY"),
+        "devin" | "acp:devin" => Some("DEVIN_API_KEY"),
+        "opencode" => Some("OPENCODE_API_KEY"),
+        "local" => Some("OPENAI_API_KEY"),
+        _ => None,
+    }
 }
 
 fn cli_timeout() -> Duration {
@@ -276,7 +290,14 @@ fn tool_package_root(canonical_binary: &Path) -> Option<PathBuf> {
         [dir, ..]
             if matches!(
                 *dir,
-                ".opencode" | ".nvm" | ".fnm" | ".volta" | ".bun" | ".asdf" | ".mise" | ".npm-global"
+                ".opencode"
+                    | ".nvm"
+                    | ".fnm"
+                    | ".volta"
+                    | ".bun"
+                    | ".asdf"
+                    | ".mise"
+                    | ".npm-global"
             ) =>
         {
             Some(home_canonical.join(dir))
@@ -349,7 +370,10 @@ fn push_executable_mounts(
     if resolved != canonical && !path_covered_by_base_mounts(&resolved, canonical_workspace) {
         // Bind the resolved executable file directly at the symlink's path so PATH lookup
         // finds it without exposing unrelated siblings in ~/.local/bin.
-        push_validated_mount(mounts, ExtraBindMount::read_only(canonical.clone(), resolved));
+        push_validated_mount(
+            mounts,
+            ExtraBindMount::read_only(canonical.clone(), resolved),
+        );
     }
     if let Some(interp) = read_shebang_interpreter(&canonical) {
         push_executable_mounts(mounts, &interp, canonical_workspace, depth + 1);
@@ -602,7 +626,12 @@ fn copy_sanitized_claude_json(src: &Path, dst: &Path, redaction: &RedactionRegis
         return;
     };
     let mut safe = serde_json::Map::new();
-    for key in ["oauthAccount", "userID", "hasCompletedOnboarding", "numStartups"] {
+    for key in [
+        "oauthAccount",
+        "userID",
+        "hasCompletedOnboarding",
+        "numStartups",
+    ] {
         if let Some(val) = obj.get(key) {
             safe.insert(key.to_string(), val.clone());
         }
@@ -678,8 +707,7 @@ fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
                     {
                         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
                         rc == -1
-                            && std::io::Error::last_os_error().raw_os_error()
-                                == Some(libc::ESRCH)
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                     }
                     #[cfg(not(unix))]
                     {
@@ -778,6 +806,33 @@ impl EphemeralSandboxHome {
                         &root.join(".gemini/google_accounts.json"),
                         redaction,
                     );
+                }
+                "devin" => {
+                    // Devin CLI versions have used both the legacy `~/.devin` root and
+                    // XDG `~/.config/devin`. Copy only small regular auth/credential
+                    // files, never config/hooks/MCP files that can execute or exfiltrate.
+                    for (host_rel, sandbox_rel) in [
+                        (".devin/auth.json", ".devin/auth.json"),
+                        (".devin/credentials.json", ".devin/credentials.json"),
+                        (".devin/cli/auth.json", ".devin/cli/auth.json"),
+                        (".devin/cli/credentials.json", ".devin/cli/credentials.json"),
+                        (".config/devin/auth.json", ".config/devin/auth.json"),
+                        (
+                            ".config/devin/credentials.json",
+                            ".config/devin/credentials.json",
+                        ),
+                        (".config/devin/cli/auth.json", ".config/devin/cli/auth.json"),
+                        (
+                            ".config/devin/cli/credentials.json",
+                            ".config/devin/cli/credentials.json",
+                        ),
+                    ] {
+                        copy_regular_auth_file(
+                            &host_home.join(host_rel),
+                            &root.join(sandbox_rel),
+                            redaction,
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1140,6 +1195,20 @@ impl SecureTempFile {
                 .expect("temp config JSON serializes")
                 .as_bytes(),
         )?;
+        file.sync_all()?;
+        Ok(Self { path })
+    }
+    fn write_text(text: &str, prefix: &str, directory: &Path) -> Result<Self, ProviderError> {
+        let path = directory.join(format!(".{prefix}-{}.txt", Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         Ok(Self { path })
     }
@@ -1905,9 +1974,7 @@ fn ensure_no_dangerous_gemini_env_files(working_dir: &Path) -> Result<(), Provid
             Err(err) => {
                 return Err(ProviderError::ExecutionFailed {
                     provider: "gemini".into(),
-                    message: format!(
-                        "refusing turn: cannot inspect workspace {rel} safely: {err}"
-                    ),
+                    message: format!("refusing turn: cannot inspect workspace {rel} safely: {err}"),
                 });
             }
         };
@@ -1919,12 +1986,11 @@ fn ensure_no_dangerous_gemini_env_files(working_dir: &Path) -> Result<(), Provid
                 ),
             });
         }
-        let raw = std::fs::read_to_string(&env_path).map_err(|err| {
-            ProviderError::ExecutionFailed {
+        let raw =
+            std::fs::read_to_string(&env_path).map_err(|err| ProviderError::ExecutionFailed {
                 provider: "gemini".into(),
                 message: format!("refusing turn: unreadable workspace {rel}: {err}"),
-            }
-        })?;
+            })?;
         for key in extract_dotenv_candidate_keys(&raw) {
             if is_dangerous_gemini_env_key(key) {
                 return Err(ProviderError::ExecutionFailed {
@@ -2135,9 +2201,16 @@ impl ProviderAdapter for GeminiCliAdapter {
         } else {
             None
         };
-        let output =
-            execute_provider_cli(&req, "gemini", "gemini", args, None, env, gemini_delta_parser())
-                .await?;
+        let output = execute_provider_cli(
+            &req,
+            "gemini",
+            "gemini",
+            args,
+            None,
+            env,
+            gemini_delta_parser(),
+        )
+        .await?;
         check_cli_status(
             "gemini",
             &output,
@@ -2184,6 +2257,147 @@ impl ProviderAdapter for GeminiCliAdapter {
             metadata: last,
         })
     }
+}
+
+fn devin_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
+    move |line| {
+        let trimmed = line.trim_end();
+        if trimmed.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        }
+    }
+}
+
+/// Devin CLI adapter using non-interactive print mode. Prompt content is passed
+/// through a turn-scoped `0600` prompt file rather than argv; vault-provided
+/// `DEVIN_API_KEY` is injected only through `secret_env` by `execute_provider_cli`.
+#[derive(Debug, Default, Clone)]
+pub struct DevinCliAdapter;
+
+#[async_trait]
+impl ProviderAdapter for DevinCliAdapter {
+    fn provider_id(&self) -> &'static str {
+        "devin"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            provider_id: "devin".into(),
+            display_name: "Devin CLI".into(),
+            models: vec!["swe-2-1-medium".into(), "default".into()],
+            supports_resume: true,
+            supports_native_compact: true,
+            // OpenSUI's scoped MCP bridge injection is not implemented for Devin yet;
+            // reporting false is more honest than silently dropping the scoped server.
+            supports_mcp: false,
+            binary_available: binary_exists("devin"),
+        }
+    }
+
+    async fn execute_turn(
+        &self,
+        req: ProviderTurnRequest,
+    ) -> Result<ProviderTurnResponse, ProviderError> {
+        let prompt = format!(
+            "{}\n\n{}",
+            req.system_instructions,
+            compose_cli_prompt(&req)
+        );
+        let prompt_file =
+            SecureTempFile::write_text(&prompt, "opensui-devin-prompt", &req.working_dir)?;
+        let permission_mode = match req.permission_ceiling {
+            AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => "normal",
+            AccessPolicy::AutonomousPr => "smart",
+            AccessPolicy::FullAutoMerge => "dangerous",
+        };
+        let mut args = vec![
+            "--print".into(),
+            "--model".into(),
+            req.model.clone(),
+            "--permission-mode".into(),
+            permission_mode.into(),
+            "--respect-workspace-trust".into(),
+            "false".into(),
+            "--prompt-file".into(),
+            prompt_file.path.to_string_lossy().to_string(),
+        ];
+        if let Some(sid) = &req.resume_session_id {
+            args.extend(["--resume".into(), sid.clone()]);
+        }
+        let output = execute_provider_cli(
+            &req,
+            "devin",
+            "devin",
+            args,
+            None,
+            mcp_env(&req),
+            devin_delta_parser(),
+        )
+        .await?;
+        check_cli_status(
+            "devin",
+            &output,
+            req.resume_session_id.as_deref(),
+            &req.redaction,
+        )?;
+        let text = output.stdout.trim().to_string();
+        let session_from_output = output.stdout.lines().find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower
+                .find("session")
+                .and_then(|idx| line[idx..].split_whitespace().last())
+                .map(|token| {
+                    token
+                        .trim_matches(|ch: char| {
+                            !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_'
+                        })
+                        .to_string()
+                })
+                .filter(|token| token.len() >= 6)
+        });
+        Ok(ProviderTurnResponse {
+            provider_session_id: session_from_output
+                .or_else(|| req.resume_session_id.clone())
+                .unwrap_or_else(|| format!("devin_{}", Uuid::new_v4().simple())),
+            assistant_text: text,
+            usage: TokenUsage::default(),
+            resumed_existing_session: req.resume_session_id.is_some(),
+            structured_output: None,
+            metadata: serde_json::json!({"cli": "devin", "output_format": "plain"}),
+        })
+    }
+}
+
+/// Validate a local/OpenAI-compatible HTTP endpoint before use. Loopback and
+/// private-network hosts are intentionally allowed (that is the point of the
+/// local provider), but whitespace/control characters, userinfo, fragments, and
+/// non-http(s) schemes are rejected fail-closed. Errors never echo the raw URL.
+pub(crate) fn validate_http_endpoint_url(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err("endpoint URL must be 1..=2048 characters".into());
+    }
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\u{7f}')
+    {
+        return Err("endpoint URL must not contain whitespace or control characters".into());
+    }
+    let parsed = reqwest::Url::parse(raw).map_err(|_| "endpoint URL is invalid".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("endpoint URL must use http:// or https://".into());
+    }
+    if parsed.host_str().is_none() {
+        return Err("endpoint URL must include a host".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("endpoint URL userinfo is forbidden".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("endpoint URL fragments are forbidden".into());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 /// Local OpenAI-compatible HTTP adapter for Ollama (`http://127.0.0.1:11434/v1`) or vLLM.
@@ -2236,7 +2450,17 @@ impl ProviderAdapter for LocalOpenAiAdapter {
         &self,
         req: ProviderTurnRequest,
     ) -> Result<ProviderTurnResponse, ProviderError> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let redaction = req.redaction.fork_ephemeral();
+        for value in req.secret_env.values() {
+            redaction.register_secret(value);
+        }
+        let base_url =
+            validate_http_endpoint_url(req.endpoint_url.as_deref().unwrap_or(&self.base_url))
+                .map_err(|message| ProviderError::ExecutionFailed {
+                    provider: "local".into(),
+                    message,
+                })?;
+        let url = format!("{base_url}/chat/completions");
         let body = serde_json::json!({
             "model": req.model,
             "stream": true,
@@ -2245,15 +2469,25 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                 {"role":"user","content":compose_cli_prompt(&req)}
             ]
         });
-        let mut resp = self
-            .client
-            .post(&url)
-            .json(&body)
+        let mut request = self.client.post(&url).json(&body);
+        if let Some(api_key) = req
+            .secret_env
+            .get("OPENAI_API_KEY")
+            .or_else(|| req.secret_env.get("LOCAL_API_KEY"))
+        {
+            let header = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
+                .map_err(|_| ProviderError::ExecutionFailed {
+                    provider: "local".into(),
+                    message: "local API key contains invalid HTTP header characters".into(),
+                })?;
+            request = request.header(reqwest::header::AUTHORIZATION, header);
+        }
+        let mut resp = request
             .send()
             .await
             .map_err(|e| ProviderError::ExecutionFailed {
                 provider: "local".into(),
-                message: e.to_string(),
+                message: redaction.redact_text(&e.to_string()),
             })?;
         let status = resp.status();
         if status.as_u16() == 429 {
@@ -2267,7 +2501,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             let text = resp.text().await.unwrap_or_default();
             return Err(ProviderError::ExecutionFailed {
                 provider: "local".into(),
-                message: format!("HTTP {status}: {text}"),
+                message: redaction.redact_text(&format!("HTTP {status}: {text}")),
             });
         }
         let mut assistant = String::new();
@@ -2278,7 +2512,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             .await
             .map_err(|e| ProviderError::ExecutionFailed {
                 provider: "local".into(),
-                message: e.to_string(),
+                message: redaction.redact_text(&e.to_string()),
             })?
         {
             buffered.push_str(&String::from_utf8_lossy(&chunk));
@@ -2331,7 +2565,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             usage,
             resumed_existing_session: false,
             structured_output: None,
-            metadata: serde_json::json!({"base_url": self.base_url}),
+            metadata: serde_json::json!({"base_url": base_url}),
         })
     }
 }
@@ -2383,10 +2617,9 @@ mod tests {
         let dead_dir = tmp
             .path()
             .join(format!("{SANDBOX_HOME_PREFIX}99999999-deadbeef"));
-        let live_dir = tmp.path().join(format!(
-            "{SANDBOX_HOME_PREFIX}{}-live",
-            std::process::id()
-        ));
+        let live_dir = tmp
+            .path()
+            .join(format!("{SANDBOX_HOME_PREFIX}{}-live", std::process::id()));
         let target_dir = tmp.path().join("unrelated-target");
         let symlink_entry = tmp
             .path()

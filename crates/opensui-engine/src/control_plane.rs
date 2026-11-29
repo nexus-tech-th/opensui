@@ -394,6 +394,7 @@ impl OrchestratorEngine {
                     primary_provider: cap
                         .map(|c| c.provider_id.clone())
                         .unwrap_or_else(|| "claude-code".into()),
+                    primary_provider_instance_id: None,
                     primary_model: cap
                         .and_then(|c| c.models.first())
                         .cloned()

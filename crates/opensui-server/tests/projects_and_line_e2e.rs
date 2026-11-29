@@ -321,6 +321,7 @@ async fn create_agent(engine: &OrchestratorEngine, name: &str, workspace: &str) 
             standing_instructions: String::new(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
             primary_model: "mock-mock-model".into(),
             reasoning_effort: "medium".into(),
             backup_models: vec![],
