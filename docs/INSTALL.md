@@ -24,13 +24,13 @@ opensui --version
 opensui doctor
 ```
 
-The binary looks for a disk Web UI first for development overrides, then uses the embedded PWA when no disk copy exists:
+Release binaries serve the bundled Web UI, including **Apps → App Directory**. To serve a development build, point `OPENSUI_WEB_DIST` at a directory containing its `index.html`.
 
-1. `OPENSUI_WEB_DIST` (when it contains `index.html`)
-2. `./apps/web-ui/dist`
-3. `<current executable directory>/../share/opensui/web-ui`
-4. `<OPENSUI_DATA_DIR>/web-ui`
-5. the release binary's embedded Web UI
+When a source build has no embedded UI and no valid `OPENSUI_WEB_DIST` override, the daemon checks these directories in order.
+
+1. `./apps/web-ui/dist`
+2. `<current executable directory>/../share/opensui/web-ui`
+3. `<OPENSUI_DATA_DIR>/web-ui`
 
 ## Day-1 Provider Sign-In (Zero Terminal Required)
 
