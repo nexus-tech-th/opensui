@@ -1250,7 +1250,7 @@ async fn resolve_attention(
     Path(attention_id): Path<String>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    if contains_raw_secret_field(&payload) {
+    if contains_raw_secret_field(&payload, state.engine.redaction()) {
         return Err((
             StatusCode::BAD_REQUEST,
             "raw secret fields are forbidden; use an opaque secret reference".into(),
@@ -1532,7 +1532,7 @@ async fn run_playbook(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
-    if contains_raw_secret_field(&body) {
+    if contains_raw_secret_field(&body, state.engine.redaction()) {
         return Err((
             StatusCode::BAD_REQUEST,
             "playbook inputs must use vault secret references (opensui-secret://...), never raw secrets"
@@ -2330,32 +2330,86 @@ fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String
     (status, redacted)
 }
 
-fn contains_raw_secret_field(value: &Value) -> bool {
+fn normalize_secret_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let mut out = String::with_capacity(key.len() + 4);
+    let mut prev_underscore = true;
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '-' || ch == '_' || ch == '.' || ch.is_whitespace() {
+            if !prev_underscore {
+                out.push('_');
+                prev_underscore = true;
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if (prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower))
+                && !prev_underscore
+            {
+                out.push('_');
+            }
+        }
+        out.push(ch.to_ascii_lowercase());
+        prev_underscore = false;
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn is_sensitive_secret_key(key: &str) -> bool {
+    let normalized = normalize_secret_key(key);
+    matches!(
+        normalized.as_str(),
+        "secret"
+            | "api_key"
+            | "apikey"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth_token"
+            | "client_secret"
+            | "private_key"
+            | "authorization"
+            | "cookie"
+            | "set_cookie"
+            | "bearer"
+            | "credential"
+            | "credentials"
+    ) || normalized.ends_with("_secret")
+        || normalized.ends_with("_token")
+        || normalized.ends_with("_password")
+        || normalized.ends_with("_passwd")
+        || normalized.ends_with("_api_key")
+        || normalized.ends_with("_apikey")
+        || normalized.ends_with("_private_key")
+        || normalized.ends_with("_cookie")
+        || normalized.ends_with("_bearer")
+}
+
+fn is_vault_secret_ref(s: &str) -> bool {
+    let trimmed = s.trim();
+    (trimmed.starts_with("opensui-secret://") || trimmed.starts_with("sec_"))
+        && !trimmed.chars().any(char::is_whitespace)
+}
+
+fn contains_raw_secret_field(value: &Value, redaction: &opensui_vault::RedactionRegistry) -> bool {
     match value {
+        Value::String(s) => !is_vault_secret_ref(s) && redaction.contains_secret_shape(s),
         Value::Object(map) => map.iter().any(|(key, val)| {
-            let normalized = key.to_ascii_lowercase().replace('-', "_");
-            let sensitive = matches!(
-                normalized.as_str(),
-                "secret"
-                    | "api_key"
-                    | "apikey"
-                    | "password"
-                    | "passwd"
-                    | "pwd"
-                    | "token"
-                    | "access_token"
-                    | "refresh_token"
-                    | "client_secret"
-                    | "private_key"
-                    | "authorization"
-            );
-            let exempt = val
-                .as_str()
-                .map(|s| s.starts_with("opensui-secret://") || s.starts_with("sec_"))
-                .unwrap_or(false);
-            (sensitive && !exempt) || contains_raw_secret_field(val)
+            let sensitive = is_sensitive_secret_key(key);
+            let exempt = val.as_str().map(is_vault_secret_ref).unwrap_or(false);
+            (sensitive && !exempt) || contains_raw_secret_field(val, redaction)
         }),
-        Value::Array(items) => items.iter().any(contains_raw_secret_field),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| contains_raw_secret_field(item, redaction)),
         _ => false,
     }
 }
@@ -2831,5 +2885,48 @@ mod idempotency_tests {
             "active in-flight entry must never be evicted by completed entries"
         );
         drop(active_guard);
+    }
+
+    #[test]
+    fn raw_secret_guard_rejects_camel_case_keys_and_secret_shaped_values_but_allows_vault_refs() {
+        let redaction = opensui_vault::RedactionRegistry::new();
+        redaction.register_secret("registered-canary-value-987654");
+
+        // CamelCase, kebab-case, and additional sensitive key names must be rejected.
+        for bad in [
+            json!({"inputs": {"accessToken": "plain"}}),
+            json!({"inputs": {"privateKey": "plain"}}),
+            json!({"inputs": {"clientSecret": "plain"}}),
+            json!({"inputs": {"refreshToken": "plain"}}),
+            json!({"inputs": {"APIKey": "plain"}}),
+            json!({"inputs": {"cookie": "sid=abc"}}),
+            json!({"inputs": {"bearer": "xyz"}}),
+            json!({"inputs": {"githubToken": "plain"}}),
+            // Secret-shaped values under innocuous keys or inside arrays must also be rejected.
+            json!({"inputs": {"note": "ghp_1234567890abcdefghij123456"}}),
+            json!({"inputs": {"header": "Basic dXNlcjpwYXNz"}}),
+            json!({"inputs": {"header": "Bearer tok_12345678"}}),
+            json!({"inputs": {"pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIE..."}}),
+            json!({"inputs": {"items": ["ok", "registered-canary-value-987654"]}}),
+            // Vault prefix with trailing credential smuggling must be rejected.
+            json!({"inputs": {"accessToken": "sec_fake Bearer secret12345678"}}),
+        ] {
+            assert!(
+                contains_raw_secret_field(&bad, &redaction),
+                "expected secret guard to reject: {bad}"
+            );
+        }
+
+        // Valid opaque vault references and normal non-secret inputs must pass.
+        for ok in [
+            json!({"inputs": {"accessToken": "opensui-secret://sec_deploy_1"}}),
+            json!({"inputs": {"privateKey": "sec_ssh_key_01"}}),
+            json!({"inputs": {"branch": "main", "retries": 2, "dry_run": true}}),
+        ] {
+            assert!(
+                !contains_raw_secret_field(&ok, &redaction),
+                "expected secret guard to allow: {ok}"
+            );
+        }
     }
 }

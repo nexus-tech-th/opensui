@@ -107,6 +107,26 @@ impl RedactionRegistry {
             other => other.clone(),
         }
     }
+
+    /// Returns `true` when `input` matches a registered secret literal, a built-in
+    /// credential regex, or an unclosed/short credential shape (PEM header, Basic/Bearer
+    /// header) that must never be accepted as raw plaintext input.
+    pub fn contains_secret_shape(&self, input: &str) -> bool {
+        if self.redact_text(input) != input {
+            return true;
+        }
+        strict_input_secret_regex().is_match(input)
+    }
+}
+
+fn strict_input_secret_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,})",
+        )
+        .expect("strict input secret regex")
+    })
 }
 
 /// Hard general memory bound for the streaming holdback buffer. Secret material in the
