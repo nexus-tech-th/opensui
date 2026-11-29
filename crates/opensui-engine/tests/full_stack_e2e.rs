@@ -158,6 +158,7 @@ async fn wave2_full_stack_flow_and_zero_secret_leakage_canary() {
             standing_instructions: "Verify everything.".into(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "claude-code".into(),
+            primary_provider_instance_id: None,
             primary_model: "claude-code-mock-model".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![ModelTarget {

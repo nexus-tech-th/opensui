@@ -200,6 +200,8 @@ pub struct Thread {
     pub permission_ceiling: AccessPolicy,
     pub sandbox_tier: SandboxTier,
     pub provider: String,
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
     pub model: String,
     pub reasoning_effort: String,
     pub provider_session_id: Option<String>,

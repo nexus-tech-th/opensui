@@ -1,6 +1,7 @@
 pub mod error;
 pub mod pool;
 pub mod projects_channels;
+pub mod providers;
 pub mod repos;
 pub mod stream_batcher;
 

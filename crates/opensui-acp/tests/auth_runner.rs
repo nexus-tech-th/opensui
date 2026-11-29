@@ -1,0 +1,237 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use opensui_acp::ProviderAuthManager;
+use opensui_protocol::{ProviderAuthMethod, ProviderAuthSessionStatus, ProviderAuthState};
+
+fn write_executable(dir: &Path, name: &str, body: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path.to_string_lossy().to_string()
+}
+
+async fn wait_for_session(
+    manager: &ProviderAuthManager,
+    session_id: &str,
+    timeout: Duration,
+    ready: impl Fn(&opensui_protocol::ProviderAuthSessionPublic) -> bool,
+) -> opensui_protocol::ProviderAuthSessionPublic {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let session = manager
+            .get_session(session_id)
+            .await
+            .expect("session exists");
+        if ready(&session) {
+            return session;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session did not reach expected state: {session:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn login_session_extracts_url_device_code_callback_port_and_redacts_stdin_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_executable(
+        tmp.path(),
+        "claude",
+        r#"#!/bin/sh
+printf '%s\n' 'Please open https://auth.example.com/oauth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A45891%2Fcallback.'
+printf '%s\n' 'Enter code ABCD-EFGH to continue'
+IFS= read -r token
+printf 'echoed token %s\n' "$token"
+exit 0
+"#,
+    );
+    let manager = ProviderAuthManager::new().with_command_override("claude-code", script);
+    let session = manager
+        .start_login_session(
+            "pinst_test",
+            "claude-code",
+            ProviderAuthMethod::OAuthBrowser,
+            None,
+        )
+        .await
+        .unwrap();
+    let awaiting = wait_for_session(&manager, &session.session_id, Duration::from_secs(3), |s| {
+        s.authorization_url.is_some() && s.device_code.is_some()
+    })
+    .await;
+    assert_eq!(awaiting.status, ProviderAuthSessionStatus::AwaitingUser);
+    assert_eq!(
+        awaiting.authorization_url.as_deref(),
+        Some("https://auth.example.com/oauth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A45891%2Fcallback")
+    );
+    assert_eq!(awaiting.device_code.as_deref(), Some("ABCD-EFGH"));
+    assert_eq!(awaiting.callback_port, Some(45891));
+
+    let secret = "manual-secret-token-1234567890";
+    manager
+        .submit_stdin_secret(&session.session_id, secret)
+        .await
+        .unwrap();
+    let done = wait_for_session(&manager, &session.session_id, Duration::from_secs(3), |s| {
+        s.status == ProviderAuthSessionStatus::Completed
+    })
+    .await;
+    let tail = done.output_tail.join("\n");
+    assert!(tail.contains("[REDACTED_SECRET]"), "{tail}");
+    assert!(!tail.contains(secret), "{tail}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_login_session_kills_entire_process_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_executable(
+        tmp.path(),
+        "codex",
+        r#"#!/bin/sh
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+sh -c 'sleep 30' &
+echo $! > "$DIR/child.pid"
+printf '%s\n' 'Open https://auth.example.com/login'
+cat >/dev/null
+"#,
+    );
+    let manager = ProviderAuthManager::new().with_command_override("codex", script);
+    let session = manager
+        .start_login_session(
+            "pinst_cancel",
+            "codex",
+            ProviderAuthMethod::OAuthBrowser,
+            None,
+        )
+        .await
+        .unwrap();
+    wait_for_session(&manager, &session.session_id, Duration::from_secs(3), |s| {
+        !s.output_tail.is_empty()
+    })
+    .await;
+    let child_pid: i32 = std::fs::read_to_string(tmp.path().join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(child_pid, 0) },
+        0,
+        "child helper should start alive"
+    );
+    assert!(manager.cancel_session(&session.session_id).await.unwrap());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child process survived process-group cancellation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[tokio::test]
+async fn probe_parses_claude_json_and_vault_api_key_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_executable(
+        tmp.path(),
+        "claude",
+        r#"#!/bin/sh
+printf '%s\n' '{"loggedIn":true,"email":"dev@example.com","orgName":"OpenSUI","authMethod":"oauth"}'
+"#,
+    );
+    let manager = ProviderAuthManager::new().with_command_override("claude-code", script);
+    let outcome = manager.probe_provider("claude-code", false, None).await;
+    assert_eq!(outcome.auth_state, ProviderAuthState::SignedIn);
+    assert_eq!(
+        outcome.account_label.as_deref(),
+        Some("dev@example.com / OpenSUI / oauth")
+    );
+    assert!(outcome.binary_available);
+
+    let signed_out = write_executable(
+        tmp.path(),
+        "claude-out",
+        r#"#!/bin/sh
+printf '%s\n' '{"loggedIn":false}'
+"#,
+    );
+    let manager = ProviderAuthManager::new().with_command_override("claude-code", signed_out);
+    let outcome = manager.probe_provider("claude-code", true, None).await;
+    assert_eq!(outcome.auth_state, ProviderAuthState::SignedIn);
+    assert_eq!(outcome.account_label.as_deref(), Some("Vault API Key"));
+}
+
+fn start_models_server() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let thread_requests = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 8192];
+            let mut request = Vec::new();
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            thread_requests
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&request).to_string());
+            let body = r#"{"data":[{"id":"qwen-local"},{"id":"deepseek-local"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            ).unwrap();
+        }
+    });
+    (format!("http://127.0.0.1:{port}/v1"), requests)
+}
+
+#[tokio::test]
+async fn local_probe_discovers_models_and_sends_bearer_without_leaking_it() {
+    let (base_url, requests) = start_models_server();
+    let key = "local-secret-key-1234567890";
+    let outcome = ProviderAuthManager::new()
+        .probe_provider_with_api_key("local", false, Some(&base_url), Some(key))
+        .await;
+    assert_eq!(outcome.auth_state, ProviderAuthState::SignedIn);
+    assert_eq!(
+        outcome.discovered_models,
+        vec!["qwen-local", "deepseek-local"]
+    );
+    let request = requests.lock().unwrap().join("\n");
+    assert!(request.contains("GET /v1/models"), "{request}");
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {key}")),
+        "{request}"
+    );
+    assert!(outcome.error.is_none());
+}

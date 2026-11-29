@@ -34,10 +34,11 @@ impl Database {
             r#"
             INSERT INTO agents (
                 id, name, role_title, execution_role, workspace_path, standing_instructions,
-                status, droplet_config_json, primary_provider, primary_model, reasoning_effort,
-                backup_models_json, delegation_policy_json, access_policy, busy_message_mode,
-                handoff_token_cap, auto_compact_threshold_pct, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, droplet_config_json, primary_provider, primary_provider_instance_id,
+                primary_model, reasoning_effort, backup_models_json, delegation_policy_json,
+                access_policy, busy_message_mode, handoff_token_cap, auto_compact_threshold_pct,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -49,6 +50,7 @@ impl Database {
         .bind(AgentStatus::Idle.as_str())
         .bind(&droplet_json)
         .bind(&req.primary_provider)
+        .bind(&req.primary_provider_instance_id)
         .bind(&req.primary_model)
         .bind(&req.reasoning_effort)
         .bind(&backup_json)
@@ -75,11 +77,48 @@ impl Database {
     }
 
     pub async fn list_agents(&self) -> DbResult<Vec<Agent>> {
-        let rows =
+        self.list_agents_filtered(false).await
+    }
+
+    /// List agents with explicit archive visibility. `list_agents` retains the
+    /// backwards-compatible behavior of hiding archived rows.
+    pub async fn list_agents_filtered(&self, include_archived: bool) -> DbResult<Vec<Agent>> {
+        let rows = if include_archived {
+            sqlx::query("SELECT * FROM agents ORDER BY created_at ASC")
+                .fetch_all(self.pool())
+                .await?
+        } else {
             sqlx::query("SELECT * FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC")
                 .fetch_all(self.pool())
-                .await?;
+                .await?
+        };
         rows.into_iter().map(row_to_agent).collect()
+    }
+
+    pub async fn archive_agent(&self, agent_id: &str, now: DateTime<Utc>) -> DbResult<Agent> {
+        let now_s = now.to_rfc3339();
+        let result = sqlx::query("UPDATE agents SET hidden_at = ?, updated_at = ? WHERE id = ?")
+            .bind(&now_s)
+            .bind(&now_s)
+            .bind(agent_id)
+            .execute(self.pool())
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("agent {agent_id}")));
+        }
+        self.get_agent(agent_id).await
+    }
+
+    pub async fn restore_agent(&self, agent_id: &str, now: DateTime<Utc>) -> DbResult<Agent> {
+        let result = sqlx::query("UPDATE agents SET hidden_at = NULL, updated_at = ? WHERE id = ?")
+            .bind(now.to_rfc3339())
+            .bind(agent_id)
+            .execute(self.pool())
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("agent {agent_id}")));
+        }
+        self.get_agent(agent_id).await
     }
 
     pub async fn update_agent_status(&self, agent_id: &str, status: AgentStatus) -> DbResult<()> {
@@ -148,6 +187,74 @@ impl Database {
         self.get_agent(agent_id).await
     }
 
+    /// Apply a complete operator patch to agent execution and behavior fields in
+    /// one atomic UPDATE. Nullable `primary_provider_instance_id` preserves explicit
+    /// clear semantics through `UpdateAgentRequest`'s double-option patch shape.
+    pub async fn update_agent_full(
+        &self,
+        agent_id: &str,
+        patch: UpdateAgentRequest,
+    ) -> DbResult<Agent> {
+        let current = self.get_agent(agent_id).await?;
+        let name = patch.name.unwrap_or(current.name);
+        let role_title = patch.role_title.unwrap_or(current.role_title);
+        let workspace_path = patch.workspace_path.unwrap_or(current.workspace_path);
+        let standing_instructions = patch
+            .standing_instructions
+            .unwrap_or(current.standing_instructions);
+        let primary_provider = patch.primary_provider.unwrap_or(current.primary_provider);
+        let primary_provider_instance_id = match patch.primary_provider_instance_id {
+            Some(value) => value,
+            None => current.primary_provider_instance_id,
+        };
+        let primary_model = patch.primary_model.unwrap_or(current.primary_model);
+        let reasoning_effort = patch.reasoning_effort.unwrap_or(current.reasoning_effort);
+        let backup_models = patch.backup_models.unwrap_or(current.backup_models);
+        let delegation_policy = patch.delegation_policy.unwrap_or(current.delegation_policy);
+        let access_policy = patch.access_policy.unwrap_or(current.access_policy);
+        let busy_message_mode = patch.busy_message_mode.unwrap_or(current.busy_message_mode);
+        let droplet_config = patch.droplet_config.unwrap_or(current.droplet_config);
+        let handoff_token_cap = patch.handoff_token_cap.unwrap_or(current.handoff_token_cap);
+        let auto_compact_threshold_pct = patch
+            .auto_compact_threshold_pct
+            .unwrap_or(current.auto_compact_threshold_pct);
+        let now = Utc::now().to_rfc3339();
+        let result = sqlx::query(
+            r#"
+            UPDATE agents SET
+                name = ?, role_title = ?, workspace_path = ?, standing_instructions = ?,
+                droplet_config_json = ?, primary_provider = ?, primary_provider_instance_id = ?,
+                primary_model = ?, reasoning_effort = ?, backup_models_json = ?,
+                delegation_policy_json = ?, access_policy = ?, busy_message_mode = ?,
+                handoff_token_cap = ?, auto_compact_threshold_pct = ?, updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(name)
+        .bind(role_title)
+        .bind(workspace_path)
+        .bind(standing_instructions)
+        .bind(serde_json::to_string(&droplet_config)?)
+        .bind(primary_provider)
+        .bind(primary_provider_instance_id)
+        .bind(primary_model)
+        .bind(reasoning_effort)
+        .bind(serde_json::to_string(&backup_models)?)
+        .bind(serde_json::to_string(&delegation_policy)?)
+        .bind(access_policy.as_str())
+        .bind(busy_message_mode.as_str())
+        .bind(handoff_token_cap as i64)
+        .bind(auto_compact_threshold_pct as i64)
+        .bind(&now)
+        .bind(agent_id)
+        .execute(self.pool())
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("agent {agent_id}")));
+        }
+        self.get_agent(agent_id).await
+    }
+
     // =========================== THREADS ===========================
 
     #[allow(clippy::too_many_arguments)]
@@ -174,9 +281,9 @@ impl Database {
             r#"
             INSERT INTO threads (
                 id, agent_id, parent_thread_id, relationship_to_parent, title, work_state,
-                runtime_instructions_profile, permission_ceiling, provider, model, reasoning_effort,
-                repo_path, worktree_path, worktree_branch, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                runtime_instructions_profile, permission_ceiling, provider, provider_instance_id,
+                model, reasoning_effort, repo_path, worktree_path, worktree_branch, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -187,6 +294,7 @@ impl Database {
         .bind(profile.as_str())
         .bind(permission_ceiling.as_str())
         .bind(provider)
+        .bind(None::<String>)
         .bind(model)
         .bind(reasoning_effort)
         .bind(repo_path)
@@ -288,6 +396,62 @@ impl Database {
         .execute(self.pool())
         .await?;
 
+        self.get_thread(thread_id).await
+    }
+
+    /// Atomically update the durable execution target for a thread. When
+    /// `reset_session` is set, the disposable provider session is cleared and the
+    /// session epoch is incremented in the same SQL statement, so stale native
+    /// sessions can never be resumed after the target switch.
+    #[allow(clippy::too_many_arguments)] // Public repository API contract is intentionally explicit.
+    pub async fn update_thread_execution(
+        &self,
+        thread_id: &str,
+        provider: &str,
+        provider_instance_id: Option<&str>,
+        model: &str,
+        reasoning_effort: &str,
+        reset_session: bool,
+        now: DateTime<Utc>,
+    ) -> DbResult<Thread> {
+        let now_s = now.to_rfc3339();
+        let result = if reset_session {
+            sqlx::query(
+                r#"
+                UPDATE threads
+                SET provider = ?, provider_instance_id = ?, model = ?, reasoning_effort = ?,
+                    provider_session_id = NULL, session_epoch = session_epoch + 1, updated_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(provider)
+            .bind(provider_instance_id)
+            .bind(model)
+            .bind(reasoning_effort)
+            .bind(&now_s)
+            .bind(thread_id)
+            .execute(self.pool())
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE threads
+                SET provider = ?, provider_instance_id = ?, model = ?, reasoning_effort = ?, updated_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(provider)
+            .bind(provider_instance_id)
+            .bind(model)
+            .bind(reasoning_effort)
+            .bind(&now_s)
+            .bind(thread_id)
+            .execute(self.pool())
+            .await?
+        };
+        if result.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("thread {thread_id}")));
+        }
         self.get_thread(thread_id).await
     }
 
@@ -2448,6 +2612,7 @@ fn row_to_agent(row: sqlx::sqlite::SqliteRow) -> DbResult<Agent> {
         status: AgentStatus::from_db(&row.try_get::<String, _>("status")?),
         droplet_config: serde_json::from_str(&droplet_s)?,
         primary_provider: row.try_get("primary_provider")?,
+        primary_provider_instance_id: row.try_get("primary_provider_instance_id")?,
         primary_model: row.try_get("primary_model")?,
         reasoning_effort: row.try_get("reasoning_effort")?,
         backup_models: serde_json::from_str(&backup_s)?,
@@ -2482,6 +2647,7 @@ fn row_to_thread(row: sqlx::sqlite::SqliteRow) -> DbResult<Thread> {
         sandbox_tier: SandboxTier::from_i64(row.try_get::<i64, _>("sandbox_tier")?)
             .unwrap_or(SandboxTier::Tier1OsSandbox),
         provider: row.try_get("provider")?,
+        provider_instance_id: row.try_get("provider_instance_id")?,
         model: row.try_get("model")?,
         reasoning_effort: row.try_get("reasoning_effort")?,
         provider_session_id: row.try_get("provider_session_id")?,
@@ -2762,6 +2928,7 @@ mod tests {
             standing_instructions: "Be careful".into(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
             primary_model: "mock-model".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![],
@@ -2787,6 +2954,7 @@ mod tests {
                 standing_instructions: "Be concise".into(),
                 droplet_config: SuiDropletConfig::default(),
                 primary_provider: "claude-code".into(),
+                primary_provider_instance_id: None,
                 primary_model: "claude-opus-5-5".into(),
                 reasoning_effort: "high".into(),
                 backup_models: vec![],
@@ -2848,6 +3016,173 @@ mod tests {
         let popped = db.pop_next_mailbox(&thread.id).await.unwrap().unwrap();
         assert_eq!(popped.payload_text, "sync tick 2");
         assert!(db.pop_next_mailbox(&thread.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_archive_restore_and_filtered_listing_are_explicit() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        assert_eq!(db.list_agents().await.unwrap().len(), 1);
+        assert_eq!(db.list_agents_filtered(true).await.unwrap().len(), 1);
+
+        let archived = db.archive_agent(&agent.id, Utc::now()).await.unwrap();
+        assert!(archived.hidden_at.is_some());
+        assert!(db.list_agents().await.unwrap().is_empty());
+        assert_eq!(db.list_agents_filtered(true).await.unwrap().len(), 1);
+
+        let restored = db.restore_agent(&agent.id, Utc::now()).await.unwrap();
+        assert!(restored.hidden_at.is_none());
+        assert_eq!(db.list_agents().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_agent_full_supports_daily_driver_fields_and_null_instance_clear() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        let backup = ModelTarget {
+            provider: "codex".into(),
+            model: "gpt-test".into(),
+            reasoning_effort: "medium".into(),
+        };
+        let delegation = DelegationPolicy {
+            max_concurrent_children: 2,
+            ..DelegationPolicy::default()
+        };
+        let patched = db
+            .update_agent_full(
+                &agent.id,
+                UpdateAgentRequest {
+                    name: Some("Renamed".into()),
+                    role_title: Some("Daily Driver".into()),
+                    workspace_path: Some("/tmp/daily-driver".into()),
+                    standing_instructions: Some("Prefer safe verification".into()),
+                    primary_provider: Some("devin".into()),
+                    primary_provider_instance_id: Some(Some("pinst_primary".into())),
+                    primary_model: Some("swe-2-1-medium".into()),
+                    reasoning_effort: Some("max".into()),
+                    backup_models: Some(vec![backup.clone()]),
+                    delegation_policy: Some(delegation.clone()),
+                    access_policy: Some(AccessPolicy::WorkspaceOnly),
+                    busy_message_mode: Some(BusyMessageMode::Steer),
+                    droplet_config: None,
+                    handoff_token_cap: Some(24_000),
+                    auto_compact_threshold_pct: Some(80),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(patched.name, "Renamed");
+        assert_eq!(patched.role_title, "Daily Driver");
+        assert_eq!(patched.workspace_path, "/tmp/daily-driver");
+        assert_eq!(patched.standing_instructions, "Prefer safe verification");
+        assert_eq!(patched.primary_provider, "devin");
+        assert_eq!(
+            patched.primary_provider_instance_id.as_deref(),
+            Some("pinst_primary")
+        );
+        assert_eq!(patched.primary_model, "swe-2-1-medium");
+        assert_eq!(patched.reasoning_effort, "max");
+        assert_eq!(patched.backup_models, vec![backup]);
+        assert_eq!(patched.delegation_policy.max_concurrent_children, 2);
+        assert_eq!(patched.access_policy, AccessPolicy::WorkspaceOnly);
+        assert_eq!(patched.busy_message_mode, BusyMessageMode::Steer);
+        assert_eq!(patched.handoff_token_cap, 24_000);
+        assert_eq!(patched.auto_compact_threshold_pct, 80);
+
+        let cleared = db
+            .update_agent_full(
+                &agent.id,
+                UpdateAgentRequest {
+                    primary_provider_instance_id: Some(None),
+                    ..UpdateAgentRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.primary_provider_instance_id, None);
+        assert_eq!(cleared.primary_provider, "devin");
+    }
+
+    #[tokio::test]
+    async fn update_thread_execution_updates_target_and_reset_bumps_epoch_atomically() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        let thread = db
+            .create_thread(
+                &agent.id,
+                None,
+                RelationshipToParent::Root,
+                "Execution target",
+                RuntimeInstructionsProfile::Worker,
+                AccessPolicy::AskFirst,
+                "claude-code",
+                "claude-sonnet-5-5",
+                "high",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let resumed = db
+            .update_thread_session(
+                &thread.id,
+                "claude-code",
+                "claude-sonnet-5-5",
+                Some("native-session-1"),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resumed.provider_session_id.as_deref(),
+            Some("native-session-1")
+        );
+        let epoch_before = resumed.session_epoch;
+
+        let switched = db
+            .update_thread_execution(
+                &thread.id,
+                "devin",
+                Some("pinst_devin"),
+                "swe-2-1-medium",
+                "max",
+                false,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(switched.provider, "devin");
+        assert_eq!(
+            switched.provider_instance_id.as_deref(),
+            Some("pinst_devin")
+        );
+        assert_eq!(switched.model, "swe-2-1-medium");
+        assert_eq!(switched.reasoning_effort, "max");
+        assert_eq!(
+            switched.provider_session_id.as_deref(),
+            Some("native-session-1")
+        );
+        assert_eq!(switched.session_epoch, epoch_before);
+
+        let reset = db
+            .update_thread_execution(
+                &thread.id,
+                "codex",
+                None,
+                "gpt-test",
+                "medium",
+                true,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset.provider, "codex");
+        assert_eq!(reset.provider_instance_id, None);
+        assert_eq!(reset.provider_session_id, None);
+        assert_eq!(reset.session_epoch, epoch_before + 1);
     }
 
     #[tokio::test]

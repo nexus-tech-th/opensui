@@ -235,6 +235,7 @@ async fn e2e_cross_provider_parallel_worktrees_self_heal_wakeup_and_failover() {
                 eyewear: DropletEyewear::NerdGlasses,
             },
             primary_provider: "claude-code".into(),
+            primary_provider_instance_id: None,
             primary_model: "claude-opus-5-5".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![ModelTarget {

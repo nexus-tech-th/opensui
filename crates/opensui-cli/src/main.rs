@@ -1454,6 +1454,7 @@ async fn cmd_agent_create(
         standing_instructions: String::new(),
         droplet_config: SuiDropletConfig::default(),
         primary_provider: provider,
+        primary_provider_instance_id: None,
         primary_model: model,
         reasoning_effort: "high".into(),
         backup_models: vec![],

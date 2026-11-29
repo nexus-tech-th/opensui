@@ -210,6 +210,8 @@ pub struct Agent {
     pub status: AgentStatus,
     pub droplet_config: SuiDropletConfig,
     pub primary_provider: String,
+    #[serde(default)]
+    pub primary_provider_instance_id: Option<String>,
     pub primary_model: String,
     pub reasoning_effort: String,
     pub backup_models: Vec<ModelTarget>,
@@ -236,6 +238,8 @@ pub struct CreateAgentRequest {
     #[serde(default)]
     pub droplet_config: SuiDropletConfig,
     pub primary_provider: String,
+    #[serde(default)]
+    pub primary_provider_instance_id: Option<String>,
     pub primary_model: String,
     #[serde(default = "default_effort")]
     pub reasoning_effort: String,
@@ -251,6 +255,32 @@ pub struct CreateAgentRequest {
     pub handoff_token_cap: u32,
     #[serde(default = "default_compact_pct")]
     pub auto_compact_threshold_pct: u8,
+}
+
+/// Full operator patch for durable agent execution and behavior settings.
+/// `primary_provider_instance_id` uses double-option semantics: absent means
+/// unchanged, JSON `null` clears the override, and a string pins the instance.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateAgentRequest {
+    pub name: Option<String>,
+    pub role_title: Option<String>,
+    pub workspace_path: Option<String>,
+    pub standing_instructions: Option<String>,
+    pub primary_provider: Option<String>,
+    #[serde(default, with = "crate::providers::double_option_string")]
+    #[ts(type = "string | null")]
+    #[ts(optional)]
+    pub primary_provider_instance_id: Option<Option<String>>,
+    pub primary_model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub backup_models: Option<Vec<ModelTarget>>,
+    pub delegation_policy: Option<DelegationPolicy>,
+    pub access_policy: Option<AccessPolicy>,
+    pub busy_message_mode: Option<BusyMessageMode>,
+    pub droplet_config: Option<SuiDropletConfig>,
+    pub handoff_token_cap: Option<u32>,
+    pub auto_compact_threshold_pct: Option<u8>,
 }
 
 fn default_exec_role() -> ExecutionRole {

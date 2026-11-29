@@ -81,6 +81,7 @@ async fn fixture() -> Fixture {
             standing_instructions: String::new(),
             droplet_config: SuiDropletConfig::default(),
             primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
             primary_model: "mock-mock-model".into(),
             reasoning_effort: "high".into(),
             backup_models: vec![],

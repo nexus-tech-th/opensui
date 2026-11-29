@@ -858,6 +858,7 @@ fn protocol_request(workspace: PathBuf, policy: AccessPolicy) -> ProviderTurnReq
         provider: "acp:demo".into(),
         model: "default".into(),
         reasoning_effort: "medium".into(),
+        endpoint_url: None,
         working_dir: workspace,
         system_instructions: "OpenSUI test instructions".into(),
         profile: RuntimeInstructionsProfile::Worker,
@@ -1216,8 +1217,14 @@ async fn acp_stdio_agent_tier1_workspace_only_enforces_readonly_workspace() {
         program: script.to_string_lossy().to_string(),
         args: vec![],
         env: [
-            ("FAKE_ACP_LOG".to_string(), "/tmp/tier1-ro-log.jsonl".to_string()),
-            ("FAKE_ACP_STATE".to_string(), "/tmp/tier1-ro-state".to_string()),
+            (
+                "FAKE_ACP_LOG".to_string(),
+                "/tmp/tier1-ro-log.jsonl".to_string(),
+            ),
+            (
+                "FAKE_ACP_STATE".to_string(),
+                "/tmp/tier1-ro-state".to_string(),
+            ),
             (
                 "FAKE_ACP_WORKSPACE".to_string(),
                 workspace.to_string_lossy().to_string(),

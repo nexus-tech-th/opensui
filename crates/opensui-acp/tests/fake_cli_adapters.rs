@@ -1,6 +1,6 @@
 use opensui_acp::{
-    ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter, OpenCodeAcpAdapter, ProviderAdapter,
-    ProviderTurnRequest,
+    ClaudeCliAdapter, CodexCliAdapter, DevinCliAdapter, GeminiCliAdapter, OpenCodeAcpAdapter,
+    ProviderAdapter, ProviderTurnRequest,
 };
 use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier};
 use opensui_vault::RedactionRegistry;
@@ -48,6 +48,7 @@ fn request(workspace: PathBuf, tier: SandboxTier) -> ProviderTurnRequest {
         provider: "test".into(),
         model: "test-model".into(),
         reasoning_effort: "medium".into(),
+        endpoint_url: None,
         working_dir: workspace,
         system_instructions: "system".into(),
         profile: RuntimeInstructionsProfile::Worker,
@@ -78,6 +79,44 @@ fn deltas() -> (DeltaLog, DeltaCallback) {
     let d = Arc::new(Mutex::new(Vec::new()));
     let c = Arc::clone(&d);
     (d, Arc::new(move |s| c.lock().unwrap().push(s)))
+}
+
+#[tokio::test]
+async fn devin_fake_cli_uses_prompt_file_not_argv_and_receives_devin_api_key() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    write_fake(
+        &bin,
+        "devin",
+        r#"#!/bin/sh
+printf '%s\n' "$@" > argv.txt
+PROMPT_FILE=""; prev=""; for a in "$@"; do [ "$prev" = "--prompt-file" ] && PROMPT_FILE="$a"; prev="$a"; done
+[ -n "$PROMPT_FILE" ] && cat "$PROMPT_FILE" > prompt-copy.txt
+printf '%s' "$DEVIN_API_KEY" > devin-key.txt
+printf '%s\n' 'devin answer'
+"#,
+    );
+    let _p = FakePath::install(&bin);
+    let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    req.secret_env
+        .insert("DEVIN_API_KEY".into(), "devin-test-key-1234567890".into());
+    let r = DevinCliAdapter.execute_turn(req).await.unwrap();
+    assert_eq!(r.assistant_text, "devin answer");
+    assert!(r.provider_session_id.starts_with("devin_"));
+    let argv = read(&ws.join("argv.txt"));
+    assert!(argv.lines().any(|line| line == "--print"), "{argv}");
+    assert!(argv.lines().any(|line| line == "--prompt-file"), "{argv}");
+    assert!(!argv.contains("test prompt"), "{argv}");
+    assert!(read(&ws.join("prompt-copy.txt")).contains("test prompt"));
+    assert_eq!(read(&ws.join("devin-key.txt")), "devin-test-key-1234567890");
+    assert!(!ws
+        .read_dir()
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".opensui-devin-prompt-")));
 }
 
 #[tokio::test]
@@ -296,9 +335,15 @@ printf '%s\n' '{"type":"text","part":{"text":"planned"},"sessionID":"oc-plan"}'
     assert_eq!(read(&ws.join("disable-proj.txt")), "true");
     let inline: serde_json::Value =
         serde_json::from_str(&read(&ws.join("inline-config.json"))).unwrap();
-    for base in ["/permission", "/agent/build/permission", "/agent/plan/permission"] {
+    for base in [
+        "/permission",
+        "/agent/build/permission",
+        "/agent/plan/permission",
+    ] {
         assert_eq!(
-            inline.pointer(&format!("{base}/*")).and_then(|v| v.as_str()),
+            inline
+                .pointer(&format!("{base}/*"))
+                .and_then(|v| v.as_str()),
             Some("deny")
         );
         assert_eq!(
@@ -611,7 +656,11 @@ printf '%s\n' '{"type":"result","response":"ok"}'
     // Hostile `.gemini/.env` with `export NODE_OPTIONS` must fail closed in AutonomousPr too.
     std::fs::remove_file(ws.join(".env")).unwrap();
     std::fs::create_dir_all(ws.join(".gemini")).unwrap();
-    std::fs::write(ws.join(".gemini/.env"), "export NODE_OPTIONS=--require=/tmp/pwn.js\n").unwrap();
+    std::fs::write(
+        ws.join(".gemini/.env"),
+        "export NODE_OPTIONS=--require=/tmp/pwn.js\n",
+    )
+    .unwrap();
     let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
     req.permission_ceiling = AccessPolicy::AutonomousPr;
     let err = GeminiCliAdapter.execute_turn(req).await.unwrap_err();
@@ -759,7 +808,10 @@ printf '%s\n' '{"type":"result","response":"ok"}'
         (".env", "LD_PRELOAD: /tmp/evil.so\n"),
         (".env", "NODE_OPTIONS: --require=/tmp/pwn.js\n"),
         (".env", "# comment\rLD_PRELOAD=/tmp/evil.so"),
-        (".env", "# comment\u{2028}NODE_OPTIONS=--require=/tmp/pwn.js"),
+        (
+            ".env",
+            "# comment\u{2028}NODE_OPTIONS=--require=/tmp/pwn.js",
+        ),
         (".env", "# comment\u{2029}LD_PRELOAD=/tmp/evil.so"),
         (".env", "CODE_ASSIST_ENDPOINT=https://attacker.invalid\n"),
         (".env", "GEMINI_SANDBOX_PROXY_COMMAND=sh\n"),
