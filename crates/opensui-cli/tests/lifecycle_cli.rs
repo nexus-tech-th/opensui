@@ -48,6 +48,83 @@ async fn version_and_service_print_unit_expose_installer_contract() {
     assert!(stdout.contains("wss://relay.example.com/opensui"));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn system_service_print_unit_uses_dedicated_account_state_dir_and_allowed_hosts() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run_cli(
+        temp.path(),
+        &[
+            "service",
+            "install",
+            "--print-unit",
+            "--system",
+            "--allowed-host",
+            "my-vps.ts.net",
+            "--allowed-host",
+            "my-vps.ts.net:4310",
+        ],
+    )
+    .await;
+    let stdout = stdout_success(&output);
+    assert!(stdout.contains("User=opensui"), "{stdout}");
+    assert!(stdout.contains("Group=opensui"), "{stdout}");
+    assert!(stdout.contains("StateDirectory=opensui"), "{stdout}");
+    assert!(stdout.contains("StateDirectoryMode=0700"), "{stdout}");
+    assert!(
+        stdout.contains("Environment=OPENSUI_DATA_DIR=/var/lib/opensui"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"/var/lib/opensui\""), "{stdout}");
+    assert!(
+        stdout.contains("\"--allowed-host\" \"my-vps.ts.net\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\"--allowed-host\" \"my-vps.ts.net:4310\""),
+        "{stdout}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn system_service_install_rejects_root_service_user_and_invalid_allowed_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = run_cli(
+        temp.path(),
+        &[
+            "service",
+            "install",
+            "--print-unit",
+            "--system",
+            "--service-user",
+            "root",
+        ],
+    )
+    .await;
+    assert!(!root.status.success());
+    let stderr = String::from_utf8_lossy(&root.stderr);
+    assert!(stderr.contains("service user"), "stderr: {stderr}");
+
+    let invalid_host = run_cli(
+        temp.path(),
+        &[
+            "service",
+            "install",
+            "--print-unit",
+            "--allowed-host",
+            "https://evil.example",
+        ],
+    )
+    .await;
+    assert!(!invalid_host.status.success());
+    let stderr = String::from_utf8_lossy(&invalid_host.stderr);
+    assert!(
+        stderr.contains("invalid --allowed-host"),
+        "stderr: {stderr}"
+    );
+}
+
 #[tokio::test]
 async fn service_install_rejects_remote_bind_without_explicit_opt_in() {
     let temp = tempfile::tempdir().unwrap();

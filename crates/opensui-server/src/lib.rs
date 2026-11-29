@@ -21,7 +21,6 @@ use opensui_protocol::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 pub mod embedded_ui;
@@ -191,11 +190,236 @@ impl IdempotencyStore {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AllowedHosts {
+    entries: Vec<AllowedHost>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AllowedHost {
+    host: String,
+    port: Option<u16>,
+}
+
+impl AllowedHost {
+    fn canonical(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}:{port}", self.host),
+            None => self.host.clone(),
+        }
+    }
+}
+
+impl AllowedHosts {
+    pub fn parse<I, S>(values: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut entries = Vec::new();
+        for value in values {
+            let entry = parse_allowed_host_entry(value.as_ref())?;
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("OPENSUI_ALLOWED_HOSTS") {
+            Ok(value) if value.trim().is_empty() => Ok(Self::default()),
+            Ok(value) => Self::parse(value.split(',')),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err("OPENSUI_ALLOWED_HOSTS must be valid UTF-8".to_string())
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn canonical_entries(&self) -> Vec<String> {
+        self.entries.iter().map(AllowedHost::canonical).collect()
+    }
+
+    fn allows_host_header(&self, value: &str) -> bool {
+        let Some((host, port)) = split_host_port(value) else {
+            return false;
+        };
+        self.allows_exact(&host, port)
+    }
+
+    fn allows_https_origin(&self, hostport: &str) -> bool {
+        let Some((host, port)) = split_host_port(hostport) else {
+            return false;
+        };
+        self.allows_exact(&host, port)
+    }
+
+    fn allows_http_origin(&self, hostport: &str) -> bool {
+        let Some((host, port)) = split_host_port(hostport) else {
+            return false;
+        };
+        port.is_some() && self.allows_exact(&host, port)
+    }
+
+    fn allows_exact(&self, host: &str, port: Option<u16>) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.host == host && entry.port == port)
+    }
+}
+
+pub fn validate_allowed_host(value: &str) -> Result<String, String> {
+    parse_allowed_host_entry(value).map(|entry| entry.canonical())
+}
+
+pub fn validate_allowed_hosts<I, S>(values: I) -> Result<Vec<String>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    values
+        .into_iter()
+        .map(|v| validate_allowed_host(v.as_ref()))
+        .collect()
+}
+
+fn parse_allowed_host_entry(value: &str) -> Result<AllowedHost, String> {
+    if value.is_empty() || value.trim() != value {
+        return Err("allowed host must not be empty or padded with whitespace".to_string());
+    }
+    if value.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '/' | '\\' | '?' | '#' | '@' | '%' | '*')
+    }) {
+        return Err(
+            "allowed host must be a hostname or host:port without scheme, path, wildcards, or control characters"
+                .to_string(),
+        );
+    }
+
+    if let Some(rest) = value.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err("allowed IPv6 host must use bracketed host or host:port form".to_string());
+        };
+        let ip = rest[..end]
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "allowed IPv6 host is invalid".to_string())?;
+        let tail = &rest[end + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port) = tail.strip_prefix(':') {
+            Some(parse_allowed_port(port)?)
+        } else {
+            return Err(
+                "allowed IPv6 host has invalid characters after the closing bracket".to_string(),
+            );
+        };
+        return Ok(AllowedHost {
+            host: format!("[{ip}]"),
+            port,
+        });
+    }
+
+    if value.matches(':').count() > 1 {
+        return Err("allowed IPv6 hosts must use bracketed host or host:port form".to_string());
+    }
+    let (host, port) = match value.split_once(':') {
+        Some((host, port)) => (host, Some(parse_allowed_port(port)?)),
+        None => (value, None),
+    };
+    if !valid_allowed_hostname(host) {
+        return Err("allowed host must be a strict RFC-compliant hostname".to_string());
+    }
+    Ok(AllowedHost {
+        host: host.to_ascii_lowercase(),
+        port,
+    })
+}
+
+fn parse_allowed_port(value: &str) -> Result<u16, String> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("allowed host port must contain only digits".to_string());
+    }
+    let port = value
+        .parse::<u16>()
+        .map_err(|_| "allowed host port must be between 1 and 65535".to_string())?;
+    if port == 0 {
+        return Err("allowed host port must be between 1 and 65535".to_string());
+    }
+    Ok(port)
+}
+
+fn valid_allowed_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+fn split_host_port(value: &str) -> Option<(String, Option<u16>)> {
+    if value.is_empty() || value.trim() != value || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let ip = rest[..end].parse::<std::net::Ipv6Addr>().ok()?;
+        let tail = &rest[end + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let port = port.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            Some(port)
+        };
+        return Some((format!("[{ip}]"), port));
+    }
+    if value.matches(':').count() > 1 {
+        return None;
+    }
+    let (host, port) = match value.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let port = port.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (host, Some(port))
+        }
+        None => (value, None),
+    };
+    if host.is_empty() || host.chars().any(char::is_control) {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<OrchestratorEngine>,
     pub mcp: McpServer,
     idempotency: IdempotencyStore,
+    allowed_hosts: AllowedHosts,
 }
 
 pub async fn serve(
@@ -210,7 +434,22 @@ pub async fn serve_with_web_dist(
     engine: Arc<OrchestratorEngine>,
     web_dist: Option<PathBuf>,
 ) -> Result<(), std::io::Error> {
-    let router = build_router_with_web_dist(engine, web_dist);
+    serve_with_web_dist_and_allowed_hosts(
+        bind,
+        engine,
+        web_dist,
+        AllowedHosts::from_env().unwrap_or_default(),
+    )
+    .await
+}
+
+pub async fn serve_with_web_dist_and_allowed_hosts(
+    bind: std::net::SocketAddr,
+    engine: Arc<OrchestratorEngine>,
+    web_dist: Option<PathBuf>,
+    allowed_hosts: AllowedHosts,
+) -> Result<(), std::io::Error> {
+    let router = build_router_with_web_dist_and_allowed_hosts(engine, web_dist, allowed_hosts);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("OpenSUI (水) daemon listening on http://{bind}");
     axum::serve(listener, router).await
@@ -224,6 +463,18 @@ pub fn build_router_with_web_dist(
     engine: Arc<OrchestratorEngine>,
     web_dist: Option<PathBuf>,
 ) -> Router {
+    build_router_with_web_dist_and_allowed_hosts(
+        engine,
+        web_dist,
+        AllowedHosts::from_env().unwrap_or_default(),
+    )
+}
+
+pub fn build_router_with_web_dist_and_allowed_hosts(
+    engine: Arc<OrchestratorEngine>,
+    web_dist: Option<PathBuf>,
+    allowed_hosts: AllowedHosts,
+) -> Router {
     let mcp = McpServer::new(
         engine.mcp_sessions().clone(),
         Arc::new(EngineMcpBackend(Arc::clone(&engine))),
@@ -232,6 +483,7 @@ pub fn build_router_with_web_dist(
         engine,
         mcp,
         idempotency: IdempotencyStore::default(),
+        allowed_hosts,
     };
 
     let mut router = Router::new()
@@ -450,9 +702,11 @@ pub fn build_router_with_web_dist(
         .route("/ws", get(ws_upgrade));
 
     if let Some(dist) = web_dist {
-        router = router.fallback_service(
-            ServeDir::new(&dist).fallback(ServeFile::new(dist.join("index.html"))),
-        );
+        let dist = Arc::new(dist);
+        router = router.fallback(move |req: Request<axum::body::Body>| {
+            let dist = Arc::clone(&dist);
+            async move { embedded_ui::disk_web_ui_fallback(req, dist).await }
+        });
     } else if embedded_ui::embedded_web_ui_available() {
         router = router.fallback(embedded_ui::embedded_web_ui_fallback);
     }
@@ -495,8 +749,10 @@ async fn loopback_security_middleware(
     let signed_line_webhook = method == Method::POST
         && path.starts_with("/webhooks/line/")
         && headers.contains_key("x-line-signature");
-    if !valid_loopback_host(headers.get(header::HOST).and_then(|v| v.to_str().ok()))
-        && !signed_line_webhook
+    if !valid_host_header(
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        &state.allowed_hosts,
+    ) && !signed_line_webhook
     {
         // The public LINE webhook ingress is the sole reverse-proxy exception. Even an unsigned
         // request to that exact ingress fails as a webhook authentication failure (never as an
@@ -520,7 +776,7 @@ async fn loopback_security_middleware(
         || path == "/health";
     if origin_sensitive {
         if let Some(orig) = origin.as_deref() {
-            if !valid_loopback_origin(orig) {
+            if !valid_origin(orig, &state.allowed_hosts) {
                 return json_error(StatusCode::FORBIDDEN, "forbidden_origin");
             }
         }
@@ -558,7 +814,7 @@ async fn loopback_security_middleware(
                 // would let an untrusted local server on another port hijack `/ws`.
                 if path == "/ws" {
                     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-                    if !valid_ws_cookie_origin(origin.as_deref(), host) {
+                    if !valid_ws_cookie_origin(origin.as_deref(), host, &state.allowed_hosts) {
                         return json_error(StatusCode::FORBIDDEN, "forbidden_origin");
                     }
                 }
@@ -836,20 +1092,15 @@ fn json_error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({ "error": code }))).into_response()
 }
 
+fn valid_host_header(host: Option<&str>, allowed_hosts: &AllowedHosts) -> bool {
+    valid_loopback_host(host) || host.is_some_and(|value| allowed_hosts.allows_host_header(value))
+}
+
 fn valid_loopback_host(host: Option<&str>) -> bool {
-    let Some(host) = host else { return false };
-    let host = host.trim();
-    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" {
-        return true;
-    }
-    if let Some((name, port)) = host.rsplit_once(':') {
-        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-            return name.eq_ignore_ascii_case("localhost")
-                || name == "127.0.0.1"
-                || name == "[::1]";
-        }
-    }
-    false
+    let Some((host, _port)) = host.and_then(split_host_port) else {
+        return false;
+    };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 fn is_tauri_origin(origin: &str) -> bool {
@@ -888,25 +1139,49 @@ fn tauri_preflight_response(origin: &str) -> Response {
     resp
 }
 
-fn valid_loopback_origin(origin: &str) -> bool {
+fn split_origin(origin: &str) -> Option<(&'static str, &str)> {
+    let (scheme, rest) = if let Some(rest) = origin.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        let rest = origin.strip_prefix("https://")?;
+        ("https", rest)
+    };
+    if rest.is_empty()
+        || rest
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    Some((scheme, rest))
+}
+
+fn valid_origin(origin: &str, allowed_hosts: &AllowedHosts) -> bool {
     if is_tauri_origin(origin) {
         return true;
     }
-    let Some(rest) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
+    let Some((scheme, hostport)) = split_origin(origin) else {
         return false;
     };
-    let hostport = rest.split('/').next().unwrap_or("");
-    valid_loopback_host(Some(hostport))
+    if valid_loopback_host(Some(hostport)) {
+        return true;
+    }
+    match scheme {
+        "https" => allowed_hosts.allows_https_origin(hostport),
+        "http" => allowed_hosts.allows_http_origin(hostport),
+        _ => false,
+    }
 }
 
 /// Strict same-origin check for cookie-authenticated `/ws` upgrades.
 /// Browser cookies ignore ports on localhost, so `Origin` must be present and match the
 /// exact `Host` header (scheme + host + port), a Tauri app origin, or an explicit origin
 /// listed in `OPENSUI_ALLOWED_WS_ORIGINS`.
-fn valid_ws_cookie_origin(origin: Option<&str>, host: Option<&str>) -> bool {
+fn valid_ws_cookie_origin(
+    origin: Option<&str>,
+    host: Option<&str>,
+    allowed_hosts: &AllowedHosts,
+) -> bool {
     let Some(origin) = origin.map(str::trim).filter(|o| !o.is_empty()) else {
         return false;
     };
@@ -926,16 +1201,11 @@ fn valid_ws_cookie_origin(origin: Option<&str>, host: Option<&str>) -> bool {
     let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
         return false;
     };
-    let Some(origin_hostport) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
+    let Some((_scheme, origin_hostport)) = split_origin(origin) else {
         return false;
     };
-    if origin_hostport.contains('/') {
-        return false;
-    }
-    valid_loopback_host(Some(origin_hostport)) && origin_hostport.eq_ignore_ascii_case(host)
+    let trusted_host = valid_loopback_host(Some(host)) || allowed_hosts.allows_host_header(host);
+    trusted_host && origin_hostport.eq_ignore_ascii_case(host)
 }
 
 /// Constant-time token comparison without any length-dependent early return: both inputs
@@ -3277,6 +3547,7 @@ mod idempotency_tests {
             engine,
             mcp,
             idempotency: IdempotencyStore::default(),
+            allowed_hosts: AllowedHosts::default(),
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_handler = Arc::clone(&calls);

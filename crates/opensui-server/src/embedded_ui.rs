@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Method, Request, StatusCode};
@@ -18,6 +19,10 @@ pub fn resolve_web_dist_dir(data_dir: Option<&Path>) -> Option<PathBuf> {
         .filter(|path| path.join("index.html").is_file())
     {
         return Some(candidate);
+    }
+
+    if embedded_web_ui_available() {
+        return None;
     }
 
     let repository_dist = PathBuf::from("./apps/web-ui/dist");
@@ -73,6 +78,125 @@ pub(crate) async fn embedded_web_ui_fallback(req: Request<Body>) -> Response {
         return empty_response(StatusCode::NOT_FOUND);
     };
     embedded_asset_response(&key, bytes, req.method() == Method::HEAD, spa_fallback)
+}
+
+enum DiskAssetResolution {
+    File(PathBuf),
+    Missing,
+    Rejected,
+}
+
+pub(crate) async fn disk_web_ui_fallback(req: Request<Body>, dist_root: Arc<PathBuf>) -> Response {
+    if !matches!(req.method(), &Method::GET | &Method::HEAD) {
+        return empty_response(StatusCode::NOT_FOUND);
+    }
+    let raw_path = req.uri().path().to_string();
+    if is_reserved_control_plane_path(&raw_path) {
+        return empty_response(StatusCode::NOT_FOUND);
+    }
+    let Some(normalized) = normalize_embedded_path(&raw_path) else {
+        return empty_response(StatusCode::NOT_FOUND);
+    };
+    let Ok(dist_root) = tokio::fs::canonicalize(dist_root.as_ref()).await else {
+        return empty_response(StatusCode::NOT_FOUND);
+    };
+    let root_is_dir = tokio::fs::metadata(&dist_root)
+        .await
+        .map(|metadata| metadata.is_dir())
+        .unwrap_or(false);
+    if !root_is_dir {
+        return empty_response(StatusCode::NOT_FOUND);
+    }
+
+    let mut key = normalized.clone();
+    let mut spa_fallback = false;
+    let file = match resolve_disk_asset(&dist_root, &key).await {
+        DiskAssetResolution::File(path) => Some(path),
+        DiskAssetResolution::Rejected => return empty_response(StatusCode::NOT_FOUND),
+        DiskAssetResolution::Missing => {
+            if !should_use_spa_fallback(&req, &normalized) {
+                return empty_response(StatusCode::NOT_FOUND);
+            }
+            key = "index.html".to_string();
+            spa_fallback = true;
+            match resolve_disk_asset(&dist_root, &key).await {
+                DiskAssetResolution::File(path) => Some(path),
+                DiskAssetResolution::Missing | DiskAssetResolution::Rejected => None,
+            }
+        }
+    };
+    let Some(file) = file else {
+        return empty_response(StatusCode::NOT_FOUND);
+    };
+    disk_asset_response(&key, &file, req.method() == Method::HEAD, spa_fallback).await
+}
+
+async fn resolve_disk_asset(dist_root: &Path, normalized: &str) -> DiskAssetResolution {
+    let candidate = dist_root.join(normalized);
+    let metadata = match tokio::fs::symlink_metadata(&candidate).await {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return DiskAssetResolution::Missing
+        }
+        Err(_) => return DiskAssetResolution::Rejected,
+    };
+    if metadata.file_type().is_dir() {
+        return DiskAssetResolution::Missing;
+    }
+    let canonical = match tokio::fs::canonicalize(&candidate).await {
+        Ok(path) => path,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound && metadata.file_type().is_symlink() =>
+        {
+            return DiskAssetResolution::Rejected
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return DiskAssetResolution::Missing
+        }
+        Err(_) => return DiskAssetResolution::Rejected,
+    };
+    if !canonical.starts_with(dist_root) {
+        return DiskAssetResolution::Rejected;
+    }
+    match tokio::fs::metadata(&canonical).await {
+        Ok(metadata) if metadata.is_file() => DiskAssetResolution::File(canonical),
+        Ok(_) => DiskAssetResolution::Missing,
+        Err(_) => DiskAssetResolution::Rejected,
+    }
+}
+
+async fn disk_asset_response(key: &str, path: &Path, head: bool, spa_fallback: bool) -> Response {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(_) => return empty_response(StatusCode::NOT_FOUND),
+    };
+    let body = if head {
+        Body::empty()
+    } else {
+        Body::from(bytes.clone())
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(content_type_for_path(key)) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&bytes.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, value);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    let cache = if key == "index.html" || key == "sw.js" || spa_fallback {
+        "no-cache"
+    } else if key.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    response
 }
 
 fn embedded_asset(key: &str) -> Option<&'static [u8]> {

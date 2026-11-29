@@ -8,7 +8,10 @@ use opensui_engine::OrchestratorEngine;
 use opensui_protocol::{
     AccessPolicy, AttentionKind, BusyMessageMode, CreateAgentRequest, ExecutionRole,
 };
-use opensui_server::{build_router, build_router_with_web_dist};
+use opensui_server::{
+    build_router, build_router_with_web_dist, build_router_with_web_dist_and_allowed_hosts,
+    AllowedHosts,
+};
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -124,6 +127,107 @@ async fn daemon_host_origin_and_bearer_boundary_is_enforced() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("auth_required"));
+}
+
+#[tokio::test]
+async fn explicit_allowed_hosts_enable_remote_access_without_weakening_dns_rebinding_boundary() {
+    std::env::set_var("OPENSUI_DAEMON_TOKEN", TOKEN);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let bearer = format!("Bearer {TOKEN}");
+
+    let default_router = build_router_with_web_dist_and_allowed_hosts(
+        Arc::clone(&engine),
+        None,
+        AllowedHosts::default(),
+    );
+    let (status, body) = request(
+        &default_router,
+        Method::GET,
+        "/api/agents",
+        &[("host", "my-vps.ts.net"), ("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("forbidden_host"));
+
+    let allowed_hosts = AllowedHosts::parse(["my-vps.ts.net"]).unwrap();
+    let router =
+        build_router_with_web_dist_and_allowed_hosts(Arc::clone(&engine), None, allowed_hosts);
+    let (status, body) = request(
+        &router,
+        Method::GET,
+        "/api/agents",
+        &[
+            ("host", "my-vps.ts.net"),
+            ("origin", "https://my-vps.ts.net"),
+            ("authorization", &bearer),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "allowed remote host failed: {body}");
+
+    let (status, body) = request(
+        &router,
+        Method::GET,
+        "/api/agents",
+        &[("host", "evil.example"), ("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("forbidden_host"));
+
+    let (status, body) = request(
+        &router,
+        Method::GET,
+        "/api/agents",
+        &[
+            ("host", "my-vps.ts.net"),
+            ("origin", "https://evil.example"),
+            ("authorization", &bearer),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("forbidden_origin"));
+
+    let (status, body) = request(
+        &router,
+        Method::GET,
+        "/api/agents",
+        &[("host", "my-vps.ts.net:4310"), ("authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("forbidden_host"));
+
+    let direct_hosts = AllowedHosts::parse(["my-vps.ts.net:4310"]).unwrap();
+    let direct_router = build_router_with_web_dist_and_allowed_hosts(engine, None, direct_hosts);
+    let (status, body) = request(
+        &direct_router,
+        Method::GET,
+        "/api/agents",
+        &[
+            ("host", "my-vps.ts.net:4310"),
+            ("origin", "http://my-vps.ts.net:4310"),
+            ("authorization", &bearer),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "exact host:port failed: {body}");
 }
 
 #[tokio::test]
@@ -392,7 +496,11 @@ async fn wave6d_secret_entropy_and_upfront_playbook_thread_validation() {
         .await
         .unwrap();
     let thread = engine
-        .create_root_thread(&agent.id, "sec-thread", Some(&repo.path().to_string_lossy()))
+        .create_root_thread(
+            &agent.id,
+            "sec-thread",
+            Some(&repo.path().to_string_lossy()),
+        )
         .await
         .unwrap();
     let secret_req = engine
@@ -423,7 +531,11 @@ async fn wave6d_secret_entropy_and_upfront_playbook_thread_validation() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create playbook failed: {pb_text}"
+    );
     let pb: Value = serde_json::from_str(&pb_text).unwrap();
     let pb_id = pb["id"].as_str().unwrap();
     let gate_only_ir = json!({
@@ -454,7 +566,12 @@ async fn wave6d_secret_entropy_and_upfront_playbook_thread_validation() {
         .await
         .unwrap();
 
-    for bad_tid in [json!("nonexistent-thread-id"), json!("system"), json!("   "), json!(123)] {
+    for bad_tid in [
+        json!("nonexistent-thread-id"),
+        json!("system"),
+        json!("   "),
+        json!(123),
+    ] {
         let (status, body) = request(
             &router,
             Method::POST,

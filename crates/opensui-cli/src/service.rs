@@ -4,6 +4,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use opensui_server::validate_allowed_host;
 
 use crate::bootstrap::binary_available;
 use crate::env_detect::detect_environment;
@@ -21,6 +22,18 @@ pub struct ServiceInstallConfig {
     pub allow_remote: bool,
     pub relay_url: Option<String>,
     pub system: bool,
+    pub allowed_hosts: Vec<String>,
+    pub service_user: Option<String>,
+    pub service_group: Option<String>,
+    pub system_data_dir_default: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceInstallExtraOptions {
+    pub allowed_hosts: Vec<String>,
+    pub service_user: Option<String>,
+    pub service_group: Option<String>,
+    pub use_system_data_dir_default: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,14 +60,50 @@ pub fn install_config_from_host(
     relay_url: Option<String>,
     system: bool,
 ) -> Result<ServiceInstallConfig> {
-    let executable_path = std::env::current_exe().context("locate current opensui executable")?;
-    let config = ServiceInstallConfig {
-        executable_path,
-        data_dir: absolutize_path(data_dir),
+    install_config_from_host_with_options(
+        data_dir,
         bind,
         allow_remote,
         relay_url,
         system,
+        ServiceInstallExtraOptions::default(),
+    )
+}
+
+pub fn install_config_from_host_with_options(
+    data_dir: &Path,
+    bind: SocketAddr,
+    allow_remote: bool,
+    relay_url: Option<String>,
+    system: bool,
+    options: ServiceInstallExtraOptions,
+) -> Result<ServiceInstallConfig> {
+    let executable_path = std::env::current_exe().context("locate current opensui executable")?;
+    let mut allowed_hosts = Vec::new();
+    for host in options.allowed_hosts {
+        let canonical = validate_allowed_host(&host)
+            .map_err(|err| anyhow!("invalid --allowed-host '{host}': {err}"))?;
+        if !allowed_hosts.contains(&canonical) {
+            allowed_hosts.push(canonical);
+        }
+    }
+    let system_data_dir_default = system && options.use_system_data_dir_default;
+    let data_dir = if system_data_dir_default {
+        PathBuf::from("/var/lib/opensui")
+    } else {
+        absolutize_path(data_dir)
+    };
+    let config = ServiceInstallConfig {
+        executable_path,
+        data_dir,
+        bind,
+        allow_remote,
+        relay_url,
+        system,
+        allowed_hosts,
+        service_user: options.service_user,
+        service_group: options.service_group,
+        system_data_dir_default,
     };
     validate_service_install_config(&config)?;
     Ok(config)
@@ -71,6 +120,41 @@ pub fn validate_service_install_config(config: &ServiceInstallConfig) -> Result<
     validate_service_path(&config.data_dir, "data directory")?;
     if let Some(relay_url) = &config.relay_url {
         validate_relay_url(relay_url)?;
+    }
+    for host in &config.allowed_hosts {
+        validate_allowed_host(host)
+            .map_err(|err| anyhow!("invalid --allowed-host '{host}': {err}"))?;
+    }
+    if config.system {
+        effective_system_service_account(config)?;
+    } else if config.service_user.is_some() || config.service_group.is_some() {
+        bail!("--service-user and --service-group require --system");
+    }
+    Ok(())
+}
+
+fn effective_system_service_account(config: &ServiceInstallConfig) -> Result<(&str, &str)> {
+    let user = config.service_user.as_deref().unwrap_or("opensui");
+    let group = config.service_group.as_deref().unwrap_or(user);
+    validate_unix_service_account(user, "service user")?;
+    validate_unix_service_account(group, "service group")?;
+    Ok((user, group))
+}
+
+fn validate_unix_service_account(value: &str, field: &str) -> Result<()> {
+    let valid = !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        && value.bytes().skip(1).all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        });
+    if !valid || value == "root" || value == "0" {
+        bail!(
+            "{field} must be an unprivileged Unix account matching ^[a-z_][a-z0-9_-]{{0,31}}$ and must not be root"
+        );
     }
     Ok(())
 }
@@ -121,8 +205,18 @@ pub fn render_systemd_unit(config: &ServiceInstallConfig) -> Result<String> {
     } else {
         "default.target"
     };
+    let mut service_directives = String::new();
+    if config.system {
+        let (service_user, service_group) = effective_system_service_account(config)?;
+        service_directives.push_str(&format!(
+            "User={service_user}\nGroup={service_group}\nStateDirectory=opensui\nStateDirectoryMode=0700\n"
+        ));
+        if config.system_data_dir_default {
+            service_directives.push_str("Environment=OPENSUI_DATA_DIR=/var/lib/opensui\n");
+        }
+    }
     Ok(format!(
-        "[Unit]\nDescription=OpenSUI (水) daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\nPrivateTmp=yes\nUMask=0077\n\n[Install]\nWantedBy={wanted_by}\n"
+        "[Unit]\nDescription=OpenSUI (水) daemon\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n{service_directives}ExecStart={exec_start}\nRestart=on-failure\nRestartSec=3\nNoNewPrivileges=yes\nPrivateTmp=yes\nUMask=0077\n\n[Install]\nWantedBy={wanted_by}\n"
     ))
 }
 
@@ -177,6 +271,10 @@ fn service_command_args(config: &ServiceInstallConfig) -> Result<Vec<String>> {
     if let Some(relay_url) = &config.relay_url {
         args.push("--relay-url".to_string());
         args.push(relay_url.clone());
+    }
+    for allowed_host in &config.allowed_hosts {
+        args.push("--allowed-host".to_string());
+        args.push(allowed_host.clone());
     }
     Ok(args)
 }
@@ -677,6 +775,10 @@ mod tests {
             allow_remote: false,
             relay_url: Some("wss://relay.example.com/opensui".to_string()),
             system: false,
+            allowed_hosts: vec![],
+            service_user: None,
+            service_group: None,
+            system_data_dir_default: false,
         }
     }
 
@@ -740,5 +842,66 @@ mod tests {
         assert!(err.contains("--allow-remote"));
         cfg.allow_remote = true;
         assert!(render_systemd_unit(&cfg).is_ok());
+    }
+
+    #[test]
+    fn system_unit_uses_unprivileged_account_state_directory_and_allowed_hosts() {
+        let mut cfg = config();
+        cfg.system = true;
+        cfg.system_data_dir_default = true;
+        cfg.data_dir = PathBuf::from("/var/lib/opensui");
+        cfg.allowed_hosts = vec![
+            "my-vps.ts.net".to_string(),
+            "my-vps.ts.net:4310".to_string(),
+        ];
+        let unit = render_systemd_unit(&cfg).unwrap();
+        assert!(unit.contains("User=opensui"));
+        assert!(unit.contains("Group=opensui"));
+        assert!(unit.contains("StateDirectory=opensui"));
+        assert!(unit.contains("StateDirectoryMode=0700"));
+        assert!(unit.contains("Environment=OPENSUI_DATA_DIR=/var/lib/opensui"));
+        assert!(unit.contains("\"/var/lib/opensui\""));
+        assert!(unit.contains("\"--allowed-host\" \"my-vps.ts.net\""));
+        assert!(unit.contains("\"--allowed-host\" \"my-vps.ts.net:4310\""));
+        assert!(unit.contains("WantedBy=multi-user.target"));
+    }
+
+    #[test]
+    fn system_unit_rejects_root_and_invalid_service_accounts() {
+        for account in ["root", "0", "", "Root", "opensui user", "-opensui"] {
+            let mut cfg = config();
+            cfg.system = true;
+            cfg.service_user = Some(account.to_string());
+            assert!(
+                render_systemd_unit(&cfg).is_err(),
+                "system service accepted invalid account {account:?}"
+            );
+        }
+
+        let mut cfg = config();
+        cfg.system = true;
+        cfg.service_user = Some("opensui-ops".to_string());
+        let unit = render_systemd_unit(&cfg).unwrap();
+        assert!(unit.contains("User=opensui-ops"));
+        assert!(unit.contains("Group=opensui-ops"));
+
+        let mut cfg = config();
+        cfg.service_user = Some("opensui".to_string());
+        let err = render_systemd_unit(&cfg).unwrap_err().to_string();
+        assert!(err.contains("require --system"));
+    }
+
+    #[test]
+    fn invalid_allowed_hosts_fail_closed_and_valid_hosts_are_xml_arguments() {
+        let mut cfg = config();
+        cfg.allowed_hosts = vec!["https://evil.example".to_string()];
+        assert!(render_systemd_unit(&cfg).is_err());
+
+        let mut cfg = config();
+        cfg.allowed_hosts = vec!["my-vps.ts.net".to_string()];
+        let plist =
+            render_launchd_plist(&cfg, Path::new("/Users/alice/Library/Logs/opensui")).unwrap();
+        assert!(plist.contains("<string>--allowed-host</string>"));
+        assert!(plist.contains("<string>my-vps.ts.net</string>"));
     }
 }

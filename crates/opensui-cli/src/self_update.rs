@@ -79,6 +79,11 @@ pub async fn check_for_update(options: &SelfUpdateOptions) -> Result<UpdateCheck
 
 pub async fn perform_self_update(options: &SelfUpdateOptions) -> Result<UpdateOutcome> {
     validate_update_options(options)?;
+    if !options.check_only {
+        if let Some(notice) = package_manager_install_notice(&options.target_executable) {
+            bail!(notice);
+        }
+    }
     let client = release_client()?;
     let check = check_for_update_with_client(&client, options).await?;
     if options.check_only {
@@ -149,18 +154,31 @@ async fn check_for_update_with_client(
     let archive_url = release_file_url(&base, &target_version, &archive_name)?;
     let checksum_url = release_file_url(&base, &target_version, "SHA256SUMS.txt")?;
     let ordering = compare_versions(
-        target_version.trim_start_matches('v'),
-        options.current_version.trim_start_matches('v'),
+        semver_without_build_metadata(&target_version),
+        semver_without_build_metadata(&options.current_version),
     );
+    let update_available = if options.target_version.is_some() {
+        ordering != Ordering::Equal
+    } else {
+        ordering == Ordering::Greater
+    };
     Ok(UpdateCheck {
         current_version: options.current_version.clone(),
         target_version,
-        update_available: ordering != Ordering::Equal,
+        update_available,
         target_triple: target_triple.to_string(),
         archive_name,
         archive_url,
         checksum_url,
     })
+}
+
+fn semver_without_build_metadata(version: &str) -> &str {
+    version
+        .trim_start_matches('v')
+        .split_once('+')
+        .map(|(version, _)| version)
+        .unwrap_or_else(|| version.trim_start_matches('v'))
 }
 
 fn validate_update_options(options: &SelfUpdateOptions) -> Result<()> {
@@ -257,7 +275,12 @@ pub fn expected_binary_name(kind: ArchiveKind) -> &'static str {
 fn release_download_base(repository: &str, override_base: Option<&str>) -> Result<String> {
     validate_repository(repository)?;
     if let Some(base) = override_base {
-        validate_release_base_url(base)
+        let base = validate_release_base_url(base)?;
+        if base.ends_with("/releases") {
+            Ok(format!("{base}/download"))
+        } else {
+            Ok(base)
+        }
     } else {
         Ok(format!("https://github.com/{repository}/releases/download"))
     }
@@ -607,6 +630,38 @@ fn safe_archive_path(raw: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+pub fn package_manager_install_notice(path: &Path) -> Option<String> {
+    let components = path
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if components.iter().any(|component| component == "cellar")
+        || components.iter().any(|component| component == "homebrew")
+        || normalized.contains("/cellar/")
+        || normalized.contains("/homebrew/")
+    {
+        return Some(format!(
+            "this OpenSUI binary appears to be managed by Homebrew ({}); use `brew upgrade opensui` instead of `opensui update`",
+            path.display()
+        ));
+    }
+    if components
+        .windows(2)
+        .any(|pair| pair == ["node_modules", "@opensui"])
+        || normalized.contains("/node_modules/@opensui/")
+    {
+        return Some(format!(
+            "this OpenSUI binary appears to be managed by npm ({}); use `npm i -g @opensui/cli@latest` instead of `opensui update`",
+            path.display()
+        ));
+    }
+    None
+}
+
 pub fn install_binary_atomically(target: &Path, bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() {
         bail!("refusing to install an empty opensui binary");
@@ -627,6 +682,8 @@ pub fn install_binary_atomically(target: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("target executable filename is invalid"))?;
+    #[cfg(windows)]
+    cleanup_rename_aside_backup(target);
     let random: u64 = rand::thread_rng().gen();
     let temp = parent.join(format!(
         ".{file_name}.opensui-update-{}-{random:016x}.tmp",
@@ -650,12 +707,7 @@ pub fn install_binary_atomically(target: &Path, bytes: &[u8]) -> Result<()> {
             std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))
                 .with_context(|| format!("mark {} executable", temp.display()))?;
         }
-        std::fs::rename(&temp, target).with_context(|| {
-            format!(
-                "atomically replace {} with the verified update",
-                target.display()
-            )
-        })?;
+        replace_staged_binary(&temp, target)?;
         #[cfg(unix)]
         if let Ok(dir) = std::fs::File::open(parent) {
             let _ = dir.sync_all();
@@ -666,6 +718,73 @@ pub fn install_binary_atomically(target: &Path, bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&temp);
     }
     write_result
+}
+
+#[cfg(not(windows))]
+fn replace_staged_binary(staged: &Path, target: &Path) -> Result<()> {
+    std::fs::rename(staged, target).with_context(|| {
+        format!(
+            "atomically replace {} with the verified update",
+            target.display()
+        )
+    })
+}
+
+#[cfg(windows)]
+fn replace_staged_binary(staged: &Path, target: &Path) -> Result<()> {
+    replace_binary_with_rename_aside(staged, target)
+}
+
+#[cfg(any(windows, test))]
+fn rename_aside_backup_path(target: &Path) -> Result<PathBuf> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("target executable path has no parent directory"))?;
+    let mut backup_name = target
+        .file_name()
+        .ok_or_else(|| anyhow!("target executable filename is invalid"))?
+        .to_os_string();
+    backup_name.push(".old");
+    Ok(parent.join(backup_name))
+}
+
+#[cfg(any(windows, test))]
+fn cleanup_rename_aside_backup(target: &Path) {
+    if let Ok(backup) = rename_aside_backup_path(target) {
+        let _ = std::fs::remove_file(backup);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn replace_binary_with_rename_aside(staged: &Path, target: &Path) -> Result<()> {
+    let backup = rename_aside_backup_path(target)?;
+    if backup.exists() {
+        let _ = std::fs::remove_file(&backup);
+    }
+    let had_target = target.exists();
+    if had_target {
+        std::fs::rename(target, &backup).with_context(|| {
+            format!(
+                "rename existing executable {} aside to {}",
+                target.display(),
+                backup.display()
+            )
+        })?;
+    }
+    if let Err(move_err) = std::fs::rename(staged, target) {
+        if had_target {
+            if let Err(rollback_err) = std::fs::rename(&backup, target) {
+                bail!(
+                    "move verified update into {} failed ({move_err}); rollback from {} also failed ({rollback_err})",
+                    target.display(),
+                    backup.display()
+                );
+            }
+        }
+        return Err(move_err)
+            .with_context(|| format!("move verified update into {}", target.display()));
+    }
+    Ok(())
 }
 
 pub fn binary_inside_cargo_target(path: &Path) -> bool {
@@ -692,16 +811,95 @@ pub fn remove_installed_binary(target: &Path, force: bool) -> Result<bool> {
             parent.display()
         );
     }
-    match std::fs::remove_file(target) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "remove current opensui binary {}; the running OS may prevent deleting a live executable",
-                target.display()
-            )
-        }),
+    #[cfg(windows)]
+    {
+        remove_binary_with_windows_delete_helper(target)
     }
+    #[cfg(not(windows))]
+    {
+        match std::fs::remove_file(target) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| {
+                format!(
+                    "remove current opensui binary {}; the running OS may prevent deleting a live executable",
+                    target.display()
+                )
+            }),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_delete_temp_path(target: &Path) -> Result<PathBuf> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("binary path has no parent directory"))?;
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("binary filename is invalid UTF-8"))?;
+    let random: u64 = rand::thread_rng().gen();
+    let candidate = parent.join(format!(
+        ".{file_name}.opensui-delete-{}-{random:016x}.old",
+        std::process::id()
+    ));
+    validate_windows_delete_helper_path(&candidate)?;
+    Ok(candidate)
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_delete_helper_path(path: &Path) -> Result<()> {
+    let value = path
+        .to_str()
+        .ok_or_else(|| anyhow!("Windows delete-helper path must be valid UTF-8"))?;
+    if value.is_empty()
+        || value.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '"' | '&' | '<' | '>' | '|' | '%' | '!' | '^')
+        })
+    {
+        bail!("Windows delete-helper path must not contain quotes or cmd.exe metacharacters");
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn windows_delete_helper_command(renamed: &Path) -> Result<String> {
+    validate_windows_delete_helper_path(renamed)?;
+    let path = renamed
+        .to_str()
+        .ok_or_else(|| anyhow!("Windows delete-helper path must be valid UTF-8"))?;
+    Ok(format!("ping 127.0.0.1 -n 2 >NUL & del /F /Q \"{path}\""))
+}
+
+#[cfg(windows)]
+fn remove_binary_with_windows_delete_helper(target: &Path) -> Result<bool> {
+    let renamed = windows_delete_temp_path(target)?;
+    let helper_command = windows_delete_helper_command(&renamed)?;
+    std::fs::rename(target, &renamed).with_context(|| {
+        format!(
+            "rename running Windows executable {} aside to {}",
+            target.display(),
+            renamed.display()
+        )
+    })?;
+    let spawn_result = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd.exe")
+            .arg("/C")
+            .arg(&helper_command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x00000008 | 0x08000000)
+            .spawn()
+    };
+    if let Err(err) = spawn_result {
+        let _ = std::fs::rename(&renamed, target);
+        return Err(err)
+            .with_context(|| format!("spawn delayed delete helper for {}", renamed.display()));
+    }
+    Ok(true)
 }
 
 fn parent_writable(parent: &Path) -> Result<bool> {
@@ -767,6 +965,21 @@ pub fn purge_data_dir(data_dir: &Path) -> Result<bool> {
             }
         }
     }
+    let ownership_markers = [
+        "state.sqlite",
+        "daemon.token",
+        "vault.key",
+        "connect-identity.json",
+    ];
+    if !ownership_markers
+        .iter()
+        .any(|marker| canonical.join(marker).is_file())
+    {
+        bail!(
+            "refusing to purge {} because it does not contain an OpenSUI ownership marker",
+            canonical.display()
+        );
+    }
     std::fs::remove_dir_all(&canonical)
         .with_context(|| format!("purge OpenSUI data directory {}", canonical.display()))?;
     Ok(true)
@@ -821,5 +1034,126 @@ mod tests {
         assert!(!binary_inside_cargo_target(Path::new(
             "/home/alice/.cargo/bin/opensui"
         )));
+    }
+
+    #[test]
+    fn release_base_url_matches_installer_download_contract() {
+        let releases = release_download_base(
+            DEFAULT_RELEASE_REPOSITORY,
+            Some("https://mirror.example.com/releases"),
+        )
+        .unwrap();
+        assert_eq!(
+            release_file_url(&releases, "v0.2.0", "opensui.tar.gz").unwrap(),
+            "https://mirror.example.com/releases/download/v0.2.0/opensui.tar.gz"
+        );
+        let direct = release_download_base(
+            DEFAULT_RELEASE_REPOSITORY,
+            Some("https://mirror.example.com/releases/download"),
+        )
+        .unwrap();
+        assert_eq!(
+            release_file_url(&direct, "v0.2.0", "opensui.tar.gz").unwrap(),
+            "https://mirror.example.com/releases/download/v0.2.0/opensui.tar.gz"
+        );
+        let loopback =
+            release_download_base(DEFAULT_RELEASE_REPOSITORY, Some("http://127.0.0.1:4310"))
+                .unwrap();
+        assert_eq!(
+            release_file_url(&loopback, "v0.2.0", "opensui.tar.gz").unwrap(),
+            "http://127.0.0.1:4310/v0.2.0/opensui.tar.gz"
+        );
+    }
+
+    #[test]
+    fn semver_build_metadata_is_ignored_and_latest_never_downgrades() {
+        assert_eq!(semver_without_build_metadata("v1.2.3+build.7"), "1.2.3");
+        assert_eq!(
+            semver_without_build_metadata("1.2.3-rc.1+dirty"),
+            "1.2.3-rc.1"
+        );
+        assert_eq!(
+            compare_versions(
+                semver_without_build_metadata("v1.2.3+other"),
+                semver_without_build_metadata("1.2.3+build")
+            ),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn package_manager_owned_binaries_redirect_to_owner_update_command() {
+        assert!(package_manager_install_notice(Path::new(
+            "/opt/homebrew/Cellar/opensui/0.1.0/bin/opensui"
+        ))
+        .unwrap()
+        .contains("brew upgrade opensui"));
+        assert!(package_manager_install_notice(Path::new(
+            "/usr/local/node_modules/@opensui/cli/bin/opensui"
+        ))
+        .unwrap()
+        .contains("npm i -g @opensui/cli@latest"));
+        assert!(package_manager_install_notice(Path::new(
+            "C:\\Users\\alice\\node_modules\\@opensui\\cli\\opensui.exe"
+        ))
+        .is_some());
+        assert!(
+            package_manager_install_notice(Path::new("/home/alice/.local/bin/opensui")).is_none()
+        );
+    }
+
+    #[test]
+    fn purge_requires_an_opensui_ownership_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let unowned = temp.path().join("unowned");
+        std::fs::create_dir_all(&unowned).unwrap();
+        let err = purge_data_dir(&unowned).unwrap_err().to_string();
+        assert!(err.contains("ownership marker"), "{err}");
+        assert!(unowned.is_dir());
+
+        std::fs::write(unowned.join("daemon.token"), "token").unwrap();
+        assert!(purge_data_dir(&unowned).unwrap());
+        assert!(!unowned.exists());
+    }
+
+    #[test]
+    fn rename_aside_replacement_preserves_backup_and_rolls_back_failed_moves() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("opensui.exe");
+        let staged = temp.path().join("staged.exe");
+        std::fs::write(&target, b"old-binary").unwrap();
+        std::fs::write(&staged, b"new-binary").unwrap();
+        replace_binary_with_rename_aside(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
+        let backup = rename_aside_backup_path(&target).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-binary");
+        cleanup_rename_aside_backup(&target);
+        assert!(!backup.exists());
+
+        std::fs::write(&target, b"original-binary").unwrap();
+        let missing_staged = temp.path().join("missing-staged.exe");
+        let err = replace_binary_with_rename_aside(&missing_staged, &target).unwrap_err();
+        assert!(err.to_string().contains("move verified update"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-binary");
+        assert!(!rename_aside_backup_path(&target).unwrap().exists());
+    }
+
+    #[test]
+    fn windows_delete_helper_is_delayed_minimal_and_rejects_cmd_metacharacters() {
+        let command = windows_delete_helper_command(Path::new("C:\\OpenSUI\\opensui.old")).unwrap();
+        assert_eq!(
+            command,
+            "ping 127.0.0.1 -n 2 >NUL & del /F /Q \"C:\\OpenSUI\\opensui.old\""
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let renamed = windows_delete_temp_path(&temp.path().join("opensui.exe")).unwrap();
+        assert!(renamed
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".opensui.exe.opensui-delete-"));
+        assert!(windows_delete_helper_command(&renamed).is_ok());
+        assert!(windows_delete_helper_command(Path::new("C:\\evil%path%\\opensui.old")).is_err());
+        assert!(windows_delete_helper_command(Path::new("C:\\evil&del\\opensui.old")).is_err());
     }
 }
