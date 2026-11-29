@@ -54,7 +54,7 @@ Choose the local/OpenAI-compatible provider and enter its `base_url` — for exa
 
 ### Devin workspace trust
 
-Devin turns with Workspace Only, Ask First, or Autonomous PR permissions honor the CLI's workspace trust setting. Devin print mode requires an already trusted working directory. OpenSUI checks for project-level Devin permission, hook, and MCP configuration before launching these turns because Devin gives those files precedence over the account configuration.
+Devin turns with Workspace Only, Ask First, or Autonomous PR permissions honor the CLI's workspace trust setting. Devin print mode requires an already trusted working directory. Before launch, OpenSUI checks from the working directory up to the repository or linked-worktree root for native Devin permission settings, hooks, MCP configuration, and skills in `.devin/skills` or `.agents/skills`. Outside a repository it checks the working directory. These sources can grant tools permission to run. If a source is present, the daemon reports its path.
 
 ## 2. Installer modes and smart environment detection
 

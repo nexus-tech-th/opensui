@@ -1210,27 +1210,28 @@ fn json_value_is_429(value: &serde_json::Value) -> bool {
 }
 
 fn explicit_provider_error_frame(lower_line: &str, json: &serde_json::Value) -> bool {
-    let mut error_like = false;
-    let mut has_429 = false;
+    let error_envelope = json
+        .get("error")
+        .is_some_and(|error| !error.is_null() && error.as_bool() != Some(false))
+        || json.get("is_error").and_then(|value| value.as_bool()) == Some(true)
+        || ["type", "kind", "status", "subtype"].iter().any(|key| {
+            json.get(key)
+                .and_then(|value| value.as_str())
+                .is_some_and(|kind| kind.to_ascii_lowercase().contains("error"))
+        });
+    if !error_envelope {
+        return false;
+    }
+    if provider_throttle_text(lower_line) {
+        return true;
+    }
     let mut stack = vec![json];
     while let Some(value) = stack.pop() {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, child) in map {
-                    let key_lower = key.to_ascii_lowercase();
-                    if (key_lower == "type" || key_lower == "kind")
-                        && child
-                            .as_str()
-                            .map(|v| v.to_ascii_lowercase().contains("error"))
-                            .unwrap_or(false)
-                    {
-                        error_like = true;
-                    }
-                    if key_lower == "error" {
-                        error_like = true;
-                    }
                     if json_key_is_error_status(key) && json_value_is_429(child) {
-                        has_429 = true;
+                        return true;
                     }
                     stack.push(child);
                 }
@@ -1239,7 +1240,7 @@ fn explicit_provider_error_frame(lower_line: &str, json: &serde_json::Value) -> 
             _ => {}
         }
     }
-    (error_like && provider_throttle_text(lower_line)) || (error_like && has_429)
+    false
 }
 
 fn explicit_provider_throttle_frame(stdout: &str, stderr: &str) -> bool {
@@ -1261,15 +1262,19 @@ fn check_cli_status(
     resume_session_id: Option<&str>,
     redaction: &RedactionRegistry,
 ) -> Result<(), ProviderError> {
-    let lower = format!("{}\n{}", output.stdout, output.stderr).to_lowercase();
-    // Provider throttling is an account signal, not a substring match over assistant text.
-    // In particular, local stdout/disk failures (Linux EDQUOT/ENOSPC) must never trigger
-    // cross-account failover, and successful answers mentioning quota or "429" are benign.
-    let real_throttle = explicit_provider_throttle_frame(&output.stdout, &output.stderr)
-        || (output.exit_code != Some(0) && provider_throttle_text(&lower))
+    let diagnostic = output.stderr.to_lowercase();
+    // Devin print mode writes plain assistant text. JSON-stream adapters can also
+    // report an error frame on stdout. Unframed diagnostics belong to stderr.
+    let framed_stdout = if provider == "devin" {
+        ""
+    } else {
+        &output.stdout
+    };
+    let real_throttle = explicit_provider_throttle_frame(framed_stdout, &output.stderr)
+        || (output.exit_code != Some(0) && provider_throttle_text(&diagnostic))
         || (output.exit_code.is_some_and(|code| code != 0)
-            && !is_local_storage_exhaustion(&lower)
-            && cli_reports_status_429(&lower));
+            && !is_local_storage_exhaustion(&diagnostic)
+            && cli_reports_status_429(&diagnostic));
     if real_throttle {
         return Err(ProviderError::UsageLimitExceeded {
             provider: provider.into(),
@@ -1287,6 +1292,7 @@ fn check_cli_status(
         });
     }
     if output.exit_code != Some(0) {
+        let lower = format!("{}\n{}", output.stdout, output.stderr).to_lowercase();
         if resume_session_id.is_some() && lower.contains("session") {
             return Err(ProviderError::SessionExpired {
                 provider: provider.into(),
@@ -2585,37 +2591,64 @@ fn devin_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
 fn check_devin_project_policy(working_dir: &Path) -> Result<(), ProviderError> {
     use std::io::ErrorKind;
     let directory = working_dir.canonicalize()?;
-    let refuse = |path: &Path| {
-        ProviderError::ExecutionFailed {
-        provider: "devin".into(),
-        message: format!("Devin loads project configuration before OpenSUI's permission rules. This turn requires a workspace without {}.", path.display()),
+    // Devin starts at the requested directory. It includes ancestors only in a
+    // Git or Jujutsu workspace, stopping at the nearest marker (file or directory).
+    let mut root = directory.as_path();
+    for ancestor in directory.ancestors() {
+        if ancestor.join(".git").try_exists()? || ancestor.join(".jj").try_exists()? {
+            root = ancestor;
+            break;
+        }
     }
+    let refuse = |path: &Path| {
+        let message = format!(
+            "Devin project configuration at {} can change this turn's tool permissions.",
+            path.display()
+        );
+        ProviderError::ExecutionFailed {
+            provider: "devin".into(),
+            message,
+        }
     };
     for ancestor in directory.ancestors() {
-        let config_dir = ancestor.join(".devin");
-        match std::fs::symlink_metadata(&config_dir) {
-            Ok(metadata) if !metadata.is_dir() => return Err(refuse(&config_dir)),
-            Ok(_) => {
-                for name in [
+        // Native hooks and skills can run tools under project-supplied permissions
+        // even when the turn's private config disables imports from other CLIs.
+        for (directory_name, sources) in [
+            (
+                ".devin",
+                &[
                     "config.json",
                     "config.local.json",
                     "mcp_config.json",
                     "mcp_config.local.json",
-                ] {
-                    let path = config_dir.join(name);
-                    match std::fs::symlink_metadata(&path) {
-                        Err(error) if error.kind() == ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                        Ok(_) => return Err(refuse(&path)),
-                    }
+                    "hooks.v1.json",
+                    "skills",
+                ][..],
+            ),
+            (".agents", &["skills"][..]),
+        ] {
+            let config_dir = ancestor.join(directory_name);
+            match std::fs::symlink_metadata(&config_dir) {
+                Ok(metadata) if metadata.is_file() => continue,
+                Ok(metadata) if !metadata.is_dir() => return Err(refuse(&config_dir)),
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            for name in sources {
+                let path = config_dir.join(name);
+                match std::fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(metadata)
+                        if *name == "skills"
+                            && metadata.is_dir()
+                            && std::fs::read_dir(&path)?.next().is_none() => {}
+                    Ok(_) => return Err(refuse(&path)),
                 }
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
         }
-        // A worktree's .git can be a pointer file. Continue checking parents in
-        // that case so a file alone cannot truncate Devin's directory search.
-        if ancestor.join(".git").is_dir() || ancestor.join(".jj").is_dir() {
+        if ancestor == root {
             break;
         }
     }
@@ -2655,6 +2688,7 @@ fn devin_permission_config(policy: AccessPolicy, mode: &str) -> serde_json::Valu
     if policy != AccessPolicy::FullAutoMerge {
         // Native project settings have separate precedence and are checked at launch.
         // Keep textual project instructions while disabling other clients' tool imports.
+        config["auto_update"] = serde_json::json!(false);
         config["read_config_from"] = serde_json::json!({
             "cursor": false, "windsurf": false, "claude": false, "copilot": false,
             "codex": false, "kiro": false, "opencode": false, "zed": false, "cloud": false
@@ -3221,6 +3255,29 @@ mod tests {
         };
         check_cli_status("opencode", &benign, None, &redaction)
             .expect("ordinary successful assistant text must not become a quota event");
+
+        for (provider, partial_reply) in [
+            (
+                "opencode",
+                "I implemented HTTP 429 handling for the rate limit.",
+            ),
+            ("devin", r#"{"type":"error","error":{"status":429}}"#),
+            (
+                "claude-code",
+                r#"{"type":"assistant","message":{"example":{"error":{"status":429}}}}"#,
+            ),
+        ] {
+            let local_failure = CliRunOutput {
+                stdout: partial_reply.into(),
+                stderr: "failed to write checkpoint: permission denied".into(),
+                exit_code: Some(1),
+                timed_out: false,
+            };
+            assert!(matches!(
+                check_cli_status(provider, &local_failure, None, &redaction),
+                Err(ProviderError::ExecutionFailed { .. })
+            ));
+        }
     }
 
     #[test]

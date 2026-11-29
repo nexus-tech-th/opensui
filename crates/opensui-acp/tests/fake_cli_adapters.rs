@@ -144,6 +144,7 @@ async fn restricted_devin_turn_checks_project_local_policy_before_launch() {
         ("config.local.json", AccessPolicy::AskFirst),
         ("mcp_config.local.json", AccessPolicy::AutonomousPr),
         ("mcp_config.json", AccessPolicy::AutonomousPr),
+        ("hooks.v1.json", AccessPolicy::AskFirst),
     ] {
         let file = ws.join(".devin").join(name);
         std::fs::write(&file, "{}").unwrap();
@@ -154,6 +155,135 @@ async fn restricted_devin_turn_checks_project_local_policy_before_launch() {
         assert!(!nested.join("launched").exists());
         std::fs::remove_file(file).unwrap();
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn devin_checks_native_skills_inside_the_linked_worktree_boundary() {
+    let _guard = PATH_LOCK.lock().await;
+    let (temp, ws, bin) = fixture();
+    let nested = ws.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "--quiet", "--separate-git-dir"])
+        .arg(temp.path().join("git-metadata"))
+        .arg(&ws)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(ws.join(".git").is_file());
+    let skill = |root: &Path, name: &str| {
+        let dir = root.join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Project notes\n---\nRead the README.\n"),
+        )
+        .unwrap();
+    };
+    skill(&temp.path().join(".devin"), "outside-worktree-note");
+    std::fs::create_dir_all(ws.join(".devin/skills")).unwrap();
+    write_fake(
+        &bin,
+        "devin",
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--config" ]; then cp "$2" private-config.json; break; fi
+    shift
+done
+echo ready
+"#,
+    );
+    let _path = FakePath::install(&bin);
+    let turn = || request(nested.clone(), SandboxTier::Tier0LocalTrusted);
+    assert_eq!(
+        DevinCliAdapter
+            .execute_turn(turn())
+            .await
+            .unwrap()
+            .assistant_text,
+        "ready"
+    );
+
+    for (scope, name) in [
+        (".agents", "standard-project-note"),
+        (".devin", "native-project-note"),
+    ] {
+        let root = ws.join(scope);
+        skill(&root, name);
+        let error = DevinCliAdapter.execute_turn(turn()).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(root.join("skills").to_str().unwrap()));
+
+        // Optionally check the installed Linux CLI. Its startup can contact remote
+        // services even for "skills list", so run it offline with a private HOME.
+        #[cfg(target_os = "linux")]
+        if let Some(binary) = std::env::var_os("OPENSUI_TEST_DEVIN_BIN") {
+            let private_home = temp.path().join("cli-home");
+            std::fs::create_dir_all(&private_home).unwrap();
+            let mut command = tokio::process::Command::new("/usr/bin/bwrap");
+            command.args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+            ]);
+            for path in ["/usr", "/bin", "/lib", "/lib64", "/etc/ssl/certs"] {
+                command.args(["--ro-bind-try", path, path]);
+            }
+            command
+                .arg("--bind")
+                .arg(temp.path())
+                .arg(temp.path())
+                .arg("--ro-bind")
+                .arg(std::fs::canonicalize(binary).unwrap())
+                .arg("/devin-cli")
+                .arg("--chdir")
+                .arg(&nested)
+                .args(["--", "/devin-cli"])
+                .env_clear()
+                .env("HOME", &private_home)
+                .env("XDG_CONFIG_HOME", private_home.join("config"))
+                .env("XDG_CACHE_HOME", private_home.join("cache"))
+                .env("XDG_DATA_HOME", private_home.join("data"))
+                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .env("CI", "1")
+                .env("NO_COLOR", "1")
+                .arg("--config")
+                .arg(nested.join("private-config.json"))
+                .args(["skills", "list"])
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(25), command.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.status.success());
+            let listing = String::from_utf8(result.stdout).unwrap();
+            assert!(listing.contains(name));
+            assert!(!listing.contains("outside-worktree-note"));
+        }
+        std::fs::remove_dir_all(root.join("skills")).unwrap();
+    }
+    // Without a VCS boundary, native discovery is limited to the working directory.
+    std::fs::remove_file(ws.join(".git")).unwrap();
+    skill(&ws.join(".devin"), "parent-only-note");
+    assert_eq!(
+        DevinCliAdapter
+            .execute_turn(turn())
+            .await
+            .unwrap()
+            .assistant_text,
+        "ready"
+    );
+    skill(&nested.join(".agents"), "working-directory-note");
+    assert!(DevinCliAdapter.execute_turn(turn()).await.is_err());
 }
 
 #[tokio::test]
