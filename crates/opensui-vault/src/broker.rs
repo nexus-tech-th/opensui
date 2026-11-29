@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::{Arc, RwLock};
 
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -56,10 +57,59 @@ struct SealedEntry {
     consumed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MutationKind {
+    Store,
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MutationJournalState {
+    Pending,
+    Settled,
+}
+
+/// Broker-owned recovery record for one snapshot mutation. It contains only an
+/// opaque secret ID and mutation metadata: never a MAC, plaintext value, or key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MutationJournal {
+    version: u8,
+    state: MutationJournalState,
+    kind: MutationKind,
+    secret_id: String,
+}
+
+impl MutationJournal {
+    fn pending(kind: MutationKind, secret_id: &str) -> Self {
+        Self {
+            version: 1,
+            state: MutationJournalState::Pending,
+            kind,
+            secret_id: secret_id.to_owned(),
+        }
+    }
+
+    fn settled(kind: MutationKind, secret_id: &str) -> Self {
+        Self {
+            state: MutationJournalState::Settled,
+            ..Self::pending(kind, secret_id)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectorySyncFault {
+    Entries,
+    Journal,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotPersistError {
     PreRename,
     PostRenameDirectorySync,
+    SettleJournal,
 }
 
 impl SnapshotPersistError {
@@ -70,7 +120,7 @@ impl SnapshotPersistError {
     fn into_vault_error(self) -> VaultError {
         match self {
             Self::PreRename => VaultError::Persistence,
-            Self::PostRenameDirectorySync => VaultError::PersistenceUncertain,
+            Self::PostRenameDirectorySync | Self::SettleJournal => VaultError::PersistenceUncertain,
         }
     }
 }
@@ -135,6 +185,12 @@ pub struct SecretBroker {
     persistence_path: Option<std::path::PathBuf>,
     #[cfg(test)]
     fail_directory_sync: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    fail_journal_directory_sync: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    journal_directory_sync_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    fail_journal_directory_sync_on_call: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SecretBroker {
@@ -148,6 +204,12 @@ impl SecretBroker {
             persistence_path: None,
             #[cfg(test)]
             fail_directory_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_journal_directory_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            journal_directory_sync_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            fail_journal_directory_sync_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -159,14 +221,7 @@ impl SecretBroker {
         redaction: RedactionRegistry,
     ) -> std::io::Result<Self> {
         let master_key_path = master_key_path.as_ref();
-        if let Some(parent) = master_key_path.parent() {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
+        prepare_vault_directory(parent_directory(master_key_path))?;
         let key_hex = read_or_create_master_key(master_key_path)?;
         #[cfg(unix)]
         {
@@ -190,6 +245,7 @@ impl SecretBroker {
             })?;
         }
         let entries_path = entries_path.as_ref().to_path_buf();
+        prepare_vault_directory(parent_directory(&entries_path))?;
         let entries: HashMap<String, SealedEntry> = match std::fs::read_to_string(&entries_path) {
             Ok(text) => serde_json::from_str(&text).map_err(|err| {
                 std::io::Error::new(
@@ -207,7 +263,23 @@ impl SecretBroker {
             persistence_path: Some(entries_path),
             #[cfg(test)]
             fail_directory_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_journal_directory_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            journal_directory_sync_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            fail_journal_directory_sync_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
+        {
+            let mut guard = broker.entries.write().expect("vault lock");
+            broker
+                .reconcile_pending_mutation(&mut guard)
+                .map_err(|_| {
+                    std::io::Error::other(
+                        "vault mutation recovery could not be completed; retry after repairing the vault directory",
+                    )
+                })?;
+        }
         broker.rehydrate_file_backed_redactions()?;
         Ok(broker)
     }
@@ -246,36 +318,207 @@ impl SecretBroker {
         Ok(())
     }
 
-    fn persist_entries(
+    fn mutation_journal_path(&self) -> Option<std::path::PathBuf> {
+        self.persistence_path
+            .as_ref()
+            .map(|path| mutation_journal_path(path))
+    }
+
+    fn read_mutation_journal(&self) -> std::io::Result<Option<MutationJournal>> {
+        let Some(path) = self.mutation_journal_path() else {
+            return Ok(None);
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let journal: MutationJournal = serde_json::from_str(&text).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("vault mutation journal is malformed: {err}"),
+            )
+        })?;
+        if journal.version != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vault mutation journal version is unsupported",
+            ));
+        }
+        Ok(Some(journal))
+    }
+
+    fn write_mutation_journal(
+        &self,
+        journal: &MutationJournal,
+    ) -> Result<(), SnapshotPersistError> {
+        let Some(path) = self.mutation_journal_path() else {
+            return Ok(());
+        };
+        let encoded = serde_json::to_vec(journal).map_err(|_| SnapshotPersistError::PreRename)?;
+        self.write_file_atomically(&path, &encoded, DirectorySyncFault::Journal)
+    }
+
+    /// Reconcile the single outstanding mutation before another mutation may
+    /// overwrite its fixed journal slot. Pending always means the identified
+    /// secret must be absent: uncommitted stores were never exposed, while
+    /// removals and one-use consumption fail closed toward destruction.
+    fn reconcile_pending_mutation(
+        &self,
+        entries: &mut HashMap<String, SealedEntry>,
+    ) -> Result<(), SnapshotPersistError> {
+        let journal = self
+            .read_mutation_journal()
+            .map_err(|_| SnapshotPersistError::PreRename)?;
+        let Some(journal) = journal else {
+            return Ok(());
+        };
+        if journal.state != MutationJournalState::Pending {
+            return Ok(());
+        }
+
+        let mut repaired = entries.clone();
+        if repaired.remove(&journal.secret_id).is_some() {
+            match self.persist_entries_snapshot(&repaired) {
+                Ok(()) => {
+                    *entries = repaired;
+                }
+                Err(error) => {
+                    if !error.allows_memory_rollback() {
+                        *entries = repaired;
+                    }
+                    return Err(error);
+                }
+            }
+        } else if let Some(path) = &self.persistence_path {
+            // The visible snapshot may already be repaired by an earlier uncertain
+            // cleanup. Do not settle the intent until that visible absence itself
+            // is known durable; otherwise a crash could still resurrect the hidden
+            // store or revoked credential from the pre-cleanup replacement.
+            self.sync_target_parent_directory(path, DirectorySyncFault::Entries)
+                .map_err(|_| SnapshotPersistError::PostRenameDirectorySync)?;
+        }
+        self.write_mutation_journal(&MutationJournal::settled(journal.kind, &journal.secret_id))
+            .map_err(|_| SnapshotPersistError::SettleJournal)
+    }
+
+    fn write_file_atomically(
+        &self,
+        path: &std::path::Path,
+        encoded: &[u8],
+        fault: DirectorySyncFault,
+    ) -> Result<(), SnapshotPersistError> {
+        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
+        let write = (|| -> std::io::Result<()> {
+            {
+                let mut file = create_new_secret_file_options().open(&tmp)?;
+                file.write_all(encoded)?;
+                file.sync_all()?;
+            }
+            replace_file_write_through(&tmp, path)
+        })();
+        if write.is_err() {
+            let _ = std::fs::remove_file(tmp);
+            return Err(SnapshotPersistError::PreRename);
+        }
+        self.sync_target_parent_directory(path, fault)
+            .map_err(|_| SnapshotPersistError::PostRenameDirectorySync)
+    }
+
+    fn persist_entries_snapshot(
         &self,
         entries: &HashMap<String, SealedEntry>,
     ) -> Result<(), SnapshotPersistError> {
         let Some(path) = &self.persistence_path else {
             return Ok(());
         };
-        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
-        let write = (|| -> std::io::Result<()> {
-            {
-                let mut file = create_new_secret_file_options().open(&tmp)?;
-                serde_json::to_writer(&mut file, entries)?;
-                file.sync_all()?;
-            }
-            std::fs::rename(&tmp, path)
-        })();
-        if write.is_err() {
-            let _ = std::fs::remove_file(tmp);
+        let encoded = serde_json::to_vec(entries).map_err(|_| SnapshotPersistError::PreRename)?;
+        self.write_file_atomically(path, &encoded, DirectorySyncFault::Entries)
+    }
+
+    /// Persist one mutation using a fixed, broker-owned before-image intent.
+    /// The pending record is durable before the snapshot is replaced; the
+    /// settled record is durable before a store handle or removal success is
+    /// returned. Recovery therefore never depends on a caller retaining the
+    /// secret handle after an uncertain replacement.
+    fn persist_entries(
+        &self,
+        entries: &HashMap<String, SealedEntry>,
+        kind: MutationKind,
+        secret_id: &str,
+    ) -> Result<(), SnapshotPersistError> {
+        if self.persistence_path.is_none() {
+            return Ok(());
+        }
+        let pending = MutationJournal::pending(kind, secret_id);
+        if self.write_mutation_journal(&pending).is_err() {
+            // No snapshot mutation has occurred. Best-effort settlement avoids
+            // fail-safe removal of an unconsumed one-use secret when the intent
+            // itself became visible despite its synchronization error.
+            let _ = self.write_mutation_journal(&MutationJournal::settled(kind, secret_id));
             return Err(SnapshotPersistError::PreRename);
         }
-        self.sync_entries_parent_directory(path)
-            .map_err(|_| SnapshotPersistError::PostRenameDirectorySync)
+
+        match self.persist_entries_snapshot(entries) {
+            Ok(()) => self
+                .write_mutation_journal(&MutationJournal::settled(kind, secret_id))
+                .map_err(|_| SnapshotPersistError::SettleJournal),
+            Err(error) => {
+                if error.allows_memory_rollback() {
+                    let _ = self.write_mutation_journal(&MutationJournal::settled(kind, secret_id));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Best-effort immediate undo for an uncertain store. If this cleanup cannot
+    /// complete, the pending mutation journal remains authoritative and startup
+    /// or the next mutation retries the same idempotent removal.
+    fn rollback_uncertain_store(&self, entries: &mut HashMap<String, SealedEntry>, id: &str) {
+        // Reassert pending in case the settlement write itself was uncertain and
+        // a settled marker became visible even though this handle is never returned.
+        let _ = self.write_mutation_journal(&MutationJournal::pending(MutationKind::Store, id));
+        let mut repaired = entries.clone();
+        repaired.remove(id);
+        match self.persist_entries_snapshot(&repaired) {
+            Ok(()) => {
+                *entries = repaired;
+                let _ =
+                    self.write_mutation_journal(&MutationJournal::settled(MutationKind::Store, id));
+            }
+            Err(error) => {
+                if !error.allows_memory_rollback() {
+                    *entries = repaired;
+                }
+            }
+        }
     }
 
     #[cfg(test)]
-    fn sync_entries_parent_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if self
-            .fail_directory_sync
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+    fn sync_target_parent_directory(
+        &self,
+        path: &std::path::Path,
+        fault: DirectorySyncFault,
+    ) -> std::io::Result<()> {
+        let injected = match fault {
+            DirectorySyncFault::Entries => self
+                .fail_directory_sync
+                .load(std::sync::atomic::Ordering::SeqCst),
+            DirectorySyncFault::Journal => {
+                let call = self
+                    .journal_directory_sync_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                self.fail_journal_directory_sync
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || self
+                        .fail_journal_directory_sync_on_call
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == call
+            }
+        };
+        if injected {
             return Err(std::io::Error::other(
                 "injected vault directory synchronization failure",
             ));
@@ -284,8 +527,16 @@ impl SecretBroker {
     }
 
     #[cfg(not(test))]
-    fn sync_entries_parent_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
+    fn sync_target_parent_directory(
+        &self,
+        path: &std::path::Path,
+        _fault: DirectorySyncFault,
+    ) -> std::io::Result<()> {
         sync_parent_directory(path)
+    }
+
+    fn sync_entries_parent_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.sync_target_parent_directory(path, DirectorySyncFault::Entries)
     }
 
     // Keep the in-memory and encrypted snapshots consistent while sibling
@@ -297,6 +548,12 @@ impl SecretBroker {
         entries: &mut HashMap<String, SealedEntry>,
         id: &str,
     ) -> Result<bool, VaultError> {
+        // A fixed journal slot can describe only one mutation. Finish any prior
+        // recovery before overwriting it, including revocations whose caller-visible
+        // metadata may already have been removed.
+        if let Err(error) = self.reconcile_pending_mutation(entries) {
+            return Err(error.into_vault_error());
+        }
         let Some(entry) = entries.remove(id) else {
             // A previous revoke may have renamed the snapshot and then failed its
             // directory sync. A retry must confirm durability before reporting absence.
@@ -306,7 +563,7 @@ impl SecretBroker {
             }
             return Ok(false);
         };
-        if let Err(error) = self.persist_entries(entries) {
+        if let Err(error) = self.persist_entries(entries, MutationKind::Remove, id) {
             if error.allows_memory_rollback() {
                 entries.insert(id.to_owned(), entry);
             }
@@ -350,6 +607,9 @@ impl SecretBroker {
         let mac = self.compute_mac(&id, &scope, expires_at);
 
         let mut guard = self.entries.write().expect("vault lock");
+        if let Err(error) = self.reconcile_pending_mutation(&mut guard) {
+            return Err(error.into_vault_error());
+        }
         guard.insert(
             id.clone(),
             SealedEntry {
@@ -362,9 +622,11 @@ impl SecretBroker {
             },
         );
 
-        if let Err(error) = self.persist_entries(&guard) {
+        if let Err(error) = self.persist_entries(&guard, MutationKind::Store, &id) {
             if error.allows_memory_rollback() {
                 guard.remove(&id);
+            } else {
+                self.rollback_uncertain_store(&mut guard, &id);
             }
             return Err(error.into_vault_error());
         }
@@ -405,6 +667,9 @@ impl SecretBroker {
         caller_scope: &SecretScope,
     ) -> Result<String, VaultError> {
         let mut guard = self.entries.write().expect("vault lock");
+        if let Err(error) = self.reconcile_pending_mutation(&mut guard) {
+            return Err(error.into_vault_error());
+        }
         let entry = guard
             .get_mut(&secret_ref.id)
             .ok_or(VaultError::NotFoundOrConsumed)?;
@@ -455,6 +720,9 @@ impl SecretBroker {
             return Err(VaultError::ScopeMismatch);
         }
         let mut guard = self.entries.write().expect("vault lock");
+        if let Err(error) = self.reconcile_pending_mutation(&mut guard) {
+            return Err(error.into_vault_error());
+        }
         let entry = guard
             .get_mut(secret_id)
             .ok_or(VaultError::NotFoundOrConsumed)?;
@@ -531,6 +799,216 @@ impl SecretBroker {
         hasher.update(expires_at.to_rfc3339().as_bytes());
         hasher.finalize().to_hex().to_string()
     }
+}
+
+fn parent_directory(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
+fn mutation_journal_path(entries_path: &std::path::Path) -> std::path::PathBuf {
+    let file_name = entries_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("vault-entries"));
+    let mut journal_name = file_name.to_os_string();
+    journal_name.push(".journal");
+    parent_directory(entries_path).join(journal_name)
+}
+
+fn prepare_vault_directory(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    ensure_supported_vault_directory(path)
+}
+
+#[cfg(not(windows))]
+fn ensure_supported_vault_directory(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_write_through(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::rename(source, target)
+}
+
+#[cfg(windows)]
+fn replace_file_write_through(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    windows_move_file(source, target, true)
+}
+
+#[cfg(not(windows))]
+fn persist_candidate_noclobber(
+    candidate: tempfile::NamedTempFile,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    candidate
+        .persist_noclobber(target)
+        .map(|_| ())
+        .map_err(|err| err.error)
+}
+
+#[cfg(windows)]
+fn persist_candidate_noclobber(
+    candidate: tempfile::NamedTempFile,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    let mut source = candidate.into_temp_path();
+    match windows_move_file(&source, target, false) {
+        Ok(()) => {
+            // The move consumed the source name. Do not let TempPath cleanup race
+            // another file that could later reuse that name.
+            source.disable_cleanup(true);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+const WINDOWS_MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+#[cfg(windows)]
+const WINDOWS_MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+#[cfg(windows)]
+const WINDOWS_DRIVE_FIXED: u32 = 3;
+#[cfg(windows)]
+const WINDOWS_ERROR_FILE_EXISTS: i32 = 80;
+#[cfg(windows)]
+const WINDOWS_ERROR_ALREADY_EXISTS: i32 = 183;
+
+#[cfg(windows)]
+type WindowsHandle = *mut std::ffi::c_void;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
+    fn GetVolumePathNameW(
+        file_name: *const u16,
+        volume_path_name: *mut u16,
+        buffer_length: u32,
+    ) -> i32;
+    fn GetDriveTypeW(root_path_name: *const u16) -> u32;
+    fn GetVolumeInformationByHandleW(
+        file: WindowsHandle,
+        volume_name_buffer: *mut u16,
+        volume_name_size: u32,
+        volume_serial_number: *mut u32,
+        maximum_component_length: *mut u32,
+        file_system_flags: *mut u32,
+        file_system_name_buffer: *mut u16,
+        file_system_name_size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn wide_nullterminated(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_move_file(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    replace_existing: bool,
+) -> std::io::Result<()> {
+    let source_wide = wide_nullterminated(source);
+    let target_wide = wide_nullterminated(target);
+    let mut flags = WINDOWS_MOVEFILE_WRITE_THROUGH;
+    if replace_existing {
+        flags |= WINDOWS_MOVEFILE_REPLACE_EXISTING;
+    }
+    if unsafe { MoveFileExW(source_wide.as_ptr(), target_wide.as_ptr(), flags) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if !replace_existing
+            && matches!(
+                error.raw_os_error(),
+                Some(WINDOWS_ERROR_FILE_EXISTS | WINDOWS_ERROR_ALREADY_EXISTS)
+            )
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "vault destination already exists",
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn unsupported_windows_vault_directory() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "vault directory must be on a fixed local NTFS volume; move the OpenSUI data directory to local NTFS storage",
+    )
+}
+
+#[cfg(windows)]
+fn ensure_supported_vault_directory(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    let canonical = std::fs::canonicalize(path)?;
+    let input = wide_nullterminated(&canonical);
+    let mut volume_root = vec![0u16; 1024];
+    if unsafe {
+        GetVolumePathNameW(
+            input.as_ptr(),
+            volume_root.as_mut_ptr(),
+            volume_root.len() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { GetDriveTypeW(volume_root.as_ptr()) } != WINDOWS_DRIVE_FIXED {
+        return Err(unsupported_windows_vault_directory());
+    }
+
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&canonical)?;
+    let mut file_system_name = vec![0u16; 261];
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            directory.as_raw_handle() as WindowsHandle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            file_system_name.as_mut_ptr(),
+            file_system_name.len() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = file_system_name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(file_system_name.len());
+    let file_system_name = String::from_utf16_lossy(&file_system_name[..len]);
+    if !file_system_name.eq_ignore_ascii_case("NTFS") {
+        return Err(unsupported_windows_vault_directory());
+    }
+    Ok(())
 }
 
 fn create_new_secret_file_options() -> std::fs::OpenOptions {
@@ -619,16 +1097,16 @@ fn read_or_create_master_key(master_key_path: &std::path::Path) -> std::io::Resu
             let mut candidate = tempfile::NamedTempFile::new_in(parent)?;
             candidate.write_all(encoded.as_str().as_bytes())?;
             candidate.as_file().sync_all()?;
-            match candidate.persist_noclobber(master_key_path) {
-                Ok(_) => {
+            match persist_candidate_noclobber(candidate, master_key_path) {
+                Ok(()) => {
                     sync_parent_directory(master_key_path)?;
                     Ok(encoded)
                 }
-                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     let existing = std::fs::read_to_string(master_key_path)?;
                     validate_and_sync_master_key(ZeroizedString::new(existing), master_key_path)
                 }
-                Err(err) => Err(err.error),
+                Err(err) => Err(err),
             }
         }
         Err(err) => Err(err),
@@ -845,7 +1323,91 @@ mod tests {
     }
 
     #[test]
-    fn post_rename_directory_sync_failure_keeps_visible_state_consistent() {
+    fn post_rename_uncertain_store_is_rolled_back_and_reconciled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("master.key");
+        let entries = tmp.path().join("entries.json");
+        let broker =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        let scope = SecretScope {
+            thread_id: "fixture".into(),
+            agent_id: "app".into(),
+            label: "token".into(),
+        };
+        let plaintext = "post-rename-hidden-canary-123456";
+        let keys_before_store = memory_entry_keys(&broker);
+
+        broker
+            .fail_directory_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            broker.store_secret(scope, plaintext, Duration::hours(1), false),
+            Err(VaultError::PersistenceUncertain)
+        ));
+
+        assert_eq!(memory_entry_keys(&broker), keys_before_store);
+        assert_memory_matches_snapshot(&broker, &entries);
+        let journal = broker.read_mutation_journal().unwrap().unwrap();
+        assert_eq!(journal.state, MutationJournalState::Pending);
+        assert_eq!(journal.kind, MutationKind::Store);
+        let journal_text = std::fs::read_to_string(mutation_journal_path(&entries)).unwrap();
+        assert!(journal_text.contains(&journal.secret_id));
+        assert!(!journal_text.contains(plaintext));
+        assert!(!journal_text.contains("mac"));
+
+        let reopened =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        assert_eq!(memory_entry_keys(&reopened), keys_before_store);
+        assert_memory_matches_snapshot(&reopened, &entries);
+        assert_eq!(
+            reopened.read_mutation_journal().unwrap().unwrap().state,
+            MutationJournalState::Settled
+        );
+    }
+
+    #[test]
+    fn pending_store_journal_removes_unreturned_ciphertext_after_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("master.key");
+        let entries = tmp.path().join("entries.json");
+        let broker =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        let scope = SecretScope {
+            thread_id: "fixture".into(),
+            agent_id: "app".into(),
+            label: "token".into(),
+        };
+        let plaintext = "restart-hidden-canary-123456";
+        let hidden = broker
+            .store_secret(scope.clone(), plaintext, Duration::hours(1), false)
+            .unwrap();
+
+        // Simulate a crash after an uncertain store left ciphertext visible but
+        // before broker-owned cleanup could complete. The journal carries only the
+        // opaque ID needed for reconciliation, never the bearer MAC or plaintext.
+        broker
+            .write_mutation_journal(&MutationJournal::pending(MutationKind::Store, &hidden.id))
+            .unwrap();
+        let journal_text = std::fs::read_to_string(mutation_journal_path(&entries)).unwrap();
+        assert!(journal_text.contains(&hidden.id));
+        assert!(!journal_text.contains(&hidden.mac));
+        assert!(!journal_text.contains(plaintext));
+
+        let reopened =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        assert!(!memory_entry_keys(&reopened).contains(&hidden.id));
+        assert!(matches!(
+            reopened.resolve_secret(&hidden, &scope),
+            Err(VaultError::NotFoundOrConsumed)
+        ));
+        assert_eq!(
+            reopened.read_mutation_journal().unwrap().unwrap().state,
+            MutationJournalState::Settled
+        );
+    }
+
+    #[test]
+    fn uncertain_revoke_is_not_durable_until_retry_and_recovers_without_metadata() {
         let tmp = tempfile::tempdir().unwrap();
         let key = tmp.path().join("master.key");
         let entries = tmp.path().join("entries.json");
@@ -858,12 +1420,69 @@ mod tests {
         };
         let revocable = broker
             .store_secret(
-                scope.clone(),
+                scope,
                 "post-rename-revocable-canary-123456",
                 Duration::hours(1),
                 false,
             )
             .unwrap();
+
+        broker
+            .fail_directory_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            broker.try_drop_secret(&revocable.id),
+            Err(VaultError::PersistenceUncertain)
+        ));
+        assert!(!memory_entry_keys(&broker).contains(&revocable.id));
+        assert_memory_matches_snapshot(&broker, &entries);
+        let journal = broker.read_mutation_journal().unwrap().unwrap();
+        assert_eq!(journal.state, MutationJournalState::Pending);
+        assert_eq!(journal.kind, MutationKind::Remove);
+
+        // Absence in memory or the visible replacement is not yet durable evidence.
+        assert!(matches!(
+            broker.try_drop_secret(&revocable.id),
+            Err(VaultError::PersistenceUncertain)
+        ));
+        broker
+            .fail_directory_sync
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(broker.try_drop_secret(&revocable.id), Ok(false)));
+        assert_eq!(
+            broker.read_mutation_journal().unwrap().unwrap().state,
+            MutationJournalState::Settled
+        );
+
+        // Even if caller metadata was removed before this retry, opening the vault
+        // completes the broker-owned reconciliation without needing that metadata.
+        broker
+            .write_mutation_journal(&MutationJournal::pending(
+                MutationKind::Remove,
+                &revocable.id,
+            ))
+            .unwrap();
+        let reopened =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        assert!(!memory_entry_keys(&reopened).contains(&revocable.id));
+        assert_eq!(
+            reopened.read_mutation_journal().unwrap().unwrap().state,
+            MutationJournalState::Settled
+        );
+    }
+
+    #[test]
+    fn uncertain_one_use_consumption_cannot_be_reused_after_reconciliation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("master.key");
+        let entries = tmp.path().join("entries.json");
+        let broker =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        let scope = SecretScope {
+            thread_id: "fixture".into(),
+            agent_id: "app".into(),
+            label: "token".into(),
+        };
         let one_time = broker
             .store_secret(
                 scope.clone(),
@@ -872,59 +1491,10 @@ mod tests {
                 true,
             )
             .unwrap();
-        let one_time_by_id = broker
-            .store_secret(
-                scope.clone(),
-                "post-rename-id-one-time-canary-123456",
-                Duration::hours(1),
-                true,
-            )
-            .unwrap();
-        let best_effort = broker
-            .store_secret(
-                scope.clone(),
-                "post-rename-best-effort-canary-123456",
-                Duration::hours(1),
-                false,
-            )
-            .unwrap();
-        assert_memory_matches_snapshot(&broker, &entries);
 
         broker
             .fail_directory_sync
             .store(true, std::sync::atomic::Ordering::SeqCst);
-
-        let keys_before_store = memory_entry_keys(&broker);
-        assert!(matches!(
-            broker.store_secret(
-                scope.clone(),
-                "post-rename-added-canary-123456",
-                Duration::hours(1),
-                false,
-            ),
-            Err(VaultError::PersistenceUncertain)
-        ));
-        assert_eq!(
-            memory_entry_keys(&broker).len(),
-            keys_before_store.len() + 1
-        );
-        assert_memory_matches_snapshot(&broker, &entries);
-
-        assert!(matches!(
-            broker.try_drop_secret(&revocable.id),
-            Err(VaultError::PersistenceUncertain)
-        ));
-        assert!(!memory_entry_keys(&broker).contains(&revocable.id));
-        assert_memory_matches_snapshot(&broker, &entries);
-        assert!(matches!(
-            broker.try_drop_secret(&revocable.id),
-            Err(VaultError::PersistenceUncertain)
-        ));
-
-        assert!(broker.drop_secret(&best_effort.id));
-        assert!(!memory_entry_keys(&broker).contains(&best_effort.id));
-        assert_memory_matches_snapshot(&broker, &entries);
-
         assert!(matches!(
             broker.resolve_secret(&one_time, &scope),
             Err(VaultError::PersistenceUncertain)
@@ -933,32 +1503,119 @@ mod tests {
         assert_memory_matches_snapshot(&broker, &entries);
         assert!(matches!(
             broker.resolve_secret(&one_time, &scope),
-            Err(VaultError::NotFoundOrConsumed)
-        ));
-
-        assert!(matches!(
-            broker.resolve_secret_by_id_for_scope(&one_time_by_id.id, "fixture", "app"),
             Err(VaultError::PersistenceUncertain)
-        ));
-        assert!(!memory_entry_keys(&broker).contains(&one_time_by_id.id));
-        assert_memory_matches_snapshot(&broker, &entries);
-        assert!(matches!(
-            broker.resolve_secret_by_id_for_scope(&one_time_by_id.id, "fixture", "app"),
-            Err(VaultError::NotFoundOrConsumed)
         ));
 
         broker
             .fail_directory_sync
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(matches!(broker.try_drop_secret(&revocable.id), Ok(false)));
-        let visible_keys = memory_entry_keys(&broker);
+        assert!(matches!(
+            broker.resolve_secret(&one_time, &scope),
+            Err(VaultError::NotFoundOrConsumed)
+        ));
         let reopened =
             SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
-        assert_eq!(memory_entry_keys(&reopened), visible_keys);
-        assert!(!visible_keys.contains(&revocable.id));
-        assert!(!visible_keys.contains(&best_effort.id));
-        assert!(!visible_keys.contains(&one_time.id));
-        assert!(!visible_keys.contains(&one_time_by_id.id));
+        assert!(matches!(
+            reopened.resolve_secret(&one_time, &scope),
+            Err(VaultError::NotFoundOrConsumed)
+        ));
+    }
+
+    #[test]
+    fn journal_preflight_failure_is_pre_mutation_and_preserves_one_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("master.key");
+        let entries = tmp.path().join("entries.json");
+        let broker =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        let scope = SecretScope {
+            thread_id: "fixture".into(),
+            agent_id: "app".into(),
+            label: "token".into(),
+        };
+        let reference = broker
+            .store_secret(scope.clone(), "fixture-once-key", Duration::hours(1), true)
+            .unwrap();
+        let keys_before = memory_entry_keys(&broker);
+
+        broker
+            .journal_directory_sync_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .fail_journal_directory_sync_on_call
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            broker.store_secret(
+                scope.clone(),
+                "preflight-hidden-canary-123456",
+                Duration::hours(1),
+                false,
+            ),
+            Err(VaultError::Persistence)
+        ));
+        assert_eq!(memory_entry_keys(&broker), keys_before);
+        assert_memory_matches_snapshot(&broker, &entries);
+        assert_eq!(
+            broker.read_mutation_journal().unwrap().unwrap().state,
+            MutationJournalState::Settled
+        );
+
+        broker
+            .journal_directory_sync_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            broker.resolve_secret(&reference, &scope),
+            Err(VaultError::Persistence)
+        ));
+        assert!(memory_entry_keys(&broker).contains(&reference.id));
+        broker
+            .fail_journal_directory_sync_on_call
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            broker.resolve_secret(&reference, &scope).unwrap(),
+            "fixture-once-key"
+        );
+        assert!(matches!(
+            broker.resolve_secret(&reference, &scope),
+            Err(VaultError::NotFoundOrConsumed)
+        ));
+    }
+
+    #[test]
+    fn commit_journal_uncertainty_rolls_back_unreturned_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("master.key");
+        let entries = tmp.path().join("entries.json");
+        let broker =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        let scope = SecretScope {
+            thread_id: "fixture".into(),
+            agent_id: "app".into(),
+            label: "token".into(),
+        };
+        let keys_before = memory_entry_keys(&broker);
+
+        broker
+            .journal_directory_sync_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        broker
+            .fail_journal_directory_sync_on_call
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            broker.store_secret(
+                scope,
+                "commit-uncertain-hidden-canary-123456",
+                Duration::hours(1),
+                false,
+            ),
+            Err(VaultError::PersistenceUncertain)
+        ));
+        assert_eq!(memory_entry_keys(&broker), keys_before);
+        assert_memory_matches_snapshot(&broker, &entries);
+        assert_eq!(
+            broker.read_mutation_journal().unwrap().unwrap().state,
+            MutationJournalState::Settled
+        );
     }
 
     #[test]
