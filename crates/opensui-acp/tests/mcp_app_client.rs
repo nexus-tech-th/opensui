@@ -662,6 +662,265 @@ async fn paginated_sse_padding_counts_toward_the_cumulative_discovery_cap() {
     server.abort();
 }
 
+async fn start_json_batch_server(
+    version: &'static str,
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut stream).await;
+                captured.lock().unwrap().push(raw.clone());
+                let rpc = request_json(&raw);
+                match rpc.get("method").and_then(|v| v.as_str()).unwrap_or("") {
+                    "initialize" => {
+                        let body = json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"protocolVersion":version,"serverInfo":{"name":"json-batch"},"capabilities":{}}}).to_string();
+                        write_http_response(&mut stream, "200 OK", "application/json", &body, "")
+                            .await;
+                    }
+                    "notifications/initialized" => {
+                        write_http_response(
+                            &mut stream,
+                            "202 Accepted",
+                            "application/json",
+                            "",
+                            "",
+                        )
+                        .await;
+                    }
+                    "tools/list" => {
+                        let response = json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"tools":[{"name":"json_batch_tool","inputSchema":{"type":"object"}}]}});
+                        let body = json!([response]).to_string();
+                        write_http_response(&mut stream, "200 OK", "application/json", &body, "")
+                            .await;
+                    }
+                    _ => {
+                        write_http_response(
+                            &mut stream,
+                            "202 Accepted",
+                            "application/json",
+                            "",
+                            "",
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/mcp"), requests, server)
+}
+
+#[tokio::test]
+async fn march_negotiation_accepts_http_json_batch_responses() {
+    let (url, requests, server) = start_json_batch_server("2025-03-26").await;
+    let probe = probe_mcp_application(&http_app(&url), &BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(probe.tools.len(), 1);
+    assert_eq!(probe.tools[0].name, "json_batch_tool");
+    let captured = requests.lock().unwrap().join("\n");
+    assert!(
+        captured.contains(r#""protocolVersion":"2025-06-18""#),
+        "initialize must offer the latest fully supported version: {captured}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn june_negotiation_rejects_http_json_batch_responses() {
+    let (url, _requests, server) = start_json_batch_server("2025-06-18").await;
+    let err = probe_mcp_application(&http_app(&url), &BTreeMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("batching is illegal"), "{err}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn november_protocol_is_declined_without_resumable_polling_support() {
+    let body = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"future"},"capabilities":{}}}).to_string();
+    let (url, requests, server) = start_single_response_server("200 OK", body, String::new()).await;
+    let err = probe_mcp_application(&http_app(&url), &BTreeMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unsupported protocol version"), "{err}");
+    let captured = requests.lock().unwrap().join("\n");
+    assert!(captured.contains(r#""protocolVersion":"2025-06-18""#));
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn march_sse_batches_calls_notifications_and_responses_with_grouped_control_replies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut stream).await;
+                captured.lock().unwrap().push(raw.clone());
+                let rpc = request_json(&raw);
+                if rpc.is_array() || rpc.get("result").is_some() {
+                    write_http_response(&mut stream, "202 Accepted", "application/json", "", "")
+                        .await;
+                    return;
+                }
+                match rpc.get("method").and_then(|v| v.as_str()).unwrap_or("") {
+                    "initialize" => {
+                        let body = json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"sse-batch"},"capabilities":{}}}).to_string();
+                        write_http_response(&mut stream, "200 OK", "application/json", &body, "")
+                            .await;
+                    }
+                    "notifications/initialized" => {
+                        write_http_response(
+                            &mut stream,
+                            "202 Accepted",
+                            "application/json",
+                            "",
+                            "",
+                        )
+                        .await;
+                    }
+                    "tools/list" => {
+                        let calls = json!([
+                            {"jsonrpc":"2.0","id":"ping-one","method":"ping"},
+                            {"jsonrpc":"2.0","method":"notifications/progress","params":{"value":1}},
+                            {"jsonrpc":"2.0","id":"ping-two","method":"ping"}
+                        ]);
+                        let responses = json!([
+                            {"jsonrpc":"2.0","id":rpc["id"],"result":{"tools":[{"name":"sse_batch_tool","inputSchema":{"type":"object"}}]}}
+                        ]);
+                        let events = format!("data: {calls}\n\ndata: {responses}\n\n");
+                        write_open_sse_events(&mut stream, &events).await;
+                    }
+                    _ => {
+                        write_http_response(
+                            &mut stream,
+                            "202 Accepted",
+                            "application/json",
+                            "",
+                            "",
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+    });
+    let app = http_app(&format!("http://127.0.0.1:{port}/mcp"));
+    let probe = probe_mcp_application(&app, &BTreeMap::new()).await.unwrap();
+    assert_eq!(probe.tools.len(), 1);
+    server.abort();
+    let captured = requests.lock().unwrap();
+    let control = captured
+        .iter()
+        .find_map(|raw| {
+            let (_, body) = raw.split_once("\r\n\r\n")?;
+            let value: serde_json::Value = serde_json::from_str(body.trim_end()).ok()?;
+            value.is_array().then_some(value)
+        })
+        .expect("server-initiated batch requests must receive one grouped array response");
+    assert_eq!(control.as_array().unwrap().len(), 2);
+    let encoded = control.to_string();
+    assert!(encoded.contains("ping-one"), "{encoded}");
+    assert!(encoded.contains("ping-two"), "{encoded}");
+}
+
+async fn start_large_acknowledgement_server(
+    large_control_ack: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut stream).await;
+                let rpc = request_json(&raw);
+                let large = "x".repeat(520 * 1024);
+                if rpc.get("result").is_some() {
+                    let body = if large_control_ack {
+                        large
+                    } else {
+                        String::new()
+                    };
+                    write_http_response(&mut stream, "202 Accepted", "application/json", &body, "")
+                        .await;
+                    return;
+                }
+                match rpc.get("method").and_then(|v| v.as_str()).unwrap_or("") {
+                    "initialize" => {
+                        let body = json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"large-ack"},"capabilities":{}}}).to_string();
+                        write_http_response(&mut stream, "200 OK", "application/json", &body, "")
+                            .await;
+                    }
+                    "notifications/initialized" => {
+                        let body = if large_control_ack {
+                            String::new()
+                        } else {
+                            large
+                        };
+                        write_http_response(
+                            &mut stream,
+                            "202 Accepted",
+                            "application/json",
+                            &body,
+                            "",
+                        )
+                        .await;
+                    }
+                    "tools/list" => {
+                        let ping = json!({"jsonrpc":"2.0","id":"server-ping","method":"ping"});
+                        write_open_sse_events(&mut stream, &format!("data: {ping}\n\n")).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}/mcp"), server)
+}
+
+#[tokio::test]
+async fn notification_acknowledgement_bytes_count_against_raw_ingress_budget() {
+    let (url, server) = start_large_acknowledgement_server(false).await;
+    let err = probe_mcp_application(&http_app(&url), &BTreeMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bounded discovery limits"), "{err}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn control_response_acknowledgement_bytes_count_against_raw_ingress_budget() {
+    let (url, server) = start_large_acknowledgement_server(true).await;
+    let err = probe_mcp_application(&http_app(&url), &BTreeMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bounded discovery limits"), "{err}");
+    server.abort();
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sandboxed_stdio_cannot_read_unmounted_sentinel_and_has_isolated_env_and_process_cap() {
@@ -772,6 +1031,153 @@ async fn stdio_probe_and_tool_call_inject_env_and_redact_secret_echoes() {
         "stdio call leaked secret: {call_json}"
     );
     assert!(call_json.contains("[REDACTED_SECRET]"));
+}
+
+#[cfg(target_os = "linux")]
+fn write_executable_script(
+    dir: &tempfile::TempDir,
+    name: &str,
+    contents: &str,
+) -> std::path::PathBuf {
+    let path = dir.path().join(name);
+    std::fs::write(&path, contents).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_march_batches_calls_notifications_and_responses_with_grouped_control_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "batch-mcp.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"stdio-batch"},"capabilities":{}}}'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '[{"jsonrpc":"2.0","id":"ping-one","method":"ping"},{"jsonrpc":"2.0","method":"notifications/progress","params":{"value":1}},{"jsonrpc":"2.0","id":"ping-two","method":"ping"}]'
+      ;;
+    *ping-one*)
+      grouped=no
+      case "$line" in
+        [[]*ping-one*ping-two*|[[]*ping-two*ping-one*) grouped=yes ;;
+      esac
+      printf '%s\n' "[{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"stdio_batch\",\"description\":\"grouped=$grouped\",\"inputSchema\":{\"type\":\"object\"}}]}}]"
+      ;;
+  esac
+done
+"#,
+    );
+    let app = stdio_app(&script.to_string_lossy(), "FAKE_MCP_TOKEN");
+    let credentials = BTreeMap::from([("FAKE_MCP_TOKEN".to_string(), "unused".to_string())]);
+    let probe = probe_mcp_application(&app, &credentials).await.unwrap();
+    assert_eq!(probe.tools.len(), 1);
+    assert_eq!(
+        probe.tools[0].description.as_deref(),
+        Some("grouped=yes"),
+        "batched stdio server requests must receive one grouped array response"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_june_negotiation_rejects_batch_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "june-batch-mcp.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"stdio-june"},"capabilities":{}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '[{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}]'
+      ;;
+  esac
+done
+"#,
+    );
+    let app = stdio_app(&script.to_string_lossy(), "FAKE_MCP_TOKEN");
+    let credentials = BTreeMap::from([("FAKE_MCP_TOKEN".to_string(), "unused".to_string())]);
+    let err = probe_mcp_application(&app, &credentials)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("batching is illegal"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_paginated_whitespace_counts_against_cumulative_raw_ingress_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "padded-pages-mcp.sh",
+        r#"#!/bin/sh
+pad=$(printf '%200000s' '')
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"stdio-pages"},"capabilities":{}}}'
+      ;;
+    *'"cursor":"two"'*)
+      printf '%s%s\n' "$pad" '{"jsonrpc":"2.0","id":3,"result":{"tools":[],"nextCursor":"three"}}'
+      ;;
+    *'"cursor":"three"'*)
+      printf '%s%s\n' "$pad" '{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s%s\n' "$pad" '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"nextCursor":"two"}}'
+      ;;
+  esac
+done
+"#,
+    );
+    let app = stdio_app(&script.to_string_lossy(), "FAKE_MCP_TOKEN");
+    let credentials = BTreeMap::from([("FAKE_MCP_TOKEN".to_string(), "unused".to_string())]);
+    let err = probe_mcp_application(&app, &credentials)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bounded discovery limits"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_framing_line_allocation_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_executable_script(
+        &dir,
+        "oversized-line-mcp.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"stdio-oversize"},"capabilities":{}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%300000s\n' ''
+      ;;
+  esac
+done
+"#,
+    );
+    let app = stdio_app(&script.to_string_lossy(), "FAKE_MCP_TOKEN");
+    let credentials = BTreeMap::from([("FAKE_MCP_TOKEN".to_string(), "unused".to_string())]);
+    let err = probe_mcp_application(&app, &credentials)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("stdio framing line exceeded"), "{err}");
 }
 
 #[cfg(not(target_os = "linux"))]
