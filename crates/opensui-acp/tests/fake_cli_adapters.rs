@@ -63,6 +63,7 @@ fn request(workspace: PathBuf, tier: SandboxTier) -> ProviderTurnRequest {
         redaction: RedactionRegistry::new(),
         secret_env: BTreeMap::new(),
         allow_host_auth_files: true,
+        managed_credential_root: None,
         on_delta: None,
     }
 }

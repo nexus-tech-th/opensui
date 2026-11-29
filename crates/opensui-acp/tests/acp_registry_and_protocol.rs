@@ -874,6 +874,7 @@ fn protocol_request(workspace: PathBuf, policy: AccessPolicy) -> ProviderTurnReq
         redaction: opensui_vault::RedactionRegistry::new(),
         secret_env: std::collections::BTreeMap::new(),
         allow_host_auth_files: true,
+        managed_credential_root: None,
         on_delta: None,
     }
 }

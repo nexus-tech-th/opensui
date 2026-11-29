@@ -1653,7 +1653,26 @@ async fn cmd_provider(data_dir: &Path, action: ProviderAction) -> Result<()> {
             set_default,
             disabled,
         } => {
-            let mut api_key = read_provider_api_key(api_key_env.as_deref())?;
+            // Consult the daemon catalog before deciding whether a key prompt is relevant.
+            // Hosted/browser/device defaults must not ask for a key that would be unused;
+            // supplying --api-key-env remains explicit intent and lets the daemon infer api_key.
+            let catalog_value = client.get("/api/provider-instances").await?;
+            let catalog_default = array_field(&catalog_value, "catalog")
+                .iter()
+                .find(|entry| {
+                    entry.get("provider_id").and_then(Value::as_str) == Some(provider_id.as_str())
+                })
+                .and_then(|entry| entry.get("default_auth_method"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let effective_method = auth_method.as_deref().or(catalog_default.as_deref());
+            let key_is_relevant = api_key_env.is_some()
+                || matches!(effective_method, Some("api_key" | "local_endpoint"));
+            let mut api_key = if key_is_relevant {
+                read_provider_api_key(api_key_env.as_deref())?
+            } else {
+                None
+            };
             let mut body = json!({
                 "provider_id": provider_id,
                 "display_name": display_name,
@@ -1678,7 +1697,9 @@ async fn cmd_provider(data_dir: &Path, action: ProviderAction) -> Result<()> {
             if let Some(value) = api_key.take() {
                 body["api_key"] = Value::String(value);
             }
-            let response = client.post("/api/provider-instances", &body).await;
+            let response = client
+                .write_private(reqwest::Method::POST, "/api/provider-instances", &body)
+                .await;
             if let Some(Value::String(key)) = body.get_mut("api_key") {
                 key.zeroize();
             }
@@ -1802,7 +1823,8 @@ async fn cmd_provider(data_dir: &Path, action: ProviderAction) -> Result<()> {
                     "cancel": cancel,
                 });
                 let submit = client
-                    .post(
+                    .write_private(
+                        reqwest::Method::POST,
                         &format!("{path_prefix}/login/{session_id}/submit"),
                         &submit_body,
                     )

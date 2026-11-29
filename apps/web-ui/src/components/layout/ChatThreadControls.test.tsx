@@ -34,7 +34,7 @@ describe('Chat thread daily-driver controls', () => {
       provider_instance_id: 'pi_claude',
       model: 'claude-sonnet-5-5',
       reasoning_effort: 'xhigh',
-      start_fresh_session: true,
+      reset_session: true,
     });
   });
 

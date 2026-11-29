@@ -869,8 +869,116 @@ async fn multi_account_reserve_binds_to_the_concrete_execution_account() {
     );
 }
 
-/// P1-11: a human takeover landing while the provider executes must cancel/preempt the
-/// turn and commit ZERO post-takeover assistant messages, usage rows, or checkpoints.
+/// W7-4: an explicit provider-instance pin binds reserve evaluation only to the quota
+/// account verified by provider identity evidence. A fresh sibling account must not
+/// launder headroom for an exhausted pinned account.
+#[tokio::test]
+async fn provider_instance_reserve_uses_verified_identity_not_best_headroom() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (agent, _unpinned_thread) = agent_and_thread(&engine, &repo_path).await;
+
+    let now = chrono::Utc::now();
+    db.create_provider_instance(&ProviderInstance {
+        id: "pinst-verified-reserve".into(),
+        provider_id: "mock".into(),
+        display_name: "Verified exhausted identity".into(),
+        auth_method: ProviderAuthMethod::CliHosted,
+        auth_state: ProviderAuthState::SignedIn,
+        account_label: Some("verified@example.com / Example Workspace".into()),
+        base_url: None,
+        default_model: None,
+        default_reasoning_effort: None,
+        enabled: true,
+        is_default: false,
+        has_api_key: false,
+        api_key_env_var: None,
+        last_checked_at: Some(now),
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    let thread = engine
+        .create_thread_with_options(
+            &agent.id,
+            "pinned reserve thread",
+            Some(&repo_path),
+            opensui_engine::provider_control::CreateThreadExecutionOptions {
+                provider_instance_id: Some(Some("pinst-verified-reserve".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let snap = |account: &str, used: f64, email: Option<&str>| {
+        let mut body = json!({"provider":"mock", "snapshot": {
+            "provider_account_id": account,
+            "checked_at": chrono::Utc::now(),
+            "windows": [{
+                "id": "session", "kind": "session", "label": "session",
+                "used_percent": used,
+                "resets_at": chrono::Utc::now() + chrono::Duration::minutes(30),
+                "window_duration_mins": 300,
+                "model_ids": ["mock-model"], "provider_ids": null,
+                "unit": "percent_only", "used_amount": null, "limit_amount": null
+            }],
+            "reset_credits": null, "zero_spend_cap": false,
+            "evidence": "native_exact", "staleness_seconds": 0,
+            "unavailable": null, "raw_hash": null
+        }});
+        if let Some(email) = email {
+            body["account_email"] = json!(email);
+        }
+        body
+    };
+    engine
+        .ingest_quota_snapshot(snap("acct-exhausted", 90.0, Some("verified@example.com")))
+        .await
+        .unwrap();
+    engine
+        .ingest_quota_snapshot(snap("acct-fresh-sibling", 20.0, Some("other@example.com")))
+        .await
+        .unwrap();
+
+    let deferred = engine
+        .execute_turn(&thread.id, "background work", CreatedBy::System, false)
+        .await;
+    let err =
+        deferred.expect_err("exhausted verified pinned account must defer despite fresh sibling");
+    assert!(
+        err.to_string().contains("human quota reserve"),
+        "unexpected error: {err}"
+    );
+    let usage_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ?")
+            .bind(&thread.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        usage_count, 0,
+        "reserve-deferred turn must not record usage"
+    );
+}
+
+/// P1-11/W7-4: a human takeover landing while the provider executes must cancel/preempt
+/// the turn and commit zero post-takeover assistant messages or checkpoints. The usage
+/// ledger instead records one explicit UNAVAILABLE row because exact usage is unknowable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
     let tmp = tempfile::tempdir().unwrap();
@@ -925,7 +1033,7 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
         "preempted turn must not succeed after takeover"
     );
 
-    // Zero post-takeover writes: no assistant message, no usage rows for this turn.
+    // No post-takeover assistant text; interrupted usage is explicit unknown evidence.
     let assistant_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant'",
     )
@@ -937,13 +1045,31 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
         assistant_count, 0,
         "post-takeover assistant message committed"
     );
-    let usage_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ?")
-            .bind(&thread.id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(usage_count, 0, "post-takeover usage row committed");
+    let usage_rows = sqlx::query(
+        "SELECT usage_status, uncached_input_tokens, output_tokens FROM usage_ledger WHERE thread_id = ?",
+    )
+    .bind(&thread.id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        usage_rows.len(),
+        1,
+        "cancelled turn must have exactly one usage row"
+    );
+    let usage_row = &usage_rows[0];
+    assert_eq!(
+        sqlx::Row::try_get::<String, _>(usage_row, "usage_status").unwrap(),
+        "UNAVAILABLE"
+    );
+    assert_eq!(
+        sqlx::Row::try_get::<i64, _>(usage_row, "uncached_input_tokens").unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::Row::try_get::<i64, _>(usage_row, "output_tokens").unwrap(),
+        0
+    );
     let stream_chunk_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM orchestration_events WHERE thread_id = ? AND event_type = 'stream.chunk'",
     )

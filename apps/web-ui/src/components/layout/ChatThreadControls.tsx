@@ -146,7 +146,7 @@ export function ThreadExecutionSwitcher({ thread, agent }: { thread: Thread; age
         provider_instance_id: instanceId || null,
         model: model.trim(),
         reasoning_effort: effort,
-        start_fresh_session: fresh,
+        reset_session: fresh,
       });
       notify(`Thread execution switched to ${providerId} · ${model} · ${effort}.`, 'success');
       setOpen(false);

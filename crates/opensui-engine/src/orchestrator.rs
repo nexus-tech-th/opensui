@@ -139,6 +139,8 @@ pub struct OrchestratorEngine {
     /// opaque ciphertext IDs only — never plaintext provider API keys.
     pub(crate) provider_api_key_ids: std::sync::RwLock<HashMap<String, String>>,
     pub(crate) provider_api_key_index_path: Option<PathBuf>,
+    /// Private root containing one managed credential HOME per explicit hosted provider instance.
+    pub(crate) provider_credential_root: PathBuf,
     /// Exact provider credential environment names injected for each active turn. This
     /// turn-local snapshot makes failover stripping independent of concurrent provider
     /// instance update/delete metadata changes.
@@ -286,7 +288,9 @@ struct AbortOnDrop<T> {
 
 impl<T> AbortOnDrop<T> {
     fn new(handle: tokio::task::JoinHandle<T>) -> Self {
-        Self { handle: Some(handle) }
+        Self {
+            handle: Some(handle),
+        }
     }
     fn as_mut(&mut self) -> &mut tokio::task::JoinHandle<T> {
         self.handle.as_mut().expect("task handle present")
@@ -395,6 +399,10 @@ impl OrchestratorEngine {
         let provider_api_key_index_path = worktrees_dir
             .parent()
             .map(|p| p.join("provider-secret-ids.json"));
+        let provider_credential_root = worktrees_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("provider-credentials");
         let provider_api_key_ids = crate::provider_control::load_provider_api_key_id_index(
             provider_api_key_index_path.as_deref(),
         );
@@ -457,6 +465,7 @@ impl OrchestratorEngine {
             provider_auth_sessions: std::sync::Mutex::new(HashMap::new()),
             provider_api_key_ids: std::sync::RwLock::new(provider_api_key_ids),
             provider_api_key_index_path,
+            provider_credential_root,
             turn_provider_credential_names: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -575,6 +584,87 @@ impl OrchestratorEngine {
             }
         }
         cancelled
+    }
+
+    /// Build the durable exact-usage row for a provider response that completed. This is
+    /// independent of assistant-message/checkpoint visibility so a completed response can
+    /// still be accounted when a human takeover discards its user-visible effects.
+    #[allow(clippy::too_many_arguments)]
+    async fn completed_turn_usage_entry(
+        &self,
+        agent_id: &str,
+        thread: &Thread,
+        delegated_task_id: Option<&str>,
+        dedupe_seq: i64,
+        turn_seq: Option<i64>,
+        used_provider: &str,
+        used_model: &str,
+        resp: &opensui_acp::ProviderTurnResponse,
+        failed_over: bool,
+        used_instance_id: Option<&str>,
+        discarded_by_takeover: bool,
+        bound_account_id: Option<&str>,
+    ) -> EngineResult<UsageLedgerEntry> {
+        let mut usage_entry =
+            UsageLedgerEntry::new(agent_id, &thread.id, used_provider, used_model);
+        usage_entry.turn_seq = turn_seq;
+        usage_entry.delegated_task_id = delegated_task_id.map(str::to_string);
+        usage_entry.provider_instance_id = used_instance_id.map(str::to_string);
+        usage_entry.provider_session_id = Some(resp.provider_session_id.clone());
+        usage_entry.native_session_id = Some(resp.provider_session_id.clone());
+        usage_entry.executed_model = Some(used_model.to_string());
+        usage_entry.reasoning_effort = Some(thread.reasoning_effort.clone());
+        usage_entry.uncached_input_tokens = resp.usage.uncached_input_tokens as i64;
+        usage_entry.cached_input_tokens = resp.usage.cached_input_tokens as i64;
+        usage_entry.output_tokens = resp.usage.output_tokens as i64;
+        usage_entry.reasoning_tokens = resp.usage.reasoning_tokens as i64;
+        usage_entry.usage_scope = if delegated_task_id.is_some() {
+            UsageScope::NativeSubagents
+        } else {
+            UsageScope::MainAgent
+        };
+        usage_entry.provider_account_id = if let Some(instance_id) = used_instance_id {
+            match self.db.get_provider_instance(instance_id).await {
+                Ok(instance) => {
+                    self.verified_quota_account_id_for_instance(&instance)
+                        .await?
+                }
+                Err(_) => None,
+            }
+        } else if used_provider == thread.provider {
+            bound_account_id.map(str::to_string)
+        } else {
+            let mut failover_account: Option<String> = None;
+            if let Ok(accounts) = self
+                .quota_repo
+                .list_provider_accounts(Some(used_provider), true)
+                .await
+            {
+                let mut best: Option<(String, f64)> = None;
+                for account in &accounts {
+                    if let Ok(Some(stored)) = self.quota_repo.latest_snapshot(&account.id).await {
+                        let remaining = stored
+                            .snapshot
+                            .worst_window()
+                            .map(|w| w.remaining_percent())
+                            .unwrap_or(0.0);
+                        if best.as_ref().map(|(_, r)| remaining > *r).unwrap_or(true) {
+                            best = Some((account.id.clone(), remaining));
+                        }
+                    }
+                }
+                failover_account = best.map(|(id, _)| id);
+            }
+            failover_account
+        };
+        usage_entry.dedupe_key = Some(format!("engine-turn:{}:{dedupe_seq}", thread.id));
+        usage_entry.metadata = self.vault.redaction().redact_json(&json!({
+            "failed_over": failed_over,
+            "resumed_existing_session": resp.resumed_existing_session,
+            "discarded_by_takeover": discarded_by_takeover,
+        }));
+        PricingEngine::default().price_entry(&mut usage_entry);
+        Ok(usage_entry)
     }
 
     pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1314,13 +1404,29 @@ impl OrchestratorEngine {
 
         let redacted_prompt = self.vault.redaction().redact_text(prompt);
 
+        // Resolve the instance binding before quota reserve evaluation and before any
+        // user-visible state transition so disabled, missing, or cross-provider bindings
+        // fail closed without writing a turn.
+        let execution_instance = self
+            .resolve_execution_provider_instance(
+                &thread.provider,
+                thread.provider_instance_id.as_deref(),
+            )
+            .await?;
+        let verified_instance_account_id = if let Some(instance) = &execution_instance {
+            self.verified_quota_account_id_for_instance(instance)
+                .await?
+        } else {
+            None
+        };
+
         // Autonomous/background work must preserve at least the configured 20% human
         // interactive reserve. The reserve is evaluated against the CONCRETE execution
         // account the turn is bound to — never against "any account with headroom", which
         // would let a turn silently drain an already-exhausted account just because a
-        // sibling account is fresh. Binding resolution: (1) sticky continuity binding from
-        // this thread's own attributed usage-ledger history, (2) router selection of the
-        // enabled account with the most remaining headroom.
+        // sibling account is fresh. Provider-instance turns use only the account verified
+        // by provider identity evidence. Legacy no-instance execution keeps sticky-thread
+        // continuity first, then the enabled account with the most remaining headroom.
         let mut bound_account_id: Option<String> = None;
         {
             let accounts = self
@@ -1333,7 +1439,9 @@ impl OrchestratorEngine {
                     pairs.push((account.clone(), stored.snapshot));
                 }
             }
-            if !pairs.is_empty() {
+            if !pairs.is_empty()
+                && (execution_instance.is_none() || verified_instance_account_id.is_some())
+            {
                 let sticky: Option<String> = sqlx::query_scalar(
                     "SELECT provider_account_id FROM usage_ledger WHERE thread_id = ? AND provider = ? AND provider_account_id IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
                 )
@@ -1342,7 +1450,11 @@ impl OrchestratorEngine {
                 .fetch_optional(self.db.pool())
                 .await?
                 .flatten();
-                let chosen = if let Some(bound) = sticky {
+                let chosen = if let Some(verified) = verified_instance_account_id.as_deref() {
+                    pairs.iter().find(|(a, _)| a.id == verified)
+                } else if execution_instance.is_some() {
+                    None
+                } else if let Some(bound) = sticky {
                     pairs.iter().find(|(a, _)| a.id == bound).or_else(|| {
                         pairs.iter().max_by(|(_, sa), (_, sb)| {
                             let ra = sa
@@ -1387,7 +1499,7 @@ impl OrchestratorEngine {
                 if !has_headroom && matches!(created_by, CreatedBy::User) {
                     has_headroom = true;
                 }
-                if !has_headroom {
+                if !has_headroom && execution_instance.is_none() {
                     // Ask the real SmartModelRouter for a reserve-aware backup before deferring.
                     // route_task is the shared control-plane adapter that builds candidates from
                     // live quota snapshots and persists an explainable routing decision.
@@ -1475,15 +1587,6 @@ impl OrchestratorEngine {
                 }
             }
         }
-
-        // Resolve the instance binding before any user-visible state transition so disabled,
-        // missing, or cross-provider bindings fail closed without writing a turn.
-        let _execution_instance = self
-            .resolve_execution_provider_instance(
-                &thread.provider,
-                thread.provider_instance_id.as_deref(),
-            )
-            .await?;
 
         let role = match created_by {
             CreatedBy::SubagentWakeup => MessageRole::SubagentResult,
@@ -1845,6 +1948,7 @@ impl OrchestratorEngine {
             redaction: turn_redaction.clone(),
             secret_env,
             allow_host_auth_files: true,
+            managed_credential_root: None,
             on_delta: Some(on_delta),
         };
         // Redeem the effective instance's key only after the turn-local redactor exists,
@@ -1921,29 +2025,43 @@ impl OrchestratorEngine {
         // if an adapter keeps running after its task is aborted.
         let output_cancelled_for_takeover = Arc::clone(&output_cancelled);
         let redactor_for_takeover = Arc::clone(&stream_redactor);
-        let cancelled = tokio::select! {
+        let (cancelled, cancel_signalled) = tokio::select! {
             biased;
             _ = wait_turn_cancelled(&mut cancel_rx) => {
                 {
                     let _guard = redactor_for_takeover.lock().expect("stream redactor lock");
                     output_cancelled_for_takeover.store(true, Ordering::SeqCst);
                 }
+                // If the provider task had already completed, abort is a no-op and its exact
+                // usage remains recoverable even though user-visible output must be discarded.
+                let already_finished = execution.as_mut().is_finished();
                 execution.as_mut().abort();
-                None
+                let completed = if already_finished {
+                    match execution.as_mut().await {
+                        Ok(result) => Some(result),
+                        Err(err) => Some(Err(ProviderError::ExecutionFailed {
+                            provider: execution_provider_label.clone(),
+                            message: format!("provider execution task failed: {err}"),
+                        })),
+                    }
+                } else {
+                    None
+                };
+                (completed, true)
             }
             res = execution.as_mut() => {
-                match res {
+                (match res {
                     Ok(result) => Some(result),
                     Err(err) => Some(Err(ProviderError::ExecutionFailed {
                         provider: execution_provider_label.clone(),
                         message: format!("provider execution task failed: {err}"),
                     })),
-                }
+                }, false)
             }
         };
         // P0-1: flush redaction holdback only when execution itself completed. A takeover
         // must discard held-back provider text rather than emitting it after cancellation.
-        if cancelled.is_some() {
+        if cancelled.is_some() && !cancel_signalled {
             flush_streaming();
         }
         drop(flush_streaming);
@@ -1958,6 +2076,28 @@ impl OrchestratorEngine {
             let mut stream_collector = stream_collector;
             stream_collector.as_mut().abort();
             let _ = stream_collector.as_mut().await;
+            // The provider was interrupted before producing a completed usage response.
+            // Record that fact explicitly as UNAVAILABLE; zero-valued numeric columns are
+            // placeholders constrained by the schema, not exact/zero measured usage.
+            let mut unavailable_usage =
+                UsageLedgerEntry::new(&agent.id, &thread.id, &thread.provider, &thread.model);
+            unavailable_usage.provider_instance_id = primary_instance_id.clone();
+            unavailable_usage.usage_status = opensui_quota::UsageStatus::Unavailable;
+            unavailable_usage.usage_scope = if child_task.is_some() {
+                UsageScope::NativeSubagents
+            } else {
+                UsageScope::MainAgent
+            };
+            unavailable_usage.dedupe_key =
+                Some(format!("engine-turn:{}:{}", thread.id, user_msg.seq));
+            unavailable_usage.metadata = json!({
+                "cancelled_before_completion": true,
+                "actual_usage_unknown": true,
+            });
+            let _ = self
+                .quota_repo
+                .insert_usage_ledger_entry(&unavailable_usage)
+                .await?;
             self.db
                 .update_thread_state(&thread.id, WorkState::Idle)
                 .await?;
@@ -1991,9 +2131,9 @@ impl OrchestratorEngine {
         .fetch_optional(self.db.pool())
         .await?;
         let pending_takeover_intent = slot.takeover_intent.load(Ordering::SeqCst);
-        if let Some(takeover_id) = post_takeover.or_else(|| {
-            pending_takeover_intent.then(|| "pending-takeover-insert".to_string())
-        }) {
+        if let Some(takeover_id) = post_takeover
+            .or_else(|| pending_takeover_intent.then(|| "pending-takeover-insert".to_string()))
+        {
             {
                 let _guard = stream_redactor.lock().expect("stream redactor lock");
                 output_cancelled.store(true, Ordering::SeqCst);
@@ -2008,6 +2148,27 @@ impl OrchestratorEngine {
             let mut stream_collector = stream_collector;
             stream_collector.as_mut().abort();
             let _ = stream_collector.as_mut().await;
+            if let Ok((used_provider, used_model, resp, failed_over, used_instance_id)) = &result {
+                let usage_entry = self
+                    .completed_turn_usage_entry(
+                        &agent.id,
+                        &thread,
+                        child_task.as_ref().map(|task| task.id.as_str()),
+                        user_msg.seq,
+                        None,
+                        used_provider,
+                        used_model,
+                        resp,
+                        *failed_over,
+                        used_instance_id.as_deref(),
+                        true,
+                        bound_account_id.as_deref(),
+                    )
+                    .await?;
+                self.quota_repo
+                    .insert_usage_ledger_entry(&usage_entry)
+                    .await?;
+            }
             let _ = self
                 .db
                 .append_event(
@@ -2092,66 +2253,22 @@ impl OrchestratorEngine {
                 // Exact per-turn usage ledger. Provider-reported cost remains authoritative when
                 // adapters supply it; otherwise public/model pricing is applied only as an explicit
                 // model-priced estimate. Token counts are exact adapter-reported usage either way.
-                let mut usage_entry =
-                    UsageLedgerEntry::new(&agent.id, &thread.id, &used_provider, &used_model);
-                usage_entry.turn_seq = Some(assistant_msg.seq);
-                usage_entry.delegated_task_id = child_task.as_ref().map(|task| task.id.clone());
-                usage_entry.provider_instance_id = used_instance_id;
-                usage_entry.provider_session_id = Some(resp.provider_session_id.clone());
-                usage_entry.native_session_id = Some(resp.provider_session_id.clone());
-                usage_entry.executed_model = Some(used_model.clone());
-                usage_entry.reasoning_effort = Some(thread.reasoning_effort.clone());
-                usage_entry.uncached_input_tokens = resp.usage.uncached_input_tokens as i64;
-                usage_entry.cached_input_tokens = resp.usage.cached_input_tokens as i64;
-                usage_entry.output_tokens = resp.usage.output_tokens as i64;
-                usage_entry.reasoning_tokens = resp.usage.reasoning_tokens as i64;
-                usage_entry.usage_scope = if child_task.is_some() {
-                    UsageScope::NativeSubagents
-                } else {
-                    UsageScope::MainAgent
-                };
-                // P1-13 R3b: the bound account only applies when execution actually
-                // ran on the provider it was bound to. Runtime failover to a backup
-                // provider re-resolves THAT provider's best-headroom account for
-                // attribution (or records none for local/unmetered providers).
-                // P1-5 R3c: the duplicate outer `used_provider == thread.provider` gate
-                // that made this else branch unreachable is removed — failover
-                // attribution genuinely executes when the router/provider fails over.
-                usage_entry.provider_account_id = if used_provider == thread.provider {
-                    bound_account_id.clone()
-                } else {
-                    let mut failover_account: Option<String> = None;
-                    if let Ok(accounts) = self
-                        .quota_repo
-                        .list_provider_accounts(Some(&used_provider), true)
-                        .await
-                    {
-                        let mut best: Option<(String, f64)> = None;
-                        for account in &accounts {
-                            if let Ok(Some(stored)) =
-                                self.quota_repo.latest_snapshot(&account.id).await
-                            {
-                                let remaining = stored
-                                    .snapshot
-                                    .worst_window()
-                                    .map(|w| w.remaining_percent())
-                                    .unwrap_or(0.0);
-                                if best.as_ref().map(|(_, r)| remaining > *r).unwrap_or(true) {
-                                    best = Some((account.id.clone(), remaining));
-                                }
-                            }
-                        }
-                        failover_account = best.map(|(id, _)| id);
-                    }
-                    failover_account
-                };
-                usage_entry.dedupe_key =
-                    Some(format!("engine-turn:{}:{}", thread.id, assistant_msg.seq));
-                usage_entry.metadata = self.vault.redaction().redact_json(&json!({
-                    "failed_over": failed_over,
-                    "resumed_existing_session": resp.resumed_existing_session,
-                }));
-                PricingEngine::default().price_entry(&mut usage_entry);
+                let usage_entry = self
+                    .completed_turn_usage_entry(
+                        &agent.id,
+                        &thread,
+                        child_task.as_ref().map(|task| task.id.as_str()),
+                        user_msg.seq,
+                        Some(assistant_msg.seq),
+                        &used_provider,
+                        &used_model,
+                        &resp,
+                        failed_over,
+                        used_instance_id.as_deref(),
+                        false,
+                        bound_account_id.as_deref(),
+                    )
+                    .await?;
                 self.quota_repo
                     .insert_usage_ledger_entry(&usage_entry)
                     .await?;

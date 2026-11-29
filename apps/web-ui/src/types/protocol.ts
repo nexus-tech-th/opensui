@@ -567,7 +567,7 @@ export interface UpdateThreadExecutionRequest {
   provider_instance_id?: string | null;
   model?: string;
   reasoning_effort?: string;
-  start_fresh_session?: boolean;
+  reset_session?: boolean;
 }
 
 export const MISSION_KINDS = [

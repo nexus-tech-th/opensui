@@ -34,6 +34,7 @@ fn request(endpoint_url: Option<String>) -> ProviderTurnRequest {
         redaction: RedactionRegistry::new(),
         secret_env,
         allow_host_auth_files: true,
+        managed_credential_root: None,
         on_delta: None,
     }
 }
@@ -260,8 +261,9 @@ async fn local_adapter_ignores_http_proxy_environment_so_dns_pinning_holds() {
     std::env::set_var("HTTP_PROXY", &proxy_url);
     std::env::set_var("ALL_PROXY", &proxy_url);
 
-    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"direct-pinned\"}}]}\n\ndata: [DONE]\n\n"
-        .to_string();
+    let body =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"direct-pinned\"}}]}\n\ndata: [DONE]\n\n"
+            .to_string();
     let base = start_fixed_response_server("200 OK", body);
     let response = LocalOpenAiAdapter::with_base_url("http://127.0.0.1:1/unused")
         .execute_turn(request(Some(base)))
