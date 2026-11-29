@@ -205,6 +205,12 @@ opensui pr review <pr-id> --decision approve --comment "Looks good"
 
 For an application that requires a key or access token, obtain it from the provider and save it in the application's Vault field. Run **Test & Discover**, choose which Droplets may use the application, and grant them the individual tools they need. The daemon checks both permissions on each Droplet call.
 
+`opensui apps permissions <id>` lists the current grants. To replace them, repeat `--allow` for every tool that should keep access. Use `--clear` to revoke all tool grants.
+
+Local stdio apps run on the daemon host. They require Linux, Bubblewrap and permission to create user namespaces.
+
+If an install receipt is lost, repeat `apps install` or `apps add` with the same `--request-id <UUID>` to recover the installation. After uninstalling, use a new request ID to reinstall.
+
 When developing from a checkout without installing the binary, prefix these as `cargo run -p opensui-cli -- ...`. If a command reports that an endpoint is missing, restart the daemon from the same commit as the CLI; the client intentionally fails closed instead of emulating control-plane writes offline.
 
 The only direct-SQLite inspection escape hatch is:

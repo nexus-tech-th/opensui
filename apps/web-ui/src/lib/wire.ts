@@ -7,6 +7,8 @@ import {
   MISSION_KINDS,
   MISSION_STATUSES,
   type AccessPolicy,
+  type InstalledApplication,
+  type UpdateApplicationRequest,
   type ConnectDeviceDto,
   type MissionKind,
   type MissionStatus,
@@ -15,6 +17,17 @@ import {
   type SandboxCapabilitiesDto,
   type ThreadMessage,
 } from '../types/protocol';
+
+export function applicationWiringChanged(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
+  const { args, header_prefixes: prefixes } = patch;
+  return (patch.transport !== undefined && patch.transport !== app.transport)
+    || (patch.url !== undefined && patch.url !== app.url)
+    || (patch.command !== undefined && patch.command !== app.command)
+    || (patch.auth_kind !== undefined && patch.auth_kind !== app.auth_kind)
+    || (args !== undefined && (args.length !== app.args.length || args.some((arg, i) => arg !== app.args[i])))
+    || (prefixes !== undefined && (Object.keys(prefixes).length !== Object.keys(app.header_prefixes).length
+      || Object.entries(prefixes).some(([key, prefix]) => app.header_prefixes[key] !== prefix)));
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

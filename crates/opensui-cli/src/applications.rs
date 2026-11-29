@@ -2,9 +2,10 @@ use std::io::{self, IsTerminal, Read};
 
 use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
-use opensui_cli::client::{encode_uri_component, DaemonClient};
+use opensui_cli::client::{encode_uri_component, DaemonClient, DaemonErrorKind};
 use reqwest::Method;
 use serde_json::{json, Value};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const API: &str = "/api/applications";
@@ -16,9 +17,18 @@ pub enum ApplicationAction {
     /// Show available applications and their install slugs
     Catalog,
     /// Install a catalog application using its defaults
-    Install { slug: String },
+    Install {
+        slug: String,
+        /// Reuse the UUID of a previous attempt to install this application
+        #[arg(long)]
+        request_id: Option<Uuid>,
+    },
     /// Install a custom application using a JSON object piped on stdin
-    Add,
+    Add {
+        /// Reuse the UUID of a previous attempt to install this application
+        #[arg(long)]
+        request_id: Option<Uuid>,
+    },
     /// Update configuration, write-only credentials or Droplet access using JSON on stdin
     Update { application_id: String },
     /// Connect to an installed application and discover its tools
@@ -70,17 +80,50 @@ fn application_path(id: &str) -> Result<String> {
     Ok(format!("{API}/{}", encode_uri_component(id)))
 }
 
-async fn write_config(client: &DaemonClient, method: Method, path: &str) -> Result<()> {
-    let response = client.write_private(method, path, &read_object()?).await?;
-    // An incompatible daemon could reflect credential values even on a successful write.
+fn check_receipt(response: &Value) -> Result<()> {
     ensure!(
         response
             .pointer("/application/id")
             .is_some_and(Value::is_string),
         "The daemon returned an invalid application receipt."
     );
-    println!("Application saved. Run `opensui apps list` to see its ID and status.");
     Ok(())
+}
+
+async fn install(
+    client: &DaemonClient,
+    mut body: Value,
+    request_id: Option<Uuid>,
+) -> Result<Value> {
+    let body_id = body
+        .get("client_request_id")
+        .filter(|id| !id.is_null())
+        .map(|id| {
+            id.as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .context("client_request_id must be a UUID.")
+        })
+        .transpose()?;
+    ensure!(
+        request_id.is_none() || body_id.is_none() || request_id == body_id,
+        "--request-id and client_request_id must agree."
+    );
+    let id = request_id.or(body_id).unwrap_or_else(Uuid::new_v4);
+    body["client_request_id"] = json!(id);
+    let send = || client.write_private(Method::POST, API, &body);
+    let mut reply = send().await;
+    if reply.as_ref().is_err_and(|err| {
+        matches!(
+            err.kind(),
+            DaemonErrorKind::Unreachable | DaemonErrorKind::InvalidResponse
+        )
+    }) {
+        reply = send().await;
+    }
+    let retry = || format!("To retry this installation, reuse --request-id {id}.");
+    let response = reply.with_context(retry)?;
+    check_receipt(&response).with_context(retry)?;
+    Ok(response)
 }
 
 pub async fn run(client: &DaemonClient, action: ApplicationAction) -> Result<()> {
@@ -98,11 +141,22 @@ pub async fn run(client: &DaemonClient, action: ApplicationAction) -> Result<()>
                 .context("The daemon returned an invalid application directory.")?;
             entries.take()
         }
-        ApplicationAction::Install { slug } => client.post(API, &json!({ "slug": slug })).await?,
-        ApplicationAction::Add => return write_config(client, Method::POST, API).await,
+        ApplicationAction::Install { slug, request_id } => {
+            install(client, json!({ "slug": slug }), request_id).await?
+        }
+        ApplicationAction::Add { request_id } => {
+            install(client, read_object()?, request_id).await?;
+            println!("Application saved. Run `opensui apps list` to see its ID and status.");
+            return Ok(());
+        }
         ApplicationAction::Update { application_id } => {
             let path = application_path(&application_id)?;
-            return write_config(client, Method::PATCH, &path).await;
+            let response = client
+                .write_private(Method::PATCH, &path, &read_object()?)
+                .await?;
+            check_receipt(&response)?;
+            println!("Application saved. Run `opensui apps list` to see its ID and status.");
+            return Ok(());
         }
         ApplicationAction::Probe { application_id } => {
             client

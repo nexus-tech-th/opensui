@@ -421,6 +421,8 @@ export interface ApplicationToolSummary {
   name: string;
   description: string | null;
   input_schema: unknown | null;
+  annotations?: Record<string, unknown>;
+  output_schema?: Record<string, unknown>;
 }
 
 export interface InstalledApplication {

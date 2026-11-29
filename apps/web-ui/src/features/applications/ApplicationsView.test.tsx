@@ -89,7 +89,7 @@ describe('Applications Hub', () => {
       slug: 'brave-search',
       transport: 'stdio',
       command: 'npx',
-      args: ['-y', '@brave/brave-search-mcp-server', '--transport', 'stdio'],
+      args: ['-y', '@brave/brave-search-mcp-server@2.2.0', '--transport', 'stdio'],
       auth_kind: 'api_key',
       credentials: { BRAVE_API_KEY: 'brave-live-secret' },
       agent_access_mode: 'all_agents',
@@ -292,10 +292,29 @@ describe('Applications Hub', () => {
     fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
     fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await dialog.findByRole('alert');
+    expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(0);
+    fireEvent.change(dialog.getByLabelText(/GitHub personal access token/), { target: { value: 'replacement-test-only' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')[0].body).toMatchObject({
       header_prefixes: { Authorization: 'Bearer ' },
+      credentials: { Authorization: 'replacement-test-only' },
     });
+  });
+
+  it('requires an explicit key decision before changing only the authentication method', async () => {
+    await renderApplications();
+    fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
+    fireEvent.change(dialog.getByLabelText('Authentication'), { target: { value: 'oauth_link' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    expect((await dialog.findByRole('alert')).textContent).toMatch(/Clear the stored keys/);
+    expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(0);
+    fireEvent.click(dialog.getByLabelText('Clear stored keys'));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
+    expect(daemon.callsTo('PATCH', '/api/applications/app_github')[0].body).toMatchObject({ auth_kind: 'oauth_link', clear_credentials: true });
   });
 
   it('preserves explicitly empty raw header markers on older HTTP records', async () => {

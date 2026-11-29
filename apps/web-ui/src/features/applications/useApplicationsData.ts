@@ -1,6 +1,7 @@
+import { applicationWiringChanged } from '../../lib/wire';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../lib/api';
-import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, demoApplicationHeaderPrefixes, demoApplicationWiringChanged } from '../../lib/demo-data';
+import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, demoApplicationHeaderPrefixes } from '../../lib/demo-data';
 import { isoNow, uid } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type {
@@ -184,7 +185,7 @@ export function useApplicationsData(): ApplicationsData {
     if (!existing) throw new Error('This application is no longer installed.');
     invalidatePendingListResponses();
     const rotated = Object.values(body.credentials ?? {}).some(Boolean);
-    const wiringChanged = demoApplicationWiringChanged(existing, body);
+    const wiringChanged = applicationWiringChanged(existing, body);
     const resetTools = wiringChanged || rotated || body.clear_credentials;
     const updated: InstalledApplication = {
       ...existing,

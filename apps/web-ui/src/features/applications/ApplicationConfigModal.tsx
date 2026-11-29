@@ -3,6 +3,7 @@ import { ExternalLink, FlaskConical, KeyRound, Loader2, LockKeyhole, ShieldCheck
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
+import { applicationWiringChanged } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type {
   Agent,
@@ -155,17 +156,23 @@ export function ApplicationConfigModal({
     }];
   }, [authKind, customCredentialKey, customHeaderPrefix, editing, entry, transport]);
 
-  const destinationHasChanged = useMemo(() => {
-    if (!editing) return false;
-    const nextUrl = transport === 'http' ? url.trim() : null;
-    const nextCommand = transport === 'stdio' ? command.trim() : null;
-    const nextArgs = transport === 'stdio' ? parseArgs(argsText) : [];
-    return editing.transport !== transport
-      || (editing.url ?? null) !== nextUrl
-      || (editing.command ?? null) !== nextCommand
-      || editing.args.length !== nextArgs.length
-      || editing.args.some((value, index) => value !== nextArgs[index]);
-  }, [argsText, command, editing, transport, url]);
+  const headerPrefixes: Record<string, string> = {};
+  for (const field of credentialFields) {
+    if (field.target !== 'header') continue;
+    const prefix = field.header_prefix ?? '';
+    headerPrefixes[field.key] = /^authorization$/i.test(field.key) && /^(basic|bearer)$/i.test(prefix)
+      ? `${prefix} ` : prefix;
+  }
+  const wiring = {
+    transport,
+    url: transport === 'http' ? url.trim() : null,
+    command: transport === 'stdio' ? command.trim() : null,
+    args: transport === 'stdio' ? parseArgs(argsText) : [],
+    auth_kind: authKind,
+    header_prefixes: headerPrefixes,
+  };
+  const wiringChanged = editing && applicationWiringChanged(editing, wiring);
+  const credentialChangeNotice = 'The connection or authentication settings changed. Clear the stored keys or enter replacement values for every credential field before saving.';
 
   const replacementCredentialsComplete = () => credentialFields.length > 0 && credentialFields.every((field) => Boolean(credentialRefs.current[field.key]?.value));
 
@@ -182,8 +189,8 @@ export function ApplicationConfigModal({
     if (!name.trim()) return 'Name the application first.';
     if (transport === 'http' && !url.trim()) return 'An HTTP MCP app needs a server URL.';
     if (transport === 'stdio' && !command.trim()) return 'A local stdio MCP app needs a command.';
-    if (editing?.has_credentials && destinationHasChanged && !clearStoredKeys && !replacementCredentialsComplete()) {
-      return 'The destination changed. Clear the stored keys or enter replacement values for every credential field before saving.';
+    if (editing?.has_credentials && wiringChanged && !clearStoredKeys && !replacementCredentialsComplete()) {
+      return credentialChangeNotice;
     }
     if (!editing && authKind === 'api_key' && credentialFields.length === 0) return 'This app needs one credential field.';
     return null;
@@ -191,19 +198,13 @@ export function ApplicationConfigModal({
 
   const collectCredentials = () => {
     const credentials: Record<string, string> = {};
-    const headerPrefixes: Record<string, string> = {};
     for (const field of credentialFields) {
       const input = credentialRefs.current[field.key];
       const value = input?.value ?? '';
       if (input) input.value = '';
       if (value) credentials[field.key] = value;
-      if (field.target === 'header') {
-        const prefix = field.header_prefix ?? '';
-        headerPrefixes[field.key] = /^authorization$/i.test(field.key) && /^(basic|bearer)$/i.test(prefix)
-          ? `${prefix} ` : prefix;
-      }
     }
-    return { credentials, headerPrefixes };
+    return credentials;
   };
 
   const save = async (event: FormEvent | null, probeAfter: boolean) => {
@@ -213,17 +214,12 @@ export function ApplicationConfigModal({
       setError(validationError);
       return;
     }
-    const { credentials, headerPrefixes } = collectCredentials();
+    const credentials = collectCredentials();
     const shared = {
       name: name.trim(),
       tagline: tagline.trim() || entry?.tagline || 'Custom MCP application',
       category: category.trim() || entry?.category || 'Custom',
-      transport,
-      url: transport === 'http' ? url.trim() : null,
-      command: transport === 'stdio' ? command.trim() : null,
-      args: transport === 'stdio' ? parseArgs(argsText) : [],
-      auth_kind: authKind,
-      header_prefixes: transport === 'http' ? headerPrefixes : {},
+      ...wiring,
       enabled,
       agent_access_mode: accessMode,
       allowed_agent_ids: accessMode === 'selected_agents' ? selectedAgentIds : [],
@@ -364,9 +360,9 @@ export function ApplicationConfigModal({
               </div>
             )}
             {storedCredential && <div className="chip w-fit" data-tone="good"><KeyRound className="size-3" /> Stored in Vault (enter a new value to rotate)</div>}
-            {storedCredential && destinationHasChanged && (
+            {storedCredential && wiringChanged && (
               <div className="rounded-xl bg-warn-soft px-3 py-2 text-[13px] text-warn">
-                The destination changed. Clear the stored keys or enter replacement values for every credential field before saving.
+                {credentialChangeNotice}
               </div>
             )}
             {authKind === 'api_key' || credentialFields.length > 0 ? (

@@ -2,10 +2,11 @@
  * An in-memory stand-in for `opensui serve` that follows the Wave 3 wire contract, records every
  * request, and lets a test fail or replace any single route.
  */
+import { applicationWiringChanged } from '../lib/wire';
 import { render, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
-import { demoApplicationHeaderPrefixes, demoApplicationWiringChanged, createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, defaultDroplet } from '../lib/demo-data';
+import { demoApplicationHeaderPrefixes, createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, defaultDroplet } from '../lib/demo-data';
 import { useWorkspace, WorkspaceProvider, type ConnectionMode } from '../state/workspace';
 import type {
   Agent,
@@ -282,6 +283,7 @@ export function createFakeDaemon() {
     pendingChannelActions: [] as PendingChannelActionRecord[],
   };
   const calls: RecordedCall[] = [];
+  let nextApplicationId = data.applications.length + 1;
   const overrides = new Map<string, Handler>();
   let offline = false;
   let sessionActive = false;
@@ -462,6 +464,7 @@ export function createFakeDaemon() {
           const existingId = data.applicationCreateRequests[clientRequestId];
           const existing = existingId ? data.applications.find((item) => item.id === existingId) : undefined;
           if (existing) return json({ application: existing });
+          if (existingId) return json({ error: 'installation_removed' }, 409);
         }
         const entry = data.applicationCatalog.find((item) => item.slug === body.slug);
         const credentials = body.credentials ?? {};
@@ -470,7 +473,7 @@ export function createFakeDaemon() {
         const authKind = body.auth_kind ?? entry?.auth_kind ?? 'none';
         const stamp = now();
         const application: InstalledApplication = {
-          id: `app_${data.applications.length + 1}`,
+          id: `app_${nextApplicationId++}`,
           slug: body.slug ?? null,
           name: body.name || entry?.name || 'Custom app',
           tagline: body.tagline ?? entry?.tagline ?? 'Custom MCP application',
@@ -525,7 +528,7 @@ export function createFakeDaemon() {
         const body = (call.body ?? {}) as UpdateApplicationRequest;
         const credentials = body.credentials ?? {};
         const rotated = Object.values(credentials).some((value) => Boolean(value));
-        const wiringChanged = demoApplicationWiringChanged(application, body);
+        const wiringChanged = applicationWiringChanged(application, body);
         const resetTools = wiringChanged || rotated || body.clear_credentials;
         application.has_credentials = !body.clear_credentials && (rotated || (!wiringChanged && application.has_credentials));
         const credentialKeys = [...new Set([

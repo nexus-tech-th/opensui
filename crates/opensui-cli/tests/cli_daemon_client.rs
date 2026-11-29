@@ -103,6 +103,13 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
             StatusCode::OK,
             json!({"applications":[{"id":"app_notes"}],"catalog":[{"slug":"notion"}]}),
         ),
+        ("POST", "/api/applications")
+            if serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["slug"]
+                == "retry-receipt"
+                && state.requests.lock().unwrap().len() == 1 =>
+        {
+            (StatusCode::CREATED, "incomplete receipt").into_response()
+        }
         ("POST", "/api/applications") => json_response(
             StatusCode::CREATED,
             json!({"application":{"id":"app_notes"}}),
@@ -238,10 +245,9 @@ async fn apps_cli_uses_catalog_slug_and_keeps_write_only_responses_private() {
     assert_success(&install);
     let recorded = server.requests();
     assert_eq!(recorded[1].path, "/api/applications");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&recorded[1].body).unwrap(),
-        json!({"slug":"notion"})
-    );
+    let body: serde_json::Value = serde_json::from_str(&recorded[1].body).unwrap();
+    assert_eq!(body["slug"], "notion");
+    assert!(uuid::Uuid::parse_str(body["client_request_id"].as_str().unwrap()).is_ok());
 
     for (id, expected_status) in [("app_notes", "400"), ("redirect", "307")] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_opensui"))
@@ -268,6 +274,36 @@ async fn apps_cli_uses_catalog_slug_and_keeps_write_only_responses_private() {
         assert!(!stderr.contains("fixture-value-7218"));
     }
     assert!(server.requests().iter().all(|r| r.path != "/unexpected"));
+}
+
+#[tokio::test]
+async fn apps_cli_retries_a_lost_receipt_with_the_same_install_id() {
+    let server = MockDaemon::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    write_daemon_token(temp.path());
+    assert_success(
+        &run_cli(
+            temp.path(),
+            &server.url,
+            &["apps", "install", "retry-receipt"],
+        )
+        .await,
+    );
+    let first = server.requests();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].body, first[1].body);
+    let body: serde_json::Value = serde_json::from_str(&first[0].body).unwrap();
+    let id = body["client_request_id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(id).is_ok());
+    assert_success(
+        &run_cli(
+            temp.path(),
+            &server.url,
+            &["apps", "install", "retry-receipt", "--request-id", id],
+        )
+        .await,
+    );
+    assert_eq!(server.requests()[2].body, first[0].body);
 }
 
 #[tokio::test]
