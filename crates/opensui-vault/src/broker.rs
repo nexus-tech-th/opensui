@@ -290,6 +290,51 @@ impl SecretBroker {
         String::from_utf8(plain_bytes).map_err(|_| VaultError::Crypto)
     }
 
+    /// Resolve a secret by opaque `sec_...` ID when a caller supplies a URI reference
+    /// (`opensui-secret://sec_...`), enforcing strict scope authorization: the secret must
+    /// belong either to the caller's exact `(thread_id, agent_id)` scope or to the
+    /// operator-global `("system", "system")` scope (created via `POST /api/secrets` without
+    /// a thread binding), and must not be consumed or expired.
+    pub fn resolve_secret_by_id_for_scope(
+        &self,
+        secret_id: &str,
+        thread_id: &str,
+        agent_id: &str,
+    ) -> Result<String, VaultError> {
+        let mut guard = self.entries.write().expect("vault lock");
+        let entry = guard
+            .get_mut(secret_id)
+            .ok_or(VaultError::NotFoundOrConsumed)?;
+
+        if entry.consumed {
+            return Err(VaultError::NotFoundOrConsumed);
+        }
+        if Utc::now() >= entry.expires_at {
+            return Err(VaultError::Expired);
+        }
+        let matches_thread_scope =
+            entry.scope.thread_id == thread_id && entry.scope.agent_id == agent_id;
+        let matches_global_operator_scope =
+            entry.scope.thread_id == "operator-global" && entry.scope.agent_id == "system";
+        if !matches_thread_scope && !matches_global_operator_scope {
+            return Err(VaultError::ScopeMismatch);
+        }
+
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let plain_bytes = cipher
+            .decrypt(Nonce::from_slice(&entry.nonce), entry.ciphertext.as_ref())
+            .map_err(|_| VaultError::Crypto)?;
+
+        if entry.one_use {
+            entry.consumed = true;
+            entry.ciphertext.clear();
+        }
+        drop(guard);
+        self.persist_entries();
+
+        String::from_utf8(plain_bytes).map_err(|_| VaultError::Crypto)
+    }
+
     /// Re-register plaintexts recovered from encrypted `vault_secrets` rows into the
     /// redaction registry after a daemon restart. SQLite only ever contains AEAD
     /// ciphertext; plaintext exists transiently in memory just long enough to seed

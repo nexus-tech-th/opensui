@@ -1530,3 +1530,615 @@ async fn mcp_send_teammate_message_with_recipient_thread_id_cannot_bypass_hop_li
         "final MCP reply must halt at hop 4: {nested:?}"
     );
 }
+
+#[tokio::test]
+async fn lowering_agent_access_policy_immediately_caps_existing_threads_and_delegations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    let captured_ceilings = Arc::new(Mutex::new(Vec::<AccessPolicy>::new()));
+    let captured_mcp_ceilings = Arc::new(Mutex::new(Vec::<AccessPolicy>::new()));
+    let cc = Arc::clone(&captured_ceilings);
+    let cm = Arc::clone(&captured_mcp_ceilings);
+    let engine_slot: Arc<Mutex<Option<Arc<OrchestratorEngine>>>> = Arc::new(Mutex::new(None));
+    let es = Arc::clone(&engine_slot);
+
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            cc.lock().unwrap().push(req.permission_ceiling);
+            if let (Some(tok), Some(eng)) = (
+                req.mcp_session_token.as_deref(),
+                es.lock().unwrap().as_ref(),
+            ) {
+                if let Some(claims) = eng.mcp_sessions().resolve(tok) {
+                    cm.lock().unwrap().push(claims.permission_ceiling);
+                }
+            }
+            Ok(response("done"))
+        }),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("daemon").join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    *engine_slot.lock().unwrap() = Some(Arc::clone(&engine));
+
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: "PolicyAgent".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            primary_provider: "mock".into(),
+            primary_model: "mock-model".into(),
+            reasoning_effort: "medium".into(),
+            workspace_path: repo_path.clone(),
+            standing_instructions: String::new(),
+            access_policy: AccessPolicy::FullAutoMerge,
+            busy_message_mode: BusyMessageMode::Queue,
+            droplet_config: SuiDropletConfig::default(),
+            backup_models: Vec::new(),
+            delegation_policy: Default::default(),
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_root_thread(&agent.id, "Existing thread", Some(&repo_path))
+        .await
+        .unwrap();
+    assert_eq!(thread.permission_ceiling, AccessPolicy::FullAutoMerge);
+
+    // Lower the agent's access policy after the thread already exists.
+    let patched = engine
+        .db()
+        .update_agent(&agent.id, &json!({ "access_policy": "WORKSPACE_ONLY" }))
+        .await
+        .unwrap();
+    assert_eq!(patched.access_policy, AccessPolicy::WorkspaceOnly);
+
+    engine
+        .execute_turn(&thread.id, "check policy", CreatedBy::User, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        captured_ceilings.lock().unwrap().as_slice(),
+        &[AccessPolicy::WorkspaceOnly]
+    );
+    assert_eq!(
+        captured_mcp_ceilings.lock().unwrap().as_slice(),
+        &[AccessPolicy::WorkspaceOnly]
+    );
+
+    // Delegating with a wider policy on that existing thread must now be rejected.
+    let err = engine
+        .spawn_delegated_task(
+            &thread.id,
+            DelegateTaskRequest {
+                client_request_id: None,
+                title: "Too wide".into(),
+                task: "Try wider access".into(),
+                role: DelegationRole::Implementation,
+                mode: DelegationMode::Async,
+                target: None,
+                isolation: IsolationMode::Shared,
+                base_ref: None,
+                target_paths: vec!["README.md".into()],
+                verify_command: None,
+                max_retries: 0,
+                requested_access_policy: Some(AccessPolicy::AutonomousPr),
+                output_schema: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds parent ceiling"),
+        "expected ceiling denial, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_submit_output_ask_user_routine_no_update_and_child_failure_redact_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    let custom_secret = "custom-vault-secret-value-xyz987654";
+    let ghp_secret = "ghp_1234567890abcdefghijklmnopqrstuv1234";
+
+    let providers = ProviderRegistry::new();
+    let cs = custom_secret.to_string();
+    let gs = ghp_secret.to_string();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |_req| {
+            Err(opensui_acp::ProviderError::ExecutionFailed {
+                provider: "mock".into(),
+                message: format!("stderr leaked {cs} and {gs}"),
+            })
+        }),
+    )));
+    let redaction = RedactionRegistry::new();
+    redaction.register_secret(custom_secret);
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("daemon").join("worktrees"),
+        redaction,
+        None,
+    );
+    let mut ws_rx = engine.subscribe_ws();
+    let (agent, parent) = agent_and_thread(&engine, &repo_path, "RedactionAgent").await;
+
+    let task = engine
+        .spawn_delegated_task(
+            &parent.id,
+            DelegateTaskRequest {
+                client_request_id: None,
+                title: "Child worker".into(),
+                task: "Do work".into(),
+                role: DelegationRole::General,
+                mode: DelegationMode::Async,
+                target: None,
+                isolation: IsolationMode::Shared,
+                base_ref: None,
+                target_paths: vec!["README.md".into()],
+                verify_command: None,
+                max_retries: 0,
+                requested_access_policy: None,
+                output_schema: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker_tok = engine.mcp_sessions().issue_token(
+        &task.child_thread_id,
+        &agent.id,
+        RuntimeInstructionsProfile::Worker,
+        AccessPolicy::WorkspaceOnly,
+    );
+    let routine_tok = engine.mcp_sessions().issue_token(
+        &parent.id,
+        &agent.id,
+        RuntimeInstructionsProfile::Routine,
+        AccessPolicy::WorkspaceOnly,
+    );
+    let mcp = opensui_mcp::McpServer::new(engine.mcp_sessions().clone(), engine.clone());
+
+    let submit_resp = mcp
+        .handle_rpc(
+            &worker_tok,
+            opensui_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "submit_output",
+                    "arguments": { "output": { "token": ghp_secret, "vault": custom_secret } }
+                }),
+            },
+        )
+        .await;
+    assert!(submit_resp.error.is_none());
+
+    let ask_resp = mcp
+        .handle_rpc(
+            &worker_tok,
+            opensui_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(2)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "ask_user",
+                    "arguments": {
+                        "title": format!("Approve {ghp_secret}"),
+                        "summary": format!("Found {custom_secret}"),
+                        "options": [format!("Use {ghp_secret}"), "Cancel"]
+                    }
+                }),
+            },
+        )
+        .await;
+    assert!(ask_resp.error.is_none());
+
+    let quiet_resp = mcp
+        .handle_rpc(
+            &routine_tok,
+            opensui_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(3)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "routine_no_update",
+                    "arguments": { "note": format!("quiet {ghp_secret} {custom_secret}") }
+                }),
+            },
+        )
+        .await;
+    assert!(quiet_resp.error.is_none());
+
+    // Run the failing child loop so provider stderr containing secrets enters task summary.
+    engine
+        .run_delegated_child_closed_loop(&task.id, &repo_path)
+        .await
+        .unwrap();
+
+    let updated_task = engine.db().get_delegated_task(&task.id).await.unwrap();
+    let out_json = updated_task.output_json.unwrap().to_string();
+    assert!(!out_json.contains(ghp_secret), "raw ghp in output_json: {out_json}");
+    assert!(!out_json.contains(custom_secret), "raw vault secret in output_json: {out_json}");
+    assert!(out_json.contains("[REDACTED"));
+
+    let summary = updated_task.summary.unwrap_or_default();
+    assert!(!summary.contains(ghp_secret), "raw ghp in child summary: {summary}");
+    assert!(!summary.contains(custom_secret), "raw vault secret in child summary: {summary}");
+
+    let attentions = engine.db().list_open_attention_items().await.unwrap();
+    let att_json = serde_json::to_string(&attentions).unwrap();
+    assert!(!att_json.contains(ghp_secret), "raw ghp in attention_items: {att_json}");
+    assert!(!att_json.contains(custom_secret), "raw vault secret in attention_items: {att_json}");
+
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT payload_json FROM orchestration_events WHERE event_type = 'routine.no_update'",
+    )
+    .fetch_all(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(!events.is_empty());
+    let events_joined = events.join("\n");
+    assert!(!events_joined.contains(ghp_secret));
+    assert!(!events_joined.contains(custom_secret));
+
+    while let Ok(evt) = ws_rx.try_recv() {
+        let serialized = serde_json::to_string(&evt).unwrap();
+        assert!(!serialized.contains(ghp_secret), "raw ghp in WS event: {serialized}");
+        assert!(!serialized.contains(custom_secret), "raw vault secret in WS event: {serialized}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_thread_organize_cannot_exit_plan_mode_on_sibling_thread() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let h = harness(&tmp).await;
+    let (agent, main_thread) = agent_and_thread(&h.engine, &repo_path, "PlanGuardAgent").await;
+    let sibling = h
+        .engine
+        .create_root_thread(&agent.id, "Plan sibling", Some(&repo_path))
+        .await
+        .unwrap();
+    // Human puts sibling thread into Plan mode.
+    h.engine
+        .organize_thread(
+            &sibling.id,
+            &ThreadOrganizeRequest {
+                action: ThreadOrganizeAction::SetInteractionMode,
+                snoozed_until: None,
+                interaction_mode: Some(InteractionMode::Plan),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Non-Plan orchestrator session tries to clear Plan mode on the sibling thread via MCP.
+    let tok = h.engine.mcp_sessions().issue_token(
+        &main_thread.id,
+        &agent.id,
+        RuntimeInstructionsProfile::Orchestrator,
+        AccessPolicy::FullAutoMerge,
+    );
+    let mcp = opensui_mcp::McpServer::new(h.engine.mcp_sessions().clone(), h.engine.clone());
+    for args in [
+        json!({ "thread_id": sibling.id, "action": "set_interaction_mode", "interaction_mode": "default" }),
+        json!({ "thread_id": sibling.id, "action": "pin", "interaction_mode": "default" }),
+    ] {
+        let resp = mcp
+            .handle_rpc(
+                &tok,
+                opensui_mcp::JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "tools/call".into(),
+                    params: json!({ "name": "thread_organize", "arguments": args }),
+                },
+            )
+            .await;
+        let is_err = resp
+            .result
+            .as_ref()
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        assert!(is_err, "MCP must refuse exiting Plan mode: {resp:?}");
+    }
+    let still_plan = h.engine.db().get_thread(&sibling.id).await.unwrap();
+    assert_eq!(still_plan.interaction_mode, InteractionMode::Plan);
+}
+
+#[tokio::test]
+async fn teammate_hop_count_persists_across_subagent_wakeup_turn_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let h = harness(&tmp).await;
+    let (alpha, t_alpha) = agent_and_thread(&h.engine, &repo_path, "AlphaHop").await;
+    let (beta, t_beta) = agent_and_thread(&h.engine, &repo_path, "BetaHop").await;
+
+    // Beta messages Alpha (hop 0); Alpha executes its mailbox wakeup turn.
+    let ping = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&beta.id),
+            &alpha.id,
+            Some(&t_alpha.id),
+            "start chain",
+            None,
+            true,
+            None,
+            Some(&t_beta.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ping.hop_count, 0);
+
+    // Pop and run the teammate wakeup on Alpha's thread.
+    let queued = h.engine.db().pop_next_mailbox(&t_alpha.id).await.unwrap().unwrap();
+    assert_eq!(queued.metadata["hop_count"], 0);
+    h.engine.start_background_workers();
+    // Re-enqueue so the background worker runs with teammate_wake binding.
+    let ping2 = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&beta.id),
+            &alpha.id,
+            Some(&t_alpha.id),
+            "wake with lineage",
+            None,
+            true,
+            None,
+            Some(&t_beta.id),
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let msgs = h.engine.db().list_latest_messages(&t_alpha.id, 10).await.unwrap();
+        if msgs.iter().any(|m| m.role == MessageRole::Assistant) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "wakeup turn did not run");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // Now run a subsequent SubagentWakeup turn on Alpha's thread (no explicit teammate_wake).
+    h.engine
+        .execute_turn(
+            &t_alpha.id,
+            "child finished",
+            CreatedBy::SubagentWakeup,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Replying without causation_id MUST still derive hop 1 (never reset to 0).
+    let reply = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&alpha.id),
+            &beta.id,
+            Some(&t_beta.id),
+            "reply after subagent wakeup",
+            None,
+            false,
+            None,
+            Some(&t_alpha.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.hop_count, 1,
+        "hop count must persist across non-user turn boundaries (ping2={})",
+        ping2.id
+    );
+
+    // A genuine human turn resets the lineage cleanly.
+    h.engine
+        .execute_turn(&t_alpha.id, "fresh human request", CreatedBy::User, false)
+        .await
+        .unwrap();
+    let fresh = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&alpha.id),
+            &beta.id,
+            Some(&t_beta.id),
+            "fresh chain after human turn",
+            None,
+            false,
+            None,
+            Some(&t_alpha.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.hop_count, 0);
+}
+
+#[tokio::test]
+async fn dropped_turn_future_revokes_mcp_token_and_recovers_thread_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    struct HangingAdapter {
+        captured_token: Arc<Mutex<Option<String>>>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl opensui_acp::ProviderAdapter for HangingAdapter {
+        fn provider_id(&self) -> &'static str {
+            "mock"
+        }
+        fn capabilities(&self) -> opensui_acp::ProviderCapabilities {
+            opensui_acp::ProviderCapabilities {
+                provider_id: "mock".into(),
+                display_name: "Hanging Mock".into(),
+                models: vec!["mock-model".into()],
+                supports_resume: true,
+                supports_native_compact: false,
+                supports_mcp: true,
+                binary_available: true,
+            }
+        }
+        async fn execute_turn(
+            &self,
+            req: opensui_acp::ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse, opensui_acp::ProviderError> {
+            *self.captured_token.lock().unwrap() = req.mcp_session_token.clone();
+            self.entered.notify_waiters();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let captured_token = Arc::new(Mutex::new(None));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(HangingAdapter {
+        captured_token: Arc::clone(&captured_token),
+        entered: Arc::clone(&entered),
+    }));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("daemon").join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (_agent, thread) = agent_and_thread(&engine, &repo_path, "DropGuardAgent").await;
+
+    let turn_engine = Arc::clone(&engine);
+    let tid = thread.id.clone();
+    let handle = tokio::spawn(async move {
+        let _ = turn_engine
+            .execute_turn(&tid, "hang forever", CreatedBy::User, false)
+            .await;
+    });
+
+    entered.notified().await;
+    let tok = captured_token.lock().unwrap().clone().expect("token issued");
+    assert!(engine.mcp_sessions().resolve(&tok).is_some());
+
+    // Abort/drop the turn future mid-flight (simulating dropped HTTP steer connection).
+    handle.abort();
+    let _ = handle.await;
+
+    assert!(
+        engine.mcp_sessions().resolve(&tok).is_none(),
+        "RAII guard must revoke MCP token when turn future is dropped"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let current = engine.db().get_thread(&thread.id).await.unwrap();
+        if current.work_state == WorkState::Idle {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "thread stayed stuck in {:?}",
+            current.work_state
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn fulfilled_secret_request_injects_scoped_env_into_turn_without_leaking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    let captured_secret_env = Arc::new(Mutex::new(std::collections::BTreeMap::<String, String>::new()));
+    let captured_prompt = Arc::new(Mutex::new(String::new()));
+    let cse = Arc::clone(&captured_secret_env);
+    let cp = Arc::clone(&captured_prompt);
+
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            *cse.lock().unwrap() = req.secret_env.clone();
+            *cp.lock().unwrap() = req.prompt.clone();
+            Ok(response("deployed safely"))
+        }),
+    )));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("daemon").join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (agent, thread) = agent_and_thread(&engine, &repo_path, "SecretEnvAgent").await;
+
+    let req = engine
+        .create_secret_request(
+            &thread.id,
+            &agent.id,
+            "Staging Deploy Token",
+            "Need deploy token for staging smoke test",
+            Some(900),
+        )
+        .await
+        .unwrap();
+    let secret_value = "staging_deploy_secret_top_secret_42";
+    engine
+        .fulfill_secret_request(&req.id, secret_value)
+        .await
+        .unwrap();
+
+    engine
+        .execute_turn(&thread.id, "run deploy", CreatedBy::User, false)
+        .await
+        .unwrap();
+
+    let env = captured_secret_env.lock().unwrap().clone();
+    assert_eq!(
+        env.get("OPENSUI_SECRET_STAGING_DEPLOY_TOKEN").map(String::as_str),
+        Some(secret_value)
+    );
+    assert!(!captured_prompt.lock().unwrap().contains(secret_value));
+    let messages = engine.db().list_latest_messages(&thread.id, 20).await.unwrap();
+    assert!(!serde_json::to_string(&messages).unwrap().contains(secret_value));
+}

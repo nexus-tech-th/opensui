@@ -7,8 +7,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use opensui_protocol::{AccessPolicy, SandboxTier};
 use opensui_sandbox::{
-    ExecSpec, NetworkPolicy, SandboxBackend, SandboxError, SandboxSpec, SandboxStream,
-    Tier0LocalBackend, Tier1LinuxBwrapBackend, Tier2RootlessContainerBackend,
+    validate_extra_mount, ExecSpec, ExtraBindMount, NetworkPolicy, SandboxBackend, SandboxError,
+    SandboxSpec, SandboxStream, Tier0LocalBackend, Tier1LinuxBwrapBackend,
+    Tier2RootlessContainerBackend,
 };
 use opensui_vault::RedactionRegistry;
 use opensui_worktree::SharedToolchainCachePool;
@@ -103,6 +104,39 @@ impl ProviderAdapter for MockProviderAdapter {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_executable_on_path(program: &str) -> Option<PathBuf> {
+    let direct = Path::new(program);
+    if direct.components().count() > 1 {
+        return is_executable_file(direct).then(|| direct.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn binary_exists(bin: &str) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -112,11 +146,7 @@ fn binary_exists(bin: &str) -> bool {
     if let Some(hit) = cache.lock().expect("provider probe cache").get(&key) {
         return *hit;
     }
-    let found = std::process::Command::new("which")
-        .arg(bin)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let found = resolve_executable_on_path(bin).is_some();
     cache
         .lock()
         .expect("provider probe cache")
@@ -206,6 +236,173 @@ struct CliRunOutput {
     timed_out: bool,
 }
 
+fn path_covered_by_base_mounts(path: &Path, canonical_workspace: Option<&Path>) -> bool {
+    if ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
+        .iter()
+        .any(|root| path.starts_with(root))
+    {
+        return true;
+    }
+    if let Some(ws) = canonical_workspace {
+        if path.starts_with(ws) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect whether a canonical user-installed binary lives inside a self-contained tool
+/// package tree (e.g. `~/.local/share/claude`, `~/.codex/packages`, `~/.opencode`,
+/// `~/.nvm`, `~/.fnm`, `~/.volta`, `~/.bun`, `~/.mise`, `~/.asdf`, `~/.npm-global`) so
+/// companion libraries/assets next to the executable are also mounted read-only.
+fn tool_package_root(canonical_binary: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home_canonical = home.canonicalize().unwrap_or(home);
+    let rel = canonical_binary.strip_prefix(&home_canonical).ok()?;
+    let components: Vec<_> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    match components.as_slice() {
+        [".local", "share", pkg, ..]
+            if matches!(
+                *pkg,
+                "claude" | "opencode" | "fnm" | "mise" | "pnpm" | "volta" | "nvm"
+            ) =>
+        {
+            Some(home_canonical.join(".local/share").join(pkg))
+        }
+        [".codex", "packages", ..] => Some(home_canonical.join(".codex/packages")),
+        [dir, ..]
+            if matches!(
+                *dir,
+                ".opencode" | ".nvm" | ".fnm" | ".volta" | ".bun" | ".asdf" | ".mise" | ".npm-global"
+            ) =>
+        {
+            Some(home_canonical.join(dir))
+        }
+        _ => None,
+    }
+}
+
+fn read_shebang_interpreter(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf).ok()?;
+    let header = std::str::from_utf8(&buf[..n]).ok()?;
+    let first_line = header.lines().next()?;
+    let rest = first_line.strip_prefix("#!")?.trim();
+    let mut parts = rest.split_whitespace();
+    let interp = parts.next()?;
+    if interp.ends_with("/env") {
+        // Skip flags like `-S` and take the target command name.
+        parts.find(|p| !p.starts_with('-')).map(str::to_string)
+    } else {
+        Some(interp.to_string())
+    }
+}
+
+fn push_validated_mount(mounts: &mut Vec<ExtraBindMount>, mount: ExtraBindMount) {
+    if !mount.source.exists() {
+        return;
+    }
+    if validate_extra_mount(&mount).is_err() {
+        return;
+    }
+    if !mounts
+        .iter()
+        .any(|existing| existing.target == mount.target && existing.read_only == mount.read_only)
+    {
+        mounts.push(mount);
+    }
+}
+
+fn push_executable_mounts(
+    mounts: &mut Vec<ExtraBindMount>,
+    program: &str,
+    canonical_workspace: Option<&Path>,
+    depth: u8,
+) {
+    if depth > 2 {
+        return;
+    }
+    let Some(resolved) = resolve_executable_on_path(program) else {
+        return;
+    };
+    let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+
+    if !path_covered_by_base_mounts(&canonical, canonical_workspace) {
+        if let Some(pkg_root) = tool_package_root(&canonical) {
+            if !path_covered_by_base_mounts(&pkg_root, canonical_workspace) {
+                push_validated_mount(
+                    mounts,
+                    ExtraBindMount::read_only(pkg_root.clone(), pkg_root),
+                );
+            }
+        }
+        push_validated_mount(
+            mounts,
+            ExtraBindMount::read_only(canonical.clone(), canonical.clone()),
+        );
+    }
+    if resolved != canonical && !path_covered_by_base_mounts(&resolved, canonical_workspace) {
+        // Bind the resolved executable file directly at the symlink's path so PATH lookup
+        // finds it without exposing unrelated siblings in ~/.local/bin.
+        push_validated_mount(mounts, ExtraBindMount::read_only(canonical.clone(), resolved));
+    }
+    if let Some(interp) = read_shebang_interpreter(&canonical) {
+        push_executable_mounts(mounts, &interp, canonical_workspace, depth + 1);
+    }
+}
+
+/// Build the minimal, fail-closed set of Tier-1 Bubblewrap extra mounts required so real
+/// user-installed provider CLIs (`claude`, `codex`, `opencode`, `gemini`), their scoped
+/// credential/state directories, and the `opensui mcp-bridge` binary work inside the
+/// default Tier-1 sandbox without ever exposing `$HOME`, `~/.ssh`, `~/.aws`, or `~/.gnupg`.
+fn provider_sandbox_mounts(
+    provider: &str,
+    program: &str,
+    include_mcp_bridge: bool,
+    working_dir: &Path,
+) -> Vec<ExtraBindMount> {
+    let mut mounts = Vec::new();
+    let canonical_workspace = working_dir.canonicalize().ok();
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let provider_paths: &[(&str, bool)] = match provider {
+            "claude-code" => &[(".claude", false), (".claude.json", false)],
+            "codex" => &[(".codex", false), (".config/codex", true)],
+            "opencode" => &[
+                (".opencode", true),
+                (".config/opencode", true),
+                (".local/share/opencode", false),
+                (".local/state/opencode", false),
+                (".cache/opencode", false),
+            ],
+            "gemini" => &[(".gemini", false), (".config/gemini", true)],
+            _ => &[],
+        };
+        for (rel, read_only) in provider_paths {
+            let path = home.join(rel);
+            let mount = if *read_only {
+                ExtraBindMount::read_only(path.clone(), path)
+            } else {
+                ExtraBindMount::read_write(path.clone(), path)
+            };
+            push_validated_mount(&mut mounts, mount);
+        }
+    }
+
+    push_executable_mounts(&mut mounts, program, canonical_workspace.as_deref(), 0);
+    if include_mcp_bridge {
+        let bridge = bridge_program();
+        push_executable_mounts(&mut mounts, &bridge, canonical_workspace.as_deref(), 0);
+    }
+
+    mounts
+}
+
 /// Execute a provider CLI through the exact requested sandbox tier. Tier 1/2 are
 /// fail-closed: this helper never silently falls back to Tier 0.
 async fn execute_provider_cli<F>(
@@ -221,7 +418,13 @@ where
     F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
 {
     let cache_pool = provider_cache_pool();
-    let redaction = RedactionRegistry::new();
+    let redaction = req.redaction.clone();
+    if let Some(token) = &req.mcp_session_token {
+        redaction.register_secret(token);
+    }
+    for value in req.secret_env.values() {
+        redaction.register_secret(value);
+    }
     let mut spec = SandboxSpec::new(
         format!("provider-{provider}-{}", Uuid::new_v4().simple()),
         &req.working_dir,
@@ -230,11 +433,23 @@ where
     spec.network_policy = NetworkPolicy::unrestricted();
     spec.container_image = std::env::var("OPENSUI_PROVIDER_CONTAINER_IMAGE").ok();
     spec.shared_cache_root = Some(cache_pool.root_dir().to_path_buf());
+    if req.sandbox_tier == SandboxTier::Tier1OsSandbox {
+        spec.extra_mounts = provider_sandbox_mounts(
+            provider,
+            program,
+            req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some(),
+            &req.working_dir,
+        );
+    }
 
     let mut exec = ExecSpec::new(command_string(program, &args));
     exec.timeout = cli_timeout();
     exec.stdin_text = stdin_text;
-    exec.env = extra_env;
+    // Inject thread-scoped vault secrets into the scrubbed child environment first, then
+    // overlay control-plane variables (MCP, config paths) so secrets can never clobber them.
+    let mut merged_env = req.secret_env.clone();
+    merged_env.extend(extra_env);
+    exec.env = merged_env;
 
     macro_rules! run_backend {
         ($backend:expr) => {{
@@ -286,6 +501,7 @@ fn check_cli_status(
     provider: &'static str,
     output: &CliRunOutput,
     resume_session_id: Option<&str>,
+    redaction: &RedactionRegistry,
 ) -> Result<(), ProviderError> {
     let lower = format!("{} {}", output.stdout, output.stderr).to_lowercase();
     if lower.contains("rate limit")
@@ -296,7 +512,7 @@ fn check_cli_status(
         return Err(ProviderError::UsageLimitExceeded {
             provider: provider.into(),
             resets_at: None,
-            message: output.stderr.trim().to_string(),
+            message: redaction.redact_text(output.stderr.trim()),
         });
     }
     if output.timed_out {
@@ -315,13 +531,14 @@ fn check_cli_status(
                 session_id: resume_session_id.unwrap_or_default().to_string(),
             });
         }
+        let raw_msg = if output.stderr.is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
         return Err(ProviderError::ExecutionFailed {
             provider: provider.into(),
-            message: if output.stderr.is_empty() {
-                output.stdout.clone()
-            } else {
-                output.stderr.clone()
-            },
+            message: redaction.redact_text(raw_msg),
         });
     }
     Ok(())
@@ -593,7 +810,12 @@ impl ProviderAdapter for ClaudeCliAdapter {
             forwarder,
         )
         .await?;
-        check_cli_status("claude-code", &output, req.resume_session_id.as_deref())?;
+        check_cli_status(
+            "claude-code",
+            &output,
+            req.resume_session_id.as_deref(),
+            &req.redaction,
+        )?;
 
         let mut final_event = None;
         let mut session_id = None;
@@ -776,7 +998,12 @@ impl ProviderAdapter for CodexCliAdapter {
             forwarder,
         )
         .await?;
-        check_cli_status("codex", &output, req.resume_session_id.as_deref())?;
+        check_cli_status(
+            "codex",
+            &output,
+            req.resume_session_id.as_deref(),
+            &req.redaction,
+        )?;
         let (session, text, usage, metadata) = parse_codex_result(&output.stdout);
         Ok(ProviderTurnResponse {
             provider_session_id: session
@@ -843,28 +1070,76 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
             "--model".into(),
             req.model.clone(),
         ];
-        if matches!(
-            req.permission_ceiling,
-            AccessPolicy::AutonomousPr | AccessPolicy::FullAutoMerge
-        ) {
-            args.push("--auto".into());
+        let mut config_obj = serde_json::Map::new();
+        match req.permission_ceiling {
+            AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => {
+                // Disable untrusted external plugins and inject explicit read-only deny
+                // rules via OPENCODE_CONFIG_CONTENT (highest precedence in OpenCode,
+                // overriding any repo-local opencode.json).
+                args.push("--pure".into());
+                config_obj.insert(
+                    "permission".into(),
+                    serde_json::json!({
+                        "*": "deny",
+                        "read": "allow",
+                        "glob": "allow",
+                        "grep": "allow",
+                        "list": "allow",
+                        "lsp": "allow",
+                        "todoread": "allow",
+                        "opensui_*": "allow",
+                        "edit": "deny",
+                        "write": "deny",
+                        "patch": "deny",
+                        "multiedit": "deny",
+                        "bash": "deny",
+                        "webfetch": "deny",
+                        "external_directory": "deny",
+                        "doom_loop": "deny"
+                    }),
+                );
+            }
+            AccessPolicy::AutonomousPr => {
+                args.push("--auto".into());
+                config_obj.insert(
+                    "permission".into(),
+                    serde_json::json!({
+                        "external_directory": "deny"
+                    }),
+                );
+            }
+            AccessPolicy::FullAutoMerge => {
+                args.push("--auto".into());
+            }
         }
         if let Some(sid) = &req.resume_session_id {
             args.extend(["--session".into(), sid.clone()]);
         }
         let mut env = mcp_env(&req);
-        let _config_guard = if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
-            let config = serde_json::json!({"mcp": {"servers": {"opensui": {
-                "type": "local",
-                "command": [bridge_program(), "mcp-bridge"],
-                "environment": {"OPENSUI_MCP_URL": req.mcp_endpoint_url, "OPENSUI_MCP_TOKEN": "<set-via-environment>"}
-            }}}});
-            // Do not write the token into the config file; OpenCode merges the process
+        if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
+            // Do not write the token into the config; OpenCode merges the process
             // environment and the bridge itself reads OPENSUI_MCP_* from env.
-            let mut config = config;
-            if let Some(v) = config.pointer_mut("/mcp/servers/opensui/environment") {
-                *v = serde_json::json!({});
-            }
+            config_obj.insert(
+                "mcp".into(),
+                serde_json::json!({
+                    "servers": {
+                        "opensui": {
+                            "type": "local",
+                            "command": [bridge_program(), "mcp-bridge"],
+                            "environment": {}
+                        }
+                    }
+                }),
+            );
+        }
+        let _config_guard = if !config_obj.is_empty() {
+            let config = serde_json::Value::Object(config_obj);
+            // OPENCODE_CONFIG_CONTENT has highest config precedence in OpenCode, defeating
+            // any project-local `opencode.json` that tries to widen permissions.
+            env.insert(
+                "OPENCODE_CONFIG_CONTENT".into(),
+                serde_json::to_string(&config).unwrap_or_else(|_| "{}".into()),
+            );
             let file = SecureTempFile::write_json(&config, "opensui-opencode", &req.working_dir)?;
             env.insert(
                 "OPENCODE_CONFIG".into(),
@@ -882,7 +1157,12 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
         let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), opencode_delta_parser());
         let output =
             execute_provider_cli(&req, "opencode", "opencode", args, None, env, forwarder).await?;
-        check_cli_status("opencode", &output, req.resume_session_id.as_deref())?;
+        check_cli_status(
+            "opencode",
+            &output,
+            req.resume_session_id.as_deref(),
+            &req.redaction,
+        )?;
         let mut session = None;
         let mut texts = Vec::new();
         let mut usage = TokenUsage::default();
@@ -970,26 +1250,59 @@ impl ProviderAdapter for GeminiCliAdapter {
             req.system_instructions,
             compose_cli_prompt(&req)
         );
+        let approval_mode = match req.permission_ceiling {
+            AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => "plan",
+            AccessPolicy::AutonomousPr => "auto_edit",
+            AccessPolicy::FullAutoMerge => "yolo",
+        };
         let mut args = vec![
             "-m".into(),
             req.model.clone(),
             "--output-format".into(),
             "stream-json".into(),
+            "--approval-mode".into(),
+            approval_mode.into(),
         ];
         if let Some(sid) = &req.resume_session_id {
             args.extend(["--resume".into(), sid.clone()]);
         }
         args.extend(["-p".into(), prompt]);
         let mut env = mcp_env(&req);
-        let _settings_guard = if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
-            let settings = serde_json::json!({"mcpServers": {"opensui": {
-                "command": bridge_program(), "args": ["mcp-bridge"],
-                "env": {"OPENSUI_MCP_URL": req.mcp_endpoint_url, "OPENSUI_MCP_TOKEN": "<environment>"}
-            }}});
-            let mut settings = settings;
-            if let Some(env_obj) = settings.pointer_mut("/mcpServers/opensui/env") {
-                *env_obj = serde_json::json!({"OPENSUI_MCP_URL": req.mcp_endpoint_url});
-            }
+        let mut settings_obj = serde_json::Map::new();
+        if matches!(
+            req.permission_ceiling,
+            AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst
+        ) {
+            // System settings override repo-local `.gemini/settings.json` so Plan /
+            // WorkspaceOnly turns cannot invoke shell or file-mutation tools.
+            settings_obj.insert(
+                "tools".into(),
+                serde_json::json!({
+                    "exclude": [
+                        "run_shell_command",
+                        "write_file",
+                        "replace",
+                        "edit",
+                        "delete_file",
+                        "save_memory"
+                    ]
+                }),
+            );
+        }
+        if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
+            settings_obj.insert(
+                "mcpServers".into(),
+                serde_json::json!({
+                    "opensui": {
+                        "command": bridge_program(),
+                        "args": ["mcp-bridge"],
+                        "env": {"OPENSUI_MCP_URL": req.mcp_endpoint_url}
+                    }
+                }),
+            );
+        }
+        let _settings_guard = if !settings_obj.is_empty() {
+            let settings = serde_json::Value::Object(settings_obj);
             let file =
                 SecureTempFile::write_json(&settings, "opensui-gemini-settings", &req.working_dir)?;
             env.insert(
@@ -1003,7 +1316,12 @@ impl ProviderAdapter for GeminiCliAdapter {
         let forwarder = jsonl_delta_forwarder(req.on_delta.clone(), gemini_delta_parser());
         let output =
             execute_provider_cli(&req, "gemini", "gemini", args, None, env, forwarder).await?;
-        check_cli_status("gemini", &output, req.resume_session_id.as_deref())?;
+        check_cli_status(
+            "gemini",
+            &output,
+            req.resume_session_id.as_deref(),
+            &req.redaction,
+        )?;
         let mut session = None;
         let mut text = String::new();
         let mut usage = TokenUsage::default();

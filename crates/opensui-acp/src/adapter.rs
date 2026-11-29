@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier, TurnContextDelta};
+use opensui_vault::RedactionRegistry;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -81,6 +83,13 @@ pub struct ProviderTurnRequest {
     pub permission_ceiling: AccessPolicy,
     /// Minimum/honest execution sandbox tier requested by the control plane.
     pub sandbox_tier: SandboxTier,
+    /// Shared live redaction registry containing registered vault secrets + built-in patterns.
+    /// Every sandboxed provider execution uses this registry so vault secrets never leak via
+    /// provider stdout/stderr or failure diagnostics.
+    pub redaction: RedactionRegistry,
+    /// Scoped secrets redeemed from `opensui-vault` for this thread's execution environment.
+    /// Injected strictly via scrubbed child process environment (never in prompts, SQLite, or argv).
+    pub secret_env: BTreeMap<String, String>,
     /// Optional incremental assistant-text observer. Providers emit truthful text
     /// deltas parsed from their JSONL/event streams; this is never raw stdout noise.
     pub on_delta: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -108,6 +117,10 @@ impl fmt::Debug for ProviderTurnRequest {
             )
             .field("permission_ceiling", &self.permission_ceiling)
             .field("sandbox_tier", &self.sandbox_tier)
+            .field(
+                "secret_env_keys",
+                &self.secret_env.keys().collect::<Vec<_>>(),
+            )
             .field("on_delta", &self.on_delta.as_ref().map(|_| "<callback>"))
             .finish()
     }

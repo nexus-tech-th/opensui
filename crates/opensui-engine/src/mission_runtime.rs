@@ -1226,15 +1226,54 @@ impl OrchestratorEngine {
                         .and_then(Value::as_str)
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."));
+                    let thread_id_opt = body.get("thread_id").and_then(Value::as_str);
+                    let agent_id_resolved = if let Some(tid) = thread_id_opt {
+                        self.db()
+                            .get_thread(tid)
+                            .await
+                            .ok()
+                            .map(|t| t.agent_id)
+                            .unwrap_or_else(|| "system".to_string())
+                    } else {
+                        body.get("agent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("system")
+                            .to_string()
+                    };
+                    let mut secret_env = BTreeMap::new();
+                    for (k, v) in run
+                        .inputs
+                        .iter()
+                        .chain(step.inputs.iter().map(|(k, pv)| (k, &pv.value)))
+                    {
+                        if let Some(raw_ref) = v.as_str().and_then(|s| s.strip_prefix("opensui-secret://")) {
+                            let secret_id = raw_ref.trim();
+                            if !secret_id.is_empty() {
+                                let resolved = self
+                                    .vault()
+                                    .resolve_secret_by_id_for_scope(
+                                        secret_id,
+                                        thread_id_opt.unwrap_or("operator-global"),
+                                        &agent_id_resolved,
+                                    )
+                                    .map_err(EngineError::Vault)?;
+                                secret_env.insert(
+                                    crate::orchestrator::secret_env_var_name(k),
+                                    resolved,
+                                );
+                            }
+                        }
+                    }
                     let mut all = true;
                     let mut summaries = Vec::new();
                     for command in &config.commands {
-                        let outcome = crate::verifier::ClosedLoopVerifier::run(
+                        let outcome = crate::verifier::ClosedLoopVerifier::run_with_env(
                             &workdir,
                             command,
                             opensui_protocol::SandboxTier::Tier0LocalTrusted,
                             self.redaction(),
                             4000,
+                            &secret_env,
                         )
                         .await?;
                         if let Some(evidence) = &outcome.evidence {

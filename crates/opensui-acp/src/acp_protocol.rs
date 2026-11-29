@@ -110,9 +110,14 @@ impl AcpProtocolClient {
                 message,
             }
         })?;
-        let redaction = RedactionRegistry::new();
+        let redaction = req.redaction.clone();
         if let Some(token) = &req.mcp_session_token {
             redaction.register_secret(token);
+        }
+        let mut command = command.clone();
+        for (key, value) in &req.secret_env {
+            redaction.register_secret(value);
+            command.env.insert(key.clone(), value.clone());
         }
         let context = SandboxExecutionContext {
             workspace_root: workspace.clone(),
@@ -120,7 +125,7 @@ impl AcpProtocolClient {
             sandbox_tier: req.sandbox_tier,
             container_image: std::env::var("OPENSUI_PROVIDER_CONTAINER_IMAGE").ok(),
         };
-        let spawned = spawn_sandboxed_command(command, &context, &redaction)
+        let spawned = spawn_sandboxed_command(&command, &context, &redaction)
             .await
             .map_err(|message| ProviderError::ExecutionFailed {
                 provider: provider.into(),
@@ -144,7 +149,7 @@ impl AcpProtocolClient {
         let result = self
             .execute_protocol_turn(
                 &mut connection,
-                command,
+                &command,
                 &req,
                 provider,
                 &redaction,
@@ -1174,6 +1179,7 @@ async fn build_tier1_plan(
         network_policy: configured_network_policy()?,
         cache_dirs,
         os_roots: detect_os_roots(),
+        extra_mounts: Vec::new(),
     };
     let mut args = build_bwrap_args(&plan);
     if let Some(install_dir) = registry_install_mount(command) {

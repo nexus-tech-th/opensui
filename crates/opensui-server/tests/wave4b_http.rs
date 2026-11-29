@@ -846,3 +846,218 @@ async fn regenerate_pr_guide_without_real_diff_is_degraded() {
         "expected production read_pr_guide to emit stops: {guide2}"
     );
 }
+
+#[tokio::test]
+async fn notification_webhook_fires_real_http_post_on_dispatch_and_attention() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let received_bg = Arc::clone(&received);
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            received_bg.lock().await.push(text);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let webhook_url = format!("http://127.0.0.1:{}/hook", addr.port());
+    let (status, created, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/notifications/webhooks",
+        &bearer(),
+        Some(json!({
+            "kind": "generic",
+            "label": "ops-alerts",
+            "url": webhook_url,
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "webhook create failed: {created}");
+
+    let item = fixture
+        .engine
+        .db()
+        .create_attention_item(
+            &fixture.agent_id,
+            None,
+            None,
+            opensui_protocol::AttentionKind::ArchitectureQuestion,
+            "Deploy approval",
+            "Ready to ship release",
+            &["Approve".into()],
+        )
+        .await
+        .unwrap();
+
+    // 1. Direct dispatch returns ok: true with HTTP 200.
+    let dispatch = fixture
+        .engine
+        .dispatch_attention_notification(&item)
+        .await
+        .unwrap();
+    assert_eq!(dispatch["results"][0]["ok"], true, "dispatch failed: {dispatch}");
+    assert_eq!(dispatch["results"][0]["status"], 200);
+
+    // 2. Async queue_attention_notifications also delivers over HTTP.
+    fixture.engine.queue_attention_notifications(&item).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if received.lock().await.len() >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected 2 real webhook POST deliveries"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    server.abort();
+    let payloads = received.lock().await.clone();
+    assert!(payloads[0].starts_with("POST /hook HTTP/"));
+    assert!(payloads[0].contains("Deploy approval"));
+    assert!(payloads[1].contains("Ready to ship release"));
+}
+
+#[tokio::test]
+async fn cookie_authenticated_ws_rejects_cross_port_loopback_origin_and_allows_same_origin() {
+    let fixture = fixture().await;
+
+    // Mint a real browser session cookie with the daemon bearer token.
+    let mint_req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/session")
+        .header("host", "127.0.0.1:4310")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let mint_resp = fixture.router.clone().oneshot(mint_req).await.unwrap();
+    assert_eq!(mint_resp.status(), StatusCode::OK);
+    let set_cookie = mint_resp
+        .headers()
+        .get(axum::http::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // Cross-port localhost origin with session cookie must be rejected with 403 forbidden_origin.
+    let hijack_req = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/ws")
+        .header("host", "127.0.0.1:4310")
+        .header("origin", "http://127.0.0.1:9999")
+        .header("cookie", &cookie_pair)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let hijack_resp = fixture.router.clone().oneshot(hijack_req).await.unwrap();
+    assert_eq!(hijack_resp.status(), StatusCode::FORBIDDEN);
+
+    // Missing Origin header on cookie-authenticated /ws must also be rejected.
+    let no_origin_req = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/ws")
+        .header("host", "127.0.0.1:4310")
+        .header("cookie", &cookie_pair)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let no_origin_resp = fixture.router.clone().oneshot(no_origin_req).await.unwrap();
+    assert_eq!(no_origin_resp.status(), StatusCode::FORBIDDEN);
+
+    // Exact same host:port Origin passes the origin/auth gate (fails only on missing WS Upgrade header = 400).
+    let same_origin_req = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri("/ws")
+        .header("host", "127.0.0.1:4310")
+        .header("origin", "http://127.0.0.1:4310")
+        .header("cookie", &cookie_pair)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let same_origin_resp = fixture.router.clone().oneshot(same_origin_req).await.unwrap();
+    assert_ne!(same_origin_resp.status(), StatusCode::FORBIDDEN);
+    assert_ne!(same_origin_resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
+    let fixture = fixture().await;
+    let secret_val = "playbook_redeemed_secret_99887766";
+    let (status, created_secret_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/secrets",
+        &bearer(),
+        Some(json!({ "name": "deploy_token", "value": secret_val })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create secret failed: {created_secret_text}"
+    );
+    let created_secret: Value = serde_json::from_str(&created_secret_text).unwrap();
+    let secret_id = created_secret["secret_ref"]["id"].as_str().unwrap();
+
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "secret-redeem-test",
+            "title": "Secret Redeem Verify",
+            "markdown": "# Secret Redeem Verify\n\n## Verify\n- run `test \"$OPENSUI_SECRET_DEPLOY_TOKEN\" = \"playbook_redeemed_secret_99887766\" && echo \"$OPENSUI_SECRET_DEPLOY_TOKEN\"`\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+
+    let (status, run_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({
+            "repo_path": fixture.repo_path,
+            "inputs": { "deploy_token": format!("opensui-secret://{secret_id}") },
+            "ir": {
+                "id": pb_id,
+                "version": "1",
+                "inputs": [],
+                "nodes": {
+                    "verify": {
+                        "id": "verify",
+                        "kind": {
+                            "type": "closed_loop_verify",
+                            "config": {
+                                "commands": ["test -n \"$OPENSUI_SECRET_DEPLOY_TOKEN\" && test \"${#OPENSUI_SECRET_DEPLOY_TOKEN}\" -eq 33 && echo \"seen=$OPENSUI_SECRET_DEPLOY_TOKEN\""]
+                            }
+                        }
+                    }
+                },
+                "edges": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "playbook run failed: {run_text}");
+    assert!(
+        !run_text.contains(secret_val),
+        "raw secret leaked in playbook response: {run_text}"
+    );
+}

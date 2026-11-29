@@ -10,7 +10,7 @@ use opensui_worktree::SharedToolchainCachePool;
 use crate::backend::{
     cache_pool_for_lease, enforce_risk_decision, exec_result_from_raw, execution_environment,
     probe_binary, resolve_cwd, resolve_workspace_path, shared_cache_mounts, write_file_no_follow,
-    BinaryProbe, ExecResult, ExecSpec, NetworkMode, NetworkPolicy, SandboxBackend,
+    BinaryProbe, ExecResult, ExecSpec, ExtraBindMount, NetworkMode, NetworkPolicy, SandboxBackend,
     SandboxBackendKind, SandboxCapabilities, SandboxLease, SandboxSpec,
 };
 use crate::error::{SandboxError, SandboxResult};
@@ -51,12 +51,112 @@ pub struct BwrapExecPlan {
     pub network_policy: NetworkPolicy,
     pub cache_dirs: Vec<PathBuf>,
     pub os_roots: Vec<BwrapOsRoot>,
+    pub extra_mounts: Vec<ExtraBindMount>,
+}
+
+/// Fail-closed validation for explicit Tier-1 Bubblewrap extra bind mounts.
+/// Never allows binding `/`, `$HOME` itself, ancestors of `$HOME`, broad system roots,
+/// or high-sensitivity user credential / shell-startup paths (`~/.ssh`, `~/.aws`, etc.).
+pub fn validate_extra_mount(mount: &ExtraBindMount) -> SandboxResult<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home_canonical = home.as_deref().and_then(|h| h.canonicalize().ok());
+    validate_extra_mount_path(&mount.source, home.as_deref(), home_canonical.as_deref())?;
+    validate_extra_mount_path(&mount.target, home.as_deref(), home_canonical.as_deref())?;
+    if mount.source.exists() {
+        let canonical = mount.source.canonicalize()?;
+        validate_extra_mount_path(&canonical, home.as_deref(), home_canonical.as_deref())?;
+    }
+    Ok(())
+}
+
+fn validate_extra_mount_path(
+    path: &Path,
+    home: Option<&Path>,
+    home_canonical: Option<&Path>,
+) -> SandboxResult<()> {
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return Err(SandboxError::InvalidPath(format!(
+            "extra sandbox mount must be absolute: {}",
+            path.display()
+        )));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(SandboxError::InvalidPath(format!(
+            "extra sandbox mount must not contain parent traversal: {}",
+            path.display()
+        )));
+    }
+    let broad_forbidden = [
+        "/", "/home", "/Users", "/root", "/etc", "/proc", "/dev", "/sys", "/var", "/run",
+    ];
+    if broad_forbidden.iter().any(|root| path == Path::new(root)) {
+        return Err(SandboxError::InvalidPath(format!(
+            "extra sandbox mount refuses broad host root: {}",
+            path.display()
+        )));
+    }
+    for home_root in [home, home_canonical].into_iter().flatten() {
+        if path == home_root || home_root.starts_with(path) {
+            return Err(SandboxError::InvalidPath(format!(
+                "extra sandbox mount refuses HOME or HOME ancestor: {}",
+                path.display()
+            )));
+        }
+        if let Ok(rel) = path.strip_prefix(home_root) {
+            let first = rel
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .unwrap_or("");
+            const SENSITIVE_HOME_ENTRIES: &[&str] = &[
+                ".ssh",
+                ".gnupg",
+                ".aws",
+                ".kube",
+                ".docker",
+                ".netrc",
+                ".npmrc",
+                ".pypirc",
+                ".gitconfig",
+                ".git-credentials",
+                ".bashrc",
+                ".zshrc",
+                ".profile",
+                ".bash_profile",
+                ".zprofile",
+                ".env",
+                ".password-store",
+            ];
+            if SENSITIVE_HOME_ENTRIES.contains(&first) {
+                return Err(SandboxError::InvalidPath(format!(
+                    "extra sandbox mount refuses sensitive HOME path: {}",
+                    path.display()
+                )));
+            }
+            // Refuse mounting broad XDG container roots directly (allow specific provider subdirs).
+            if matches!(
+                rel.to_str(),
+                Some(".local" | ".local/bin" | ".local/share" | ".local/state" | ".config" | ".cache")
+            ) {
+                return Err(SandboxError::InvalidPath(format!(
+                    "extra sandbox mount refuses broad HOME container directory: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build a hardened Bubblewrap command line. The workspace and explicit shared
-/// cache directories are the only read-write host paths; OS roots are read-only,
-/// `/tmp` is private, and `--share-net` is present only for an explicitly
-/// unrestricted network policy.
+/// cache directories are the only default read-write host paths; OS roots are read-only,
+/// `/tmp` is private, validated extra mounts bind writable paths before immutable read-only
+/// paths, and `--share-net` is present only for an explicitly unrestricted network policy.
 pub fn build_bwrap_args(plan: &BwrapExecPlan) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--unshare-all"),
@@ -92,6 +192,24 @@ pub fn build_bwrap_args(plan: &BwrapExecPlan) -> Vec<OsString> {
         args.push(OsString::from("--bind"));
         args.push(cache_dir.clone().into_os_string());
         args.push(cache_dir.clone().into_os_string());
+    }
+
+    // Apply writable extra mounts first, then read-only extra mounts second so an
+    // immutable binary mount nested under a writable provider state directory stays
+    // read-only (Bubblewrap applies mounts in command-line order).
+    for mount in plan.extra_mounts.iter().filter(|m| !m.read_only) {
+        if validate_extra_mount(mount).is_ok() {
+            args.push(OsString::from("--bind"));
+            args.push(mount.source.clone().into_os_string());
+            args.push(mount.target.clone().into_os_string());
+        }
+    }
+    for mount in plan.extra_mounts.iter().filter(|m| m.read_only) {
+        if validate_extra_mount(mount).is_ok() {
+            args.push(OsString::from("--ro-bind"));
+            args.push(mount.source.clone().into_os_string());
+            args.push(mount.target.clone().into_os_string());
+        }
     }
 
     // Environment is intentionally NOT represented in argv. `--setenv` values are
@@ -214,6 +332,12 @@ impl Tier1LinuxBwrapBackend {
             .into_iter()
             .filter(|path| path.is_dir())
             .collect();
+        let extra_mounts = lease
+            .extra_mounts
+            .iter()
+            .filter(|m| m.source.exists())
+            .cloned()
+            .collect();
         let plan = BwrapExecPlan {
             workspace_root: lease.workspace_root.clone(),
             cwd,
@@ -222,6 +346,7 @@ impl Tier1LinuxBwrapBackend {
             network_policy: lease.network_policy.clone(),
             cache_dirs,
             os_roots: detect_os_roots(),
+            extra_mounts,
         };
         let args = build_bwrap_args(&plan);
         let program = self.probe.path.clone().ok_or_else(|| {
@@ -306,6 +431,9 @@ impl SandboxBackend for Tier1LinuxBwrapBackend {
                 spec.workspace_root.display()
             )));
         }
+        for mount in &spec.extra_mounts {
+            validate_extra_mount(mount)?;
+        }
         let workspace = spec.workspace_root.canonicalize()?;
         Ok(SandboxLease::new(
             &spec,
@@ -329,6 +457,12 @@ impl SandboxBackend for Tier1LinuxBwrapBackend {
             .into_iter()
             .filter(|path| path.is_dir())
             .collect();
+        let extra_mounts = lease
+            .extra_mounts
+            .iter()
+            .filter(|m| m.source.exists())
+            .cloned()
+            .collect();
         let plan = BwrapExecPlan {
             workspace_root: lease.workspace_root.clone(),
             cwd,
@@ -337,6 +471,7 @@ impl SandboxBackend for Tier1LinuxBwrapBackend {
             network_policy: lease.network_policy.clone(),
             cache_dirs,
             os_roots: detect_os_roots(),
+            extra_mounts,
         };
         let args = build_bwrap_args(&plan);
         let program = self.probe.path.clone().ok_or_else(|| {
@@ -393,6 +528,7 @@ mod tests {
                 PathBuf::from("/usr"),
                 PathBuf::from("/usr"),
             )],
+            extra_mounts: Vec::new(),
         }
     }
 
@@ -522,5 +658,52 @@ mod tests {
             .unwrap();
         assert!(!outside.success);
         assert!(!outside.combined_output().contains("outside-secret-content"));
+    }
+
+    #[test]
+    fn extra_mounts_reject_sensitive_paths_and_order_ro_after_rw() {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/home/test-user"));
+        for bad in [
+            PathBuf::from("/"),
+            PathBuf::from("/etc"),
+            home.clone(),
+            home.join(".ssh"),
+            home.join(".ssh/id_rsa"),
+            home.join(".aws"),
+            home.join(".gnupg"),
+            home.join(".bashrc"),
+            home.join(".local/bin"),
+            PathBuf::from("/tmp/../etc/passwd"),
+        ] {
+            let mount = ExtraBindMount::read_only(bad.clone(), bad);
+            assert!(
+                validate_extra_mount(&mount).is_err(),
+                "must refuse sensitive extra mount {:?}",
+                mount.source
+            );
+        }
+
+        let mut p = plan(NetworkPolicy::disabled());
+        let state_dir = home.join(".codex");
+        let binary = home.join(".codex/packages/bin/codex");
+        p.extra_mounts = vec![
+            ExtraBindMount::read_only(binary.clone(), binary.clone()),
+            ExtraBindMount::read_write(state_dir.clone(), state_dir.clone()),
+        ];
+        let args = strings(&build_bwrap_args(&p));
+        let rw_pos = args
+            .windows(2)
+            .position(|w| w[0] == "--bind" && w[1] == state_dir.to_string_lossy())
+            .expect("rw state bind present");
+        let ro_pos = args
+            .windows(2)
+            .position(|w| w[0] == "--ro-bind" && w[1] == binary.to_string_lossy())
+            .expect("ro binary bind present");
+        assert!(
+            rw_pos < ro_pos,
+            "read-only binary mount must come AFTER writable state dir mount"
+        );
     }
 }

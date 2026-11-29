@@ -65,7 +65,7 @@ impl ClosedLoopVerifier {
         requested_tier: SandboxTier,
         redaction: &RedactionRegistry,
         max_tail_chars: usize,
-        _extra_env: &BTreeMap<String, String>,
+        extra_env: &BTreeMap<String, String>,
     ) -> EngineResult<VerifyOutcome> {
         let risk = CommandRiskClassifier::classify(command, requested_tier, redaction);
         if risk.risk_level == RiskLevel::Deny {
@@ -90,6 +90,9 @@ impl ClosedLoopVerifier {
             cache_pool,
             redaction.clone(),
         );
+        if requested_tier == SandboxTier::Tier0LocalTrusted {
+            req.network_policy = opensui_sandbox::NetworkPolicy::unrestricted();
+        }
         req.timeout = Duration::from_secs(
             std::env::var("OPENSUI_VERIFY_TIMEOUT_SECS")
                 .ok()
@@ -97,9 +100,19 @@ impl ClosedLoopVerifier {
                 .unwrap_or(120)
                 .clamp(1, 3600),
         );
-        // The strict verify API owns cache injection through SharedToolchainCachePool;
-        // caller-provided variables are additionally exported only when they have safe names.
-        // (Network policy is configured on the request, while environment propagation is backend-owned.)
+        // Only export safe caller-provided env vars (such as vault-redeemed OPENSUI_SECRET_*),
+        // refusing loader/hook/host-control variables that could escape or subvert the sandbox.
+        for (key, value) in extra_env {
+            let safe_key = !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                && key.starts_with("OPENSUI_SECRET_");
+            if safe_key {
+                redaction.register_secret(value);
+                req.extra_env.insert(key.clone(), value.clone());
+            }
+        }
 
         let started_at = Utc::now();
         let result = verify_command_with_sandbox(req)

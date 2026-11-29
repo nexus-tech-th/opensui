@@ -11,12 +11,13 @@ pub mod trust;
 pub use artifacts::{ArtifactKind, ArtifactLinks, ArtifactRef, ArtifactStore};
 pub use backend::{
     probe_binary, probe_host_capabilities, probe_host_capabilities_on_path, BinaryProbe,
-    CaptureTarget, ExecResult, ExecSpec, HostCapabilityProbes, NetworkMode, NetworkPolicy,
-    RecordingHandle, ResourceLimits, SandboxBackend, SandboxBackendKind, SandboxCapabilities,
-    SandboxLease, SandboxSpec,
+    CaptureTarget, ExecResult, ExecSpec, ExtraBindMount, HostCapabilityProbes, NetworkMode,
+    NetworkPolicy, RecordingHandle, ResourceLimits, SandboxBackend, SandboxBackendKind,
+    SandboxCapabilities, SandboxLease, SandboxSpec,
 };
 pub use bwrap::{
-    build_bwrap_args, detect_os_roots, BwrapExecPlan, BwrapOsRoot, Tier1LinuxBwrapBackend,
+    build_bwrap_args, detect_os_roots, validate_extra_mount, BwrapExecPlan, BwrapOsRoot,
+    Tier1LinuxBwrapBackend,
 };
 pub use container::{
     build_container_invocation, probe_container_runtime, ContainerExecPlan, ContainerRuntimeKind,

@@ -62,10 +62,42 @@ function stripSurroundingQuotes(value: string): string {
   return trimmed;
 }
 
+function trimTrailingSemicolons(value: string): string {
+  let end = value.length;
+  while (end > 0 && /\s/.test(value[end - 1])) end -= 1;
+  while (end > 0 && value[end - 1] === ';') end -= 1;
+  return value.slice(0, end).trimEnd();
+}
+
+function trimEdgeChars(value: string, leadingChars: string, trailingChars: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && leadingChars.includes(value[start])) start += 1;
+  while (end > start && trailingChars.includes(value[end - 1])) end -= 1;
+  return value.slice(start, end);
+}
+
+function stripHtmlTagsLinear(value: string): string {
+  let out = '';
+  let i = 0;
+  while (i < value.length) {
+    if (value[i] === '<') {
+      const close = value.indexOf('>', i + 1);
+      if (close !== -1) {
+        const tag = value.slice(i + 1, close).trim().toLowerCase();
+        if (tag === 'br' || tag === 'br/') out += ' ';
+        i = close + 1;
+        continue;
+      }
+    }
+    out += value[i];
+    i += 1;
+  }
+  return out;
+}
+
 function cleanLabel(value: string): string {
-  return value
-    .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<[^>]*>/g, '')
+  return stripHtmlTagsLinear(value)
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&amp;/g, '&')
@@ -187,7 +219,7 @@ function fallbackId(label: string, order: number): string {
 }
 
 function parseNodeRef(input: string, order: number): { id: string; label: string; shape: NodeShape } | null {
-  const raw = input.trim().replace(/;+\s*$/, '');
+  const raw = trimTrailingSemicolons(input.trim());
   if (!raw) return null;
   const match = /^([A-Za-z0-9_.$:-]+)([\s\S]*)$/.exec(raw);
   if (!match) {
@@ -229,14 +261,14 @@ function parseNodeRef(input: string, order: number): { id: string; label: string
       inner = rest.slice(1, -1);
       shape = 'rect';
     } else {
-      inner = rest.replace(/^[[({>]+/, '').replace(/[\])}]+$/, '');
+      inner = trimEdgeChars(rest, '[({>', '])}');
     }
     const trimmedInner = inner.trim();
     const isQuoted = trimmedInner.length >= 2
       && ((trimmedInner.startsWith('"') && trimmedInner.endsWith('"')) || (trimmedInner.startsWith("'") && trimmedInner.endsWith("'")));
     const unwrapped = isQuoted
       ? stripSurroundingQuotes(trimmedInner)
-      : stripSurroundingQuotes(trimmedInner.replace(/^[/\\]+/, '').replace(/[/\\]+$/, ''));
+      : stripSurroundingQuotes(trimEdgeChars(trimmedInner, '/\\', '/\\'));
     label = cleanLabel(unwrapped) || id;
   }
   return { id, label, shape };
@@ -277,7 +309,7 @@ export function parseMermaidFlowchart(source: string): MermaidGraph | null {
   };
 
   for (const original of lines.slice(firstIndex + 1)) {
-    const line = stripMermaidComment(original).trim().replace(/;+\s*$/, '');
+    const line = trimTrailingSemicolons(stripMermaidComment(original).trim());
     if (!line || IGNORED_STATEMENT.test(line)) continue;
 
     const { segments, operators } = splitEdgeTokens(line);

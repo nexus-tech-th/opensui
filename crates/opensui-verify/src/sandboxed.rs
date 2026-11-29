@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ pub struct VerifyCommandSandboxRequest {
     pub redaction: RedactionRegistry,
     pub timeout: Duration,
     pub approval_id: Option<String>,
+    pub extra_env: BTreeMap<String, String>,
 }
 
 impl VerifyCommandSandboxRequest {
@@ -45,6 +47,7 @@ impl VerifyCommandSandboxRequest {
             redaction,
             timeout: Duration::from_secs(120),
             approval_id: None,
+            extra_env: BTreeMap::new(),
         }
     }
 }
@@ -59,6 +62,7 @@ pub async fn verify_command_with_sandbox(
     let mut spec = ExecSpec::new(&request.command);
     spec.timeout = request.timeout;
     spec.approval_id = request.approval_id.clone();
+    spec.env = request.extra_env.clone();
     match request.requested_tier {
         SandboxTier::Tier0LocalTrusted => {
             let backend =

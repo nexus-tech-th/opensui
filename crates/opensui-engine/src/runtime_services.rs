@@ -139,18 +139,26 @@ impl OrchestratorEngine {
         if hooks.is_empty() {
             return;
         }
-        let scope = opensui_vault::SecretScope {
-            thread_id: "system".into(),
-            agent_id: "system".into(),
-            label: "notification-webhook-dispatch".into(),
-        };
         let mut targets = Vec::new();
         for hook in hooks {
-            if let Ok(secret_ref) =
-                serde_json::from_str::<opensui_vault::SecretRef>(&hook.url_secret_ref)
-            {
-                if let Ok(url) = self.vault().resolve_secret(&secret_ref, &scope) {
-                    targets.push((hook.id, hook.kind, url));
+            let scope = notification_webhook_scope(&hook.label);
+            match serde_json::from_str::<opensui_vault::SecretRef>(&hook.url_secret_ref) {
+                Ok(secret_ref) => match self.vault().resolve_secret(&secret_ref, &scope) {
+                    Ok(url) => targets.push((hook.id, hook.kind, url)),
+                    Err(err) => {
+                        tracing::warn!(
+                            webhook_id = %hook.id,
+                            error = %self.redaction().redact_text(&err.to_string()),
+                            "failed to resolve notification webhook secret"
+                        );
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        webhook_id = %hook.id,
+                        error = %self.redaction().redact_text(&err.to_string()),
+                        "invalid notification webhook secret_ref payload"
+                    );
                 }
             }
         }
@@ -438,11 +446,7 @@ impl OrchestratorEngine {
                 "webhook url must be HTTPS or loopback test HTTP".into(),
             ));
         }
-        let scope = opensui_vault::SecretScope {
-            thread_id: "system".into(),
-            agent_id: "system".into(),
-            label: format!("notification-webhook:{label}"),
-        };
+        let scope = notification_webhook_scope(label);
         let secret_ref =
             self.vault()
                 .store_secret(scope, url, chrono::Duration::days(365), false)?;
@@ -506,12 +510,8 @@ impl OrchestratorEngine {
             occurred_at: Utc::now(),
         };
         let mut results = Vec::new();
-        let scope = opensui_vault::SecretScope {
-            thread_id: "system".into(),
-            agent_id: "system".into(),
-            label: "notification-webhook-dispatch".into(),
-        };
         for hook in hooks {
+            let scope = notification_webhook_scope(&hook.label);
             let outcome = async {
                 let secret_ref: opensui_vault::SecretRef =
                     serde_json::from_str(&hook.url_secret_ref)?;
@@ -535,6 +535,14 @@ impl OrchestratorEngine {
             notification: payload.clone(),
         });
         Ok(payload)
+    }
+}
+
+fn notification_webhook_scope(label: &str) -> opensui_vault::SecretScope {
+    opensui_vault::SecretScope {
+        thread_id: "system".into(),
+        agent_id: "system".into(),
+        label: format!("notification-webhook:{label}"),
     }
 }
 

@@ -165,13 +165,29 @@ pub async fn probe_binary_on_path(
         return BinaryProbe::unavailable(display_name, "binary not found in PATH");
     };
 
-    let probe = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new(&path)
-            .args(version_args)
-            .output(),
-    )
-    .await;
+    // Retry briefly on ETXTBSY (Text file busy) which can transiently occur on Linux when
+    // another thread forks concurrently with a freshly written executable.
+    let mut probe = None;
+    for attempt in 0..3 {
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::process::Command::new(&path)
+                .args(version_args)
+                .output(),
+        )
+        .await;
+        let is_etxtbsy = matches!(
+            &res,
+            Ok(Err(err)) if err.raw_os_error() == Some(26)
+        );
+        if is_etxtbsy && attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(15 * (attempt + 1))).await;
+            continue;
+        }
+        probe = Some(res);
+        break;
+    }
+    let probe = probe.expect("probe loop executes at least once");
 
     match probe {
         Ok(Ok(output)) if output.status.success() => {
@@ -302,6 +318,34 @@ impl Default for ResourceLimits {
     }
 }
 
+/// Explicitly allowlisted bind mount requested for a sandboxed execution (for example,
+/// a host-installed provider CLI binary, MCP bridge binary, or scoped provider config).
+/// Backends validate every extra mount fail-closed and reject sensitive host roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraBindMount {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub read_only: bool,
+}
+
+impl ExtraBindMount {
+    pub fn read_only(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            target: target.into(),
+            read_only: true,
+        }
+    }
+
+    pub fn read_write(source: impl Into<PathBuf>, target: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            target: target.into(),
+            read_only: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxSpec {
     pub lease_key: String,
@@ -313,6 +357,8 @@ pub struct SandboxSpec {
     pub environment_fingerprint: Option<String>,
     pub resource_limits: ResourceLimits,
     pub shared_cache_root: Option<PathBuf>,
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraBindMount>,
     pub metadata: serde_json::Value,
 }
 
@@ -332,6 +378,7 @@ impl SandboxSpec {
             environment_fingerprint: None,
             resource_limits: ResourceLimits::default(),
             shared_cache_root: None,
+            extra_mounts: Vec::new(),
             metadata: serde_json::json!({}),
         }
     }
@@ -381,6 +428,8 @@ pub struct SandboxLease {
     pub resource_limits: ResourceLimits,
     pub shared_cache_root: Option<PathBuf>,
     pub container_image: Option<String>,
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraBindMount>,
     pub created_at: DateTime<Utc>,
     pub metadata: serde_json::Value,
 }
@@ -398,6 +447,7 @@ impl SandboxLease {
             resource_limits: spec.resource_limits.clone(),
             shared_cache_root: spec.shared_cache_root.clone(),
             container_image: spec.container_image.clone(),
+            extra_mounts: spec.extra_mounts.clone(),
             created_at: Utc::now(),
             metadata: spec.metadata.clone(),
         }
@@ -702,10 +752,12 @@ mod tests {
 
     fn fake_binary(dir: &Path, name: &str, output: &str) {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
+        let staging = dir.join(format!(".{name}.tmp.{}", Uuid::new_v4().simple()));
+        fs::write(&staging, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+        let mut perms = fs::metadata(&staging).unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        fs::set_permissions(&staging, perms).unwrap();
+        fs::rename(&staging, &path).unwrap();
     }
 
     #[tokio::test]

@@ -1,7 +1,10 @@
 use opensui_acp::{
-    ClaudeCliAdapter, CodexCliAdapter, OpenCodeAcpAdapter, ProviderAdapter, ProviderTurnRequest,
+    ClaudeCliAdapter, CodexCliAdapter, GeminiCliAdapter, OpenCodeAcpAdapter, ProviderAdapter,
+    ProviderTurnRequest,
 };
 use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier};
+use opensui_vault::RedactionRegistry;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -56,6 +59,8 @@ fn request(workspace: PathBuf, tier: SandboxTier) -> ProviderTurnRequest {
         mcp_session_token: Some("secret-token-must-not-leak".into()),
         permission_ceiling: AccessPolicy::WorkspaceOnly,
         sandbox_tier: tier,
+        redaction: RedactionRegistry::new(),
+        secret_env: BTreeMap::new(),
         on_delta: None,
     }
 }
@@ -261,4 +266,166 @@ printf '%s
     assert!(argv.contains(&"codex-resume-1"));
     assert!(!argv.contains(&"--sandbox"));
     assert_eq!(argv.last(), Some(&"-"));
+}
+
+#[tokio::test]
+async fn opencode_workspace_only_enforces_pure_and_inline_deny_config() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    write_fake(
+        &bin,
+        "opencode",
+        r#"#!/bin/sh
+printf '%s\n' "$@" > argv.txt
+printf '%s' "$OPENCODE_CONFIG_CONTENT" > inline-config.json
+printf '%s\n' '{"type":"text","part":{"text":"planned"},"sessionID":"oc-plan"}'
+"#,
+    );
+    let _p = FakePath::install(&bin);
+    let req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    let r = OpenCodeAcpAdapter.execute_turn(req).await.unwrap();
+    assert_eq!(r.assistant_text, "planned");
+    let argv = read(&ws.join("argv.txt"));
+    assert!(argv.contains("--pure"), "expected --pure in {argv}");
+    assert!(!argv.contains("--auto"), "must not pass --auto in {argv}");
+    let inline: serde_json::Value =
+        serde_json::from_str(&read(&ws.join("inline-config.json"))).unwrap();
+    assert_eq!(
+        inline.pointer("/permission/*").and_then(|v| v.as_str()),
+        Some("deny")
+    );
+    assert_eq!(
+        inline.pointer("/permission/edit").and_then(|v| v.as_str()),
+        Some("deny")
+    );
+    assert_eq!(
+        inline.pointer("/permission/bash").and_then(|v| v.as_str()),
+        Some("deny")
+    );
+    assert_eq!(
+        inline.pointer("/permission/read").and_then(|v| v.as_str()),
+        Some("allow")
+    );
+    assert!(
+        !inline.to_string().contains("secret-token-must-not-leak"),
+        "MCP token must never enter OPENCODE_CONFIG_CONTENT"
+    );
+}
+
+#[tokio::test]
+async fn gemini_enforces_permission_ceiling_and_excludes_mutating_tools_in_plan() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    let copy = sq(&ws.join("copied-gemini.json").to_string_lossy());
+    write_fake(
+        &bin,
+        "gemini",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > argv.txt
+if [ -n "$GEMINI_CLI_SYSTEM_SETTINGS_PATH" ]; then cp "$GEMINI_CLI_SYSTEM_SETTINGS_PATH" {copy}; fi
+printf '%s\n' '{{"type":"init","session_id":"gem-plan-1"}}'
+printf '%s\n' '{{"type":"result","response":"plan ok"}}'
+"#
+        ),
+    );
+    let _p = FakePath::install(&bin);
+    let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    req.mcp_endpoint_url = None;
+    req.mcp_session_token = None;
+    req.permission_ceiling = AccessPolicy::WorkspaceOnly;
+    let r = GeminiCliAdapter.execute_turn(req).await.unwrap();
+    assert_eq!(r.assistant_text, "plan ok");
+    let argv = read(&ws.join("argv.txt"));
+    assert!(
+        argv.contains("--approval-mode\nplan"),
+        "expected plan mode in {argv}"
+    );
+    let settings: serde_json::Value =
+        serde_json::from_str(&read(&ws.join("copied-gemini.json"))).unwrap();
+    let excluded = settings
+        .pointer("/tools/exclude")
+        .and_then(|v| v.as_array())
+        .expect("tools.exclude present even without MCP");
+    assert!(excluded
+        .iter()
+        .any(|v| v.as_str() == Some("run_shell_command")));
+    assert!(excluded.iter().any(|v| v.as_str() == Some("write_file")));
+}
+
+#[tokio::test]
+async fn provider_cli_redacts_vault_secrets_on_stderr_and_injects_secret_env() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    write_fake(
+        &bin,
+        "claude",
+        r#"#!/bin/sh
+cat >/dev/null
+printf 'leaked vault secret: %s\n' "$OPENSUI_SECRET_DEPLOY_KEY" >&2
+exit 1
+"#,
+    );
+    let _p = FakePath::install(&bin);
+    let redaction = RedactionRegistry::new();
+    let secret = "custom-vault-deploy-token-9876543210";
+    redaction.register_secret(secret);
+    let mut req = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    req.redaction = redaction;
+    req.secret_env
+        .insert("OPENSUI_SECRET_DEPLOY_KEY".into(), secret.into());
+    let err = ClaudeCliAdapter.execute_turn(req).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        !msg.contains(secret),
+        "vault secret leaked into provider failure error: {msg}"
+    );
+    assert!(
+        msg.contains("[REDACTED"),
+        "expected redaction marker in {msg}"
+    );
+}
+
+#[tokio::test]
+async fn tier1_bwrap_runs_external_symlinked_cli_while_hiding_unrelated_host_files() {
+    let _g = PATH_LOCK.lock().await;
+    if std::process::Command::new("which")
+        .arg("bwrap")
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let external_versions = tmp.path().join("external-share/claude/versions");
+    let external_bin = tmp.path().join("external-bin");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&external_versions).unwrap();
+    std::fs::create_dir_all(&external_bin).unwrap();
+    let real_cli = external_versions.join("2.0.0");
+    let sibling_secret = external_bin.join("unrelated-sibling-secret.txt");
+    std::fs::write(&sibling_secret, "must-stay-hidden").unwrap();
+    write_fake(
+        &external_versions,
+        "2.0.0",
+        &format!(
+            r#"#!/bin/sh
+cat >/dev/null
+if [ -e {sib} ]; then sib=LEAKED; else sib=HIDDEN; fi
+printf '%s\n' "{{\"type\":\"result\",\"session_id\":\"ext-bwrap\",\"result\":\"ok:$sib\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}"
+"#,
+            sib = sq(&sibling_secret.to_string_lossy())
+        ),
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_cli, external_bin.join("claude")).unwrap();
+
+    let _p = FakePath::install(&external_bin);
+    let r = ClaudeCliAdapter
+        .execute_turn(request(ws, SandboxTier::Tier1OsSandbox))
+        .await
+        .unwrap();
+    assert_eq!(r.assistant_text, "ok:HIDDEN");
 }

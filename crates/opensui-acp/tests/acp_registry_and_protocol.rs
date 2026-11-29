@@ -869,6 +869,8 @@ fn protocol_request(workspace: PathBuf, policy: AccessPolicy) -> ProviderTurnReq
         mcp_session_token: Some("secret-acp-token-canary".into()),
         permission_ceiling: policy,
         sandbox_tier: SandboxTier::Tier0LocalTrusted,
+        redaction: opensui_vault::RedactionRegistry::new(),
+        secret_env: std::collections::BTreeMap::new(),
         on_delta: None,
     }
 }

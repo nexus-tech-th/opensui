@@ -127,6 +127,11 @@ impl AccessPolicy {
     pub fn permits(&self, requested: AccessPolicy) -> bool {
         requested <= *self
     }
+
+    /// Returns the narrower (more restrictive) of two access policies.
+    pub fn stricter(self, other: AccessPolicy) -> AccessPolicy {
+        self.min(other)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

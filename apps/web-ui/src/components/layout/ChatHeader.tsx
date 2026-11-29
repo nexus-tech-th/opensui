@@ -3,7 +3,7 @@ import { GitBranch, HeartHandshake, Menu, Plus, ShieldCheck, ShieldQuestion, Shr
 import { cx, percent, statusLabel } from '../../lib/utils';
 import { accessPolicyLabel, ACCESS_POLICY_LABELS, activeSandboxTierLabel, providerColor, sandboxTierShortName } from '../../lib/wire';
 import { useWorkspace, type WorkspaceState } from '../../state/workspace';
-import type { DelegatedTask, Thread } from '../../types/protocol';
+import type { AccessPolicy, DelegatedTask, Thread } from '../../types/protocol';
 import { DropletView } from '../sui-droplet-3d';
 import { StatusDot } from '../ui/primitives';
 import { useOrganizedThread } from './threadOrganization';
@@ -11,6 +11,21 @@ import { PlanModeToggle, ThreadOrganizeMenu } from './ThreadOrganizeMenu';
 
 const RUNNING_STATES: DelegatedTask['work_state'][] = ['working', 'waiting_for_children', 'compacting', 'rate_limit_waiting'];
 const ACTIVE_TAKEOVER_STATES = new Set(['HANDOFF_PENDING', 'HUMAN_CONTROL', 'RESUME_RECONCILIATION']);
+const ACCESS_POLICY_RANK: Record<AccessPolicy, number> = {
+  WORKSPACE_ONLY: 0,
+  ASK_FIRST: 1,
+  AUTONOMOUS_PR: 2,
+  FULL_AUTO_MERGE: 3,
+};
+
+/** Mirrors Rust `effective_thread_access_policy`: narrower of agent policy and thread ceiling, or WorkspaceOnly in Plan mode. */
+export function effectiveAccessPolicy(agentPolicy: AccessPolicy, thread?: Thread | null): AccessPolicy {
+  if (thread?.interaction_mode === 'plan') return 'WORKSPACE_ONLY';
+  if (!thread?.permission_ceiling) return agentPolicy;
+  return ACCESS_POLICY_RANK[agentPolicy] <= ACCESS_POLICY_RANK[thread.permission_ceiling]
+    ? agentPolicy
+    : thread.permission_ceiling;
+}
 
 /** What we actually know: a probe of the daemon host, not a per-turn guarantee. `short` fits a phone. */
 export function sandboxBadge(
@@ -117,7 +132,13 @@ export function ChatHeader() {
   const utilization = thread ? percent(thread.context_tokens_used, thread.context_tokens_limit) : 0;
   const sandbox = sandboxBadge(state);
   const running = (thread ? state.delegationsByThread[thread.id] ?? [] : []).filter((task) => RUNNING_STATES.includes(task.work_state));
-  const widest = agent.access_policy === 'FULL_AUTO_MERGE';
+  const effectivePolicy = effectiveAccessPolicy(agent.access_policy, thread);
+  const widest = effectivePolicy === 'FULL_AUTO_MERGE';
+  const policyHint = thread?.interaction_mode === 'plan'
+    ? 'Plan mode narrows this thread to Workspace only in Rust.'
+    : thread && thread.permission_ceiling !== agent.access_policy
+      ? `${ACCESS_POLICY_LABELS[effectivePolicy]?.hint ?? ''} Effective ceiling combines agent policy (${accessPolicyLabel(agent.access_policy)}) and thread ceiling (${accessPolicyLabel(thread.permission_ceiling)}).`.trim()
+      : ACCESS_POLICY_LABELS[effectivePolicy]?.hint;
 
   return (
     <header className="z-20 shrink-0 border-b border-line">
@@ -150,7 +171,7 @@ export function ChatHeader() {
             <span aria-hidden>·</span>
             <span className="truncate font-mono text-[11px] max-md:hidden" title={agent.primary_model}>{agent.primary_model}</span>
             {/* On a phone the access ceiling matters more than the model name. */}
-            <span className={cx('truncate md:hidden', widest && 'font-semibold text-warn')} title={accessPolicyLabel(agent.access_policy)}>{accessPolicyLabel(agent.access_policy)}</span>
+            <span className={cx('truncate md:hidden', widest && 'font-semibold text-warn')} title={policyHint ?? accessPolicyLabel(effectivePolicy)}>{accessPolicyLabel(effectivePolicy)}</span>
             {agent.status === 'PAUSED' && (
               <button
                 type="button"
@@ -257,8 +278,8 @@ export function ChatHeader() {
             <span className="max-lg:sr-only">{sandbox.text}</span>
             <span className="lg:hidden" aria-hidden>{sandbox.short}</span>
           </span>
-          <span className="chip whitespace-nowrap max-md:hidden" data-tone={widest ? 'warn' : undefined} title={ACCESS_POLICY_LABELS[agent.access_policy]?.hint}>
-            Access: {accessPolicyLabel(agent.access_policy)}
+          <span className="chip whitespace-nowrap max-md:hidden" data-tone={widest ? 'warn' : undefined} title={policyHint}>
+            Access: {accessPolicyLabel(effectivePolicy)}
           </span>
         </div>
       </div>

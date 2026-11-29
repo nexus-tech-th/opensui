@@ -304,3 +304,22 @@ describe('three-level folders', () => {
     expect(JSON.parse(window.localStorage.getItem('opensui.folderAssignments') ?? '{}')).toEqual({ live_agent: 'dir:home/dev/code' });
   });
 });
+
+describe('effective access policy badge', () => {
+  it('shows the narrower of agent access policy and thread ceiling, and narrows to Workspace only in Plan mode', async () => {
+    daemon.data.agents = [agent({ access_policy: 'FULL_AUTO_MERGE' })];
+    daemon.data.threads = [thread({ permission_ceiling: 'ASK_FIRST', interaction_mode: 'default' })];
+    await renderLive(<ChatHeader />);
+    expect(screen.getByText('Access: Ask first')).toBeTruthy();
+
+    daemon.data.agents = [agent({ access_policy: 'WORKSPACE_ONLY' })];
+    daemon.data.threads = [thread({ permission_ceiling: 'FULL_AUTO_MERGE', interaction_mode: 'default' })];
+    await renderLive(<ChatHeader />);
+    expect(screen.getByText('Access: Workspace only')).toBeTruthy();
+
+    daemon.data.agents = [agent({ access_policy: 'FULL_AUTO_MERGE' })];
+    daemon.data.threads = [thread({ permission_ceiling: 'FULL_AUTO_MERGE', interaction_mode: 'plan' })];
+    await renderLive(<ChatHeader />);
+    expect(screen.getAllByText('Access: Workspace only').length).toBeGreaterThanOrEqual(1);
+  });
+});

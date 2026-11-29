@@ -483,7 +483,19 @@ async fn loopback_security_middleware(
         };
         let principal = match &auth_mode {
             AuthMode::Bearer => "bearer".to_string(),
-            AuthMode::Session(session) => format!("session:{}", session.session_id),
+            AuthMode::Session(session) => {
+                // Cookie-authenticated WebSocket upgrades must come from the exact same
+                // origin as the Host header (or an explicit allowlisted origin). SameSite=Strict
+                // cookies are shared across ports on localhost, so allowing any loopback port
+                // would let an untrusted local server on another port hijack `/ws`.
+                if path == "/ws" {
+                    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+                    if !valid_ws_cookie_origin(origin.as_deref(), host) {
+                        return json_error(StatusCode::FORBIDDEN, "forbidden_origin");
+                    }
+                }
+                format!("session:{}", session.session_id)
+            }
         };
         if matches!(method, Method::POST | Method::PATCH | Method::DELETE) {
             if let AuthMode::Session(session) = auth_mode {
@@ -819,6 +831,42 @@ fn valid_loopback_origin(origin: &str) -> bool {
     valid_loopback_host(Some(hostport))
 }
 
+/// Strict same-origin check for cookie-authenticated `/ws` upgrades.
+/// Browser cookies ignore ports on localhost, so `Origin` must be present and match the
+/// exact `Host` header (scheme + host + port), a Tauri app origin, or an explicit origin
+/// listed in `OPENSUI_ALLOWED_WS_ORIGINS`.
+fn valid_ws_cookie_origin(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin.map(str::trim).filter(|o| !o.is_empty()) else {
+        return false;
+    };
+    if is_tauri_origin(origin) {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("OPENSUI_ALLOWED_WS_ORIGINS") {
+        if extra
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|allowed| allowed.eq_ignore_ascii_case(origin))
+        {
+            return true;
+        }
+    }
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let Some(origin_hostport) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if origin_hostport.contains('/') {
+        return false;
+    }
+    valid_loopback_host(Some(origin_hostport)) && origin_hostport.eq_ignore_ascii_case(host)
+}
+
 /// Constant-time token comparison without any length-dependent early return: both inputs
 /// are hashed to fixed-size digests first, so neither length nor content timing leaks.
 fn constant_time_token_eq(a: &str, b: &str) -> bool {
@@ -998,7 +1046,7 @@ async fn create_secret(
         "system".to_string()
     };
     let scope = opensui_vault::SecretScope {
-        thread_id: thread_id.clone().unwrap_or_else(|| "system".into()),
+        thread_id: thread_id.clone().unwrap_or_else(|| "operator-global".into()),
         agent_id,
         label: name.to_string(),
     };

@@ -1,8 +1,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use opensui_protocol::{AccessPolicy, InteractionMode, RuntimeInstructionsProfile};
 use uuid::Uuid;
+
+/// Default hard lifetime ceiling for a per-turn MCP session token so an orphaned token
+/// can never outlive its turn even across abnormal cancellation paths.
+pub const DEFAULT_MCP_TOKEN_TTL: Duration = Duration::from_secs(3_600);
 
 /// Scoped identity bound to an injected MCP session token so the control plane always knows
 /// which thread is calling, its role profile, and its immutable permission ceiling.
@@ -19,9 +24,15 @@ pub struct SessionClaims {
     pub pinned_tools: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct StoredToken {
+    claims: SessionClaims,
+    expires_at: Instant,
+}
+
 #[derive(Clone, Default)]
 pub struct McpSessionRegistry {
-    tokens: Arc<RwLock<HashMap<String, SessionClaims>>>,
+    tokens: Arc<RwLock<HashMap<String, StoredToken>>>,
 }
 
 impl McpSessionRegistry {
@@ -53,6 +64,26 @@ impl McpSessionRegistry {
         permission_ceiling: AccessPolicy,
         interaction_mode: InteractionMode,
     ) -> String {
+        self.issue_token_with_ttl(
+            thread_id,
+            agent_id,
+            profile,
+            permission_ceiling,
+            interaction_mode,
+            DEFAULT_MCP_TOKEN_TTL,
+        )
+    }
+
+    pub fn issue_token_with_ttl(
+        &self,
+        thread_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        profile: RuntimeInstructionsProfile,
+        permission_ceiling: AccessPolicy,
+        interaction_mode: InteractionMode,
+        ttl: Duration,
+    ) -> String {
+        let now = Instant::now();
         let token = format!("mcp_tok_{}", Uuid::new_v4().simple());
         let pinned_tools = tools_for_profile(profile);
         let claims = SessionClaims {
@@ -63,19 +94,28 @@ impl McpSessionRegistry {
             interaction_mode,
             pinned_tools,
         };
-        self.tokens
-            .write()
-            .expect("mcp token lock")
-            .insert(token.clone(), claims);
+        let mut guard = self.tokens.write().expect("mcp token lock");
+        guard.retain(|_, entry| entry.expires_at > now);
+        guard.insert(
+            token.clone(),
+            StoredToken {
+                claims,
+                expires_at: now + ttl,
+            },
+        );
         token
     }
 
     pub fn resolve(&self, token: &str) -> Option<SessionClaims> {
-        self.tokens
-            .read()
-            .expect("mcp token lock")
-            .get(token)
-            .cloned()
+        let now = Instant::now();
+        let guard = self.tokens.read().expect("mcp token lock");
+        let entry = guard.get(token)?;
+        if entry.expires_at <= now {
+            drop(guard);
+            self.tokens.write().expect("mcp token lock").remove(token);
+            return None;
+        }
+        Some(entry.claims.clone())
     }
 
     pub fn revoke(&self, token: &str) {
@@ -150,4 +190,27 @@ pub fn tools_for_profile(profile: RuntimeInstructionsProfile) -> Vec<String> {
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_mcp_session_token_is_rejected() {
+        let registry = McpSessionRegistry::new();
+        let token = registry.issue_token_with_ttl(
+            "thr_1",
+            "agt_1",
+            RuntimeInstructionsProfile::Worker,
+            AccessPolicy::WorkspaceOnly,
+            InteractionMode::Plan,
+            Duration::from_millis(1),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            registry.resolve(&token).is_none(),
+            "expired MCP session token must fail resolution"
+        );
+    }
 }

@@ -139,20 +139,96 @@ impl Drop for TurnCancelRegistration {
     }
 }
 
-/// RAII cleanup for the server-bound teammate causation context of an executing turn.
-/// When the turn finishes for any reason the binding is removed, so a later non-teammate
-/// turn on the same thread never inherits a stale hop chain.
-struct TeammateContextGuard {
-    map: Arc<std::sync::Mutex<HashMap<String, (String, u32)>>>,
-    thread_id: String,
+/// RAII cleanup for a per-turn MCP session token. Guarantees synchronous revocation on
+/// every exit path — normal completion, `?` early error, human takeover cancellation, or
+/// a dropped HTTP/wait future — so a turn's token can never leak past its turn.
+struct McpTokenGuard {
+    sessions: McpSessionRegistry,
+    token: String,
 }
 
-impl Drop for TeammateContextGuard {
+impl Drop for McpTokenGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.lock() {
-            guard.remove(&self.thread_id);
+        self.sessions.revoke(&self.token);
+    }
+}
+
+/// RAII safety net for a thread transitioned into `WorkState::Working`. Disarmed as soon as
+/// the turn performs its explicit terminal/next state transition (`Idle`, `WaitingForChildren`,
+/// `RateLimitWaiting`, or `Failed`). If dropped while still armed (e.g. a dropped HTTP steer
+/// request or early `?` error), spawns a best-effort async cleanup that returns the thread to
+/// `Idle` and logs `turn.aborted` so the thread is never stranded in `Working`.
+struct TurnStateGuard {
+    db: Database,
+    thread_id: String,
+    armed: bool,
+}
+
+impl TurnStateGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnStateGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let db = self.db.clone();
+        let thread_id = self.thread_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Ok(thread) = db.get_thread(&thread_id).await {
+                    if thread.work_state == WorkState::Working {
+                        let _ = db.update_thread_state(&thread_id, WorkState::Idle).await;
+                        let _ = db
+                            .append_event(
+                                Some(&thread_id),
+                                "turn.aborted",
+                                json!({"reason": "turn_future_dropped_or_aborted"}),
+                            )
+                            .await;
+                    }
+                }
+            });
         }
     }
+}
+
+/// Effective runtime permission ceiling for a thread: always the narrower (more restrictive)
+/// of the agent's current `access_policy` and the thread's `permission_ceiling`, narrowed
+/// further to `WorkspaceOnly` whenever the thread is in `InteractionMode::Plan`.
+pub(crate) fn effective_thread_access_policy(agent: &Agent, thread: &Thread) -> AccessPolicy {
+    let base = agent.access_policy.stricter(thread.permission_ceiling);
+    if thread.interaction_mode == InteractionMode::Plan {
+        AccessPolicy::WorkspaceOnly
+    } else {
+        base
+    }
+}
+
+/// Map a human-readable secret label (e.g. `"Staging Deploy Token"`) to a deterministic,
+/// shell-safe environment variable name prefixed with `OPENSUI_SECRET_`.
+pub(crate) fn secret_env_var_name(label: &str) -> String {
+    let mut out = String::from("OPENSUI_SECRET_");
+    let mut prev_underscore = true;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_underscore = false;
+        } else if !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') && out.len() > "OPENSUI_SECRET_".len() {
+        out.pop();
+    }
+    if out.len() == "OPENSUI_SECRET_".len() {
+        out.push_str("VALUE");
+    }
+    out
 }
 
 /// Wait until a turn cancellation watch fires. If the sender is dropped without a cancel
@@ -1057,19 +1133,25 @@ impl OrchestratorEngine {
         _lease_guard: tokio::sync::OwnedMutexGuard<()>,
         teammate_wake: Option<(String, u32)>,
     ) -> EngineResult<ThreadMessage> {
-        // Bind teammate causation context server-side for the full duration of this turn.
-        // Any teammate/channel message the agent sends while executing inherits the chain
-        // depth through this binding, even when the agent omits `causation_id`.
-        let _teammate_context_guard = teammate_wake.map(|wake| {
-            self.active_teammate_context
+        // Maintain server-side teammate causation lineage across turn boundaries
+        // (subagent wakeups, queued follow-ups, system turns) so delegating or pausing
+        // can never reset the 4-hop anti-loop counter. Only a fresh human-authored turn
+        // (`CreatedBy::User`) clears the autonomous chain on this thread.
+        {
+            let mut ctx = self
+                .active_teammate_context
                 .lock()
-                .expect("teammate context lock")
-                .insert(thread_id.to_string(), wake);
-            TeammateContextGuard {
-                map: Arc::clone(&self.active_teammate_context),
-                thread_id: thread_id.to_string(),
+                .expect("teammate context lock");
+            if let Some((wake_id, wake_hop)) = teammate_wake {
+                let merged_hop = ctx
+                    .get(thread_id)
+                    .map(|(_, existing)| (*existing).max(wake_hop))
+                    .unwrap_or(wake_hop);
+                ctx.insert(thread_id.to_string(), (wake_id, merged_hop));
+            } else if created_by == CreatedBy::User {
+                ctx.remove(thread_id);
             }
-        });
+        }
         // Register cancellation capability for the duration of this turn. A human takeover
         // can fire the watch sender at any moment; the RAII registration clears it on exit.
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -1079,11 +1161,7 @@ impl OrchestratorEngine {
         };
         let mut thread = self.db.get_thread(thread_id).await?;
         let agent = self.db.get_agent(&thread.agent_id).await?;
-        let effective_access_policy = if thread.interaction_mode == InteractionMode::Plan {
-            AccessPolicy::WorkspaceOnly
-        } else {
-            thread.permission_ceiling
-        };
+        let effective_access_policy = effective_thread_access_policy(&agent, &thread);
 
         // Human takeover is a hard Rust-enforced write lock. While the lease is in
         // HUMAN_CONTROL neither user-triggered nor system-triggered agent turns may write.
@@ -1306,6 +1384,11 @@ impl OrchestratorEngine {
         self.db
             .update_thread_state(&thread.id, WorkState::Working)
             .await?;
+        let mut turn_state_guard = TurnStateGuard {
+            db: self.db.clone(),
+            thread_id: thread.id.clone(),
+            armed: true,
+        };
         self.set_agent_status(&agent.id, AgentStatus::Coding, &thread.id)
             .await?;
 
@@ -1465,7 +1548,7 @@ impl OrchestratorEngine {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&agent.workspace_path));
 
-        // Issue a per-turn scoped MCP token with pinned tool catalog.
+        // Issue a per-turn scoped MCP token with pinned tool catalog + RAII revocation guard.
         let mcp_token = self.mcp_sessions.issue_token_with_mode(
             &thread.id,
             &agent.id,
@@ -1473,6 +1556,11 @@ impl OrchestratorEngine {
             effective_access_policy,
             thread.interaction_mode,
         );
+        let _mcp_token_guard = McpTokenGuard {
+            sessions: self.mcp_sessions.clone(),
+            token: mcp_token.clone(),
+        };
+        let secret_env = self.resolve_thread_secret_env(&thread.id, &agent.id).await;
 
         let stream_message_id = format!("stm_{}", uuid::Uuid::new_v4().simple());
         let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -1586,6 +1674,8 @@ impl OrchestratorEngine {
             mcp_session_token: Some(mcp_token.clone()),
             permission_ceiling: effective_access_policy,
             sandbox_tier: thread.sandbox_tier,
+            redaction: self.redaction().clone(),
+            secret_env,
             on_delta: Some(on_delta),
         };
 
@@ -1618,6 +1708,7 @@ impl OrchestratorEngine {
             self.db
                 .update_thread_state(&thread.id, WorkState::Idle)
                 .await?;
+            turn_state_guard.disarm();
             let _ = self
                 .db
                 .append_event(
@@ -1648,6 +1739,11 @@ impl OrchestratorEngine {
         .await?;
         if let Some(takeover_id) = post_takeover {
             self.mcp_sessions.revoke(&mcp_token);
+            let _ = self
+                .db
+                .update_thread_state(&thread.id, WorkState::Idle)
+                .await;
+            turn_state_guard.disarm();
             let _ = self
                 .db
                 .append_event(
@@ -1706,6 +1802,10 @@ impl OrchestratorEngine {
                     .await?;
 
                 let safe_reply = self.vault.redaction().redact_text(&resp.assistant_text);
+                let safe_structured_output = resp
+                    .structured_output
+                    .as_ref()
+                    .map(|val| self.vault.redaction().redact_json(val));
                 let assistant_msg = self
                     .db
                     .append_message(
@@ -1717,7 +1817,7 @@ impl OrchestratorEngine {
                             "provider": used_provider,
                             "model": used_model,
                             "resumed": resp.resumed_existing_session,
-                            "structured_output": resp.structured_output,
+                            "structured_output": safe_structured_output,
                         }),
                     )
                     .await?;
@@ -1850,6 +1950,7 @@ impl OrchestratorEngine {
                     WorkState::Idle
                 };
                 self.db.update_thread_state(&thread.id, next_state).await?;
+                turn_state_guard.disarm();
                 let next_agent_status = if active_children > 0 {
                     AgentStatus::WaitingForChildren
                 } else {
@@ -1884,6 +1985,7 @@ impl OrchestratorEngine {
                 self.db
                     .update_thread_state(&thread.id, WorkState::RateLimitWaiting)
                     .await?;
+                turn_state_guard.disarm();
                 self.db
                     .set_thread_rate_limit(&thread.id, Some(retry_at))
                     .await?;
@@ -1911,6 +2013,7 @@ impl OrchestratorEngine {
                 self.db
                     .update_thread_state(&thread.id, WorkState::Failed)
                     .await?;
+                turn_state_guard.disarm();
                 self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &thread.id)
                     .await?;
                 Err(EngineError::Provider(other))
@@ -2015,14 +2118,15 @@ impl OrchestratorEngine {
             }
         }
 
-        // Enforce strict permission ceiling: child NEVER exceeds parent.
-        let child_ceiling = req
-            .requested_access_policy
-            .unwrap_or(parent.permission_ceiling);
-        if !parent.permission_ceiling.permits(child_ceiling) {
+        // Enforce strict permission ceiling: child NEVER exceeds the parent's effective
+        // ceiling (stricter of the agent's current access_policy and the parent thread's
+        // permission_ceiling, or WorkspaceOnly in Plan mode).
+        let parent_ceiling = effective_thread_access_policy(&agent, &parent);
+        let child_ceiling = req.requested_access_policy.unwrap_or(parent_ceiling);
+        if !parent_ceiling.permits(child_ceiling) {
             return Err(EngineError::PermissionDenied(format!(
                 "requested access policy {:?} exceeds parent ceiling {:?}",
-                child_ceiling, parent.permission_ceiling
+                child_ceiling, parent_ceiling
             )));
         }
 
@@ -2113,6 +2217,21 @@ impl OrchestratorEngine {
                 worktree_branch.as_deref(),
             )
             .await?;
+
+        // Propagate any active teammate causation lineage from parent to child so
+        // delegating work to a subagent can never reset the 4-hop anti-loop guard.
+        if let Some(lineage) = self
+            .active_teammate_context
+            .lock()
+            .expect("teammate context lock")
+            .get(&parent.id)
+            .cloned()
+        {
+            self.active_teammate_context
+                .lock()
+                .expect("teammate context lock")
+                .insert(child_thread.id.clone(), lineage);
+        }
 
         let task = self
             .db
@@ -2369,7 +2488,8 @@ impl OrchestratorEngine {
                 Ok(m) => m,
                 Err(e) => {
                     self.path_locks.release(repo_key, task_id);
-                    let err_summary = format!("Child execution failed: {e}");
+                    let safe_err = self.redaction().redact_text(&e.to_string());
+                    let err_summary = format!("Child execution failed: {safe_err}");
                     let failed = self
                         .db
                         .update_delegated_task_result(
@@ -2392,21 +2512,22 @@ impl OrchestratorEngine {
                 }
             };
 
-            // Persist any structured output returned directly by the adapter/mock.
+            // Persist any structured output returned directly by the adapter/mock (always redacted).
             if let Some(so) = reply
                 .metadata
                 .get("structured_output")
                 .filter(|v| !v.is_null())
             {
+                let safe_so = self.redaction().redact_json(so);
                 if let Some(schema) = &task.output_schema {
-                    validate_output_against_schema(schema, so)?;
+                    validate_output_against_schema(schema, &safe_so)?;
                 }
                 self.db
                     .update_delegated_task_result(
                         task_id,
                         WorkState::Working,
                         None,
-                        Some(so),
+                        Some(&safe_so),
                         Some(attempt),
                     )
                     .await?;
@@ -3178,6 +3299,8 @@ impl OrchestratorEngine {
             &messages,
             &steps,
         );
+        let agent = self.db.get_agent(&src.agent_id).await?;
+        let forked_ceiling = agent.access_policy.stricter(src.permission_ceiling);
         let forked = self
             .db
             .create_thread(
@@ -3189,7 +3312,7 @@ impl OrchestratorEngine {
                     self.redaction().redact_text(&src.title)
                 )),
                 src.runtime_instructions_profile,
-                src.permission_ceiling,
+                forked_ceiling,
                 &src.provider,
                 &src.model,
                 &src.reasoning_effort,
@@ -3198,6 +3321,18 @@ impl OrchestratorEngine {
                 src.worktree_branch.as_deref(),
             )
             .await?;
+        let forked = if src.interaction_mode == InteractionMode::Plan {
+            self.db
+                .organize_thread(
+                    &forked.id,
+                    ThreadOrganizeAction::SetInteractionMode,
+                    None,
+                    Some(InteractionMode::Plan),
+                )
+                .await?
+        } else {
+            forked
+        };
         let forked = self
             .db
             .set_thread_fork_origin(&forked.id, &src.id, up_to_message_id)
@@ -3387,8 +3522,9 @@ impl OrchestratorEngine {
                 });
             }
         }
+        let env_var_name = secret_env_var_name(&fulfilled.label);
         let wake = format!(
-            "Secret request `{}` ({}) was fulfilled by the operator. Use only the opaque vault secret_ref below; the plaintext secret is not present in chat, SQLite, events, or logs.\n\nsecret_ref: {}",
+            "Secret request `{}` ({}) was fulfilled by the operator. The control plane injects this secret into your sandboxed execution environment as `${env_var_name}` (strictly redacted from outputs/logs). Use only `${env_var_name}` or the opaque vault secret_ref below; the plaintext secret is never stored in chat, SQLite, events, or logs.\n\nsecret_ref: {}",
             fulfilled.label, fulfilled.id, secret_ref_json
         );
         self.db
@@ -3403,10 +3539,52 @@ impl OrchestratorEngine {
                     "kind": "secret_request_fulfilled",
                     "secret_request_id": fulfilled.id,
                     "secret_ref_id": secret_ref.id,
+                    "env_var": env_var_name,
                 }),
             )
             .await?;
         Ok(fulfilled)
+    }
+
+    /// Resolve all non-expired fulfilled vault secret requests belonging to `(thread_id, agent_id)`
+    /// into scoped `OPENSUI_SECRET_<LABEL>` environment variables for the child execution sandbox.
+    /// Plaintext never enters prompts, SQLite, logs, or command argv, and every resolved value is
+    /// already protected by `RedactionRegistry`.
+    async fn resolve_thread_secret_env(
+        &self,
+        thread_id: &str,
+        agent_id: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut env = std::collections::BTreeMap::new();
+        let Ok(requests) = self.db.list_secret_requests(Some(thread_id)).await else {
+            return env;
+        };
+        let now = Utc::now();
+        // Requests are ordered newest-first; keep the newest fulfilled value per label.
+        for request in requests {
+            if request.status != SecretRequestStatus::Fulfilled || request.agent_id != agent_id {
+                continue;
+            }
+            if request.expires_at.map(|exp| exp <= now).unwrap_or(false) {
+                continue;
+            }
+            let Some(ref_json) = request.secret_ref.as_deref() else {
+                continue;
+            };
+            let Ok(secret_ref) = serde_json::from_str::<opensui_vault::SecretRef>(ref_json) else {
+                continue;
+            };
+            let scope = opensui_vault::SecretScope {
+                thread_id: thread_id.to_string(),
+                agent_id: agent_id.to_string(),
+                label: request.label.clone(),
+            };
+            if let Ok(secret) = self.vault.resolve_secret(&secret_ref, &scope) {
+                let var = secret_env_var_name(&request.label);
+                env.entry(var).or_insert(secret);
+            }
+        }
+        env
     }
 
     pub async fn cancel_secret_request(&self, request_id: &str) -> EngineResult<SecretRequest> {
@@ -4051,13 +4229,22 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .ok_or_else(|| {
                 McpError::InvalidParams("caller thread is not a delegated task".into())
             })?;
+        let safe_output = self.redaction().redact_json(&output);
         if let Some(schema) = &task.output_schema {
-            validate_output_against_schema(schema, &output)?;
+            validate_output_against_schema(schema, &safe_output)?;
         }
-        self.db
-            .update_delegated_task_result(&task.id, task.work_state, None, Some(&output), None)
+        let updated = self
+            .db
+            .update_delegated_task_result(
+                &task.id,
+                task.work_state,
+                None,
+                Some(&safe_output),
+                None,
+            )
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
+        self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
         Ok(json!({ "accepted": true, "task_id": task.id }))
     }
 
@@ -4161,6 +4348,18 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .get("interaction_mode")
             .and_then(|v| v.as_str())
             .map(InteractionMode::from_db);
+        // Plan mode is a human-selected safety posture. Agents may narrow a thread into
+        // Plan mode, but may NEVER switch a thread out of Plan mode (or set Default mode)
+        // via MCP — only a human operator over the HTTP control plane may exit Plan mode.
+        if interaction_mode == Some(InteractionMode::Default)
+            || (action == ThreadOrganizeAction::SetInteractionMode
+                && interaction_mode != Some(InteractionMode::Plan))
+        {
+            return Err(McpError::PermissionDenied(
+                "agents cannot exit Plan mode via MCP; only a human operator may switch a thread to default mode"
+                    .into(),
+            ));
+        }
         let thread = self
             .organize_thread(
                 thread_id,
@@ -4298,6 +4497,12 @@ impl ControlPlaneBackend for OrchestratorEngine {
         summary: &str,
         options: Vec<String>,
     ) -> Result<serde_json::Value, McpError> {
+        let safe_title = self.redaction().redact_text(title);
+        let safe_summary = self.redaction().redact_text(summary);
+        let safe_options: Vec<String> = options
+            .iter()
+            .map(|opt| self.redaction().redact_text(opt))
+            .collect();
         let item = self
             .db
             .create_attention_item(
@@ -4305,9 +4510,9 @@ impl ControlPlaneBackend for OrchestratorEngine {
                 Some(&caller.thread_id),
                 None,
                 AttentionKind::ArchitectureQuestion,
-                title,
-                summary,
-                &options,
+                &safe_title,
+                &safe_summary,
+                &safe_options,
             )
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
@@ -4321,11 +4526,12 @@ impl ControlPlaneBackend for OrchestratorEngine {
         caller: &SessionClaims,
         note: Option<&str>,
     ) -> Result<serde_json::Value, McpError> {
+        let safe_note = note.map(|value| self.redaction().redact_text(value));
         self.db
             .append_event(
                 Some(&caller.thread_id),
                 "routine.no_update",
-                json!({ "quiet": true, "note": note }),
+                json!({ "quiet": true, "note": safe_note }),
             )
             .await
             .map_err(|e| McpError::Internal(e.to_string()))?;
