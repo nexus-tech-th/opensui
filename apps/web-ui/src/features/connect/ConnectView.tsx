@@ -30,6 +30,7 @@ import {
 import { useWorkspace } from '../../state/workspace';
 import type { ConnectDeviceDto, ConnectPairingSessionDto } from '../../types/protocol';
 import { NotificationsAndFeedsPanel } from './NotificationsAndFeedsPanel';
+import { RemoteSshServersCard } from './RemoteSshServersCard';
 
 export const DEFAULT_DEVICE_NAME = 'My Companion Phone';
 const PLATFORMS = ['ios', 'android', 'ipados', 'macos', 'linux', 'windows'];
@@ -245,6 +246,8 @@ export function ConnectView() {
         subtitle="Pair a phone with a short-lived QR code, then compare the safety code once the handshake completes."
         actions={<Stat value={state.panelErrors.devices ? '?' : activeDevices.length} label="paired devices" tone="good" />}
       />
+
+      <RemoteSshServersCard />
 
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,500px)_minmax(0,1fr)]">
         <section className="card p-4">
