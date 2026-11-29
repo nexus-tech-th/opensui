@@ -23,6 +23,8 @@ pub enum VaultError {
     ScopeMismatch,
     #[error("invalid secret: {0}")]
     InvalidSecret(String),
+    #[error("could not persist encrypted vault entries")]
+    Persistence,
     #[error("vault database error: {0}")]
     Database(#[from] sqlx::Error),
 }
@@ -217,22 +219,47 @@ impl SecretBroker {
         Ok(())
     }
 
-    fn persist_entries(&self) {
+    fn persist_entries(&self, entries: &HashMap<String, SealedEntry>) -> Result<(), VaultError> {
         let Some(path) = &self.persistence_path else {
-            return;
+            return Ok(());
         };
-        let guard = self.entries.read().expect("vault lock");
-        if let Ok(json) = serde_json::to_string(&*guard) {
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            }
+        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options.open(&tmp).map_err(|_| VaultError::Persistence)?;
+        let write = (|| -> std::io::Result<()> {
+            serde_json::to_writer(&mut file, entries)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if write.is_err() {
+            let _ = std::fs::remove_file(tmp);
+            return Err(VaultError::Persistence);
+        }
+        Ok(())
+    }
+
+    // Keep the in-memory and encrypted snapshots consistent while sibling
+    // operations are updating the broker. Roll back if the atomic write fails.
+    fn remove_entry(
+        &self,
+        entries: &mut HashMap<String, SealedEntry>,
+        id: &str,
+    ) -> Result<bool, VaultError> {
+        let Some(entry) = entries.remove(id) else {
+            return Ok(false);
+        };
+        if let Err(error) = self.persist_entries(entries) {
+            entries.insert(id.to_owned(), entry);
+            return Err(error);
+        }
+        Ok(true)
     }
 
     pub fn redaction(&self) -> &RedactionRegistry {
@@ -282,8 +309,10 @@ impl SecretBroker {
             },
         );
 
-        drop(guard);
-        self.persist_entries();
+        if let Err(error) = self.persist_entries(&guard) {
+            guard.remove(&id);
+            return Err(error);
+        }
         Ok(SecretRef {
             id,
             mac,
@@ -297,16 +326,12 @@ impl SecretBroker {
     /// was never recorded anywhere. Redaction registration is intentionally retained:
     /// the plaintext was genuinely sensitive and must stay scrubbed.
     pub fn drop_secret(&self, secret_id: &str) -> bool {
-        let removed = self
-            .entries
-            .write()
-            .expect("vault lock")
-            .remove(secret_id)
-            .is_some();
-        if removed {
-            self.persist_entries();
-        }
-        removed
+        self.try_drop_secret(secret_id).unwrap_or(false)
+    }
+
+    /// Durably revoke a credential. A failed write leaves its previous binding intact.
+    pub fn try_drop_secret(&self, secret_id: &str) -> Result<bool, VaultError> {
+        self.remove_entry(&mut self.entries.write().expect("vault lock"), secret_id)
     }
 
     /// Resolve a secret strictly for the matching scope. Consumes one-use references atomically.
@@ -335,16 +360,16 @@ impl SecretBroker {
         }
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
-        let plain_bytes = cipher
+        let mut plain_bytes = cipher
             .decrypt(Nonce::from_slice(&entry.nonce), entry.ciphertext.as_ref())
             .map_err(|_| VaultError::Crypto)?;
 
         if entry.one_use {
-            entry.consumed = true;
-            entry.ciphertext.clear();
+            if let Err(error) = self.remove_entry(&mut guard, &secret_ref.id) {
+                secure_zero_bytes(&mut plain_bytes);
+                return Err(error);
+            }
         }
-        drop(guard);
-        self.persist_entries();
 
         String::from_utf8(plain_bytes).map_err(|_| VaultError::Crypto)
     }
@@ -385,16 +410,16 @@ impl SecretBroker {
         }
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
-        let plain_bytes = cipher
+        let mut plain_bytes = cipher
             .decrypt(Nonce::from_slice(&entry.nonce), entry.ciphertext.as_ref())
             .map_err(|_| VaultError::Crypto)?;
 
         if entry.one_use {
-            entry.consumed = true;
-            entry.ciphertext.clear();
+            if let Err(error) = self.remove_entry(&mut guard, secret_id) {
+                secure_zero_bytes(&mut plain_bytes);
+                return Err(error);
+            }
         }
-        drop(guard);
-        self.persist_entries();
 
         String::from_utf8(plain_bytes).map_err(|_| VaultError::Crypto)
     }
@@ -613,6 +638,101 @@ mod tests {
         assert_eq!(count, 1);
         assert!(reg.redact_text(plaintext).contains("[REDACTED_SECRET]"));
     }
+    #[test]
+    fn failed_snapshot_preserves_existing_keys_and_single_use_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("master.key");
+        let entries = tmp.path().join("entries.json");
+        let saved = tmp.path().join("original.json");
+        let broker =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        let scope = SecretScope {
+            thread_id: "fixture".into(),
+            agent_id: "app".into(),
+            label: "token".into(),
+        };
+        let reference = broker
+            .store_secret(scope.clone(), "fixture-once-key", Duration::hours(1), true)
+            .unwrap();
+        std::fs::rename(&entries, &saved).unwrap();
+        std::fs::create_dir(&entries).unwrap();
+
+        assert!(matches!(
+            broker.store_secret(scope.clone(), "another-fixture", Duration::hours(1), false),
+            Err(VaultError::Persistence)
+        ));
+        assert!(matches!(
+            broker.try_drop_secret(&reference.id),
+            Err(VaultError::Persistence)
+        ));
+        assert!(matches!(
+            broker.resolve_secret(&reference, &scope),
+            Err(VaultError::Persistence)
+        ));
+        assert!(matches!(
+            broker.resolve_secret_by_id_for_scope(&reference.id, "fixture", "app"),
+            Err(VaultError::Persistence)
+        ));
+        assert_eq!(broker.entries.read().unwrap().len(), 1);
+
+        std::fs::remove_dir(&entries).unwrap();
+        std::fs::rename(saved, &entries).unwrap();
+        assert_eq!(
+            broker.resolve_secret(&reference, &scope).unwrap(),
+            "fixture-once-key"
+        );
+        let restarted =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        assert!(matches!(
+            restarted.resolve_secret(&reference, &scope),
+            Err(VaultError::NotFoundOrConsumed)
+        ));
+    }
+
+    #[test]
+    fn concurrent_file_backed_writes_survive_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("master.key");
+        let entries = tmp.path().join("entries.json");
+        let broker =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        let scope = SecretScope {
+            thread_id: "fixture".into(),
+            agent_id: "app".into(),
+            label: "token".into(),
+        };
+        let refs: Vec<_> = (0..12)
+            .map(|index| {
+                let broker = broker.clone();
+                let scope = scope.clone();
+                std::thread::spawn(move || {
+                    let value = format!("fixture-value-{index}");
+                    let reference = broker
+                        .store_secret(scope, &value, Duration::hours(1), false)
+                        .unwrap();
+                    (reference, value)
+                })
+            })
+            .collect();
+        let restarted = refs
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        let broker =
+            SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
+        for (reference, expected) in restarted {
+            assert_eq!(broker.resolve_secret(&reference, &scope).unwrap(), expected);
+            assert!(broker.try_drop_secret(&reference.id).unwrap());
+        }
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(entries).unwrap())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn file_backed_restart_rehydrates_redaction_canary() {
         let temp = tempfile::tempdir().unwrap();
