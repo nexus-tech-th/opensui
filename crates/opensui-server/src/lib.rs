@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::trace::TraceLayer;
 
+mod applications;
 pub mod embedded_ui;
 
 #[derive(Clone)]
@@ -487,6 +488,7 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
     };
 
     let mut router = Router::new()
+        .merge(applications::routes())
         .route("/health", get(health))
         .route("/api/auth/adoption-proof", post(auth_adoption_proof))
         .route(

@@ -14,6 +14,7 @@ The current daily-driver slice already includes:
 - **Chat with Queue / Steer / Restart:** queue follow-ups first-in-first-out, steer the active turn, or restart with fresh provider context while keeping durable thread history.
 - **Provider Accounts Hub:** Settings → Providers & Accounts supports in-app browser OAuth, device-code sign-in, and vault-backed API keys rather than hand-editing daemon environment files.
 - **46-Agent ACP Registry:** sync, inspect, install, and auto-update the official cross-provider ACP agent catalog.
+- **Applications** connect Droplets that use an MCP-capable provider to tools over HTTP or a local stdio process. Open **Apps → App Directory** to install an application, store its credentials in the vault, choose the Droplets that may use it, and discover its tools. On a phone, open **More → Applications**.
 - **Per-Thread Model / Effort Switching:** choose the provider, model, and reasoning effort for each thread without rewriting the agent.
 - **Projects + LINE OA Multi-Agent:** group repositories into projects, assign agent rosters, and route LINE OA group or channel work to the right teammates.
 - **Missions DAG:** durable long-running mission graphs with visible dependencies, progress, and recovery state.
@@ -178,6 +179,9 @@ Start the daemon first. Operational commands are live daemon client operations r
 
 ```bash
 opensui status
+opensui apps catalog
+opensui apps install github
+opensui apps list
 opensui agent list
 opensui agent create --name Mizu
 opensui thread list

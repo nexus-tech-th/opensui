@@ -1,0 +1,318 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use opensui_acp::ProviderRegistry;
+use opensui_db::Database;
+use opensui_engine::OrchestratorEngine;
+use opensui_protocol::{
+    AccessPolicy, BusyMessageMode, CreateAgentRequest, ExecutionRole, InteractionMode,
+    RuntimeInstructionsProfile, SuiDropletConfig,
+};
+use opensui_server::build_router;
+use opensui_vault::{RedactionRegistry, SecretBroker};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+const API: &str = "/api/applications";
+const OPERATOR: &str = "fixture-opensui-application-test-operator";
+const APP_KEY: &str = "fixture-write-only-notes-key";
+
+async fn engine(root: &Path) -> Arc<OrchestratorEngine> {
+    let db = Database::connect_file(root.join("state.sqlite"))
+        .await
+        .unwrap();
+    let redaction = RedactionRegistry::new();
+    let broker = SecretBroker::new_file_backed(
+        root.join("vault.key"),
+        root.join("vault-secrets.json"),
+        redaction.clone(),
+    )
+    .unwrap();
+    OrchestratorEngine::new_with_security(
+        db,
+        ProviderRegistry::new(),
+        root.join("worktrees"),
+        redaction,
+        None,
+        None,
+        None,
+        Some(broker),
+        Some(OPERATOR.into()),
+    )
+}
+
+async fn droplet(engine: &OrchestratorEngine, root: &Path, name: &str) -> (String, String) {
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: name.into(),
+            role_title: "Notes".into(),
+            execution_role: ExecutionRole::Specialist,
+            workspace_path: root.to_str().unwrap().into(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
+            primary_model: "mock".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::FullAutoMerge,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_root_thread(&agent.id, name, None)
+        .await
+        .unwrap();
+    (agent.id, thread.id)
+}
+
+async fn request(
+    router: &Router,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "127.0.0.1")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let res = router.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), 2 * 1024 * 1024).await.unwrap();
+    assert!(
+        !bytes
+            .windows(APP_KEY.len())
+            .any(|w| w == APP_KEY.as_bytes()),
+        "raw credential in HTTP response"
+    );
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, value)
+}
+
+async fn operator(router: &Router, method: Method, path: &str, body: Value) -> Value {
+    let (status, value) = request(router, OPERATOR, method, path, body).await;
+    assert!(status.is_success(), "{path} returned {status}: {value}");
+    value
+}
+
+async fn mcp_tool(router: &Router, token: &str, name: &str, args: Value) -> Value {
+    let (status, value) = request(
+        router,
+        token,
+        Method::POST,
+        "/mcp",
+        json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name, "arguments":args}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    value
+}
+
+async fn notes_server(
+    State(calls): State<Arc<AtomicUsize>>,
+    headers: HeaderMap,
+    Json(rpc): Json<Value>,
+) -> Response {
+    if headers.get("authorization").and_then(|v| v.to_str().ok())
+        != Some(&format!("Bearer {APP_KEY}"))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let result = match rpc["method"].as_str() {
+        Some("initialize") => {
+            json!({"protocolVersion":"2025-03-26","serverInfo":{"name":"notes-fixture","version":"1"},"capabilities":{"tools":{}}})
+        }
+        Some("notifications/initialized") => return StatusCode::ACCEPTED.into_response(),
+        Some("tools/list") => {
+            json!({"tools":[{"name":"read_note","description":"Read a note","inputSchema":{"type":"object"}}]})
+        }
+        Some("tools/call") if rpc["params"]["name"] == "read_note" => {
+            calls.fetch_add(1, Ordering::SeqCst);
+            json!({"content":[{"type":"text","text":format!("meeting notes for {} ({APP_KEY})", rpc["params"]["arguments"]["topic"])}]})
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":result})).into_response()
+}
+
+#[tokio::test]
+async fn applications_persist_and_enforce_droplet_access_at_call_time() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let mock = Router::new()
+        .route("/mcp", post(notes_server))
+        .with_state(calls.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let first = engine(root.path()).await;
+    let (agent, thread) = droplet(&first, root.path(), "Notes").await;
+    let (other_agent, other_thread) = droplet(&first, root.path(), "Other").await;
+    let router = build_router(first.clone());
+    let app = operator(
+        &router,
+        Method::POST,
+        API,
+        json!({
+            "name":"Team Notes", "transport":"http", "url":url, "auth_kind":"api_key",
+            "credentials":{"Authorization":APP_KEY}, "header_prefixes":{"Authorization":"Bearer "},
+            "agent_access_mode":"selected_agents", "allowed_agent_ids":[agent],
+        }),
+    )
+    .await;
+    assert_eq!(app["application"]["has_credentials"], true);
+    let id = app["application"]["id"].as_str().unwrap();
+    let path = format!("{API}/{id}");
+    drop(router);
+    drop(first);
+
+    let restarted = engine(root.path()).await;
+    let router = build_router(restarted.clone());
+    let probe = operator(&router, Method::POST, &format!("{path}/probe"), json!({})).await;
+    assert_eq!(probe["application"]["status"], "connected");
+    assert_eq!(probe["tools"][0]["name"], "read_note");
+
+    let token = |thread_id: &str, agent_id: &str, mode| {
+        restarted.mcp_sessions().issue_token_with_mode(
+            thread_id,
+            agent_id,
+            RuntimeInstructionsProfile::Worker,
+            AccessPolicy::FullAutoMerge,
+            mode,
+        )
+    };
+    let worker = token(&thread, &agent, InteractionMode::Default);
+    let outsider = token(&other_thread, &other_agent, InteractionMode::Default);
+    let plan = token(&thread, &agent, InteractionMode::Plan);
+    let list = mcp_tool(&router, &worker, "app_list", json!({})).await;
+    assert!(list["result"]["structuredContent"].to_string().contains(id));
+    assert!(!mcp_tool(&router, &outsider, "app_list", json!({}))
+        .await
+        .to_string()
+        .contains(id));
+    assert_eq!(
+        request(&router, &worker, Method::GET, API, Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let args = json!({"application_id":id,"tool_name":"read_note","arguments":{"topic":"Monday"}});
+    let success = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
+    assert!(success["result"]["structuredContent"]
+        .to_string()
+        .contains("meeting notes for"));
+    assert!(success.to_string().contains("Monday"));
+    for denied in [&outsider, &plan] {
+        let response = mcp_tool(&router, denied, "app_call_tool", args.clone()).await;
+        assert!(response["result"]["isError"] == true || response["error"].is_object());
+    }
+    operator(&router, Method::PATCH, &path, json!({"enabled":false})).await;
+    let response = mcp_tool(&router, &worker, "app_call_tool", args).await;
+    assert!(response["result"]["isError"] == true || response["error"].is_object());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "denied requests reached the application"
+    );
+    assert_eq!(
+        operator(&router, Method::DELETE, &path, Value::Null).await["deleted"],
+        true
+    );
+    assert_eq!(
+        operator(&router, Method::GET, API, Value::Null).await["applications"],
+        json!([])
+    );
+
+    // Check durable artifacts including the SQLite WAL and encrypted vault after real use.
+    for entry in std::fs::read_dir(root.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !bytes
+                    .windows(APP_KEY.len())
+                    .any(|w| w == APP_KEY.as_bytes()),
+                "raw credential in {}",
+                path.display()
+            );
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn catalog_install_and_write_only_errors_follow_the_web_and_cli_contract() {
+    let root = tempfile::tempdir().unwrap();
+    let router = build_router(engine(root.path()).await);
+    let directory = operator(&router, Method::GET, API, Value::Null).await;
+    let catalog = directory["catalog"].as_array().unwrap();
+    assert!(catalog.len() >= 25);
+    assert!(catalog.iter().any(|entry| entry["slug"] == "github"));
+    let app = operator(&router, Method::POST, API, json!({"slug":"github"})).await;
+    let metadata = &app["application"];
+    assert_eq!(metadata["slug"], "github");
+    assert_eq!(metadata["has_credentials"], false);
+    assert_eq!(metadata["status"], "needs_credentials");
+    let id = metadata["id"].as_str().unwrap();
+    let path = format!("{API}/{id}");
+
+    // Invalid enum values are normally quoted in serde diagnostics, including on PATCH.
+    for (method, url) in [(Method::POST, API), (Method::PATCH, path.as_str())] {
+        let (status, _) = request(
+            &router,
+            OPERATOR,
+            method,
+            url,
+            json!({"transport": APP_KEY}),
+        )
+        .await;
+        assert!(status.is_client_error());
+    }
+    let updated = operator(
+        &router,
+        Method::PATCH,
+        &path,
+        json!({
+            "credentials": {"Authorization": APP_KEY}, "agent_access_mode": "selected_agents",
+            "allowed_agent_ids": [],
+        }),
+    )
+    .await;
+    assert_eq!(updated["application"]["has_credentials"], true);
+    let cleared = operator(
+        &router,
+        Method::PATCH,
+        &path,
+        json!({"clear_credentials":true}),
+    )
+    .await;
+    assert_eq!(cleared["application"]["has_credentials"], false);
+    assert_eq!(cleared["application"]["status"], "needs_credentials");
+    assert_eq!(
+        cleared["application"]["agent_access_mode"],
+        "selected_agents"
+    );
+    operator(&router, Method::DELETE, &path, Value::Null).await;
+}
