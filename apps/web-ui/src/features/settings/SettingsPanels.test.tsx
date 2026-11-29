@@ -117,6 +117,7 @@ describe('living repo wiki viewer', () => {
     await waitFor(() => expect(daemon.callsTo('POST', '/api/index/wiki/regenerate')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/index/wiki/regenerate')[0].body).toEqual({ repo_path: '/home/dev/code/service-api' });
     await screen.findByRole('button', { name: /Fresh architecture/ });
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Regenerate Wiki' }) as HTMLButtonElement).disabled).toBe(false));
   });
 
   it('strips quotes from backend-emitted Mermaid labels, avoids ReDoS, and handles deep chains iteratively', () => {
@@ -179,7 +180,7 @@ describe('git-backed memory manager', () => {
       const q = params.get('q')?.toLowerCase();
       const category = params.get('category');
       const filtered = notes.filter((note) =>
-        (!q || `${note.title} ${note.content}`.toLowerCase().includes(q))
+        (!q || note.title.toLowerCase().includes(q) || note.content.toLowerCase().includes(q))
         && (!category || note.category === category));
       return json({ notes: filtered });
     });

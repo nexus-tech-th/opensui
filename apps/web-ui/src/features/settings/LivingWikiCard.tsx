@@ -43,6 +43,7 @@ export function LivingWikiCard() {
   const [copiedReference, setCopiedReference] = useState<string | null>(null);
   const listRequest = useRef(0);
   const detailRequest = useRef(0);
+  const regenerateRequest = useRef(0);
   const repoPath = (typedPath ?? selectedPath).trim();
   const ready = isAbsoluteWorkspacePath(repoPath);
   const live = state.connectionMode === 'live';
@@ -100,8 +101,10 @@ export function LivingWikiCard() {
   useEffect(() => {
     listRequest.current += 1;
     detailRequest.current += 1;
+    regenerateRequest.current += 1;
     setLoadingPages(false);
     setLoadingDetail(false);
+    setRegenerating(false);
     setDetail(null);
     setDetailError(null);
     setSelectedPageId(null);
@@ -120,23 +123,24 @@ export function LivingWikiCard() {
       return;
     }
     const targetPath = repoPath;
-    const request = ++listRequest.current;
+    const regenToken = ++regenerateRequest.current;
+    listRequest.current += 1;
     detailRequest.current += 1;
     setRegenerating(true);
     setError(null);
     try {
       const result = await api.regenerateWiki(targetPath);
-      if (request !== listRequest.current) return;
+      if (regenToken !== regenerateRequest.current) return;
       setPages(result.pages);
       notify(`Living wiki regenerated with ${result.page_count} page${result.page_count === 1 ? '' : 's'}.`, 'success');
       await loadPages(true);
     } catch (regenerateError) {
-      if (request !== listRequest.current) return;
+      if (regenToken !== regenerateRequest.current) return;
       const message = errorMessage(regenerateError, 'Unable to regenerate the living wiki.');
       setError(message);
       notify(message, 'error');
     } finally {
-      if (request === listRequest.current) setRegenerating(false);
+      if (regenToken === regenerateRequest.current) setRegenerating(false);
     }
   };
 

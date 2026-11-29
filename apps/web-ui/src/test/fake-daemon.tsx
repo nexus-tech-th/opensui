@@ -249,7 +249,7 @@ export function createFakeDaemon() {
           version: '1',
           last_synced_at: NOW,
           auto_update_enabled: true,
-          auto_update_mode: 'auto',
+          auto_update_mode: 'enabled',
           agents: [
             {
               id: 'claude-code',
