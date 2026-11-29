@@ -530,8 +530,12 @@ async fn streaming_sse_negotiates_version_answers_ping_preserves_path_and_delete
                 let request_line = raw.lines().next().unwrap_or("");
                 let rpc = request_json(&raw);
                 if request_line.starts_with("DELETE ") {
-                    write_http_response(&mut stream, "202 Accepted", "application/json", "", "")
-                        .await;
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{")
+                        .await
+                        .unwrap();
+                    // This close-delimited reply stays incomplete until the client disconnects.
+                    let _ = stream.read(&mut [0_u8; 1]).await;
                     return;
                 }
                 if rpc.get("result").is_some()
@@ -586,7 +590,13 @@ async fn streaming_sse_negotiates_version_answers_ping_preserves_path_and_delete
         }
     });
     let app = http_app(&format!("http://127.0.0.1:{port}/mcp/"));
-    let probe = probe_mcp_application(&app, &BTreeMap::new()).await.unwrap();
+    let probe = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        probe_mcp_application(&app, &BTreeMap::new()),
+    )
+    .await
+    .expect("the open DELETE response must respect the one-second cleanup budget")
+    .unwrap();
     assert_eq!(
         probe.tools.len(),
         1,

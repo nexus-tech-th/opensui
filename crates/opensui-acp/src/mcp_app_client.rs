@@ -1155,14 +1155,17 @@ async fn cleanup_http_session(context: &mut HttpMcpContext) {
         .remaining_duration()
         .min(Duration::from_secs(1));
     if !remaining.is_zero() {
-        if let Ok(Ok(response)) = tokio::time::timeout(remaining, request.send()).await {
-            let _ = read_response_bytes_with_deadline(
-                context,
-                response,
-                "timed out while reading the MCP session cleanup response body",
-            )
-            .await;
-        }
+        let _ = tokio::time::timeout(remaining, async {
+            if let Ok(response) = request.send().await {
+                let _ = read_response_bytes_with_deadline(
+                    context,
+                    response,
+                    "timed out while reading the MCP session cleanup response body",
+                )
+                .await;
+            }
+        })
+        .await;
     }
 }
 
