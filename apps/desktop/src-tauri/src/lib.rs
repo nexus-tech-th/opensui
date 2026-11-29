@@ -55,7 +55,7 @@ struct DesktopCore {
 #[derive(Debug)]
 pub struct DesktopState {
     inner: Mutex<DesktopCore>,
-    ssh_tunnels: SshTunnelSupervisor,
+    ssh_tunnels: Arc<SshTunnelSupervisor>,
 }
 
 impl DesktopState {
@@ -68,7 +68,7 @@ impl DesktopState {
                 daemon_lifecycle: DaemonLifecycleState::Stopped,
                 agents_paused: false,
             }),
-            ssh_tunnels: SshTunnelSupervisor::new(),
+            ssh_tunnels: Arc::new(SshTunnelSupervisor::new()),
         }
     }
 
@@ -87,7 +87,11 @@ impl DesktopState {
     }
 
     pub fn ssh_tunnels(&self) -> &SshTunnelSupervisor {
-        &self.ssh_tunnels
+        self.ssh_tunnels.as_ref()
+    }
+
+    pub fn ssh_tunnels_arc(&self) -> Arc<SshTunnelSupervisor> {
+        Arc::clone(&self.ssh_tunnels)
     }
 
     pub fn desk_pet(&self) -> DeskPetState {
@@ -281,20 +285,29 @@ async fn install_opensui_over_ssh(
 }
 
 #[tauri::command]
-fn start_ssh_tunnel(
+async fn start_ssh_tunnel(
     state: tauri::State<'_, DesktopState>,
     target: String,
     local_port: Option<u16>,
     remote_port: Option<u16>,
 ) -> Result<SshTunnelInfo, String> {
-    state
-        .ssh_tunnels()
-        .start_tunnel(&target, local_port, remote_port)
+    let tunnels = state.ssh_tunnels_arc();
+    tauri::async_runtime::spawn_blocking(move || {
+        tunnels.start_tunnel(&target, local_port, remote_port)
+    })
+    .await
+    .map_err(|error| format!("SSH tunnel startup worker failed: {error}"))?
 }
 
 #[tauri::command]
-fn stop_ssh_tunnel(state: tauri::State<'_, DesktopState>, target: String) -> Result<bool, String> {
-    state.ssh_tunnels().stop_tunnel(&target)
+async fn stop_ssh_tunnel(
+    state: tauri::State<'_, DesktopState>,
+    target: String,
+) -> Result<bool, String> {
+    let tunnels = state.ssh_tunnels_arc();
+    tauri::async_runtime::spawn_blocking(move || tunnels.stop_tunnel(&target))
+        .await
+        .map_err(|error| format!("SSH tunnel stop worker failed: {error}"))?
 }
 
 #[tauri::command]

@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ const TUNNEL_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const TUNNEL_STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const TUNNEL_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 const TUNNEL_STDERR_CAPTURE_LIMIT_BYTES: usize = 8 * 1024;
+const TUNNEL_STDERR_JOIN_GRACE: Duration = Duration::from_millis(250);
 const INSTALL_READER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_REMOTE_PORT: u16 = 4310;
 const OPENSUI_INSTALL_URL: &str =
@@ -1511,7 +1512,40 @@ struct SshTunnelState {
 struct ManagedTunnel {
     info: SshTunnelInfo,
     child: Child,
-    stderr_reader: Option<JoinHandle<Vec<u8>>>,
+    stderr_reader: Option<TunnelStderrCapture>,
+}
+
+struct TunnelStderrCapture {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    done_rx: mpsc::Receiver<()>,
+}
+
+fn spawn_tunnel_stderr_capture<R: Read + Send + 'static>(
+    mut reader: R,
+    limit: usize,
+) -> TunnelStderrCapture {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::clone(&buffer);
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let mut guard = shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.len() < limit {
+                        let remaining = limit - guard.len();
+                        guard.extend_from_slice(&chunk[..read.min(remaining)]);
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    TunnelStderrCapture { buffer, done_rx }
 }
 
 impl std::fmt::Debug for SshTunnelSupervisor {
@@ -1638,6 +1672,7 @@ impl SshTunnelSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        configure_isolated_process_group(&mut command);
         let started_tunnel = spawn_tunnel_child_when_ready(&mut command, local_port);
 
         let mut state = self.lock_state();
@@ -1735,7 +1770,7 @@ impl Drop for SshTunnelSupervisor {
 
 struct StartedTunnelChild {
     child: Child,
-    stderr_reader: Option<JoinHandle<Vec<u8>>>,
+    stderr_reader: Option<TunnelStderrCapture>,
 }
 
 fn spawn_tunnel_child_when_ready(
@@ -1752,20 +1787,20 @@ fn spawn_tunnel_child_when_ready(
     let stderr_reader = child
         .stderr
         .take()
-        .map(|stderr| spawn_bounded_reader(stderr, TUNNEL_STDERR_CAPTURE_LIMIT_BYTES));
+        .map(|stderr| spawn_tunnel_stderr_capture(stderr, TUNNEL_STDERR_CAPTURE_LIMIT_BYTES));
     let started_at = Instant::now();
     let probe_address = SocketAddr::from(([127, 0, 0, 1], local_port));
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                kill_tunnel_process_group(&mut child);
                 let stderr = capture_tunnel_stderr(stderr_reader);
                 return Err(tunnel_start_exit_error(local_port, status, &stderr));
             }
             Ok(None) => {}
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tunnel_process_group(&mut child);
                 let stderr = capture_tunnel_stderr(stderr_reader);
                 return Err(format!(
                     "failed to inspect ssh tunnel while waiting for 127.0.0.1:{local_port}: {error}: {stderr}"
@@ -1774,8 +1809,7 @@ fn spawn_tunnel_child_when_ready(
         }
 
         if started_at.elapsed() >= TUNNEL_STARTUP_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tunnel_process_group(&mut child);
             let stderr = capture_tunnel_stderr(stderr_reader);
             return Err(tunnel_start_timeout_error(local_port, &stderr));
         }
@@ -1783,6 +1817,7 @@ fn spawn_tunnel_child_when_ready(
         if TcpStream::connect_timeout(&probe_address, TUNNEL_STARTUP_PROBE_TIMEOUT).is_ok() {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    kill_tunnel_process_group(&mut child);
                     let stderr = capture_tunnel_stderr(stderr_reader);
                     return Err(tunnel_start_exit_error(local_port, status, &stderr));
                 }
@@ -1793,8 +1828,7 @@ fn spawn_tunnel_child_when_ready(
                     });
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_tunnel_process_group(&mut child);
                     let stderr = capture_tunnel_stderr(stderr_reader);
                     return Err(format!(
                         "failed to inspect ssh tunnel after 127.0.0.1:{local_port} opened: {error}: {stderr}"
@@ -1807,10 +1841,16 @@ fn spawn_tunnel_child_when_ready(
     }
 }
 
-fn capture_tunnel_stderr(stderr_reader: Option<JoinHandle<Vec<u8>>>) -> String {
-    let bytes = stderr_reader
-        .and_then(|reader| reader.join().ok())
-        .unwrap_or_default();
+fn capture_tunnel_stderr(stderr_reader: Option<TunnelStderrCapture>) -> String {
+    let Some(capture) = stderr_reader else {
+        return String::new();
+    };
+    let _ = capture.done_rx.recv_timeout(TUNNEL_STDERR_JOIN_GRACE);
+    let bytes = capture
+        .buffer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     String::from_utf8_lossy(&bytes).trim().to_owned()
 }
 
@@ -1866,10 +1906,13 @@ fn select_free_loopback_port(excluded_ports: &HashSet<u16>) -> Result<u16, Strin
 
 fn terminate_tunnel_child(
     mut child: Child,
-    stderr_reader: Option<JoinHandle<Vec<u8>>>,
+    stderr_reader: Option<TunnelStderrCapture>,
 ) -> Result<(), String> {
     let (result, child_closed) = match child.try_wait() {
-        Ok(Some(_)) => (Ok(()), true),
+        Ok(Some(_)) => {
+            kill_tunnel_process_group(&mut child);
+            (Ok(()), true)
+        }
         Ok(None) => {
             request_child_termination(&mut child);
             (wait_for_tunnel_child_exit(child), true)
@@ -1885,26 +1928,65 @@ fn terminate_tunnel_child(
     result
 }
 
-fn join_tunnel_stderr_reader(stderr_reader: Option<JoinHandle<Vec<u8>>>) {
-    if let Some(reader) = stderr_reader {
-        let _ = reader.join();
+fn join_tunnel_stderr_reader(stderr_reader: Option<TunnelStderrCapture>) {
+    if let Some(capture) = stderr_reader {
+        let _ = capture.done_rx.recv_timeout(TUNNEL_STDERR_JOIN_GRACE);
     }
 }
 
 fn wait_for_tunnel_child_exit(mut child: Child) -> Result<(), String> {
     if let Err(error) = wait_child_with_timeout(&mut child, TUNNEL_STOP_GRACE) {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_tunnel_process_group(&mut child);
         return Err(format!("failed to stop ssh tunnel child: {error}"));
     }
+    // Ensure any ProxyCommand/ProxyJump descendants in the isolated process group are gone too.
+    kill_tunnel_process_group(&mut child);
     Ok(())
+}
+
+#[cfg(unix)]
+fn configure_isolated_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // Place the ssh tunnel child in its own process group so termination cleans up
+    // ProxyCommand/ProxyJump helper descendants that inherit the stderr pipe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_isolated_process_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+fn kill_tunnel_process_group(child: &mut Child) {
+    let pid = child.id();
+    if pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_tunnel_process_group(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(unix)]
 fn request_child_termination(child: &mut Child) {
     let pid = child.id();
-    if pid <= i32::MAX as u32 {
+    if pid > 0 && pid <= i32::MAX as u32 {
         unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
             libc::kill(pid as i32, libc::SIGTERM);
         }
     } else {
@@ -3229,6 +3311,91 @@ exit 0
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_timeout_with_lingering_grandchild_holding_stderr_never_hangs() {
+        let temp = TestTempDir::new("tunnel-grandchild-stderr");
+        let child_pid_file = temp.path.join("grandchild.pid");
+        let script = format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\necho 'proxy command hanging' >&2\nexec sleep 60\n",
+            child_pid_file.display()
+        );
+        let fake_ssh = temp.path.join("fake-ssh-hung-proxy");
+        write_executable_script(&fake_ssh, &script);
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake_ssh);
+
+        let started = Instant::now();
+        let error = supervisor
+            .start_tunnel("hung-proxy", None, Some(4310))
+            .expect_err("hung proxy tunnel must time out cleanly");
+        assert!(
+            started.elapsed() < TUNNEL_STARTUP_TIMEOUT + Duration::from_secs(3),
+            "tunnel timeout must not hang waiting on inherited stderr: elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("timed out") && error.contains("proxy command hanging"),
+            "unexpected timeout error: {error}"
+        );
+        assert!(supervisor.list_tunnels().is_empty());
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(raw_pid) = fs::read_to_string(&child_pid_file) {
+                let grandchild_pid = raw_pid.trim();
+                if !grandchild_pid.is_empty() {
+                    thread::sleep(Duration::from_millis(120));
+                    assert!(
+                        !Path::new(&format!("/proc/{grandchild_pid}")).exists(),
+                        "grandchild proxy pid {grandchild_pid} survived process-group SIGKILL"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capture_tunnel_stderr_returns_bounded_bytes_without_waiting_forever_for_eof() {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        struct BlockingReader {
+            rx: mpsc::Receiver<Vec<u8>>,
+            pending: Vec<u8>,
+        }
+        impl Read for BlockingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pending.is_empty() {
+                    match self.rx.recv() {
+                        Ok(bytes) => self.pending = bytes,
+                        Err(_) => return Ok(0),
+                    }
+                }
+                let take = buf.len().min(self.pending.len());
+                buf[..take].copy_from_slice(&self.pending[..take]);
+                self.pending.drain(..take);
+                Ok(take)
+            }
+        }
+        tx.send(b"proxy stderr before hang\n".to_vec()).unwrap();
+        let capture = spawn_tunnel_stderr_capture(
+            BlockingReader {
+                rx,
+                pending: Vec::new(),
+            },
+            TUNNEL_STDERR_CAPTURE_LIMIT_BYTES,
+        );
+        let started = Instant::now();
+        let captured = capture_tunnel_stderr(Some(capture));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "capture_tunnel_stderr must return promptly when EOF never arrives"
+        );
+        assert!(
+            captured.contains("proxy stderr before hang"),
+            "expected captured stderr before grace timeout, got: {captured:?}"
+        );
+        drop(tx);
     }
 
     #[test]
