@@ -1,6 +1,6 @@
 # OpenSUI Vault File Durability
 
-This note documents the local file-backed `opensui-vault` durability contract. The vault is a private, single-host data-dir component; it is not a distributed secret service and does not support concurrent writers from multiple daemon processes.
+Each OpenSUI data directory has one daemon writer. `opensui serve` acquires an operating-system lock on `daemon.lock` before opening SQLite or the Vault, including when two daemons select different ports. The OS releases the lock when the daemon exits. Library callers opening a file-backed broker directly must also arrange a single writer.
 
 ## Snapshot and reconciliation protocol
 

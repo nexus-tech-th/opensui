@@ -617,7 +617,6 @@ async fn build_engine(
     data_dir: &Path,
     mcp_url: Option<String>,
 ) -> Result<std::sync::Arc<OrchestratorEngine>> {
-    tokio::fs::create_dir_all(data_dir).await?;
     let db = Database::connect_file(data_dir.join("state.sqlite")).await?;
     let identity = load_or_create_connect_identity(data_dir)?;
     let redaction = RedactionRegistry::new();
@@ -1438,6 +1437,7 @@ async fn cmd_serve(
     }
 
     let mcp_url = format!("http://{bind}/mcp");
+    let _data_dir_lock = opensui_cli::bootstrap::lock_daemon_data_dir(data_dir)?;
     let engine = build_engine(data_dir, Some(mcp_url)).await?;
     engine.start_background_workers();
     println!(

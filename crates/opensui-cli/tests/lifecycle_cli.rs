@@ -22,6 +22,75 @@ fn stdout_success(output: &std::process::Output) -> String {
 }
 
 #[tokio::test]
+async fn two_daemons_on_different_ports_cannot_write_the_same_vault() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let daemon = |bind: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_opensui"));
+        command
+            .env("OPENSUI_DATA_DIR", &data)
+            .env("HOME", temp.path())
+            .env("TOKIO_WORKER_THREADS", "2")
+            .args(["serve", "--bind", bind])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        command
+    };
+    let mut first = daemon(&address.to_string())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let health = format!("http://{address}/health");
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            assert!(
+                first.try_wait().unwrap().is_none(),
+                "first daemon exited during startup"
+            );
+            if client
+                .get(&health)
+                .send()
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("first daemon did not become ready");
+
+    let second = tokio::time::timeout(Duration::from_secs(5), daemon("127.0.0.1:0").output())
+        .await
+        .expect("second daemon accepted concurrent vault access")
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("another OpenSUI daemon already uses"));
+    assert!(client
+        .get(&health)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    first.kill().await.unwrap();
+    let _next_writer = opensui_cli::bootstrap::lock_daemon_data_dir(&data).unwrap();
+}
+
+#[tokio::test]
 async fn version_and_service_print_unit_expose_installer_contract() {
     let temp = tempfile::tempdir().unwrap();
     let version = run_cli(temp.path(), &["--version"]).await;

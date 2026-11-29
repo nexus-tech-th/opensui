@@ -698,6 +698,64 @@ async fn raw_header_catalog_install_survives_concurrent_retries_and_daemon_resta
 }
 
 #[tokio::test]
+async fn startup_recovers_an_unbound_vault_entry_and_keeps_neighboring_app_callable() {
+    let (url, _, server) = serve_notes("x-api-key", APP_KEY.into()).await;
+    let root = tempfile::tempdir().unwrap();
+    let snapshot_path = root.path().join("vault-secrets.json");
+    let journal_path = root.path().join("vault-secrets.json.journal");
+    let router = build_router(engine(root.path()).await);
+    let install = json!({"slug": "exa", "url": url, "credentials": {"x-api-key": APP_KEY}});
+    let survivor = operator(&router, Method::POST, API, install.clone()).await;
+    let removed = operator(&router, Method::POST, API, install).await;
+    let survivor_path = format!("{API}/{}", survivor["application"]["id"].as_str().unwrap());
+    let removed_path = format!("{API}/{}", removed["application"]["id"].as_str().unwrap());
+    let before_delete = std::fs::read(&snapshot_path).unwrap();
+    let last_store: Value = serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    operator(&router, Method::DELETE, &removed_path, Value::Null).await;
+    drop(router);
+
+    // Both interruption points leave ciphertext whose application has no binding.
+    // Restore only the Vault's pre-delete snapshot. SQLite retains the uninstall.
+    for kind in ["remove", "store"] {
+        std::fs::write(&snapshot_path, &before_delete).unwrap();
+        let interrupted = json!({"version": 1, "state": "pending", "kind": kind, "secret_id": last_store["secret_id"]});
+        std::fs::write(&journal_path, serde_json::to_vec(&interrupted).unwrap()).unwrap();
+        let router = build_router(engine(root.path()).await);
+        assert_eq!(vault_entry_count(root.path()), 1);
+        let settled: Value =
+            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+        assert_eq!(settled["state"], "settled");
+        let probe = operator(
+            &router,
+            Method::POST,
+            &format!("{survivor_path}/probe"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(probe["application"]["status"], "connected");
+        let call = operator(
+            &router,
+            Method::POST,
+            &format!("{survivor_path}/call"),
+            json!({"tool_name": "read_note", "arguments": {"topic": "recovery"}}),
+        )
+        .await;
+        assert_eq!(call["is_error"], false);
+        let (status, _) = request(
+            &router,
+            OPERATOR,
+            Method::POST,
+            &format!("{removed_path}/probe"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    assert_artifacts_are_redacted(root.path());
+    server.abort();
+}
+
+#[tokio::test]
 async fn catalog_install_and_write_only_errors_follow_the_web_and_cli_contract() {
     let root = tempfile::tempdir().unwrap();
     let router = build_router(engine(root.path()).await);

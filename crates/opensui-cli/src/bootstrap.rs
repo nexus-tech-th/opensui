@@ -82,6 +82,63 @@ pub fn secure_data_dir(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Hold the returned file for the daemon lifetime. The lock belongs to the OS
+/// handle, so even an abrupt exit releases it without deleting the lock file.
+pub fn lock_daemon_data_dir(data_dir: &Path) -> Result<std::fs::File> {
+    secure_data_dir(data_dir)?;
+    let path = data_dir.join("daemon.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let busy = || {
+        anyhow!(
+            "another OpenSUI daemon already uses data directory {}",
+            data_dir.display()
+        )
+    };
+    let lock = match options.open(&path) {
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(32) => return Err(busy()),
+        result => result.with_context(|| format!("open daemon lock {}", path.display()))?,
+    };
+    if !lock.metadata()?.is_file() {
+        anyhow::bail!("daemon lock must be a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // The descriptor is owned by lock for the whole call and until daemon shutdown.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => return Err(busy()),
+                _ => return Err(error).context("lock OpenSUI data directory"),
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    anyhow::bail!("exclusive daemon data-directory locks are unavailable on this platform");
+    Ok(lock)
+}
+
 pub fn load_or_create_daemon_token(data_dir: &Path) -> Result<DaemonTokenFile> {
     use rand::RngCore;
 

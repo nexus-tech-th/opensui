@@ -46,6 +46,8 @@ After the daemon is running, open the Web UI or desktop app and go to **Settings
 
 Choose API-key authentication and paste the key once. Keys such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and `DEVIN_API_KEY` are stored write-only through `opensui-vault`; raw values are never persisted in SQLite, transcripts, or logs, and the UI does not read them back after saving.
 
+On Windows, store the daemon data directory on a fixed local NTFS volume. The Vault recovers interrupted writes when the daemon starts. [Vault recovery and storage requirements](VAULT_DURABILITY.md)
+
 ### 3. Local / OpenAI-Compatible Endpoints
 
 Choose the local/OpenAI-compatible provider and enter its `base_url` — for example `http://127.0.0.1:11434/v1` for Ollama, `http://127.0.0.1:8000/v1` for a typical vLLM server, or `http://127.0.0.1:1234/v1` for LM Studio; custom OpenAI-compatible servers use the same `base_url` field. OpenSUI uses live `/models` discovery so the selectable model list reflects the endpoint that is actually running. If a private endpoint requires a token, store that token through the vault rather than pasting it into chat.

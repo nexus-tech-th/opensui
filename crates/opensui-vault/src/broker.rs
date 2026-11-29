@@ -221,7 +221,13 @@ impl SecretBroker {
         redaction: RedactionRegistry,
     ) -> std::io::Result<Self> {
         let master_key_path = master_key_path.as_ref();
-        prepare_vault_directory(parent_directory(master_key_path))?;
+        let key_directory = parent_directory(master_key_path);
+        prepare_vault_directory(key_directory)?;
+        #[cfg(unix)]
+        if key_directory != std::path::Path::new(".") && key_directory.parent().is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(key_directory, std::fs::Permissions::from_mode(0o700));
+        }
         let key_hex = read_or_create_master_key(master_key_path)?;
         #[cfg(unix)]
         {
@@ -817,12 +823,14 @@ fn mutation_journal_path(entries_path: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn prepare_vault_directory(path: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.create(path)?;
     ensure_supported_vault_directory(path)
 }
 
@@ -1745,6 +1753,31 @@ mod tests {
         assert!(!redacted.contains("sk-restart-canary-9999"));
         assert!(redacted.contains("[REDACTED_SECRET]"));
     }
+    #[cfg(unix)]
+    #[test]
+    fn opening_separate_snapshot_directory_preserves_its_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let key_dir = tmp.path().join("private");
+        let snapshots = tmp.path().join("snapshots");
+        std::fs::create_dir(&snapshots).unwrap();
+        std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let _broker = SecretBroker::new_file_backed(
+            key_dir.join("vault.key"),
+            snapshots.join("entries.json"),
+            RedactionRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&key_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&snapshots).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+
     #[test]
     fn concurrent_first_openers_read_one_complete_master_key() {
         let dir = tempfile::tempdir().unwrap();
