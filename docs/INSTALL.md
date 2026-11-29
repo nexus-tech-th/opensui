@@ -91,6 +91,8 @@ curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/
   | sudo sh -s -- --mode server --service --system
 ```
 
+When `--system` and `--service` are combined, run the installer as root. It creates or reuses a dedicated unprivileged `opensui` system account (home `/var/lib/opensui`, nologin shell) and installs the system unit through `opensui service install --system --service-user opensui --start`. The system daemon must not run as root.
+
 The generated systemd unit is hardened with `NoNewPrivileges=yes`, `PrivateTmp=yes`, `UMask=0077`, `Restart=on-failure`, and `RestartSec=3`. The daemon binds to `127.0.0.1:4310` unless you deliberately pass `--allow-remote`.
 
 ### 3.2 Keep a user service running after logout
@@ -136,7 +138,15 @@ http://127.0.0.1:4310/
 
 ### 3.4 Access through Tailscale Serve
 
-Tailscale Serve can terminate HTTPS and expose the loopback daemon only inside your tailnet:
+Tailscale Serve can terminate HTTPS and expose the loopback daemon only inside your tailnet. OpenSUI's DNS-rebinding protection accepts loopback `Host` headers by default, so allowlist the exact tailnet hostname (without a scheme or wildcard) before using the Tailscale URL:
+
+```bash
+opensui service install --start --allowed-host <machine>.<tailnet>.ts.net
+# or, for a foreground daemon:
+opensui serve --bind 127.0.0.1:4310 --allowed-host <machine>.<tailnet>.ts.net
+```
+
+Use one `--allowed-host <hostname>` flag per exact hostname, or set `OPENSUI_ALLOWED_HOSTS` to a comma-separated exact-host list such as `<machine>.<tailnet>.ts.net`. Then start Tailscale Serve:
 
 ```bash
 tailscale serve --bg http://127.0.0.1:4310
@@ -182,8 +192,11 @@ Only use a non-loopback bind when a TLS reverse proxy and network access control
 opensui service install \
   --bind 0.0.0.0:4310 \
   --allow-remote \
+  --allowed-host <public-hostname> \
   --start
 ```
+
+Replace `<public-hostname>` with the exact DNS hostname clients use (for example `opensui.example.com`), without a scheme or wildcard. Repeat `--allowed-host` for additional exact proxy hostnames, or set `OPENSUI_ALLOWED_HOSTS` to a comma-separated exact-host list. This is required even behind a trusted reverse proxy because the daemon validates the `Host` header on every route to defeat DNS rebinding.
 
 Never expose `0.0.0.0:4310` directly on a public interface merely to make the port reachable. Prefer SSH, Tailscale Serve, or OpenSUI Connect.
 
@@ -208,10 +221,11 @@ The compose file uses Linux host networking by default because Docker-published 
 For Docker Desktop or a reverse-proxy network, follow the comments in [docker-compose.yml](../docker-compose.yml): remove `network_mode: host`, uncomment the host-loopback port mapping, and explicitly use:
 
 ```bash
-opensui serve --bind 0.0.0.0:4310 --allow-remote
+opensui serve --bind 0.0.0.0:4310 --allow-remote --allowed-host <proxy-hostname>
+# or: OPENSUI_ALLOWED_HOSTS=<proxy-hostname> opensui serve --bind 0.0.0.0:4310 --allow-remote
 ```
 
-Only use that non-loopback container bind behind a reverse proxy or controlled private network. The compose service uses a read-only root filesystem, drops all Linux capabilities, sets `no-new-privileges`, stores durable control-plane state in the `opensui-data` volume at `/data`, and restarts unless stopped.
+Only use that non-loopback container bind behind a reverse proxy or controlled private network. The exact proxy hostname must be allowlisted because DNS-rebinding protection rejects non-loopback `Host` headers by default. The compose service uses a read-only root filesystem, drops all Linux capabilities, sets `no-new-privileges`, stores durable control-plane state in the `opensui-data` volume at `/data`, and restarts unless stopped.
 
 ## 5. npm / npx installation
 
@@ -332,8 +346,8 @@ opensui uninstall --yes --purge-data
 
 - **HTTPS-only release downloads.** Installers enforce TLS and HTTPS GitHub release URLs. Loopback HTTP is allowed only when an explicit local-test override such as `OPENSUI_INSTALL_BASE_URL` or `OPENSUI_RELEASE_BASE_URL` is set.
 - **Fail-closed checksum verification.** Every binary archive must have an exact filename entry in `SHA256SUMS.txt` in the format `<64 lowercase hex>  <filename>`. Missing entries and mismatches abort installation.
-- **Safe extraction.** Installers and `opensui update` reject absolute paths, `..` traversal, symlinks, and hard links. Unix `.tar.gz` releases contain exactly top-level `opensui`; the Windows `.zip` contains exactly top-level `opensui.exe`.
-- **Loopback by default.** The daemon refuses non-loopback binds unless `--allow-remote` is explicitly present. Prefer SSH forwarding, Tailscale Serve, or OpenSUI Connect instead of public bind exposure.
+- **Safe extraction.** Installers and `opensui update` reject absolute paths, `..` traversal, symlinks, and hard links. Installer extraction also fails closed above the 16-entry or 256 MiB uncompressed safety caps. Unix `.tar.gz` releases contain exactly top-level `opensui`; the Windows `.zip` contains exactly top-level `opensui.exe`.
+- **Loopback by default.** The daemon refuses non-loopback binds unless `--allow-remote` is explicitly present. Host-header validation also defeats DNS rebinding: non-loopback exact hostnames must be deliberately allowlisted with `--allowed-host <hostname>` or `OPENSUI_ALLOWED_HOSTS`. Prefer SSH forwarding, Tailscale Serve, or OpenSUI Connect instead of public bind exposure.
 - **Owner-only state.** `~/.opensui` is created with mode `0700`; daemon tokens, vault keys, and SQLite state files are owner-only (`0600` on Unix). The CLI reads the daemon token without printing it.
 - **Hardened services.** systemd units use `NoNewPrivileges=yes`, `PrivateTmp=yes`, `UMask=0077`, and restart-on-failure. macOS LaunchAgents use XML-escaped arguments and user-log-hosted logs.
 - **No desktop requirement on servers.** Headless/server/CLI modes install only the native binary. The embedded PWA means a VPS does not need Node.js, a browser toolchain, or a desktop bundle.

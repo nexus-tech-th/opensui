@@ -33,6 +33,8 @@ $script:AppName = 'opensui'
 $script:GitHubRepo = 'nexus-tech-th/opensui'
 $script:DefaultReleaseBaseUrl = 'https://github.com/nexus-tech-th/opensui/releases'
 $script:ChecksumManifest = 'SHA256SUMS.txt'
+$script:MaxArchiveEntries = 16
+$script:MaxArchiveUncompressedBytes = [int64]256 * 1024 * 1024
 $script:TempRoot = $null
 $script:InstallerBoundParameters = $PSBoundParameters
 
@@ -240,6 +242,11 @@ function Expand-ZipArchiveSafely {
 
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
+        if ($zip.Entries.Count -gt $script:MaxArchiveEntries) {
+            throw "zip archive contains $($zip.Entries.Count) entries, exceeding the $($script:MaxArchiveEntries)-entry safety cap"
+        }
+
+        $declaredUncompressedBytes = [int64]0
         foreach ($entry in $zip.Entries) {
             Assert-SafeZipEntryName -Name $entry.FullName
 
@@ -257,10 +264,18 @@ function Expand-ZipArchiveSafely {
                     throw "zip archive contains non-regular entry '$($entry.FullName)'"
                 }
             }
+
+            if (-not $isDirectory) {
+                $declaredUncompressedBytes += [int64]($entry.Length)
+                if ($declaredUncompressedBytes -gt $script:MaxArchiveUncompressedBytes) {
+                    throw 'zip archive declares more than 256 MiB of uncompressed data; refusing extraction'
+                }
+            }
         }
 
         $rootFull = [System.IO.Path]::GetFullPath($Destination)
         $rootPrefix = $rootFull.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+        $totalUncompressedBytes = [int64]0
         foreach ($entry in $zip.Entries) {
             $destinationPath = [System.IO.Path]::GetFullPath((Join-Path -Path $rootFull -ChildPath $entry.FullName))
             if (-not $destinationPath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -276,7 +291,29 @@ function Expand-ZipArchiveSafely {
             if (-not [string]::IsNullOrEmpty($parent)) {
                 [System.IO.Directory]::CreateDirectory($parent) | Out-Null
             }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destinationPath, $true)
+
+            $inputStream = $null
+            $outputStream = $null
+            try {
+                $inputStream = $entry.Open()
+                $outputStream = [System.IO.File]::Create($destinationPath)
+                $buffer = New-Object byte[] 81920
+                $entryUncompressedBytes = [int64]0
+                while (($bytesRead = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    if (($totalUncompressedBytes + $bytesRead) -gt $script:MaxArchiveUncompressedBytes) {
+                        throw 'zip archive uncompressed data exceeds the 256 MiB safety cap; refusing extraction'
+                    }
+                    $outputStream.Write($buffer, 0, $bytesRead)
+                    $totalUncompressedBytes += $bytesRead
+                    $entryUncompressedBytes += $bytesRead
+                }
+                if ($entryUncompressedBytes -ne [int64]($entry.Length)) {
+                    throw "zip entry '$($entry.FullName)' uncompressed size does not match its central-directory metadata"
+                }
+            } finally {
+                if ($null -ne $outputStream) { $outputStream.Dispose() }
+                if ($null -ne $inputStream) { $inputStream.Dispose() }
+            }
         }
     } finally {
         $zip.Dispose()
@@ -352,7 +389,7 @@ function Get-OpenSUIWindowsEnvironment {
         HAS_LAUNCHD = 'false'
         PROFILE = $profile
         MODE = $resolvedMode
-        SERVICE_MANAGER = 'windows-service'
+        SERVICE_MANAGER = 'none'
     }
 }
 
@@ -431,9 +468,9 @@ function Build-OpenSUIFromSource {
     Push-Location $repoRoot
     try {
         if ($embedFeature) {
-            & cargo build --release --bin opensui --features embed-web-ui | Out-Host
+            & cargo build --release --locked --bin opensui --features embed-web-ui | Out-Host
         } else {
-            & cargo build --release --bin opensui | Out-Host
+            & cargo build --release --locked --bin opensui | Out-Host
         }
         if ($LASTEXITCODE -ne 0) { throw 'cargo release build failed' }
     } finally {
@@ -496,6 +533,10 @@ function Invoke-OpenSUIInstall {
     if ($DetectOnly) {
         Write-DetectionPairs -Detection $detection
         return
+    }
+
+    if ($Service) {
+        throw '-Service is not supported on Windows: opensui service install currently implements systemd on Linux and launchd on macOS only. Omit -Service; for Windows background execution run opensui serve in a user session or register opensui serve with Task Scheduler.'
     }
 
     if ([string]::IsNullOrWhiteSpace($Prefix)) {
@@ -616,14 +657,6 @@ function Invoke-OpenSUIInstall {
         throw "'$installBin init' failed with exit code $LASTEXITCODE"
     }
 
-    if ($Service -and -not $NoService) {
-        Write-Host 'Installing and starting OpenSUI Windows service...'
-        & $installBin service install --start | Out-Host
-        if ($LASTEXITCODE -ne 0) {
-            throw "'$installBin service install --start' failed with exit code $LASTEXITCODE"
-        }
-    }
-
     Write-Host ''
     Write-Host 'OpenSUI installation complete.'
     Write-Host "Binary: $installBin"
@@ -639,7 +672,8 @@ function Invoke-OpenSUIInstall {
         Write-Host '  open http://127.0.0.1:4310/'
         Write-Host 'The Windows desktop shell is not yet a separate release artifact; the Web UI PWA is built in.'
     } else {
-        Write-Host '  opensui service install --start'
+        Write-Host '  opensui serve'
+        Write-Host '  # For Windows background execution, register opensui serve with Task Scheduler.'
         Write-Host '  ssh -N -L 4310:127.0.0.1:4310 <user>@<host>'
         Write-Host '  opensui pair start'
     }

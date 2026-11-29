@@ -5,6 +5,8 @@ set -eu
 GITHUB_REPO="nexus-tech-th/opensui"
 DEFAULT_RELEASE_BASE_URL="https://github.com/nexus-tech-th/opensui/releases"
 CHECKSUM_MANIFEST="SHA256SUMS.txt"
+TAR_MAX_ENTRIES=16
+TAR_MAX_UNCOMPRESSED_BYTES=268435456
 
 die() {
     printf 'error: %s\n' "$*" >&2
@@ -31,7 +33,8 @@ Options:
   --version vX.Y.Z                Release version to install (default: latest)
   --prefix DIR                    Directory for the opensui binary
                                   (default: ~/.local/bin, or /usr/local/bin as root/--system)
-  --system                        Install into /usr/local/bin
+  --system                        Install into /usr/local/bin; with --service use a
+                                  system unit running as the unprivileged opensui account
   --service                       Install and start the system service
   --no-service                    Never install the system service
   --from-source                   Build the release binary with cargo instead of downloading
@@ -214,9 +217,40 @@ validate_tar_archive() {
     TAR_LISTING=$TMP_WORK/archive.entries
     TAR_VERBOSE=$TMP_WORK/archive.entries.verbose
     TAR_FOUND_BINARY=0
+    TAR_PROBE_BYTES=$((TAR_MAX_UNCOMPRESSED_BYTES + 1))
+
+    TAR_MEASURE_STATUS=$TMP_WORK/archive.measure-status
+    rm -f "$TAR_MEASURE_STATUS"
+    TAR_UNCOMPRESSED_BYTES=$(
+        (tar -xOzf "$TAR_ARCHIVE" 2>/dev/null; printf '%s\n' "$?" >"$TAR_MEASURE_STATUS") |
+            head -c "$TAR_PROBE_BYTES" |
+            wc -c |
+            tr -d '[:space:]'
+    )
+    case $TAR_UNCOMPRESSED_BYTES in
+        ''|*[!0-9]*)
+            die 'could not measure the uncompressed release archive size; refusing extraction'
+            ;;
+    esac
+    if [ "$TAR_UNCOMPRESSED_BYTES" -gt "$TAR_MAX_UNCOMPRESSED_BYTES" ]; then
+        die 'archive uncompressed data exceeds the 256 MiB safety cap; refusing extraction'
+    fi
+    if [ ! -f "$TAR_MEASURE_STATUS" ] || [ "$(cat "$TAR_MEASURE_STATUS" 2>/dev/null)" != "0" ]; then
+        die 'could not inspect the uncompressed release archive size; refusing extraction'
+    fi
 
     if ! tar -tzf "$TAR_ARCHIVE" >"$TAR_LISTING" 2>/dev/null; then
         die 'downloaded file is not a readable gzip tar archive'
+    fi
+
+    TAR_ENTRY_COUNT=$(wc -l <"$TAR_LISTING" | tr -d '[:space:]')
+    case $TAR_ENTRY_COUNT in
+        ''|*[!0-9]*)
+            die 'could not count release archive entries; refusing extraction'
+            ;;
+    esac
+    if [ "$TAR_ENTRY_COUNT" -gt "$TAR_MAX_ENTRIES" ]; then
+        die "archive contains $TAR_ENTRY_COUNT entries, exceeding the $TAR_MAX_ENTRIES-entry safety cap; refusing extraction"
     fi
 
     while IFS= read -r TAR_ENTRY; do
@@ -283,7 +317,7 @@ path_contains_dir() {
 }
 
 escape_double_quoted_path() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g'
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g'
 }
 
 append_line_once() {
@@ -372,14 +406,16 @@ build_from_source() {
         else
             warn 'Web UI build failed; continuing with a non-embedded CLI build'
         fi
+    elif [ -f "$SOURCE_ROOT/apps/web-ui/package.json" ]; then
+        warn 'pnpm is unavailable, so the embedded Web UI could not be built; install pnpm and rebuild for the full release UI'
     fi
 
     printf 'Building opensui release binary (this can take several minutes)...\n'
     if [ "$EMBED_FEATURE" = "true" ]; then
-        (cd "$SOURCE_ROOT" && cargo build --release --bin opensui --features embed-web-ui) ||
+        (cd "$SOURCE_ROOT" && cargo build --release --locked --bin opensui --features embed-web-ui) ||
             die 'cargo release build with --features embed-web-ui failed'
     else
-        (cd "$SOURCE_ROOT" && cargo build --release --bin opensui) || die 'cargo release build failed'
+        (cd "$SOURCE_ROOT" && cargo build --release --locked --bin opensui) || die 'cargo release build failed'
     fi
 
     BUILT_BINARY="$SOURCE_ROOT/target/release/opensui"
@@ -394,6 +430,7 @@ print_detection() {
     printf 'IS_CONTAINER=%s\n' "$IS_CONTAINER"
     printf 'IS_WSL=%s\n' "$IS_WSL"
     printf 'IS_SSH=%s\n' "$IS_SSH"
+    printf 'IS_CI=%s\n' "$IS_CI"
     printf 'HAS_DISPLAY=%s\n' "$HAS_DISPLAY"
     printf 'HAS_SYSTEMD=%s\n' "$HAS_SYSTEMD"
     printf 'HAS_LAUNCHD=%s\n' "$HAS_LAUNCHD"
@@ -416,7 +453,7 @@ print_dry_run_plan() {
     fi
 
     if [ "$FROM_SOURCE" = "true" ]; then
-        PLAN_SOURCE='build from local checkout or git clone with cargo build --release --bin opensui'
+        PLAN_SOURCE='build from local checkout or git clone with cargo build --release --locked --bin opensui'
     else
         PLAN_SOURCE='download verified release archive'
     fi
@@ -434,12 +471,16 @@ print_dry_run_plan() {
     printf 'MODIFY_PATH=%s\n' "$MODIFY_PATH"
     printf 'SERVICE_REQUEST=%s\n' "$SERVICE_REQUEST"
     printf 'SERVICE_MANAGER=%s\n' "$SERVICE_MANAGER"
+    printf 'SYSTEM_INSTALL=%s\n' "$SYSTEM_INSTALL"
+    if [ "$SYSTEM_INSTALL" = "true" ]; then
+        printf 'SYSTEM_SERVICE_USER=opensui\n'
+    fi
     printf 'DESKTOP_ASSET=%s\n' "$(desktop_asset_name_or_none)"
     printf '\nOpenSUI installation plan (no files will be downloaded or changed):\n'
     if [ "$FROM_SOURCE" = "true" ]; then
         printf '  1. Locate the current checkout or clone https://github.com/%s.git\n' "$GITHUB_REPO"
         printf '  2. Build apps/web-ui with pnpm when available and enable --features embed-web-ui when supported\n'
-        printf '  3. Run cargo build --release --bin opensui\n'
+        printf '  3. Run cargo build --release --locked --bin opensui\n'
     else
         printf '  1. Download %s\n' "$PLAN_CHECKSUM_URL"
         printf '  2. Download %s\n' "$PLAN_ARCHIVE_URL"
@@ -456,7 +497,11 @@ print_dry_run_plan() {
         printf '  7. Leave shell profiles unchanged\n'
     fi
     printf '  8. Run %s init\n' "$INSTALL_BIN"
-    printf '  9. Install/start the service only when requested or accepted at an interactive prompt\n'
+    if [ "$SYSTEM_INSTALL" = "true" ]; then
+        printf '  9. If service installation runs, ensure the unprivileged opensui system account exists and execute: %s service install --system --service-user opensui --start\n' "$INSTALL_BIN"
+    else
+        printf '  9. Install/start the service only when requested or accepted at an interactive prompt\n'
+    fi
 }
 
 desktop_asset_name_or_none() {
@@ -595,8 +640,13 @@ detect_environment() {
         IS_SSH=true
     fi
 
+    IS_CI=false
+    if is_truthy_override "${CI:-}" || is_truthy_override "${GITHUB_ACTIONS:-}"; then
+        IS_CI=true
+    fi
+
     HAS_DISPLAY=false
-    if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    if [ "$IS_CI" != "true" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
         HAS_DISPLAY=true
     fi
 
@@ -614,6 +664,8 @@ detect_environment() {
         PROFILE=container
     elif [ "$IS_WSL" = "true" ]; then
         PROFILE=wsl
+    elif [ "$IS_CI" = "true" ]; then
+        PROFILE=headless-server
     elif [ "$IS_SSH" = "true" ]; then
         PROFILE=headless-server
     elif [ "$OS" = "darwin" ]; then
@@ -646,6 +698,28 @@ detect_environment() {
     elif [ "$HAS_LAUNCHD" = "true" ]; then
         SERVICE_MANAGER=launchd
     fi
+}
+
+ensure_opensui_system_service_user() {
+    [ "$OS" = "linux" ] || die '--system --service is supported only for system systemd units on Linux; omit --system for the macOS user LaunchAgent'
+    if [ "$(id -u 2>/dev/null || printf 1000)" != "0" ]; then
+        die '--system --service requires root privileges so the system unit can run as the dedicated unprivileged opensui account'
+    fi
+    if id -u opensui >/dev/null 2>&1; then
+        return 0
+    fi
+
+    printf 'Creating dedicated unprivileged opensui service account...\n'
+    if have_command useradd; then
+        useradd --system --create-home --home-dir /var/lib/opensui --shell /usr/sbin/nologin opensui ||
+            die 'could not create the opensui system account with useradd'
+    elif have_command adduser; then
+        adduser -S -D -h /var/lib/opensui -s /usr/sbin/nologin opensui ||
+            die 'could not create the opensui system account with adduser'
+    else
+        die 'neither useradd nor adduser is available; create the unprivileged opensui system account manually and retry'
+    fi
+    id -u opensui >/dev/null 2>&1 || die 'the opensui system account is still missing after account creation'
 }
 
 interactive_tty() {
@@ -765,6 +839,10 @@ if [ "$DRY_RUN" = "true" ]; then
     exit 0
 fi
 
+if [ "$SYSTEM_INSTALL" = "true" ] && [ "$SERVICE_REQUEST" = "yes" ] && [ "$(id -u 2>/dev/null || printf 1000)" != "0" ]; then
+    die '--system --service requires root privileges so the system unit can run as the dedicated unprivileged opensui account'
+fi
+
 TMP_WORK=$(mktemp -d "${TMPDIR:-/tmp}/opensui-install.XXXXXX") || die 'could not create a temporary directory'
 chmod 0700 "$TMP_WORK" 2>/dev/null || true
 
@@ -869,7 +947,12 @@ fi
 if [ "$INSTALL_SERVICE" = "true" ]; then
     [ "$SERVICE_MANAGER" != "none" ] || die '--service was requested, but neither systemd nor launchd is available'
     printf 'Installing and starting OpenSUI %s service...\n' "$SERVICE_MANAGER"
-    if ! "$INSTALL_BIN" service install --start; then
+    if [ "$SYSTEM_INSTALL" = "true" ]; then
+        ensure_opensui_system_service_user
+        if ! "$INSTALL_BIN" service install --system --service-user opensui --start; then
+            die "'$INSTALL_BIN service install --system --service-user opensui --start' failed"
+        fi
+    elif ! "$INSTALL_BIN" service install --start; then
         die "'$INSTALL_BIN service install --start' failed"
     fi
 fi

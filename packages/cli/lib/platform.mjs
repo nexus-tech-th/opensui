@@ -3,13 +3,18 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, timingSafeEqual } from "node:crypto";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 
-export const PACKAGE_VERSION = "0.1.0";
+const PACKAGE_JSON = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+
+export const PACKAGE_VERSION = PACKAGE_JSON.version;
 export const GITHUB_REPO = "nexus-tech-th/opensui";
 export const DEFAULT_RELEASE_BASE_URL = `https://github.com/${GITHUB_REPO}/releases`;
 export const CHECKSUM_MANIFEST = "SHA256SUMS.txt";
+export const MAX_ARCHIVE_ENTRIES = 16;
+export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 
 export class OpenSUIInstallerError extends Error {
   constructor(message, code = "ERR_OPENSUI_INSTALLER") {
@@ -218,7 +223,8 @@ export function detectRuntimeEnvironment(
   if (falsyOverride(env.OPENSUI_TEST_WSL)) isWsl = false;
 
   const isSsh = nonEmptyString(env.SSH_CONNECTION) || nonEmptyString(env.SSH_CLIENT) || nonEmptyString(env.SSH_TTY);
-  const hasDisplay = nonEmptyString(env.DISPLAY) || nonEmptyString(env.WAYLAND_DISPLAY) || platform === "win32";
+  const isCi = truthyOverride(env.CI) || truthyOverride(env.GITHUB_ACTIONS);
+  const hasDisplay = !isCi && (nonEmptyString(env.DISPLAY) || nonEmptyString(env.WAYLAND_DISPLAY) || platform === "win32");
 
   const explicitSystemd = files && Object.prototype.hasOwnProperty.call(files, "hasSystemd") ? files.hasSystemd : undefined;
   const hasSystemd =
@@ -230,6 +236,7 @@ export function detectRuntimeEnvironment(
   let profile;
   if (isContainer) profile = "container";
   else if (isWsl) profile = "wsl";
+  else if (isCi) profile = "headless-server";
   else if (isSsh) profile = "headless-server";
   else if (platform === "darwin" || platform === "win32" || hasDisplay) profile = "desktop";
   else profile = "headless-server";
@@ -241,6 +248,7 @@ export function detectRuntimeEnvironment(
     isContainer,
     isWsl,
     isSsh,
+    isCi,
     hasDisplay,
     hasSystemd,
     hasLaunchd,
@@ -358,6 +366,55 @@ export function isSafeArchiveEntryName(entryName, options = {}) {
   }
 }
 
+function normalizeExtractionLimits(limits = undefined) {
+  const maxEntries = limits?.maxEntries ?? MAX_ARCHIVE_ENTRIES;
+  const maxUncompressedBytes = limits?.maxUncompressedBytes ?? MAX_ARCHIVE_UNCOMPRESSED_BYTES;
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+    throw new OpenSUIInstallerError("archive entry cap must be a positive safe integer", "ERR_OPENSUI_BAD_ARCHIVE_LIMIT");
+  }
+  if (!Number.isSafeInteger(maxUncompressedBytes) || maxUncompressedBytes < 1) {
+    throw new OpenSUIInstallerError(
+      "archive uncompressed-byte cap must be a positive safe integer",
+      "ERR_OPENSUI_BAD_ARCHIVE_LIMIT",
+    );
+  }
+  return Object.freeze({ maxEntries, maxUncompressedBytes });
+}
+
+function formatByteCap(bytes) {
+  if (bytes % (1024 * 1024) === 0) return `${bytes / (1024 * 1024)} MiB`;
+  if (bytes % 1024 === 0) return `${bytes / 1024} KiB`;
+  return `${bytes} bytes`;
+}
+
+function archiveEntryCapError(archiveKind, maxEntries) {
+  return new OpenSUIInstallerError(
+    `${archiveKind} archive contains more than the ${maxEntries}-entry safety cap`,
+    "ERR_OPENSUI_TOO_MANY_ARCHIVE_ENTRIES",
+  );
+}
+
+function archiveByteCapError(label, maxUncompressedBytes) {
+  return new OpenSUIInstallerError(
+    `${label} exceeds the ${formatByteCap(maxUncompressedBytes)} uncompressed safety cap`,
+    "ERR_OPENSUI_ARCHIVE_TOO_LARGE",
+  );
+}
+
+function createUncompressedByteCapTransform(state, maxUncompressedBytes, label) {
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      const nextTotal = state.totalBytes + chunk.length;
+      if (nextTotal > maxUncompressedBytes) {
+        callback(archiveByteCapError(label, maxUncompressedBytes));
+        return;
+      }
+      state.totalBytes = nextTotal;
+      callback(null, chunk);
+    },
+  });
+}
+
 function safeDestinationPath(destinationDir, entryName) {
   const root = path.resolve(destinationDir);
   const target = path.resolve(root, entryName);
@@ -419,7 +476,7 @@ function parsePaxPath(data) {
   return null;
 }
 
-async function extractUncompressedTarArchive(archivePath, destinationDir) {
+async function extractUncompressedTarArchive(archivePath, destinationDir, extractionLimits) {
   await fsp.mkdir(destinationDir, { recursive: true });
   const root = path.resolve(destinationDir);
   const handle = await fsp.open(archivePath, "r");
@@ -430,12 +487,19 @@ async function extractUncompressedTarArchive(archivePath, destinationDir) {
     const { size: archiveSize } = await handle.stat();
     let offset = 0;
     let pendingName = null;
+    let entryCount = 0;
+    let totalUncompressedBytes = 0;
 
     while (offset + 512 <= archiveSize) {
       const header = Buffer.alloc(512);
       await readExactAt(handle, header, offset);
       offset += 512;
       if (header.every((byte) => byte === 0)) break;
+
+      entryCount += 1;
+      if (entryCount > extractionLimits.maxEntries) {
+        throw archiveEntryCapError("tar", extractionLimits.maxEntries);
+      }
 
       const mode = parseTarOctal(header, 100, 8, "mode");
       const size = parseTarOctal(header, 124, 12, "size");
@@ -473,6 +537,13 @@ async function extractUncompressedTarArchive(archivePath, destinationDir) {
           `tar archive contains non-regular member '${entryName}' (type ${type})`,
           "ERR_OPENSUI_UNSAFE_ARCHIVE",
         );
+      }
+
+      if (type !== "5") {
+        totalUncompressedBytes += size;
+        if (totalUncompressedBytes > extractionLimits.maxUncompressedBytes) {
+          throw archiveByteCapError("tar archive file data", extractionLimits.maxUncompressedBytes);
+        }
       }
 
       const destination = safeDestinationPath(root, entryName);
@@ -522,7 +593,8 @@ function findEndOfCentralDirectory(tail) {
   return -1;
 }
 
-export async function extractTarArchive(archivePath, destinationDir) {
+export async function extractTarArchive(archivePath, destinationDir, limits = undefined) {
+  const extractionLimits = normalizeExtractionLimits(limits);
   // Release assets are gzip-compressed tarballs. Decompress into a short-lived
   // temporary tar first; the tar parser then uses bounded random-access reads
   // and never trusts compressed input as archive metadata.
@@ -539,8 +611,18 @@ export async function extractTarArchive(archivePath, destinationDir) {
     const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "opensui-tarball-"));
     try {
       const tarPath = path.join(tempDir, "archive.tar");
-      await pipeline(fs.createReadStream(archivePath), zlib.createGunzip(), fs.createWriteStream(tarPath, { mode: 0o600 }));
-      return await extractUncompressedTarArchive(tarPath, destinationDir);
+      const byteState = { totalBytes: 0 };
+      await pipeline(
+        fs.createReadStream(archivePath),
+        zlib.createGunzip(),
+        createUncompressedByteCapTransform(
+          byteState,
+          extractionLimits.maxUncompressedBytes,
+          "tar.gz archive uncompressed stream",
+        ),
+        fs.createWriteStream(tarPath, { mode: 0o600 }),
+      );
+      return await extractUncompressedTarArchive(tarPath, destinationDir, extractionLimits);
     } catch (error) {
       if (error instanceof OpenSUIInstallerError) throw error;
       throw new OpenSUIInstallerError(
@@ -552,10 +634,11 @@ export async function extractTarArchive(archivePath, destinationDir) {
     }
   }
 
-  return extractUncompressedTarArchive(archivePath, destinationDir);
+  return extractUncompressedTarArchive(archivePath, destinationDir, extractionLimits);
 }
 
-export async function readZipEntries(archivePath) {
+export async function readZipEntries(archivePath, limits = undefined) {
+  const extractionLimits = normalizeExtractionLimits(limits);
   const handle = await fsp.open(archivePath, "r");
   try {
     const { size } = await handle.stat();
@@ -573,6 +656,9 @@ export async function readZipEntries(archivePath) {
     const centralOffset = tail.readUInt32LE(eocdOffset + 16);
     if (entryCount === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
       throw new OpenSUIInstallerError("zip64 archives are not supported by the zero-dependency extractor", "ERR_OPENSUI_BAD_ARCHIVE");
+    }
+    if (entryCount > extractionLimits.maxEntries) {
+      throw archiveEntryCapError("zip", extractionLimits.maxEntries);
     }
     if (centralOffset + centralSize > size) {
       throw new OpenSUIInstallerError("zip central directory is truncated", "ERR_OPENSUI_BAD_ARCHIVE");
@@ -617,8 +703,12 @@ export async function readZipEntries(archivePath) {
   }
 }
 
-function validateZipEntries(entries) {
+function validateZipEntries(entries, extractionLimits) {
   const seen = new Set();
+  let declaredUncompressedBytes = 0;
+  if (entries.length > extractionLimits.maxEntries) {
+    throw archiveEntryCapError("zip", extractionLimits.maxEntries);
+  }
   for (const entry of entries) {
     const normalizedName = validateZipEntryName(entry.name);
     if (seen.has(normalizedName)) {
@@ -659,16 +749,25 @@ function validateZipEntries(entries) {
         throw new OpenSUIInstallerError(`zip entry '${entry.name}' is not a regular file`, "ERR_OPENSUI_UNSAFE_ARCHIVE");
       }
     }
+
+    if (!isDirectory) {
+      declaredUncompressedBytes += entry.uncompressedSize;
+      if (declaredUncompressedBytes > extractionLimits.maxUncompressedBytes) {
+        throw archiveByteCapError("zip archive declared file data", extractionLimits.maxUncompressedBytes);
+      }
+    }
   }
 }
 
-export async function extractZipArchive(archivePath, destinationDir) {
+export async function extractZipArchive(archivePath, destinationDir, limits = undefined) {
+  const extractionLimits = normalizeExtractionLimits(limits);
   await fsp.mkdir(destinationDir, { recursive: true });
   const root = path.resolve(destinationDir);
   const archiveStat = await fsp.stat(archivePath);
-  const entries = await readZipEntries(archivePath);
-  validateZipEntries(entries);
+  const entries = await readZipEntries(archivePath, extractionLimits);
+  validateZipEntries(entries, extractionLimits);
   const extracted = [];
+  let totalUncompressedBytes = 0;
 
   for (const entry of entries) {
     const normalizedName = validateZipEntryName(entry.name);
@@ -699,19 +798,41 @@ export async function extractZipArchive(archivePath, destinationDir) {
     }
 
     await fsp.mkdir(path.dirname(destination), { recursive: true });
+    const totalBeforeEntry = totalUncompressedBytes;
     if (entry.compressedSize === 0) {
+      if (entry.uncompressedSize !== 0) {
+        throw new OpenSUIInstallerError(
+          `zip entry '${entry.name}' has no compressed data but declares a non-empty uncompressed size`,
+          "ERR_OPENSUI_BAD_ARCHIVE",
+        );
+      }
       await fsp.writeFile(destination, Buffer.alloc(0));
     } else {
       const source = fs.createReadStream(archivePath, {
         start: dataStart,
         end: dataStart + entry.compressedSize - 1,
       });
+      const byteState = { totalBytes: totalUncompressedBytes };
+      const byteCap = createUncompressedByteCapTransform(
+        byteState,
+        extractionLimits.maxUncompressedBytes,
+        "zip archive uncompressed file data",
+      );
       const output = fs.createWriteStream(destination, { mode: 0o600 });
       if (entry.compressionMethod === 8) {
-        await pipeline(source, zlib.createInflateRaw(), output);
+        await pipeline(source, zlib.createInflateRaw(), byteCap, output);
       } else {
-        await pipeline(source, output);
+        await pipeline(source, byteCap, output);
       }
+      totalUncompressedBytes = byteState.totalBytes;
+    }
+
+    const entryUncompressedBytes = totalUncompressedBytes - totalBeforeEntry;
+    if (entryUncompressedBytes !== entry.uncompressedSize) {
+      throw new OpenSUIInstallerError(
+        `zip entry '${entry.name}' uncompressed size does not match its central-directory metadata`,
+        "ERR_OPENSUI_BAD_ARCHIVE",
+      );
     }
 
     const unixMode = entry.externalAttributes >>> 16;
@@ -724,10 +845,10 @@ export async function extractZipArchive(archivePath, destinationDir) {
   return extracted;
 }
 
-export async function extractArchive(archivePath, destinationDir, archiveKind = undefined) {
+export async function extractArchive(archivePath, destinationDir, archiveKind = undefined, extractionLimits = undefined) {
   const kind = archiveKind ?? (archivePath.endsWith(".zip") ? "zip" : "tar.gz");
-  if (kind === "zip") return extractZipArchive(archivePath, destinationDir);
-  if (kind === "tar.gz" || kind === "tgz") return extractTarArchive(archivePath, destinationDir);
+  if (kind === "zip") return extractZipArchive(archivePath, destinationDir, extractionLimits);
+  if (kind === "tar.gz" || kind === "tgz") return extractTarArchive(archivePath, destinationDir, extractionLimits);
   throw new OpenSUIInstallerError(`unsupported archive kind '${kind}'`, "ERR_OPENSUI_BAD_ARCHIVE");
 }
 

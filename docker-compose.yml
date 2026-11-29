@@ -19,13 +19,19 @@ services:
     #   2. Uncomment the command and ports below.
     #   3. Put TLS termination and network access control in front of OpenSUI.
     # --allow-remote is required because 0.0.0.0 is intentionally non-loopback.
-    # command: ["serve", "--bind", "0.0.0.0:4310", "--allow-remote"]
+    # --allowed-host must name the exact reverse-proxy DNS hostname (no scheme or
+    # wildcard) because Host-header validation defeats DNS rebinding. Repeat the
+    # flag for multiple hostnames or set OPENSUI_ALLOWED_HOSTS to a comma-separated list.
+    # command: ["serve", "--bind", "0.0.0.0:4310", "--allow-remote", "--allowed-host", "opensui.example.com"]
     # ports:
     #   - "127.0.0.1:4310:4310"  # host-loopback only; never use "4310:4310" on a public host
 
     environment:
       OPENSUI_DATA_DIR: /data
       HOME: /home/opensui
+      # Exact-host allowlist alternative to --allowed-host when Tailscale Serve
+      # or a reverse proxy preserves a non-loopback Host header, for example:
+      # OPENSUI_ALLOWED_HOSTS: "machine.tailnet-name.ts.net,opensui.example.com"
 
     volumes:
       # Durable control-plane state: SQLite WAL database, daemon token, vault,
@@ -48,6 +54,9 @@ services:
     # Access patterns with the default host-network loopback bind:
     #   SSH tunnel:  ssh -N -L 4310:127.0.0.1:4310 user@server
     #   Tailscale:   tailscale serve --bg http://127.0.0.1:4310
+    #     Also set OPENSUI_ALLOWED_HOSTS=<machine>.<tailnet>.ts.net (or pass
+    #     --allowed-host <machine>.<tailnet>.ts.net) so the exact tailnet Host
+    #     header is allowed by DNS-rebinding protection.
     #   OpenSUI Connect: no inbound port is needed; use a zero-knowledge relay,
     #   for example by overriding the command with:
     #     ["serve", "--bind", "127.0.0.1:4310", "--relay-url", "wss://relay.example/ws"]
