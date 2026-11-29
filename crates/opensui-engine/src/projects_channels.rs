@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use opensui_db::{
-    DbError, NewExternalChatMessage, NewPendingChannelAction, UpdateExternalChatGroupInput,
+    DbError, NewAttentionItemTx, NewExternalChatMessage, NewPendingChannelAction,
+    NewProjectBoundThreadTx, ResolvePendingChannelActionTxOutcome, UpdateExternalChatGroupInput,
     UpsertExternalChatGroupInput,
 };
 use opensui_notify::line::{
     build_project_confirm_flex, build_project_picker_flex, chunk_line_text, verify_line_signature,
-    AgentAliasBinding, LineAccessToken, LineMessage, LineMessagingClient, LinePostbackAction,
-    LinePostbackChoice, LineProjectCandidate, LineProjectConfirmFlexInput,
+    AgentAliasBinding, LineAccessToken, LineEventMessage, LineMessage, LineMessagingClient,
+    LinePostbackAction, LinePostbackChoice, LineProjectCandidate, LineProjectConfirmFlexInput,
     LineProjectPickerFlexInput, LineRouteContext, LineRouteDecision, LineSenderOverride,
     LineSourceType, LineWebhookBody, LineWebhookEvent, LineWebhookEventType,
     LINE_API_DEFAULT_BASE_URL,
@@ -657,7 +658,6 @@ impl OrchestratorEngine {
                 false,
             )
             .map_err(EngineError::Vault)?;
-        self.update_line_secret_id(channel_id, key, Some(secret_ref.id.clone()));
         Ok(LineSecretRotation {
             key,
             new_id: secret_ref.id,
@@ -665,12 +665,14 @@ impl OrchestratorEngine {
         })
     }
 
-    fn rollback_line_secret_rotation(&self, channel_id: &str, rotation: &LineSecretRotation) {
+    fn rollback_line_secret_rotation(&self, _channel_id: &str, rotation: &LineSecretRotation) {
+        // The replacement id was never published to concurrent readers, so rollback only
+        // destroys the unused vault handle; the old active id remains authoritative.
         let _ = self.vault().drop_secret(&rotation.new_id);
-        self.update_line_secret_id(channel_id, rotation.key, rotation.old_id.clone());
     }
 
-    fn commit_line_secret_rotation(&self, rotation: &LineSecretRotation) {
+    fn commit_line_secret_rotation(&self, channel_id: &str, rotation: &LineSecretRotation) {
+        self.update_line_secret_id(channel_id, rotation.key, Some(rotation.new_id.clone()));
         if let Some(old) = rotation
             .old_id
             .as_deref()
@@ -689,7 +691,7 @@ impl OrchestratorEngine {
         let rotation = self
             .store_line_secret_replacement(channel_id, key, plaintext)
             .await?;
-        self.commit_line_secret_rotation(&rotation);
+        self.commit_line_secret_rotation(channel_id, &rotation);
         Ok(())
     }
 
@@ -844,7 +846,7 @@ impl OrchestratorEngine {
         match self.db().update_line_channel(channel_id, req).await {
             Ok(channel) => {
                 for rotation in &rotations {
-                    self.commit_line_secret_rotation(rotation);
+                    self.commit_line_secret_rotation(channel_id, rotation);
                 }
                 Ok(self.line_channel_view(channel).await)
             }
@@ -1423,6 +1425,48 @@ impl OrchestratorEngine {
             // may update bookkeeping above, but it must never route a second agent turn/action.
             return Ok(outcome);
         }
+        let processing_result = self
+            .process_inserted_line_message_event(
+                channel,
+                event,
+                message,
+                &group,
+                &external_chat_id,
+                sender_external_id,
+                outcome,
+            )
+            .await;
+        match processing_result {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                if let Err(delete_err) = self
+                    .db()
+                    .delete_external_chat_message_by_external_id(&group.id, &message.id)
+                    .await
+                {
+                    tracing::warn!(
+                        group_id = %group.id,
+                        external_message_id = %message.id,
+                        error = %delete_err,
+                        "failed to compensate newly inserted LINE message after routing failure"
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_inserted_line_message_event(
+        self: &Arc<Self>,
+        channel: &LineChannelRecord,
+        event: &LineWebhookEvent,
+        message: &LineEventMessage,
+        group: &ExternalChatGroupRecord,
+        external_chat_id: &str,
+        sender_external_id: Option<String>,
+        mut outcome: LineMessageOutcome,
+    ) -> EngineResult<LineMessageOutcome> {
         let Some(sender_external_id) = sender_external_id else {
             // A message may be archived without a user identity, but it must never create a
             // requester-linked approval. Fabricating a sentinel identity would let a later
@@ -1473,7 +1517,7 @@ impl OrchestratorEngine {
                     );
                     self.send_line_messages(
                         channel,
-                        &external_chat_id,
+                        external_chat_id,
                         event.reply_token.as_deref(),
                         &[text],
                         None,
@@ -1522,7 +1566,7 @@ impl OrchestratorEngine {
                 let action = self
                     .create_pending_project_action(
                         channel,
-                        &group,
+                        group,
                         &agent,
                         &sender_external_id,
                         CONFIRM_PROJECT_START_ACTION,
@@ -1550,7 +1594,7 @@ impl OrchestratorEngine {
                 })?;
                 self.send_line_messages(
                     channel,
-                    &external_chat_id,
+                    external_chat_id,
                     event.reply_token.as_deref(),
                     &[card],
                     Some(&agent),
@@ -1561,7 +1605,7 @@ impl OrchestratorEngine {
             (ProjectConfidenceLevel::High, _, Some(project_id)) => {
                 self.start_project_bound_thread(
                     channel,
-                    &group,
+                    group,
                     &agent,
                     &project_id,
                     &cleaned_prompt,
@@ -1585,7 +1629,7 @@ impl OrchestratorEngine {
                     let _action = self
                         .create_pending_project_action(
                             channel,
-                            &group,
+                            group,
                             &agent,
                             &sender_external_id,
                             PICK_PROJECT_ACTION,
@@ -1601,7 +1645,7 @@ impl OrchestratorEngine {
                     );
                     self.send_line_messages(
                         channel,
-                        &external_chat_id,
+                        external_chat_id,
                         event.reply_token.as_deref(),
                         &[text],
                         Some(&agent),
@@ -1613,7 +1657,7 @@ impl OrchestratorEngine {
                 let action = self
                     .create_pending_project_action(
                         channel,
-                        &group,
+                        group,
                         &agent,
                         &sender_external_id,
                         PICK_PROJECT_ACTION,
@@ -1634,7 +1678,7 @@ impl OrchestratorEngine {
                     .await?;
                 self.send_line_messages(
                     channel,
-                    &external_chat_id,
+                    external_chat_id,
                     event.reply_token.as_deref(),
                     &[card],
                     Some(&agent),
@@ -1704,35 +1748,36 @@ impl OrchestratorEngine {
         } else {
             format!("{safe_prompt}\nCandidates: {}", candidate_names.join(", "))
         };
-        let attention = self
+        let created = self
             .db()
-            .create_attention_item(
-                &agent.id,
-                None,
-                None,
-                AttentionKind::ArchitectureQuestion,
-                title,
-                &summary,
-                &candidate_names,
+            .create_pending_channel_action_with_attention_tx(
+                NewPendingChannelAction {
+                    platform: LINE_PLATFORM.to_string(),
+                    channel_id: Some(channel.id.clone()),
+                    group_id: Some(group.id.clone()),
+                    external_chat_id: Some(group.external_group_id.clone()),
+                    agent_id: Some(agent.id.clone()),
+                    requester_external_id: requester_external_id.to_string(),
+                    kind: kind.to_string(),
+                    task_prompt: safe_prompt,
+                    candidate_project_ids,
+                    attention_item_id: None,
+                    quote_token,
+                    expires_at: Some(Utc::now() + Duration::hours(24)),
+                },
+                NewAttentionItemTx {
+                    agent_id: agent.id.clone(),
+                    thread_id: None,
+                    delegated_task_id: None,
+                    kind: AttentionKind::ArchitectureQuestion,
+                    title: title.to_string(),
+                    summary,
+                    options: candidate_names,
+                },
             )
             .await?;
-        let action = self
-            .db()
-            .create_pending_channel_action(NewPendingChannelAction {
-                platform: LINE_PLATFORM.to_string(),
-                channel_id: Some(channel.id.clone()),
-                group_id: Some(group.id.clone()),
-                external_chat_id: Some(group.external_group_id.clone()),
-                agent_id: Some(agent.id.clone()),
-                requester_external_id: requester_external_id.to_string(),
-                kind: kind.to_string(),
-                task_prompt: safe_prompt,
-                candidate_project_ids,
-                attention_item_id: Some(attention.id.clone()),
-                quote_token,
-                expires_at: Some(Utc::now() + Duration::hours(24)),
-            })
-            .await?;
+        let attention = created.attention;
+        let action = created.action;
         self.emit_ws(WsServerEvent::AttentionRaised {
             item: attention.clone(),
         });
@@ -1740,29 +1785,46 @@ impl OrchestratorEngine {
         Ok(action)
     }
 
+    fn new_project_bound_thread_input(
+        &self,
+        agent: &Agent,
+        project: &ProjectRecord,
+        title: String,
+        lineage_event_type: &str,
+        lineage_event_payload: Value,
+    ) -> NewProjectBoundThreadTx {
+        let profile = match agent.execution_role {
+            ExecutionRole::Orchestrator => RuntimeInstructionsProfile::Orchestrator,
+            ExecutionRole::Specialist => RuntimeInstructionsProfile::Worker,
+        };
+        NewProjectBoundThreadTx {
+            agent_id: agent.id.clone(),
+            project_id: project.id.clone(),
+            title,
+            runtime_instructions_profile: profile,
+            permission_ceiling: agent.access_policy,
+            provider: agent.primary_provider.clone(),
+            model: agent.primary_model.clone(),
+            reasoning_effort: agent.reasoning_effort.clone(),
+            repo_path: project.repo_path.clone(),
+            lineage_event_type: lineage_event_type.to_string(),
+            lineage_event_payload,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    async fn start_project_bound_thread(
-        self: &Arc<Self>,
+    async fn build_line_project_thread_plan(
+        &self,
         channel: &LineChannelRecord,
         group: &ExternalChatGroupRecord,
         agent: &Agent,
-        project_id: &str,
+        project: &ProjectRecord,
         task_prompt: &str,
         requester_external_id: &str,
         action_id: Option<&str>,
         quote_token: Option<&str>,
-    ) -> EngineResult<Thread> {
-        let project = self.db().get_project(project_id).await?;
-        let repo_path = project.repo_path.as_deref();
+    ) -> EngineResult<(NewProjectBoundThreadTx, String)> {
         let title = format!("LINE: {}", compact_title(task_prompt));
-        let thread = self
-            .create_root_thread(&agent.id, &title, repo_path)
-            .await?;
-        sqlx::query("UPDATE threads SET project_id = ? WHERE id = ?")
-            .bind(project_id)
-            .bind(&thread.id)
-            .execute(self.db().pool())
-            .await?;
         let recent = self
             .list_external_group_messages(&group.id, 10, None)
             .await
@@ -1798,65 +1860,34 @@ impl OrchestratorEngine {
             if context_lines.is_empty() { "(no prior context)".to_string() } else { context_lines },
             self.redaction().redact_text(task_prompt),
         );
-        self.db()
-            .append_event(
-                Some(&thread.id),
-                LINE_THREAD_BOUND_EVENT,
-                json!({
-                    "channel_id": channel.id,
-                    "group_id": group.id,
-                    "external_chat_id": group.external_group_id,
-                    "agent_id": agent.id,
-                    "project_id": project_id,
-                    "requester_external_id": requester_external_id,
-                    "action_id": action_id,
-                    "quote_token": quote_token,
-                }),
-            )
-            .await?;
-        let engine = Arc::clone(self);
-        let thread_id = thread.id.clone();
-        tokio::spawn(async move {
-            if let Err(err) = engine
-                .execute_turn(&thread_id, &prompt, CreatedBy::System, false)
-                .await
-            {
-                tracing::warn!(thread_id = %thread_id, error = %err, "LINE-originated agent turn failed");
-            }
-        });
-        Ok(thread)
+        let input = self.new_project_bound_thread_input(
+            agent,
+            project,
+            title,
+            LINE_THREAD_BOUND_EVENT,
+            json!({
+                "channel_id": channel.id,
+                "group_id": group.id,
+                "external_chat_id": group.external_group_id,
+                "agent_id": agent.id,
+                "project_id": project.id,
+                "requester_external_id": requester_external_id,
+                "action_id": action_id,
+                "quote_token": quote_token,
+            }),
+        );
+        Ok((input, prompt))
     }
 
-    async fn start_standalone_project_thread(
-        self: &Arc<Self>,
+    fn build_standalone_project_thread_plan(
+        &self,
         agent: &Agent,
-        project_id: &str,
+        project: &ProjectRecord,
         task_prompt: &str,
         requester_external_id: &str,
         action_id: Option<&str>,
-    ) -> EngineResult<Thread> {
-        let project = self.db().get_project(project_id).await?;
+    ) -> (NewProjectBoundThreadTx, String) {
         let title = format!("Project: {}", compact_title(task_prompt));
-        let thread = self
-            .create_root_thread(&agent.id, &title, project.repo_path.as_deref())
-            .await?;
-        sqlx::query("UPDATE threads SET project_id = ? WHERE id = ?")
-            .bind(project_id)
-            .bind(&thread.id)
-            .execute(self.db().pool())
-            .await?;
-        self.db()
-            .append_event(
-                Some(&thread.id),
-                "project.confirmation_bound",
-                json!({
-                    "agent_id": agent.id,
-                    "project_id": project_id,
-                    "requester_external_id": requester_external_id,
-                    "action_id": action_id,
-                }),
-            )
-            .await?;
         let prompt = format!(
             "[OpenSUI project control plane]\nProject '{}' ({}) is confirmed for this work. Repository: {}. Work only in this project/repository unless the human explicitly redirects you.\n\nConfirmed task:\n{}",
             project.name,
@@ -1864,16 +1895,61 @@ impl OrchestratorEngine {
             project.repo_path.clone().unwrap_or_else(|| "(not configured)".into()),
             self.redaction().redact_text(task_prompt),
         );
+        let input = self.new_project_bound_thread_input(
+            agent,
+            project,
+            title,
+            "project.confirmation_bound",
+            json!({
+                "agent_id": agent.id,
+                "project_id": project.id,
+                "requester_external_id": requester_external_id,
+                "action_id": action_id,
+            }),
+        );
+        (input, prompt)
+    }
+
+    fn spawn_project_bound_turn(self: &Arc<Self>, thread_id: &str, prompt: String) {
         let engine = Arc::clone(self);
-        let thread_id = thread.id.clone();
+        let thread_id = thread_id.to_string();
         tokio::spawn(async move {
             if let Err(err) = engine
                 .execute_turn(&thread_id, &prompt, CreatedBy::System, false)
                 .await
             {
-                tracing::warn!(thread_id = %thread_id, error = %err, "project-confirmed agent turn failed");
+                tracing::warn!(thread_id = %thread_id, error = %err, "project-bound agent turn failed");
             }
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_project_bound_thread(
+        self: &Arc<Self>,
+        channel: &LineChannelRecord,
+        group: &ExternalChatGroupRecord,
+        agent: &Agent,
+        project_id: &str,
+        task_prompt: &str,
+        requester_external_id: &str,
+        action_id: Option<&str>,
+        quote_token: Option<&str>,
+    ) -> EngineResult<Thread> {
+        let project = self.db().get_project(project_id).await?;
+        let (input, prompt) = self
+            .build_line_project_thread_plan(
+                channel,
+                group,
+                agent,
+                &project,
+                task_prompt,
+                requester_external_id,
+                action_id,
+                quote_token,
+            )
+            .await?;
+        let thread = self.db().create_project_bound_thread_tx(input).await?;
+        self.spawn_project_bound_turn(&thread.id, prompt);
         Ok(thread)
     }
 
@@ -2178,18 +2254,24 @@ impl OrchestratorEngine {
         let status = action_status_from_decision(decision)?;
         let existing = self.db().get_pending_channel_action(action_id).await?;
         if existing.status != PendingChannelActionStatus::Pending {
+            let current = self
+                .db()
+                .reconcile_resolved_channel_action_attention_tx(action_id)
+                .await?;
             return Ok(ChannelActionResolutionOutcome {
-                attention_item_id: existing.attention_item_id.clone(),
-                action: existing,
+                attention_item_id: current.attention_item_id.clone(),
+                action: current,
                 already_resolved: true,
                 thread_id: None,
             });
         }
 
-        // Validate all approval dependencies BEFORE the single-winner atomic mutation. An invalid
-        // project selection or malformed action must fail closed without consuming the pending row.
-        let mut approval_plan = None;
+        // Validate all approval dependencies and build the complete durable thread plan BEFORE
+        // the single-winner transaction. The transaction itself performs only SQLite writes;
+        // the provider turn and LINE notification are kicked exclusively after its commit.
         let mut atomic_selected_project_id = None;
+        let mut new_thread = None;
+        let mut turn_prompt = None;
         if status == PendingChannelActionStatus::Approved {
             if existing.kind == PICK_PROJECT_ACTION
                 && selected_project_id.is_none()
@@ -2244,97 +2326,61 @@ impl OrchestratorEngine {
                     "approved channel action has partial LINE linkage".into(),
                 ));
             }
-            atomic_selected_project_id = Some(project_id.clone());
-            approval_plan = Some((channel, group, agent, project_id));
+
+            let (thread_input, prompt) = if let (Some(channel), Some(group)) = (channel, group) {
+                self.build_line_project_thread_plan(
+                    &channel,
+                    &group,
+                    &agent,
+                    &project,
+                    &existing.task_prompt,
+                    &existing.requester_external_id,
+                    Some(&existing.id),
+                    existing.quote_token.as_deref(),
+                )
+                .await?
+            } else {
+                self.build_standalone_project_thread_plan(
+                    &agent,
+                    &project,
+                    &existing.task_prompt,
+                    &existing.requester_external_id,
+                    Some(&existing.id),
+                )
+            };
+            atomic_selected_project_id = Some(project_id);
+            new_thread = Some(thread_input);
+            turn_prompt = Some(prompt);
         }
 
-        let resolved = self
+        let resolution = self
             .db()
-            .resolve_pending_channel_action_atomic(
+            .resolve_pending_channel_action_tx(
                 action_id,
                 status,
                 atomic_selected_project_id.as_deref(),
                 resolved_by,
                 Utc::now(),
+                new_thread,
             )
             .await?;
-        let Some(action) = resolved else {
-            let current = self.db().get_pending_channel_action(action_id).await?;
-            return Ok(ChannelActionResolutionOutcome {
-                attention_item_id: current.attention_item_id.clone(),
-                action: current,
-                already_resolved: true,
-                thread_id: None,
-            });
+        let (action, thread) = match resolution {
+            ResolvePendingChannelActionTxOutcome::Resolved(resolved) => {
+                (resolved.action, resolved.thread)
+            }
+            ResolvePendingChannelActionTxOutcome::AlreadyResolved(current) => {
+                return Ok(ChannelActionResolutionOutcome {
+                    attention_item_id: current.attention_item_id.clone(),
+                    action: *current,
+                    already_resolved: true,
+                    thread_id: None,
+                });
+            }
         };
 
-        let mut thread_id = None;
-        if let Some((channel, group, agent, project_id)) = approval_plan {
-            let thread_result = if let (Some(channel), Some(group)) = (channel, group) {
-                self.start_project_bound_thread(
-                    &channel,
-                    &group,
-                    &agent,
-                    &project_id,
-                    &action.task_prompt,
-                    &action.requester_external_id,
-                    Some(&action.id),
-                    action.quote_token.as_deref(),
-                )
-                .await
-            } else {
-                self.start_standalone_project_thread(
-                    &agent,
-                    &project_id,
-                    &action.task_prompt,
-                    &action.requester_external_id,
-                    Some(&action.id),
-                )
-                .await
-            };
-            let thread = match thread_result {
-                Ok(thread) => thread,
-                Err(err) => {
-                    match self
-                        .db()
-                        .reopen_pending_channel_action_to_pending(&action.id)
-                        .await
-                    {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            tracing::error!(action_id = %action.id, "failed to reopen approved channel action: row was no longer APPROVED")
-                        }
-                        Err(rollback_err) => {
-                            tracing::error!(action_id = %action.id, error = %rollback_err, "failed to roll back approved channel action after thread creation failure")
-                        }
-                    }
-                    return Err(err);
-                }
-            };
-            thread_id = Some(thread.id);
-        }
-
-        if let Some(attention_id) = action.attention_item_id.as_deref() {
-            match self
-                .db()
-                .resolve_attention_item(
-                    attention_id,
-                    json!({
-                        "source": "line_channel_action",
-                        "action_id": action.id,
-                        "status": action.status.as_str(),
-                        "selected_project_id": action.selected_project_id,
-                        "thread_id": thread_id,
-                        "resolved_by": resolved_by,
-                    }),
-                )
-                .await
-            {
-                Ok(_) => {}
-                Err(DbError::InvalidTimestamp(message)) if message.contains("already resolved") => {
-                }
-                Err(err) => return Err(EngineError::Db(err)),
-            }
+        let thread_id = thread.as_ref().map(|thread| thread.id.clone());
+        if let (Some(thread), Some(prompt)) = (thread, turn_prompt) {
+            self.spawn_project_bound_turn(&thread.id, prompt);
         }
         self.notify_line_action_resolution(&action, thread_id.as_deref())
             .await;
@@ -3130,7 +3176,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_thread_creation_reopens_approval_and_unified_attention_path_retries() {
+    async fn failed_secret_rotation_never_publishes_replacement_id() {
+        let fixture = engine_fixture().await;
+        let channel = create_line_channel(&fixture.engine, None, "rotation-old-secret").await;
+        let channel_id = channel.channel.id.clone();
+        let before = fixture.engine.cached_line_secret_ids(&channel_id);
+        assert!(before.channel_secret_id.is_some());
+        assert_eq!(
+            fixture
+                .engine
+                .resolve_line_secret(&channel_id, LINE_SECRET_CHANNEL_SECRET)
+                .unwrap()
+                .as_deref(),
+            Some("rotation-old-secret")
+        );
+
+        sqlx::query(
+            "CREATE TRIGGER fail_line_channel_update BEFORE UPDATE ON line_channels BEGIN SELECT RAISE(ABORT,'fault injected line channel update'); END",
+        )
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+        let write_tx = fixture
+            .db
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .unwrap();
+        let engine = Arc::clone(&fixture.engine);
+        let update_channel_id = channel_id.clone();
+        let update_handle = tokio::spawn(async move {
+            engine
+                .update_line_channel(
+                    &update_channel_id,
+                    UpdateLineChannelRequest {
+                        channel_secret: Some(RedactedSecret::new("rotation-new-secret")),
+                        ..UpdateLineChannelRequest::default()
+                    },
+                )
+                .await
+        });
+
+        // While SQLite metadata commit is write-blocked, concurrent readers must still see
+        // only the old authoritative id. The replacement vault handle is not publishable yet.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let in_flight = fixture.engine.cached_line_secret_ids(&channel_id);
+        assert_eq!(in_flight.channel_secret_id, before.channel_secret_id);
+
+        write_tx.rollback().await.unwrap();
+        let failed = update_handle.await.unwrap();
+        assert!(failed.is_err(), "fault-injected metadata update must fail");
+        let after_failure = fixture.engine.cached_line_secret_ids(&channel_id);
+        assert_eq!(after_failure.channel_secret_id, before.channel_secret_id);
+        assert_eq!(
+            fixture
+                .engine
+                .resolve_line_secret(&channel_id, LINE_SECRET_CHANNEL_SECRET)
+                .unwrap()
+                .as_deref(),
+            Some("rotation-old-secret")
+        );
+
+        sqlx::query("DROP TRIGGER fail_line_channel_update")
+            .execute(fixture.db.pool())
+            .await
+            .unwrap();
+        fixture
+            .engine
+            .update_line_channel(
+                &channel_id,
+                UpdateLineChannelRequest {
+                    channel_secret: Some(RedactedSecret::new("rotation-new-secret")),
+                    ..UpdateLineChannelRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let committed = fixture.engine.cached_line_secret_ids(&channel_id);
+        assert_ne!(committed.channel_secret_id, before.channel_secret_id);
+        assert_eq!(
+            fixture
+                .engine
+                .resolve_line_secret(&channel_id, LINE_SECRET_CHANNEL_SECRET)
+                .unwrap()
+                .as_deref(),
+            Some("rotation-new-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_thread_creation_rolls_back_approval_and_unified_attention_path_retries() {
         let fixture = engine_fixture().await;
         let agent = create_agent(&fixture.db, "approval-agent").await;
         let project = create_project(&fixture.db, "approval-project", &fixture.repo_path).await;

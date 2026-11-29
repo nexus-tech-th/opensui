@@ -11,7 +11,8 @@ use base64::Engine as Base64Engine;
 use hmac::{Hmac, Mac};
 use opensui_acp::{MockProviderAdapter, ProviderRegistry};
 use opensui_db::{
-    Database, NewExternalChatMessage, NewPendingChannelAction, UpsertExternalChatGroupInput,
+    Database, NewAttentionItemTx, NewExternalChatMessage, NewPendingChannelAction,
+    UpsertExternalChatGroupInput,
 };
 use opensui_engine::OrchestratorEngine;
 use opensui_protocol::*;
@@ -421,6 +422,60 @@ async fn insert_test_group_message(
         })
         .await
         .unwrap());
+}
+
+async fn create_linked_pending_action(
+    fixture: &Fixture,
+    agent: &Agent,
+    project: &ProjectRecord,
+    channel: &LineChannelRecord,
+    group: &ExternalChatGroupRecord,
+) -> (AttentionItem, PendingChannelActionRecord) {
+    let created = fixture
+        .db
+        .create_pending_channel_action_with_attention_tx(
+            NewPendingChannelAction {
+                platform: "line".into(),
+                channel_id: Some(channel.id.clone()),
+                group_id: Some(group.id.clone()),
+                external_chat_id: Some(group.external_group_id.clone()),
+                agent_id: Some(agent.id.clone()),
+                requester_external_id: "Uowner".into(),
+                kind: "pick_project".into(),
+                task_prompt: "Fault-injection atomic approval coverage".into(),
+                candidate_project_ids: vec![project.id.clone()],
+                attention_item_id: None,
+                quote_token: Some("quote-atomic".into()),
+                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            },
+            NewAttentionItemTx {
+                agent_id: agent.id.clone(),
+                thread_id: None,
+                delegated_task_id: None,
+                kind: AttentionKind::ArchitectureQuestion,
+                title: "Choose LINE project".into(),
+                summary: "Atomic approval fault-injection coverage".into(),
+                options: vec![format!("{} ({})", project.name, project.slug)],
+            },
+        )
+        .await
+        .unwrap();
+    (created.attention, created.action)
+}
+
+async fn assign_project_agent(fixture: &Fixture, project_id: &str, agent_id: &str) {
+    fixture
+        .db
+        .set_project_agents(
+            project_id,
+            &[ProjectAgentAssignmentInput {
+                agent_id: agent_id.into(),
+                role_in_project: "Backend Lead".into(),
+                is_primary: true,
+            }],
+        )
+        .await
+        .unwrap();
 }
 
 async fn wait_for<F: FnMut() -> bool>(mut predicate: F, description: &str) {
@@ -1838,4 +1893,393 @@ async fn line_webhook_host_exemption_and_error_statuses_are_exact() {
     let retry: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(retry["accepted_events"], 1);
     assert_eq!(retry["stored_messages"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_lineage_insert_failure_rolls_back_entire_resolution_transaction() {
+    let _env_guard = fixture_env_lock().lock().await;
+    let fixture = fixture().await;
+    let agent = create_agent(&fixture.engine, "Mizu", &fixture.repo_path).await;
+    let project = create_project_record(&fixture, "atomic-lineage", "Atomic Lineage").await;
+    assign_project_agent(&fixture, &project.id, &agent.id).await;
+    let channel =
+        create_test_line_channel(&fixture.engine, "Atomic LINE", Some(agent.id.clone())).await;
+    let group = upsert_test_group(&fixture, "Catomic-lineage", Some(project.id.clone())).await;
+    let (attention, action) =
+        create_linked_pending_action(&fixture, &agent, &project, &channel, &group).await;
+    let threads_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    let events_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orchestration_events")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "CREATE TRIGGER fail_lineage_event_insert BEFORE INSERT ON orchestration_events
+         WHEN NEW.event_type = 'line.thread_bound'
+         BEGIN SELECT RAISE(ABORT,'fault injected lineage insert'); END",
+    )
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    let (status, text, _) = api(
+        &fixture,
+        reqwest::Method::POST,
+        &format!("/api/channels/actions/{}/resolve", action.id),
+        Some(json!({"decision":"approve","selected_project_id":project.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+
+    let failed_action = fixture
+        .db
+        .get_pending_channel_action(&action.id)
+        .await
+        .unwrap();
+    assert_eq!(failed_action.status, PendingChannelActionStatus::Pending);
+    assert_eq!(failed_action.selected_project_id, None);
+    assert_eq!(failed_action.resolved_by, None);
+    assert_eq!(failed_action.resolved_at, None);
+    let threads_after_failure: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        threads_after_failure, threads_before,
+        "lineage failure must not orphan a thread"
+    );
+    let events_after_failure: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orchestration_events")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        events_after_failure, events_before,
+        "lineage failure must not orphan events"
+    );
+    assert!(fixture
+        .db
+        .get_attention_item(&attention.id)
+        .await
+        .unwrap()
+        .resolved_at
+        .is_none());
+
+    sqlx::query("DROP TRIGGER fail_lineage_event_insert")
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let (status, text, outcome) = api(
+        &fixture,
+        reqwest::Method::POST,
+        &format!("/api/channels/actions/{}/resolve", action.id),
+        Some(json!({"decision":"approve","selected_project_id":project.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let thread_id = outcome["thread_id"].as_str().unwrap().to_string();
+    let threads_after_success: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(threads_after_success, threads_before + 1);
+    let approved = fixture
+        .db
+        .get_pending_channel_action(&action.id)
+        .await
+        .unwrap();
+    assert_eq!(approved.status, PendingChannelActionStatus::Approved);
+    assert_eq!(
+        approved.selected_project_id.as_deref(),
+        Some(project.id.as_str())
+    );
+    let thread = fixture.db.get_thread(&thread_id).await.unwrap();
+    assert_eq!(thread.project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(
+        thread.repo_path.as_deref(),
+        Some(fixture.repo_path.as_str())
+    );
+    let lineage_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM orchestration_events WHERE thread_id = ? AND event_type = 'line.thread_bound'",
+    )
+    .bind(&thread_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(lineage_count, 1);
+    let closed_attention = fixture.db.get_attention_item(&attention.id).await.unwrap();
+    assert!(closed_attention.resolved_at.is_some());
+    assert_eq!(
+        closed_attention.resolution_payload.as_ref().unwrap()["thread_id"],
+        json!(thread_id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attention_close_failure_rolls_back_and_legacy_drift_is_reconciled() {
+    let _env_guard = fixture_env_lock().lock().await;
+    let fixture = fixture().await;
+    let agent = create_agent(&fixture.engine, "Mizu", &fixture.repo_path).await;
+    let project = create_project_record(&fixture, "atomic-attention", "Atomic Attention").await;
+    assign_project_agent(&fixture, &project.id, &agent.id).await;
+    let channel = create_test_line_channel(
+        &fixture.engine,
+        "Attention Atomic LINE",
+        Some(agent.id.clone()),
+    )
+    .await;
+    let group = upsert_test_group(&fixture, "Catomic-attention", Some(project.id.clone())).await;
+    let (attention, action) =
+        create_linked_pending_action(&fixture, &agent, &project, &channel, &group).await;
+    let threads_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "CREATE TRIGGER fail_attention_close BEFORE UPDATE ON attention_items
+         BEGIN SELECT RAISE(ABORT,'fault injected attention close'); END",
+    )
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    let (status, text, _) = api(
+        &fixture,
+        reqwest::Method::POST,
+        &format!("/api/channels/actions/{}/resolve", action.id),
+        Some(json!({"decision":"approve","selected_project_id":project.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+    let failed_action = fixture
+        .db
+        .get_pending_channel_action(&action.id)
+        .await
+        .unwrap();
+    assert_eq!(failed_action.status, PendingChannelActionStatus::Pending);
+    let threads_after_failure: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(threads_after_failure, threads_before);
+    assert!(fixture
+        .db
+        .get_attention_item(&attention.id)
+        .await
+        .unwrap()
+        .resolved_at
+        .is_none());
+
+    sqlx::query("DROP TRIGGER fail_attention_close")
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let (status, text, outcome) = api(
+        &fixture,
+        reqwest::Method::POST,
+        &format!("/api/channels/actions/{}/resolve", action.id),
+        Some(json!({"decision":"approve","selected_project_id":project.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(outcome["thread_id"].as_str().is_some());
+    assert!(fixture
+        .db
+        .get_attention_item(&attention.id)
+        .await
+        .unwrap()
+        .resolved_at
+        .is_some());
+    let threads_after_success: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(threads_after_success, threads_before + 1);
+
+    // Simulate pre-fix durable drift: the action is APPROVED but its Needs You row is open.
+    sqlx::query(
+        "UPDATE attention_items SET resolved_at = NULL, resolution_payload = NULL WHERE id = ?",
+    )
+    .bind(&attention.id)
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    assert!(fixture
+        .db
+        .get_attention_item(&attention.id)
+        .await
+        .unwrap()
+        .resolved_at
+        .is_none());
+    let (status, text, resolved) = api(
+        &fixture,
+        reqwest::Method::POST,
+        &format!("/api/attention/{}/resolve", attention.id),
+        Some(json!({"decision":"approve","selected_project_id":project.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        resolved["channel_action"]["already_resolved"],
+        json!(true),
+        "{resolved}"
+    );
+    let reconciled = fixture.db.get_attention_item(&attention.id).await.unwrap();
+    assert!(reconciled.resolved_at.is_some());
+    assert_eq!(
+        reconciled.resolution_payload.as_ref().unwrap()["reconciled"],
+        json!(true)
+    );
+    let threads_after_reconcile: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(threads_after_reconcile, threads_after_success);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webhook_failure_after_message_insert_compensates_and_retries_exactly_once() {
+    let _env_guard = fixture_env_lock().lock().await;
+    let fixture = fixture().await;
+    let agent = create_agent(&fixture.engine, "Mizu", &fixture.repo_path).await;
+    let project_a = create_project_record(&fixture, "retry-alpha", "Retry Alpha").await;
+    let project_b = create_project_record(&fixture, "retry-beta", "Retry Beta").await;
+    assign_project_agent(&fixture, &project_a.id, &agent.id).await;
+    assign_project_agent(&fixture, &project_b.id, &agent.id).await;
+    let channel =
+        create_test_line_channel(&fixture.engine, "Retry LINE", Some(agent.id.clone())).await;
+    let body = message_webhook(
+        "evt-post-insert-failure",
+        "m-post-insert-failure",
+        "Uowner",
+        "@Mizu please investigate the ambiguous deploy failure",
+        true,
+    );
+    let signature = sign_line(CHANNEL_SECRET, &body);
+
+    sqlx::query(
+        "CREATE TRIGGER fail_pending_action_insert BEFORE INSERT ON pending_channel_actions
+         BEGIN SELECT RAISE(ABORT,'fault injected action insert'); END",
+    )
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    let (status, text) = send_webhook(
+        &fixture,
+        &channel.id,
+        CHANNEL_SECRET,
+        &body,
+        Some(&signature),
+        "bot.example.com",
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+    assert!(text.contains("line_webhook_processing_failed"), "{text}");
+
+    for (table, column, value) in [
+        (
+            "external_chat_messages",
+            "external_message_id",
+            "m-post-insert-failure",
+        ),
+        (
+            "external_webhook_events",
+            "webhook_event_id",
+            "evt-post-insert-failure",
+        ),
+    ] {
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?"))
+                .bind(value)
+                .fetch_one(fixture.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "orphan row remained in {table}");
+    }
+    for table in ["pending_channel_actions", "attention_items"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "orphan row remained in {table}");
+    }
+
+    sqlx::query("DROP TRIGGER fail_pending_action_insert")
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let (status, text) = send_webhook(
+        &fixture,
+        &channel.id,
+        CHANNEL_SECRET,
+        &body,
+        Some(&signature),
+        "bot.example.com",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let retry: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(retry["accepted_events"], 1);
+    assert_eq!(retry["stored_messages"], 1);
+    assert_eq!(retry["actions_created"], 1);
+
+    let message_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM external_chat_messages WHERE external_message_id = 'm-post-insert-failure'",
+    )
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(message_count, 1);
+    let webhook_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM external_webhook_events WHERE webhook_event_id = 'evt-post-insert-failure'",
+    )
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(webhook_count, 1);
+    let actions = fixture
+        .db
+        .list_pending_channel_actions(Some(PendingChannelActionStatus::Pending))
+        .await
+        .unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].kind, "pick_project");
+    let attention_id = actions[0].attention_item_id.clone().unwrap();
+    assert!(fixture
+        .db
+        .get_attention_item(&attention_id)
+        .await
+        .unwrap()
+        .resolved_at
+        .is_none());
+    assert!(captured(&fixture).iter().any(|call| {
+        call.path == "/v2/bot/message/reply" && call.body["messages"][0]["type"] == "flex"
+    }));
+
+    let (status, text) = send_webhook(
+        &fixture,
+        &channel.id,
+        CHANNEL_SECRET,
+        &body,
+        Some(&signature),
+        "bot.example.com",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let duplicate: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(duplicate["duplicate_events"], 1);
+    let final_message_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM external_chat_messages WHERE external_message_id = 'm-post-insert-failure'",
+    )
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(final_message_count, 1);
+    let final_action_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pending_channel_actions")
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(final_action_count, 1);
 }

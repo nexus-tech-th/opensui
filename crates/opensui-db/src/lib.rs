@@ -7,7 +7,8 @@ pub mod stream_batcher;
 pub use error::{DbError, DbResult};
 pub use pool::Database;
 pub use projects_channels::{
-    NewExternalChatMessage, NewPendingChannelAction, UpdateExternalChatGroupInput,
-    UpsertExternalChatGroupInput,
+    NewAttentionItemTx, NewExternalChatMessage, NewPendingChannelAction, NewProjectBoundThreadTx,
+    PendingChannelActionWithAttention, ResolvePendingChannelActionTxOutcome,
+    ResolvedPendingChannelActionTx, UpdateExternalChatGroupInput, UpsertExternalChatGroupInput,
 };
 pub use stream_batcher::{FlushedChunk, StreamBatcher};

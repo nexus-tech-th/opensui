@@ -80,6 +80,54 @@ pub struct NewPendingChannelAction {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// Input for creating a project-bound durable thread and its lineage event in one
+/// immediate SQLite transaction. The thread is a root thread; `repo_path` is written
+/// directly with `project_id` rather than patched in a later, non-atomic UPDATE.
+#[derive(Debug, Clone)]
+pub struct NewProjectBoundThreadTx {
+    pub agent_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub runtime_instructions_profile: RuntimeInstructionsProfile,
+    pub permission_ceiling: AccessPolicy,
+    pub provider: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub repo_path: Option<String>,
+    pub lineage_event_type: String,
+    pub lineage_event_payload: serde_json::Value,
+}
+
+/// Input for the Needs You row created atomically with a pending channel action.
+#[derive(Debug, Clone)]
+pub struct NewAttentionItemTx {
+    pub agent_id: String,
+    pub thread_id: Option<String>,
+    pub delegated_task_id: Option<String>,
+    pub kind: AttentionKind,
+    pub title: String,
+    pub summary: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingChannelActionWithAttention {
+    pub attention: AttentionItem,
+    pub action: PendingChannelActionRecord,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedPendingChannelActionTx {
+    pub action: PendingChannelActionRecord,
+    pub thread: Option<Thread>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvePendingChannelActionTxOutcome {
+    Resolved(Box<ResolvedPendingChannelActionTx>),
+    AlreadyResolved(Box<PendingChannelActionRecord>),
+}
+
 impl Database {
     // =========================== PROJECTS ===========================
 
@@ -698,8 +746,7 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         if let Some(agent_ids) = access_replacement.as_deref() {
-            replace_external_group_agent_access_in_conn(&mut tx, group_id, agent_ids, &now)
-                .await?;
+            replace_external_group_agent_access_in_conn(&mut tx, group_id, agent_ids, &now).await?;
         }
         tx.commit().await?;
         self.get_external_chat_group(group_id).await
@@ -848,6 +895,50 @@ impl Database {
         .fetch_optional(self.pool())
         .await?;
         row.map(row_to_external_message).transpose()
+    }
+
+    /// Delete one canonical external message by its provider identity. This is the
+    /// compensating action for a webhook that inserted its message but failed before
+    /// durable routing completed; removing the row lets the provider retry become the
+    /// single canonical insertion. Group activity metadata is repaired in the same
+    /// immediate transaction and FTS stays synchronized through its delete trigger.
+    pub async fn delete_external_chat_message_by_external_id(
+        &self,
+        group_id: &str,
+        external_message_id: &str,
+    ) -> DbResult<()> {
+        let now = fmt_dt(Utc::now());
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let deleted = sqlx::query(
+            r#"
+            DELETE FROM external_chat_messages
+            WHERE group_id = ? AND external_message_id = ?
+            "#,
+        )
+        .bind(group_id)
+        .bind(external_message_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if deleted > 0 {
+            sqlx::query(
+                r#"
+                UPDATE external_chat_groups
+                SET last_message_at = (
+                        SELECT MAX(created_at) FROM external_chat_messages WHERE group_id = ?
+                    ),
+                    updated_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(group_id)
+            .bind(&now)
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Return recent messages in chronological ascending order. When `before_message_id`
@@ -1064,6 +1155,20 @@ impl Database {
         Ok((row.try_get("created_at")?, row.try_get("rid")?))
     }
 
+    /// Create a project-bound root thread and its durable lineage event in one immediate
+    /// transaction. `thread.created` is preserved for event-stream compatibility, and the
+    /// caller-supplied lineage event is inserted before the same commit; there is never an
+    /// orphan thread followed by a separate project-binding UPDATE.
+    pub async fn create_project_bound_thread_tx(
+        &self,
+        input: NewProjectBoundThreadTx,
+    ) -> DbResult<Thread> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let thread = insert_project_bound_thread_in_conn(&mut tx, &input).await?;
+        tx.commit().await?;
+        Ok(thread)
+    }
+
     // =========================== PENDING CHANNEL ACTIONS ===========================
 
     pub async fn create_pending_channel_action(
@@ -1103,6 +1208,44 @@ impl Database {
         .execute(self.pool())
         .await?;
         self.get_pending_channel_action(&id).await
+    }
+
+    /// Create the Needs You attention row and its pending channel action in one immediate
+    /// transaction. The action input must not pre-populate `attention_item_id`; the generated
+    /// attention id is written into the action before the single commit.
+    pub async fn create_pending_channel_action_with_attention_tx(
+        &self,
+        input: NewPendingChannelAction,
+        attention_input: NewAttentionItemTx,
+    ) -> DbResult<PendingChannelActionWithAttention> {
+        require_nonempty(&input.platform, "pending action platform")?;
+        require_nonempty(&input.requester_external_id, "pending action requester")?;
+        require_nonempty(&input.kind, "pending action kind")?;
+        require_nonempty(&input.task_prompt, "pending action task prompt")?;
+        require_nonempty(&attention_input.agent_id, "attention item agent id")?;
+        require_nonempty(&attention_input.title, "attention item title")?;
+        if input.attention_item_id.is_some() {
+            return Err(DbError::InvalidInput(
+                "atomic channel action creation generates its attention item id".into(),
+            ));
+        }
+
+        let now = Utc::now();
+        let attention_id = format!("att_{}", Uuid::new_v4().simple());
+        let action_id = format!("pca_{}", Uuid::new_v4().simple());
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let attention =
+            insert_attention_item_in_conn(&mut tx, &attention_input, &attention_id, now).await?;
+        let action = insert_pending_channel_action_in_conn(
+            &mut tx,
+            &input,
+            &action_id,
+            Some(&attention_id),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(PendingChannelActionWithAttention { attention, action })
     }
 
     pub async fn get_pending_channel_action(
@@ -1175,6 +1318,100 @@ impl Database {
         .await
     }
 
+    /// Resolve a pending action, optionally create its project-bound thread + lineage
+    /// events, and close its linked attention item in exactly one immediate transaction.
+    /// Any failure before the single commit rolls back every durable mutation, so an
+    /// approval can never strand an APPROVED action, orphan thread, or open Needs You row.
+    pub async fn resolve_pending_channel_action_tx(
+        &self,
+        action_id: &str,
+        new_status: PendingChannelActionStatus,
+        selected_project_id: Option<&str>,
+        resolved_by: &str,
+        now: DateTime<Utc>,
+        new_thread: Option<NewProjectBoundThreadTx>,
+    ) -> DbResult<ResolvePendingChannelActionTxOutcome> {
+        if new_status == PendingChannelActionStatus::Pending {
+            return Err(DbError::InvalidInput(
+                "pending channel action cannot resolve back to PENDING".into(),
+            ));
+        }
+        if new_status != PendingChannelActionStatus::Approved && new_thread.is_some() {
+            return Err(DbError::InvalidInput(
+                "project-bound thread input is only valid for an approved channel action".into(),
+            ));
+        }
+        require_nonempty(resolved_by, "pending action resolver")?;
+        let now_s = fmt_dt(now);
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let transitioned = sqlx::query(
+            r#"
+            UPDATE pending_channel_actions
+            SET status = ?, selected_project_id = ?, resolved_by = ?, resolved_at = ?
+            WHERE id = ?
+              AND status = 'PENDING'
+              AND (expires_at IS NULL OR expires_at > ?)
+            "#,
+        )
+        .bind(new_status.as_str())
+        .bind(selected_project_id)
+        .bind(resolved_by)
+        .bind(&now_s)
+        .bind(action_id)
+        .bind(&now_s)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        if transitioned == 0 {
+            let current = fetch_pending_channel_action_in_conn(&mut tx, action_id).await?;
+            if current.status != PendingChannelActionStatus::Pending {
+                close_attention_for_channel_action_in_conn(&mut tx, &current, None, &now_s, true)
+                    .await?;
+            }
+            tx.commit().await?;
+            return Ok(ResolvePendingChannelActionTxOutcome::AlreadyResolved(
+                Box::new(current),
+            ));
+        }
+
+        let action = fetch_pending_channel_action_in_conn(&mut tx, action_id).await?;
+        let thread = match new_thread {
+            Some(input) => Some(insert_project_bound_thread_in_conn(&mut tx, &input).await?),
+            None => None,
+        };
+        close_attention_for_channel_action_in_conn(
+            &mut tx,
+            &action,
+            thread.as_ref().map(|thread| thread.id.as_str()),
+            &now_s,
+            false,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ResolvePendingChannelActionTxOutcome::Resolved(Box::new(
+            ResolvedPendingChannelActionTx { action, thread },
+        )))
+    }
+
+    /// Reconcile legacy drift in which a channel action is already resolved but its linked
+    /// attention row was left open by an older non-atomic implementation. The check and
+    /// attention close are performed in one immediate transaction.
+    pub async fn reconcile_resolved_channel_action_attention_tx(
+        &self,
+        action_id: &str,
+    ) -> DbResult<PendingChannelActionRecord> {
+        let now_s = fmt_dt(Utc::now());
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let action = fetch_pending_channel_action_in_conn(&mut tx, action_id).await?;
+        if action.status != PendingChannelActionStatus::Pending {
+            close_attention_for_channel_action_in_conn(&mut tx, &action, None, &now_s, true)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(action)
+    }
+
     /// Atomically resolve a pending action exactly once. The single UPDATE winner gets
     /// the row; any concurrent/double tap, prior resolution, or expired action receives None.
     pub async fn resolve_pending_channel_action_atomic(
@@ -1185,33 +1422,20 @@ impl Database {
         resolved_by: &str,
         now: DateTime<Utc>,
     ) -> DbResult<Option<PendingChannelActionRecord>> {
-        if new_status == PendingChannelActionStatus::Pending {
-            return Err(DbError::InvalidInput(
-                "pending channel action cannot resolve back to PENDING".into(),
-            ));
+        match self
+            .resolve_pending_channel_action_tx(
+                action_id,
+                new_status,
+                selected_project_id,
+                resolved_by,
+                now,
+                None,
+            )
+            .await?
+        {
+            ResolvePendingChannelActionTxOutcome::Resolved(resolved) => Ok(Some(resolved.action)),
+            ResolvePendingChannelActionTxOutcome::AlreadyResolved(_) => Ok(None),
         }
-        require_nonempty(resolved_by, "pending action resolver")?;
-        let now_s = fmt_dt(now);
-        let row = sqlx::query(
-            r#"
-            UPDATE pending_channel_actions
-            SET status = ?, selected_project_id = COALESCE(?, selected_project_id),
-                resolved_by = ?, resolved_at = ?
-            WHERE id = ?
-              AND status = 'PENDING'
-              AND (expires_at IS NULL OR expires_at > ?)
-            RETURNING *
-            "#,
-        )
-        .bind(new_status.as_str())
-        .bind(selected_project_id)
-        .bind(resolved_by)
-        .bind(&now_s)
-        .bind(action_id)
-        .bind(&now_s)
-        .fetch_optional(self.pool())
-        .await?;
-        row.map(row_to_pending_action).transpose()
     }
 
     /// Compensating rollback for a resolution winner whose downstream durable thread binding
@@ -1234,6 +1458,297 @@ impl Database {
         .await?;
         row.map(row_to_pending_action).transpose()
     }
+}
+
+async fn fetch_pending_channel_action_in_conn(
+    conn: &mut sqlx::SqliteConnection,
+    action_id: &str,
+) -> DbResult<PendingChannelActionRecord> {
+    let row = sqlx::query("SELECT * FROM pending_channel_actions WHERE id = ?")
+        .bind(action_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("pending channel action {action_id}")))?;
+    row_to_pending_action(row)
+}
+
+async fn insert_attention_item_in_conn(
+    conn: &mut sqlx::SqliteConnection,
+    input: &NewAttentionItemTx,
+    attention_id: &str,
+    created_at: DateTime<Utc>,
+) -> DbResult<AttentionItem> {
+    let created_s = fmt_dt(created_at);
+    let options_json = serde_json::to_string(&input.options)?;
+    sqlx::query(
+        r#"
+        INSERT INTO attention_items (
+            id, agent_id, thread_id, delegated_task_id, kind, title, summary, options_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(attention_id)
+    .bind(&input.agent_id)
+    .bind(&input.thread_id)
+    .bind(&input.delegated_task_id)
+    .bind(input.kind.as_str())
+    .bind(&input.title)
+    .bind(&input.summary)
+    .bind(&options_json)
+    .bind(&created_s)
+    .execute(&mut *conn)
+    .await?;
+    Ok(AttentionItem {
+        id: attention_id.to_string(),
+        agent_id: input.agent_id.clone(),
+        thread_id: input.thread_id.clone(),
+        delegated_task_id: input.delegated_task_id.clone(),
+        kind: input.kind,
+        title: input.title.clone(),
+        summary: input.summary.clone(),
+        options: input.options.clone(),
+        resolved_at: None,
+        resolution_payload: None,
+        created_at,
+    })
+}
+
+async fn insert_pending_channel_action_in_conn(
+    conn: &mut sqlx::SqliteConnection,
+    input: &NewPendingChannelAction,
+    action_id: &str,
+    attention_item_id: Option<&str>,
+    created_at: DateTime<Utc>,
+) -> DbResult<PendingChannelActionRecord> {
+    let created_s = fmt_dt(created_at);
+    let candidate_ids_json = json_string_vec(&input.candidate_project_ids)?;
+    sqlx::query(
+        r#"
+        INSERT INTO pending_channel_actions (
+            id, platform, channel_id, group_id, external_chat_id, agent_id,
+            requester_external_id, kind, task_prompt, candidate_project_ids_json,
+            selected_project_id, attention_item_id, quote_token, status, resolved_by,
+            expires_at, created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'PENDING', NULL, ?, ?, NULL)
+        "#,
+    )
+    .bind(action_id)
+    .bind(input.platform.trim())
+    .bind(&input.channel_id)
+    .bind(&input.group_id)
+    .bind(&input.external_chat_id)
+    .bind(&input.agent_id)
+    .bind(input.requester_external_id.trim())
+    .bind(input.kind.trim())
+    .bind(&input.task_prompt)
+    .bind(&candidate_ids_json)
+    .bind(attention_item_id)
+    .bind(&input.quote_token)
+    .bind(input.expires_at.map(fmt_dt))
+    .bind(&created_s)
+    .execute(&mut *conn)
+    .await?;
+    Ok(PendingChannelActionRecord {
+        id: action_id.to_string(),
+        platform: input.platform.trim().to_string(),
+        channel_id: input.channel_id.clone(),
+        group_id: input.group_id.clone(),
+        external_chat_id: input.external_chat_id.clone(),
+        agent_id: input.agent_id.clone(),
+        requester_external_id: input.requester_external_id.trim().to_string(),
+        kind: input.kind.trim().to_string(),
+        task_prompt: input.task_prompt.clone(),
+        candidate_project_ids: input.candidate_project_ids.clone(),
+        selected_project_id: None,
+        attention_item_id: attention_item_id.map(str::to_string),
+        quote_token: input.quote_token.clone(),
+        status: PendingChannelActionStatus::Pending,
+        resolved_by: None,
+        expires_at: input.expires_at,
+        created_at,
+        resolved_at: None,
+    })
+}
+
+async fn insert_orchestration_event_in_conn(
+    conn: &mut sqlx::SqliteConnection,
+    thread_id: Option<&str>,
+    event_type: &str,
+    payload: &serde_json::Value,
+    created_s: &str,
+) -> DbResult<i64> {
+    let payload_s = serde_json::to_string(payload)?;
+    let result = sqlx::query(
+        "INSERT INTO orchestration_events (thread_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(thread_id)
+    .bind(event_type)
+    .bind(&payload_s)
+    .bind(created_s)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+async fn insert_project_bound_thread_in_conn(
+    conn: &mut sqlx::SqliteConnection,
+    input: &NewProjectBoundThreadTx,
+) -> DbResult<Thread> {
+    require_nonempty(&input.agent_id, "project-bound thread agent id")?;
+    require_nonempty(&input.project_id, "project-bound thread project id")?;
+    require_nonempty(&input.title, "project-bound thread title")?;
+    require_nonempty(&input.provider, "project-bound thread provider")?;
+    require_nonempty(&input.model, "project-bound thread model")?;
+    require_nonempty(
+        &input.lineage_event_type,
+        "project-bound lineage event type",
+    )?;
+
+    let project_exists: Option<String> = sqlx::query_scalar("SELECT id FROM projects WHERE id = ?")
+        .bind(&input.project_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if project_exists.is_none() {
+        return Err(DbError::NotFound(format!(
+            "project {} for project-bound thread",
+            input.project_id
+        )));
+    }
+
+    let now = Utc::now();
+    let now_s = fmt_dt(now);
+    let thread_id = format!("thr_{}", Uuid::new_v4().simple());
+    sqlx::query(
+        r#"
+        INSERT INTO threads (
+            id, agent_id, project_id, parent_thread_id, relationship_to_parent, title, work_state,
+            runtime_instructions_profile, permission_ceiling, provider, model, reasoning_effort,
+            repo_path, worktree_path, worktree_branch, created_at, updated_at
+        ) VALUES (?, ?, ?, NULL, 'root', ?, 'idle', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+        "#,
+    )
+    .bind(&thread_id)
+    .bind(&input.agent_id)
+    .bind(&input.project_id)
+    .bind(&input.title)
+    .bind(input.runtime_instructions_profile.as_str())
+    .bind(input.permission_ceiling.as_str())
+    .bind(&input.provider)
+    .bind(&input.model)
+    .bind(&input.reasoning_effort)
+    .bind(&input.repo_path)
+    .bind(&input.repo_path)
+    .bind(&now_s)
+    .bind(&now_s)
+    .execute(&mut *conn)
+    .await?;
+
+    let created_payload = serde_json::json!({
+        "agent_id": input.agent_id,
+        "title": input.title,
+    });
+    insert_orchestration_event_in_conn(
+        conn,
+        Some(&thread_id),
+        "thread.created",
+        &created_payload,
+        &now_s,
+    )
+    .await?;
+    insert_orchestration_event_in_conn(
+        conn,
+        Some(&thread_id),
+        input.lineage_event_type.trim(),
+        &input.lineage_event_payload,
+        &now_s,
+    )
+    .await?;
+
+    Ok(Thread {
+        id: thread_id,
+        agent_id: input.agent_id.clone(),
+        project_id: Some(input.project_id.clone()),
+        parent_thread_id: None,
+        relationship_to_parent: RelationshipToParent::Root,
+        title: input.title.clone(),
+        work_state: WorkState::Idle,
+        runtime_instructions_profile: input.runtime_instructions_profile,
+        permission_ceiling: input.permission_ceiling,
+        sandbox_tier: SandboxTier::Tier1OsSandbox,
+        provider: input.provider.clone(),
+        model: input.model.clone(),
+        reasoning_effort: input.reasoning_effort.clone(),
+        provider_session_id: None,
+        session_epoch: 1,
+        repo_path: input.repo_path.clone(),
+        worktree_path: input.repo_path.clone(),
+        worktree_branch: None,
+        context_tokens_used: 0,
+        context_tokens_limit: 200_000,
+        last_user_activity_at: None,
+        last_turn_activity_at: None,
+        last_background_wakeup_at: None,
+        rate_limit_reset_at: None,
+        settled_at: None,
+        pinned: false,
+        snoozed_until: None,
+        archived: false,
+        unread_count: 0,
+        interaction_mode: InteractionMode::Default,
+        forked_from_thread_id: None,
+        forked_from_message_id: None,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+fn channel_action_resolution_payload(
+    action: &PendingChannelActionRecord,
+    thread_id: Option<&str>,
+    resolved_by: Option<&str>,
+    reconciled: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "source": if reconciled { "line_channel_action_reconciliation" } else { "line_channel_action" },
+        "action_id": action.id,
+        "status": action.status.as_str(),
+        "selected_project_id": action.selected_project_id,
+        "thread_id": thread_id,
+        "resolved_by": resolved_by.or(action.resolved_by.as_deref()),
+        "reconciled": reconciled,
+    })
+}
+
+async fn close_attention_for_channel_action_in_conn(
+    conn: &mut sqlx::SqliteConnection,
+    action: &PendingChannelActionRecord,
+    thread_id: Option<&str>,
+    resolved_s: &str,
+    reconciled: bool,
+) -> DbResult<()> {
+    let Some(attention_id) = action.attention_item_id.as_deref() else {
+        return Ok(());
+    };
+    let resolved_by = if reconciled {
+        None
+    } else {
+        action.resolved_by.as_deref()
+    };
+    let payload = channel_action_resolution_payload(action, thread_id, resolved_by, reconciled);
+    let payload_s = serde_json::to_string(&payload)?;
+    sqlx::query(
+        r#"
+        UPDATE attention_items
+        SET resolved_at = ?, resolution_payload = ?
+        WHERE id = ? AND resolved_at IS NULL
+        "#,
+    )
+    .bind(resolved_s)
+    .bind(&payload_s)
+    .bind(attention_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 async fn replace_external_group_agent_access_in_conn(
