@@ -117,7 +117,7 @@ pub(crate) fn build_stdio_sandbox_plan(
 }
 
 #[cfg(target_os = "linux")]
-fn trusted_system_binary(location: &str) -> Result<PathBuf, String> {
+pub(crate) fn trusted_system_binary(location: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
     let unavailable = || {
         format!("Local stdio apps require a root-owned system executable at {location}. Install Bubblewrap and util-linux on the daemon host.")
@@ -263,7 +263,7 @@ fn push_verified_etc_path(args: &mut Vec<OsString>, path: &Path) {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_executable(command: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_executable(command: &str) -> Result<PathBuf, String> {
     let candidate = if command.contains('/') {
         let path = PathBuf::from(command);
         if !path.is_absolute() {

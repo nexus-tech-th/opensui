@@ -1,7 +1,9 @@
 use opensui_protocol::{
     ApplicationStdioAvailability, ApplicationStdioAvailabilityStatus, ApplicationStdioProvisioning,
 };
-use opensui_sandbox::backend::probe_binary_on_path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
 
 pub const MCP_STDIO_INSTALL_ROOT: &str = "/usr/local/lib/opensui/mcp";
 pub const MCP_STDIO_MIN_NODE_VERSION: &str = "22.0.0";
@@ -128,6 +130,7 @@ fn executable_file(path: &str) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
     let version = version.strip_prefix('v').unwrap_or(version);
     let mut parts = version.split('.');
@@ -141,6 +144,7 @@ fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+#[cfg(target_os = "linux")]
 fn version_at_least(actual: &str, minimum: &str) -> bool {
     match (parse_semver(actual), parse_semver(minimum)) {
         (Some(actual), Some(minimum)) => actual >= minimum,
@@ -158,49 +162,117 @@ pub struct HostProbe {
     missing: Vec<String>,
 }
 
+struct CachedHostProbe {
+    started: Instant,
+    value: Arc<OnceCell<HostProbe>>,
+}
+
 pub async fn probe_stdio_host() -> HostProbe {
-    if !cfg!(target_os = "linux") {
-        return HostProbe {
-            node_version: None,
-            node_meets_minimum: false,
-            bubblewrap_available: false,
-            prlimit_available: false,
-            user_namespaces_available: false,
-            missing: vec!["Linux daemon host".into()],
-        };
+    static CACHE: Mutex<Option<CachedHostProbe>> = Mutex::new(None);
+    let value = {
+        let mut cache = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        let slot = cache.get_or_insert_with(|| CachedHostProbe {
+            started: Instant::now(),
+            value: Arc::default(),
+        });
+        if slot.started.elapsed() >= Duration::from_secs(30) {
+            slot.started = Instant::now();
+            slot.value = Arc::default();
+        }
+        slot.value.clone()
+    };
+    value.get_or_init(detect_stdio_host).await.clone()
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn detect_stdio_host() -> HostProbe {
+    HostProbe {
+        node_version: None,
+        node_meets_minimum: false,
+        bubblewrap_available: false,
+        prlimit_available: false,
+        user_namespaces_available: false,
+        missing: vec!["Linux daemon host".into()],
     }
-    let fixed_path = std::ffi::OsStr::new("/usr/local/bin:/usr/bin:/bin");
-    let node = probe_binary_on_path("node", "node", &["--version"], Some(fixed_path)).await;
-    let node_version = node.version.filter(|_| node.available);
+}
+
+#[cfg(target_os = "linux")]
+fn host_command(program: &std::path::Path) -> tokio::process::Command {
+    use std::process::Stdio;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_node_version(program: &std::path::Path) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut child = host_command(program)
+            .arg("--version")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take(129)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.len() > 128 || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        let version = std::str::from_utf8(&bytes).ok()?.trim();
+        parse_semver(version)?;
+        Some(version.to_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(target_os = "linux")]
+async fn detect_stdio_host() -> HostProbe {
+    use crate::mcp_stdio_sandbox::{resolve_executable, trusted_system_binary};
+    let node_version = match resolve_executable("node") {
+        Ok(path) => probe_node_version(&path).await,
+        Err(_) => None,
+    };
     let node_meets_minimum = node_version
         .as_deref()
         .is_some_and(|version| version_at_least(version, MCP_STDIO_MIN_NODE_VERSION));
-    let bubblewrap = probe_binary_on_path("bwrap", "bwrap", &["--version"], Some(fixed_path)).await;
-    let prlimit =
-        probe_binary_on_path("prlimit", "prlimit", &["--version"], Some(fixed_path)).await;
-    let mut user_namespaces_available = false;
-    if bubblewrap.available {
-        if let Some(bwrap_path) = bubblewrap.path.clone() {
-            user_namespaces_available = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                tokio::process::Command::new(bwrap_path)
-                    .args([
-                        "--unshare-user",
-                        "--die-with-parent",
-                        "--new-session",
-                        "--ro-bind",
-                        "/",
-                        "/",
-                        "/bin/true",
-                    ])
-                    .output(),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .is_some_and(|output| output.status.success());
-        }
-    }
+    let bwrap = trusted_system_binary("/usr/bin/bwrap").ok();
+    let bubblewrap_available = bwrap.is_some();
+    let prlimit_available = trusted_system_binary("/usr/bin/prlimit").is_ok();
+    let user_namespaces_available = match bwrap {
+        Some(program) => tokio::time::timeout(
+            Duration::from_secs(3),
+            host_command(&program)
+                .args([
+                    "--unshare-all",
+                    "--die-with-parent",
+                    "--new-session",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--",
+                    "/bin/true",
+                ])
+                .status(),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok_and(|status| status.success())),
+        None => false,
+    };
     let mut missing = Vec::new();
     if node_version.is_none() {
         missing.push(format!(
@@ -209,20 +281,20 @@ pub async fn probe_stdio_host() -> HostProbe {
     } else if !node_meets_minimum {
         missing.push(format!("Node.js {MCP_STDIO_MIN_NODE_VERSION}+ (daemon host has an older or unparseable version)"));
     }
-    if !bubblewrap.available {
+    if !bubblewrap_available {
         missing.push("Bubblewrap (bwrap)".into());
     }
-    if !prlimit.available {
+    if !prlimit_available {
         missing.push("prlimit".into());
     }
-    if bubblewrap.available && !user_namespaces_available {
+    if bubblewrap_available && !user_namespaces_available {
         missing.push("Linux user namespaces usable by Bubblewrap".into());
     }
     HostProbe {
         node_version,
         node_meets_minimum,
-        bubblewrap_available: bubblewrap.available,
-        prlimit_available: prlimit.available,
+        bubblewrap_available,
+        prlimit_available,
         user_namespaces_available,
         missing,
     }
@@ -281,6 +353,18 @@ pub fn stdio_availability_with_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_prerequisite_commands_receive_only_the_runtime_path() {
+        let output = host_command(std::path::Path::new("/usr/bin/env"))
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout == b"PATH=/usr/local/bin:/usr/bin:/bin\n");
+    }
 
     #[test]
     fn executable_paths_match_the_npm_package_bin_layout() {

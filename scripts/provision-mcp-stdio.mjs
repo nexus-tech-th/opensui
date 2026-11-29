@@ -12,8 +12,7 @@ const DEFAULT_ROOT = '/usr/local/lib/opensui/mcp';
 const REGISTRY = 'https://registry.npmjs.org';
 
 function fail(message) {
-  console.error(`error: ${message}`);
-  process.exit(1);
+  throw new Error(message);
 }
 
 function warn(message) {
@@ -188,14 +187,9 @@ function isExecutable(file) {
   }
 }
 
-function markerPath(root, app) {
-  return path.join(installDir(root, app), 'opensui-provisioning.json');
-}
-
-function validateInstalled(root, app, expectedLockHash = null) {
+function validateInstalled(root, app, expectedLockHash, dir = installDir(root, app)) {
   const problems = [];
-  const dir = installDir(root, app);
-  const executable = executablePath(root, app);
+  const executable = path.join(dir, packageLocation(app.npmPackage), app.binPath);
   if (!fs.existsSync(dir)) {
     return [`missing provisioned directory ${dir}`];
   }
@@ -211,7 +205,7 @@ function validateInstalled(root, app, expectedLockHash = null) {
     const bin = typeof installed.bin === 'string' ? installed.bin : installed.bin?.[app.binName];
     if (bin !== app.binPath) problems.push(`installed bin ${app.binName} is ${bin}, expected ${app.binPath}`);
   }
-  const markerFile = markerPath(root, app);
+  const markerFile = path.join(dir, 'opensui-provisioning.json');
   if (!fs.existsSync(markerFile)) {
     problems.push(`missing provisioning marker ${markerFile}`);
   } else {
@@ -341,68 +335,114 @@ function installApp(sourceRoot, root, app, options) {
     console.log(`plan ${app.slug}: executable ${executable}`);
     return;
   }
-  if (fs.existsSync(finalDir)) {
-    const existingProblems = validateInstalled(root, app, lockHash);
-    if (!existingProblems.length && !options.force) {
+  const parent = path.dirname(finalDir);
+  fs.mkdirSync(parent, { recursive: true, mode: 0o755 });
+  const directoryFd = fs.openSync(parent, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    // flock locks the shared open file description. Closing directoryFd (including on
+    // process exit) releases the lock, and concurrent invocations can reuse the winner.
+    const lock = spawnSync('/usr/bin/flock', ['--exclusive', '3'], {
+      stdio: ['ignore', 'ignore', 'pipe', directoryFd], timeout: 210_000,
+    });
+    if (lock.error || lock.status !== 0) fail(`Could not lock provisioning directory ${parent}`);
+    const recovery = `${finalDir}.previous`;
+    if (fs.existsSync(recovery)) {
+      fs.renameSync(recovery, fs.lstatSync(finalDir, { throwIfNoEntry: false })
+        ? `${finalDir}.replaced.${crypto.randomUUID()}` : finalDir);
+    }
+    const installed = fs.lstatSync(finalDir, { throwIfNoEntry: false });
+    if (installed && !options.force) {
+      const problems = validateInstalled(root, app, lockHash);
+      if (problems.length) fail(`${app.slug}: ${problems.join('; ')}. Use --force to repair this installation.`);
       console.log(`ok ${app.slug}: already provisioned at ${finalDir}`);
       return;
     }
-    if (!options.force) {
-      fail(`${app.slug}: existing ${finalDir} is invalid (${existingProblems.join('; ')}); inspect it, then rerun with --force to move it aside`);
-    }
+    publishApp(sourceRoot, root, app, lockHash, installed?.isDirectory() === true);
+  } finally {
+    fs.closeSync(directoryFd);
   }
+}
 
-  fs.mkdirSync(root, { recursive: true, mode: 0o755 });
-  const work = fs.mkdtempSync(path.join(root, '.provision-work-'));
+function publishApp(sourceRoot, root, app, lockHash, legacyDirectory) {
+  const finalDir = installDir(root, app);
+  const parent = path.dirname(finalDir);
+  const work = fs.mkdtempSync(path.join(parent, '.provision-work-'));
+  const tree = path.join(parent, `.${app.version}.runtime.${crypto.randomUUID()}`);
   const stage = path.join(work, 'stage');
-  const backup = `${finalDir}.replaced.${process.pid}.${Date.now()}`;
+  const recovery = `${finalDir}.previous`;
+  let movedTree = false;
+  let published = false;
   try {
-    fs.mkdirSync(stage, { recursive: true });
+    fs.mkdirSync(stage);
     const sourceDir = sourceAppDir(sourceRoot, app);
     fs.copyFileSync(path.join(sourceDir, 'package.json'), path.join(stage, 'package.json'));
     fs.copyFileSync(path.join(sourceDir, 'package-lock.json'), path.join(stage, 'package-lock.json'));
     runNpmCi(stage, work);
     writeMarker(stage, root, app, lockHash);
     chmodRuntimeTree(stage);
-    fs.chmodSync(path.join(stage, packageLocation(app.npmPackage), ...app.binPath.split('/')), 0o755);
+    const packageDir = path.join(fs.realpathSync(stage), packageLocation(app.npmPackage));
+    const bin = fs.realpathSync(path.join(packageDir, app.binPath));
+    if (!bin.startsWith(packageDir + path.sep)) fail(`${app.slug}: npm executable is outside its package`);
+    fs.chmodSync(bin, 0o755);
+    const problems = validateInstalled(root, app, lockHash, stage);
+    if (problems.length) fail(`${app.slug}: staged tree failed validation: ${problems.join('; ')}`);
 
-    fs.mkdirSync(path.dirname(finalDir), { recursive: true, mode: 0o755 });
-    if (fs.existsSync(finalDir)) fs.renameSync(finalDir, backup);
-    fs.renameSync(stage, finalDir);
-    const problems = validateInstalled(root, app, lockHash);
-    if (problems.length) fail(`${app.slug}: installed tree failed validation: ${problems.join('; ')}`);
+    fs.renameSync(stage, tree);
+    movedTree = true;
+    const link = path.join(work, 'current');
+    fs.symlinkSync(path.basename(tree), link);
+    // Older installations used a directory at finalDir. Retain it during the
+    // one-time conversion and recover it on retry if publication is interrupted.
+    if (legacyDirectory) fs.renameSync(finalDir, recovery);
+    try {
+      fs.renameSync(link, finalDir);
+      published = true;
+    } catch (error) {
+      if (legacyDirectory) fs.renameSync(recovery, finalDir);
+      throw error;
+    }
+    if (legacyDirectory) fs.renameSync(recovery, `${finalDir}.replaced.${crypto.randomUUID()}`);
     console.log(`ok ${app.slug}: provisioned ${app.npmPackage}@${app.version} at ${finalDir}`);
-    console.log(`ok ${app.slug}: executable ${executable}`);
-    if (fs.existsSync(backup)) console.log(`info ${app.slug}: previous invalid directory retained at ${backup}`);
-  } catch (error) {
-    if (fs.existsSync(stage)) fs.rmSync(stage, { recursive: true, force: true });
-    throw error;
+    console.log(`ok ${app.slug}: executable ${executablePath(root, app)}`);
   } finally {
+    if (movedTree && !published) fs.rmSync(tree, { recursive: true, force: true });
     fs.rmSync(work, { recursive: true, force: true });
   }
 }
 
-function fixedPathBinary(command) {
-  for (const directory of ['/usr/local/bin', '/usr/bin', '/bin']) {
-    const candidate = path.join(directory, command);
-    if (isExecutable(candidate)) return candidate;
+function trustedSystemBinary(program) {
+  if (!isExecutable(program)) return false;
+  for (let item of [program, fs.realpathSync(program)]) {
+    for (;;) {
+      const stat = fs.statSync(item);
+      if (stat.uid !== 0 || (stat.mode & 0o022) !== 0) return false;
+      if (item === path.dirname(item)) break;
+      item = path.dirname(item);
+    }
   }
-  return null;
+  return true;
 }
 
-function hostPrerequisites() {
+function hostPrerequisites(minimumNodeVersion) {
   const problems = [];
   if (os.platform() !== 'linux') {
     problems.push(`daemon platform is ${os.platform()}; OpenSUI stdio MCP execution currently requires Linux`);
     return problems;
   }
-  if (!fixedPathBinary('bwrap')) problems.push('Bubblewrap (bwrap) is missing from /usr/local/bin, /usr/bin, or /bin');
-  if (!fixedPathBinary('prlimit')) problems.push('prlimit is missing from /usr/local/bin, /usr/bin, or /bin');
-  const bwrap = fixedPathBinary('bwrap');
-  if (bwrap) {
-    const probe = spawnSync(bwrap, [
-      '--unshare-user', '--die-with-parent', '--new-session', '--ro-bind', '/', '/', '/bin/true',
-    ], { encoding: 'utf8', timeout: 3_000 });
+  const probeOptions = { encoding: 'utf8', timeout: 3_000, maxBuffer: 1024, cwd: '/', env: { PATH: '/usr/local/bin:/usr/bin:/bin' } };
+  const node = which('node', probeOptions.env.PATH);
+  const nodeProbe = node && spawnSync(node, ['--version'], probeOptions);
+  const version = nodeProbe?.status === 0 ? parseVersion(nodeProbe.stdout.trim()) : null;
+  if (!version || compareVersions(version, parseVersion(minimumNodeVersion)) < 0) {
+    problems.push(`Node.js ${minimumNodeVersion} or newer is required on the daemon's system PATH`);
+  }
+  if (!trustedSystemBinary('/usr/bin/prlimit')) problems.push('Install the system prlimit at /usr/bin/prlimit');
+  if (!trustedSystemBinary('/usr/bin/bwrap')) {
+    problems.push('Install the system Bubblewrap executable at /usr/bin/bwrap');
+  } else {
+    const probe = spawnSync('/usr/bin/bwrap', [
+      '--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/', '/', '--', '/bin/true',
+    ], probeOptions);
     if (probe.error || probe.status !== 0) {
       const detail = `${probe.stderr ?? probe.error?.message ?? ''}`.trim().split('\n')[0];
       problems.push(`Linux user namespaces are not usable by Bubblewrap${detail ? `: ${detail}` : ''}`);
@@ -442,7 +482,7 @@ function main() {
         console.log(`ok ${app.slug}: provisioned executable ${executablePath(options.root, app)}`);
       }
     }
-    const hostProblems = hostPrerequisites();
+    const hostProblems = hostPrerequisites(manifest.minimumNodeVersion);
     for (const problem of hostProblems) console.error(`missing host requirement: ${problem}`);
     if (hostProblems.length) failed = true;
     if (failed) process.exit(1);
@@ -450,7 +490,7 @@ function main() {
     return;
   }
 
-  if (!fixedPathBinary('bwrap')) warn('Bubblewrap is not installed; artifacts can be provisioned now, but stdio MCP probes will not run until it is installed');
+  if (!trustedSystemBinary('/usr/bin/bwrap')) warn('Install the system Bubblewrap executable at /usr/bin/bwrap to run stdio MCP applications.');
   for (const app of apps) installApp(sourceRoot, options.root, app, options);
   if (!options.dryRun) console.log('done: provisioned runtimes are versioned artifacts; OpenSUI never runs npx or resolves npm packages at MCP probe/call time');
 }
@@ -458,5 +498,6 @@ function main() {
 try {
   main();
 } catch (error) {
-  fail(error?.message ?? String(error));
+  console.error(`error: ${error?.message ?? String(error)}`);
+  process.exitCode = 1;
 }

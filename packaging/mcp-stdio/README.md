@@ -13,10 +13,12 @@ sudo sh scripts/provision-mcp-stdio.sh --check
 Prerequisites on that daemon host:
 
 - Linux with unprivileged user namespaces usable by Bubblewrap
-- `bwrap` and `prlimit` in `/usr/local/bin`, `/usr/bin`, or `/bin`
+- The system executables `/usr/bin/bwrap` and `/usr/bin/prlimit`, plus util-linux's `/usr/bin/flock` for provisioning
 - Node.js **22 or newer** installed as a system interpreter, plus npm for the one-time provisioning step
 - Write access to `/usr/local/lib/opensui/mcp` (normally via `sudo`)
 - Registry network access only while provisioning; runtime probe/call is offline with respect to npm
+
+To repair an installation, pass `--force --app <slug>`. Provisioning validates the replacement first, then switches the version link to the completed tree. Previously published trees remain on disk.
 
 The provisioning command uses the committed `package-lock.json` files, exact package versions, verified npm bin names/paths, `npm ci --ignore-scripts --engine-strict`, a scrubbed npm environment, and npm's lockfile integrity checking. Package lifecycle scripts are not executed and application secrets are never exposed to package resolution. Each installed tree contains an `opensui-provisioning.json` marker and is mounted read-only by the existing Bubblewrap runtime through the system `/usr` mount.
 

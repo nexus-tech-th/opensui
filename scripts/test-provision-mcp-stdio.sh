@@ -92,6 +92,7 @@ JSON
 mkdir -p "$TMPROOT/bin"
 cat >"$TMPROOT/bin/npm" <<'FAKE_NPM'
 #!/bin/sh
+printf 'ci\n' >>"__CALLS_FILE__"
 printf '%s\n' "$@" >"__ARGS_FILE__"
 env | sort >"__ENV_FILE__"
 mkdir -p node_modules/@fixture/mcp/bin
@@ -104,7 +105,7 @@ cat >node_modules/@fixture/mcp/bin/mcp.js <<'JS'
 JS
 chmod 0755 node_modules/@fixture/mcp/bin/mcp.js
 FAKE_NPM
-sed -i "s|__ARGS_FILE__|$TMPROOT/npm.args|g; s|__ENV_FILE__|$TMPROOT/npm.env|g" "$TMPROOT/bin/npm"
+sed -i "s|__CALLS_FILE__|$TMPROOT/npm.calls|g; s|__ARGS_FILE__|$TMPROOT/npm.args|g; s|__ENV_FILE__|$TMPROOT/npm.env|g" "$TMPROOT/bin/npm"
 chmod 0755 "$TMPROOT/bin/npm"
 
 export FAKE_NPM_ARGS="$TMPROOT/npm.args" FAKE_NPM_ENV="$TMPROOT/npm.env"
@@ -131,5 +132,40 @@ OPENSUI_MCP_PROVISION_SOURCE_ROOT="$FIXTURE_SOURCE" \
 node "$ROOT_DIR/scripts/provision-mcp-stdio.mjs" --root "$TARGET_ROOT" --app fixture >"$TMPROOT/reuse.out"
 assert_grep 'already provisioned' "$TMPROOT/reuse.out"
 pass 'existing valid versioned runtime is reused without reinstalling'
+
+provision_fixture() {
+  PATH="$TMPROOT/bin:/usr/local/bin:/usr/bin:/bin" OPENSUI_MCP_PROVISION_SOURCE_ROOT="$FIXTURE_SOURCE" \
+    node "$ROOT_DIR/scripts/provision-mcp-stdio.mjs" --root "$1" --app fixture "${@:2}"
+}
+
+initial_tree=$(readlink -f "$TARGET_ROOT/fixture/1.0.0")
+cp "$TMPROOT/bin/npm" "$TMPROOT/bin/fixture-npm-ok"
+sed -i 's/"version":"1.0.0"/"version":"0.0.1"/' "$TMPROOT/bin/npm"
+if provision_fixture "$TARGET_ROOT" --force >"$TMPROOT/error.out" 2>&1; then fail 'invalid replacement published'; fi
+assert_grep 'staged tree failed validation' "$TMPROOT/error.out"
+[[ $(readlink -f "$TARGET_ROOT/fixture/1.0.0") == "$initial_tree" && -x "$BIN" ]] || fail 'previous runtime lost'
+[[ -z $(find "$TARGET_ROOT" -name '.provision-work-*' -print -quit) ]] || fail 'failed provisioning left staging data'
+mv "$TMPROOT/bin/fixture-npm-ok" "$TMPROOT/bin/npm"
+provision_fixture "$TARGET_ROOT" --force >"$TMPROOT/refresh.out"
+[[ $(readlink -f "$TARGET_ROOT/fixture/1.0.0") != "$initial_tree" && -x "$BIN" ]] || fail 'replacement not published'
+pass 'a failed replacement preserves the active runtime and a successful one switches versions'
+
+version_path="$TARGET_ROOT/fixture/1.0.0"
+[[ -L "$version_path" ]] || fail 'fixture version must be a link'
+unlink "$version_path"
+mv "$initial_tree" "$version_path.previous"
+provision_fixture "$TARGET_ROOT" >"$TMPROOT/recover.out"
+[[ ! -L "$version_path" && -x "$BIN" ]] || fail 'interrupted legacy publication did not recover'
+provision_fixture "$TARGET_ROOT" --force >"$TMPROOT/convert.out"
+[[ -L "$version_path" && -x "$BIN" ]] || fail 'legacy directory was not converted'
+pass 'an interrupted directory-format upgrade recovers before the next installation'
+
+: >"$TMPROOT/npm.calls"
+provision_fixture "$TMPROOT/concurrent" >"$TMPROOT/concurrent-a.out" & first_pid=$!
+provision_fixture "$TMPROOT/concurrent" >"$TMPROOT/concurrent-b.out" & second_pid=$!
+wait "$first_pid"
+wait "$second_pid"
+[[ $(wc -l <"$TMPROOT/npm.calls") -eq 1 ]] || fail 'concurrent provisions ran npm more than once'
+pass 'concurrent installs of the same version converge on one complete runtime'
 
 printf 'passed %d provisioning fixture tests\n' "$TESTS_PASSED"
