@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ExternalLink, FlaskConical, KeyRound, Loader2, LockKeyhole, ShieldCheck, X } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { openExternalUrl } from '../../lib/tauri';
@@ -37,16 +37,56 @@ function parseArgs(value: string): string[] {
   return value.split('\n').map((line) => line.trim()).filter(Boolean);
 }
 
-function synthesizedFields(application: InstalledApplication): ApplicationCredentialField[] {
-  return application.credential_keys.map((key) => ({
-    key,
-    label: key.replaceAll('_', ' '),
-    target: application.transport === 'http' ? 'header' : 'env',
-    header_prefix: application.header_prefixes[key] ?? null,
-    placeholder: 'Enter a new value to rotate',
-    required: false,
-    help: null,
-  }));
+function createClientRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (character) => {
+    const random = Math.floor(Math.random() * 16);
+    const value = character === 'x' ? random : (random & 0x3) | 0x8;
+    return value.toString(16);
+  });
+}
+
+function hasStoredPrefix(application: InstalledApplication, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(application.header_prefixes, key);
+}
+
+function authorizationDefaultPrefix(key: string): string {
+  return key.toLowerCase() === 'authorization' ? 'Bearer ' : '';
+}
+
+function httpPrefixForField(field: ApplicationCredentialField): string {
+  return field.header_prefix ?? authorizationDefaultPrefix(field.key);
+}
+
+function fieldsForTransport(fields: ApplicationCredentialField[], transport: ApplicationTransport, editing: InstalledApplication | null): ApplicationCredentialField[] {
+  return fields.map((field) => {
+    const storedPrefix = editing && transport === 'http' && hasStoredPrefix(editing, field.key)
+      ? editing.header_prefixes[field.key]
+      : null;
+    return {
+      ...field,
+      target: transport === 'http' ? 'header' : 'env',
+      header_prefix: transport === 'http' ? storedPrefix ?? httpPrefixForField(field) : null,
+    };
+  });
+}
+
+function synthesizedFields(application: InstalledApplication, transport: ApplicationTransport, entry: ApplicationCatalogEntry | null): ApplicationCredentialField[] {
+  return application.credential_keys.map((key) => {
+    const catalogField = entry?.credential_fields.find((field) => field.key.toLowerCase() === key.toLowerCase());
+    const inheritedPrefix = hasStoredPrefix(application, key)
+      ? application.header_prefixes[key]
+      : catalogField?.header_prefix ?? authorizationDefaultPrefix(key);
+    return {
+      key,
+      label: catalogField?.label ?? key.replaceAll('_', ' '),
+      target: transport === 'http' ? 'header' : 'env',
+      header_prefix: transport === 'http' ? inheritedPrefix : null,
+      placeholder: 'Enter a new value to rotate',
+      required: false,
+      help: catalogField?.help ?? null,
+    };
+  });
 }
 
 function accessCountLabel(mode: ApplicationAgentAccessMode, ids: string[]): string {
@@ -76,7 +116,7 @@ export function ApplicationConfigModal({
   const [authKind, setAuthKind] = useState<ApplicationAuthKind>(editing?.auth_kind ?? installEntry?.auth_kind ?? 'none');
   const [enabled, setEnabled] = useState(editing?.enabled ?? true);
   const [accessMode, setAccessMode] = useState<ApplicationAgentAccessMode>(editing?.agent_access_mode ?? 'all_agents');
-  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(editing?.allowed_agent_ids ?? agents.map((agent) => agent.id));
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(editing?.agent_access_mode === 'selected_agents' ? editing.allowed_agent_ids : []);
   const [clearStoredKeys, setClearStoredKeys] = useState(false);
   const [customCredentialKey, setCustomCredentialKey] = useState(transport === 'http' ? 'Authorization' : 'API_KEY');
   const [customHeaderPrefix, setCustomHeaderPrefix] = useState('Bearer ');
@@ -84,14 +124,25 @@ export function ApplicationConfigModal({
   const [error, setError] = useState<string | null>(null);
   const [probeSummary, setProbeSummary] = useState<string | null>(null);
   const credentialRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const clientRequestIdRef = useRef<string | null>(null);
+  if (!clientRequestIdRef.current) clientRequestIdRef.current = createClientRequestId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const accessSectionRef = useRef<HTMLElement>(null);
+  const accessScrollDoneRef = useRef(false);
+  const showAccessFirst = target.mode === 'edit' && target.initialSection === 'access';
   useDialogFocus(true, onClose, dialogRef, closeRef);
+
+  useEffect(() => {
+    if (!showAccessFirst || accessScrollDoneRef.current) return;
+    accessScrollDoneRef.current = true;
+    accessSectionRef.current?.scrollIntoView?.({ block: 'start' });
+  }, [showAccessFirst]);
 
   const credentialFields = useMemo<ApplicationCredentialField[]>(() => {
     if (authKind !== 'api_key' && authKind !== 'oauth_link') return [];
-    if (entry?.credential_fields.length) return entry.credential_fields;
-    if (editing?.credential_keys.length) return synthesizedFields(editing);
+    if (entry?.credential_fields.length) return fieldsForTransport(entry.credential_fields, transport, editing);
+    if (editing?.credential_keys.length) return synthesizedFields(editing, transport, entry);
     const key = customCredentialKey.trim() || (transport === 'http' ? 'Authorization' : 'API_KEY');
     return [{
       key,
@@ -104,15 +155,36 @@ export function ApplicationConfigModal({
     }];
   }, [authKind, customCredentialKey, customHeaderPrefix, editing, entry, transport]);
 
+  const destinationHasChanged = useMemo(() => {
+    if (!editing) return false;
+    const nextUrl = transport === 'http' ? url.trim() : null;
+    const nextCommand = transport === 'stdio' ? command.trim() : null;
+    const nextArgs = transport === 'stdio' ? parseArgs(argsText) : [];
+    return editing.transport !== transport
+      || (editing.url ?? null) !== nextUrl
+      || (editing.command ?? null) !== nextCommand
+      || editing.args.length !== nextArgs.length
+      || editing.args.some((value, index) => value !== nextArgs[index]);
+  }, [argsText, command, editing, transport, url]);
+
+  const replacementCredentialsComplete = () => credentialFields.length > 0 && credentialFields.every((field) => Boolean(credentialRefs.current[field.key]?.value));
+
   const toggleAgent = (agentId: string) => {
     setSelectedAgentIds((current) => current.includes(agentId) ? current.filter((id) => id !== agentId) : [...current, agentId]);
+  };
+
+  const chooseAccessMode = (mode: ApplicationAgentAccessMode) => {
+    if (mode === 'selected_agents' && accessMode === 'all_agents') setSelectedAgentIds([]);
+    setAccessMode(mode);
   };
 
   const validate = (): string | null => {
     if (!name.trim()) return 'Name the application first.';
     if (transport === 'http' && !url.trim()) return 'An HTTP MCP app needs a server URL.';
     if (transport === 'stdio' && !command.trim()) return 'A local stdio MCP app needs a command.';
-    if (accessMode === 'selected_agents' && selectedAgentIds.length === 0) return 'Choose at least one droplet, or allow all droplets.';
+    if (editing?.has_credentials && destinationHasChanged && !clearStoredKeys && !replacementCredentialsComplete()) {
+      return 'The destination changed. Clear the stored keys or enter replacement values for every credential field before saving.';
+    }
     if (!editing && authKind === 'api_key' && credentialFields.length === 0) return 'This app needs one credential field.';
     return null;
   };
@@ -151,7 +223,7 @@ export function ApplicationConfigModal({
       command: transport === 'stdio' ? command.trim() : null,
       args: transport === 'stdio' ? parseArgs(argsText) : [],
       auth_kind: authKind,
-      header_prefixes: headerPrefixes,
+      header_prefixes: transport === 'http' ? headerPrefixes : {},
       enabled,
       agent_access_mode: accessMode,
       allowed_agent_ids: accessMode === 'selected_agents' ? selectedAgentIds : [],
@@ -170,6 +242,7 @@ export function ApplicationConfigModal({
       } else {
         const body: CreateApplicationRequest = {
           slug: installEntry?.slug ?? null,
+          client_request_id: clientRequestIdRef.current ?? undefined,
           ...shared,
           ...(Object.keys(credentials).length ? { credentials } : {}),
         };
@@ -199,7 +272,6 @@ export function ApplicationConfigModal({
 
   const title = editing ? `Configure ${editing.name}` : installEntry ? `Install ${installEntry.name}` : 'Add Custom App';
   const storedCredential = editing?.has_credentials;
-  const showAccessFirst = target.mode === 'edit' && target.initialSection === 'access';
 
   return (
     <div className="fixed inset-0 z-[74] flex items-center justify-center bg-slate-950/45 p-3 backdrop-blur-[3px]" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
@@ -275,7 +347,7 @@ export function ApplicationConfigModal({
               <LockKeyhole className="mt-0.5 size-4 shrink-0 text-accent" />
               <div>
                 <h3 className="text-[13px] font-semibold text-ink">Vault-backed credentials</h3>
-                <p className="hint mt-0.5">The form clears secret values on save. Only the configured MCP server receives them.</p>
+                <p className="hint mt-0.5">The browser sends each key once to the OpenSUI daemon for Vault storage. The daemon injects it only when the configured MCP server is used; the form clears secret values on save.</p>
               </div>
             </div>
             {authKind === 'oauth_link' && (
@@ -289,6 +361,11 @@ export function ApplicationConfigModal({
               </div>
             )}
             {storedCredential && <div className="chip w-fit" data-tone="good"><KeyRound className="size-3" /> Stored in Vault (enter a new value to rotate)</div>}
+            {storedCredential && destinationHasChanged && (
+              <div className="rounded-xl bg-warn-soft px-3 py-2 text-[13px] text-warn">
+                The destination changed. Clear the stored keys or enter replacement values for every credential field before saving.
+              </div>
+            )}
             {authKind === 'api_key' || credentialFields.length > 0 ? (
               <>
                 {!entry && !editing?.credential_keys.length && (
@@ -327,16 +404,14 @@ export function ApplicationConfigModal({
             )}
           </section>
 
-          <section className="grid gap-2" aria-label="Droplet access" ref={(node) => {
-            if (showAccessFirst && typeof node?.scrollIntoView === 'function') node.scrollIntoView({ block: 'start' });
-          }}>
+          <section className="grid gap-2" aria-label="Droplet access" ref={accessSectionRef}>
             <div>
               <h3 className="text-[13px] font-semibold text-ink">Droplet access</h3>
               <p className="hint mt-0.5">Children can never widen this scope. Selected droplets receive brokered tools without seeing credentials.</p>
             </div>
             <div role="radiogroup" aria-label="Droplet access mode" className="segmented w-fit max-w-full">
               {(['all_agents', 'selected_agents'] as const).map((mode) => (
-                <button key={mode} type="button" role="radio" aria-checked={accessMode === mode} onClick={() => setAccessMode(mode)} className="min-h-11 md:min-h-8">
+                <button key={mode} type="button" role="radio" aria-checked={accessMode === mode} onClick={() => chooseAccessMode(mode)} className="min-h-11 md:min-h-8">
                   {mode === 'all_agents' ? 'All droplets' : 'Selected droplets'}
                 </button>
               ))}
@@ -352,7 +427,7 @@ export function ApplicationConfigModal({
                 {agents.length === 0 && <div className="p-2 text-[13px] text-ink-3">No droplets are loaded yet.</div>}
               </div>
             )}
-            <div className="hint">Effective scope: {accessCountLabel(accessMode, selectedAgentIds)}</div>
+            <div className="hint">Effective scope: {accessCountLabel(accessMode, selectedAgentIds)}{accessMode === 'selected_agents' && selectedAgentIds.length === 0 ? ' — all droplets denied' : ''}</div>
           </section>
 
           <label className="flex min-h-11 items-center gap-2 text-[13px] text-ink-2">

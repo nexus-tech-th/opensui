@@ -5,6 +5,7 @@ import type {
   AcpRegistrySyncResultDto,
   AcpSyncReportDto,
   Agent,
+  ApplicationAgentToolPermissions,
   ApplicationCatalogEntry,
   ApplicationToolSummary,
   CallApplicationToolRequest,
@@ -341,6 +342,10 @@ function post<T>(path: string, body?: unknown, options: SendOptions = {}): Promi
 
 function patch<T>(path: string, body: unknown, options: SendOptions = {}): Promise<T> {
   return request<T>(path, { method: 'PATCH', body: JSON.stringify(body) }, options);
+}
+
+function put<T>(path: string, body: unknown, options: SendOptions = {}): Promise<T> {
+  return request<T>(path, { method: 'PUT', body: JSON.stringify(body) }, options);
 }
 
 function del<T>(path: string): Promise<T> {
@@ -834,6 +839,12 @@ export const api = {
     post<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>(
       `/api/applications/${encodeId(appId)}/probe`,
     ),
+  getApplicationAgentTools: (appId: string) =>
+    request<ApplicationAgentToolPermissions>(`/api/applications/${encodeId(appId)}/agent-tools`),
+  putApplicationAgentTools: (appId: string, tools: string[]) =>
+    put<ApplicationAgentToolPermissions>(`/api/applications/${encodeId(appId)}/agent-tools`, {
+      tools: [...new Set(tools)].sort(),
+    }),
   callApplicationTool: (appId: string, body: CallApplicationToolRequest) =>
     post<{ tool_name: string; result: unknown; is_error: boolean }>(`/api/applications/${encodeId(appId)}/call`, body),
 
