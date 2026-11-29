@@ -5,19 +5,19 @@ use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
-use axum::{extract::DefaultBodyLimit, Json, Router};
+use axum::{Json, Router, extract::DefaultBodyLimit};
 use futures_util::{SinkExt, StreamExt};
+use opensui_engine::OrchestratorEngine;
 use opensui_engine::orchestrator::EngineMcpBackend;
 use opensui_engine::projects_channels::{LineWebhookError, UpdateExternalChatGroupRequest};
 use opensui_engine::provider_control::{
     CreateProviderInstanceInput, CreateThreadExecutionOptions, ProviderLoginSubmitInput,
     UpdateProviderInstanceInput,
 };
-use opensui_engine::OrchestratorEngine;
 use opensui_mcp::{JsonRpcRequest, McpServer};
 use opensui_protocol::{
     AcpAgentConfigUpdateRequest, AgentStatus, CreateAgentRequest, CreateLineChannelRequest,
@@ -26,7 +26,7 @@ use opensui_protocol::{
     UpdateProjectRequest, UpdateThreadExecutionRequest, WorkState, WsServerEvent,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower_http::trace::TraceLayer;
 
 mod applications;
@@ -2445,7 +2445,7 @@ async fn organize_thread(
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("unknown organize action '{other}'"),
-            ))
+            ));
         }
     };
     let snoozed_until = body
@@ -3302,12 +3302,16 @@ async fn delete_provider_instance(
     State(state): State<AppState>,
     Path(instance_id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    state
+    let result = state
         .engine
-        .delete_provider_instance(&instance_id)
+        .delete_provider_instance_with_report(&instance_id)
         .await
         .map_err(|e| api_err(&state, e))?;
-    Ok(Json(json!({ "deleted": true, "instance_id": instance_id })))
+    Ok(Json(json!({
+        "deleted": result.deleted,
+        "instance_id": instance_id,
+        "credential_cleanup": result.credential_cleanup,
+    })))
 }
 
 async fn probe_provider_instance(
@@ -3379,12 +3383,15 @@ async fn logout_provider_instance(
     State(state): State<AppState>,
     Path(instance_id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let instance = state
+    let result = state
         .engine
-        .logout_provider_instance(&instance_id)
+        .logout_provider_instance_with_report(&instance_id)
         .await
         .map_err(|e| api_err(&state, e))?;
-    Ok(Json(json!({ "instance": instance })))
+    Ok(Json(json!({
+        "instance": result.instance,
+        "credential_cleanup": result.credential_cleanup,
+    })))
 }
 
 async fn update_thread_execution(

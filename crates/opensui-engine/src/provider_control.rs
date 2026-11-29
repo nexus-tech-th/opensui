@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use opensui_acp::{
-    canonical_api_key_env_var, ProviderAuthManager, ProviderError, ProviderTurnRequest,
+    ProviderAuthManager, ProviderError, ProviderTurnRequest, canonical_api_key_env_var,
 };
 use opensui_protocol::*;
-use opensui_vault::{has_minimum_secret_entropy, SecretScope};
-use serde::Deserialize;
+use opensui_vault::{SecretScope, has_minimum_secret_entropy};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::{EngineError, EngineResult};
@@ -119,6 +120,28 @@ impl std::fmt::Debug for ProviderLoginSubmitInput {
             .field("cancel", &self.cancel)
             .finish()
     }
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct ProviderCredentialCleanupReport {
+    pub vendor_logout_attempted: bool,
+    pub vendor_logout_succeeded: bool,
+    pub vendor_logout_message: Option<String>,
+    pub local_credentials_removed: bool,
+    pub local_cleanup_error: Option<String>,
+    pub vault_or_index_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderLogoutResult {
+    pub instance: ProviderInstance,
+    pub credential_cleanup: ProviderCredentialCleanupReport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderDeleteResult {
+    pub deleted: bool,
+    pub credential_cleanup: ProviderCredentialCleanupReport,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -560,7 +583,7 @@ impl OrchestratorEngine {
     /// The root is outside git worktrees, mode 0700, and is never the workstation HOME.
     fn ensure_managed_credential_home(&self, instance_id: &str) -> EngineResult<PathBuf> {
         Self::validate_instance_id_for_credential_root(instance_id)?;
-        let root = self.provider_credential_root.join(instance_id);
+        let root = self.ensure_provider_credential_base()?.join(instance_id);
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -586,16 +609,58 @@ impl OrchestratorEngine {
         root.canonicalize().map_err(EngineError::Io)
     }
 
-    fn cleanup_managed_credential_home(&self, instance_id: &str) {
-        if Self::validate_instance_id_for_credential_root(instance_id).is_err() {
-            return;
+    fn provider_credential_lock(&self, instance_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.provider_credential_locks
+            .lock()
+            .expect("provider credential locks")
+            .entry(instance_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn ensure_provider_credential_base(&self) -> EngineResult<PathBuf> {
+        let base = &self.provider_credential_root;
+        std::fs::create_dir_all(base)?;
+        let meta = std::fs::symlink_metadata(base)?;
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Err(invalid(
+                "managed provider credential base is not a real directory",
+            ));
         }
-        let root = self.provider_credential_root.join(instance_id);
-        // Remove only the exact child path derived from the validated instance id. This
-        // deliberately does not follow user-controlled paths and never touches host HOME.
-        if root.parent() == Some(self.provider_credential_root.as_path()) {
-            let _ = std::fs::remove_dir_all(root);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700))?;
         }
+        base.canonicalize().map_err(EngineError::Io)
+    }
+
+    /// Remove the exact per-instance child after first moving it to a unique sibling
+    /// quarantine name. The rename makes cleanup robust against concurrent path replacement:
+    /// even if a new root appears immediately, deletion continues to target the original
+    /// directory object rather than a re-created or attacker-substituted path. Symlink roots
+    /// are unlinked as links and are never followed.
+    fn remove_managed_credential_home_locked(&self, instance_id: &str) -> EngineResult<bool> {
+        Self::validate_instance_id_for_credential_root(instance_id)?;
+        let base = self.ensure_provider_credential_base()?;
+        let root = base.join(instance_id);
+        let meta = match std::fs::symlink_metadata(&root) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(EngineError::Io(err)),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            std::fs::remove_file(&root)?;
+            return Ok(true);
+        }
+        let quarantine = base.join(format!(
+            ".opensui-removing-{}-{}",
+            instance_id,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::rename(&root, &quarantine)?;
+        std::fs::remove_dir_all(&quarantine)?;
+        Ok(true)
     }
 
     fn persist_provider_api_key_ids(&self) -> EngineResult<()> {
@@ -979,21 +1044,86 @@ impl OrchestratorEngine {
         }
     }
 
-    pub async fn delete_provider_instance(&self, instance_id: &str) -> EngineResult<bool> {
-        self.db().get_provider_instance(instance_id).await?;
+    /// Best-effort vendor revocation followed by mandatory exact-instance local cleanup.
+    /// The vendor result is only evidence about the remote side; local credential material
+    /// is removed even when the vendor CLI is missing, exits nonzero, or cannot be spawned.
+    async fn revoke_and_remove_managed_credentials(
+        &self,
+        instance: &ProviderInstance,
+    ) -> ProviderCredentialCleanupReport {
+        let mut report = ProviderCredentialCleanupReport::default();
+        let lock = self.provider_credential_lock(&instance.id);
+        let _guard = lock.lock().await;
+        // Validation failure (for example a symlink substituted for the exact instance root)
+        // must not prevent unlinking that exact child. Vendor revocation runs only when a
+        // real managed home can be established; local cleanup is attempted unconditionally.
+        if let Ok(credential_home) = self.ensure_managed_credential_home(&instance.id) {
+            if Self::managed_hosted_auth_method(instance.auth_method) {
+                match self
+                    .provider_auth
+                    .logout_provider_cli_with_home(
+                        &instance.provider_id,
+                        Some(credential_home.as_path()),
+                    )
+                    .await
+                {
+                    Ok(outcome) => {
+                        report.vendor_logout_attempted = outcome.attempted;
+                        report.vendor_logout_succeeded = outcome.success;
+                        report.vendor_logout_message = Some(outcome.message);
+                    }
+                    Err(err) => {
+                        report.vendor_logout_attempted = true;
+                        report.vendor_logout_succeeded = false;
+                        report.vendor_logout_message = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        match self.remove_managed_credential_home_locked(&instance.id) {
+            Ok(removed) => report.local_credentials_removed = removed,
+            Err(err) => report.local_cleanup_error = Some(err.to_string()),
+        }
+        report
+    }
+
+    pub async fn delete_provider_instance_with_report(
+        &self,
+        instance_id: &str,
+    ) -> EngineResult<ProviderDeleteResult> {
+        let instance = self.db().get_provider_instance(instance_id).await?;
         self.cancel_provider_auth_sessions(instance_id).await;
         let deleted = self.db().delete_provider_instance(instance_id).await?;
+        let mut credential_cleanup = ProviderCredentialCleanupReport::default();
         if deleted {
-            self.drop_provider_api_key(instance_id)?;
-            self.cleanup_managed_credential_home(instance_id);
+            // Local revocation is intentionally performed before vault/index mutation. A
+            // vault write failure can therefore never strand reusable CLI credential files.
+            credential_cleanup = self.revoke_and_remove_managed_credentials(&instance).await;
+            if let Err(err) = self.drop_provider_api_key(instance_id) {
+                credential_cleanup.vault_or_index_error = Some(err.to_string());
+            }
             self.audit_provider_instance(
                 "provider_instance.delete",
                 instance_id,
-                json!({"deleted": true}),
+                json!({
+                    "deleted": true,
+                    "vendor_logout_succeeded": credential_cleanup.vendor_logout_succeeded,
+                    "local_credentials_removed": credential_cleanup.local_credentials_removed,
+                }),
             )
             .await;
         }
-        Ok(deleted)
+        Ok(ProviderDeleteResult {
+            deleted,
+            credential_cleanup,
+        })
+    }
+
+    pub async fn delete_provider_instance(&self, instance_id: &str) -> EngineResult<bool> {
+        Ok(self
+            .delete_provider_instance_with_report(instance_id)
+            .await?
+            .deleted)
     }
 
     pub async fn probe_provider_instance(
@@ -1157,17 +1287,20 @@ impl OrchestratorEngine {
                 "interactive provider login is only supported for hosted/browser/device auth methods",
             ));
         }
-        let credential_home = self.ensure_managed_credential_home(instance_id)?;
-        let initial = self
-            .provider_auth
-            .start_login_session_with_home(
-                instance_id,
-                &instance.provider_id,
-                method,
-                None,
-                Some(credential_home.as_path()),
-            )
-            .await?;
+        let initial = {
+            let credential_lock = self.provider_credential_lock(instance_id);
+            let _guard = credential_lock.lock().await;
+            let credential_home = self.ensure_managed_credential_home(instance_id)?;
+            self.provider_auth
+                .start_login_session_with_home(
+                    instance_id,
+                    &instance.provider_id,
+                    method,
+                    None,
+                    Some(credential_home.as_path()),
+                )
+                .await?
+        };
         self.track_provider_auth_session(instance_id, &initial.session_id);
         let session = self
             .wait_for_login_material(&initial.session_id, LOGIN_START_WAIT)
@@ -1351,42 +1484,49 @@ impl OrchestratorEngine {
         Ok((session, instance))
     }
 
-    pub async fn logout_provider_instance(
+    pub async fn logout_provider_instance_with_report(
         &self,
         instance_id: &str,
-    ) -> EngineResult<ProviderInstance> {
+    ) -> EngineResult<ProviderLogoutResult> {
         let mut instance = self.db().get_provider_instance(instance_id).await?;
         self.cancel_provider_auth_sessions(instance_id).await;
-        if matches!(
-            instance.auth_method,
-            ProviderAuthMethod::CliHosted
-                | ProviderAuthMethod::OAuthBrowser
-                | ProviderAuthMethod::DeviceCode
-        ) {
-            let credential_home = self.ensure_managed_credential_home(instance_id)?;
-            let _ = self
-                .provider_auth
-                .logout_provider_cli_with_home(
-                    &instance.provider_id,
-                    Some(credential_home.as_path()),
-                )
-                .await;
-        }
+        let mut credential_cleanup = self.revoke_and_remove_managed_credentials(&instance).await;
         instance.has_api_key = false;
         instance.auth_state = ProviderAuthState::SignedOut;
         instance.account_label = None;
         instance.last_error = None;
         instance.updated_at = Utc::now();
-        // Durable non-secret state is committed before vault ciphertext deletion.
+        // Durable non-secret state is committed before vault ciphertext deletion. Credential
+        // files have already been removed, so an index/vault failure cannot strand them.
         let updated = self.db().update_provider_instance(&instance).await?;
-        self.drop_provider_api_key(instance_id)?;
+        if let Err(err) = self.drop_provider_api_key(instance_id) {
+            credential_cleanup.vault_or_index_error = Some(err.to_string());
+        }
         self.audit_provider_instance(
             "provider_instance.logout",
             instance_id,
-            json!({"provider_id": updated.provider_id}),
+            json!({
+                "provider_id": updated.provider_id,
+                "vendor_logout_attempted": credential_cleanup.vendor_logout_attempted,
+                "vendor_logout_succeeded": credential_cleanup.vendor_logout_succeeded,
+                "local_credentials_removed": credential_cleanup.local_credentials_removed,
+            }),
         )
         .await;
-        Ok(updated)
+        Ok(ProviderLogoutResult {
+            instance: updated,
+            credential_cleanup,
+        })
+    }
+
+    pub async fn logout_provider_instance(
+        &self,
+        instance_id: &str,
+    ) -> EngineResult<ProviderInstance> {
+        Ok(self
+            .logout_provider_instance_with_report(instance_id)
+            .await?
+            .instance)
     }
 
     pub(crate) async fn resolve_execution_provider_instance(
@@ -1509,6 +1649,8 @@ impl OrchestratorEngine {
         let method_uses_api_key = Self::auth_method_uses_api_key(instance.auth_method);
         req.allow_host_auth_files = !method_uses_api_key;
         req.managed_credential_root = if Self::managed_hosted_auth_method(instance.auth_method) {
+            let credential_lock = self.provider_credential_lock(&instance.id);
+            let _guard = credential_lock.lock().await;
             Some(self.ensure_managed_credential_home(&instance.id)?)
         } else {
             None
@@ -1581,9 +1723,66 @@ impl OrchestratorEngine {
         Ok(())
     }
 
+    /// Conservative reserve gate for a concrete backup instance. Quota reserve data is
+    /// account-specific: when any metered account data exists for the provider, an instance
+    /// whose executing account is missing, ambiguous, or has no fresh snapshot cannot be
+    /// treated as if the reserve did not apply. Interactive user turns keep their explicit
+    /// exemption; autonomous/background failover skips that candidate honestly.
+    async fn failover_instance_reserve_block_reason(
+        &self,
+        instance: &ProviderInstance,
+        interactive_exempt: bool,
+    ) -> EngineResult<Option<String>> {
+        if interactive_exempt {
+            return Ok(None);
+        }
+        let accounts = self
+            .quota_repo
+            .list_provider_accounts(Some(&instance.provider_id), true)
+            .await?;
+        let mut pairs = Vec::new();
+        for account in &accounts {
+            if let Some(stored) = self.quota_repo.latest_snapshot(&account.id).await? {
+                pairs.push((account.clone(), stored.snapshot));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        let Some(verified) = self
+            .verified_quota_account_id_for_instance(instance)
+            .await?
+        else {
+            return Ok(Some(
+                "provider account identity needs verification before human reserve accounting can be applied"
+                    .into(),
+            ));
+        };
+        let Some((account, snapshot)) = pairs.iter().find(|(account, _)| account.id == verified)
+        else {
+            return Ok(Some(
+                "verified provider account has no quota snapshot for human reserve accounting"
+                    .into(),
+            ));
+        };
+        let max_used_pct = 100.0 - account.interactive_reserve_percent;
+        let has_headroom = snapshot
+            .worst_window()
+            .map(|window| window.used_percent <= max_used_pct)
+            .unwrap_or(false);
+        if has_headroom {
+            Ok(None)
+        } else {
+            Ok(Some(
+                "backup provider account is inside the configured human quota reserve".into(),
+            ))
+        }
+    }
+
     /// Mirror ProviderRegistry's resume/failover semantics while re-resolving credentials
     /// for every backup provider. Provider instance API keys therefore never leak across
     /// a cross-provider failover boundary through cloned `secret_env`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_with_instance_failover<F>(
         &self,
         mut req: ProviderTurnRequest,
@@ -1591,6 +1790,7 @@ impl OrchestratorEngine {
         credential_key: &str,
         pinned_instance_id: Option<&str>,
         primary_instance_id: Option<String>,
+        interactive_reserve_exempt: bool,
         handoff_builder: F,
     ) -> Result<
         (
@@ -1691,6 +1891,28 @@ impl OrchestratorEngine {
                             continue;
                         }
                     };
+                    if let Some(instance) = &backup_instance {
+                        match self
+                            .failover_instance_reserve_block_reason(
+                                instance,
+                                interactive_reserve_exempt,
+                            )
+                            .await
+                        {
+                            Ok(None) => {}
+                            Ok(Some(reason)) => {
+                                last_err = ProviderError::ExecutionFailed {
+                                    provider: backup.provider.clone(),
+                                    message: format!("backup provider candidate skipped: {reason}"),
+                                };
+                                continue;
+                            }
+                            Err(err) => {
+                                last_err = provider_control_execution_error(&backup.provider, err);
+                                continue;
+                            }
+                        }
+                    }
                     match adapter.execute_turn(backup_req).await {
                         Ok(resp) => {
                             return Ok((
@@ -1699,7 +1921,7 @@ impl OrchestratorEngine {
                                 resp,
                                 true,
                                 backup_instance.map(|instance| instance.id),
-                            ))
+                            ));
                         }
                         Err(err) => last_err = err,
                     }
@@ -2202,7 +2424,7 @@ impl OrchestratorEngine {
                     canonical_path: None,
                     git_branch: None,
                     message: "path does not exist".to_string(),
-                })
+                });
             }
         };
         if !metadata.is_dir() {

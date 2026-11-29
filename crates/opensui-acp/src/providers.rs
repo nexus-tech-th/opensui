@@ -8,11 +8,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use opensui_protocol::{AccessPolicy, SandboxTier};
 use opensui_sandbox::{
-    validate_extra_mount, ExecSpec, ExtraBindMount, NetworkPolicy, SandboxBackend, SandboxError,
-    SandboxSpec, SandboxStream, Tier0LocalBackend, Tier1LinuxBwrapBackend,
-    Tier2RootlessContainerBackend,
+    ExecSpec, ExtraBindMount, NetworkPolicy, SandboxBackend, SandboxError, SandboxSpec,
+    SandboxStream, Tier0LocalBackend, Tier1LinuxBwrapBackend, Tier2RootlessContainerBackend,
+    validate_extra_mount,
 };
-use opensui_vault::{has_minimum_secret_entropy, RedactionRegistry, StreamingRedactor};
+use opensui_vault::{RedactionRegistry, StreamingRedactor, has_minimum_secret_entropy};
 use opensui_worktree::SharedToolchainCachePool;
 use uuid::Uuid;
 
@@ -1150,6 +1150,89 @@ where
     })
 }
 
+fn is_local_storage_exhaustion(lower: &str) -> bool {
+    lower.contains("disk quota exceeded")
+        || lower.contains("no space left on device")
+        || lower.contains("os error 122")
+        || lower.contains("os error 28")
+}
+
+fn provider_throttle_text(lower: &str) -> bool {
+    if is_local_storage_exhaustion(lower) {
+        return false;
+    }
+    lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("usage limit")
+        || lower.contains("too many requests")
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient quota")
+        || lower.contains("credit limit")
+        || lower.contains("credits exhausted")
+        || lower.contains("billing limit")
+}
+
+fn json_key_is_error_status(key: &str) -> bool {
+    matches!(
+        key,
+        "status" | "status_code" | "statusCode" | "code" | "error_code" | "errorCode"
+    )
+}
+
+fn json_value_is_429(value: &serde_json::Value) -> bool {
+    value.as_u64() == Some(429)
+        || value
+            .as_str()
+            .map(|text| text.trim() == "429" || text.eq_ignore_ascii_case("http 429"))
+            .unwrap_or(false)
+}
+
+fn explicit_provider_error_frame(lower_line: &str, json: &serde_json::Value) -> bool {
+    let mut error_like = false;
+    let mut has_429 = false;
+    let mut stack = vec![json];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    let key_lower = key.to_ascii_lowercase();
+                    if (key_lower == "type" || key_lower == "kind")
+                        && child
+                            .as_str()
+                            .map(|v| v.to_ascii_lowercase().contains("error"))
+                            .unwrap_or(false)
+                    {
+                        error_like = true;
+                    }
+                    if key_lower == "error" {
+                        error_like = true;
+                    }
+                    if json_key_is_error_status(key) && json_value_is_429(child) {
+                        has_429 = true;
+                    }
+                    stack.push(child);
+                }
+            }
+            serde_json::Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    (error_like && provider_throttle_text(lower_line)) || (error_like && has_429)
+}
+
+fn explicit_provider_throttle_frame(stdout: &str, stderr: &str) -> bool {
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            serde_json::from_str::<serde_json::Value>(trimmed)
+                .ok()
+                .map(|json| (trimmed.to_ascii_lowercase(), json))
+        })
+        .any(|(lower, json)| explicit_provider_error_frame(&lower, &json))
+}
+
 fn check_cli_status(
     provider: &'static str,
     output: &CliRunOutput,
@@ -1157,11 +1240,12 @@ fn check_cli_status(
     redaction: &RedactionRegistry,
 ) -> Result<(), ProviderError> {
     let lower = format!("{} {}", output.stdout, output.stderr).to_lowercase();
-    if lower.contains("rate limit")
-        || lower.contains("usage limit")
-        || lower.contains("429")
-        || lower.contains("quota")
-    {
+    // Provider throttling is an account signal, not a substring match over assistant text.
+    // In particular, local stdout/disk failures (Linux EDQUOT/ENOSPC) must never trigger
+    // cross-account failover, and successful answers mentioning quota or "429" are benign.
+    let real_throttle = explicit_provider_throttle_frame(&output.stdout, &output.stderr)
+        || (output.exit_code != Some(0) && provider_throttle_text(&lower));
+    if real_throttle {
         return Err(ProviderError::UsageLimitExceeded {
             provider: provider.into(),
             resets_at: None,
@@ -2473,6 +2557,50 @@ fn devin_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
     }
 }
 
+fn devin_permission_mode(policy: AccessPolicy) -> &'static str {
+    // Values match the installed Devin CLI parser exactly: normal (alias auto),
+    // accept-edits, smart, dangerous (aliases yolo/bypass), and autonomous. We deliberately
+    // do not use accept-edits/autonomous for restricted ceilings: those modes auto-approve
+    // workspace writes, while OpenSUI's restricted non-interactive execution cannot present
+    // a human approval prompt. `smart` is reserved for AUTONOMOUS_PR; high-risk external or
+    // mutating operations still require approval inside Devin rather than being silently
+    // bypassed. `dangerous` is used only for FULL_AUTO_MERGE.
+    match policy {
+        AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => "normal",
+        AccessPolicy::AutonomousPr => "smart",
+        AccessPolicy::FullAutoMerge => "dangerous",
+    }
+}
+
+fn devin_permission_config(policy: AccessPolicy, mode: &str) -> serde_json::Value {
+    let restricted = matches!(policy, AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst);
+    let mut config = serde_json::json!({
+        "permission_mode": mode,
+        "permissions": {
+            "allow": ["read", "grep", "glob", "Read(**)"],
+            "ask": ["edit", "exec", "Write(**)", "Fetch(**)", "mcp__*"],
+            "deny": []
+        },
+        // Devin project config cannot be disabled by the stable CLI. A turn-local user
+        // config is therefore the supported conservative ceiling: unknown host/user allow
+        // rules are not inherited, writes/execution/fetches require approval in restricted
+        // modes, and sandbox command exclusion is denied if a sandboxed CLI is used.
+        "sandbox": {
+            "excluded": {
+                "deny": ["Exec(**)"]
+            }
+        }
+    });
+    if restricted {
+        // Read-only research is still an external effect in non-interactive WorkspaceOnly /
+        // AskFirst execution because no human can adjudicate the prompt. These tool names are
+        // supported by Devin's `disabled_tools` config; unknown older entries are ignored by
+        // the CLI rather than weakening permission-mode enforcement.
+        config["disabled_tools"] = serde_json::json!(["webfetch", "web_search"]);
+    }
+    config
+}
+
 /// Devin CLI adapter using non-interactive print mode. Prompt content is passed
 /// through a turn-scoped `0600` prompt file rather than argv; vault-provided
 /// `DEVIN_API_KEY` is injected only through `secret_env` by `execute_provider_cli`.
@@ -2508,15 +2636,27 @@ impl ProviderAdapter for DevinCliAdapter {
             req.system_instructions,
             compose_cli_prompt(&req)
         );
-        let permission_mode = match req.permission_ceiling {
-            AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => "normal",
-            AccessPolicy::AutonomousPr => "smart",
-            AccessPolicy::FullAutoMerge => "dangerous",
-        };
+        let permission_mode = devin_permission_mode(req.permission_ceiling);
+        let permission_config = devin_permission_config(req.permission_ceiling, permission_mode);
+        let config_guard = SecureTempFile::write_json(
+            &permission_config,
+            "opensui-devin-config",
+            &req.working_dir,
+        )?;
+        let config_path = config_guard
+            .path
+            .to_str()
+            .ok_or_else(|| ProviderError::ExecutionFailed {
+                provider: "devin".into(),
+                message: "Devin permission config path is not valid UTF-8".into(),
+            })?
+            .to_string();
         let mut args = vec![
             "--print".into(),
             "--model".into(),
             req.model.clone(),
+            "--config".into(),
+            config_path,
             "--permission-mode".into(),
             permission_mode.into(),
             "--respect-workspace-trust".into(),
@@ -3006,6 +3146,91 @@ impl ProviderAdapter for LocalOpenAiAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_status_does_not_turn_local_disk_exhaustion_or_assistant_text_into_quota_failover() {
+        let redaction = RedactionRegistry::new();
+        let disk = CliRunOutput {
+            stdout: String::new(),
+            stderr: "failed printing to stdout: Disk quota exceeded (os error 122)".into(),
+            exit_code: Some(1),
+            timed_out: false,
+        };
+        let err = check_cli_status("opencode", &disk, None, &redaction).unwrap_err();
+        assert!(
+            matches!(err, ProviderError::ExecutionFailed { .. }),
+            "local disk exhaustion must not be classified as provider throttling: {err:?}"
+        );
+
+        let benign = CliRunOutput {
+            stdout: "I checked the quota design and HTTP 429 handling; task complete.".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            timed_out: false,
+        };
+        check_cli_status("opencode", &benign, None, &redaction)
+            .expect("ordinary successful assistant text must not become a quota event");
+    }
+
+    #[test]
+    fn cli_status_preserves_explicit_provider_throttling_evidence() {
+        let redaction = RedactionRegistry::new();
+        let framed = CliRunOutput {
+            stdout: r#"{"type":"error","error":{"message":"rate limit exceeded","status":429}}"#
+                .into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            timed_out: false,
+        };
+        let err = check_cli_status("opencode", &framed, None, &redaction).unwrap_err();
+        assert!(matches!(err, ProviderError::UsageLimitExceeded { .. }));
+
+        let nonzero = CliRunOutput {
+            stdout: String::new(),
+            stderr: "provider error: usage limit exceeded".into(),
+            exit_code: Some(1),
+            timed_out: false,
+        };
+        let err = check_cli_status("claude-code", &nonzero, None, &redaction).unwrap_err();
+        assert!(matches!(err, ProviderError::UsageLimitExceeded { .. }));
+    }
+
+    #[test]
+    fn devin_modes_are_real_cli_values_and_restricted_config_is_conservative() {
+        let valid = ["normal", "accept-edits", "smart", "dangerous", "autonomous"];
+        for policy in [
+            AccessPolicy::WorkspaceOnly,
+            AccessPolicy::AskFirst,
+            AccessPolicy::AutonomousPr,
+            AccessPolicy::FullAutoMerge,
+        ] {
+            let mode = devin_permission_mode(policy);
+            assert!(valid.contains(&mode), "invalid Devin mode {mode}");
+            let config = devin_permission_config(policy, mode);
+            assert_eq!(config["permission_mode"], mode);
+            assert_eq!(config["sandbox"]["excluded"]["deny"][0], "Exec(**)");
+        }
+        for restricted in [AccessPolicy::WorkspaceOnly, AccessPolicy::AskFirst] {
+            let mode = devin_permission_mode(restricted);
+            assert_eq!(mode, "normal");
+            let config = devin_permission_config(restricted, mode);
+            let ask = config["permissions"]["ask"].as_array().unwrap();
+            assert!(ask.iter().any(|v| v == "Write(**)"));
+            assert!(ask.iter().any(|v| v == "Fetch(**)"));
+            assert!(
+                config["disabled_tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == "webfetch")
+            );
+        }
+        assert_eq!(devin_permission_mode(AccessPolicy::AutonomousPr), "smart");
+        assert_eq!(
+            devin_permission_mode(AccessPolicy::FullAutoMerge),
+            "dangerous"
+        );
+    }
 
     #[test]
     fn auth_file_secret_extraction_registers_tokens_without_metadata_false_positives() {
