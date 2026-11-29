@@ -847,7 +847,7 @@ impl OrchestratorEngine {
         arguments: Value,
     ) -> EngineResult<McpToolCallOutcome> {
         let snapshot = self.db().get_application(application_id).await?;
-        self.call_application_tool_snapshot(&snapshot, tool_name, arguments)
+        self.call_application_tool_snapshot(&snapshot, tool_name, arguments, None)
             .await
     }
 
@@ -856,6 +856,7 @@ impl OrchestratorEngine {
         snapshot: &InstalledApplication,
         tool_name: &str,
         arguments: Value,
+        agent_grant_wiring: Option<&str>,
     ) -> EngineResult<McpToolCallOutcome> {
         if !snapshot.enabled {
             return Err(invalid("application is disabled"));
@@ -868,6 +869,17 @@ impl OrchestratorEngine {
             return Err(invalid("application tool was not discovered"));
         }
         let credentials = self.resolve_application_credentials(snapshot).await?;
+        if let Some(wiring) = agent_grant_wiring {
+            // An ACL edit or credential rotation can commit while the vault bindings are
+            // being resolved. Admit the call against one revision immediately before dispatch.
+            if !self
+                .db()
+                .application_tool_grant_is_current(snapshot, tool_name, wiring)
+                .await?
+            {
+                return Err(invalid("application permissions changed before the tool call"));
+            }
+        }
         let mut outcome = call_mcp_application_tool(snapshot, &credentials, tool_name, arguments)
             .await
             .map_err(|err| {
@@ -1051,18 +1063,16 @@ impl OrchestratorEngine {
         let wiring_hash = wiring_context_hash(&application);
         let granted = self
             .db()
-            .list_application_agent_tool_grants(application_id)
+            .application_tool_grant_is_current(&application, tool_name, &wiring_hash)
             .await
-            .map_err(|err| McpError::Internal(err.to_string()))?
-            .into_iter()
-            .any(|grant| grant.tool_name == tool_name && grant.wiring_hash == wiring_hash);
+            .map_err(|err| McpError::Internal(err.to_string()))?;
         if !granted {
             return Err(McpError::PermissionDenied(
                 "application tool is not granted to agents".into(),
             ));
         }
         let outcome = self
-            .call_application_tool_snapshot(&application, tool_name, arguments)
+            .call_application_tool_snapshot(&application, tool_name, arguments, Some(&wiring_hash))
             .await
             .map_err(|_| {
                 McpError::PermissionDenied("application tool call was denied or failed".into())
@@ -1375,6 +1385,30 @@ mod tests {
         .await
         .is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // A call that read its ACL before an operator edit must recheck even
+        // when the app's destination and the granted tool name still match.
+        let before_edit = restarted.db().get_application(&id).await.unwrap();
+        let restrict: UpdateApplicationInput =
+            serde_json::from_value(json!({"allowed_agent_ids": []})).unwrap();
+        restarted.update_application(&id, restrict).await.unwrap();
+        assert_eq!(
+            restarted.application_agent_tools(&id).await.unwrap(),
+            vec!["read_note"]
+        );
+        assert!(restarted
+            .call_application_tool_snapshot(
+                &before_edit,
+                "read_note",
+                json!({}),
+                Some(&wiring_context_hash(&before_edit)),
+            )
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let restore: UpdateApplicationInput =
+            serde_json::from_value(json!({"allowed_agent_ids": ["agent-main"]})).unwrap();
+        restarted.update_application(&id, restore).await.unwrap();
 
         let rotate: UpdateApplicationInput = serde_json::from_value(json!({
             "credentials":{"Authorization":SECRET}

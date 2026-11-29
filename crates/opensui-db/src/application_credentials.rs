@@ -162,6 +162,29 @@ impl Database {
             .collect()
     }
 
+    /// Check the grant and the application's revision in the same SQLite read.
+    pub async fn application_tool_grant_is_current(
+        &self,
+        application: &InstalledApplication,
+        tool_name: &str,
+        wiring_hash: &str,
+    ) -> DbResult<bool> {
+        Ok(sqlx::query_scalar(
+            r#"SELECT EXISTS(
+                SELECT 1 FROM applications a
+                JOIN application_agent_tool_grants g ON g.application_id = a.id
+                WHERE a.id = ? AND a.enabled != 0 AND a.updated_at = ?
+                  AND g.tool_name = ? AND g.wiring_hash = ?
+            )"#,
+        )
+        .bind(&application.id)
+        .bind(application.updated_at.to_rfc3339())
+        .bind(tool_name)
+        .bind(wiring_hash)
+        .fetch_one(self.pool())
+        .await?)
+    }
+
     /// Atomically replace operator grants only while the application row is still the exact
     /// metadata snapshot whose discovery was validated by the engine.
     pub async fn replace_application_agent_tools_if_current(
