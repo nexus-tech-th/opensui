@@ -7,6 +7,7 @@ import {
   startSshTunnel,
   stopSshTunnel,
   TAURI_EVENT_SSH_INSTALL_LOG,
+  type SshTunnelInfo,
 } from './tauri';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -31,8 +32,10 @@ describe('SSH deployment Tauri bridge', () => {
     await installOpensuiOverSsh(installRequest);
     expect(invoke).toHaveBeenLastCalledWith('install_opensui_over_ssh', { request: installRequest });
 
-    invoke.mockResolvedValueOnce({ target: 'builder', local_port: 4510, remote_port: 4310, local_url: 'http://127.0.0.1:4510', active: true });
-    await startSshTunnel({ target: 'builder', localPort: 4510, remotePort: 4310 });
+    const tunnelInfo: SshTunnelInfo = { target: 'builder', local_port: 4510, remote_port: 4310, local_url: 'http://127.0.0.1:4510', pid: 991, active: true };
+    expect(Object.keys(tunnelInfo).sort()).toEqual(['active', 'local_port', 'local_url', 'pid', 'remote_port', 'target']);
+    invoke.mockResolvedValueOnce(tunnelInfo);
+    await expect(startSshTunnel({ target: 'builder', localPort: 4510, remotePort: 4310 })).resolves.toEqual(tunnelInfo);
     expect(invoke).toHaveBeenLastCalledWith('start_ssh_tunnel', { target: 'builder', localPort: 4510, remotePort: 4310 });
 
     invoke.mockResolvedValueOnce(true);

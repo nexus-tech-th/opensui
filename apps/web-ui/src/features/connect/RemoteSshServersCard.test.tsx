@@ -281,6 +281,57 @@ describe('RemoteSshServersCard desktop mode', () => {
     await waitFor(() => expect(within(card).queryByText('http://127.0.0.1:4510')).toBeNull());
   });
 
+  it('never lets stale refresh responses overwrite newer tunnel start or stop actions', async () => {
+    const startTunnelResult = deferred<SshTunnelInfo>();
+    const stopTunnelResult = deferred<boolean>();
+    const refreshAfterStart = deferred<SshTunnelInfo[]>();
+    const refreshAfterStop = deferred<SshTunnelInfo[]>();
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    vi.mocked(listSshHosts).mockResolvedValue([configHost]);
+    vi.mocked(listSshTunnels)
+      .mockResolvedValueOnce([])
+      .mockReturnValueOnce(refreshAfterStart.promise)
+      .mockReturnValueOnce(refreshAfterStop.promise)
+      .mockResolvedValue([]);
+    vi.mocked(startSshTunnel).mockReturnValue(startTunnelResult.promise);
+    vi.mocked(stopSshTunnel).mockReturnValue(stopTunnelResult.promise);
+    render(<RemoteSshServersCard />);
+    const card = await hostCard();
+    await waitFor(() => expect(vi.mocked(listSshTunnels)).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Connect Tunnel' }));
+    await waitFor(() => expect(vi.mocked(startSshTunnel)).toHaveBeenCalledWith({ target: 'builder' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(vi.mocked(listSshTunnels)).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      startTunnelResult.resolve(tunnelInfo);
+      await startTunnelResult.promise;
+    });
+    expect(await within(card).findByText('http://127.0.0.1:4510')).toBeTruthy();
+    await act(async () => {
+      refreshAfterStart.resolve([]);
+      await refreshAfterStart.promise;
+    });
+    expect(within(card).getByText('http://127.0.0.1:4510')).toBeTruthy();
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Stop Tunnel' }));
+    await waitFor(() => expect(vi.mocked(stopSshTunnel)).toHaveBeenCalledWith('builder'));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(vi.mocked(listSshTunnels)).toHaveBeenCalledTimes(3));
+
+    await act(async () => {
+      stopTunnelResult.resolve(true);
+      await stopTunnelResult.promise;
+    });
+    await waitFor(() => expect(within(card).queryByText('http://127.0.0.1:4510')).toBeNull());
+    await act(async () => {
+      refreshAfterStop.resolve([tunnelInfo]);
+      await refreshAfterStop.promise;
+    });
+    expect(within(card).queryByText('http://127.0.0.1:4510')).toBeNull();
+  });
+
   it('rejects unsafe custom targets and adds a valid user@hostname target', async () => {
     renderDesktop([]);
     await screen.findByText('No SSH hosts yet');

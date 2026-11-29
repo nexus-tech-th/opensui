@@ -501,19 +501,28 @@ export function RemoteSshServersCard() {
   const [installStates, setInstallStates] = useState<Record<string, InstallUiState>>({});
   const [tunnelBusy, setTunnelBusy] = useState<Record<string, boolean>>({});
   const [tunnelErrors, setTunnelErrors] = useState<Record<string, string>>({});
+  const loadGenerationRef = useRef(0);
+  const latestLoadRequestRef = useRef(0);
 
   const loadDesktopState = useCallback(async () => {
     if (!desktop) return;
+    const generation = ++loadGenerationRef.current;
+    latestLoadRequestRef.current = generation;
     setLoading(true);
     try {
       const [hostEntries, activeTunnels] = await Promise.all([listSshHosts(), listSshTunnels()]);
+      if (generation !== loadGenerationRef.current) return;
       setHosts(Array.isArray(hostEntries) ? hostEntries : []);
       setTunnels(Array.isArray(activeTunnels) ? activeTunnels : []);
       setLoadError(null);
     } catch (error) {
-      setLoadError(errorMessage(error, 'Unable to read SSH hosts and tunnels.'));
+      if (generation === loadGenerationRef.current) {
+        setLoadError(errorMessage(error, 'Unable to read SSH hosts and tunnels.'));
+      }
     } finally {
-      setLoading(false);
+      if (latestLoadRequestRef.current === generation) {
+        setLoading(false);
+      }
     }
   }, [desktop]);
 
@@ -643,6 +652,7 @@ export function RemoteSshServersCard() {
   }, []);
 
   const startTunnel = useCallback(async (target: string) => {
+    loadGenerationRef.current += 1;
     setTunnelBusy((current) => ({ ...current, [target]: true }));
     setTunnelErrors((current) => {
       const next = { ...current };
@@ -655,11 +665,13 @@ export function RemoteSshServersCard() {
     } catch (error) {
       setTunnelErrors((current) => ({ ...current, [target]: errorMessage(error, 'Unable to connect the SSH tunnel.') }));
     } finally {
+      loadGenerationRef.current += 1;
       setTunnelBusy((current) => ({ ...current, [target]: false }));
     }
   }, []);
 
   const stopTunnel = useCallback(async (target: string) => {
+    loadGenerationRef.current += 1;
     setTunnelBusy((current) => ({ ...current, [target]: true }));
     setTunnelErrors((current) => {
       const next = { ...current };
@@ -674,6 +686,7 @@ export function RemoteSshServersCard() {
     } catch (error) {
       setTunnelErrors((current) => ({ ...current, [target]: errorMessage(error, 'Unable to stop the SSH tunnel.') }));
     } finally {
+      loadGenerationRef.current += 1;
       setTunnelBusy((current) => ({ ...current, [target]: false }));
     }
   }, []);
