@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -30,8 +30,8 @@ use tokio::sync::broadcast;
 
 use crate::error::{EngineError, EngineResult};
 use crate::prompts::{
-    prompt_profile_for_execution, McpCallerProfile, PromptCompileInput, PromptCompiler,
-    TurnContextInput,
+    McpCallerProfile, PromptCompileInput, PromptCompiler, TurnContextInput,
+    prompt_profile_for_execution,
 };
 
 fn generate_daemon_token() -> String {
@@ -146,6 +146,11 @@ pub struct OrchestratorEngine {
     /// instance update/delete metadata changes.
     pub(crate) turn_provider_credential_names:
         std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// Serializes managed hosted credential home lifecycle operations per provider instance
+    /// so concurrent login/probe/logout/delete operations cannot redirect or recreate the
+    /// exact root while it is being validated or removed.
+    pub(crate) provider_credential_locks:
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes operator PATCH/DELETE credential binding read-modify-write cycles.
     /// Network and subprocess MCP I/O deliberately occurs outside this lock.
     pub(crate) application_write_lock: Arc<tokio::sync::Mutex<()>>,
@@ -470,6 +475,7 @@ impl OrchestratorEngine {
             provider_api_key_index_path,
             provider_credential_root,
             turn_provider_credential_names: std::sync::Mutex::new(HashMap::new()),
+            provider_credential_locks: std::sync::Mutex::new(HashMap::new()),
             application_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -627,6 +633,12 @@ impl OrchestratorEngine {
         } else {
             UsageScope::MainAgent
         };
+        // `provider_account_id` is durable billing attribution, not a routing hint. It is
+        // populated only when provider identity evidence uniquely verifies the executing
+        // account for an explicit instance. Sticky-thread and best-headroom choices remain
+        // internal reserve heuristics and are recorded only as non-authoritative metadata;
+        // they must never be promoted into account attribution for legacy host CLI execution
+        // or failover, where the real account can be ambiguous or change during reauth.
         usage_entry.provider_account_id = if let Some(instance_id) = used_instance_id {
             match self.db.get_provider_instance(instance_id).await {
                 Ok(instance) => {
@@ -635,37 +647,21 @@ impl OrchestratorEngine {
                 }
                 Err(_) => None,
             }
-        } else if used_provider == thread.provider {
-            bound_account_id.map(str::to_string)
         } else {
-            let mut failover_account: Option<String> = None;
-            if let Ok(accounts) = self
-                .quota_repo
-                .list_provider_accounts(Some(used_provider), true)
-                .await
-            {
-                let mut best: Option<(String, f64)> = None;
-                for account in &accounts {
-                    if let Ok(Some(stored)) = self.quota_repo.latest_snapshot(&account.id).await {
-                        let remaining = stored
-                            .snapshot
-                            .worst_window()
-                            .map(|w| w.remaining_percent())
-                            .unwrap_or(0.0);
-                        if best.as_ref().map(|(_, r)| remaining > *r).unwrap_or(true) {
-                            best = Some((account.id.clone(), remaining));
-                        }
-                    }
-                }
-                failover_account = best.map(|(id, _)| id);
-            }
-            failover_account
+            None
+        };
+        usage_entry.attribution_confidence = if usage_entry.provider_account_id.is_some() {
+            opensui_quota::AttributionConfidence::Exact
+        } else {
+            opensui_quota::AttributionConfidence::Estimated
         };
         usage_entry.dedupe_key = Some(format!("engine-turn:{}:{dedupe_seq}", thread.id));
         usage_entry.metadata = self.vault.redaction().redact_json(&json!({
             "failed_over": failed_over,
             "resumed_existing_session": resp.resumed_existing_session,
             "discarded_by_takeover": discarded_by_takeover,
+            "reserve_evaluation_account_id": bound_account_id,
+            "account_attribution": if usage_entry.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
         }));
         PricingEngine::default().price_entry(&mut usage_entry);
         Ok(usage_entry)
@@ -930,12 +926,12 @@ impl OrchestratorEngine {
                                     return Ok(false);
                                 };
                                 let summary = format!(
-                                "Remote device `{}` ({}) requests scopes {}. Compare SAS `{}` on both devices before approving.",
-                                request.device.label,
-                                request.device.device_id,
-                                request.requested_scopes.join(", "),
-                                request.sas
-                            );
+                                    "Remote device `{}` ({}) requests scopes {}. Compare SAS `{}` on both devices before approving.",
+                                    request.device.label,
+                                    request.device.device_id,
+                                    request.requested_scopes.join(", "),
+                                    request.sas
+                                );
                                 let item = engine
                                     .db
                                     .create_attention_item(
@@ -999,12 +995,18 @@ impl OrchestratorEngine {
                                 let method =
                                     request.get("method").and_then(|v| v.as_str()).unwrap_or("");
                                 let result = match method {
-                                "ping" => json!({"pong": true}),
-                                "daemon.status" => json!({"status": "ok", "service": "opensui-engine"}),
-                                _ => return Err(opensui_connect::ConnectError::InvalidInput(
-                                    format!("relay RPC method `{method}` is not allowed for device {device_id}")
-                                )),
-                            };
+                                    "ping" => json!({"pong": true}),
+                                    "daemon.status" => {
+                                        json!({"status": "ok", "service": "opensui-engine"})
+                                    }
+                                    _ => {
+                                        return Err(opensui_connect::ConnectError::InvalidInput(
+                                            format!(
+                                                "relay RPC method `{method}` is not allowed for device {device_id}"
+                                            ),
+                                        ));
+                                    }
+                                };
                                 serde_json::to_vec(&json!({"ok": true, "result": result})).map_err(
                                     |e| opensui_connect::ConnectError::InvalidInput(e.to_string()),
                                 )
@@ -1443,11 +1445,35 @@ impl OrchestratorEngine {
                     pairs.push((account.clone(), stored.snapshot));
                 }
             }
+            let configured_instance_identity_missing =
+                execution_instance.is_some() && verified_instance_account_id.is_none();
+            if !pairs.is_empty()
+                && configured_instance_identity_missing
+                && !matches!(created_by, CreatedBy::User)
+            {
+                let retry_key = format!(
+                    "quota-identity:{}:{}",
+                    thread.id,
+                    blake3::hash(redacted_prompt.as_bytes()).to_hex()
+                );
+                let _ = self
+                    .db
+                    .enqueue_outbox_idempotent(
+                        OutboxKind::RetryRateLimit,
+                        json!({"thread_id": thread.id, "prompt": redacted_prompt, "created_by": created_by.as_str()}),
+                        Some(Utc::now() + Duration::seconds(60)),
+                        &retry_key,
+                    )
+                    .await?;
+                return Err(EngineError::InvalidState(
+                    "background turn deferred: provider account identity needs verification before human reserve accounting can be applied".into(),
+                ));
+            }
             if !pairs.is_empty()
                 && (execution_instance.is_none() || verified_instance_account_id.is_some())
             {
                 let sticky: Option<String> = sqlx::query_scalar(
-                    "SELECT provider_account_id FROM usage_ledger WHERE thread_id = ? AND provider = ? AND provider_account_id IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
+                    "SELECT json_extract(metadata_json, '$.reserve_evaluation_account_id') FROM usage_ledger WHERE thread_id = ? AND provider = ? AND json_extract(metadata_json, '$.reserve_evaluation_account_id') IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
                 )
                 .bind(&thread.id)
                 .bind(&thread.provider)
@@ -2006,6 +2032,7 @@ impl OrchestratorEngine {
                     &credential_key,
                     pinned_instance_id_for_failover.as_deref(),
                     primary_instance_id_for_usage,
+                    matches!(created_by, CreatedBy::User),
                     || {
                         handoff_svc_task
                             .build_handoff(
@@ -3099,7 +3126,11 @@ Reasons: {}",
                     .await?;
                 prompt = format!(
                     "Verification command `{}` failed (exit {}, retry {}/{}). Fix the root cause and verify:\n\n{}",
-                    outcome.command, outcome.exit_code, attempt, task.max_retries, outcome.output_tail
+                    outcome.command,
+                    outcome.exit_code,
+                    attempt,
+                    task.max_retries,
+                    outcome.output_tail
                 );
             } else {
                 // No verify_command configured -> finalize directly.
@@ -4179,7 +4210,11 @@ impl OrchestratorEngine {
         let wake = format!(
             "Teammate message from {sender_label} (message_id: {}, hop_count: {hop_count}/{MAX_TEAMMATE_HOP_COUNT}{}):\n\n{}",
             record.id,
-            if reply_required { ", reply required" } else { "" },
+            if reply_required {
+                ", reply required"
+            } else {
+                ""
+            },
             safe_body
         );
         self.db
@@ -4752,7 +4787,7 @@ impl ControlPlaneBackend for OrchestratorEngine {
             other => {
                 return Err(McpError::InvalidParams(format!(
                     "unknown organize action '{other}'"
-                )))
+                )));
             }
         };
         let snoozed_until = args

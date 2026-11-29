@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use uuid::Uuid;
 
 const SESSION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -65,6 +65,14 @@ impl ProviderProbeOutcome {
             error: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCliLogoutOutcome {
+    pub attempted: bool,
+    pub binary_available: bool,
+    pub success: bool,
+    pub message: String,
 }
 
 #[derive(Clone)]
@@ -303,11 +311,13 @@ impl ProviderAuthManager {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .env("BROWSER", "true")
-            .env("NO_BROWSER", "1")
             .kill_on_drop(true);
         if let Some(home) = credential_home {
-            command.envs(crate::providers::provider_home_env(home));
+            command.env_clear().envs(managed_auth_command_env(home));
+        } else {
+            // Legacy unmanaged login preserves the historical host environment so workstations
+            // with unusual but intentional CLI setup continue to work exactly as before.
+            command.env("BROWSER", "true").env("NO_BROWSER", "1");
         }
         #[cfg(unix)]
         command.process_group(0);
@@ -545,16 +555,21 @@ impl ProviderAuthManager {
         &self,
         provider_id: &str,
     ) -> Result<String, ProviderAuthError> {
-        self.logout_provider_cli_with_home(provider_id, None).await
+        Ok(self
+            .logout_provider_cli_with_home(provider_id, None)
+            .await?
+            .message)
     }
 
-    /// Logout using an optional managed per-instance credential HOME. Legacy callers
-    /// pass `None` and continue to target the workstation host CLI account.
+    /// Logout using an optional managed per-instance credential HOME. Legacy callers pass
+    /// `None` and continue to target the workstation host CLI account. The detailed outcome
+    /// distinguishes vendor-remote revocation from local credential cleanup performed by the
+    /// control plane; vendor failure is reported honestly rather than as a successful logout.
     pub async fn logout_provider_cli_with_home(
         &self,
         provider_id: &str,
         credential_home: Option<&Path>,
-    ) -> Result<String, ProviderAuthError> {
+    ) -> Result<ProviderCliLogoutOutcome, ProviderAuthError> {
         let (binary, args) = match canonical_provider_key(provider_id) {
             "claude-code" => ("claude", vec!["auth", "logout"]),
             "codex" => ("codex", vec!["logout"]),
@@ -564,13 +579,18 @@ impl ProviderAuthManager {
                 return Err(ProviderAuthError::UnsupportedLogin {
                     provider: other.to_string(),
                     method: ProviderAuthMethod::CliHosted,
-                })
+                });
             }
         };
         let program = self.command_for(provider_id, binary);
         if !program_contains_path_separator(&program) && !crate::providers::binary_exists(&program)
         {
-            return Ok(format!("{binary} CLI is not installed; nothing to log out"));
+            return Ok(ProviderCliLogoutOutcome {
+                attempted: false,
+                binary_available: false,
+                success: false,
+                message: format!("{binary} CLI is not installed; remote logout not attempted"),
+            });
         }
         let output = run_bounded_command_with_home(
             &program,
@@ -579,7 +599,7 @@ impl ProviderAuthManager {
             credential_home,
         )
         .await;
-        match output {
+        let outcome = match output {
             Ok(out) => {
                 let redactor = RedactionRegistry::new();
                 let text = if out.stderr.trim().is_empty() {
@@ -589,20 +609,36 @@ impl ProviderAuthManager {
                 };
                 let redacted = redactor.redact_text(text.trim());
                 if out.status.success() {
-                    Ok(if redacted.is_empty() {
-                        "logged out".into()
-                    } else {
-                        redacted
-                    })
+                    ProviderCliLogoutOutcome {
+                        attempted: true,
+                        binary_available: true,
+                        success: true,
+                        message: if redacted.is_empty() {
+                            "logged out".into()
+                        } else {
+                            redacted
+                        },
+                    }
                 } else {
-                    Ok(format!(
-                        "logout command exited with {:?}: {redacted}",
-                        out.status.code()
-                    ))
+                    ProviderCliLogoutOutcome {
+                        attempted: true,
+                        binary_available: true,
+                        success: false,
+                        message: format!(
+                            "logout command exited with {:?}: {redacted}",
+                            out.status.code()
+                        ),
+                    }
                 }
             }
-            Err(err) => Ok(format!("logout best-effort failed: {err}")),
-        }
+            Err(err) => ProviderCliLogoutOutcome {
+                attempted: true,
+                binary_available: true,
+                success: false,
+                message: format!("logout best-effort failed: {err}"),
+            },
+        };
+        Ok(outcome)
     }
 
     fn session_entry(&self, session_id: &str) -> Option<AuthSessionEntryRef> {
@@ -647,7 +683,11 @@ impl ProviderAuthManager {
         };
         match (canonical_provider_key(provider_id), method) {
             ("claude-code", ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser) => {
-                Ok(LoginCommandSpec::new("claude", ["auth", "login"], "Complete the Claude sign-in in your browser. If no browser opens, use the authorization URL shown below."))
+                Ok(LoginCommandSpec::new(
+                    "claude",
+                    ["auth", "login"],
+                    "Complete the Claude sign-in in your browser. If no browser opens, use the authorization URL shown below.",
+                ))
             }
             ("codex", ProviderAuthMethod::DeviceCode) => Ok(LoginCommandSpec::new(
                 "codex",
@@ -655,7 +695,11 @@ impl ProviderAuthManager {
                 "Open the verification URL and enter the device code shown below.",
             )),
             ("codex", ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser) => {
-                Ok(LoginCommandSpec::new("codex", ["login"], "Complete the Codex sign-in in your browser. If no browser opens, use the authorization URL shown below."))
+                Ok(LoginCommandSpec::new(
+                    "codex",
+                    ["login"],
+                    "Complete the Codex sign-in in your browser. If no browser opens, use the authorization URL shown below.",
+                ))
             }
             ("devin", ProviderAuthMethod::DeviceCode) => Ok(LoginCommandSpec::new(
                 "devin",
@@ -663,10 +707,18 @@ impl ProviderAuthManager {
                 "Open the Devin authentication page, create or copy a token, then paste it into the secure input prompt.",
             )),
             ("devin", ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser) => {
-                Ok(LoginCommandSpec::new("devin", ["auth", "login"], "Complete the Devin sign-in in your browser. If no browser opens, use the authorization URL shown below."))
+                Ok(LoginCommandSpec::new(
+                    "devin",
+                    ["auth", "login"],
+                    "Complete the Devin sign-in in your browser. If no browser opens, use the authorization URL shown below.",
+                ))
             }
             ("opencode", ProviderAuthMethod::CliHosted | ProviderAuthMethod::OAuthBrowser) => {
-                Ok(LoginCommandSpec::new("opencode", ["auth", "login"], "Complete the OpenCode sign-in flow. If no browser opens, use the authorization URL shown below."))
+                Ok(LoginCommandSpec::new(
+                    "opencode",
+                    ["auth", "login"],
+                    "Complete the OpenCode sign-in flow. If no browser opens, use the authorization URL shown below.",
+                ))
             }
             _ => Err(unsupported()),
         }
@@ -1006,6 +1058,33 @@ async fn finish_capped_reader(
     buffer.lock().await.clone()
 }
 
+/// Environment for managed per-instance login/probe/logout subprocesses. Managed
+/// credential operations must not inherit ambient provider API keys, alternate CLI config
+/// directories, proxies, loader hooks, or other runtime injection from the daemon process.
+/// Only process essentials are copied; HOME and every XDG location are then pinned to the
+/// exact instance credential home. Legacy unmanaged callers intentionally keep the old
+/// inherited-environment behavior.
+fn managed_auth_command_env(credential_home: &Path) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                env.insert(key.to_string(), value);
+            }
+        }
+    }
+    if !env.contains_key("PATH") {
+        env.insert(
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        );
+    }
+    env.extend(crate::providers::provider_home_env(credential_home));
+    env.insert("BROWSER".into(), "true".into());
+    env.insert("NO_BROWSER".into(), "1".into());
+    env
+}
+
 async fn run_bounded_command_with_home(
     program: &str,
     args: &[&str],
@@ -1018,11 +1097,11 @@ async fn run_bounded_command_with_home(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .env("BROWSER", "true")
-        .env("NO_BROWSER", "1")
         .kill_on_drop(true);
     if let Some(home) = credential_home {
-        command.envs(crate::providers::provider_home_env(home));
+        command.env_clear().envs(managed_auth_command_env(home));
+    } else {
+        command.env("BROWSER", "true").env("NO_BROWSER", "1");
     }
     #[cfg(unix)]
     command.process_group(0);
@@ -1653,5 +1732,132 @@ mod tests {
         }
         manager.sweep_expired_sessions().await;
         assert_eq!(manager.inner.sessions.lock().unwrap().len(), 0);
+    }
+    #[tokio::test]
+    async fn managed_login_probe_and_logout_use_scrubbed_instance_home_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("instance-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let script = tmp.path().join("claude");
+        let login_log = tmp.path().join("login-env.txt");
+        let probe_log = tmp.path().join("probe-env.txt");
+        let logout_log = tmp.path().join("logout-env.txt");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  "auth login")
+    env > '{}'
+    printf '%s
+' 'Open https://auth.example.com/login'
+    IFS= read -r line
+    exit 0
+    ;;
+  "auth status --json")
+    env > '{}'
+    printf '%s
+' '{{"loggedIn":false}}'
+    exit 0
+    ;;
+  "auth logout")
+    env > '{}'
+    printf '%s
+' 'logged out'
+    exit 0
+    ;;
+esac
+exit 64
+"#,
+                login_log.display(),
+                probe_log.display(),
+                logout_log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let canaries = [
+            (
+                "OPENSUI_TEST_AMBIENT_PROVIDER_KEY",
+                "ambient-provider-canary-1",
+            ),
+            ("OPENSUI_TEST_RUNTIME_INJECTION", "ambient-runtime-canary-2"),
+            ("ANTHROPIC_API_KEY", "ambient-anthropic-canary-3"),
+            ("CLAUDE_CONFIG_DIR", "/tmp/ambient-claude-config-canary"),
+        ];
+        for (key, value) in canaries {
+            std::env::set_var(key, value);
+        }
+        let manager = ProviderAuthManager::new()
+            .with_command_override("claude-code", script.to_string_lossy().to_string());
+        let session = manager
+            .start_login_session_with_home(
+                "pinst_env_test",
+                "claude-code",
+                ProviderAuthMethod::OAuthBrowser,
+                None,
+                Some(&home),
+            )
+            .await
+            .unwrap();
+        manager
+            .submit_stdin_secret(&session.session_id, "manual-test-secret")
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if manager
+                .get_session(&session.session_id)
+                .await
+                .map(|s| s.status.is_terminal())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        manager
+            .probe_provider_with_api_key_and_home("claude-code", false, None, None, Some(&home))
+            .await;
+        let logout = manager
+            .logout_provider_cli_with_home("claude-code", Some(&home))
+            .await
+            .unwrap();
+        assert!(logout.success);
+        for (key, value) in canaries {
+            std::env::remove_var(key);
+            for file in [&login_log, &probe_log, &logout_log] {
+                let text = std::fs::read_to_string(file).unwrap();
+                if key == "CLAUDE_CONFIG_DIR" {
+                    assert!(
+                        text.contains(&format!(
+                            "CLAUDE_CONFIG_DIR={}",
+                            home.canonicalize().unwrap().join(".claude").display()
+                        )),
+                        "pinned Claude config dir missing in {file:?}: {text}"
+                    );
+                } else {
+                    assert!(!text.contains(key), "{key} leaked in {file:?}: {text}");
+                }
+                assert!(!text.contains(value), "ambient value leaked in {file:?}");
+            }
+        }
+        let canonical_home = home.canonicalize().unwrap();
+        for file in [&login_log, &probe_log, &logout_log] {
+            let text = std::fs::read_to_string(file).unwrap();
+            assert!(
+                text.contains(&format!("HOME={}", canonical_home.display())),
+                "{text}"
+            );
+            assert!(text.contains(&format!(
+                "XDG_CONFIG_HOME={}",
+                canonical_home.join(".config").display()
+            )));
+            assert!(text.contains("BROWSER=true"));
+            assert!(text.contains("NO_BROWSER=1"));
+        }
     }
 }

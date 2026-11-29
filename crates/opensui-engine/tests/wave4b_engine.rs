@@ -283,10 +283,12 @@ async fn autonomous_turn_defers_at_twenty_percent_human_reserve_idempotently() {
         first.is_err(),
         "background turn unexpectedly entered the human reserve"
     );
-    assert!(first
-        .unwrap_err()
-        .to_string()
-        .contains("20% human quota reserve"));
+    assert!(
+        first
+            .unwrap_err()
+            .to_string()
+            .contains("20% human quota reserve")
+    );
     let second = engine
         .execute_turn(
             &thread.id,
@@ -343,16 +345,18 @@ async fn review_guide_risk_matches_real_file_evidence() {
         "medium-risk core source PR was misclassified: {guide}"
     );
     assert!(guide["estimated_review_seconds"].as_u64().unwrap() <= 90);
-    assert!(guide["walkthrough_steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|step| {
-            step["file_path"]
-                .as_str()
-                .unwrap_or("")
-                .contains("orchestrator.rs")
-        }));
+    assert!(
+        guide["walkthrough_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| {
+                step["file_path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("orchestrator.rs")
+            })
+    );
 
     engine
         .track_forge_pr(&json!({
@@ -836,17 +840,21 @@ async fn multi_account_reserve_binds_to_the_concrete_execution_account() {
         .execute_turn(&thread.id, "bind me", CreatedBy::User, false)
         .await
         .unwrap();
-    let bound: Option<String> = sqlx::query_scalar(
-        "SELECT provider_account_id FROM usage_ledger WHERE thread_id = ? AND provider_account_id IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
+    let (attributed, reserve_hint): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT provider_account_id, json_extract(metadata_json, '$.reserve_evaluation_account_id') FROM usage_ledger WHERE thread_id = ? ORDER BY occurred_at DESC LIMIT 1",
     )
     .bind(&thread.id)
     .fetch_one(db.pool())
     .await
     .unwrap();
     assert_eq!(
-        bound.as_deref(),
+        attributed, None,
+        "legacy host CLI account attribution must remain null without provider verification"
+    );
+    assert_eq!(
+        reserve_hint.as_deref(),
         Some("acct-a"),
-        "first turn must bind account A"
+        "first turn must retain account A only as an internal reserve heuristic"
     );
 
     // Phase 2: A degrades to 90% used (10% remaining); fresh Account B appears at 20% used.
@@ -974,6 +982,65 @@ async fn provider_instance_reserve_uses_verified_identity_not_best_headroom() {
         usage_count, 0,
         "reserve-deferred turn must not record usage"
     );
+
+    // Missing/ambiguous provider identity must not skip the reserve for non-interactive
+    // work: it defers with explicit verification evidence, while the human interactive
+    // exemption remains intact.
+    db.create_provider_instance(&ProviderInstance {
+        id: "pinst-unverified-reserve".into(),
+        provider_id: "mock".into(),
+        display_name: "Unverified identity".into(),
+        auth_method: ProviderAuthMethod::CliHosted,
+        auth_state: ProviderAuthState::SignedIn,
+        account_label: None,
+        base_url: None,
+        default_model: None,
+        default_reasoning_effort: None,
+        enabled: true,
+        is_default: false,
+        has_api_key: false,
+        api_key_env_var: None,
+        last_checked_at: Some(now),
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    let unverified_thread = engine
+        .create_thread_with_options(
+            &agent.id,
+            "unverified reserve thread",
+            Some(&repo_path),
+            opensui_engine::provider_control::CreateThreadExecutionOptions {
+                provider_instance_id: Some(Some("pinst-unverified-reserve".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let err = engine
+        .execute_turn(
+            &unverified_thread.id,
+            "background requires exact account identity",
+            CreatedBy::System,
+            false,
+        )
+        .await
+        .expect_err("unverified configured instance must fail closed for background work");
+    assert!(
+        err.to_string().contains("identity needs verification"),
+        "unexpected error: {err}"
+    );
+    engine
+        .execute_turn(
+            &unverified_thread.id,
+            "explicit interactive exemption",
+            CreatedBy::User,
+            false,
+        )
+        .await
+        .expect("interactive user turn remains exempt from the reserve gate");
 }
 
 /// P1-11/W7-4: a human takeover landing while the provider executes must cancel/preempt
@@ -1616,8 +1683,8 @@ async fn mcp_cross_agent_negative_matrix_denies_takeover_quota_and_wiki_confusio
 }
 
 /// P1-5/P2-1 R3c: runtime failover usage attribution must genuinely execute when the
-/// primary provider fails over to a backup, attributing the BACKUP provider's concrete
-/// best-headroom account — never the original provider's binding. Also proves the
+/// primary provider fails over to a backup, while keeping unverified backup account
+/// attribution null instead of laundering internal best-headroom routing into billing identity. Also proves the
 /// account-configured interactive reserve (not a hardcoded 80%) drives deferral.
 #[tokio::test]
 async fn failover_usage_attributes_backup_account_and_configured_reserve_defers() {
@@ -1724,9 +1791,8 @@ async fn failover_usage_attributes_backup_account_and_configured_reserve_defers(
         "usage row must record the executing backup provider"
     );
     assert_eq!(
-        attributed_account.as_deref(),
-        Some("backup-acct"),
-        "P1-5: failover usage must attribute the backup provider's concrete account, got {attributed_account:?}"
+        attributed_account, None,
+        "failover usage must not attribute a best-headroom account without provider identity evidence, got {attributed_account:?}"
     );
 
     // P2-1: tighten the backup account's interactive reserve to 30% (threshold: 70%
