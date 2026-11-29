@@ -1,0 +1,2058 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chrono::Utc;
+use opensui_acp::{
+    canonical_api_key_env_var, ProviderAuthManager, ProviderError, ProviderTurnRequest,
+};
+use opensui_protocol::*;
+use opensui_vault::{has_minimum_secret_entropy, SecretScope};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::error::{EngineError, EngineResult};
+use crate::orchestrator::OrchestratorEngine;
+
+const PROVIDER_KEY_TTL_DAYS: i64 = 365;
+const LOGIN_START_WAIT: Duration = Duration::from_millis(800);
+const LOGIN_SUBMIT_WAIT: Duration = Duration::from_millis(600);
+const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_double_option_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+/// Non-secret provider-instance creation input. `api_key` is write-only: it is never
+/// serialized, persisted in SQLite, logged, or returned by any control-plane API.
+#[derive(Clone, Deserialize)]
+pub struct CreateProviderInstanceInput {
+    pub provider_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub auth_method: Option<ProviderAuthMethod>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env_var: Option<String>,
+}
+
+/// Provider-instance PATCH input with explicit double-option nullable fields.
+#[derive(Default, Clone, Deserialize)]
+pub struct UpdateProviderInstanceInput {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub auth_method: Option<ProviderAuthMethod>,
+    #[serde(default, deserialize_with = "deserialize_double_option_string")]
+    pub base_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_string")]
+    pub default_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_string")]
+    pub default_reasoning_effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_string")]
+    pub api_key_env_var: Option<Option<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+#[derive(Default, Clone, Deserialize)]
+pub struct ProviderLoginSubmitInput {
+    #[serde(default)]
+    pub callback_url: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub cancel: bool,
+}
+
+impl std::fmt::Debug for CreateProviderInstanceInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateProviderInstanceInput")
+            .field("provider_id", &self.provider_id)
+            .field("display_name", &self.display_name)
+            .field("has_api_key", &self.api_key.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for UpdateProviderInstanceInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateProviderInstanceInput")
+            .field("display_name", &self.display_name)
+            .field("api_key_present", &self.api_key.is_some())
+            .field("clear_api_key", &self.clear_api_key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ProviderLoginSubmitInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderLoginSubmitInput")
+            .field("has_callback_url", &self.callback_url.is_some())
+            .field("has_code", &self.code.is_some())
+            .field("cancel", &self.cancel)
+            .finish()
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CreateThreadExecutionOptions {
+    pub project_id: Option<String>,
+    pub provider: Option<String>,
+    pub provider_instance_id: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+pub(crate) fn load_provider_api_key_id_index(path: Option<&Path>) -> HashMap<String, String> {
+    let Some(path) = path else {
+        return HashMap::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, String>>(&text).unwrap_or_default()
+}
+
+fn validate_provider_id(provider_id: &str) -> EngineResult<()> {
+    let valid = !provider_id.trim().is_empty()
+        && provider_id.len() <= 128
+        && provider_id.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'_' | b':' | b'.')
+        })
+        && provider_id
+            .bytes()
+            .next()
+            .map(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            .unwrap_or(false);
+    if valid {
+        Ok(())
+    } else {
+        Err(EngineError::InvalidState(
+            "provider_id must be 1..=128 chars of lowercase ascii letters, digits, '-', '_', ':' or '.' and start alphanumeric".into(),
+        ))
+    }
+}
+
+fn validate_display_name(display_name: &str) -> EngineResult<()> {
+    if display_name.trim().is_empty()
+        || display_name.len() > 200
+        || display_name.chars().any(char::is_control)
+    {
+        return Err(EngineError::InvalidState(
+            "provider instance display_name must be 1..=200 chars without control characters"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_base_url(base_url: &str) -> EngineResult<String> {
+    if base_url.trim() != base_url
+        || base_url.is_empty()
+        || base_url.len() > 2048
+        || base_url.chars().any(char::is_control)
+    {
+        return Err(EngineError::InvalidState(
+            "provider base_url must be a compact http:// or https:// URL without control characters".into(),
+        ));
+    }
+    let parsed = url::Url::parse(base_url).map_err(|_| {
+        EngineError::InvalidState(
+            "provider base_url must be a valid http:// or https:// URL".into(),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(EngineError::InvalidState(
+            "provider base_url must use http:// or https:// and include a host".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EngineError::InvalidState(
+            "provider base_url must not contain embedded credentials".into(),
+        ));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn validate_api_key_env_var(name: &str) -> EngineResult<()> {
+    let mut bytes = name.bytes();
+    let valid_start = bytes
+        .next()
+        .map(|b| b.is_ascii_uppercase())
+        .unwrap_or(false);
+    let valid_rest = bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !valid_start || !valid_rest || name.len() > 128 {
+        return Err(EngineError::InvalidState(
+            "provider api_key_env_var must match [A-Z][A-Z0-9_]*".into(),
+        ));
+    }
+    if is_dangerous_env_var(name) {
+        return Err(EngineError::InvalidState(format!(
+            "provider api_key_env_var '{name}' is denied because it can alter process or loader behavior"
+        )));
+    }
+    Ok(())
+}
+
+fn is_dangerous_env_var(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "SHELL",
+        "USER",
+        "RUSTFLAGS",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "IFS",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "GCONV_PATH",
+        "HOSTALIASES",
+        "LOCALDOMAIN",
+        "NLSPATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "LD_DEBUG",
+        "LD_ORIGIN_PATH",
+        "LD_PROFILE",
+        "LD_USE_LOAD_BIAS",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    ];
+    EXACT.contains(&name)
+        || name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+        || name.starts_with("OPENSSL_")
+}
+
+fn binary_available(program: &str) -> bool {
+    if program.contains('/') || program.contains('\\') {
+        return Path::new(program).is_file();
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(program);
+        if !candidate.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            candidate
+                .metadata()
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
+fn provider_key_scope(instance_id: &str) -> SecretScope {
+    SecretScope {
+        thread_id: format!("provider_instance:{instance_id}"),
+        agent_id: "system".to_string(),
+        label: "api_key".to_string(),
+    }
+}
+
+fn invalid(message: impl Into<String>) -> EngineError {
+    EngineError::InvalidState(message.into())
+}
+
+impl OrchestratorEngine {
+    pub fn provider_auth_manager(&self) -> ProviderAuthManager {
+        self.provider_auth.clone()
+    }
+
+    pub fn provider_catalog(&self) -> Vec<ProviderCatalogEntry> {
+        let capabilities = self
+            .providers()
+            .list_capabilities()
+            .into_iter()
+            .map(|cap| (cap.provider_id.clone(), cap))
+            .collect::<HashMap<_, _>>();
+        let mut entries = Vec::new();
+        let builtins = [
+            (
+                "claude-code",
+                "Claude Code",
+                "Anthropic Claude Code CLI with hosted OAuth or vault API-key execution",
+                "claude",
+                vec![
+                    ProviderAuthMethod::CliHosted,
+                    ProviderAuthMethod::OAuthBrowser,
+                    ProviderAuthMethod::ApiKey,
+                ],
+                ProviderAuthMethod::CliHosted,
+                Some("ANTHROPIC_API_KEY"),
+                false,
+                None,
+                vec!["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+            ),
+            (
+                "codex",
+                "Codex",
+                "OpenAI Codex CLI with browser, device-code, or vault API-key execution",
+                "codex",
+                vec![
+                    ProviderAuthMethod::CliHosted,
+                    ProviderAuthMethod::OAuthBrowser,
+                    ProviderAuthMethod::DeviceCode,
+                    ProviderAuthMethod::ApiKey,
+                ],
+                ProviderAuthMethod::CliHosted,
+                Some("OPENAI_API_KEY"),
+                false,
+                None,
+                vec!["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
+            ),
+            (
+                "devin",
+                "Devin CLI",
+                "Devin CLI with browser, manual-token device flow, or vault API-key execution",
+                "devin",
+                vec![
+                    ProviderAuthMethod::CliHosted,
+                    ProviderAuthMethod::OAuthBrowser,
+                    ProviderAuthMethod::DeviceCode,
+                    ProviderAuthMethod::ApiKey,
+                ],
+                ProviderAuthMethod::CliHosted,
+                Some("DEVIN_API_KEY"),
+                false,
+                None,
+                vec!["swe-2-1-medium", "default"],
+            ),
+            (
+                "gemini",
+                "Gemini CLI",
+                "Gemini CLI using host credentials or a vault API key",
+                "gemini",
+                vec![ProviderAuthMethod::ApiKey],
+                ProviderAuthMethod::ApiKey,
+                Some("GEMINI_API_KEY"),
+                false,
+                None,
+                vec!["gemini-3-pro", "gemini-3-flash"],
+            ),
+            (
+                "opencode",
+                "OpenCode (ACP)",
+                "OpenCode ACP CLI with hosted sign-in or vault API-key execution",
+                "opencode",
+                vec![
+                    ProviderAuthMethod::CliHosted,
+                    ProviderAuthMethod::OAuthBrowser,
+                    ProviderAuthMethod::ApiKey,
+                ],
+                ProviderAuthMethod::CliHosted,
+                Some("OPENCODE_API_KEY"),
+                false,
+                None,
+                vec!["default"],
+            ),
+        ];
+
+        for (
+            id,
+            display,
+            description,
+            binary,
+            methods,
+            default_method,
+            env,
+            supports_base,
+            default_base,
+            models,
+        ) in builtins
+        {
+            let caps = capabilities.get(id);
+            entries.push(ProviderCatalogEntry {
+                provider_id: id.to_string(),
+                display_name: caps
+                    .map(|c| c.display_name.clone())
+                    .unwrap_or_else(|| display.to_string()),
+                description: description.to_string(),
+                category: "built_in".to_string(),
+                supported_auth_methods: methods,
+                default_auth_method: default_method,
+                api_key_env_var: env.map(str::to_string),
+                supports_base_url: supports_base,
+                default_base_url: default_base.map(str::to_string),
+                models: caps
+                    .map(|c| c.models.clone())
+                    .unwrap_or_else(|| models.iter().map(|m| (*m).to_string()).collect()),
+                binary_available: caps
+                    .map(|c| c.binary_available)
+                    .unwrap_or_else(|| binary_available(binary)),
+                supports_resume: caps.map(|c| c.supports_resume).unwrap_or(true),
+                supports_mcp: caps.map(|c| c.supports_mcp).unwrap_or(true),
+            });
+        }
+
+        let local_caps = capabilities.get("local");
+        entries.push(ProviderCatalogEntry {
+            provider_id: "local".to_string(),
+            display_name: local_caps
+                .map(|c| c.display_name.clone())
+                .unwrap_or_else(|| "Local LLM (Ollama / vLLM)".to_string()),
+            description: "OpenAI-compatible local endpoint with optional bearer key".to_string(),
+            category: "local".to_string(),
+            supported_auth_methods: vec![
+                ProviderAuthMethod::LocalEndpoint,
+                ProviderAuthMethod::ApiKey,
+            ],
+            default_auth_method: ProviderAuthMethod::LocalEndpoint,
+            api_key_env_var: Some("OPENAI_API_KEY".to_string()),
+            supports_base_url: true,
+            default_base_url: Some("http://127.0.0.1:11434/v1".to_string()),
+            models: local_caps
+                .map(|c| c.models.clone())
+                .unwrap_or_else(|| vec!["qwen2.5-coder:32b".into(), "deepseek-r1:32b".into()]),
+            binary_available: local_caps.map(|c| c.binary_available).unwrap_or_else(|| {
+                binary_available("ollama") || std::env::var("OPENSUI_LOCAL_OPENAI_URL").is_ok()
+            }),
+            supports_resume: local_caps.map(|c| c.supports_resume).unwrap_or(false),
+            supports_mcp: local_caps.map(|c| c.supports_mcp).unwrap_or(false),
+        });
+
+        for metadata in self.providers().acp_registry_metadata() {
+            let caps = capabilities.get(&metadata.provider_id);
+            let canonical_env =
+                canonical_api_key_env_var(&metadata.provider_id).map(str::to_string);
+            entries.push(ProviderCatalogEntry {
+                provider_id: metadata.provider_id.clone(),
+                display_name: metadata.display_name.clone(),
+                description: metadata.description.clone(),
+                category: "acp_registry".to_string(),
+                supported_auth_methods: vec![ProviderAuthMethod::CliHosted],
+                default_auth_method: ProviderAuthMethod::CliHosted,
+                api_key_env_var: canonical_env,
+                supports_base_url: false,
+                default_base_url: None,
+                models: caps
+                    .map(|c| c.models.clone())
+                    .unwrap_or_else(|| vec!["default".to_string()]),
+                binary_available: caps
+                    .map(|c| c.binary_available)
+                    .unwrap_or(metadata.installed),
+                supports_resume: caps.map(|c| c.supports_resume).unwrap_or(true),
+                supports_mcp: caps.map(|c| c.supports_mcp).unwrap_or(true),
+            });
+        }
+        entries.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        entries.dedup_by(|a, b| a.provider_id == b.provider_id);
+        entries
+    }
+
+    pub async fn list_provider_instances(
+        &self,
+    ) -> EngineResult<(Vec<ProviderInstance>, Vec<ProviderCatalogEntry>)> {
+        Ok((
+            self.db().list_provider_instances().await?,
+            self.provider_catalog(),
+        ))
+    }
+
+    fn catalog_entry(&self, provider_id: &str) -> Option<ProviderCatalogEntry> {
+        self.provider_catalog()
+            .into_iter()
+            .find(|entry| entry.provider_id == provider_id)
+    }
+
+    fn persist_provider_api_key_ids(&self) -> EngineResult<()> {
+        let Some(path) = &self.provider_api_key_index_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let guard = self
+            .provider_api_key_ids
+            .read()
+            .expect("provider api key id lock");
+        let body = serde_json::to_string(&*guard)?;
+        drop(guard);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn set_provider_api_key_id(&self, instance_id: &str, secret_id: &str) -> EngineResult<()> {
+        let previous = self
+            .provider_api_key_ids
+            .write()
+            .expect("provider api key id lock")
+            .insert(instance_id.to_string(), secret_id.to_string());
+        if let Err(err) = self.persist_provider_api_key_ids() {
+            // The replacement ciphertext is dropped by the caller on this error path.
+            // Restore the prior in-memory handle so a failed rotation cannot strand the
+            // still-valid old vault entry behind an opaque ID that only exists on disk.
+            let mut guard = self
+                .provider_api_key_ids
+                .write()
+                .expect("provider api key id lock");
+            if guard.get(instance_id).map(String::as_str) == Some(secret_id) {
+                if let Some(previous) = previous {
+                    guard.insert(instance_id.to_string(), previous);
+                } else {
+                    guard.remove(instance_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn clear_provider_api_key_id(&self, instance_id: &str) -> EngineResult<Option<String>> {
+        let removed = self
+            .provider_api_key_ids
+            .write()
+            .expect("provider api key id lock")
+            .remove(instance_id);
+        self.persist_provider_api_key_ids()?;
+        Ok(removed)
+    }
+
+    fn provider_api_key_id(&self, instance_id: &str) -> Option<String> {
+        self.provider_api_key_ids
+            .read()
+            .expect("provider api key id lock")
+            .get(instance_id)
+            .cloned()
+    }
+
+    async fn store_provider_api_key(
+        &self,
+        instance_id: &str,
+        api_key: &str,
+    ) -> EngineResult<String> {
+        if !has_minimum_secret_entropy(api_key) {
+            return Err(invalid(
+                "provider API key must contain at least 6 non-whitespace characters and at most 16 KiB",
+            ));
+        }
+        let secret_ref = self
+            .vault()
+            .store_secret(
+                provider_key_scope(instance_id),
+                api_key,
+                chrono::Duration::days(PROVIDER_KEY_TTL_DAYS),
+                false,
+            )
+            .map_err(EngineError::Vault)?;
+        if let Err(err) = self.set_provider_api_key_id(instance_id, &secret_ref.id) {
+            let _ = self.vault().drop_secret(&secret_ref.id);
+            return Err(err);
+        }
+        Ok(secret_ref.id)
+    }
+
+    fn redeem_provider_api_key(&self, instance: &ProviderInstance) -> EngineResult<String> {
+        let Some(secret_id) = self.provider_api_key_id(&instance.id) else {
+            return Err(invalid(format!(
+                "provider instance '{}' is marked has_api_key but its vault handle is missing",
+                instance.id
+            )));
+        };
+        let scope = provider_key_scope(&instance.id);
+        self.vault()
+            .resolve_secret_by_id_for_scope(&secret_id, &scope.thread_id, &scope.agent_id)
+            .map_err(|err| {
+                invalid(format!(
+                    "provider instance '{}' API key could not be redeemed from the vault: {err}",
+                    instance.id
+                ))
+            })
+    }
+
+    fn drop_provider_api_key(&self, instance_id: &str) -> EngineResult<()> {
+        // Durable non-secret state has already been committed by the caller. Drop the
+        // ciphertext even if the non-secret opaque-ID index cannot be rewritten; failing
+        // closed with an orphan handle is safer than retaining redeemable key material.
+        if let Some(id) = self.provider_api_key_id(instance_id) {
+            let _ = self.vault().drop_secret(&id);
+        }
+        self.clear_provider_api_key_id(instance_id)?;
+        Ok(())
+    }
+
+    async fn audit_provider_instance(
+        &self,
+        action: &str,
+        instance_id: &str,
+        payload: serde_json::Value,
+    ) {
+        let _ = self
+            .audit()
+            .record(
+                "user",
+                "owner",
+                action,
+                Some("provider_instance"),
+                Some(instance_id),
+                None,
+                None,
+                payload,
+            )
+            .await;
+    }
+
+    pub async fn create_provider_instance(
+        &self,
+        input: CreateProviderInstanceInput,
+    ) -> EngineResult<ProviderInstance> {
+        validate_provider_id(&input.provider_id)?;
+        validate_display_name(&input.display_name)?;
+        if self.catalog_entry(&input.provider_id).is_none() {
+            return Err(invalid(format!(
+                "provider '{}' is not present in the provider catalog",
+                input.provider_id
+            )));
+        }
+        let base_url = input
+            .base_url
+            .as_deref()
+            .map(validate_base_url)
+            .transpose()?;
+        let catalog_for_validation = self
+            .catalog_entry(&input.provider_id)
+            .expect("catalog checked above");
+        if base_url.is_some() && !catalog_for_validation.supports_base_url {
+            return Err(invalid(format!(
+                "provider '{}' does not support custom base_url",
+                input.provider_id
+            )));
+        }
+        if let Some(name) = input.api_key_env_var.as_deref() {
+            validate_api_key_env_var(name)?;
+        }
+        if let Some(key) = input.api_key.as_deref() {
+            if !has_minimum_secret_entropy(key) {
+                return Err(invalid(
+                    "provider API key must contain at least 6 non-whitespace characters and at most 16 KiB",
+                ));
+            }
+        }
+        let catalog = self
+            .catalog_entry(&input.provider_id)
+            .expect("catalog checked above");
+        let now = Utc::now();
+        let instance = ProviderInstance {
+            id: format!("pinst_{}", uuid::Uuid::new_v4().simple()),
+            provider_id: input.provider_id.clone(),
+            display_name: input.display_name.trim().to_string(),
+            auth_method: input.auth_method.unwrap_or(catalog.default_auth_method),
+            auth_state: ProviderAuthState::SignedOut,
+            account_label: None,
+            base_url,
+            default_model: input.default_model.filter(|v| !v.trim().is_empty()),
+            default_reasoning_effort: input
+                .default_reasoning_effort
+                .filter(|v| !v.trim().is_empty()),
+            enabled: input.enabled,
+            is_default: input.is_default,
+            has_api_key: input.api_key.is_some(),
+            api_key_env_var: input.api_key_env_var,
+            last_checked_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let created = self.db().create_provider_instance(&instance).await?;
+        if let Some(api_key) = input.api_key.as_deref() {
+            if let Err(err) = self.store_provider_api_key(&created.id, api_key).await {
+                let _ = self.db().delete_provider_instance(&created.id).await;
+                return Err(err);
+            }
+        }
+        self.audit_provider_instance(
+            "provider_instance.create",
+            &created.id,
+            json!({
+                "provider_id": created.provider_id,
+                "display_name": created.display_name,
+                "auth_method": created.auth_method.as_str(),
+                "enabled": created.enabled,
+                "is_default": created.is_default,
+                "has_api_key": created.has_api_key,
+                "base_url_configured": created.base_url.is_some(),
+            }),
+        )
+        .await;
+        Ok(created)
+    }
+
+    pub async fn update_provider_instance(
+        &self,
+        instance_id: &str,
+        input: UpdateProviderInstanceInput,
+    ) -> EngineResult<ProviderInstance> {
+        if input.api_key.is_some() && input.clear_api_key {
+            return Err(invalid("api_key and clear_api_key cannot be used together"));
+        }
+        let current = self.db().get_provider_instance(instance_id).await?;
+        let mut next = current.clone();
+        if let Some(display_name) = input.display_name {
+            validate_display_name(&display_name)?;
+            next.display_name = display_name.trim().to_string();
+        }
+        if let Some(method) = input.auth_method {
+            next.auth_method = method;
+        }
+        if let Some(value) = input.base_url {
+            next.base_url = value.as_deref().map(validate_base_url).transpose()?;
+            if next.base_url.is_some()
+                && !self
+                    .catalog_entry(&next.provider_id)
+                    .map(|entry| entry.supports_base_url)
+                    .unwrap_or(false)
+            {
+                return Err(invalid(format!(
+                    "provider '{}' does not support custom base_url",
+                    next.provider_id
+                )));
+            }
+        }
+        if let Some(value) = input.default_model {
+            next.default_model = value.filter(|v| !v.trim().is_empty());
+        }
+        if let Some(value) = input.default_reasoning_effort {
+            next.default_reasoning_effort = value.filter(|v| !v.trim().is_empty());
+        }
+        if let Some(value) = input.api_key_env_var {
+            if let Some(name) = value.as_deref() {
+                validate_api_key_env_var(name)?;
+            }
+            next.api_key_env_var = value;
+        }
+        if let Some(enabled) = input.enabled {
+            next.enabled = enabled;
+        }
+        if let Some(is_default) = input.is_default {
+            next.is_default = is_default;
+        }
+        if let Some(key) = input.api_key.as_deref() {
+            if !has_minimum_secret_entropy(key) {
+                return Err(invalid(
+                    "provider API key must contain at least 6 non-whitespace characters and at most 16 KiB",
+                ));
+            }
+            next.has_api_key = true;
+        }
+        if input.clear_api_key {
+            next.has_api_key = false;
+        }
+        next.updated_at = Utc::now();
+
+        // DB state is committed before any vault deletion/rotation. If storing the
+        // replacement key fails, the full prior row is restored before returning.
+        let updated = self.db().update_provider_instance(&next).await?;
+        if let Some(api_key) = input.api_key.as_deref() {
+            // Capture the prior ciphertext handle before storing: successful storage
+            // immediately replaces the write-only index entry with the new handle.
+            let previous_secret_id = self.provider_api_key_id(instance_id);
+            match self.store_provider_api_key(instance_id, api_key).await {
+                Ok(new_id) => {
+                    if let Some(old_id) = previous_secret_id {
+                        if old_id != new_id {
+                            let _ = self.vault().drop_secret(&old_id);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = self.db().update_provider_instance(&current).await;
+                    return Err(err);
+                }
+            }
+        } else if input.clear_api_key {
+            self.drop_provider_api_key(instance_id)?;
+        }
+        self.audit_provider_instance(
+            "provider_instance.update",
+            instance_id,
+            json!({
+                "provider_id": updated.provider_id,
+                "enabled": updated.enabled,
+                "is_default": updated.is_default,
+                "has_api_key": updated.has_api_key,
+                "api_key_rotated": input.api_key.is_some(),
+                "api_key_cleared": input.clear_api_key,
+                "base_url_configured": updated.base_url.is_some(),
+            }),
+        )
+        .await;
+        Ok(updated)
+    }
+
+    fn track_provider_auth_session(&self, instance_id: &str, session_id: &str) {
+        self.provider_auth_sessions
+            .lock()
+            .expect("provider auth session index lock")
+            .entry(instance_id.to_string())
+            .or_default()
+            .insert(session_id.to_string());
+    }
+
+    async fn cancel_provider_auth_sessions(&self, instance_id: &str) {
+        let sessions = self
+            .provider_auth_sessions
+            .lock()
+            .expect("provider auth session index lock")
+            .remove(instance_id)
+            .unwrap_or_default();
+        for session_id in sessions {
+            let _ = self.provider_auth.cancel_session(&session_id).await;
+        }
+    }
+
+    pub async fn delete_provider_instance(&self, instance_id: &str) -> EngineResult<bool> {
+        self.db().get_provider_instance(instance_id).await?;
+        self.cancel_provider_auth_sessions(instance_id).await;
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.db().pool().begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE threads SET provider_instance_id = NULL, provider_session_id = NULL, session_epoch = session_epoch + 1, updated_at = ? WHERE provider_instance_id = ?",
+        )
+        .bind(&now)
+        .bind(instance_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE agents SET primary_provider_instance_id = NULL, updated_at = ? WHERE primary_provider_instance_id = ?",
+        )
+        .bind(&now)
+        .bind(instance_id)
+        .execute(&mut *tx)
+        .await?;
+        let deleted = sqlx::query("DELETE FROM provider_instances WHERE id = ?")
+            .bind(instance_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        tx.commit().await?;
+        if deleted {
+            self.drop_provider_api_key(instance_id)?;
+            self.audit_provider_instance(
+                "provider_instance.delete",
+                instance_id,
+                json!({"deleted": true}),
+            )
+            .await;
+        }
+        Ok(deleted)
+    }
+
+    pub async fn probe_provider_instance(
+        &self,
+        instance_id: &str,
+    ) -> EngineResult<(ProviderInstance, Vec<String>, bool, String)> {
+        let instance = self.db().get_provider_instance(instance_id).await?;
+        let method_uses_api_key = matches!(
+            instance.auth_method,
+            ProviderAuthMethod::ApiKey | ProviderAuthMethod::LocalEndpoint
+        );
+        let vault_key_usable = method_uses_api_key
+            && instance.has_api_key
+            && self.redeem_provider_api_key(&instance).is_ok();
+        let api_key = if instance.provider_id == "local" && vault_key_usable {
+            Some(self.redeem_provider_api_key(&instance)?)
+        } else {
+            None
+        };
+        let mut outcome = self
+            .provider_auth
+            .probe_provider_with_api_key(
+                &instance.provider_id,
+                vault_key_usable,
+                instance.base_url.as_deref(),
+                api_key.as_deref(),
+            )
+            .await;
+        if instance.auth_method == ProviderAuthMethod::ApiKey {
+            // API-key execution never falls back to host CLI credentials, so the probe
+            // must describe only the vault-backed credential even when a host CLI is
+            // independently signed in on the operator machine.
+            if vault_key_usable {
+                outcome.auth_state = ProviderAuthState::SignedIn;
+                outcome.account_label = Some("Vault API Key".into());
+                outcome.summary = "vault API key is configured".into();
+            } else {
+                outcome.auth_state = ProviderAuthState::SignedOut;
+                outcome.account_label = None;
+                outcome.summary = "no usable vault API key is configured".into();
+            }
+        }
+        let updated = self
+            .db()
+            .update_provider_instance_auth_probe(
+                instance_id,
+                outcome.auth_state,
+                outcome.account_label.as_deref(),
+                Utc::now(),
+                outcome.error.as_deref(),
+            )
+            .await?;
+        self.audit_provider_instance(
+            "provider_instance.probe",
+            instance_id,
+            json!({
+                "provider_id": updated.provider_id,
+                "auth_state": updated.auth_state.as_str(),
+                "binary_available": outcome.binary_available,
+                "discovered_model_count": outcome.discovered_models.len(),
+                "summary": outcome.summary,
+            }),
+        )
+        .await;
+        Ok((
+            updated,
+            outcome.discovered_models,
+            outcome.binary_available,
+            outcome.summary,
+        ))
+    }
+
+    async fn wait_for_login_material(
+        &self,
+        session_id: &str,
+        budget: Duration,
+    ) -> EngineResult<ProviderAuthSessionPublic> {
+        let started = tokio::time::Instant::now();
+        loop {
+            let session = self
+                .provider_auth
+                .get_session(session_id)
+                .await
+                .ok_or_else(|| {
+                    EngineError::NotFound(format!("provider auth session {session_id}"))
+                })?;
+            if session.authorization_url.is_some()
+                || session.device_code.is_some()
+                || session.status.is_terminal()
+                || started.elapsed() >= budget
+            {
+                return Ok(session);
+            }
+            tokio::time::sleep(LOGIN_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn wait_for_login_terminal(
+        &self,
+        session_id: &str,
+        budget: Duration,
+    ) -> EngineResult<ProviderAuthSessionPublic> {
+        let started = tokio::time::Instant::now();
+        loop {
+            let session = self
+                .provider_auth
+                .get_session(session_id)
+                .await
+                .ok_or_else(|| {
+                    EngineError::NotFound(format!("provider auth session {session_id}"))
+                })?;
+            if session.status.is_terminal() || started.elapsed() >= budget {
+                return Ok(session);
+            }
+            tokio::time::sleep(LOGIN_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn ensure_oauth_tunnel_for_session(
+        &self,
+        session: ProviderAuthSessionPublic,
+    ) -> EngineResult<ProviderAuthSessionPublic> {
+        if session.oauth_tunnel_session_id.is_some() {
+            return Ok(session);
+        }
+        let (Some(url), Some(port)) = (session.authorization_url.as_deref(), session.callback_port)
+        else {
+            return Ok(session);
+        };
+        let tunnel = self
+            .oauth_tunnels
+            .register_session(&session.provider_id, port, url)?;
+        self.provider_auth
+            .set_oauth_tunnel_session_id(&session.session_id, &tunnel.session_id)
+            .await
+            .map_err(EngineError::ProviderAuth)
+    }
+
+    pub async fn start_provider_login(
+        &self,
+        instance_id: &str,
+        method: Option<ProviderAuthMethod>,
+    ) -> EngineResult<ProviderAuthSessionPublic> {
+        let instance = self.db().get_provider_instance(instance_id).await?;
+        if !instance.enabled {
+            return Err(invalid(format!(
+                "provider instance '{}' is disabled",
+                instance.display_name
+            )));
+        }
+        let method = method.unwrap_or(instance.auth_method);
+        let initial = self
+            .provider_auth
+            .start_login_session(instance_id, &instance.provider_id, method, None)
+            .await?;
+        self.track_provider_auth_session(instance_id, &initial.session_id);
+        let session = self
+            .wait_for_login_material(&initial.session_id, LOGIN_START_WAIT)
+            .await?;
+        let session = self.ensure_oauth_tunnel_for_session(session).await?;
+        let _ = self
+            .db()
+            .update_provider_instance_auth_probe(
+                instance_id,
+                ProviderAuthState::Pending,
+                instance.account_label.as_deref(),
+                Utc::now(),
+                None,
+            )
+            .await?;
+        self.audit_provider_instance(
+            "provider_instance.login_start",
+            instance_id,
+            json!({
+                "provider_id": instance.provider_id,
+                "method": method.as_str(),
+                "session_id": session.session_id,
+                "has_authorization_url": session.authorization_url.is_some(),
+                "has_device_code": session.device_code.is_some(),
+                "tunnel_registered": session.oauth_tunnel_session_id.is_some(),
+            }),
+        )
+        .await;
+        Ok(session)
+    }
+
+    async fn probe_completed_login_instance(
+        &self,
+        instance_id: &str,
+        method: ProviderAuthMethod,
+    ) -> EngineResult<ProviderInstance> {
+        let mut instance = self.db().get_provider_instance(instance_id).await?;
+        if instance.auth_method != method {
+            instance.auth_method = method;
+            instance.updated_at = Utc::now();
+            self.db().update_provider_instance(&instance).await?;
+        }
+        self.probe_provider_instance(instance_id).await.map(|v| v.0)
+    }
+
+    pub async fn poll_provider_login(
+        &self,
+        instance_id: &str,
+        session_id: &str,
+    ) -> EngineResult<(ProviderAuthSessionPublic, ProviderInstance)> {
+        let session = self
+            .provider_auth
+            .get_session(session_id)
+            .await
+            .ok_or_else(|| EngineError::NotFound(format!("provider auth session {session_id}")))?;
+        if session.instance_id != instance_id {
+            return Err(EngineError::NotFound(format!(
+                "provider auth session {session_id} for instance {instance_id}"
+            )));
+        }
+        let session = self.ensure_oauth_tunnel_for_session(session).await?;
+        let instance = if session.status == ProviderAuthSessionStatus::Completed {
+            self.probe_completed_login_instance(instance_id, session.method)
+                .await?
+        } else {
+            self.db().get_provider_instance(instance_id).await?
+        };
+        Ok((session, instance))
+    }
+
+    pub async fn submit_provider_login(
+        &self,
+        instance_id: &str,
+        session_id: &str,
+        input: ProviderLoginSubmitInput,
+    ) -> EngineResult<(ProviderAuthSessionPublic, ProviderInstance)> {
+        let mut session = self
+            .provider_auth
+            .get_session(session_id)
+            .await
+            .ok_or_else(|| EngineError::NotFound(format!("provider auth session {session_id}")))?;
+        if session.instance_id != instance_id {
+            return Err(EngineError::NotFound(format!(
+                "provider auth session {session_id} for instance {instance_id}"
+            )));
+        }
+
+        if input.cancel {
+            let _ = self.provider_auth.cancel_session(session_id).await?;
+            let instance = self.db().get_provider_instance(instance_id).await?;
+            if instance.auth_state == ProviderAuthState::Pending {
+                let _ = self
+                    .db()
+                    .update_provider_instance_auth_probe(
+                        instance_id,
+                        ProviderAuthState::SignedOut,
+                        instance.account_label.as_deref(),
+                        Utc::now(),
+                        None,
+                    )
+                    .await?;
+            }
+            let session = self
+                .provider_auth
+                .get_session(session_id)
+                .await
+                .ok_or_else(|| {
+                    EngineError::NotFound(format!("provider auth session {session_id}"))
+                })?;
+            let instance = self.db().get_provider_instance(instance_id).await?;
+            self.audit_provider_instance(
+                "provider_instance.login_cancel",
+                instance_id,
+                json!({"session_id": session_id}),
+            )
+            .await;
+            return Ok((session, instance));
+        }
+
+        if input.callback_url.is_some() && input.code.is_some() {
+            return Err(invalid(
+                "callback_url and code cannot be submitted together",
+            ));
+        }
+        if let Some(callback_url) = input.callback_url.as_deref() {
+            session = self.ensure_oauth_tunnel_for_session(session).await?;
+            let tunnel_id = session.oauth_tunnel_session_id.clone().ok_or_else(|| {
+                invalid("provider login session has no loopback OAuth tunnel registration")
+            })?;
+            self.oauth_tunnels
+                .submit_callback(&tunnel_id, callback_url)?;
+            let replay = self.oauth_tunnels.replay_callback(&tunnel_id).await?;
+            if !replay.success {
+                return Err(invalid(format!(
+                    "loopback OAuth callback replay returned HTTP {}",
+                    replay.status
+                )));
+            }
+        } else if let Some(code) = input.code.as_deref() {
+            self.provider_auth
+                .submit_stdin_secret(session_id, code)
+                .await?;
+        } else {
+            return Err(invalid("callback_url, code, or cancel=true is required"));
+        }
+
+        session = self
+            .wait_for_login_terminal(session_id, LOGIN_SUBMIT_WAIT)
+            .await?;
+        let instance = if session.status == ProviderAuthSessionStatus::Completed {
+            self.probe_completed_login_instance(instance_id, session.method)
+                .await?
+        } else {
+            self.db().get_provider_instance(instance_id).await?
+        };
+        self.audit_provider_instance(
+            "provider_instance.login_submit",
+            instance_id,
+            json!({
+                "session_id": session_id,
+                "used_callback_url": input.callback_url.is_some(),
+                "used_manual_code": input.code.is_some(),
+                "status": session.status.as_str(),
+            }),
+        )
+        .await;
+        Ok((session, instance))
+    }
+
+    pub async fn logout_provider_instance(
+        &self,
+        instance_id: &str,
+    ) -> EngineResult<ProviderInstance> {
+        let mut instance = self.db().get_provider_instance(instance_id).await?;
+        self.cancel_provider_auth_sessions(instance_id).await;
+        if matches!(
+            instance.auth_method,
+            ProviderAuthMethod::CliHosted
+                | ProviderAuthMethod::OAuthBrowser
+                | ProviderAuthMethod::DeviceCode
+        ) {
+            let _ = self
+                .provider_auth
+                .logout_provider_cli(&instance.provider_id)
+                .await;
+        }
+        instance.has_api_key = false;
+        instance.auth_state = ProviderAuthState::SignedOut;
+        instance.account_label = None;
+        instance.last_error = None;
+        instance.updated_at = Utc::now();
+        // Durable non-secret state is committed before vault ciphertext deletion.
+        let updated = self.db().update_provider_instance(&instance).await?;
+        self.drop_provider_api_key(instance_id)?;
+        self.audit_provider_instance(
+            "provider_instance.logout",
+            instance_id,
+            json!({"provider_id": updated.provider_id}),
+        )
+        .await;
+        Ok(updated)
+    }
+
+    pub(crate) async fn resolve_execution_provider_instance(
+        &self,
+        target_provider: &str,
+        pinned_instance_id: Option<&str>,
+    ) -> EngineResult<Option<ProviderInstance>> {
+        if let Some(instance_id) = pinned_instance_id {
+            let instance = self
+                .db()
+                .get_provider_instance(instance_id)
+                .await
+                .map_err(|_| {
+                    invalid(format!(
+                        "provider instance '{instance_id}' configured for this thread was not found"
+                    ))
+                })?;
+            if instance.provider_id != target_provider {
+                return Err(invalid(format!(
+                    "provider instance '{instance_id}' belongs to provider '{}' but this thread targets '{target_provider}'",
+                    instance.provider_id
+                )));
+            }
+            if !instance.enabled {
+                return Err(invalid(format!(
+                    "provider instance '{}' is disabled",
+                    instance.display_name
+                )));
+            }
+            return Ok(Some(instance));
+        }
+
+        let instances = self
+            .db()
+            .list_provider_instances()
+            .await?
+            .into_iter()
+            .filter(|instance| instance.provider_id == target_provider)
+            .collect::<Vec<_>>();
+        if instances.is_empty() {
+            // Legacy host-CLI fallback keeps pre-provider-instance deployments compatible.
+            return Ok(None);
+        }
+        if instances.iter().all(|instance| !instance.enabled) {
+            return Err(invalid(format!(
+                "all configured instances for provider '{target_provider}' are disabled"
+            )));
+        }
+        let default = self
+            .db()
+            .find_default_provider_instance(target_provider)
+            .await?
+            .filter(|instance| instance.enabled);
+        if default.is_none() {
+            return Err(invalid(format!(
+                "provider '{target_provider}' has configured instances but no enabled default instance; pin an instance explicitly or mark one enabled instance as default"
+            )));
+        }
+        Ok(default)
+    }
+
+    pub(crate) async fn inject_provider_instance_credentials(
+        &self,
+        req: &mut ProviderTurnRequest,
+        pinned_instance_id: Option<&str>,
+        credential_key: &str,
+    ) -> EngineResult<Option<ProviderInstance>> {
+        let Some(instance) = self
+            .resolve_execution_provider_instance(&req.provider, pinned_instance_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let method_uses_api_key = matches!(
+            instance.auth_method,
+            ProviderAuthMethod::ApiKey | ProviderAuthMethod::LocalEndpoint
+        );
+        req.allow_host_auth_files = !method_uses_api_key;
+        if instance.auth_method == ProviderAuthMethod::ApiKey && !instance.has_api_key {
+            return Err(invalid(format!(
+                "provider instance '{}' uses api_key authentication but has no vault-backed API key",
+                instance.id
+            )));
+        }
+        if method_uses_api_key && instance.has_api_key {
+            let secret = self.redeem_provider_api_key(&instance)?;
+            req.redaction.register_secret(&secret);
+            let env_var = instance
+                .api_key_env_var
+                .clone()
+                .or_else(|| canonical_api_key_env_var(&instance.provider_id).map(str::to_string))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "provider '{}' has no canonical API-key environment variable; set api_key_env_var explicitly",
+                        instance.provider_id
+                    ))
+                })?;
+            validate_api_key_env_var(&env_var)?;
+            self.turn_provider_credential_names
+                .lock()
+                .expect("turn provider credential lock")
+                .entry(credential_key.to_string())
+                .or_default()
+                .insert(env_var.clone());
+            req.secret_env.insert(env_var, secret);
+        }
+        if let Some(base_url) = &instance.base_url {
+            req.endpoint_url = Some(base_url.clone());
+        }
+        Ok(Some(instance))
+    }
+
+    async fn strip_provider_instance_credentials(
+        &self,
+        req: &mut ProviderTurnRequest,
+        credential_key: &str,
+    ) -> EngineResult<()> {
+        req.endpoint_url = None;
+        let mut names = canonical_env_names();
+        for instance in self.db().list_provider_instances().await? {
+            if let Some(custom) = instance.api_key_env_var {
+                names.insert(custom);
+            }
+        }
+        if let Some(injected) = self
+            .turn_provider_credential_names
+            .lock()
+            .expect("turn provider credential lock")
+            .get(credential_key)
+        {
+            names.extend(injected.iter().cloned());
+        }
+        req.secret_env.retain(|key, _| !names.contains(key));
+        Ok(())
+    }
+
+    /// Mirror ProviderRegistry's resume/failover semantics while re-resolving credentials
+    /// for every backup provider. Provider instance API keys therefore never leak across
+    /// a cross-provider failover boundary through cloned `secret_env`.
+    pub(crate) async fn execute_with_instance_failover<F>(
+        &self,
+        mut req: ProviderTurnRequest,
+        backup_chain: &[ModelTarget],
+        credential_key: &str,
+        pinned_instance_id: Option<&str>,
+        primary_instance_id: Option<String>,
+        handoff_builder: F,
+    ) -> Result<(String, String, opensui_acp::ProviderTurnResponse, bool, Option<String>), ProviderError>
+    where
+        F: Fn() -> String,
+    {
+        let primary_adapter = self.providers().get(&req.provider)?;
+        match primary_adapter.execute_turn(req.clone()).await {
+            Ok(resp) => Ok((req.provider, req.model, resp, false, primary_instance_id.clone())),
+            Err(ProviderError::SessionExpired { .. }) => {
+                req.resume_session_id = None;
+                let handoff = handoff_builder();
+                opensui_acp::upsert_portable_handoff_delta(&mut req.turn_context_deltas, &handoff);
+                req.portable_handoff = Some(handoff);
+                let resp = primary_adapter.execute_turn(req.clone()).await?;
+                Ok((req.provider, req.model, resp, false, primary_instance_id.clone()))
+            }
+            Err(ProviderError::UsageLimitExceeded {
+                provider,
+                resets_at,
+                message,
+            }) => {
+                if backup_chain.is_empty() {
+                    return Err(ProviderError::UsageLimitExceeded {
+                        provider,
+                        resets_at,
+                        message,
+                    });
+                }
+                let handoff = handoff_builder();
+                let mut last_err = ProviderError::UsageLimitExceeded {
+                    provider,
+                    resets_at,
+                    message,
+                };
+                for backup in backup_chain {
+                    if pinned_instance_id.is_some() && backup.provider != req.provider {
+                        // A pinned instance is an explicit account binding. Cross-provider
+                        // failover cannot persist that provider while retaining the pin,
+                        // so it is refused rather than silently rebinding the thread.
+                        continue;
+                    }
+                    let Ok(adapter) = self.providers().get(&backup.provider) else {
+                        continue;
+                    };
+                    let mut backup_req = req.clone();
+                    backup_req.provider = backup.provider.clone();
+                    backup_req.model = backup.model.clone();
+                    backup_req.reasoning_effort = backup.reasoning_effort.clone();
+                    backup_req.resume_session_id = None;
+                    opensui_acp::upsert_portable_handoff_delta(
+                        &mut backup_req.turn_context_deltas,
+                        &handoff,
+                    );
+                    backup_req.portable_handoff = Some(handoff.clone());
+                    if let Err(err) = self
+                        .strip_provider_instance_credentials(&mut backup_req, credential_key)
+                        .await
+                    {
+                        last_err = provider_control_execution_error(&backup.provider, err);
+                        continue;
+                    }
+                    let backup_instance = match self
+                        .inject_provider_instance_credentials(
+                            &mut backup_req,
+                            if backup.provider == req.provider {
+                                pinned_instance_id
+                            } else {
+                                None
+                            },
+                            credential_key,
+                        )
+                        .await
+                    {
+                        Ok(instance) => instance,
+                        Err(err) => {
+                            last_err = provider_control_execution_error(&backup.provider, err);
+                            continue;
+                        }
+                    };
+                    match adapter.execute_turn(backup_req).await {
+                        Ok(resp) => {
+                            return Ok((
+                                backup.provider.clone(),
+                                backup.model.clone(),
+                                resp,
+                                true,
+                                backup_instance.map(|instance| instance.id),
+                            ))
+                        }
+                        Err(err) => last_err = err,
+                    }
+                }
+                Err(last_err)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    pub async fn create_thread_with_options(
+        &self,
+        agent_id: &str,
+        title: &str,
+        repo_path: Option<&str>,
+        options: CreateThreadExecutionOptions,
+    ) -> EngineResult<Thread> {
+        let agent = self.db().get_agent(agent_id).await?;
+        let project = if let Some(project_id) = options.project_id.as_deref() {
+            Some(self.db().get_project(project_id).await?)
+        } else {
+            None
+        };
+        let effective_repo = repo_path
+            .map(str::to_string)
+            .or_else(|| project.as_ref().and_then(|p| p.repo_path.clone()));
+        let instance_id = options
+            .provider_instance_id
+            .clone()
+            .or_else(|| agent.primary_provider_instance_id.clone());
+        let instance = if let Some(id) = instance_id.as_deref() {
+            let instance = self.db().get_provider_instance(id).await?;
+            if !instance.enabled {
+                return Err(invalid(format!(
+                    "provider instance '{}' is disabled",
+                    instance.display_name
+                )));
+            }
+            Some(instance)
+        } else {
+            None
+        };
+        let provider = options
+            .provider
+            .clone()
+            .or_else(|| instance.as_ref().map(|i| i.provider_id.clone()))
+            .unwrap_or_else(|| agent.primary_provider.clone());
+        if provider.trim().is_empty() {
+            return Err(invalid("thread provider must not be empty"));
+        }
+        if let Some(instance) = &instance {
+            if instance.provider_id != provider {
+                return Err(invalid(format!(
+                    "provider instance '{}' belongs to provider '{}' but thread provider is '{}'",
+                    instance.id, instance.provider_id, provider
+                )));
+            }
+        }
+        let model = options
+            .model
+            .clone()
+            .or_else(|| instance.as_ref().and_then(|i| i.default_model.clone()))
+            .unwrap_or_else(|| agent.primary_model.clone());
+        let effort = options
+            .reasoning_effort
+            .clone()
+            .or_else(|| {
+                instance
+                    .as_ref()
+                    .and_then(|i| i.default_reasoning_effort.clone())
+            })
+            .unwrap_or_else(|| agent.reasoning_effort.clone());
+        let profile = match agent.execution_role {
+            ExecutionRole::Orchestrator => RuntimeInstructionsProfile::Orchestrator,
+            ExecutionRole::Specialist => RuntimeInstructionsProfile::Worker,
+        };
+
+        let created = if let Some(project) = &project {
+            self.db()
+                .create_project_bound_thread_tx(opensui_db::NewProjectBoundThreadTx {
+                    agent_id: agent.id.clone(),
+                    project_id: project.id.clone(),
+                    title: title.to_string(),
+                    runtime_instructions_profile: profile,
+                    permission_ceiling: agent.access_policy,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    reasoning_effort: effort.clone(),
+                    repo_path: effective_repo.clone(),
+                    lineage_event_type: "project.thread_created".to_string(),
+                    lineage_event_payload: json!({
+                        "project_id": project.id,
+                        "source": "thread_create_options",
+                    }),
+                })
+                .await?
+        } else {
+            let thread = self
+                .db()
+                .create_thread(
+                    &agent.id,
+                    None,
+                    RelationshipToParent::Root,
+                    title,
+                    profile,
+                    agent.access_policy,
+                    &provider,
+                    &model,
+                    &effort,
+                    effective_repo.as_deref(),
+                    effective_repo.as_deref(),
+                    None,
+                )
+                .await?;
+            self.db()
+                .append_event(
+                    Some(&thread.id),
+                    "thread.created",
+                    json!({"agent_id": agent.id, "title": title}),
+                )
+                .await?;
+            thread
+        };
+        let thread = self
+            .db()
+            .update_thread_execution(
+                &created.id,
+                &provider,
+                instance.as_ref().map(|i| i.id.as_str()),
+                &model,
+                &effort,
+                false,
+                Utc::now(),
+            )
+            .await?;
+        Ok(thread)
+    }
+
+    pub async fn update_thread_execution(
+        &self,
+        thread_id: &str,
+        req: UpdateThreadExecutionRequest,
+    ) -> EngineResult<Thread> {
+        // Execution-target patches must linearize with turn execution. A plain
+        // read-check-write race can otherwise pass while idle, land after a turn
+        // starts, and then be partially overwritten by that turn's final session
+        // commit. `try_lock_owned` preserves the required 409-while-working API:
+        // an active (or still-finalizing) turn owns the lease, so the patch fails
+        // fast instead of blocking the control plane.
+        let slot = self.turn_slot(thread_id);
+        let _execution_patch_lease = slot.lease.clone().try_lock_owned().map_err(|_| {
+            EngineError::Conflict(format!(
+                "thread '{thread_id}' is actively working and its execution target cannot be changed"
+            ))
+        })?;
+        let thread = self.db().get_thread(thread_id).await?;
+        if matches!(
+            thread.work_state,
+            WorkState::Working | WorkState::WaitingForChildren | WorkState::Compacting
+        ) {
+            return Err(EngineError::Conflict(format!(
+                "thread '{thread_id}' is actively working and its execution target cannot be changed"
+            )));
+        }
+        let provider = req.provider.unwrap_or_else(|| thread.provider.clone());
+        if provider.trim().is_empty() {
+            return Err(invalid("thread provider must not be empty"));
+        }
+        let provider_instance_id = match req.provider_instance_id {
+            Some(value) => value,
+            None => thread.provider_instance_id.clone(),
+        };
+        if let Some(instance_id) = provider_instance_id.as_deref() {
+            let instance = self.db().get_provider_instance(instance_id).await?;
+            if !instance.enabled {
+                return Err(invalid(format!(
+                    "provider instance '{}' is disabled",
+                    instance.display_name
+                )));
+            }
+            if instance.provider_id != provider {
+                return Err(invalid(format!(
+                    "provider instance '{instance_id}' belongs to provider '{}' but thread provider is '{provider}'",
+                    instance.provider_id
+                )));
+            }
+        }
+        let provider_changed = provider != thread.provider;
+        let instance_changed = provider_instance_id != thread.provider_instance_id;
+        let reset_session = req.reset_session || provider_changed || instance_changed;
+        let model = req.model.unwrap_or_else(|| thread.model.clone());
+        let effort = req
+            .reasoning_effort
+            .unwrap_or_else(|| thread.reasoning_effort.clone());
+        if model.trim().is_empty() || effort.trim().is_empty() {
+            return Err(invalid(
+                "thread model and reasoning_effort must not be empty",
+            ));
+        }
+        let updated = self
+            .db()
+            .update_thread_execution(
+                thread_id,
+                &provider,
+                provider_instance_id.as_deref(),
+                &model,
+                &effort,
+                reset_session,
+                Utc::now(),
+            )
+            .await?;
+        let _ = self
+            .audit()
+            .record(
+                "user",
+                "owner",
+                "thread.execution_update",
+                Some("thread"),
+                Some(thread_id),
+                Some(thread_id),
+                Some(&updated.agent_id),
+                json!({
+                    "provider": updated.provider,
+                    "provider_instance_id": updated.provider_instance_id,
+                    "model": updated.model,
+                    "reasoning_effort": updated.reasoning_effort,
+                    "reset_session": reset_session,
+                    "session_epoch": updated.session_epoch,
+                }),
+            )
+            .await;
+        self.emit_ws(WsServerEvent::ThreadUpdated {
+            thread: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    pub async fn update_agent(
+        &self,
+        agent_id: &str,
+        patch: UpdateAgentRequest,
+    ) -> EngineResult<Agent> {
+        let current = self.db().get_agent(agent_id).await?;
+        let result_provider = patch
+            .primary_provider
+            .clone()
+            .unwrap_or_else(|| current.primary_provider.clone());
+        let result_instance = match &patch.primary_provider_instance_id {
+            Some(value) => value.clone(),
+            None => current.primary_provider_instance_id.clone(),
+        };
+        if let Some(instance_id) = result_instance.as_deref() {
+            let instance = self.db().get_provider_instance(instance_id).await?;
+            if !instance.enabled {
+                return Err(invalid(format!(
+                    "provider instance '{}' is disabled",
+                    instance.display_name
+                )));
+            }
+            if instance.provider_id != result_provider {
+                return Err(invalid(format!(
+                    "provider instance '{instance_id}' belongs to provider '{}' but agent provider is '{result_provider}'",
+                    instance.provider_id
+                )));
+            }
+        }
+        let agent = self.db().update_agent_full(agent_id, patch).await?;
+        let _ = self
+            .audit()
+            .record(
+                "user",
+                "owner",
+                "agent.update",
+                Some("agent"),
+                Some(agent_id),
+                None,
+                Some(agent_id),
+                json!({
+                    "name": agent.name,
+                    "provider": agent.primary_provider,
+                    "provider_instance_id": agent.primary_provider_instance_id,
+                    "model": agent.primary_model,
+                    "reasoning_effort": agent.reasoning_effort,
+                }),
+            )
+            .await;
+        self.broadcast_ws(WsServerEvent::AgentStatusChanged {
+            agent_id: agent.id.clone(),
+            status: agent.status,
+            active_children: 0,
+        });
+        Ok(agent)
+    }
+
+    pub async fn list_agents_filtered(&self, include_archived: bool) -> EngineResult<Vec<Agent>> {
+        Ok(self.db().list_agents_filtered(include_archived).await?)
+    }
+
+    pub async fn archive_agent(&self, agent_id: &str, force: bool) -> EngineResult<Agent> {
+        let threads = self.db().list_threads(Some(agent_id)).await?;
+        let active = threads
+            .iter()
+            .filter(|thread| {
+                matches!(
+                    thread.work_state,
+                    WorkState::Working | WorkState::WaitingForChildren | WorkState::Compacting
+                )
+            })
+            .map(|thread| thread.id.clone())
+            .collect::<Vec<_>>();
+        if !active.is_empty() && !force {
+            return Err(EngineError::Conflict(format!(
+                "agent '{agent_id}' has active threads and cannot be archived without force: {}",
+                active.join(", ")
+            )));
+        }
+        if force {
+            let _ = self
+                .db()
+                .update_agent_status(agent_id, AgentStatus::Paused)
+                .await;
+            for thread in &threads {
+                if let Some(worktree) = thread.worktree_path.as_deref() {
+                    if Path::new(worktree).is_dir() {
+                        let _ = opensui_worktree::CheckpointManager::capture(
+                            worktree,
+                            &thread.id,
+                            Utc::now().timestamp_micros(),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        let agent = self.db().archive_agent(agent_id, Utc::now()).await?;
+        let _ = self
+            .audit()
+            .record(
+                "user",
+                "owner",
+                "agent.archive",
+                Some("agent"),
+                Some(agent_id),
+                None,
+                Some(agent_id),
+                json!({"force": force, "active_thread_count": active.len()}),
+            )
+            .await;
+        self.broadcast_ws(WsServerEvent::AgentStatusChanged {
+            agent_id: agent.id.clone(),
+            status: agent.status,
+            active_children: 0,
+        });
+        Ok(agent)
+    }
+
+    pub async fn restore_agent(&self, agent_id: &str) -> EngineResult<Agent> {
+        let agent = self.db().restore_agent(agent_id, Utc::now()).await?;
+        let _ = self
+            .audit()
+            .record(
+                "user",
+                "owner",
+                "agent.restore",
+                Some("agent"),
+                Some(agent_id),
+                None,
+                Some(agent_id),
+                json!({"restored": true}),
+            )
+            .await;
+        self.broadcast_ws(WsServerEvent::AgentStatusChanged {
+            agent_id: agent.id.clone(),
+            status: agent.status,
+            active_children: 0,
+        });
+        Ok(agent)
+    }
+
+    pub async fn uninstall_acp_agent(
+        &self,
+        agent_id: &str,
+    ) -> EngineResult<(bool, opensui_acp::AcpRegistryCatalogSnapshot)> {
+        let manager = self
+            .acp_registry()
+            .ok_or_else(|| invalid("ACP registry manager is not attached to this engine"))?;
+        let uninstalled = manager.uninstall_agent(agent_id)?;
+        self.refresh_acp_registry_providers();
+        let catalog = manager.catalog_snapshot();
+        let _ = self
+            .audit()
+            .record(
+                "user",
+                "owner",
+                "acp_registry.agent_uninstall",
+                Some("acp_agent"),
+                Some(agent_id),
+                None,
+                None,
+                json!({"uninstalled": uninstalled}),
+            )
+            .await;
+        self.broadcast_ws(WsServerEvent::AcpRegistryUpdated {
+            action: "agent_uninstalled".into(),
+            agent_id: Some(agent_id.into()),
+            version: None,
+            details: json!({"uninstalled": uninstalled}),
+        });
+        Ok((uninstalled, catalog))
+    }
+
+    pub async fn update_acp_agent_config(
+        &self,
+        agent_id: &str,
+        req: AcpAgentConfigUpdateRequest,
+    ) -> EngineResult<(
+        Option<opensui_acp::AcpAgentOverride>,
+        opensui_acp::AcpRegistryCatalogSnapshot,
+    )> {
+        let manager = self
+            .acp_registry()
+            .ok_or_else(|| invalid("ACP registry manager is not attached to this engine"))?;
+        let reset_override = req.reset_override;
+        let mut override_entry = manager.update_agent_override(
+            agent_id,
+            req.disabled,
+            req.pinned_version,
+            req.reset_override,
+        )?;
+        if reset_override {
+            override_entry = None;
+        }
+        self.refresh_acp_registry_providers();
+        let catalog = manager.catalog_snapshot();
+        let _ = self
+            .audit()
+            .record(
+                "user",
+                "owner",
+                "acp_registry.agent_config_update",
+                Some("acp_agent"),
+                Some(agent_id),
+                None,
+                None,
+                json!({
+                    "disabled": override_entry.as_ref().map(|entry| entry.disabled),
+                    "pinned_version_present": override_entry.as_ref().and_then(|entry| entry.pinned_or_version().map(|_| true)).unwrap_or(false),
+                    "reset_override": req.reset_override,
+                }),
+            )
+            .await;
+        self.broadcast_ws(WsServerEvent::AcpRegistryUpdated {
+            action: "agent_config_updated".into(),
+            agent_id: Some(agent_id.into()),
+            version: None,
+            details: json!({"configured": override_entry.is_some()}),
+        });
+        Ok((override_entry, catalog))
+    }
+
+    pub async fn validate_directory(&self, path: &str) -> EngineResult<ValidateDirResponse> {
+        if path.trim().is_empty() || path.contains('\0') {
+            return Err(invalid(
+                "directory path must be non-empty and must not contain NUL",
+            ));
+        }
+        let raw = PathBuf::from(path);
+        if !raw.is_absolute() {
+            return Ok(ValidateDirResponse {
+                valid: false,
+                exists: false,
+                is_dir: false,
+                is_git_repo: false,
+                canonical_path: None,
+                git_branch: None,
+                message: "path must be absolute".to_string(),
+            });
+        }
+        let metadata = match tokio::fs::metadata(&raw).await {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                return Ok(ValidateDirResponse {
+                    valid: false,
+                    exists: false,
+                    is_dir: false,
+                    is_git_repo: false,
+                    canonical_path: None,
+                    git_branch: None,
+                    message: "path does not exist".to_string(),
+                })
+            }
+        };
+        if !metadata.is_dir() {
+            return Ok(ValidateDirResponse {
+                valid: false,
+                exists: true,
+                is_dir: false,
+                is_git_repo: false,
+                canonical_path: None,
+                git_branch: None,
+                message: "path exists but is not a directory".to_string(),
+            });
+        }
+        let canonical = tokio::fs::canonicalize(&raw).await?;
+        let canonical_string = canonical.to_string_lossy().to_string();
+        let inside_work_tree = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&canonical)
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output(),
+        )
+        .await;
+        let is_git_repo = canonical.join(".git").exists()
+            || matches!(
+                inside_work_tree,
+                Ok(Ok(output)) if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+            );
+        let mut git_branch = None;
+        if is_git_repo {
+            let branch = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&canonical)
+                    .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .output(),
+            )
+            .await;
+            if let Ok(Ok(output)) = branch {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !text.is_empty() && text != "HEAD" {
+                        git_branch = Some(text);
+                    }
+                }
+            }
+        }
+        Ok(ValidateDirResponse {
+            valid: true,
+            exists: true,
+            is_dir: true,
+            is_git_repo,
+            canonical_path: Some(canonical_string),
+            git_branch,
+            message: if is_git_repo {
+                "valid git repository directory".to_string()
+            } else {
+                "valid directory (not a git repository)".to_string()
+            },
+        })
+    }
+}
+
+fn canonical_env_names() -> std::collections::HashSet<String> {
+    [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "DEVIN_API_KEY",
+        "OPENCODE_API_KEY",
+        "LOCAL_API_KEY",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn provider_control_execution_error(provider: &str, err: EngineError) -> ProviderError {
+    ProviderError::ExecutionFailed {
+        provider: provider.to_string(),
+        message: err.to_string(),
+    }
+}

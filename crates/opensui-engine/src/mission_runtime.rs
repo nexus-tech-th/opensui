@@ -861,6 +861,14 @@ impl OrchestratorEngine {
         thread_id: &str,
         body: &Value,
     ) -> EngineResult<Value> {
+        // Fire the operator's cancellation intent before any database or checkpoint work.
+        // In-memory SQLite tests and busy production daemons can serialize the metadata
+        // read behind a non-yielding provider adapter; cancellation must not wait behind
+        // either. Even if takeover creation later fails, cancelling active agent work is
+        // the safe fail-closed interpretation of an explicit takeover request.
+        let slot = self.turn_slot(thread_id);
+        slot.takeover_intent.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cancelled = self.cancel_active_turn(thread_id);
         let thread = self.db().get_thread(thread_id).await?;
         let now = Utc::now();
         let mut machine = TakeoverLeaseStateMachine::new(thread_id, now);
@@ -902,12 +910,12 @@ impl OrchestratorEngine {
         // turn to finish. Then insert the takeover record INSIDE the per-thread commit
         // gate: turn commits re-check takeover status under the same gate, so insertion
         // and commit writes are fully linearized and zero post-takeover writes can race.
-        let cancelled = self.cancel_active_turn(thread_id);
-        let slot = self.turn_slot(thread_id);
         {
             let _commit_guard = slot.commit_gate.lock().await;
             self.mission_repo.insert_human_takeover(&takeover).await?;
         }
+        // Keep the in-memory intent set for the whole human-control lifetime. It is
+        // cleared only when resume reconciliation commits the terminal takeover state.
         self.db()
             .append_event(
                 Some(thread_id),
@@ -977,7 +985,6 @@ impl OrchestratorEngine {
             .takeover
             .clone()
             .ok_or_else(|| EngineError::InvalidState("takeover state missing".into()))?;
-        self.mission_repo.update_human_takeover(&stored).await?;
         if let Some(delta) = &stored.takeover_delta {
             let redacted = self.redaction().redact_json(&serde_json::to_value(delta)?);
             let text = format!(
@@ -995,6 +1002,12 @@ impl OrchestratorEngine {
                     json!({"takeover_id": stored.id}),
                 )
                 .await?;
+        }
+        self.mission_repo.update_human_takeover(&stored).await?;
+        if stored.status == TakeoverStatus::Completed {
+            self.turn_slot(&stored.thread_id)
+                .takeover_intent
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(json!({"takeover": stored, "lease": machine.lease}))
     }

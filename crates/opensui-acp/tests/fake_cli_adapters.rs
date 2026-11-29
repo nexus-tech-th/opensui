@@ -62,6 +62,7 @@ fn request(workspace: PathBuf, tier: SandboxTier) -> ProviderTurnRequest {
         sandbox_tier: tier,
         redaction: RedactionRegistry::new(),
         secret_env: BTreeMap::new(),
+        allow_host_auth_files: true,
         on_delta: None,
     }
 }
@@ -840,4 +841,54 @@ printf '%s\n' '{"type":"result","response":"ok"}'
     plan_req.permission_ceiling = AccessPolicy::WorkspaceOnly;
     GeminiCliAdapter.execute_turn(plan_req).await.unwrap();
     assert_eq!(read(&ws.join("trust-env.txt")), "false");
+}
+
+#[tokio::test]
+async fn api_key_isolated_execution_hides_host_claude_oauth_file_in_tier0() {
+    let _g = PATH_LOCK.lock().await;
+    let (_t, ws, bin) = fixture();
+    write_fake(
+        &bin,
+        "claude",
+        r#"#!/bin/sh
+cat >/dev/null
+if [ -f "$HOME/.claude/.credentials.json" ]; then printf yes > credential-visible.txt; else printf no > credential-visible.txt; fi
+printf '%s
+' '{"type":"result","session_id":"claude-session-auth","result":"done","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    );
+    let _p = FakePath::install(&bin);
+    let host_home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(host_home.path().join(".claude")).unwrap();
+    std::fs::write(
+        host_home.path().join(".claude/.credentials.json"),
+        "{\"token\":\"host-oauth-secret-do-not-use\"}",
+    )
+    .unwrap();
+    let old_home = std::env::var("HOME").ok();
+    std::env::set_var("HOME", host_home.path());
+    struct HomeRestore(Option<String>);
+    impl Drop for HomeRestore {
+        fn drop(&mut self) {
+            if let Some(home) = &self.0 {
+                std::env::set_var("HOME", home);
+            }
+        }
+    }
+    let _home_restore = HomeRestore(old_home);
+
+    let mut isolated = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    isolated.allow_host_auth_files = false;
+    isolated
+        .secret_env
+        .insert("ANTHROPIC_API_KEY".into(), "vault-key-1234567890".into());
+    let r = ClaudeCliAdapter.execute_turn(isolated).await.unwrap();
+    assert_eq!(r.provider_session_id, "claude-session-auth");
+    assert_eq!(read(&ws.join("credential-visible.txt")), "no");
+
+    let mut hosted = request(ws.clone(), SandboxTier::Tier0LocalTrusted);
+    hosted.allow_host_auth_files = true;
+    let r = ClaudeCliAdapter.execute_turn(hosted).await.unwrap();
+    assert_eq!(r.provider_session_id, "claude-session-auth");
+    assert_eq!(read(&ws.join("credential-visible.txt")), "yes");
 }

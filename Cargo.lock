@@ -1741,6 +1741,7 @@ dependencies = [
  "axum",
  "clap",
  "flate2",
+ "libc",
  "opensui-acp",
  "opensui-connect",
  "opensui-db",
@@ -1851,6 +1852,7 @@ dependencies = [
  "tokio",
  "tracing",
  "ts-rs",
+ "url",
  "uuid",
 ]
 

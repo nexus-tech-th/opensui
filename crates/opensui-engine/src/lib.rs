@@ -5,6 +5,7 @@ pub mod mission_runtime;
 pub mod orchestrator;
 pub mod projects_channels;
 pub mod prompts;
+pub mod provider_control;
 pub mod runtime_services;
 pub mod verifier;
 

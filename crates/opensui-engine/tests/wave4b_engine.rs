@@ -883,8 +883,15 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
         "Mock",
         vec!["mock-model".into()],
         Arc::new(move |req| {
-            // Slow provider: the takeover lands while execution is in flight.
+            // Slow provider: the takeover lands while execution is in flight. Because
+            // this adapter performs non-yielding synchronous work, Tokio cannot drop it
+            // at the exact abort instant; it then deliberately emits a late delta. The
+            // engine's cancellation output gate must suppress that delta rather than
+            // broadcasting or batching it after human control begins.
             std::thread::sleep(std::time::Duration::from_millis(400));
+            if let Some(on_delta) = &req.on_delta {
+                on_delta("late post-takeover provider output".into());
+            }
             Ok(response(&req, "slow completion"))
         }),
     )));
@@ -937,6 +944,17 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
             .await
             .unwrap();
     assert_eq!(usage_count, 0, "post-takeover usage row committed");
+    let stream_chunk_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM orchestration_events WHERE thread_id = ? AND event_type = 'stream.chunk'",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        stream_chunk_count, 0,
+        "post-takeover provider delta persisted as a stream chunk"
+    );
 }
 
 /// P1-3: invalid structured output escaping the closed loop routes to the terminal

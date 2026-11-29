@@ -872,6 +872,7 @@ fn protocol_request(workspace: PathBuf, policy: AccessPolicy) -> ProviderTurnReq
         sandbox_tier: SandboxTier::Tier0LocalTrusted,
         redaction: opensui_vault::RedactionRegistry::new(),
         secret_env: std::collections::BTreeMap::new(),
+        allow_host_auth_files: true,
         on_delta: None,
     }
 }

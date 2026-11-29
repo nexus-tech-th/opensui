@@ -1,0 +1,1099 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use axum::body::to_bytes;
+use axum::http::{Method, StatusCode};
+use opensui_acp::{
+    AcpRegistryManager, MockProviderAdapter, ProviderError, ProviderRegistry, ProviderTurnResponse,
+    TokenUsage,
+};
+use opensui_db::Database;
+use opensui_engine::OrchestratorEngine;
+use opensui_protocol::*;
+use opensui_server::build_router;
+use opensui_vault::{RedactionRegistry, SecretBroker};
+use serde_json::{json, Value};
+use sqlx::Row;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tower::ServiceExt;
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+type CapturedTurns = Arc<Mutex<Vec<(String, BTreeMap<String, String>, Option<String>)>>>;
+
+struct Fixture {
+    tmp: TempDir,
+    engine: Arc<OrchestratorEngine>,
+    router: axum::Router,
+    captured: CapturedTurns,
+}
+
+fn init_git_repo(path: &Path) {
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::write(path.join("src/lib.rs"), "pub fn e2e() -> bool { true }\n").unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "OpenSUI Test"],
+        vec!["config", "user.email", "test@opensui.local"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init"],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(path)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn write_acp_cache(root: &Path, version: &str) {
+    let registry_dir = root.join("acp-registry");
+    std::fs::create_dir_all(&registry_dir).unwrap();
+    std::fs::write(
+        registry_dir.join("registry.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": "1.0.0",
+            "agents": [{
+                "id": "demo-agent",
+                "name": "Demo ACP Agent",
+                "version": version,
+                "description": "Hermetic package-only test agent",
+                "authors": ["OpenSUI Test"],
+                "license": "MIT",
+                "license_url": "https://example.invalid/license",
+                "distribution": {
+                    "npx": {"package": format!("demo-agent@{version}"), "args": ["--acp"]}
+                }
+            }],
+            "extensions": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn mock_adapter(provider_id: &'static str, captured: CapturedTurns) -> MockProviderAdapter {
+    MockProviderAdapter::new(
+        provider_id,
+        format!("Mock {provider_id}"),
+        vec![format!("{provider_id}-mock-model")],
+        Arc::new(move |req| {
+            captured.lock().unwrap().push((
+                req.provider.clone(),
+                req.secret_env.clone(),
+                req.endpoint_url.clone(),
+            ));
+            let echoed_secrets = req
+                .secret_env
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            Ok(ProviderTurnResponse {
+                provider_session_id: format!("sess_{}", uuid::Uuid::new_v4().simple()),
+                assistant_text: format!(
+                    "mock completed endpoint={:?} echoed_secrets={echoed_secrets}",
+                    req.endpoint_url
+                ),
+                usage: TokenUsage {
+                    uncached_input_tokens: 32,
+                    cached_input_tokens: 0,
+                    output_tokens: 24,
+                    reasoning_tokens: 0,
+                },
+                resumed_existing_session: req.resume_session_id.is_some(),
+                structured_output: None,
+                metadata: json!({"mock": true}),
+            })
+        }),
+    )
+}
+
+async fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    init_git_repo(&tmp.path().join("repo"));
+    let db = Database::connect_file(tmp.path().join("state.sqlite"))
+        .await
+        .unwrap();
+    let captured: CapturedTurns = Arc::new(Mutex::new(Vec::new()));
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(mock_adapter("claude-code", Arc::clone(&captured))));
+    providers.register(Arc::new(mock_adapter("codex", Arc::clone(&captured))));
+    providers.register(Arc::new(mock_adapter("local", Arc::clone(&captured))));
+    providers.register(Arc::new(MockProviderAdapter::echo("devin")));
+    let redaction = RedactionRegistry::new();
+    let vault = SecretBroker::new_file_backed(
+        tmp.path().join("vault/master.key"),
+        tmp.path().join("vault/secrets.json"),
+        redaction.clone(),
+    )
+    .unwrap();
+    let engine = OrchestratorEngine::new_with_security(
+        db,
+        providers,
+        tmp.path().join("worktrees"),
+        redaction,
+        Some("http://127.0.0.1:4310/mcp".into()),
+        None,
+        None,
+        Some(vault),
+        Some(TOKEN.to_string()),
+    );
+    write_acp_cache(tmp.path(), "1.0.0");
+    let acp_manager = Arc::new(
+        AcpRegistryManager::with_registry_url(tmp.path(), "http://127.0.0.1:9/registry.json")
+            .allow_insecure_loopback_for_tests(),
+    );
+    engine.attach_acp_registry(acp_manager);
+    let router = build_router(Arc::clone(&engine));
+    Fixture {
+        tmp,
+        engine,
+        router,
+        captured,
+    }
+}
+
+async fn request(
+    router: &axum::Router,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, String, Value) {
+    let mut builder = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "127.0.0.1:4310")
+        .header("authorization", format!("Bearer {TOKEN}"));
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(axum::body::Body::from(
+            body.map(|value| serde_json::to_vec(&value).unwrap())
+                .unwrap_or_default(),
+        ))
+        .unwrap();
+    let response = router.clone().oneshot(req).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    (status, text, json)
+}
+
+macro_rules! api {
+    ($router:expr, $method:expr, $path:expr, $body:expr, $expect:expr) => {{
+        let (status, text, value) = request($router, $method, $path, $body).await;
+        assert_eq!(
+            status, $expect,
+            "{} {} -> {}: {}",
+            $method, $path, status, text
+        );
+        value
+    }};
+}
+
+fn agent_request(repo_path: &str) -> CreateAgentRequest {
+    CreateAgentRequest {
+        name: "Mizu".into(),
+        role_title: "Principal Orchestrator".into(),
+        execution_role: ExecutionRole::Orchestrator,
+        workspace_path: repo_path.into(),
+        standing_instructions: "Verify everything.".into(),
+        droplet_config: SuiDropletConfig::default(),
+        primary_provider: "claude-code".into(),
+        primary_provider_instance_id: None,
+        primary_model: "claude-code-mock-model".into(),
+        reasoning_effort: "high".into(),
+        backup_models: vec![],
+        delegation_policy: DelegationPolicy::default(),
+        access_policy: AccessPolicy::AutonomousPr,
+        busy_message_mode: BusyMessageMode::Queue,
+        handoff_token_cap: 8_000,
+        auto_compact_threshold_pct: 75,
+    }
+}
+
+async fn create_agent(fixture: &Fixture) -> Value {
+    let repo = fixture
+        .tmp
+        .path()
+        .join("repo")
+        .to_string_lossy()
+        .to_string();
+    api!(
+        &fixture.router,
+        Method::POST,
+        "/api/agents",
+        Some(serde_json::to_value(agent_request(&repo)).unwrap()),
+        StatusCode::CREATED
+    )
+}
+
+async fn create_instance(
+    fixture: &Fixture,
+    display_name: &str,
+    api_key: Option<&str>,
+    base_url: Option<&str>,
+) -> (String, Value) {
+    let (status, text, value) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id": "claude-code",
+            "display_name": display_name,
+            "auth_method": "api_key",
+            "base_url": base_url,
+            "enabled": true,
+            "is_default": true,
+            "api_key": api_key,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create instance: {text}");
+    (text, value["instance"].clone())
+}
+
+async fn assert_sqlite_lacks(db: &Database, secret: &str) {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    for table in tables {
+        let rows = sqlx::query(&format!("SELECT * FROM \"{table}\""))
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        for row in rows {
+            for ix in 0..row.len() {
+                if let Ok(Some(value)) = row.try_get::<Option<String>, _>(ix) {
+                    assert!(
+                        !value.contains(secret),
+                        "provider secret leaked in SQLite table {table}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn vault_file_text(fixture: &Fixture) -> String {
+    std::fs::read_to_string(fixture.tmp.path().join("vault/secrets.json")).unwrap_or_default()
+}
+
+fn vault_secret_ids(fixture: &Fixture) -> Vec<String> {
+    let text = vault_file_text(fixture);
+    serde_json::from_str::<Value>(&text)
+        .unwrap_or(Value::Null)
+        .as_object()
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn provider_index_secret_id(fixture: &Fixture, instance_id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(fixture.tmp.path().join("provider-secret-ids.json"))
+        .unwrap_or_default();
+    serde_json::from_str::<Value>(&text)
+        .ok()?
+        .get(instance_id)?
+        .as_str()
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn provider_instance_crud_vault_rotation_and_delete_are_write_only() {
+    let fixture = fixture().await;
+    let key_one = "sk-provider-one-7f3a9c-secret";
+    let key_two = "sk-provider-two-91bc42-rotated";
+    let (create_text, instance) =
+        create_instance(&fixture, "Primary Claude", Some(key_one), None).await;
+    assert!(!create_text.contains(key_one));
+    assert_eq!(instance["has_api_key"], true);
+    assert!(instance.get("api_key").is_none());
+    let instance_id = instance["id"].as_str().unwrap().to_string();
+
+    let (status, list_text, list) = request(
+        &fixture.router,
+        Method::GET,
+        "/api/provider-instances",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!list_text.contains(key_one));
+    assert!(list["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == instance_id));
+    assert!(list["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["provider_id"] == "claude-code"));
+    assert_sqlite_lacks(fixture.engine.db(), key_one).await;
+    assert!(!vault_file_text(&fixture).contains(key_one));
+    let old_secret_id = provider_index_secret_id(&fixture, &instance_id)
+        .expect("created instance must have an opaque vault secret id");
+    assert!(vault_secret_ids(&fixture).contains(&old_secret_id));
+
+    let agent = create_agent(&fixture).await;
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({
+            "agent_id": agent_id,
+            "title": "provider reference cleanup",
+            "provider_instance_id": instance_id,
+        })),
+        StatusCode::CREATED
+    );
+    assert_eq!(thread["provider_instance_id"], instance_id);
+    let patched_agent = api!(
+        &fixture.router,
+        Method::PATCH,
+        &format!("/api/agents/{agent_id}"),
+        Some(json!({"primary_provider_instance_id": instance_id})),
+        StatusCode::OK
+    );
+    assert_eq!(patched_agent["primary_provider_instance_id"], instance_id);
+
+    let (status, rotate_text, rotated) = request(
+        &fixture.router,
+        Method::PATCH,
+        &format!("/api/provider-instances/{instance_id}"),
+        Some(json!({"api_key": key_two, "display_name": "Rotated Claude"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rotate: {rotate_text}");
+    assert!(!rotate_text.contains(key_one));
+    assert!(!rotate_text.contains(key_two));
+    assert_eq!(rotated["instance"]["has_api_key"], true);
+    assert_eq!(rotated["instance"]["display_name"], "Rotated Claude");
+    assert_sqlite_lacks(fixture.engine.db(), key_one).await;
+    assert_sqlite_lacks(fixture.engine.db(), key_two).await;
+    let vault_text = vault_file_text(&fixture);
+    assert!(!vault_text.contains(key_one));
+    assert!(!vault_text.contains(key_two));
+    assert!(
+        !std::fs::read_to_string(fixture.tmp.path().join("provider-secret-ids.json"))
+            .unwrap_or_default()
+            .contains(key_two)
+    );
+    let rotated_secret_id = provider_index_secret_id(&fixture, &instance_id)
+        .expect("rotated instance must have an opaque vault secret id");
+    assert_ne!(rotated_secret_id, old_secret_id);
+    let vault_ids_after_rotation = vault_secret_ids(&fixture);
+    assert!(
+        !vault_ids_after_rotation.contains(&old_secret_id),
+        "rotation left the superseded ciphertext in the vault"
+    );
+    assert!(vault_ids_after_rotation.contains(&rotated_secret_id));
+
+    let deleted = api!(
+        &fixture.router,
+        Method::DELETE,
+        &format!("/api/provider-instances/{instance_id}"),
+        None,
+        StatusCode::OK
+    );
+    assert_eq!(deleted["deleted"], true);
+    let thread_after = fixture
+        .engine
+        .db()
+        .get_thread(thread["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let agent_after = fixture.engine.db().get_agent(&agent_id).await.unwrap();
+    assert_eq!(thread_after.provider_instance_id, None);
+    assert_eq!(agent_after.primary_provider_instance_id, None);
+    let (status, _, _) = request(
+        &fixture.router,
+        Method::GET,
+        "/api/provider-instances",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(fixture
+        .engine
+        .db()
+        .get_provider_instance(&instance_id)
+        .await
+        .is_err());
+    assert!(!vault_secret_ids(&fixture).contains(&rotated_secret_id));
+    assert_eq!(provider_index_secret_id(&fixture, &instance_id), None);
+}
+
+#[tokio::test]
+async fn execution_injects_vault_key_and_base_url_redacts_echo_and_fails_closed_when_disabled() {
+    let fixture = fixture().await;
+    let api_key = "sk-execution-injection-48dd92-secret";
+    let base_url = "https://provider-proxy.example.com/v1";
+    let instance = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id": "local",
+            "display_name": "Execution Local",
+            "auth_method": "local_endpoint",
+            "base_url": base_url,
+            "enabled": true,
+            "is_default": true,
+            "api_key": api_key,
+        })),
+        StatusCode::CREATED
+    )["instance"].clone();
+    let instance_id = instance["id"].as_str().unwrap().to_string();
+    let agent = create_agent(&fixture).await;
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({
+            "agent_id": agent_id,
+            "title": "credential execution",
+            "provider_instance_id": instance_id,
+        })),
+        StatusCode::CREATED
+    );
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+
+    let (status, reply_text, reply) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/messages"),
+        Some(json!({"content":"run the credential injection test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "turn failed: {reply_text}");
+    assert!(!reply_text.contains(api_key));
+    assert!(reply_text.contains("[REDACTED_SECRET]"));
+    assert!(reply["content"]
+        .as_str()
+        .unwrap()
+        .contains("[REDACTED_SECRET]"));
+    let captured = fixture.captured.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].0, "local");
+    assert_eq!(
+        captured[0].1.get("OPENAI_API_KEY").map(String::as_str),
+        Some(api_key)
+    );
+    assert_eq!(captured[0].2.as_deref(), Some(base_url));
+    assert_sqlite_lacks(fixture.engine.db(), api_key).await;
+
+    let disabled = api!(
+        &fixture.router,
+        Method::PATCH,
+        &format!("/api/provider-instances/{instance_id}"),
+        Some(json!({"enabled": false})),
+        StatusCode::OK
+    );
+    assert_eq!(disabled["instance"]["enabled"], false);
+    let (status, error_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/messages"),
+        Some(json!({"content":"this must fail closed"})),
+    )
+    .await;
+    assert!(
+        !status.is_success(),
+        "disabled instance unexpectedly executed: {error_text}"
+    );
+    assert!(error_text.contains("disabled"));
+    assert!(!error_text.contains(api_key));
+    assert_eq!(fixture.captured.lock().unwrap().len(), 1);
+}
+
+
+#[tokio::test]
+async fn failover_strips_primary_instance_secret_and_injects_backup_instance_secret() {
+    let fixture = fixture().await;
+    let primary_key = "sk-primary-failover-never-crosses-71aa";
+    let backup_key = "sk-backup-failover-only-82bb-secret";
+    let primary_custom_env = "PRIMARY_FAILOVER_INSTANCE_KEY";
+    let renamed_custom_env = "RENAMED_PRIMARY_FAILOVER_INSTANCE_KEY";
+    let primary = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id": "claude-code",
+            "display_name": "Primary failover Claude",
+            "auth_method": "api_key",
+            "enabled": true,
+            "is_default": true,
+            "api_key": primary_key,
+            "api_key_env_var": primary_custom_env,
+        })),
+        StatusCode::CREATED
+    )["instance"].clone();
+    let primary_id = primary["id"].as_str().unwrap().to_string();
+    let backup = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/provider-instances",
+        Some(json!({
+            "provider_id": "codex",
+            "display_name": "Backup failover Codex",
+            "auth_method": "api_key",
+            "enabled": true,
+            "is_default": true,
+            "api_key": backup_key,
+        })),
+        StatusCode::CREATED
+    );
+    assert_eq!(backup["instance"]["has_api_key"], true);
+
+    let captured = Arc::clone(&fixture.captured);
+    let update_engine = Arc::clone(&fixture.engine);
+    let update_instance_id = primary_id.clone();
+    let renamed_custom_env_owned = renamed_custom_env.to_string();
+    fixture.engine.providers().register(Arc::new(MockProviderAdapter::new(
+        "claude-code",
+        "Failing Claude",
+        vec!["claude-code-mock-model".into()],
+        Arc::new(move |req| {
+            captured.lock().unwrap().push((
+                req.provider.clone(),
+                req.secret_env.clone(),
+                req.endpoint_url.clone(),
+            ));
+            // Race the failover boundary: after the primary request has already been
+            // injected with the original custom environment variable, concurrently
+            // rename that metadata in SQLite before returning the rate-limit error.
+            // Credential stripping must use the turn's exact injection snapshot rather
+            // than trusting mutable provider-instance rows.
+            let engine = Arc::clone(&update_engine);
+            let instance_id = update_instance_id.clone();
+            let renamed = renamed_custom_env_owned.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let mut instance = engine.db().get_provider_instance(&instance_id).await.unwrap();
+                    instance.api_key_env_var = Some(renamed);
+                    engine.db().update_provider_instance(&instance).await.unwrap();
+                });
+                let _ = tx.send(());
+            });
+            rx.recv().unwrap();
+            Err(ProviderError::UsageLimitExceeded {
+                provider: "claude-code".into(),
+                resets_at: None,
+                message: "rate limited".into(),
+            })
+        }),
+    )));
+
+    let repo = fixture.tmp.path().join("repo").to_string_lossy().to_string();
+    let mut agent_body = serde_json::to_value(agent_request(&repo)).unwrap();
+    agent_body["backup_models"] = json!([{ "provider": "codex", "model": "codex-mock-model", "reasoning_effort": "medium" }]);
+    let agent = api!(&fixture.router, Method::POST, "/api/agents", Some(agent_body), StatusCode::CREATED);
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({
+            "agent_id": agent["id"],
+            "title": "failover credential isolation",
+        })),
+        StatusCode::CREATED
+    );
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+    let (status, text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/threads/{thread_id}/messages"),
+        Some(json!({"content":"force failover isolation"})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "failover turn failed: {text}");
+    assert!(!text.contains(primary_key));
+    assert!(!text.contains(backup_key));
+
+    let captured = fixture.captured.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2, "expected primary and backup turns");
+    assert_eq!(captured[0].0, "claude-code");
+    assert_eq!(captured[0].1.get(primary_custom_env).map(String::as_str), Some(primary_key));
+    assert!(!captured[0].1.contains_key("ANTHROPIC_API_KEY"));
+    assert_eq!(captured[0].2.as_deref(), None);
+    assert_eq!(captured[1].0, "codex");
+    assert_eq!(captured[1].1.get("OPENAI_API_KEY").map(String::as_str), Some(backup_key));
+    assert_eq!(captured[1].2.as_deref(), None);
+    assert!(!captured[1].1.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!captured[1].1.contains_key(primary_custom_env));
+    assert!(!captured[1].1.contains_key(renamed_custom_env));
+    assert!(!captured[1].1.values().any(|value| value == primary_key));
+}
+
+async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = socket.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let _ = tx.send(request);
+    });
+    (port, rx)
+}
+
+fn write_fake_claude_cli(path: &Path, callback_port: u16) {
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+  "auth status --json")
+    printf '%s\n' '{{"loggedIn":true,"email":"e2e@example.com","orgName":"OpenSUI"}}'
+    exit 0
+    ;;
+  "auth login")
+    printf '%s\n' 'Open https://auth.example.com/oauth/authorize?client_id=abc&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{callback_port}%2Fcallback&state=state-0123456789abcdef'
+    printf '%s\n' 'Device code ABCD-EFGH'
+    IFS= read -r line
+    printf 'received manual token %s\n' "$line"
+    printf '%s\n' 'signed in as e2e@example.com'
+    exit 0
+    ;;
+  "auth logout")
+    printf '%s\n' 'logged out'
+    exit 0
+    ;;
+esac
+printf 'unexpected args: %s\n' "$*" >&2
+exit 64
+"#
+    );
+    std::fs::write(path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn interactive_fake_cli_login_uses_tunnel_manual_secret_probe_and_logout() {
+    let fixture = fixture().await;
+    let (callback_port, callback_rx) = spawn_loopback_listener().await;
+    let fake_cli = fixture.tmp.path().join("fake-claude");
+    write_fake_claude_cli(&fake_cli, callback_port);
+    fixture
+        .engine
+        .provider_auth_manager()
+        .set_command_override("claude-code", fake_cli.to_string_lossy().to_string());
+
+    let initial_key = "sk-login-clear-on-logout-53ac91";
+    let (_text, instance) =
+        create_instance(&fixture, "Interactive Claude", Some(initial_key), None).await;
+    let instance_id = instance["id"].as_str().unwrap().to_string();
+    let (status, start_text, start) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/provider-instances/{instance_id}/login/start"),
+        Some(json!({"method":"cli_hosted"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login start: {start_text}");
+    let session = &start["session"];
+    assert!(session["authorization_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://auth.example.com/"));
+    assert_eq!(session["device_code"], "ABCD-EFGH");
+    assert_eq!(session["callback_port"], callback_port);
+    assert!(session["oauth_tunnel_session_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("oauth_"));
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+    assert!(!start_text.contains(initial_key));
+
+    let oauth_code = "oauth-callback-code-secret-77x";
+    let callback_url = format!(
+        "http://127.0.0.1:{callback_port}/callback?code={oauth_code}&state=state-0123456789abcdef"
+    );
+    let (status, callback_text, callback_submit) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/provider-instances/{instance_id}/login/{session_id}/submit"),
+        Some(json!({"callback_url": callback_url})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "callback submit: {callback_text}");
+    assert!(!callback_text.contains(oauth_code));
+    let replayed = tokio::time::timeout(std::time::Duration::from_secs(2), callback_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(replayed.starts_with("GET /callback?"));
+    assert!(replayed.contains(oauth_code));
+    assert!(callback_submit["session"]["oauth_tunnel_session_id"]
+        .as_str()
+        .is_some());
+
+    let manual_code = "manual-stdin-code-secret-991";
+    let (status, manual_text, manual_submit) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/provider-instances/{instance_id}/login/{session_id}/submit"),
+        Some(json!({"code": manual_code})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "manual submit: {manual_text}");
+    assert_eq!(manual_submit["session"]["status"], "completed");
+    assert_eq!(manual_submit["instance"]["auth_state"], "signed_in");
+    assert_eq!(
+        manual_submit["instance"]["account_label"],
+        "e2e@example.com / OpenSUI"
+    );
+    let output_tail = manual_submit["session"]["output_tail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!output_tail.contains(manual_code));
+    assert!(output_tail.contains("[REDACTED_SECRET]"));
+    assert!(!manual_text.contains(manual_code));
+
+    let (status, logout_text, logout) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/provider-instances/{instance_id}/logout"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "logout: {logout_text}");
+    assert_eq!(logout["instance"]["auth_state"], "signed_out");
+    assert_eq!(logout["instance"]["has_api_key"], false);
+    assert!(logout["instance"]["account_label"].is_null());
+    assert!(!logout_text.contains(initial_key));
+    assert!(!vault_file_text(&fixture).contains(initial_key));
+}
+
+#[tokio::test]
+async fn project_threads_and_execution_patch_derive_repo_reset_session_and_conflict() {
+    let fixture = fixture().await;
+    let repo = fixture
+        .tmp
+        .path()
+        .join("repo")
+        .to_string_lossy()
+        .to_string();
+    let project = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "slug":"daily-driver",
+            "name":"Daily Driver",
+            "repo_path": repo,
+            "default_branch":"main"
+        })),
+        StatusCode::CREATED
+    );
+    let project_id = project["project"]["id"].as_str().unwrap().to_string();
+    let agent = create_agent(&fixture).await;
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({"agent_id":agent_id,"title":"project aware","project_id":project_id})),
+        StatusCode::CREATED
+    );
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+    assert_eq!(thread["project_id"], project_id);
+    assert_eq!(thread["repo_path"], repo);
+    assert_eq!(thread["worktree_path"], repo);
+
+    fixture
+        .engine
+        .db()
+        .update_thread_session(
+            &thread_id,
+            "claude-code",
+            "claude-code-mock-model",
+            Some("sess-before-switch"),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let epoch_before = fixture
+        .engine
+        .db()
+        .get_thread(&thread_id)
+        .await
+        .unwrap()
+        .session_epoch;
+    let patched = api!(
+        &fixture.router,
+        Method::PATCH,
+        &format!("/api/threads/{thread_id}/execution"),
+        Some(json!({
+            "provider":"codex",
+            "model":"codex-mock-model",
+            "reasoning_effort":"medium"
+        })),
+        StatusCode::OK
+    );
+    assert_eq!(patched["provider"], "codex");
+    assert_eq!(patched["model"], "codex-mock-model");
+    assert_eq!(patched["reasoning_effort"], "medium");
+    assert!(patched["provider_session_id"].is_null());
+    assert_eq!(patched["session_epoch"], epoch_before + 1);
+
+    fixture
+        .engine
+        .db()
+        .update_thread_state(&thread_id, WorkState::Working)
+        .await
+        .unwrap();
+    let (status, conflict_text, _) = request(
+        &fixture.router,
+        Method::PATCH,
+        &format!("/api/threads/{thread_id}/execution"),
+        Some(json!({"model":"other-model"})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "expected conflict: {conflict_text}"
+    );
+    fixture
+        .engine
+        .db()
+        .update_thread_state(&thread_id, WorkState::Idle)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn agent_patch_archive_force_include_archived_and_restore_round_trip() {
+    let fixture = fixture().await;
+    let repo = fixture
+        .tmp
+        .path()
+        .join("repo")
+        .to_string_lossy()
+        .to_string();
+    let agent = create_agent(&fixture).await;
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let patched = api!(
+        &fixture.router,
+        Method::PATCH,
+        &format!("/api/agents/{agent_id}"),
+        Some(json!({
+            "role_title":"Release Captain",
+            "workspace_path":repo,
+            "reasoning_effort":"xhigh",
+            "backup_models":[{"provider":"codex","model":"codex-mock-model","reasoning_effort":"high"}]
+        })),
+        StatusCode::OK
+    );
+    assert_eq!(patched["role_title"], "Release Captain");
+    assert_eq!(patched["reasoning_effort"], "xhigh");
+    assert_eq!(patched["backup_models"][0]["provider"], "codex");
+
+    let thread = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({"agent_id":agent_id,"title":"archive conflict"})),
+        StatusCode::CREATED
+    );
+    fixture
+        .engine
+        .db()
+        .update_thread_state(thread["id"].as_str().unwrap(), WorkState::Working)
+        .await
+        .unwrap();
+    let (status, conflict_text, _) = request(
+        &fixture.router,
+        Method::DELETE,
+        &format!("/api/agents/{agent_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "archive conflict: {conflict_text}"
+    );
+
+    let archived = api!(
+        &fixture.router,
+        Method::DELETE,
+        &format!("/api/agents/{agent_id}?force=true"),
+        None,
+        StatusCode::OK
+    );
+    assert_eq!(archived["archived"], true);
+    assert!(archived["agent"]["hidden_at"].is_string());
+    let visible = api!(
+        &fixture.router,
+        Method::GET,
+        "/api/agents",
+        None,
+        StatusCode::OK
+    );
+    assert!(!visible
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == agent_id));
+    let all = api!(
+        &fixture.router,
+        Method::GET,
+        "/api/agents?include_archived=true",
+        None,
+        StatusCode::OK
+    );
+    assert!(all
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == agent_id));
+
+    let restored = api!(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/agents/{agent_id}/restore"),
+        Some(json!({})),
+        StatusCode::OK
+    );
+    assert_eq!(restored["id"], agent_id);
+    assert!(restored["hidden_at"].is_null());
+
+    let idle_agent = create_agent(&fixture).await;
+    let idle_id = idle_agent["id"].as_str().unwrap().to_string();
+    let archived_idle = api!(
+        &fixture.router,
+        Method::DELETE,
+        &format!("/api/agents/{idle_id}"),
+        None,
+        StatusCode::OK
+    );
+    assert_eq!(archived_idle["archived"], true);
+}
+
+#[tokio::test]
+async fn acp_uninstall_config_and_validate_dir_cover_real_git_and_missing_paths() {
+    let fixture = fixture().await;
+    let install = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/acp/registry/demo-agent/install",
+        Some(json!({})),
+        StatusCode::OK
+    );
+    assert_eq!(install["installed"], true);
+
+    let configured = api!(
+        &fixture.router,
+        Method::PATCH,
+        "/api/acp/registry/demo-agent/config",
+        Some(json!({"disabled":true,"pinned_version":"1.0.0"})),
+        StatusCode::OK
+    );
+    assert_eq!(configured["agent_id"], "demo-agent");
+    assert_eq!(configured["override"]["disabled"], true);
+    assert_eq!(configured["override"]["pinned_version"], "1.0.0");
+    assert!(configured["catalog"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|agent| agent["id"] == "demo-agent"));
+
+    let reset = api!(
+        &fixture.router,
+        Method::PATCH,
+        "/api/acp/registry/demo-agent/config",
+        Some(json!({"reset_override":true})),
+        StatusCode::OK
+    );
+    assert!(reset["override"].is_null());
+
+    let uninstalled = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/acp/registry/demo-agent/uninstall",
+        Some(json!({})),
+        StatusCode::OK
+    );
+    assert_eq!(uninstalled["uninstalled"], true);
+    assert_eq!(uninstalled["agent_id"], "demo-agent");
+    let demo = uninstalled["catalog"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "demo-agent")
+        .unwrap();
+    assert_eq!(demo["installed"], false);
+
+    let repo = fixture
+        .tmp
+        .path()
+        .join("repo")
+        .to_string_lossy()
+        .to_string();
+    let valid = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/fs/validate-dir",
+        Some(json!({"path":repo})),
+        StatusCode::OK
+    );
+    assert_eq!(valid["valid"], true);
+    assert_eq!(valid["exists"], true);
+    assert_eq!(valid["is_dir"], true);
+    assert_eq!(valid["is_git_repo"], true);
+    assert_eq!(valid["git_branch"], "main");
+    assert!(valid["canonical_path"].as_str().unwrap().contains("repo"));
+
+    let missing = fixture
+        .tmp
+        .path()
+        .join("missing")
+        .to_string_lossy()
+        .to_string();
+    let invalid = api!(
+        &fixture.router,
+        Method::POST,
+        "/api/fs/validate-dir",
+        Some(json!({"path":missing})),
+        StatusCode::OK
+    );
+    assert_eq!(invalid["valid"], false);
+    assert_eq!(invalid["exists"], false);
+    assert_eq!(invalid["is_dir"], false);
+}

@@ -1,4 +1,4 @@
-use opensui_acp::{AcpRegistryError, ProviderError};
+use opensui_acp::{AcpRegistryError, ProviderAuthError, ProviderError};
 use opensui_connect::ConnectError;
 use opensui_db::DbError;
 use opensui_forge::ForgeError;
@@ -57,6 +57,12 @@ pub enum EngineError {
     CommandDenied(String),
     #[error("invalid state: {0}")]
     InvalidState(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("provider auth error: {0}")]
+    ProviderAuth(#[from] ProviderAuthError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
