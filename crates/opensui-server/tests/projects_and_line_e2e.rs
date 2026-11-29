@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::{Path as AxumPath, State as AxumState};
 use axum::http::{HeaderMap, StatusCode};
@@ -10,7 +10,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as Base64Engine;
 use hmac::{Hmac, Mac};
 use opensui_acp::{MockProviderAdapter, ProviderRegistry};
-use opensui_db::Database;
+use opensui_db::{
+    Database, NewExternalChatMessage, NewPendingChannelAction, UpsertExternalChatGroupInput,
+};
 use opensui_engine::OrchestratorEngine;
 use opensui_protocol::*;
 use opensui_server::build_router;
@@ -25,6 +27,12 @@ const CHANNEL_SECRET: &str = "line-channel-secret-e2e-001";
 const ACCESS_TOKEN: &str = "line-access-token-e2e-001";
 const DEDICATED_SECRET: &str = "line-dedicated-secret-e2e-002";
 const DEDICATED_TOKEN: &str = "line-dedicated-token-e2e-002";
+
+static FIXTURE_ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn fixture_env_lock() -> &'static tokio::sync::Mutex<()> {
+    FIXTURE_ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 #[derive(Clone, Debug)]
 struct CapturedLineRequest {
@@ -325,6 +333,96 @@ async fn create_agent(engine: &OrchestratorEngine, name: &str, workspace: &str) 
         .unwrap()
 }
 
+async fn create_project_record(fixture: &Fixture, slug: &str, name: &str) -> ProjectRecord {
+    fixture
+        .db
+        .create_project(CreateProjectRequest {
+            slug: slug.into(),
+            name: name.into(),
+            description: format!("{name} test project"),
+            repo_path: Some(fixture.repo_path.clone()),
+            default_branch: "main".into(),
+            aliases: vec![format!("@{slug}")],
+            tags: vec!["e2e".into()],
+            default_access_policy: AccessPolicy::WorkspaceOnly,
+            start_confirmation_mode: ProjectStartConfirmationMode::AutoStart,
+        })
+        .await
+        .unwrap()
+}
+
+async fn create_test_line_channel(
+    engine: &OrchestratorEngine,
+    name: &str,
+    agent_id: Option<String>,
+) -> LineChannelRecord {
+    engine
+        .create_line_channel(CreateLineChannelRequest {
+            name: name.into(),
+            routing_mode: LineRoutingMode::GroupHub,
+            agent_id,
+            bot_user_id: Some("UbotMizu".into()),
+            bot_display_name: Some("Mizu Bot".into()),
+            mention_aliases: vec!["@mizu".into()],
+            owner_user_ids: vec!["Uowner".into()],
+            allowed_approver_user_ids: vec!["Uapprover".into()],
+            allowed_group_ids: vec![],
+            approval_actor_policy: ApprovalActorPolicy::OwnerAndAllowedOnly,
+            default_confirmation_mode: ProjectStartConfirmationMode::AutoStart,
+            enabled: true,
+            channel_secret: Some(RedactedSecret::new(CHANNEL_SECRET)),
+            channel_access_token: Some(RedactedSecret::new(ACCESS_TOKEN)),
+        })
+        .await
+        .unwrap()
+        .channel
+}
+
+async fn upsert_test_group(
+    fixture: &Fixture,
+    external_group_id: &str,
+    default_project_id: Option<String>,
+) -> ExternalChatGroupRecord {
+    fixture
+        .db
+        .upsert_external_chat_group(UpsertExternalChatGroupInput {
+            platform: "line".into(),
+            external_group_id: external_group_id.into(),
+            chat_type: "group".into(),
+            title: Some(format!("{external_group_id} title")),
+            default_project_id,
+            multi_project: true,
+            retention_days: 30,
+        })
+        .await
+        .unwrap()
+}
+
+async fn insert_test_group_message(
+    fixture: &Fixture,
+    group_id: &str,
+    external_message_id: &str,
+    text: &str,
+) {
+    assert!(fixture
+        .db
+        .insert_external_chat_message_dedup(NewExternalChatMessage {
+            group_id: group_id.into(),
+            external_message_id: external_message_id.into(),
+            sender_external_id: Some("Uowner".into()),
+            sender_display_name: Some("Owner".into()),
+            sender_agent_id: None,
+            message_type: "text".into(),
+            content_text: Some(text.into()),
+            quoted_message_id: None,
+            quote_token: Some(format!("quote-{external_message_id}")),
+            mentions: vec![],
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap());
+}
+
 async fn wait_for<F: FnMut() -> bool>(mut predicate: F, description: &str) {
     for _ in 0..200 {
         if predicate() {
@@ -364,6 +462,7 @@ async fn mcp_call(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projects_and_line_control_plane_end_to_end() {
+    let _env_guard = fixture_env_lock().lock().await;
     let fixture = fixture().await;
     let mut api_response_texts = Vec::new();
     let agent = create_agent(&fixture.engine, "Mizu", &fixture.repo_path).await;
@@ -386,7 +485,11 @@ async fn projects_and_line_control_plane_end_to_end() {
     .await;
     api_response_texts.push(text.clone());
     assert_eq!(status, StatusCode::CREATED, "{text}");
-    let project1_id = project1["id"].as_str().unwrap().to_string();
+    assert!(project1.get("project").is_some(), "{project1}");
+    let project1_id = project1["project"]["id"].as_str().unwrap().to_string();
+    assert_eq!(project1["project"]["agents"], json!([]));
+    assert_eq!(project1["project"]["active_thread_count"], 0);
+    assert_eq!(project1["project"]["bound_group_count"], 0);
 
     let (status, text, project2) = api(
         &fixture,
@@ -405,7 +508,7 @@ async fn projects_and_line_control_plane_end_to_end() {
     .await;
     api_response_texts.push(text.clone());
     assert_eq!(status, StatusCode::CREATED, "{text}");
-    let project2_id = project2["id"].as_str().unwrap().to_string();
+    let project2_id = project2["project"]["id"].as_str().unwrap().to_string();
 
     let (status, text, patched) = api(
         &fixture,
@@ -416,10 +519,13 @@ async fn projects_and_line_control_plane_end_to_end() {
     .await;
     api_response_texts.push(text.clone());
     assert_eq!(status, StatusCode::OK, "{text}");
-    assert!(patched["description"].as_str().unwrap().contains("retries"));
+    assert!(patched["project"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("retries"));
 
     let roster_body =
-        json!({"assignments":[{"agent_id":agent.id,"role":"owner","is_primary":true}]});
+        json!({"agents":[{"agent_id":agent.id,"role_in_project":"owner","is_primary":true}]});
     let (status, text, session) = api(
         &fixture,
         reqwest::Method::POST,
@@ -453,7 +559,8 @@ async fn projects_and_line_control_plane_end_to_end() {
     let csrf_response_text = with_csrf.text().await.unwrap();
     api_response_texts.push(csrf_response_text.clone());
     let assignments1: Value = serde_json::from_str(&csrf_response_text).unwrap();
-    assert_eq!(assignments1.as_array().unwrap().len(), 1);
+    assert_eq!(assignments1["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(assignments1["agents"][0]["role_in_project"], "owner");
 
     let (status, text, assignments2) = api(
         &fixture,
@@ -464,7 +571,8 @@ async fn projects_and_line_control_plane_end_to_end() {
     .await;
     api_response_texts.push(text.clone());
     assert_eq!(status, StatusCode::OK, "{text}");
-    assert_eq!(assignments2.as_array().unwrap().len(), 1);
+    assert_eq!(assignments2["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(assignments2["agents"][0]["role_in_project"], "owner");
 
     let (status, text, disposable) = api(
         &fixture,
@@ -475,7 +583,7 @@ async fn projects_and_line_control_plane_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
     api_response_texts.push(text);
-    let disposable_id = disposable["id"].as_str().unwrap();
+    let disposable_id = disposable["project"]["id"].as_str().unwrap();
     let (status, text, _) = api(
         &fixture,
         reqwest::Method::DELETE,
@@ -483,7 +591,7 @@ async fn projects_and_line_control_plane_end_to_end() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(status, StatusCode::OK, "{text}");
 
     // 2. Dedicated and GroupHub channel creation stores secrets only in vault. Responses expose booleans only.
     let dedicated_body = json!({
@@ -511,6 +619,11 @@ async fn projects_and_line_control_plane_end_to_end() {
     .await;
     api_response_texts.push(text.clone());
     assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert!(
+        dedicated_channel.get("channel").is_some(),
+        "{dedicated_channel}"
+    );
+    let dedicated_channel = dedicated_channel["channel"].clone();
     assert_eq!(dedicated_channel["has_channel_secret"], true);
     assert_eq!(dedicated_channel["has_access_token"], true);
     assert!(!text.contains(DEDICATED_SECRET));
@@ -541,6 +654,8 @@ async fn projects_and_line_control_plane_end_to_end() {
     .await;
     api_response_texts.push(text.clone());
     assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert!(hub_channel.get("channel").is_some(), "{hub_channel}");
+    let hub_channel = hub_channel["channel"].clone();
     assert_eq!(hub_channel["has_channel_secret"], true);
     assert_eq!(hub_channel["has_access_token"], true);
     assert!(!text.contains(CHANNEL_SECRET));
@@ -1113,4 +1228,614 @@ async fn projects_and_line_control_plane_end_to_end() {
         assert!(!body.contains(CHANNEL_SECRET));
         assert!(!body.contains(DEDICATED_SECRET));
     }
+}
+
+fn assert_json_keys(value: &Value, expected: &[&str]) {
+    let object = value.as_object().unwrap();
+    let mut actual = object.keys().map(String::as_str).collect::<Vec<_>>();
+    let mut expected = expected.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn canonical_project_and_line_envelopes_are_exact() {
+    let _env_guard = fixture_env_lock().lock().await;
+    let fixture = fixture().await;
+    let agent = create_agent(&fixture.engine, "Canonical Mizu", &fixture.repo_path).await;
+
+    let (status, text, created) = api(
+        &fixture,
+        reqwest::Method::POST,
+        "/api/projects",
+        Some(json!({
+            "slug":"canonical",
+            "name":"Canonical Project",
+            "description":"canonical envelope coverage",
+            "repo_path":fixture.repo_path,
+            "aliases":["@canonical"],
+            "tags":["contracts"],
+            "start_confirmation_mode":"auto_start"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert_json_keys(&created, &["project"]);
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["project"]["name"], "Canonical Project");
+    assert_eq!(created["project"]["agents"], json!([]));
+    assert_eq!(created["project"]["agent_count"], 0);
+    assert_eq!(created["project"]["active_thread_count"], 0);
+    assert_eq!(created["project"]["bound_group_count"], 0);
+
+    let (status, text, projects) = api(&fixture, reqwest::Method::GET, "/api/projects", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&projects, &["projects"]);
+    let listed = projects["projects"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], project_id);
+    assert_eq!(listed[0]["agents"], json!([]));
+
+    let (status, text, roster) = api(
+        &fixture,
+        reqwest::Method::PUT,
+        &format!("/api/projects/{project_id}/agents"),
+        Some(json!({"agents":[{"agent_id":agent.id,"role_in_project":"Backend Lead","is_primary":true}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&roster, &["agents"]);
+    assert_eq!(roster["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(roster["agents"][0]["role_in_project"], "Backend Lead");
+    let persisted_role: String = sqlx::query_scalar(
+        "SELECT role_in_project FROM project_agents WHERE project_id = ? AND agent_id = ?",
+    )
+    .bind(&project_id)
+    .bind(&agent.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(persisted_role, "Backend Lead");
+
+    let thread = fixture
+        .engine
+        .create_root_thread(
+            &agent.id,
+            "Canonical project thread",
+            Some(&fixture.repo_path),
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE threads SET project_id = ? WHERE id = ?")
+        .bind(&project_id)
+        .bind(&thread.id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let group = upsert_test_group(&fixture, "Ccanonical", Some(project_id.clone())).await;
+    fixture
+        .db
+        .set_external_group_agent_access(&group.id, std::slice::from_ref(&agent.id))
+        .await
+        .unwrap();
+    insert_test_group_message(
+        &fixture,
+        &group.id,
+        "m-canonical",
+        "canonical group history",
+    )
+    .await;
+
+    let (status, text, detail) = api(
+        &fixture,
+        reqwest::Method::GET,
+        &format!("/api/projects/{project_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&detail, &["project", "agents", "bound_groups", "threads"]);
+    assert_eq!(detail["project"]["id"], project_id);
+    assert_eq!(detail["project"]["agent_count"], 1);
+    assert_eq!(detail["project"]["active_thread_count"], 1);
+    assert_eq!(detail["project"]["bound_group_count"], 1);
+    assert_eq!(detail["agents"][0]["role_in_project"], "Backend Lead");
+    assert_eq!(detail["bound_groups"][0]["id"], group.id);
+    assert_eq!(
+        detail["bound_groups"][0]["allowed_agent_ids"],
+        json!([agent.id.clone()])
+    );
+    assert_eq!(detail["bound_groups"][0]["message_count"], 1);
+    assert_eq!(detail["threads"][0]["id"], thread.id);
+
+    let (status, text, patched) = api(
+        &fixture,
+        reqwest::Method::PATCH,
+        &format!("/api/projects/{project_id}"),
+        Some(json!({"description":"canonical envelope coverage updated"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&patched, &["project"]);
+    assert_eq!(
+        patched["project"]["description"],
+        "canonical envelope coverage updated"
+    );
+    assert_eq!(patched["project"]["active_thread_count"], 1);
+    assert_eq!(patched["project"]["bound_group_count"], 1);
+
+    let (status, text, channel) = api(
+        &fixture,
+        reqwest::Method::POST,
+        "/api/channels/line",
+        Some(json!({
+            "name":"Canonical LINE",
+            "routing_mode":"group_hub",
+            "agent_id":agent.id,
+            "bot_user_id":"UbotMizu",
+            "mention_aliases":["@mizu"],
+            "owner_user_ids":["Uowner"],
+            "allowed_approver_user_ids":["Uapprover"],
+            "allowed_group_ids":[],
+            "approval_actor_policy":"owner_and_allowed_only",
+            "default_confirmation_mode":"auto_start",
+            "enabled":true,
+            "channel_secret":CHANNEL_SECRET,
+            "channel_access_token":ACCESS_TOKEN
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert_json_keys(&channel, &["channel"]);
+    assert!(!text.contains(CHANNEL_SECRET));
+    assert!(!text.contains(ACCESS_TOKEN));
+    let channel_id = channel["channel"]["id"].as_str().unwrap().to_string();
+    assert_eq!(channel["channel"]["has_channel_secret"], true);
+    assert_eq!(channel["channel"]["has_access_token"], true);
+
+    let (status, text, channels) =
+        api(&fixture, reqwest::Method::GET, "/api/channels/line", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&channels, &["channels"]);
+    assert_eq!(channels["channels"][0]["id"], channel_id);
+
+    let (status, text, updated_channel) = api(
+        &fixture,
+        reqwest::Method::PATCH,
+        &format!("/api/channels/line/{channel_id}"),
+        Some(json!({"name":"Canonical LINE renamed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&updated_channel, &["channel"]);
+    assert_eq!(updated_channel["channel"]["name"], "Canonical LINE renamed");
+
+    let (status, text, groups) =
+        api(&fixture, reqwest::Method::GET, "/api/channels/groups", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&groups, &["groups"]);
+    assert_eq!(groups["groups"][0]["id"], group.id);
+    assert_eq!(
+        groups["groups"][0]["allowed_agent_ids"],
+        json!([agent.id.clone()])
+    );
+    assert_eq!(groups["groups"][0]["message_count"], 1);
+
+    let (status, text, updated_group) = api(
+        &fixture,
+        reqwest::Method::PATCH,
+        &format!("/api/channels/groups/{}", group.id),
+        Some(json!({"title":"Canonical group renamed","retention_days":14})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&updated_group, &["group"]);
+    assert_eq!(updated_group["group"]["title"], "Canonical group renamed");
+    assert_eq!(updated_group["group"]["retention_days"], 14);
+    assert_eq!(
+        updated_group["group"]["allowed_agent_ids"],
+        json!([agent.id.clone()])
+    );
+    assert_eq!(updated_group["group"]["message_count"], 1);
+
+    let (status, text, messages) = api(
+        &fixture,
+        reqwest::Method::GET,
+        &format!("/api/channels/groups/{}/messages", group.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&messages, &["messages"]);
+    assert_eq!(
+        messages["messages"][0]["external_message_id"],
+        "m-canonical"
+    );
+
+    let action = fixture
+        .db
+        .create_pending_channel_action(NewPendingChannelAction {
+            platform: "line".into(),
+            channel_id: None,
+            group_id: None,
+            external_chat_id: None,
+            agent_id: Some(agent.id.clone()),
+            requester_external_id: "Uowner".into(),
+            kind: "confirm_project_start".into(),
+            task_prompt: "Approve the canonical contract rollout".into(),
+            candidate_project_ids: vec![project_id.clone()],
+            attention_item_id: None,
+            quote_token: None,
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        })
+        .await
+        .unwrap();
+    let (status, text, pending) = api(
+        &fixture,
+        reqwest::Method::GET,
+        "/api/channels/actions/pending",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&pending, &["actions"]);
+    assert!(pending["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == action.id));
+
+    let (status, text, resolved) = api(
+        &fixture,
+        reqwest::Method::POST,
+        &format!("/api/channels/actions/{}/resolve", action.id),
+        Some(json!({"decision":"approve","project_id":project_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&resolved, &["action", "thread_id"]);
+    assert_eq!(resolved["action"]["status"], "APPROVED");
+    assert_eq!(resolved["action"]["selected_project_id"], project_id);
+    assert!(resolved["thread_id"].as_str().is_some());
+
+    let (status, text, removed) = api(
+        &fixture,
+        reqwest::Method::DELETE,
+        &format!("/api/projects/{project_id}/agents/{}", agent.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(removed, json!({"removed":true}));
+
+    let (status, text, deleted_channel) = api(
+        &fixture,
+        reqwest::Method::DELETE,
+        &format!("/api/channels/line/{channel_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(deleted_channel, json!({"deleted":true}));
+
+    let disposable =
+        create_project_record(&fixture, "disposable-contract", "Disposable Contract").await;
+    let (status, text, deleted_project) = api(
+        &fixture,
+        reqwest::Method::DELETE,
+        &format!("/api/projects/{}", disposable.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(deleted_project, json!({"deleted":true}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clearing_group_project_and_acl_revokes_mcp_history_immediately() {
+    let _env_guard = fixture_env_lock().lock().await;
+    let fixture = fixture().await;
+    let agent = create_agent(&fixture.engine, "Revoked Mizu", &fixture.repo_path).await;
+    let project = create_project_record(&fixture, "revocation", "Revocation").await;
+    let group = upsert_test_group(&fixture, "Crevocation", Some(project.id.clone())).await;
+    fixture
+        .db
+        .set_external_group_agent_access(&group.id, std::slice::from_ref(&agent.id))
+        .await
+        .unwrap();
+    insert_test_group_message(
+        &fixture,
+        &group.id,
+        "m-revoke",
+        "revocable canonical history",
+    )
+    .await;
+
+    let token = fixture.engine.mcp_sessions().issue_token(
+        "revocation-test-thread",
+        agent.id.clone(),
+        RuntimeInstructionsProfile::Orchestrator,
+        AccessPolicy::WorkspaceOnly,
+    );
+    let recent = mcp_call(
+        &fixture.http,
+        &fixture.base_url,
+        &token,
+        "channel_history_recent",
+        json!({"group_id":group.id,"limit":10}),
+    )
+    .await;
+    assert_eq!(
+        recent["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let search = mcp_call(
+        &fixture.http,
+        &fixture.base_url,
+        &token,
+        "channel_history_search",
+        json!({"group_id":group.id,"query":"revocable","limit":10}),
+    )
+    .await;
+    let message_id = search["structuredContent"]["messages"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let around = mcp_call(
+        &fixture.http,
+        &fixture.base_url,
+        &token,
+        "channel_history_around",
+        json!({"group_id":group.id,"message_id":message_id,"before":0,"after":0}),
+    )
+    .await;
+    assert_eq!(
+        around["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (status, text, updated) = api(
+        &fixture,
+        reqwest::Method::PATCH,
+        &format!("/api/channels/groups/{}", group.id),
+        Some(json!({"default_project_id":null,"allowed_agent_ids":[]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_json_keys(&updated, &["group"]);
+    assert_eq!(updated["group"]["default_project_id"], Value::Null);
+    assert_eq!(updated["group"]["allowed_agent_ids"], json!([]));
+    assert_eq!(updated["group"]["message_count"], 1);
+    let stored_default: Option<String> =
+        sqlx::query_scalar("SELECT default_project_id FROM external_chat_groups WHERE id = ?")
+            .bind(&group.id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored_default, None);
+
+    for (tool, arguments) in [
+        (
+            "channel_history_recent",
+            json!({"group_id":group.id,"limit":10}),
+        ),
+        (
+            "channel_history_search",
+            json!({"group_id":group.id,"query":"revocable","limit":10}),
+        ),
+        (
+            "channel_history_around",
+            json!({"group_id":group.id,"message_id":message_id,"before":0,"after":0}),
+        ),
+    ] {
+        let denied = mcp_call(&fixture.http, &fixture.base_url, &token, tool, arguments).await;
+        assert_eq!(
+            denied["isError"], true,
+            "{tool} did not fail closed: {denied}"
+        );
+        assert!(
+            denied.to_string().contains("not authorized"),
+            "{tool} returned an unexpected error: {denied}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attention_resolution_uses_unified_line_action_path() {
+    let _env_guard = fixture_env_lock().lock().await;
+    let fixture = fixture().await;
+    let agent = create_agent(&fixture.engine, "Attention Mizu", &fixture.repo_path).await;
+    let project = create_project_record(&fixture, "attention", "Attention Project").await;
+    fixture
+        .db
+        .set_project_agents(
+            &project.id,
+            &[ProjectAgentAssignmentInput {
+                agent_id: agent.id.clone(),
+                role_in_project: "Backend Lead".into(),
+                is_primary: true,
+            }],
+        )
+        .await
+        .unwrap();
+    let channel =
+        create_test_line_channel(&fixture.engine, "Attention LINE", Some(agent.id.clone())).await;
+    let group = upsert_test_group(&fixture, "Cattention", Some(project.id.clone())).await;
+    let attention = fixture
+        .db
+        .create_attention_item(
+            &agent.id,
+            None,
+            None,
+            AttentionKind::ArchitectureQuestion,
+            "Choose LINE project",
+            "Approve the attention-path project",
+            &[format!("{} ({})", project.name, project.slug)],
+        )
+        .await
+        .unwrap();
+    let action = fixture
+        .db
+        .create_pending_channel_action(NewPendingChannelAction {
+            platform: "line".into(),
+            channel_id: Some(channel.id.clone()),
+            group_id: Some(group.id.clone()),
+            external_chat_id: Some(group.external_group_id.clone()),
+            agent_id: Some(agent.id.clone()),
+            requester_external_id: "Uowner".into(),
+            kind: "pick_project".into(),
+            task_prompt: "Investigate the attention resolution path".into(),
+            candidate_project_ids: vec![project.id.clone()],
+            attention_item_id: Some(attention.id.clone()),
+            quote_token: Some("quote-attention".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        })
+        .await
+        .unwrap();
+
+    let calls_before = captured(&fixture).len();
+    let (status, text, resolved) = api(
+        &fixture,
+        reqwest::Method::POST,
+        &format!("/api/attention/{}/resolve", attention.id),
+        Some(json!({"decision":"approve","selected_project_id":project.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(resolved["resolved"], true);
+    assert_eq!(resolved["attention_id"], attention.id);
+    let thread_id = resolved["thread_id"].as_str().unwrap().to_string();
+    assert_eq!(resolved["channel_action"]["action"]["id"], action.id);
+    assert_eq!(resolved["channel_action"]["action"]["status"], "APPROVED");
+
+    let action_after = fixture
+        .db
+        .get_pending_channel_action(&action.id)
+        .await
+        .unwrap();
+    assert_eq!(action_after.status, PendingChannelActionStatus::Approved);
+    assert_eq!(
+        action_after.selected_project_id.as_deref(),
+        Some(project.id.as_str())
+    );
+    assert_eq!(action_after.resolved_by.as_deref(), Some("opensui-owner"));
+    assert!(action_after.resolved_at.is_some());
+    let attention_after = fixture.db.get_attention_item(&attention.id).await.unwrap();
+    assert!(attention_after.resolved_at.is_some());
+    let thread = fixture.db.get_thread(&thread_id).await.unwrap();
+    assert_eq!(thread.project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(
+        thread.repo_path.as_deref(),
+        Some(fixture.repo_path.as_str())
+    );
+
+    wait_for(
+        || {
+            captured(&fixture).iter().skip(calls_before).any(|call| {
+                call.path == "/v2/bot/message/push"
+                    && call.body.to_string().contains("รับงานแล้ว")
+                    && call.body.to_string().contains(&thread_id)
+            })
+        },
+        "unified attention resolution LINE push",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn line_webhook_host_exemption_and_error_statuses_are_exact() {
+    let _env_guard = fixture_env_lock().lock().await;
+    let fixture = fixture().await;
+    let agent = create_agent(&fixture.engine, "Webhook Mizu", &fixture.repo_path).await;
+    let channel = create_test_line_channel(&fixture.engine, "Webhook LINE", Some(agent.id)).await;
+    let empty_body = br#"{"destination":"UbotMizu","events":[]}"#.to_vec();
+    let valid_empty_sig = sign_line(CHANNEL_SECRET, &empty_body);
+
+    let (status, text) = send_webhook(
+        &fixture,
+        &channel.id,
+        CHANNEL_SECRET,
+        &empty_body,
+        Some(&valid_empty_sig),
+        "bot.example.com",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    let multi_segment = fixture
+        .http
+        .post(format!("{}/webhooks/line/a/b", fixture.base_url))
+        .header("host", "bot.example.com")
+        .header("content-type", "application/json")
+        .header("x-line-signature", &valid_empty_sig)
+        .body(empty_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_segment.status(), StatusCode::FORBIDDEN);
+    let multi_body: Value = multi_segment.json().await.unwrap();
+    assert_eq!(multi_body["error"], "forbidden_host");
+
+    let (status, text) = send_webhook(
+        &fixture,
+        &channel.id,
+        CHANNEL_SECRET,
+        &empty_body,
+        Some("not-a-valid-signature"),
+        "bot.example.com",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(text.contains("invalid_line_signature"));
+
+    let body = message_webhook(
+        "evt-transient-http",
+        "m-transient-http",
+        "Uowner",
+        "transient database failure coverage",
+        false,
+    );
+    let signature = sign_line(CHANNEL_SECRET, &body);
+    sqlx::query(
+        "CREATE TRIGGER fail_external_message_insert BEFORE INSERT ON external_chat_messages BEGIN SELECT RAISE(ABORT,'fault injected'); END",
+    )
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    let (status, text) = send_webhook(
+        &fixture,
+        &channel.id,
+        CHANNEL_SECRET,
+        &body,
+        Some(&signature),
+        "bot.example.com",
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(text.contains("line_webhook_processing_failed"), "{text}");
+    sqlx::query("DROP TRIGGER fail_external_message_insert")
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+
+    let (status, text) = send_webhook(
+        &fixture,
+        &channel.id,
+        CHANNEL_SECRET,
+        &body,
+        Some(&signature),
+        "bot.example.com",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let retry: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(retry["accepted_events"], 1);
+    assert_eq!(retry["stored_messages"], 1);
 }

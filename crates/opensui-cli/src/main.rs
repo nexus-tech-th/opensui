@@ -1544,12 +1544,24 @@ fn comma_items(items: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn envelope_array<'a>(value: &'a Value, key: &str) -> Option<&'a Vec<Value>> {
+    value.get(key).and_then(Value::as_array)
+}
+
+fn project_assignment_wire(agent_id: &str, role_in_project: &str, is_primary: bool) -> Value {
+    json!({
+        "agent_id": agent_id,
+        "role_in_project": role_in_project,
+        "is_primary": is_primary,
+    })
+}
+
 async fn cmd_project(data_dir: &Path, action: ProjectAction) -> Result<()> {
     let client = daemon_client(data_dir)?;
     match action {
         ProjectAction::List => {
             let value = client.get("/api/projects").await?;
-            let Some(items) = value.as_array() else {
+            let Some(items) = envelope_array(&value, "projects") else {
                 println!("No projects found.");
                 return Ok(());
             };
@@ -1574,7 +1586,8 @@ async fn cmd_project(data_dir: &Path, action: ProjectAction) -> Result<()> {
                                     str_field(agent, "agent_id", "unknown"),
                                     if primary { " (primary)" } else { "" },
                                     agent
-                                        .get("role")
+                                        .get("role_in_project")
+                                        .or_else(|| agent.get("role"))
                                         .and_then(Value::as_str)
                                         .map(|role| format!(" — {role}"))
                                         .unwrap_or_default()
@@ -1627,12 +1640,13 @@ async fn cmd_project(data_dir: &Path, action: ProjectAction) -> Result<()> {
                 "tags": comma_items(&tags),
                 "start_confirmation_mode": confirm.as_protocol(),
             });
-            let project = client.post("/api/projects", &body).await?;
+            let reply = client.post("/api/projects", &body).await?;
+            let project = reply.get("project").unwrap_or(&reply);
             println!(
                 "Created project {} — {} ({})",
-                str_field(&project, "id", "unknown"),
-                str_field(&project, "name", "unnamed"),
-                str_field(&project, "slug", "no-slug")
+                str_field(project, "id", "unknown"),
+                str_field(project, "name", "unnamed"),
+                str_field(project, "slug", "no-slug")
             );
         }
         ProjectAction::Assign {
@@ -1650,11 +1664,18 @@ async fn cmd_project(data_dir: &Path, action: ProjectAction) -> Result<()> {
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|assignment| {
-                    Some(json!({
-                        "agent_id": assignment.get("agent_id")?.as_str()?,
-                        "role": assignment.get("role").and_then(Value::as_str).unwrap_or("member"),
-                        "is_primary": assignment.get("is_primary").and_then(Value::as_bool).unwrap_or(false),
-                    }))
+                    Some(project_assignment_wire(
+                        assignment.get("agent_id")?.as_str()?,
+                        assignment
+                            .get("role_in_project")
+                            .or_else(|| assignment.get("role"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("member"),
+                        assignment
+                            .get("is_primary")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    ))
                 })
                 .collect::<Vec<_>>();
             assignments.retain(|assignment| {
@@ -1668,14 +1689,16 @@ async fn cmd_project(data_dir: &Path, action: ProjectAction) -> Result<()> {
                     }
                 }
             }
-            assignments.push(json!({"agent_id": agent, "role": role, "is_primary": make_primary}));
+            assignments.push(project_assignment_wire(&agent, &role, make_primary));
             let updated = client
                 .put(
                     &format!("{project_path}/agents"),
-                    &json!({"assignments": assignments}),
+                    &json!({"agents": assignments}),
                 )
                 .await?;
-            let count = updated.as_array().map(Vec::len).unwrap_or(0);
+            let count = envelope_array(&updated, "agents")
+                .map(Vec::len)
+                .unwrap_or(0);
             println!(
                 "Assigned agent to project {} ({} roster assignment{})",
                 project_id,
@@ -1692,7 +1715,9 @@ async fn cmd_line(data_dir: &Path, action: LineAction) -> Result<()> {
     match action {
         LineAction::List => {
             let value = client.get("/api/channels/line").await?;
-            let items = value.as_array().cloned().unwrap_or_default();
+            let items = envelope_array(&value, "channels")
+                .cloned()
+                .unwrap_or_default();
             if items.is_empty() {
                 println!("No LINE channels configured.");
             }
@@ -1710,7 +1735,9 @@ async fn cmd_line(data_dir: &Path, action: LineAction) -> Result<()> {
         }
         LineAction::Groups => {
             let value = client.get("/api/channels/groups").await?;
-            let items = value.as_array().cloned().unwrap_or_default();
+            let items = envelope_array(&value, "groups")
+                .cloned()
+                .unwrap_or_default();
             if items.is_empty() {
                 println!("No external LINE groups recorded.");
             }
@@ -1727,9 +1754,7 @@ async fn cmd_line(data_dir: &Path, action: LineAction) -> Result<()> {
         }
         LineAction::Pending => {
             let value = client.get("/api/channels/actions/pending").await?;
-            let items = value
-                .get("actions")
-                .and_then(Value::as_array)
+            let items = envelope_array(&value, "actions")
                 .cloned()
                 .unwrap_or_default();
             if items.is_empty() {
@@ -1751,29 +1776,16 @@ async fn cmd_line(data_dir: &Path, action: LineAction) -> Result<()> {
                 "/api/channels/actions/{}/resolve",
                 encode_uri_component(&action_id)
             );
-            let outcome = client
-                .post(
-                    &path,
-                    &json!({"decision":"approve","selected_project_id":project}),
-                )
-                .await?;
+            let mut body = json!({"decision":"approve"});
+            if let Some(project) = project {
+                body["selected_project_id"] = json!(project);
+            }
+            let outcome = client.post(&path, &body).await?;
+            let action = outcome.get("action").unwrap_or(&Value::Null);
             println!(
-                "{} action {} ({}){}",
-                if outcome
-                    .get("already_resolved")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    "Already resolved"
-                } else {
-                    "Approved"
-                },
+                "Approved action {} ({}){}",
                 action_id,
-                str_field(
-                    outcome.get("action").unwrap_or(&Value::Null),
-                    "status",
-                    "unknown"
-                ),
+                str_field(action, "status", "unknown"),
                 outcome
                     .get("thread_id")
                     .and_then(Value::as_str)
@@ -1787,23 +1799,11 @@ async fn cmd_line(data_dir: &Path, action: LineAction) -> Result<()> {
                 encode_uri_component(&action_id)
             );
             let outcome = client.post(&path, &json!({"decision":"reject"})).await?;
+            let action = outcome.get("action").unwrap_or(&Value::Null);
             println!(
-                "{} action {} ({})",
-                if outcome
-                    .get("already_resolved")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    "Already resolved"
-                } else {
-                    "Rejected"
-                },
+                "Rejected action {} ({})",
                 action_id,
-                str_field(
-                    outcome.get("action").unwrap_or(&Value::Null),
-                    "status",
-                    "unknown"
-                )
+                str_field(action, "status", "unknown")
             );
         }
     }
@@ -2341,5 +2341,39 @@ fn print_connect_devices(value: &Value) {
             inline_text(str_field(&device, "fingerprint", "unknown"), 20),
             str_field(&device, "last_seen_at", "never")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_assignment_wire_uses_canonical_role_field() {
+        let value = project_assignment_wire("agent_1", "Backend Lead", true);
+        assert_eq!(value["agent_id"], "agent_1");
+        assert_eq!(value["role_in_project"], "Backend Lead");
+        assert_eq!(value["is_primary"], true);
+        assert!(value.get("role").is_none());
+    }
+
+    #[test]
+    fn envelope_array_reads_canonical_wrappers() {
+        let value = json!({
+            "projects": [{"id":"prj_1"}],
+            "channels": [{"id":"lch_1"}],
+            "groups": [{"id":"ecg_1"}],
+            "actions": [{"id":"pca_1"}],
+        });
+        assert_eq!(
+            envelope_array(&value, "projects").unwrap()[0]["id"],
+            "prj_1"
+        );
+        assert_eq!(
+            envelope_array(&value, "channels").unwrap()[0]["id"],
+            "lch_1"
+        );
+        assert_eq!(envelope_array(&value, "groups").unwrap()[0]["id"], "ecg_1");
+        assert_eq!(envelope_array(&value, "actions").unwrap()[0]["id"], "pca_1");
     }
 }
