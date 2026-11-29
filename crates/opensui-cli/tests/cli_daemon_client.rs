@@ -99,6 +99,23 @@ async fn mock_handler(State(state): State<MockState>, req: Request<Body>) -> Res
 
     let path_only = path.split('?').next().unwrap_or(path.as_str());
     match (method.as_str(), path_only) {
+        ("GET", "/api/applications") => json_response(
+            StatusCode::OK,
+            json!({"applications":[{"id":"app_notes"}],"catalog":[{"slug":"notion"}]}),
+        ),
+        ("POST", "/api/applications") => json_response(
+            StatusCode::CREATED,
+            json!({"application":{"id":"app_notes"}}),
+        ),
+        ("PATCH", "/api/applications/app_notes") => json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"rejected fixture-value-7218"}),
+        ),
+        ("PATCH", "/api/applications/redirect") => (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(axum::http::header::LOCATION, "/unexpected")],
+        )
+            .into_response(),
         ("GET", "/health") => json_response(
             StatusCode::OK,
             json!({"status":"ok","service":"opensui-server","version":"0.1.0","auth_required":true}),
@@ -197,6 +214,54 @@ async fn daemon_client_injects_bearer_auth_on_every_api_request() {
         requests[0].authorization.as_deref(),
         Some(format!("Bearer {TOKEN}").as_str())
     );
+}
+
+#[tokio::test]
+async fn apps_cli_uses_catalog_slug_and_keeps_write_only_responses_private() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let server = MockDaemon::spawn().await;
+    let temp = tempfile::tempdir().unwrap();
+    write_daemon_token(temp.path());
+    let catalog = run_cli(temp.path(), &server.url, &["apps", "catalog"]).await;
+    let value: serde_json::Value = serde_json::from_str(&assert_success(&catalog)).unwrap();
+    assert_eq!(value, json!([{"slug":"notion"}]));
+
+    let install = run_cli(temp.path(), &server.url, &["apps", "install", "notion"]).await;
+    assert_success(&install);
+    let recorded = server.requests();
+    assert_eq!(recorded[1].path, "/api/applications");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&recorded[1].body).unwrap(),
+        json!({"slug":"notion"})
+    );
+
+    for (id, expected_status) in [("app_notes", "400"), ("redirect", "307")] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_opensui"))
+            .env("OPENSUI_DATA_DIR", temp.path())
+            .env("OPENSUI_DAEMON_URL", &server.url)
+            .args(["apps", "update", id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"credentials":{"Authorization":"fixture-value-7218"}}"#)
+            .await
+            .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(expected_status));
+        assert!(!stderr.contains("fixture-value-7218"));
+    }
+    assert!(server.requests().iter().all(|r| r.path != "/unexpected"));
 }
 
 #[tokio::test]

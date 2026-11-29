@@ -105,7 +105,17 @@ impl DaemonClient {
         Ok(Self {
             base_url: normalize_base_url(base_url.as_ref())?,
             token,
-            http: reqwest::Client::new(),
+            // Daemon endpoints are canonical. A 307/308 must never replay a request
+            // containing write-only application credentials at a redirected destination.
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| {
+                    DaemonError::new(
+                        DaemonErrorKind::InvalidConfig,
+                        "could not initialize daemon HTTP client",
+                    )
+                })?,
         })
     }
 
@@ -152,6 +162,26 @@ impl DaemonClient {
         self.post(path, &serde_json::json!({})).await
     }
 
+    /// Write operator credentials without incorporating a reflected response body in diagnostics.
+    pub async fn write_private(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, DaemonError> {
+        let response = self.request(method, path, Some(body)).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.response_error(status, ""));
+        }
+        response.json().await.map_err(|_| {
+            DaemonError::new(
+                DaemonErrorKind::InvalidResponse,
+                "Invalid daemon response to write-only request.",
+            )
+        })
+    }
+
     fn endpoint(&self, path: &str) -> String {
         let suffix = if path.starts_with('/') {
             path.to_string()
@@ -161,12 +191,12 @@ impl DaemonClient {
         format!("{}{}", self.base_url, suffix)
     }
 
-    async fn send(
+    async fn request(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<Value, DaemonError> {
+    ) -> Result<reqwest::Response, DaemonError> {
         let url = self.endpoint(path);
         let mut request = self
             .http
@@ -177,10 +207,19 @@ impl DaemonClient {
             request = request.json(body);
         }
 
-        let response = request
+        request
             .send()
             .await
-            .map_err(|err| self.transport_error(err))?;
+            .map_err(|err| self.transport_error(err))
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, DaemonError> {
+        let response = self.request(method, path, body).await?;
         let status = response.status();
         let text = response
             .text()

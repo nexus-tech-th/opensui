@@ -1,3 +1,5 @@
+mod applications;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -116,6 +118,12 @@ enum Commands {
     Acp {
         #[command(subcommand)]
         action: AcpAction,
+    },
+    /// Install MCP applications and manage Droplet access through the daemon
+    #[command(visible_alias = "app")]
+    Apps {
+        #[command(subcommand)]
+        action: applications::ApplicationAction,
     },
     /// Inspect daemon reachability, local toolchains, sandbox tiers, migrations, and AI CLIs
     Doctor,
@@ -592,6 +600,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Init { build_ui, profile } => cmd_init(&data_dir, build_ui, profile).await?,
         Commands::Acp { action } => cmd_acp(&data_dir, action).await?,
+        Commands::Apps { action } => applications::run(&daemon_client(&data_dir)?, action).await?,
         Commands::Doctor => cmd_doctor(&data_dir).await?,
         Commands::Serve {
             bind,
