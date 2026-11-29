@@ -6,13 +6,13 @@ use uuid::Uuid;
 use crate::error::{DbError, DbResult};
 use crate::pool::Database;
 
-fn parse_dt(s: &str) -> DbResult<DateTime<Utc>> {
+pub(crate) fn parse_dt(s: &str) -> DbResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
         .map_err(|_| DbError::InvalidTimestamp(s.to_string()))
 }
 
-fn parse_opt_dt(s: Option<String>) -> DbResult<Option<DateTime<Utc>>> {
+pub(crate) fn parse_opt_dt(s: Option<String>) -> DbResult<Option<DateTime<Utc>>> {
     match s {
         Some(v) => Ok(Some(parse_dt(&v)?)),
         None => Ok(None),

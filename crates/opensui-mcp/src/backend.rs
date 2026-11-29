@@ -173,4 +173,48 @@ pub trait ControlPlaneBackend: Send + Sync {
         caller: &SessionClaims,
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError>;
+
+    async fn project_list(&self, _caller: &SessionClaims) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
+
+    async fn project_request_confirmation(
+        &self,
+        _caller: &SessionClaims,
+        _args: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
+
+    async fn channel_history_recent(
+        &self,
+        _caller: &SessionClaims,
+        _group_id: &str,
+        _limit: i64,
+        _before_message_id: Option<&str>,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
+
+    async fn channel_history_search(
+        &self,
+        _caller: &SessionClaims,
+        _group_id: &str,
+        _query: &str,
+        _sender: Option<&str>,
+        _limit: i64,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
+
+    async fn channel_history_around(
+        &self,
+        _caller: &SessionClaims,
+        _group_id: &str,
+        _message_id: &str,
+        _before: i64,
+        _after: i64,
+    ) -> Result<serde_json::Value, McpError> {
+        Err(McpError::Internal("not implemented by backend".into()))
+    }
 }
