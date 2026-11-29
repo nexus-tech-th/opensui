@@ -118,6 +118,13 @@ describe('living repo wiki viewer', () => {
     expect(daemon.callsTo('POST', '/api/index/wiki/regenerate')[0].body).toEqual({ repo_path: '/home/dev/code/service-api' });
     await screen.findByRole('button', { name: /Fresh architecture/ });
     await waitFor(() => expect((screen.getByRole('button', { name: 'Regenerate Wiki' }) as HTMLButtonElement).disabled).toBe(false));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Scan Repo Index' }));
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/index/scan')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/index/scan')[0].body).toEqual({ repo_path: '/home/dev/code/service-api' });
+    expect(await screen.findByText(/12 files · 34 symbols · 8 edges/)).toBeTruthy();
   });
 
   it('strips quotes from backend-emitted Mermaid labels, avoids ReDoS, and handles deep chains iteratively', () => {

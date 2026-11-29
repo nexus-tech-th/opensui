@@ -4,6 +4,7 @@
  */
 import type { ReactNode } from 'react';
 import { FileText } from 'lucide-react';
+import { openExternalUrl } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
 
 type Block =
@@ -120,7 +121,17 @@ function renderInline(text: string, options: InlineOptions): ReactNode[] {
       const [, label, href] = link;
       if (isSafeHref(href)) {
         return (
-          <a key={index} href={href} target="_blank" rel="noreferrer noopener" className="md-link">
+          <a
+            key={index}
+            href={href}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="md-link"
+            onClick={(event) => {
+              event.preventDefault();
+              void openExternalUrl(href).catch(() => undefined);
+            }}
+          >
             {label}
           </a>
         );

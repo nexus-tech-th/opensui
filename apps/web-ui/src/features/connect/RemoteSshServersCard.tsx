@@ -20,6 +20,7 @@ import {
   isTauriRuntime,
   listSshHosts,
   listSshTunnels,
+  openExternalUrl,
   probeSshHost,
   startSshTunnel,
   stopSshTunnel,
@@ -474,7 +475,16 @@ function SshHostCard({
           <div className="mt-1 text-[11px] text-ink-3">local port {tunnel.local_port} forwards to remote port {tunnel.remote_port}</div>
           <div className="mt-2 flex flex-wrap gap-1.5">
             <CopyButton value={tunnel.local_url} label="Copy URL" copiedLabel="Copied" />
-            <a href={tunnel.local_url} target="_blank" rel="noreferrer" className="cute-button max-md:min-h-10">
+            <a
+              href={tunnel.local_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(event) => {
+                event.preventDefault();
+                void openExternalUrl(tunnel.local_url).catch(() => undefined);
+              }}
+              className="cute-button max-md:min-h-10"
+            >
               <ExternalLink className="size-3.5" /> Open
             </a>
           </div>

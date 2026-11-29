@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Check, FileText, Library, RefreshCw, Sparkles } from 'lucide-react';
+import { BookOpen, Check, FileText, Library, RefreshCw, ScanSearch, Sparkles } from 'lucide-react';
 import { CitationBadge, Markdown } from '../../components/ui/Markdown';
 import { EmptyState } from '../../components/ui/EmptyState';
-import { api } from '../../lib/api';
+import { api, isOfflineQueueReceipt } from '../../lib/api';
 import { cx, timeAgo } from '../../lib/utils';
 import { isAbsoluteWorkspacePath } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
@@ -38,6 +38,8 @@ export function LivingWikiCard() {
   const [loadingPages, setLoadingPages] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [scanStatus, setScanStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [copiedReference, setCopiedReference] = useState<string | null>(null);
@@ -144,6 +146,30 @@ export function LivingWikiCard() {
     }
   };
 
+  const scanRepoIndex = async () => {
+    if (!ready) {
+      setScanStatus('Enter an absolute repository path before scanning.');
+      return;
+    }
+    setScanning(true);
+    setScanStatus(null);
+    setError(null);
+    try {
+      const result = await api.scanRepoIndex(repoPath);
+      const message = isOfflineQueueReceipt(result)
+        ? 'Offline — repo index scan will replay after reconnect.'
+        : `Repo index scan complete: ${result.file_count} files · ${result.symbol_count} symbols · ${result.edge_count} edges · ${result.chunk_count} chunks · ${result.recipe_count} recipes${result.cache_hit ? ' · cache hit' : ''}.`;
+      setScanStatus(message);
+      notify(message, 'success');
+    } catch (scanError) {
+      const message = errorMessage(scanError, 'Unable to scan the repository index.');
+      setScanStatus(message);
+      notify(message, 'error');
+    } finally {
+      setScanning(false);
+    }
+  };
+
   const markdown = detail ? pageMarkdown(detail) : '';
   const parts = useMemo(() => splitMermaidBlocks(markdown), [markdown]);
   const hasMermaid = parts.some((part) => part.kind === 'mermaid' && part.content.trim());
@@ -174,6 +200,9 @@ export function LivingWikiCard() {
           <button type="button" onClick={() => void loadPages(true)} disabled={!ready || !live || loadingPages} className="outline-button h-9">
             <RefreshCw className={cx('size-3.5', loadingPages && 'animate-spin')} /> Refresh
           </button>
+          <button type="button" onClick={() => void scanRepoIndex()} disabled={!ready || !live || scanning} className="outline-button h-9">
+            <ScanSearch className={cx('size-3.5', scanning && 'animate-pulse')} /> {scanning ? 'Scanning…' : 'Scan Repo Index'}
+          </button>
           <button type="button" onClick={() => void regenerate()} disabled={!ready || !live || regenerating} className="cute-button h-9">
             <Sparkles className={cx('size-3.5', regenerating && 'animate-pulse')} /> {regenerating ? 'Regenerating…' : 'Regenerate Wiki'}
           </button>
@@ -181,6 +210,7 @@ export function LivingWikiCard() {
       </div>
       {!ready && <p className="hint mt-2">Choose a droplet workspace or type an absolute repository path. Relative paths are never guessed.</p>}
       {!live && <p className="hint mt-2">The living wiki loads after the daemon connection is live.</p>}
+      {scanStatus && <p role="status" className="hint mt-2 rounded-lg bg-sunken px-2.5 py-1.5">{scanStatus}</p>}
       {error && (
         <div className="inset mt-3 flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[13px] text-bad">
           <span>{error}</span>

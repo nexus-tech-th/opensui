@@ -6,6 +6,8 @@ import {
   probeSshHost,
   startSshTunnel,
   stopSshTunnel,
+  isExternalUrlAllowed,
+  openExternalUrl,
   TAURI_EVENT_SSH_INSTALL_LOG,
   type SshTunnelInfo,
 } from './tauri';
@@ -49,5 +51,37 @@ describe('SSH deployment Tauri bridge', () => {
 
   it('exposes the exact live installer log event name', () => {
     expect(TAURI_EVENT_SSH_INSTALL_LOG).toBe('opensui:ssh-install-log');
+  });
+});
+
+
+describe('external URL safety bridge', () => {
+  beforeEach(() => {
+    delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  it('allows only HTTPS and loopback HTTP targets', () => {
+    for (const value of ['https://example.com/login', 'http://localhost:4310/callback', 'http://127.0.0.1:4310', 'http://[::1]:4310']) {
+      expect(isExternalUrlAllowed(value)).toBe(true);
+    }
+    for (const value of ['http://example.com', 'http://127.0.0.1.evil.example', 'ftp://example.com/file', 'javascript:alert(1)', 'not a url']) {
+      expect(isExternalUrlAllowed(value)).toBe(false);
+    }
+  });
+
+  it('uses the desktop open_external_url command inside Tauri', async () => {
+    (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invoke.mockResolvedValueOnce(undefined);
+    await openExternalUrl('https://example.com/device');
+    expect(invoke).toHaveBeenLastCalledWith('open_external_url', { url: 'https://example.com/device' });
+  });
+
+  it('falls back to a noopener browser tab and rejects insecure remote HTTP before opening', async () => {
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    await openExternalUrl('http://127.0.0.1:4310/callback');
+    expect(open).toHaveBeenCalledWith('http://127.0.0.1:4310/callback', '_blank', 'noopener,noreferrer');
+    await expect(openExternalUrl('http://example.com/callback')).rejects.toThrow('Only HTTPS URLs and loopback HTTP URLs');
+    expect(open).toHaveBeenCalledTimes(1);
+    open.mockRestore();
   });
 });

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { GitBranch, HeartHandshake, Menu, Plus, ShieldCheck, ShieldQuestion, Shrink, Sunrise, Wand2 } from 'lucide-react';
+import { GitBranch, HeartHandshake, History, Menu, ShieldCheck, ShieldQuestion, Shrink, Sunrise, Wand2 } from 'lucide-react';
 import { cx, percent, statusLabel } from '../../lib/utils';
 import { accessPolicyLabel, ACCESS_POLICY_LABELS, activeSandboxTierLabel, providerColor, sandboxTierShortName } from '../../lib/wire';
 import { useWorkspace, type WorkspaceState } from '../../state/workspace';
@@ -8,6 +8,8 @@ import { DropletView } from '../sui-droplet-3d';
 import { StatusDot } from '../ui/primitives';
 import { useOrganizedThread } from './threadOrganization';
 import { PlanModeToggle, ThreadOrganizeMenu } from './ThreadOrganizeMenu';
+import { NewThreadControl, ProjectBadge, ThreadExecutionSwitcher } from './ChatThreadControls';
+import { CheckpointsRecoveryModal } from './CheckpointsRecoveryModal';
 
 const RUNNING_STATES: DelegatedTask['work_state'][] = ['working', 'waiting_for_children', 'compacting', 'rate_limit_waiting'];
 const ACTIVE_TAKEOVER_STATES = new Set(['HANDOFF_PENDING', 'HUMAN_CONTROL', 'RESUME_RECONCILIATION']);
@@ -64,7 +66,6 @@ export function ChatHeader() {
   const {
     state,
     selectThread,
-    createSideThread,
     compactThread,
     openStudio,
     setSidebarOpen,
@@ -75,6 +76,7 @@ export function ChatHeader() {
     notify,
   } = useWorkspace();
   const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
   const tabs = agent ? threadTabs(state.threads, agent.id) : [];
   const canonicalThread = agent ? state.threads.find((item) => item.id === state.selectedThreadId) ?? tabs[0]?.thread : undefined;
@@ -260,19 +262,17 @@ export function ChatHeader() {
               );
             })}
           </nav>
-          <button
-            type="button"
-            onClick={() => void createSideThread()}
-            disabled={Boolean(state.busy.fork)}
-            className="ghost-button my-auto size-7 shrink-0 max-md:size-11"
-            aria-label="Branch a side thread"
-            title="Branch a side thread from this chat"
-          >
-            <Plus className="size-4" />
-          </button>
+          <div className="my-auto flex shrink-0 items-center"><NewThreadControl agent={agent} /></div>
         </div>
         {/* Outside the scrolling strip, so the trust badge can never be swiped or clipped away. */}
         <div className="my-auto flex shrink-0 items-center gap-1.5">
+          {thread && <ProjectBadge projectId={thread.project_id} />}
+          {thread && <ThreadExecutionSwitcher thread={thread} agent={agent} />}
+          {thread && (
+            <button type="button" onClick={() => setRecoveryOpen(true)} className="ghost-button size-7 max-md:size-11" aria-label="Open checkpoints and worktree recovery" title="Checkpoints & worktree recovery">
+              <History className="size-4" />
+            </button>
+          )}
           <span className="chip whitespace-nowrap" data-tone={sandbox.known ? 'accent' : undefined} title={sandbox.title}>
             {sandbox.known ? <ShieldCheck className="size-3" /> : <ShieldQuestion className="size-3" />}
             <span className="max-lg:sr-only">{sandbox.text}</span>
@@ -283,6 +283,7 @@ export function ChatHeader() {
           </span>
         </div>
       </div>
+    {thread && <CheckpointsRecoveryModal thread={thread} open={recoveryOpen} onClose={() => setRecoveryOpen(false)} />}
     </header>
   );
 }

@@ -436,4 +436,53 @@ describe('daemon connection and bearer auth', () => {
       expect(lastCall()[1].headers.authorization).toBe('Bearer rotated-tauri-token');
     });
   });
+describe('provider accounts, execution, archive, and filesystem API contract', () => {
+  beforeEach(() => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://daemon.test' };
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({})));
+  });
+
+  it('uses the exact locked provider instance and thread execution routes', async () => {
+    const createBody = { provider_id: 'claude-code', display_name: 'Claude', auth_method: 'api_key' as const, api_key: 'sk-secret' };
+    const updateBody = { display_name: 'Claude Work', api_key: 'sk-rotated' };
+    const executionBody = { provider: 'claude-code', provider_instance_id: 'pi 1', model: 'claude-opus-5-5', reasoning_effort: 'xhigh', start_fresh_session: true };
+    const threadBody = { agent_id: 'agent 1', title: 'Project thread', repo_path: '/repo', project_id: 'proj 1', provider: 'claude-code', provider_instance_id: 'pi 1', model: 'claude-opus-5-5', reasoning_effort: 'high' };
+    const cases: Array<{ invoke: () => Promise<unknown>; method: string; path: string; body?: unknown }> = [
+      { invoke: () => api.listProviderInstances(), method: 'GET', path: '/api/provider-instances' },
+      { invoke: () => api.createProviderInstance(createBody), method: 'POST', path: '/api/provider-instances', body: createBody },
+      { invoke: () => api.updateProviderInstance('pi 1', updateBody), method: 'PATCH', path: '/api/provider-instances/pi%201', body: updateBody },
+      { invoke: () => api.deleteProviderInstance('pi 1'), method: 'DELETE', path: '/api/provider-instances/pi%201' },
+      { invoke: () => api.probeProviderInstance('pi 1'), method: 'POST', path: '/api/provider-instances/pi%201/probe', body: {} },
+      { invoke: () => api.startProviderLogin('pi 1'), method: 'POST', path: '/api/provider-instances/pi%201/login/start', body: {} },
+      { invoke: () => api.pollProviderLogin('pi 1', 'session 1'), method: 'GET', path: '/api/provider-instances/pi%201/login/session%201' },
+      { invoke: () => api.submitProviderLogin('pi 1', 'session 1', { callback_url: 'https://127.0.0.1/cb?code=secret' }), method: 'POST', path: '/api/provider-instances/pi%201/login/session%201/submit', body: { callback_url: 'https://127.0.0.1/cb?code=secret' } },
+      { invoke: () => api.logoutProviderInstance('pi 1'), method: 'POST', path: '/api/provider-instances/pi%201/logout', body: {} },
+      { invoke: () => api.validateDir('/repo'), method: 'POST', path: '/api/fs/validate-dir', body: { path: '/repo' } },
+      { invoke: () => api.createThread(threadBody), method: 'POST', path: '/api/threads', body: threadBody },
+      { invoke: () => api.updateThreadExecution('thr 1', executionBody), method: 'PATCH', path: '/api/threads/thr%201/execution', body: executionBody },
+      { invoke: () => api.listAgents(true), method: 'GET', path: '/api/agents?include_archived=true' },
+      { invoke: () => api.archiveAgent('agent 1', true), method: 'DELETE', path: '/api/agents/agent%201?force=true' },
+      { invoke: () => api.restoreAgent('agent 1'), method: 'POST', path: '/api/agents/agent%201/restore', body: {} },
+      { invoke: () => api.uninstallAcpAgent('claude code'), method: 'POST', path: '/api/acp/registry/claude%20code/uninstall', body: {} },
+      { invoke: () => api.updateAcpAgentConfig('claude code', { disabled: true }), method: 'PATCH', path: '/api/acp/registry/claude%20code/config', body: { disabled: true } },
+    ];
+    for (const item of cases) {
+      fetchMock.mockClear();
+      await item.invoke();
+      const [url, init] = lastCall();
+      expect(url).toBe(`http://daemon.test${item.path}`);
+      expect(init.method ?? 'GET').toBe(item.method);
+      if (item.body !== undefined) expect(JSON.parse(String(init.body))).toEqual(item.body);
+    }
+  });
+
+  it('suppresses provider secret error bodies instead of echoing keys or callback proof', async () => {
+    fetchMock.mockResolvedValue(new Response('server echoed sk-rotated and https://127.0.0.1/cb?code=secret', { status: 400 }));
+    await expect(api.updateProviderInstance('pi', { api_key: 'sk-rotated' })).rejects.toMatchObject({ message: 'Request failed (HTTP 400)' });
+    fetchMock.mockResolvedValue(new Response('server echoed https://127.0.0.1/cb?code=secret', { status: 400 }));
+    await expect(api.submitProviderLogin('pi', 'session', { callback_url: 'https://127.0.0.1/cb?code=secret' })).rejects.toMatchObject({ message: 'Request failed (HTTP 400)' });
+  });
+});
+
+
 });

@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { CommandPalette } from './CommandPalette';
-import { installFakeDaemon, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
+import { installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../test/fake-daemon';
 
 let daemon: FakeDaemon;
 
@@ -99,5 +99,23 @@ describe('CommandPalette', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => expect(document.activeElement).toBe(before));
   });
+
+  it('debounces live backend thread search and jumps to a backend-only hit', async () => {
+    const remote = thread({ id: 'thread_remote', title: 'Remote incident room' });
+    daemon.on('GET /api/threads/search', () => json({ results: [{ thread: remote, snippet: 'database failover evidence', matched_in: 'message' }] }));
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'remote incident' } });
+
+    expect(daemon.callsTo('GET', '/api/threads/search')).toHaveLength(0);
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/threads/search')).toHaveLength(1));
+    expect(daemon.callsTo('GET', '/api/threads/search')[0].path).toContain('q=remote+incident');
+    expect(await screen.findByText('Remote incident room')).toBeTruthy();
+    expect(screen.getByText(/database failover evidence/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Remote incident room'));
+    expect(harness.value().state.selectedThreadId).toBe('thread_remote');
+  });
+
 
 });

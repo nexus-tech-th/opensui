@@ -71,7 +71,7 @@ export function ProjectsView() {
       {controller.unsupported && (
         <div className="inset flex items-start gap-3 p-4 text-[13px] text-ink-2">
           <FolderKanban className="mt-0.5 size-4 shrink-0 text-ink-3" />
-          <span>This daemon does not expose the Team Projects API yet. The page stays honest and empty until the LP-W4 backend routes are available.</span>
+          <span>This daemon does not expose the Team Projects API yet. Upgrade the daemon to manage team projects here.</span>
         </div>
       )}
       {controller.loading && <div className="inset p-3 text-[13px] text-ink-2">Gathering project teams…</div>}

@@ -467,4 +467,24 @@ describe('LINE project confirmations', () => {
     });
     await waitFor(() => expect(screen.queryByText(/@mizu please start the checkout investigation./)).toBeNull());
   });
+  it('tracks a pull request manually from either URL syntax through the forge API', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    await renderInbox();
+
+    fireEvent.click(screen.getByRole('button', { name: /Track PR/ }));
+    fireEvent.change(screen.getByLabelText(/Pull request URL or owner/), { target: { value: 'https://github.com/dev/service-api/pull/42' } });
+    const buttons = screen.getAllByRole('button', { name: /^Track PR$/ });
+    fireEvent.click(buttons[buttons.length - 1]);
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/forge/prs')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/forge/prs')[0].body).toMatchObject({
+      repo: 'dev/service-api',
+      number: 42,
+      url: 'https://github.com/dev/service-api/pull/42',
+    });
+  });
+
+
 });

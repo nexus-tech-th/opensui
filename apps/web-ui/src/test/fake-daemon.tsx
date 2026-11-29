@@ -21,8 +21,11 @@ import type {
   ProjectAgentAssignment,
   ProjectSummary,
   ProviderCapability,
+  ProviderCatalogEntry,
+  ProviderInstance,
   Thread,
   ThreadMessage,
+  TurnCheckpoint,
 } from '../types/protocol';
 
 const NOW = '2026-11-28T10:00:00.000Z';
@@ -165,6 +168,65 @@ export function provider(overrides: Partial<ProviderCapability> = {}): ProviderC
   };
 }
 
+export function providerCatalogEntry(overrides: Partial<ProviderCatalogEntry> = {}): ProviderCatalogEntry {
+  return {
+    provider_id: 'claude-code',
+    display_name: 'Claude Code',
+    description: 'Anthropic Claude Code CLI',
+    category: 'builtin_cli',
+    supported_auth_methods: ['cli_hosted', 'oauth_browser', 'api_key'],
+    default_auth_method: 'cli_hosted',
+    api_key_env_var: 'ANTHROPIC_API_KEY',
+    supports_base_url: false,
+    default_base_url: null,
+    models: ['claude-opus-5-5', 'claude-sonnet-5-5'],
+    binary_available: true,
+    supports_resume: true,
+    supports_mcp: true,
+    ...overrides,
+  };
+}
+
+export function providerInstance(overrides: Partial<ProviderInstance> = {}): ProviderInstance {
+  return {
+    id: 'pi_claude',
+    provider_id: 'claude-code',
+    display_name: 'Claude Code',
+    auth_method: 'cli_hosted',
+    auth_state: 'signed_out',
+    account_label: null,
+    base_url: null,
+    default_model: 'claude-opus-5-5',
+    default_reasoning_effort: 'high',
+    enabled: true,
+    is_default: true,
+    has_api_key: false,
+    api_key_env_var: 'ANTHROPIC_API_KEY',
+    last_checked_at: null,
+    last_error: null,
+    created_at: NOW,
+    updated_at: NOW,
+    ...overrides,
+  };
+}
+
+export function checkpoint(overrides: Partial<TurnCheckpoint> = {}): TurnCheckpoint {
+  return {
+    id: 'chk_live',
+    thread_id: 'live_thread',
+    turn_seq: 3,
+    git_checkpoint_ref: 'refs/opensui/checkpoints/chk_live',
+    base_sha: 'abc1234567890',
+    tree_sha: 'def1234567890',
+    changed_files: ['src/index.ts'],
+    diff_stat: { additions: 3, deletions: 1 },
+    unified_diff: null,
+    verify_passed: true,
+    created_at: NOW,
+    ...overrides,
+  };
+}
+
 export interface RecordedCall {
   method: string;
   /** Path plus query, without any origin. */
@@ -187,6 +249,8 @@ export function text(body: string, status: number): Response {
 
 export function createFakeDaemon() {
   const data = {
+    providerInstances: [providerInstance()],
+    providerCatalog: [providerCatalogEntry(), providerCatalogEntry({ provider_id: 'ollama', display_name: 'Local / Ollama', category: 'local_endpoint', supported_auth_methods: ['local_endpoint', 'api_key'], default_auth_method: 'local_endpoint', supports_base_url: true, default_base_url: 'http://127.0.0.1:11434/v1', models: ['llama3.1'], binary_available: false, api_key_env_var: null })],
     providers: [
       provider({ provider_id: 'codex', display_name: 'Codex', binary_available: false, models: ['gpt-5-codex'] }),
       provider({ provider_id: 'gemini', display_name: 'Gemini CLI', models: ['gemini-2.5-pro'] }),
@@ -202,6 +266,7 @@ export function createFakeDaemon() {
     forgePrs: [pullRequest()],
     devices: [] as ConnectDeviceDto[],
     projects: [] as ProjectSummary[],
+    checkpoints: { live_thread: [checkpoint()] } as Record<string, TurnCheckpoint[]>,
     projectAgents: {} as Record<string, ProjectAgentAssignment[]>,
     lineChannels: [] as LineChannelRecord[],
     externalGroups: [] as ExternalChatGroupRecord[],
@@ -380,6 +445,178 @@ export function createFakeDaemon() {
       if (selectedProjectId) action.selected_project_id = selectedProjectId;
       return json({ action, ...(body.decision === 'approve' ? { thread_id: `thread_${actionId}` } : {}) });
     }
+    const agentRoute = /^\/api\/agents\/([^/]+)(?:\/(restore))?$/.exec(path);
+    if (agentRoute) {
+      const [, agentId, action] = agentRoute;
+      const target = data.agents.find((item) => item.id === agentId);
+      if (!target) return json({ error: 'not_found' }, 404);
+      if (!action && call.method === 'PATCH') {
+        Object.assign(target, call.body ?? {}, { id: target.id, updated_at: now() });
+        return json(target);
+      }
+      if (!action && call.method === 'DELETE') {
+        target.hidden_at = now();
+        return json({ archived: true, agent: target });
+      }
+      if (action === 'restore' && call.method === 'POST') {
+        target.hidden_at = null;
+        target.updated_at = now();
+        return json(target);
+      }
+    }
+    if (path === '/api/agents' && call.method === 'POST') {
+      const body = (call.body ?? {}) as Partial<Agent> & { name: string };
+      const created = agent({ ...body, id: `agent_${data.agents.length + 1}`, created_at: now(), updated_at: now() } as Partial<Agent>);
+      data.agents.push(created);
+      return json(created, 201);
+    }
+    if (path === '/api/threads' && call.method === 'POST') {
+      const body = (call.body ?? {}) as Partial<Thread> & { agent_id: string; title: string; repo_path: string | null };
+      const created = thread({
+        id: `thread_${data.threads.length + 1}`,
+        agent_id: body.agent_id,
+        title: body.title,
+        project_id: body.project_id ?? null,
+        repo_path: body.repo_path,
+        worktree_path: body.repo_path,
+        provider: body.provider ?? 'claude-code',
+        provider_instance_id: body.provider_instance_id ?? null,
+        model: body.model ?? 'claude-opus-5-5',
+        reasoning_effort: body.reasoning_effort ?? 'high',
+      });
+      data.threads.push(created);
+      data.messages[created.id] = [];
+      return json(created, 201);
+    }
+
+    const providerInstanceRoute = /^\/api\/provider-instances\/([^/]+)(?:\/(probe|logout|login\/start|login\/([^/]+)(?:\/submit)?))?$/.exec(path);
+    if (providerInstanceRoute) {
+      const [, instanceId, action, sessionId] = providerInstanceRoute;
+      const instance = data.providerInstances.find((item) => item.id === instanceId);
+      if (!instance) return json({ error: 'not_found' }, 404);
+      if (!action && call.method === 'PATCH') {
+        const body = { ...(call.body ?? {}) } as Record<string, unknown>;
+        const hasKey = typeof body.api_key === 'string' && body.api_key.length > 0;
+        delete body.api_key;
+        Object.assign(instance, body, { id: instance.id, has_api_key: instance.has_api_key || hasKey, auth_method: hasKey ? 'api_key' : instance.auth_method, auth_state: hasKey ? 'signed_in' : instance.auth_state, updated_at: now() });
+        return json({ instance });
+      }
+      if (!action && call.method === 'DELETE') {
+        data.providerInstances = data.providerInstances.filter((item) => item.id !== instanceId);
+        return json({ deleted: true, instance_id: instanceId });
+      }
+      if (action === 'probe' && call.method === 'POST') {
+        instance.last_checked_at = now();
+        return json({ instance, discovered_models: ['claude-opus-5-5', 'claude-sonnet-5-5'], binary_available: true, summary: `${instance.display_name} is ready.` });
+      }
+      if (action === 'logout' && call.method === 'POST') {
+        Object.assign(instance, { auth_state: 'signed_out', account_label: null, has_api_key: false, updated_at: now() });
+        return json({ instance });
+      }
+      if (action === 'login/start' && call.method === 'POST') {
+        return json({
+          session: {
+            session_id: 'login_live',
+            instance_id: instance.id,
+            provider_id: instance.provider_id,
+            method: 'device_code',
+            status: 'awaiting_user',
+            authorization_url: 'https://provider.example/login',
+            device_code: 'ABCD-EFGH',
+            callback_port: null,
+            oauth_tunnel_session_id: null,
+            instructions: 'Open the link and enter the device code.',
+            output_tail: [],
+            account_label: null,
+            expires_at: '2099-01-01T00:00:00.000Z',
+            error: null,
+          },
+        });
+      }
+      if (sessionId) {
+        const submit = action.endsWith('/submit');
+        const body = (call.body ?? {}) as { callback_url?: string; code?: string; cancel?: boolean };
+        const cancelled = submit && body.cancel === true;
+        const completed = submit && Boolean(body.callback_url || body.code);
+        if (completed) Object.assign(instance, { auth_state: 'signed_in', account_label: 'owner@example.com', updated_at: now() });
+        if (cancelled) Object.assign(instance, { auth_state: 'signed_out', updated_at: now() });
+        return json({
+          session: {
+            session_id: sessionId,
+            instance_id: instance.id,
+            provider_id: instance.provider_id,
+            method: 'device_code',
+            status: cancelled ? 'cancelled' : completed ? 'completed' : 'awaiting_user',
+            authorization_url: 'https://provider.example/login',
+            device_code: 'ABCD-EFGH',
+            callback_port: null,
+            oauth_tunnel_session_id: null,
+            instructions: 'Open the link and enter the device code.',
+            output_tail: [],
+            account_label: completed ? 'owner@example.com' : null,
+            expires_at: '2099-01-01T00:00:00.000Z',
+            error: null,
+          },
+          instance,
+        });
+      }
+    }
+    if (path === '/api/provider-instances') {
+      if (call.method === 'GET') return json({ instances: data.providerInstances, catalog: data.providerCatalog });
+      if (call.method === 'POST') {
+        const body = { ...(call.body ?? {}) } as Record<string, unknown>;
+        const instance = providerInstance({
+          id: `pi_${data.providerInstances.length + 1}`,
+          provider_id: String(body.provider_id ?? 'custom'),
+          display_name: String(body.display_name ?? body.provider_id ?? 'Provider'),
+          auth_method: (body.auth_method as ProviderInstance['auth_method']) ?? 'api_key',
+          base_url: (body.base_url as string | null | undefined) ?? null,
+          default_model: (body.default_model as string | null | undefined) ?? null,
+          default_reasoning_effort: (body.default_reasoning_effort as string | null | undefined) ?? null,
+          enabled: body.enabled !== false,
+          is_default: body.is_default === true,
+          has_api_key: typeof body.api_key === 'string' && body.api_key.length > 0,
+          auth_state: typeof body.api_key === 'string' && body.api_key.length > 0 ? 'signed_in' : 'signed_out',
+        });
+        data.providerInstances.push(instance);
+        return json({ instance }, 201);
+      }
+    }
+    const acpMutationRoute = /^\/api\/acp\/registry\/([^/]+)\/(uninstall|config)$/.exec(path);
+    if (acpMutationRoute) {
+      const [, agentId, action] = acpMutationRoute;
+      if (action === 'uninstall' && call.method === 'POST') return json({ uninstalled: true, agent_id: agentId, catalog: { version: '1', agents: [] } });
+      if (action === 'config' && call.method === 'PATCH') return json({ agent_id: agentId, override: call.body ?? {}, catalog: { version: '1', agents: [] } });
+    }
+    const threadExecutionRoute = /^\/api\/threads\/([^/]+)\/execution$/.exec(path);
+    if (threadExecutionRoute && call.method === 'PATCH') {
+      const target = data.threads.find((item) => item.id === threadExecutionRoute[1]);
+      if (!target) return json({ error: 'not_found' }, 404);
+      const body = (call.body ?? {}) as Record<string, unknown>;
+      Object.assign(target, {
+        provider: body.provider ?? target.provider,
+        provider_instance_id: body.provider_instance_id ?? null,
+        model: body.model ?? target.model,
+        reasoning_effort: body.reasoning_effort ?? target.reasoning_effort,
+        provider_session_id: body.start_fresh_session ? null : target.provider_session_id,
+        session_epoch: body.start_fresh_session ? target.session_epoch + 1 : target.session_epoch,
+        updated_at: now(),
+      });
+      return json(target);
+    }
+    const checkpointRoute = /^\/api\/threads\/([^/]+)\/checkpoints(?:\/([^/]+)\/restore)?$/.exec(path);
+    if (checkpointRoute) {
+      const [, threadId, checkpointId] = checkpointRoute;
+      if (!checkpointId && call.method === 'GET') return json(data.checkpoints[threadId] ?? []);
+      if (checkpointId && call.method === 'POST') {
+        return json({ restored: true, checkpoint_id: checkpointId, restored_ref: `refs/opensui/checkpoints/${checkpointId}`, safety_checkpoint_ref: 'refs/opensui/checkpoints/pre-restore' });
+      }
+    }
+    if (path === '/api/threads/search' && call.method === 'GET') {
+      const q = (new URL(call.path, 'http://daemon.test').searchParams.get('q') ?? '').toLowerCase();
+      return json({ results: data.threads.filter((item) => item.title.toLowerCase().includes(q)).map((item) => ({ thread: item, snippet: `Snippet for ${item.title}`, matched_in: 'title' })) });
+    }
+
     switch (key) {
       case 'GET /health':
         return json({ status: 'ok', service: 'opensui-server', version: '0.1.0', auth_required: true });
@@ -401,6 +638,18 @@ export function createFakeDaemon() {
         return json(data.providers);
       case 'GET /api/agents':
         return json(data.agents);
+      case 'POST /api/fs/validate-dir': {
+        const requested = String((call.body as { path?: string } | undefined)?.path ?? '');
+        return json({ valid: requested.startsWith('/'), exists: requested.startsWith('/'), is_dir: true, is_git_repo: requested.includes('service-api'), canonical_path: requested, git_branch: requested.includes('service-api') ? 'main' : null, message: requested.startsWith('/') ? 'Directory is ready.' : 'Use an absolute path.' });
+      }
+      case 'POST /api/index/scan':
+        return json({ repo_index_id: 'idx_fake', file_count: 12, symbol_count: 34, edge_count: 8, chunk_count: 20, recipe_count: 2, cache_hit: false });
+      case 'POST /api/forge/prs': {
+        const body = (call.body ?? {}) as { repo: string; number: number; url?: string };
+        const pr = pullRequest({ id: `pr_${body.number}`, repo: body.repo, number: body.number, title: `Tracked PR ${body.number}`, url: body.url ?? null });
+        data.forgePrs.push(pr);
+        return json(pr, 201);
+      }
       case 'GET /api/threads':
         return json(data.threads);
       case 'GET /api/attention':

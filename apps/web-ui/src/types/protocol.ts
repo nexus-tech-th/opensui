@@ -121,6 +121,7 @@ export interface Agent {
   status: AgentStatus;
   droplet_config: SuiDropletConfig;
   primary_provider: string;
+  primary_provider_instance_id?: string | null;
   primary_model: string;
   reasoning_effort: string;
   backup_models: ModelTarget[];
@@ -142,6 +143,7 @@ export interface CreateAgentRequest {
   standing_instructions: string;
   droplet_config: SuiDropletConfig;
   primary_provider: string;
+  primary_provider_instance_id?: string | null;
   primary_model: string;
   reasoning_effort: string;
   backup_models: ModelTarget[];
@@ -180,6 +182,7 @@ export interface Thread {
   runtime_instructions_profile: RuntimeInstructionsProfile;
   permission_ceiling: AccessPolicy;
   provider: string;
+  provider_instance_id?: string | null;
   model: string;
   reasoning_effort: string;
   provider_session_id: string | null;
@@ -331,6 +334,127 @@ export interface ProviderCapability {
   supports_mcp: boolean;
   supports_resume: boolean;
   supports_native_compact?: boolean;
+}
+
+export type ProviderAuthState = 'signed_out' | 'pending' | 'signed_in' | 'expired' | 'error';
+export type ProviderAuthMethod = 'cli_hosted' | 'oauth_browser' | 'device_code' | 'api_key' | 'local_endpoint';
+export type ProviderAuthSessionStatus = 'starting' | 'awaiting_user' | 'completed' | 'failed' | 'cancelled' | 'expired';
+
+export interface ProviderInstance {
+  id: string;
+  provider_id: string;
+  display_name: string;
+  auth_method: ProviderAuthMethod;
+  auth_state: ProviderAuthState;
+  account_label: string | null;
+  base_url: string | null;
+  default_model: string | null;
+  default_reasoning_effort: string | null;
+  enabled: boolean;
+  is_default: boolean;
+  has_api_key: boolean;
+  api_key_env_var: string | null;
+  last_checked_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderCatalogEntry {
+  provider_id: string;
+  display_name: string;
+  description: string;
+  category: string;
+  supported_auth_methods: ProviderAuthMethod[];
+  default_auth_method: ProviderAuthMethod;
+  api_key_env_var: string | null;
+  supports_base_url: boolean;
+  default_base_url: string | null;
+  models: string[];
+  binary_available: boolean;
+  supports_resume: boolean;
+  supports_mcp: boolean;
+}
+
+export interface ProviderAuthSessionPublic {
+  session_id: string;
+  instance_id: string;
+  provider_id: string;
+  method: ProviderAuthMethod;
+  status: ProviderAuthSessionStatus;
+  authorization_url: string | null;
+  device_code: string | null;
+  callback_port: number | null;
+  oauth_tunnel_session_id: string | null;
+  instructions: string;
+  output_tail: string[];
+  account_label: string | null;
+  expires_at: string;
+  error: string | null;
+}
+
+export interface ValidateDirResponse {
+  valid: boolean;
+  exists: boolean;
+  is_dir: boolean;
+  is_git_repo: boolean;
+  canonical_path: string | null;
+  git_branch: string | null;
+  message: string;
+}
+
+export interface CreateProviderInstanceRequest {
+  provider_id: string;
+  display_name?: string;
+  auth_method?: ProviderAuthMethod;
+  base_url?: string | null;
+  default_model?: string | null;
+  default_reasoning_effort?: string | null;
+  enabled?: boolean;
+  is_default?: boolean;
+  api_key?: string;
+}
+
+export interface UpdateProviderInstanceRequest {
+  display_name?: string;
+  auth_method?: ProviderAuthMethod;
+  base_url?: string | null;
+  default_model?: string | null;
+  default_reasoning_effort?: string | null;
+  enabled?: boolean;
+  is_default?: boolean;
+  api_key?: string;
+}
+
+export interface StartProviderLoginRequest {
+  method?: ProviderAuthMethod;
+  use_oauth_tunnel?: boolean;
+}
+
+export interface SubmitProviderLoginRequest {
+  callback_url?: string;
+  code?: string;
+  cancel?: boolean;
+}
+
+export interface CreateThreadRequest {
+  agent_id: string;
+  title: string;
+  repo_path: string | null;
+  parent_thread_id?: string;
+  project_id?: string | null;
+  provider?: string;
+  provider_instance_id?: string | null;
+  model?: string;
+  reasoning_effort?: string;
+}
+
+export interface UpdateThreadExecutionRequest {
+  provider?: string;
+  provider_instance_id?: string | null;
+  model?: string;
+  reasoning_effort?: string;
+  start_fresh_session?: boolean;
 }
 
 export const MISSION_KINDS = [
@@ -607,10 +731,15 @@ export interface ForgeReviewResponse {
 export interface UpdateAgentRequest {
   name?: string;
   role_title?: string;
+  workspace_path?: string;
+  standing_instructions?: string;
   droplet_config?: SuiDropletConfig;
   primary_provider?: string;
+  primary_provider_instance_id?: string | null;
   primary_model?: string;
   reasoning_effort?: string;
+  backup_models?: ModelTarget[];
+  delegation_policy?: DelegationPolicy;
   access_policy?: AccessPolicy;
   status?: AgentStatus;
 }
