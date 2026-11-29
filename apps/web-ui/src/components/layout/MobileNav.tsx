@@ -7,7 +7,7 @@ import { openCommandPalette } from '../CommandPalette';
 import { useDropletOccluder } from '../sui-droplet-3d';
 import { NAV_ITEMS, isNavActive, type NavItem } from './LeftRail';
 
-const MORE_VIEW_KEYS: ViewKey[] = ['quota', 'connect', 'settings'];
+const MORE_VIEW_KEYS: ViewKey[] = ['apps', 'quota', 'connect', 'settings'];
 
 function moreNavigationItems(): NavItem[] {
   return MORE_VIEW_KEYS.flatMap((key) => {

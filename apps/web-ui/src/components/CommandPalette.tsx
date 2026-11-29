@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, FileText, FolderKanban, Inbox, ListChecks, LucideIcon, MessageCircle, Plus, RefreshCw, Search, Settings, Smartphone, Target, Unlock, Webhook, Zap } from 'lucide-react';
+import { Blocks, Bot, FileText, FolderKanban, Inbox, ListChecks, LucideIcon, MessageCircle, Plus, RefreshCw, Search, Settings, Smartphone, Target, Unlock, Webhook, Zap } from 'lucide-react';
 import { useWorkspace, type ViewKey } from '../state/workspace';
 import { api } from '../lib/api';
 import { cx } from '../lib/utils';
@@ -48,20 +48,21 @@ export function CommandPalette() {
   const restoreFocusRef = useRef<HTMLElement | null>(null);
 
   const items = useMemo<PaletteItem[]>(() => {
-    const navigationDefinitions: Array<[ViewKey, string, string, LucideIcon]> = [
+    const navigationDefinitions: Array<[ViewKey, string, string, LucideIcon, string?]> = [
       ['home', 'Home / Chat', 'Droplet conversations', MessageCircle],
       ['attention', 'Needs You', 'Approvals and secrets waiting on you', Inbox],
       ['projects', 'Team Projects', 'Repositories, agent rosters, and LINE routing', FolderKanban],
       ['missions', 'Missions', 'Long-running mission control', Target],
+      ['apps', 'Applications', 'MCP apps, connectors, and tool catalog', Blocks, 'apps applications mcp connectors catalog integrations linear notion github'],
       ['quota', 'Quota', 'Provider budgets and usage', ListChecks],
       ['connect', 'Connect', 'Phones, pairing, and security', Smartphone],
       ['settings', 'Settings', 'Theme, trust, and daemon connection', Settings],
     ];
-    const navigation: PaletteItem[] = navigationDefinitions.map(([view, title, subtitle, icon]) => ({
+    const navigation: PaletteItem[] = navigationDefinitions.map(([view, title, subtitle, icon, extraKeywords]) => ({
       id: `nav:${view}`,
       title,
       subtitle,
-      keywords: `go navigate view ${title} ${subtitle}`,
+      keywords: `go navigate view ${title} ${subtitle} ${extraKeywords ?? ''}`,
       icon,
       run: () => setActiveView(view),
     }));

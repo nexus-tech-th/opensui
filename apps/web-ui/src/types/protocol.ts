@@ -376,6 +376,119 @@ export interface ProviderCatalogEntry {
   supports_mcp: boolean;
 }
 
+export type ApplicationTransport = 'http' | 'stdio';
+export type ApplicationAuthKind = 'none' | 'api_key' | 'oauth_link' | 'local';
+export type ApplicationStatus = 'connected' | 'needs_credentials' | 'disabled' | 'error' | 'not_tested';
+export type ApplicationAgentAccessMode = 'all_agents' | 'selected_agents';
+export type ApplicationCredentialTarget = 'header' | 'env';
+
+export interface ApplicationCredentialField {
+  key: string;
+  label: string;
+  target: ApplicationCredentialTarget;
+  header_prefix: string | null;
+  placeholder: string;
+  required: boolean;
+  help: string | null;
+}
+
+export interface ApplicationPromptExample {
+  id: string;
+  text: string;
+}
+
+export interface ApplicationCatalogEntry {
+  slug: string;
+  name: string;
+  tagline: string;
+  description: string;
+  category: string;
+  creator_name: string;
+  icon_emoji: string;
+  icon_color: string;
+  transport: ApplicationTransport;
+  default_url: string | null;
+  default_command: string | null;
+  default_args: string[];
+  auth_kind: ApplicationAuthKind;
+  credential_fields: ApplicationCredentialField[];
+  prompts: ApplicationPromptExample[];
+  website_url: string | null;
+  docs_url: string | null;
+}
+
+export interface ApplicationToolSummary {
+  name: string;
+  description: string | null;
+  input_schema: unknown | null;
+}
+
+export interface InstalledApplication {
+  id: string;
+  slug: string | null;
+  name: string;
+  tagline: string;
+  category: string;
+  transport: ApplicationTransport;
+  url: string | null;
+  command: string | null;
+  args: string[];
+  auth_kind: ApplicationAuthKind;
+  credential_keys: string[];
+  header_prefixes: Record<string, string>;
+  has_credentials: boolean;
+  enabled: boolean;
+  status: ApplicationStatus;
+  agent_access_mode: ApplicationAgentAccessMode;
+  allowed_agent_ids: string[];
+  discovered_tools: ApplicationToolSummary[];
+  last_probed_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ApplicationCredentials = Record<string, string>;
+
+export interface CreateApplicationRequest {
+  slug?: string | null;
+  name: string;
+  tagline?: string;
+  category?: string;
+  transport: ApplicationTransport;
+  url?: string | null;
+  command?: string | null;
+  args?: string[];
+  auth_kind?: ApplicationAuthKind;
+  credentials?: ApplicationCredentials;
+  header_prefixes?: Record<string, string>;
+  enabled?: boolean;
+  agent_access_mode?: ApplicationAgentAccessMode;
+  allowed_agent_ids?: string[];
+}
+
+export interface UpdateApplicationRequest {
+  name?: string;
+  tagline?: string;
+  category?: string;
+  transport?: ApplicationTransport;
+  url?: string | null;
+  command?: string | null;
+  args?: string[];
+  auth_kind?: ApplicationAuthKind;
+  credentials?: ApplicationCredentials;
+  clear_credentials?: boolean;
+  header_prefixes?: Record<string, string>;
+  enabled?: boolean;
+  agent_access_mode?: ApplicationAgentAccessMode;
+  allowed_agent_ids?: string[];
+}
+
+export interface CallApplicationToolRequest {
+  tool_name: string;
+  arguments?: unknown;
+}
+
 export interface ProviderAuthSessionPublic {
   session_id: string;
   instance_id: string;

@@ -5,6 +5,12 @@ import type {
   AcpRegistrySyncResultDto,
   AcpSyncReportDto,
   Agent,
+  ApplicationCatalogEntry,
+  ApplicationToolSummary,
+  CallApplicationToolRequest,
+  CreateApplicationRequest,
+  InstalledApplication,
+  UpdateApplicationRequest,
   AttentionItem,
   AuthLogoutDto,
   AuthSessionDto,
@@ -358,6 +364,10 @@ function scrubSecret(message: string, secret: string): string {
   if (!secret || !message.includes(secret)) return message;
   // Cutting a very short value out of a sentence would reveal it by the shape of the gaps.
   return secret.length < 4 ? 'The daemon rejected the secret' : message.split(secret).join('[redacted]');
+}
+
+function applicationSecretValues(body: CreateApplicationRequest | UpdateApplicationRequest): string[] {
+  return Object.values(body.credentials ?? {}).filter((value): value is string => Boolean(value));
 }
 
 function unwrapArray<T>(payload: unknown, keys: string[]): T[] {
@@ -805,6 +815,27 @@ export const api = {
   logoutProviderInstance: (id: string) =>
     post<{ instance: ProviderInstance }>(`/api/provider-instances/${encodeId(id)}/logout`),
   validateDir: (path: string) => post<ValidateDirResponse>('/api/fs/validate-dir', { path }),
+
+  listApplications: () =>
+    request<{ applications: InstalledApplication[]; catalog: ApplicationCatalogEntry[] }>('/api/applications'),
+  createApplication: (body: CreateApplicationRequest) =>
+    post<{ application: InstalledApplication }>('/api/applications', body, {
+      suppressErrorBody: true,
+      redactSecrets: applicationSecretValues(body),
+    }),
+  updateApplication: (appId: string, body: UpdateApplicationRequest) =>
+    patch<{ application: InstalledApplication }>(`/api/applications/${encodeId(appId)}`, body, {
+      suppressErrorBody: true,
+      redactSecrets: applicationSecretValues(body),
+    }),
+  deleteApplication: (appId: string) =>
+    del<{ deleted: boolean; application_id: string }>(`/api/applications/${encodeId(appId)}`),
+  probeApplication: (appId: string) =>
+    post<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>(
+      `/api/applications/${encodeId(appId)}/probe`,
+    ),
+  callApplicationTool: (appId: string, body: CallApplicationToolRequest) =>
+    post<{ tool_name: string; result: unknown; is_error: boolean }>(`/api/applications/${encodeId(appId)}/call`, body),
 
   listThreads: () => request<Thread[]>('/api/threads'),
   createThread: (body: CreateThreadRequest) =>
