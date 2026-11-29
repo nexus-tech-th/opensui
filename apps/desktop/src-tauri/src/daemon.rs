@@ -933,9 +933,40 @@ impl DaemonProcessSupervisor {
             .map(|response| is_opensui_health_response(&response))
             .unwrap_or(false);
 
-        let mut model = self.lock_model();
-        let _ = model.record_health_check(healthy);
-        model.state.clone()
+        let (next_state, startup_failure_reason) = {
+            let mut model = self.lock_model();
+            let record_succeeded = model.record_health_check(healthy).is_ok();
+            let next_state = model.state.clone();
+            let startup_failure_reason = if requires_ownership_proof && record_succeeded {
+                match &next_state {
+                    DaemonLifecycleState::Failed { reason }
+                        if reason.starts_with("daemon did not become healthy after") =>
+                    {
+                        Some(reason.clone())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (next_state, startup_failure_reason)
+        };
+        if let Some(reason) = startup_failure_reason {
+            self.terminate_failed_startup_child(&reason);
+        }
+        next_state
+    }
+
+    fn terminate_failed_startup_child(&self, failure_reason: &str) {
+        let child = self.lock_child().take();
+        let Some(mut child) = child else {
+            return;
+        };
+        if let Err(error) = child.force_kill_and_wait() {
+            self.lock_model().mark_failed(format!(
+                "{failure_reason}; failed to terminate and reap spawned daemon child: {error}"
+            ));
+        }
     }
 
     pub fn shutdown(&self) -> Result<(), DaemonProcessError> {
@@ -2183,6 +2214,41 @@ mod tests {
         assert_eq!(supervisor.lifecycle(), DaemonLifecycleState::Stopped);
         #[cfg(target_os = "linux")]
         assert!(!linux_process_exists(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_health_budget_exhaustion_kills_and_reaps_spawned_child() {
+        let port = unused_loopback_port();
+        let data_dir = test_data_dir("startup-health-budget-reap", None);
+        let supervisor = DaemonProcessSupervisor::new(sleep_process_plan_with_data_dir(
+            port,
+            Duration::from_millis(100),
+            &data_dir,
+        ))
+        .expect("process supervisor accepts loopback plan");
+        let pid = supervisor.launch().expect("real child process spawns");
+
+        let mut final_state = supervisor.lifecycle();
+        for _ in 0..MAX_HEALTH_ATTEMPTS {
+            final_state = supervisor.poll_once();
+        }
+
+        assert!(matches!(
+            final_state,
+            DaemonLifecycleState::Failed { ref reason }
+                if reason.contains("did not become healthy")
+        ));
+        assert!(
+            supervisor.lock_child().is_none(),
+            "failed startup child handle must be removed after termination"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            !linux_process_exists(pid),
+            "failed startup child pid {pid} survived or remained as an unreaped zombie"
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[cfg(unix)]

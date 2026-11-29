@@ -1,7 +1,158 @@
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_EXTERNAL_URL_BYTES: usize = 4096;
+const MAX_INFLIGHT_EXTERNAL_OPENS: usize = 8;
+const EXTERNAL_OPEN_REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const EXTERNAL_OPEN_WAIT_GRACE: Duration = Duration::from_secs(5);
+
+struct ExternalOpenLimiter {
+    inflight: AtomicUsize,
+}
+
+impl ExternalOpenLimiter {
+    const fn new() -> Self {
+        Self {
+            inflight: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_acquire(&self) -> Result<ExternalOpenSlot<'_>, String> {
+        let mut inflight = self.inflight.load(Ordering::Acquire);
+        loop {
+            if inflight >= MAX_INFLIGHT_EXTERNAL_OPENS {
+                return Err(format!(
+                    "too many external URL open operations are already in flight; at most {MAX_INFLIGHT_EXTERNAL_OPENS} browser openers may be pending"
+                ));
+            }
+            match self.inflight.compare_exchange_weak(
+                inflight,
+                inflight + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(ExternalOpenSlot { limiter: self });
+                }
+                Err(actual) => inflight = actual,
+            }
+        }
+    }
+}
+
+struct ExternalOpenSlot<'a> {
+    limiter: &'a ExternalOpenLimiter,
+}
+
+impl Drop for ExternalOpenSlot<'_> {
+    fn drop(&mut self) {
+        self.limiter.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static EXTERNAL_OPEN_LIMITER: ExternalOpenLimiter = ExternalOpenLimiter::new();
+
+struct ExternalOpenChild<'a> {
+    child: Child,
+    program: &'static str,
+    spawned_at: Instant,
+    _slot: ExternalOpenSlot<'a>,
+}
+
+fn external_open_reaper_sender() -> Result<SyncSender<ExternalOpenChild<'static>>, String> {
+    static REAPER_SENDER: OnceLock<Result<SyncSender<ExternalOpenChild<'static>>, String>> =
+        OnceLock::new();
+    REAPER_SENDER
+        .get_or_init(|| {
+            let (sender, receiver) = sync_channel(MAX_INFLIGHT_EXTERNAL_OPENS);
+            thread::Builder::new()
+                .name("opensui-external-open-reaper".to_owned())
+                .spawn(move || external_open_reaper_loop(receiver))
+                .map(|_| sender)
+                .map_err(|error| format!("failed to start external URL opener reaper: {error}"))
+        })
+        .clone()
+}
+
+fn external_open_reaper_loop(receiver: Receiver<ExternalOpenChild<'static>>) {
+    let mut pending = Vec::new();
+    loop {
+        match receiver.recv_timeout(EXTERNAL_OPEN_REAPER_POLL_INTERVAL) {
+            Ok(tracked) => pending.push(tracked),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(tracked) = receiver.try_recv() {
+            pending.push(tracked);
+        }
+        reap_external_open_children(&mut pending);
+    }
+
+    for mut tracked in pending {
+        let _ = tracked.child.kill();
+        let _ = tracked.child.wait();
+    }
+}
+
+fn reap_external_open_children(pending: &mut Vec<ExternalOpenChild<'_>>) {
+    let mut index = 0;
+    while index < pending.len() {
+        let remove = {
+            let tracked = &mut pending[index];
+            match tracked.child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        eprintln!(
+                            "system browser opener `{}` exited unsuccessfully: {status}",
+                            tracked.program
+                        );
+                    }
+                    true
+                }
+                Ok(None) if tracked.spawned_at.elapsed() >= EXTERNAL_OPEN_WAIT_GRACE => {
+                    eprintln!(
+                        "system browser opener `{}` exceeded its bounded wait grace; terminating it",
+                        tracked.program
+                    );
+                    if let Err(error) = tracked.child.kill() {
+                        eprintln!(
+                            "failed to terminate hung system browser opener `{}`: {error}",
+                            tracked.program
+                        );
+                    }
+                    match tracked.child.wait() {
+                        Ok(_) => {}
+                        Err(error) => eprintln!(
+                            "failed to reap system browser opener `{}` after termination: {error}",
+                            tracked.program
+                        ),
+                    }
+                    true
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    eprintln!(
+                        "failed to inspect system browser opener `{}`: {error}",
+                        tracked.program
+                    );
+                    let _ = tracked.child.kill();
+                    let _ = tracked.child.wait();
+                    true
+                }
+            }
+        };
+        if remove {
+            pending.swap_remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
 
 pub fn validate_external_url(raw: &str) -> Result<String, String> {
     if raw.len() > MAX_EXTERNAL_URL_BYTES {
@@ -77,8 +228,10 @@ pub fn build_open_command_spec(validated_url: &str) -> (&'static str, Vec<String
 
 pub fn open_external_url_blocking(raw: &str) -> Result<(), String> {
     let validated_url = validate_external_url(raw)?;
+    let reaper = external_open_reaper_sender()?;
+    let slot = EXTERNAL_OPEN_LIMITER.try_acquire()?;
     let (program, args) = build_open_command_spec(&validated_url);
-    let mut child = Command::new(program)
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -86,15 +239,21 @@ pub fn open_external_url_blocking(raw: &str) -> Result<(), String> {
         .spawn()
         .map_err(|error| format!("failed to launch system browser opener `{program}`: {error}"))?;
 
-    std::thread::spawn(move || match child.wait() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!("system browser opener `{program}` exited unsuccessfully: {status}");
-        }
-        Err(error) => {
-            eprintln!("failed to reap system browser opener `{program}`: {error}");
-        }
-    });
+    let tracked = ExternalOpenChild {
+        child,
+        program,
+        spawned_at: Instant::now(),
+        _slot: slot,
+    };
+    if let Err(error) = reaper.send(tracked) {
+        let mut tracked = error.0;
+        let _ = tracked.child.kill();
+        let _ = tracked.child.wait();
+        return Err(
+            "external URL opener reaper is unavailable; the spawned browser opener was terminated"
+                .to_owned(),
+        );
+    }
 
     Ok(())
 }
@@ -219,6 +378,133 @@ mod tests {
             argument.as_str(),
             "cmd" | "cmd.exe" | "/C" | "start" | "sh" | "-c"
         )));
+    }
+
+    #[test]
+    fn external_open_slots_are_bounded_and_released_by_raii_guards() {
+        let limiter = ExternalOpenLimiter::new();
+        let mut slots = Vec::new();
+        for _ in 0..MAX_INFLIGHT_EXTERNAL_OPENS {
+            slots.push(
+                limiter
+                    .try_acquire()
+                    .expect("slot within the bound is acquired"),
+            );
+        }
+        assert_eq!(
+            limiter.inflight.load(Ordering::Acquire),
+            MAX_INFLIGHT_EXTERNAL_OPENS
+        );
+
+        let error = match limiter.try_acquire() {
+            Ok(_) => panic!("the bounded opener slot limit must reject excess work"),
+            Err(error) => error,
+        };
+        assert!(error.contains("too many external URL open operations"));
+        assert_eq!(
+            limiter.inflight.load(Ordering::Acquire),
+            MAX_INFLIGHT_EXTERNAL_OPENS
+        );
+
+        drop(slots.pop());
+        assert_eq!(
+            limiter.inflight.load(Ordering::Acquire),
+            MAX_INFLIGHT_EXTERNAL_OPENS - 1
+        );
+        slots.push(
+            limiter
+                .try_acquire()
+                .expect("a released RAII slot can be reused"),
+        );
+        assert_eq!(
+            limiter.inflight.load(Ordering::Acquire),
+            MAX_INFLIGHT_EXTERNAL_OPENS
+        );
+        drop(slots);
+        assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_reaps_exited_opener_and_releases_its_slot() {
+        let limiter = ExternalOpenLimiter::new();
+        let slot = limiter.try_acquire().expect("test opener slot is acquired");
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("short-lived test opener spawns");
+        let mut pending = vec![ExternalOpenChild {
+            child,
+            program: "test-opener",
+            spawned_at: Instant::now(),
+            _slot: slot,
+        }];
+
+        for _ in 0..100 {
+            reap_external_open_children(&mut pending);
+            if pending.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(pending.is_empty(), "exited opener was not reaped");
+        assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_terminates_and_reaps_opener_after_bounded_wait_grace() {
+        let limiter = ExternalOpenLimiter::new();
+        let slot = limiter.try_acquire().expect("test opener slot is acquired");
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("hanging test opener spawns");
+        let pid = child.id();
+        let spawned_at = Instant::now()
+            .checked_sub(EXTERNAL_OPEN_WAIT_GRACE + Duration::from_millis(1))
+            .expect("test monotonic clock can represent an expired opener");
+        let mut pending = vec![ExternalOpenChild {
+            child,
+            program: "test-opener",
+            spawned_at,
+            _slot: slot,
+        }];
+
+        reap_external_open_children(&mut pending);
+
+        assert!(pending.is_empty(), "expired opener was not terminated");
+        assert_eq!(limiter.inflight.load(Ordering::Acquire), 0);
+        #[cfg(target_os = "linux")]
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "expired opener pid {pid} survived or remained as an unreaped zombie"
+        );
+    }
+
+    #[test]
+    fn clean_browser_urls_are_accepted_and_injection_like_urls_are_rejected() {
+        assert!(validate_external_url("https://example.com/callback?code=abc&state=xyz").is_ok());
+        assert!(validate_external_url("http://127.0.0.1:4310/health").is_ok());
+        for raw in [
+            "javascript:alert(1)",
+            "https://user:pass@example.com/",
+            "https://example.com/\r\ninjected",
+            "http://example.com/",
+        ] {
+            assert!(
+                validate_external_url(raw).is_err(),
+                "unsafe external URL was accepted: {raw:?}"
+            );
+        }
     }
 
     #[test]
