@@ -1882,7 +1882,10 @@ fn reap_exited_tunnels(tunnels: &mut HashMap<String, ManagedTunnel>) {
         })
         .collect::<Vec<_>>();
     for target in exited {
-        tunnels.remove(&target);
+        if let Some(mut tunnel) = tunnels.remove(&target) {
+            kill_tunnel_process_group(&mut tunnel.child);
+            join_tunnel_stderr_reader(tunnel.stderr_reader);
+        }
     }
 }
 
@@ -3353,6 +3356,69 @@ exit 0
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_exited_tunnels_kills_process_group_descendants_after_natural_ssh_exit() {
+        let temp = TestTempDir::new("tunnel-natural-exit-reap");
+        let child_pid_file = temp.path.join("descendant.pid");
+        let script = format!(
+            r#"#!/bin/sh
+port=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-L" ]; then
+    shift
+    port=$(printf '%s' "$1" | cut -d: -f2)
+  fi
+  shift
+done
+sleep 60 &
+echo $! > "{}"
+python3 - "$port" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(4)
+conn, _ = s.accept()
+conn.close()
+s.close()
+time.sleep(0.15)
+PY
+exit 0
+"#,
+            child_pid_file.display()
+        );
+        let fake_ssh = temp.path.join("fake-ssh-natural-exit");
+        write_executable_script(&fake_ssh, &script);
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake_ssh);
+
+        let info = supervisor
+            .start_tunnel("natural-exit-host", None, Some(4310))
+            .expect("tunnel should open briefly before natural ssh exit");
+        assert_eq!(info.target, "natural-exit-host");
+
+        // Wait for the ssh leader to exit naturally while leaving `sleep 60` alive.
+        thread::sleep(Duration::from_millis(450));
+        assert!(
+            supervisor.list_tunnels().is_empty(),
+            "reap_exited_tunnels must remove naturally exited tunnel"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let raw_pid =
+                fs::read_to_string(&child_pid_file).expect("fake ssh should record descendant pid");
+            let descendant_pid = raw_pid.trim();
+            assert!(!descendant_pid.is_empty());
+            thread::sleep(Duration::from_millis(120));
+            assert!(
+                !Path::new(&format!("/proc/{descendant_pid}")).exists(),
+                "descendant pid {descendant_pid} survived natural-exit reap cleanup"
+            );
         }
     }
 
