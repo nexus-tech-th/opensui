@@ -13,6 +13,8 @@ import { gzipSync } from "node:zlib";
 
 import {
   CHECKSUM_MANIFEST,
+  MAX_ARCHIVE_ENTRIES,
+  MAX_ARCHIVE_UNCOMPRESSED_BYTES,
   PACKAGE_VERSION,
   PLATFORM_MATRIX,
   archiveFileName,
@@ -183,6 +185,14 @@ test("platform matrix maps every supported Node platform to the canonical releas
   assert.throws(() => getPlatformInfo("freebsd", "x64"), /unsupported platform/);
 });
 
+test("PACKAGE_VERSION is dynamically synchronized with packages/cli/package.json", () => {
+  const packageJson = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(PACKAGE_VERSION, packageJson.version);
+  assert.match(PACKAGE_VERSION, /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)*$/);
+  assert.equal(MAX_ARCHIVE_ENTRIES, 16);
+  assert.equal(MAX_ARCHIVE_UNCOMPRESSED_BYTES, 256 * 1024 * 1024);
+});
+
 test("runtime environment detection distinguishes headless SSH, container, WSL, and desktop", () => {
   const ssh = detectRuntimeEnvironment(
     { SSH_CONNECTION: "10.0.0.2 22 10.0.0.1 443", DISPLAY: "", WAYLAND_DISPLAY: "", OPENSUI_TEST_CONTAINER: "0", OPENSUI_TEST_WSL: "0" },
@@ -220,6 +230,26 @@ test("runtime environment detection distinguishes headless SSH, container, WSL, 
   );
   assert.equal(desktop.profile, "desktop");
   assert.equal(desktop.headless, false);
+
+  const ci = detectRuntimeEnvironment(
+    { CI: "true", SSH_CONNECTION: "", DISPLAY: ":0", WAYLAND_DISPLAY: "", OPENSUI_TEST_CONTAINER: "0", OPENSUI_TEST_WSL: "0" },
+    {},
+    "linux",
+    "x64",
+  );
+  assert.equal(ci.profile, "headless-server");
+  assert.equal(ci.isCi, true);
+  assert.equal(ci.hasDisplay, false);
+  assert.equal(ci.mode, "server");
+
+  const githubActions = detectRuntimeEnvironment(
+    { GITHUB_ACTIONS: "true", SSH_CONNECTION: "", DISPLAY: ":0", WAYLAND_DISPLAY: "", OPENSUI_TEST_CONTAINER: "0", OPENSUI_TEST_WSL: "0" },
+    {},
+    "linux",
+    "x64",
+  );
+  assert.equal(githubActions.profile, "headless-server");
+  assert.equal(githubActions.isCi, true);
 });
 
 test("strict SHA256SUMS parser accepts exact entries and rejects malformed input", () => {
@@ -286,6 +316,105 @@ test("zip extraction validates entries before extraction and rejects traversal f
 
   await assert.rejects(extractArchive(badZip, path.join(dir, "bad-out"), "zip"), /unsafe path/);
   assert.equal(fs.existsSync(path.join(dir, "evil.exe")), false);
+});
+
+test("tar extraction enforces entry-count and uncompressed-byte caps", async (t) => {
+  const dir = await tempDir(t, "opensui-tar-limit-test-");
+  const manyEntriesArchive = path.join(dir, "many.tar");
+  const oversizedArchive = path.join(dir, "oversized.tar");
+  const oversizedGzipArchive = path.join(dir, "oversized.tar.gz");
+  await fsp.writeFile(
+    manyEntriesArchive,
+    createTarArchive([
+      { name: "opensui", data: "one" },
+      { name: "two", data: "two" },
+      { name: "three", data: "three" },
+    ]),
+  );
+  const oversizedTar = createTarArchive([{ name: "opensui", data: Buffer.alloc(9, 0x41) }]);
+  await fsp.writeFile(oversizedArchive, oversizedTar);
+  await fsp.writeFile(oversizedGzipArchive, gzipSync(oversizedTar));
+
+  await assert.rejects(
+    extractArchive(manyEntriesArchive, path.join(dir, "many-out"), "tar.gz", {
+      maxEntries: 2,
+      maxUncompressedBytes: 4096,
+    }),
+    (error) => {
+      assert.equal(error.code, "ERR_OPENSUI_TOO_MANY_ARCHIVE_ENTRIES");
+      assert.match(error.message, /entry safety cap/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    extractArchive(oversizedArchive, path.join(dir, "oversized-out"), "tar.gz", {
+      maxEntries: 16,
+      maxUncompressedBytes: 8,
+    }),
+    (error) => {
+      assert.equal(error.code, "ERR_OPENSUI_ARCHIVE_TOO_LARGE");
+      assert.match(error.message, /uncompressed safety cap/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    extractArchive(oversizedGzipArchive, path.join(dir, "oversized-gzip-out"), "tar.gz", {
+      maxEntries: 16,
+      maxUncompressedBytes: 8,
+    }),
+    (error) => {
+      assert.equal(error.code, "ERR_OPENSUI_ARCHIVE_TOO_LARGE");
+      assert.match(error.message, /uncompressed safety cap/);
+      return true;
+    },
+  );
+});
+
+test("zip extraction enforces entry-count and streaming uncompressed-byte caps", async (t) => {
+  const dir = await tempDir(t, "opensui-zip-limit-test-");
+  const manyEntriesArchive = path.join(dir, "many.zip");
+  const forgedSizeArchive = path.join(dir, "forged-size.zip");
+  await fsp.writeFile(
+    manyEntriesArchive,
+    createStoredZip([
+      { name: "opensui.exe", data: "one" },
+      { name: "two.exe", data: "two" },
+      { name: "three.exe", data: "three" },
+    ]),
+  );
+
+  const forgedData = Buffer.alloc(32, 0x41);
+  const forgedZip = Buffer.from(
+    createStoredZip([{ name: "opensui.exe", data: forgedData }]),
+  );
+  const nameLength = Buffer.byteLength("opensui.exe");
+  const centralOffset = 30 + nameLength + forgedData.length;
+  forgedZip.writeUInt32LE(1, 22);
+  forgedZip.writeUInt32LE(1, centralOffset + 24);
+  await fsp.writeFile(forgedSizeArchive, forgedZip);
+
+  await assert.rejects(
+    extractArchive(manyEntriesArchive, path.join(dir, "many-out"), "zip", {
+      maxEntries: 2,
+      maxUncompressedBytes: 1024,
+    }),
+    (error) => {
+      assert.equal(error.code, "ERR_OPENSUI_TOO_MANY_ARCHIVE_ENTRIES");
+      assert.match(error.message, /entry safety cap/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    extractArchive(forgedSizeArchive, path.join(dir, "forged-out"), "zip", {
+      maxEntries: 16,
+      maxUncompressedBytes: 8,
+    }),
+    (error) => {
+      assert.equal(error.code, "ERR_OPENSUI_ARCHIVE_TOO_LARGE");
+      assert.match(error.message, /uncompressed safety cap/);
+      return true;
+    },
+  );
 });
 
 async function writeFakeNativeBinary(stagingDir, binaryName) {

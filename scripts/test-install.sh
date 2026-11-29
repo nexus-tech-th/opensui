@@ -96,6 +96,28 @@ assert_grep '^MODE=desktop$' "$DETECT_OUT"
 assert_grep '^HAS_DISPLAY=true$' "$DETECT_OUT"
 pass 'detect-only resolves simulated GUI desktop'
 
+# Detection: CI=true suppresses GUI auto-selection even when a display variable exists.
+DETECT_OUT="$TMPROOT/detect-ci.out"
+env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    CI=true DISPLAY=':0' WAYLAND_DISPLAY= SSH_CONNECTION= \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 \
+    sh "$INSTALLER" --detect-only >"$DETECT_OUT"
+assert_grep '^IS_CI=true$' "$DETECT_OUT"
+assert_grep '^HAS_DISPLAY=false$' "$DETECT_OUT"
+assert_grep '^PROFILE=headless-server$' "$DETECT_OUT"
+assert_grep '^MODE=server$' "$DETECT_OUT"
+pass 'detect-only resolves CI=true as headless server'
+
+# Detection: GitHub Actions sets GITHUB_ACTIONS=true even when CI is absent.
+DETECT_OUT="$TMPROOT/detect-github-actions.out"
+env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    GITHUB_ACTIONS=true DISPLAY=':0' WAYLAND_DISPLAY= SSH_CONNECTION= \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 \
+    sh "$INSTALLER" --detect-only >"$DETECT_OUT"
+assert_grep '^IS_CI=true$' "$DETECT_OUT"
+assert_grep '^PROFILE=headless-server$' "$DETECT_OUT"
+pass 'detect-only resolves GITHUB_ACTIONS=true as headless server'
+
 # Dry-run in server mode must print a complete plan without creating the prefix.
 DRY_BIN="$TMPROOT/dry-server-bin"
 DRY_OUT="$TMPROOT/dry-server.out"
@@ -108,6 +130,16 @@ assert_grep "^INSTALL_DIR=$DRY_BIN\$" "$DRY_OUT"
 assert_grep '^ARCHIVE_NAME=opensui-v0.1.0-.*\.tar\.gz$' "$DRY_OUT"
 [[ ! -e "$DRY_BIN" ]] || fail 'server dry-run created its installation prefix'
 pass 'dry-run prints server installation plan without mutation'
+
+# A system service dry-run must disclose the dedicated unprivileged service user and exact CLI contract.
+DRY_OUT="$TMPROOT/dry-system-service.out"
+env -i PATH="$TEST_PATH" HOME="$TEST_HOME" OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= \
+    sh "$INSTALLER" --dry-run --mode server --system --service --version v0.1.0 --no-modify-path >"$DRY_OUT"
+assert_grep '^SYSTEM_INSTALL=true$' "$DRY_OUT"
+assert_grep '^SERVICE_REQUEST=yes$' "$DRY_OUT"
+assert_grep '^SYSTEM_SERVICE_USER=opensui$' "$DRY_OUT"
+assert_grep 'service install --system --service-user opensui --start' "$DRY_OUT"
+pass 'dry-run prints system service account and service-user contract'
 
 # Dry-run in desktop mode likewise plans the CLI plus optional desktop artifact check.
 DRY_BIN="$TMPROOT/dry-desktop-bin"
@@ -228,6 +260,40 @@ if compgen -G "$GOOD_PREFIX/.opensui-install.*" >/dev/null; then
 fi
 pass 'loopback release downloads, verifies, atomically installs, initializes, and executes'
 
+# PATH profile updates must escape shell substitution metacharacters in installation directories.
+WEIRD_PREFIX="$TMPROOT/weird-\`-\$-\\-\"-bin"
+WEIRD_OUT="$TMPROOT/weird-install.out"
+WEIRD_ERR="$TMPROOT/weird-install.err"
+if ! env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
+    OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
+    sh "$INSTALLER" --prefix "$WEIRD_PREFIX" --mode server --version "$VERSION" \
+    >"$WEIRD_OUT" 2>"$WEIRD_ERR"; then
+    cat "$WEIRD_OUT" >&2 || true
+    cat "$WEIRD_ERR" >&2 || true
+    fail 'mock release installation with metacharacter prefix exited non-zero'
+fi
+python3 - "$WEIRD_PREFIX" "$TEST_HOME/.profile" <<'PY'
+import pathlib
+import sys
+
+prefix = sys.argv[1]
+profile = pathlib.Path(sys.argv[2])
+escaped = (
+    prefix.replace("\\", "\\\\")
+    .replace('"', '\\"')
+    .replace("$", "\\$")
+    .replace("`", "\\`")
+)
+expected = f'export PATH="{escaped}:$PATH"'
+lines = profile.read_text(encoding="utf-8").splitlines()
+if expected not in lines:
+    print(f"missing expected PATH line: {expected!r}", file=sys.stderr)
+    print(f"profile lines: {lines!r}", file=sys.stderr)
+    sys.exit(1)
+PY
+pass 'shell profile PATH escaping covers backticks, dollars, quotes, and backslashes'
+
 # Tamper the archive after the valid manifest has been written. The installer
 # must reject it before extraction and must not install anything.
 python3 - "$RELEASE_DIR/$ARCHIVE_NAME" <<'PY'
@@ -284,5 +350,41 @@ fi
 assert_grep 'non-regular member' "$LINK_ERR"
 [[ ! -e "$LINK_PREFIX/opensui" ]] || fail 'symlink archive member was installed'
 pass 'checksum-valid symlink archive fails closed before extraction'
+
+# A checksum-valid archive with more than 16 entries is rejected before extraction.
+python3 - "$RELEASE_DIR/$ARCHIVE_NAME" "$RELEASE_DIR/SHA256SUMS.txt" <<'PY'
+import hashlib
+import io
+import pathlib
+import sys
+import tarfile
+
+archive = pathlib.Path(sys.argv[1])
+manifest = pathlib.Path(sys.argv[2])
+with tarfile.open(archive, "w:gz") as output:
+    for index in range(17):
+        name = "opensui" if index == 0 else f"filler-{index:02d}"
+        data = b"fake\n"
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        info.mode = 0o755 if index == 0 else 0o644
+        output.addfile(info, io.BytesIO(data))
+digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+manifest.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+PY
+COUNT_PREFIX="$TMPROOT/count-bin"
+COUNT_OUT="$TMPROOT/count-install.out"
+COUNT_ERR="$TMPROOT/count-install.err"
+if env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
+    OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
+    sh "$INSTALLER" --prefix "$COUNT_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    >"$COUNT_OUT" 2>"$COUNT_ERR"; then
+    cat "$COUNT_OUT" >&2 || true
+    fail 'overpopulated archive unexpectedly installed successfully'
+fi
+assert_grep 'exceeding the 16-entry safety cap' "$COUNT_ERR"
+[[ ! -e "$COUNT_PREFIX/opensui" ]] || fail 'overpopulated archive member was installed'
+pass 'checksum-valid overpopulated archive fails closed before extraction'
 
 printf '\nAll %d installer end-to-end tests passed.\n' "$TESTS_PASSED"

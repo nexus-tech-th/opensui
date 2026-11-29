@@ -29,7 +29,7 @@ Other channels:
 ```bash
 npm i -g @opensui/cli          # Codex-CLI-style npm wrapper
 npx @opensui/cli doctor        # one-shot machine check
-brew install nexus-tech-th/tap/opensui
+brew install nexus-tech-th/tap/opensui  # (formula template — publish to tap)
 docker compose up -d           # from a repository checkout, for headless Docker
 ```
 
