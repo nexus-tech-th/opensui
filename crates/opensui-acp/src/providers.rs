@@ -2581,11 +2581,15 @@ fn ipv6_is_forbidden_endpoint(ip: &Ipv6Addr) -> bool {
         let embedded = Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8);
         return ipv4_is_forbidden_endpoint(&embedded);
     }
-    // IPv4-translated (::ffff:0:a.b.c.d), NAT64 well-known (64:ff9b::/96), and
-    // NAT64 local-use (64:ff9b:1::/48) embed an IPv4 address in the trailing 32 bits.
+    // RFC 8215 local-use NAT64 (64:ff9b:1::/48) can embed IPv4 at /48, /56, /64, or /96
+    // depending on local translator configuration, so fail closed for the entire prefix.
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+        return true;
+    }
+    // IPv4-translated (::ffff:0:a.b.c.d) and NAT64 well-known (64:ff9b::/96)
+    // always embed an IPv4 address in the trailing 32 bits (RFC 6052 /96).
     if (segments[..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0)
         || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0])
-        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
     {
         let high = segments[6];
         let low = segments[7];

@@ -208,6 +208,7 @@ async fn local_adapter_rejects_nat64_and_6to4_embedded_metadata_addresses() {
     for forbidden in [
         "http://[64:ff9b::169.254.169.254]/v1",
         "http://[64:ff9b:1::169.254.169.254]/v1",
+        "http://[64:ff9b:1:a9fe:a9:fe00:808:808]/v1",
         "http://[::ffff:0:169.254.169.254]/v1",
         "http://[2002:a9fe:a9fe::1]/v1",
     ] {
