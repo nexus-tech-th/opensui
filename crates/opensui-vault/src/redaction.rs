@@ -17,6 +17,16 @@ impl RedactionRegistry {
         Self::default()
     }
 
+    /// Create an independent turn-local copy of the currently registered secret literals so
+    /// per-turn ephemeral secrets (e.g. session tokens) can be registered without growing
+    /// the long-lived daemon registry unboundedly across turns.
+    pub fn fork_ephemeral(&self) -> Self {
+        let snapshot = self.patterns.read().expect("redaction lock").clone();
+        Self {
+            patterns: Arc::new(RwLock::new(snapshot)),
+        }
+    }
+
     pub fn register_secret(&self, secret: &str) {
         let trimmed = secret.trim();
         if trimmed.len() < 6 {
@@ -100,7 +110,7 @@ impl RedactionRegistry {
             serde_json::Value::Object(map) => {
                 let mut out = serde_json::Map::with_capacity(map.len());
                 for (k, v) in map {
-                    out.insert(k.clone(), self.redact_json(v));
+                    out.insert(self.redact_text(k), self.redact_json(v));
                 }
                 serde_json::Value::Object(out)
             }
@@ -722,8 +732,9 @@ fn builtin_regexes() -> &'static [Regex] {
             r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
             // AWS access key ids.
             r"\bAKIA[0-9A-Z]{16}\b",
-            // Explicit bearer credentials and pairing-style psk query parameters.
+            // Explicit bearer credentials, OpenSUI per-turn MCP tokens, and pairing psk parameters.
             r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}",
+            r"\bmcp_tok_[0-9a-f]{32}\b",
             r"(?i)\bpsk=[^\s&]+",
         ]
         .iter()

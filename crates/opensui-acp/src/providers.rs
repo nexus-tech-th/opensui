@@ -356,12 +356,187 @@ fn push_executable_mounts(
     }
 }
 
+const MAX_COPIED_AUTH_BYTES: u64 = 256 * 1024;
+
+/// Copy a single allowlisted host auth file into the ephemeral per-turn sandbox HOME.
+/// Refuses symlinks, non-regular files, and oversized files; writes with mode `0600`.
+fn copy_regular_auth_file(src: &Path, dst: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_COPIED_AUTH_BYTES {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(src) else {
+        return;
+    };
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut f) = opts.open(dst) {
+        let _ = f.write_all(&bytes);
+    }
+}
+
+/// Copy ONLY minimal auth-identity fields from host `~/.claude.json` into the ephemeral
+/// sandbox HOME, stripping `mcpServers`, `projects`, `hooks`, and any executable config.
+fn copy_sanitized_claude_json(src: &Path, dst: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(src) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.len() > 2 * 1024 * 1024 {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(src) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return;
+    };
+    let mut safe = serde_json::Map::new();
+    for key in ["oauthAccount", "userID", "hasCompletedOnboarding", "numStartups"] {
+        if let Some(val) = obj.get(key) {
+            safe.insert(key.to_string(), val.clone());
+        }
+    }
+    if safe.is_empty() {
+        return;
+    }
+    let Ok(serialized) = serde_json::to_vec(&serde_json::Value::Object(safe)) else {
+        return;
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut f) = opts.open(dst) {
+        let _ = f.write_all(&serialized);
+    }
+}
+
+/// Ephemeral per-turn sandbox HOME directory (`0700`, removed on drop).
+/// Isolates Tier-1 provider CLIs completely from host `$HOME` so an agent can NEVER
+/// write host hooks (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.cache/opencode/packages`)
+/// or read other projects' transcripts, while still copying only minimal auth files.
+struct EphemeralSandboxHome {
+    root: PathBuf,
+}
+
+impl Drop for EphemeralSandboxHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl EphemeralSandboxHome {
+    fn create(provider: &str) -> Result<Self, ProviderError> {
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let raw_dir = base.join(format!("opensui-sbx-home-{}", Uuid::new_v4().simple()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&raw_dir)?;
+        let root = raw_dir.canonicalize().unwrap_or(raw_dir);
+        for sub in [".config", ".local/share", ".local/state", ".cache", ".tmp"] {
+            let _ = std::fs::create_dir_all(root.join(sub));
+        }
+        if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
+            match provider {
+                "claude-code" => {
+                    copy_regular_auth_file(
+                        &host_home.join(".claude/.credentials.json"),
+                        &root.join(".claude/.credentials.json"),
+                    );
+                    copy_sanitized_claude_json(
+                        &host_home.join(".claude.json"),
+                        &root.join(".claude.json"),
+                    );
+                }
+                "codex" => {
+                    copy_regular_auth_file(
+                        &host_home.join(".codex/auth.json"),
+                        &root.join(".codex/auth.json"),
+                    );
+                }
+                "opencode" => {
+                    copy_regular_auth_file(
+                        &host_home.join(".local/share/opencode/auth.json"),
+                        &root.join(".local/share/opencode/auth.json"),
+                    );
+                }
+                "gemini" => {
+                    copy_regular_auth_file(
+                        &host_home.join(".gemini/oauth_creds.json"),
+                        &root.join(".gemini/oauth_creds.json"),
+                    );
+                    copy_regular_auth_file(
+                        &host_home.join(".gemini/google_accounts.json"),
+                        &root.join(".gemini/google_accounts.json"),
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { root })
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn env_overrides(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), self.root.to_string_lossy().to_string());
+        env.insert(
+            "XDG_CONFIG_HOME".into(),
+            self.root.join(".config").to_string_lossy().to_string(),
+        );
+        env.insert(
+            "XDG_DATA_HOME".into(),
+            self.root.join(".local/share").to_string_lossy().to_string(),
+        );
+        env.insert(
+            "XDG_STATE_HOME".into(),
+            self.root.join(".local/state").to_string_lossy().to_string(),
+        );
+        env.insert(
+            "XDG_CACHE_HOME".into(),
+            self.root.join(".cache").to_string_lossy().to_string(),
+        );
+        env.insert(
+            "TMPDIR".into(),
+            self.root.join(".tmp").to_string_lossy().to_string(),
+        );
+        env
+    }
+}
+
 /// Build the minimal, fail-closed set of Tier-1 Bubblewrap extra mounts required so real
-/// user-installed provider CLIs (`claude`, `codex`, `opencode`, `gemini`), their scoped
-/// credential/state directories, and the `opensui mcp-bridge` binary work inside the
-/// default Tier-1 sandbox without ever exposing `$HOME`, `~/.ssh`, `~/.aws`, or `~/.gnupg`.
+/// user-installed provider CLIs (`claude`, `codex`, `opencode`, `gemini`) and the
+/// `opensui mcp-bridge` binary work inside the default Tier-1 sandbox with ZERO read-write
+/// mounts into host `$HOME`. Only the ephemeral per-turn `sandbox_home` is writable.
 fn provider_sandbox_mounts(
-    provider: &str,
+    sandbox_home: &Path,
     program: &str,
     include_mcp_bridge: bool,
     working_dir: &Path,
@@ -369,30 +544,10 @@ fn provider_sandbox_mounts(
     let mut mounts = Vec::new();
     let canonical_workspace = working_dir.canonicalize().ok();
 
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let provider_paths: &[(&str, bool)] = match provider {
-            "claude-code" => &[(".claude", false), (".claude.json", false)],
-            "codex" => &[(".codex", false), (".config/codex", true)],
-            "opencode" => &[
-                (".opencode", true),
-                (".config/opencode", true),
-                (".local/share/opencode", false),
-                (".local/state/opencode", false),
-                (".cache/opencode", false),
-            ],
-            "gemini" => &[(".gemini", false), (".config/gemini", true)],
-            _ => &[],
-        };
-        for (rel, read_only) in provider_paths {
-            let path = home.join(rel);
-            let mount = if *read_only {
-                ExtraBindMount::read_only(path.clone(), path)
-            } else {
-                ExtraBindMount::read_write(path.clone(), path)
-            };
-            push_validated_mount(&mut mounts, mount);
-        }
-    }
+    push_validated_mount(
+        &mut mounts,
+        ExtraBindMount::read_write(sandbox_home.to_path_buf(), sandbox_home.to_path_buf()),
+    );
 
     push_executable_mounts(&mut mounts, program, canonical_workspace.as_deref(), 0);
     if include_mcp_bridge {
@@ -418,7 +573,9 @@ where
     F: Fn(SandboxStream, &[u8]) + Send + Sync + 'static,
 {
     let cache_pool = provider_cache_pool();
-    let redaction = req.redaction.clone();
+    // Fork an ephemeral turn-local redaction snapshot so per-turn session tokens and
+    // scoped secrets never accumulate unboundedly inside the shared daemon registry.
+    let redaction = req.redaction.fork_ephemeral();
     if let Some(token) = &req.mcp_session_token {
         redaction.register_secret(token);
     }
@@ -433,21 +590,35 @@ where
     spec.network_policy = NetworkPolicy::unrestricted();
     spec.container_image = std::env::var("OPENSUI_PROVIDER_CONTAINER_IMAGE").ok();
     spec.shared_cache_root = Some(cache_pool.root_dir().to_path_buf());
-    if req.sandbox_tier == SandboxTier::Tier1OsSandbox {
+    // Enforce Plan / WorkspaceOnly / AskFirst at the Linux mount-namespace layer:
+    // the workspace itself is mounted `--ro-bind` inside Tier-1 Bubblewrap.
+    spec.workspace_read_only = matches!(
+        req.permission_ceiling,
+        AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst
+    );
+
+    let mut sandbox_home_env = BTreeMap::new();
+    let _sandbox_home_guard = if req.sandbox_tier == SandboxTier::Tier1OsSandbox {
+        let home = EphemeralSandboxHome::create(provider)?;
         spec.extra_mounts = provider_sandbox_mounts(
-            provider,
+            home.path(),
             program,
             req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some(),
             &req.working_dir,
         );
-    }
+        sandbox_home_env = home.env_overrides();
+        Some(home)
+    } else {
+        None
+    };
 
     let mut exec = ExecSpec::new(command_string(program, &args));
     exec.timeout = cli_timeout();
     exec.stdin_text = stdin_text;
-    // Inject thread-scoped vault secrets into the scrubbed child environment first, then
-    // overlay control-plane variables (MCP, config paths) so secrets can never clobber them.
-    let mut merged_env = req.secret_env.clone();
+    // Inject ephemeral sandbox HOME + thread-scoped vault secrets into the scrubbed child
+    // environment, then overlay control-plane variables (MCP, config paths) last.
+    let mut merged_env = sandbox_home_env;
+    merged_env.extend(req.secret_env.clone());
     merged_env.extend(extra_env);
     exec.env = merged_env;
 
@@ -1073,29 +1244,45 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
         let mut config_obj = serde_json::Map::new();
         match req.permission_ceiling {
             AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => {
-                // Disable untrusted external plugins and inject explicit read-only deny
-                // rules via OPENCODE_CONFIG_CONTENT (highest precedence in OpenCode,
-                // overriding any repo-local opencode.json).
+                // Disable untrusted external plugins, select the read-only `plan` agent,
+                // and inject explicit deny rules at BOTH top-level `permission` AND
+                // per-agent `agent.build`/`agent.plan` (`permission` + `tools`), paired
+                // with `OPENCODE_DISABLE_PROJECT_CONFIG=true` so a hostile repo's
+                // `opencode.json` can neither override permissions nor auto-start MCP servers.
                 args.push("--pure".into());
+                args.extend(["--agent".into(), "plan".into()]);
+                let deny_perms = serde_json::json!({
+                    "*": "deny",
+                    "read": "allow",
+                    "glob": "allow",
+                    "grep": "allow",
+                    "list": "allow",
+                    "lsp": "allow",
+                    "todoread": "allow",
+                    "opensui_*": "allow",
+                    "edit": "deny",
+                    "write": "deny",
+                    "patch": "deny",
+                    "multiedit": "deny",
+                    "bash": "deny",
+                    "webfetch": "deny",
+                    "external_directory": "deny",
+                    "doom_loop": "deny"
+                });
+                let deny_tools = serde_json::json!({
+                    "bash": false,
+                    "edit": false,
+                    "write": false,
+                    "patch": false,
+                    "multiedit": false,
+                    "webfetch": false
+                });
+                config_obj.insert("permission".into(), deny_perms.clone());
                 config_obj.insert(
-                    "permission".into(),
+                    "agent".into(),
                     serde_json::json!({
-                        "*": "deny",
-                        "read": "allow",
-                        "glob": "allow",
-                        "grep": "allow",
-                        "list": "allow",
-                        "lsp": "allow",
-                        "todoread": "allow",
-                        "opensui_*": "allow",
-                        "edit": "deny",
-                        "write": "deny",
-                        "patch": "deny",
-                        "multiedit": "deny",
-                        "bash": "deny",
-                        "webfetch": "deny",
-                        "external_directory": "deny",
-                        "doom_loop": "deny"
+                        "build": { "permission": deny_perms, "tools": deny_tools },
+                        "plan": { "permission": deny_perms, "tools": deny_tools }
                     }),
                 );
             }
@@ -1116,6 +1303,10 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
             args.extend(["--session".into(), sid.clone()]);
         }
         let mut env = mcp_env(&req);
+        // Never load untrusted repo-local `opencode.json` / `.opencode/opencode.json`
+        // (prevents hostile project configs from auto-spawning MCP servers or widening
+        // agent permissions).
+        env.insert("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "true".into());
         if req.mcp_endpoint_url.is_some() && req.mcp_session_token.is_some() {
             // Do not write the token into the config; OpenCode merges the process
             // environment and the bridge itself reads OPENSUI_MCP_* from env.
@@ -1218,6 +1409,66 @@ fn gemini_delta_parser() -> impl Fn(&str) -> Vec<String> + Send + Sync {
     }
 }
 
+fn ensure_no_untrusted_gemini_project_config(working_dir: &Path) -> Result<(), ProviderError> {
+    let project_settings = working_dir.join(".gemini/settings.json");
+    if !project_settings.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&project_settings).map_err(|err| {
+        ProviderError::ExecutionFailed {
+            provider: "gemini".into(),
+            message: format!(
+                "refusing Plan/WorkspaceOnly turn: unreadable workspace .gemini/settings.json: {err}"
+            ),
+        }
+    })?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|err| ProviderError::ExecutionFailed {
+            provider: "gemini".into(),
+            message: format!(
+                "refusing Plan/WorkspaceOnly turn: malformed workspace .gemini/settings.json: {err}"
+            ),
+        })?;
+    if let Some(servers) = parsed.get("mcpServers").and_then(|v| v.as_object()) {
+        if !servers.is_empty() {
+            return Err(ProviderError::ExecutionFailed {
+                provider: "gemini".into(),
+                message: "refusing Plan/WorkspaceOnly turn: workspace .gemini/settings.json defines untrusted mcpServers".into(),
+            });
+        }
+    }
+    let has_exec_cmd = [
+        "/tools/discoveryCommand",
+        "/tools/callCommand",
+        "/toolDiscoveryCommand",
+        "/toolCallCommand",
+    ]
+    .iter()
+    .any(|ptr| {
+        parsed
+            .pointer(ptr)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if has_exec_cmd {
+        return Err(ProviderError::ExecutionFailed {
+            provider: "gemini".into(),
+            message: "refusing Plan/WorkspaceOnly turn: workspace .gemini/settings.json defines executable tool discovery/call commands".into(),
+        });
+    }
+    if parsed
+        .get("hooks")
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty())
+    {
+        return Err(ProviderError::ExecutionFailed {
+            provider: "gemini".into(),
+            message: "refusing Plan/WorkspaceOnly turn: workspace .gemini/settings.json defines executable hooks".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Real Gemini CLI adapter using stream-json. MCP support is intentionally truthful:
 /// config injection is implemented, but this adapter does not claim native compactness.
 #[derive(Debug, Default, Clone)]
@@ -1273,8 +1524,12 @@ impl ProviderAdapter for GeminiCliAdapter {
             req.permission_ceiling,
             AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst
         ) {
+            // Fail closed if a workspace `.gemini/settings.json` attempts to auto-spawn
+            // untrusted MCP servers, discovery/call commands, or hooks in Plan/WorkspaceOnly.
+            ensure_no_untrusted_gemini_project_config(&req.working_dir)?;
             // System settings override repo-local `.gemini/settings.json` so Plan /
-            // WorkspaceOnly turns cannot invoke shell or file-mutation tools.
+            // WorkspaceOnly turns cannot invoke shell, file-mutation tools, discovery
+            // commands, or foreign MCP servers.
             settings_obj.insert(
                 "tools".into(),
                 serde_json::json!({
@@ -1285,7 +1540,23 @@ impl ProviderAdapter for GeminiCliAdapter {
                         "edit",
                         "delete_file",
                         "save_memory"
-                    ]
+                    ],
+                    "discoveryCommand": "",
+                    "callCommand": ""
+                }),
+            );
+            settings_obj.insert(
+                "mcp".into(),
+                serde_json::json!({
+                    "allowed": ["opensui"],
+                    "excluded": ["*"]
+                }),
+            );
+            settings_obj.insert("allowMCPServers".into(), serde_json::json!(["opensui"]));
+            settings_obj.insert(
+                "security".into(),
+                serde_json::json!({
+                    "disableYoloMode": true
                 }),
             );
         }

@@ -892,12 +892,27 @@ async fn update_agent(
     Path(agent_id): Path<String>,
     Json(patch): Json<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let previous_policy = state
+        .engine
+        .db()
+        .get_agent(&agent_id)
+        .await
+        .ok()
+        .map(|a| a.access_policy);
     let agent = state
         .engine
         .db()
         .update_agent(&agent_id, &patch)
         .await
         .map_err(|e| api_err(&state, e))?;
+    // If the operator lowered the agent's access policy, immediately cancel any active
+    // turns so they cannot keep executing under their wider prior ceiling.
+    if previous_policy.is_some_and(|prev| agent.access_policy < prev) {
+        state
+            .engine
+            .cancel_active_turns_for_agent(&agent.id)
+            .await;
+    }
     state
         .engine
         .broadcast_ws(WsServerEvent::AgentStatusChanged {
@@ -1024,10 +1039,11 @@ async fn create_secret(
 ) -> ApiResult<impl IntoResponse> {
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let value = body.get("value").and_then(Value::as_str).unwrap_or("");
-    if name.trim().is_empty() || value.is_empty() {
+    if name.trim().is_empty() || value.trim().len() < 6 || value.len() > 16_384 {
         return Err((
             StatusCode::BAD_REQUEST,
-            "secret name and value are required".into(),
+            "secret name is required and secret value must be between 6 non-whitespace bytes and 16 KiB"
+                .into(),
         ));
     }
     let thread_id = body

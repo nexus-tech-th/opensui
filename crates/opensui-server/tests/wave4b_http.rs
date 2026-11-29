@@ -1061,3 +1061,89 @@ async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
         "raw secret leaked in playbook response: {run_text}"
     );
 }
+
+#[tokio::test]
+async fn short_secret_rejected_and_forged_system_thread_cannot_redeem_webhook_secret() {
+    let fixture = fixture().await;
+
+    // 1. Short secret (< 6 non-whitespace bytes) must be rejected fail-closed at POST /api/secrets.
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/secrets",
+        &bearer(),
+        Some(json!({ "name": "short_pin", "value": "12345" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "short secret must fail: {body}");
+
+    // 2. Notification webhook secret stored under ("system", "system") must NOT be redeemable
+    // via a playbook run passing `"thread_id": "system"`.
+    let (status, wh_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/notifications/webhooks",
+        &bearer(),
+        Some(json!({
+            "kind": "generic",
+            "label": "internal-ops",
+            "url": "https://hooks.example.com/internal-secret-webhook-12345",
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "webhook create failed: {wh_text}");
+    let wh: Value = serde_json::from_str(&wh_text).unwrap();
+    let ref_json: Value =
+        serde_json::from_str(wh["url_secret_ref"].as_str().unwrap()).unwrap();
+    let webhook_secret_id = ref_json["id"].as_str().unwrap();
+
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "forged-system-thread",
+            "title": "Forged System Thread Test",
+            "markdown": "# Test\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+
+    let (status, run_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({
+            "repo_path": fixture.repo_path,
+            "thread_id": "system",
+            "inputs": { "stolen": format!("opensui-secret://{webhook_secret_id}") },
+            "ir": {
+                "id": pb_id,
+                "version": "1",
+                "inputs": [],
+                "nodes": {
+                    "verify": {
+                        "id": "verify",
+                        "kind": {
+                            "type": "closed_loop_verify",
+                            "config": { "commands": ["true"] }
+                        }
+                    }
+                },
+                "edges": []
+            }
+        })),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "forged thread_id=system must never redeem internal webhook secret: {run_text}"
+    );
+}

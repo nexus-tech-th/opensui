@@ -21,6 +21,8 @@ pub enum VaultError {
     Expired,
     #[error("secret reference scope mismatch")]
     ScopeMismatch,
+    #[error("invalid secret: {0}")]
+    InvalidSecret(String),
     #[error("vault database error: {0}")]
     Database(#[from] sqlx::Error),
 }
@@ -197,6 +199,14 @@ impl SecretBroker {
         ttl: Duration,
         one_use: bool,
     ) -> Result<SecretRef, VaultError> {
+        // Fail closed on secrets shorter than RedactionRegistry's 6-byte minimum so the
+        // vault can never broker a secret that redaction silently skips.
+        if plaintext.trim().len() < 6 || plaintext.len() > 16_384 {
+            return Err(VaultError::InvalidSecret(
+                "secret value must be between 6 non-whitespace bytes and 16 KiB so redaction protection is guaranteed"
+                    .into(),
+            ));
+        }
         self.redaction.register_secret(plaintext);
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
@@ -301,6 +311,11 @@ impl SecretBroker {
         thread_id: &str,
         agent_id: &str,
     ) -> Result<String, VaultError> {
+        // Internal daemon secrets live under ("system", "system") and may NEVER be
+        // redeemed by URI reference.
+        if thread_id == "system" {
+            return Err(VaultError::ScopeMismatch);
+        }
         let mut guard = self.entries.write().expect("vault lock");
         let entry = guard
             .get_mut(secret_id)
@@ -636,5 +651,63 @@ mod tests {
             0
         );
         assert_eq!(fresh.redact_text(plaintext), plaintext);
+    }
+
+    #[test]
+    fn short_secrets_are_rejected_and_system_uri_redemption_is_denied() {
+        let registry = RedactionRegistry::new();
+        let broker = SecretBroker::new(registry.clone());
+        let scope = SecretScope {
+            thread_id: "thr_short".into(),
+            agent_id: "agt_short".into(),
+            label: "SHORT".into(),
+        };
+        assert!(
+            broker
+                .store_secret(scope.clone(), "12345", Duration::minutes(5), false)
+                .is_err(),
+            "vault must refuse secrets shorter than 6 bytes that redaction skips"
+        );
+        assert!(
+            broker
+                .store_secret(scope, "   ab   ", Duration::minutes(5), false)
+                .is_err()
+        );
+
+        let sys_ref = broker
+            .store_secret(
+                SecretScope {
+                    thread_id: "system".into(),
+                    agent_id: "system".into(),
+                    label: "notification-webhook:ops".into(),
+                },
+                "https://hooks.example.com/secret-url-12345",
+                Duration::minutes(5),
+                false,
+            )
+            .unwrap();
+        assert!(
+            broker
+                .resolve_secret_by_id_for_scope(&sys_ref.id, "system", "system")
+                .is_err(),
+            "internal system secrets must never be redeemable via URI scope lookup"
+        );
+
+        // Redaction also scrubs JSON keys, built-in mcp_tok_ tokens, and isolates ephemeral forks.
+        let tok = "mcp_tok_0123456789abcdef0123456789abcdef";
+        let redacted_json = registry.redact_json(&serde_json::json!({
+            tok: "ghp_1234567890abcdefghijklmnopqrstuv"
+        }));
+        assert!(!redacted_json.to_string().contains(tok));
+        assert!(!redacted_json.to_string().contains("ghp_1234567890"));
+        let forked = registry.fork_ephemeral();
+        forked.register_secret("ephemeral-only-secret-canary-999");
+        assert!(forked
+            .redact_text("ephemeral-only-secret-canary-999")
+            .contains("[REDACTED_SECRET]"));
+        assert_eq!(
+            registry.redact_text("ephemeral-only-secret-canary-999"),
+            "ephemeral-only-secret-canary-999"
+        );
     }
 }

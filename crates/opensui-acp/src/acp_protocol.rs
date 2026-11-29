@@ -110,7 +110,7 @@ impl AcpProtocolClient {
                 message,
             }
         })?;
-        let redaction = req.redaction.clone();
+        let redaction = req.redaction.fork_ephemeral();
         if let Some(token) = &req.mcp_session_token {
             redaction.register_secret(token);
         }
@@ -1173,6 +1173,7 @@ async fn build_tier1_plan(
         .collect();
     let plan = BwrapExecPlan {
         workspace_root: workspace.clone(),
+        workspace_read_only: false,
         cwd: execution_cwd.clone(),
         command: command_line,
         env: BTreeMap::new(),

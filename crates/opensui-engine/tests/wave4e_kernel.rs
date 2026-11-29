@@ -2142,3 +2142,214 @@ async fn fulfilled_secret_request_injects_scoped_env_into_turn_without_leaking()
     let messages = engine.db().list_latest_messages(&thread.id, 20).await.unwrap();
     assert!(!serde_json::to_string(&messages).unwrap().contains(secret_value));
 }
+
+#[tokio::test]
+async fn teammate_hop_count_propagates_across_thread_send_and_fork() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let h = harness(&tmp).await;
+    let (alpha, t_alpha) = agent_and_thread(&h.engine, &repo_path, "AlphaBounce").await;
+    let (beta, t_beta) = agent_and_thread(&h.engine, &repo_path, "BetaBounce").await;
+    let sibling = h
+        .engine
+        .create_root_thread(&alpha.id, "Sibling thread", Some(&repo_path))
+        .await
+        .unwrap();
+
+    // Beta wakes Alpha at hop 0.
+    h.engine
+        .send_teammate_message(
+            None,
+            Some(&beta.id),
+            &alpha.id,
+            Some(&t_alpha.id),
+            "wake hop 0",
+            None,
+            false,
+            None,
+            Some(&t_beta.id),
+        )
+        .await
+        .unwrap();
+    h.engine.start_background_workers();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let msgs = h.engine.db().list_latest_messages(&t_alpha.id, 10).await.unwrap();
+        if msgs.iter().any(|m| m.role == MessageRole::Assistant) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "wakeup turn did not run");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // 1. Bouncing through MCP `thread_send` to a sibling thread must propagate hop lineage.
+    let tok = h.engine.mcp_sessions().issue_token(
+        &t_alpha.id,
+        &alpha.id,
+        RuntimeInstructionsProfile::Orchestrator,
+        AccessPolicy::AutonomousPr,
+    );
+    let mcp = opensui_mcp::McpServer::new(h.engine.mcp_sessions().clone(), h.engine.clone());
+    let send_resp = mcp
+        .handle_rpc(
+            &tok,
+            opensui_mcp::JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: "tools/call".into(),
+                params: json!({
+                    "name": "thread_send",
+                    "arguments": { "thread_id": sibling.id, "message": "relay to beta" }
+                }),
+            },
+        )
+        .await;
+    assert!(send_resp.error.is_none());
+
+    let sibling_reply = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&alpha.id),
+            &beta.id,
+            Some(&t_beta.id),
+            "reply from sibling",
+            None,
+            false,
+            None,
+            Some(&sibling.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sibling_reply.hop_count, 1,
+        "thread_send to sibling thread must preserve hop lineage"
+    );
+
+    // 2. Forking Alpha's thread must ALSO preserve hop lineage.
+    let forked = h
+        .engine
+        .fork_thread_context(&t_alpha.id, Some("Forked hop"), None)
+        .await
+        .unwrap();
+    let fork_reply = h
+        .engine
+        .send_teammate_message(
+            None,
+            Some(&alpha.id),
+            &beta.id,
+            Some(&t_beta.id),
+            "reply from fork",
+            None,
+            false,
+            None,
+            Some(&forked.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fork_reply.hop_count, 1,
+        "fork_thread must preserve hop lineage"
+    );
+}
+
+#[tokio::test]
+async fn aborted_turn_guard_does_not_corrupt_replacement_turn_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+
+    struct TwoPhaseAdapter {
+        call_num: Arc<std::sync::atomic::AtomicUsize>,
+        first_entered: Arc<tokio::sync::Notify>,
+        second_entered: Arc<tokio::sync::Notify>,
+        release_second: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl opensui_acp::ProviderAdapter for TwoPhaseAdapter {
+        fn provider_id(&self) -> &'static str {
+            "mock"
+        }
+        fn capabilities(&self) -> opensui_acp::ProviderCapabilities {
+            opensui_acp::ProviderCapabilities {
+                provider_id: "mock".into(),
+                display_name: "TwoPhase".into(),
+                models: vec!["mock-model".into()],
+                supports_resume: true,
+                supports_native_compact: false,
+                supports_mcp: false,
+                binary_available: true,
+            }
+        }
+        async fn execute_turn(
+            &self,
+            _req: opensui_acp::ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse, opensui_acp::ProviderError> {
+            let n = self.call_num.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                self.first_entered.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!()
+            } else {
+                self.second_entered.notify_waiters();
+                self.release_second.notified().await;
+                Ok(response("replacement complete"))
+            }
+        }
+    }
+
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let second_entered = Arc::new(tokio::sync::Notify::new());
+    let release_second = Arc::new(tokio::sync::Notify::new());
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(TwoPhaseAdapter {
+        call_num: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        first_entered: Arc::clone(&first_entered),
+        second_entered: Arc::clone(&second_entered),
+        release_second: Arc::clone(&release_second),
+    }));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        providers,
+        tmp.path().join("daemon").join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (_agent, thread) = agent_and_thread(&engine, &repo_path, "FenceAgent").await;
+
+    let e1 = Arc::clone(&engine);
+    let t1 = thread.id.clone();
+    let h1 = tokio::spawn(async move {
+        let _ = e1.execute_turn(&t1, "first", CreatedBy::User, false).await;
+    });
+    first_entered.notified().await;
+    h1.abort();
+    let _ = h1.await;
+
+    // Immediately launch a replacement turn on the same thread.
+    let e2 = Arc::clone(&engine);
+    let t2 = thread.id.clone();
+    let h2 = tokio::spawn(async move {
+        e2.execute_turn(&t2, "second", CreatedBy::User, false)
+            .await
+            .unwrap()
+    });
+    second_entered.notified().await;
+    // Allow any stale spawned drop task from h1 plenty of time to run.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let mid = engine.db().get_thread(&thread.id).await.unwrap();
+    assert_eq!(
+        mid.work_state,
+        WorkState::Working,
+        "stale aborted-turn cleanup must never reset an active replacement turn to Idle"
+    );
+    release_second.notify_waiters();
+    h2.await.unwrap();
+    let done = engine.db().get_thread(&thread.id).await.unwrap();
+    assert_eq!(done.work_state, WorkState::Idle);
+}

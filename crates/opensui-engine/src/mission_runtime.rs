@@ -1227,18 +1227,13 @@ impl OrchestratorEngine {
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."));
                     let thread_id_opt = body.get("thread_id").and_then(Value::as_str);
-                    let agent_id_resolved = if let Some(tid) = thread_id_opt {
-                        self.db()
-                            .get_thread(tid)
-                            .await
-                            .ok()
-                            .map(|t| t.agent_id)
-                            .unwrap_or_else(|| "system".to_string())
+                    let (scope_thread_id, scope_agent_id) = if let Some(tid) = thread_id_opt {
+                        // Fail closed if `thread_id` does not exist (e.g. forged `"system"`):
+                        // never fall back to internal `"system"` scope.
+                        let thread = self.db().get_thread(tid).await?;
+                        (thread.id, thread.agent_id)
                     } else {
-                        body.get("agent_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("system")
-                            .to_string()
+                        ("operator-global".to_string(), "system".to_string())
                     };
                     let mut secret_env = BTreeMap::new();
                     for (k, v) in run
@@ -1246,15 +1241,17 @@ impl OrchestratorEngine {
                         .iter()
                         .chain(step.inputs.iter().map(|(k, pv)| (k, &pv.value)))
                     {
-                        if let Some(raw_ref) = v.as_str().and_then(|s| s.strip_prefix("opensui-secret://")) {
+                        if let Some(raw_ref) =
+                            v.as_str().and_then(|s| s.strip_prefix("opensui-secret://"))
+                        {
                             let secret_id = raw_ref.trim();
                             if !secret_id.is_empty() {
                                 let resolved = self
                                     .vault()
                                     .resolve_secret_by_id_for_scope(
                                         secret_id,
-                                        thread_id_opt.unwrap_or("operator-global"),
-                                        &agent_id_resolved,
+                                        &scope_thread_id,
+                                        &scope_agent_id,
                                     )
                                     .map_err(EngineError::Vault)?;
                                 secret_env.insert(

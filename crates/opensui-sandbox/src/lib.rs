@@ -16,8 +16,8 @@ pub use backend::{
     SandboxCapabilities, SandboxLease, SandboxSpec,
 };
 pub use bwrap::{
-    build_bwrap_args, detect_os_roots, validate_extra_mount, BwrapExecPlan, BwrapOsRoot,
-    Tier1LinuxBwrapBackend,
+    build_bwrap_args, detect_os_roots, validate_extra_mount, validate_extra_mount_in_context,
+    BwrapExecPlan, BwrapOsRoot, Tier1LinuxBwrapBackend,
 };
 pub use container::{
     build_container_invocation, probe_container_runtime, ContainerExecPlan, ContainerRuntimeKind,

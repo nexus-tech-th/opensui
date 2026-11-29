@@ -359,6 +359,8 @@ pub struct SandboxSpec {
     pub shared_cache_root: Option<PathBuf>,
     #[serde(default)]
     pub extra_mounts: Vec<ExtraBindMount>,
+    #[serde(default)]
+    pub workspace_read_only: bool,
     pub metadata: serde_json::Value,
 }
 
@@ -379,6 +381,7 @@ impl SandboxSpec {
             resource_limits: ResourceLimits::default(),
             shared_cache_root: None,
             extra_mounts: Vec::new(),
+            workspace_read_only: false,
             metadata: serde_json::json!({}),
         }
     }
@@ -430,6 +433,8 @@ pub struct SandboxLease {
     pub container_image: Option<String>,
     #[serde(default)]
     pub extra_mounts: Vec<ExtraBindMount>,
+    #[serde(default)]
+    pub workspace_read_only: bool,
     pub created_at: DateTime<Utc>,
     pub metadata: serde_json::Value,
 }
@@ -448,6 +453,7 @@ impl SandboxLease {
             shared_cache_root: spec.shared_cache_root.clone(),
             container_image: spec.container_image.clone(),
             extra_mounts: spec.extra_mounts.clone(),
+            workspace_read_only: spec.workspace_read_only,
             created_at: Utc::now(),
             metadata: spec.metadata.clone(),
         }
