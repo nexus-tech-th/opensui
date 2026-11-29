@@ -35,10 +35,10 @@ pub(crate) fn build_stdio_sandbox_plan(
     allow_network: bool,
 ) -> Result<StdioSandboxPlan, String> {
     let bwrap = trusted_system_binary("/usr/bin/bwrap")?;
-    let prlimit = trusted_system_binary("/usr/bin/prlimit")?;
     let home = Path::new("/tmp/opensui-home");
     let executable = resolve_executable(command)?;
     let mut mounts = Vec::new();
+    let prlimit = sandbox_prlimit(&mut mounts)?;
     let node_interpreter = collect_executable_mounts(&executable, &mut mounts, 0)?;
     for arg in args {
         collect_file_argument_mount(arg, &mut mounts)?;
@@ -117,6 +117,13 @@ pub(crate) fn build_stdio_sandbox_plan(
         args: argv,
         env,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sandbox_prlimit(mounts: &mut Vec<ExtraBindMount>) -> Result<PathBuf, String> {
+    let path = trusted_system_binary("/usr/bin/prlimit")?;
+    push_read_only_mount(mounts, path.clone(), path.clone())?;
+    Ok(path)
 }
 
 #[cfg(target_os = "linux")]

@@ -93,6 +93,7 @@ mkdir -p "$TMPROOT/bin"
 cat >"$TMPROOT/bin/npm" <<'FAKE_NPM'
 #!/bin/sh
 printf 'ci\n' >>"__CALLS_FILE__"
+while [ -f "__CALLS_FILE__.hold" ]; do sleep 0.02; done
 printf '%s\n' "$@" >"__ARGS_FILE__"
 env | sort >"__ENV_FILE__"
 mkdir -p node_modules/@fixture/mcp/bin
@@ -167,8 +168,18 @@ assert_grep 'already provisioned' "$TMPROOT/recheck.out"
 pass 'force repairs a runtime with unreadable provisioning metadata'
 
 : >"$TMPROOT/npm.calls"
+: >"$TMPROOT/npm.calls.hold"
 provision_fixture "$TMPROOT/concurrent" >"$TMPROOT/concurrent-a.out" & first_pid=$!
+for _ in {1..300}; do
+  [[ -s "$TMPROOT/npm.calls" ]] && break
+  sleep 0.02
+done
+[[ -s "$TMPROOT/npm.calls" ]] || fail 'first provision did not reach npm'
+if /usr/bin/flock --nonblock "$TMPROOT/concurrent/fixture" true; then
+  fail 'provisioning released the directory lock before installation finished'
+fi
 provision_fixture "$TMPROOT/concurrent" >"$TMPROOT/concurrent-b.out" & second_pid=$!
+rm "$TMPROOT/npm.calls.hold"
 wait "$first_pid"
 wait "$second_pid"
 [[ $(wc -l <"$TMPROOT/npm.calls") -eq 1 ]] || fail 'concurrent provisions ran npm more than once'

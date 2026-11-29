@@ -242,7 +242,7 @@ async fn probe_node_version(program: &std::path::Path) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 async fn detect_stdio_host() -> HostProbe {
-    use crate::mcp_stdio_sandbox::{resolve_executable, trusted_system_binary};
+    use crate::mcp_stdio_sandbox::{resolve_executable, sandbox_prlimit, trusted_system_binary};
     let node_version = match resolve_executable("node") {
         Ok(path) => probe_node_version(&path).await,
         Err(_) => None,
@@ -252,7 +252,7 @@ async fn detect_stdio_host() -> HostProbe {
         .is_some_and(|version| version_at_least(version, MCP_STDIO_MIN_NODE_VERSION));
     let bwrap = trusted_system_binary("/usr/bin/bwrap").ok();
     let bubblewrap_available = bwrap.is_some();
-    let prlimit_available = trusted_system_binary("/usr/bin/prlimit").is_ok();
+    let prlimit_available = sandbox_prlimit(&mut Vec::new()).is_ok();
     let user_namespaces_available = match bwrap {
         Some(program) => tokio::time::timeout(
             Duration::from_secs(3),
