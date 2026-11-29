@@ -7,6 +7,25 @@ OpenSUI is a Rust control plane for running durable AI coding agents with SQLite
 
 The long-form product and architecture blueprint lives in [docs/SPEC.md](docs/SPEC.md). The implementation is active alpha software: the control-plane foundations are real and tested, while several advanced roadmap surfaces are still being completed. Treat the specification as the destination and this README as the current zero-to-working path.
 
+## What Works Today vs Roadmap
+
+The current daily-driver slice already includes:
+
+- **Chat with Queue / Steer / Restart:** queue follow-ups first-in-first-out, steer the active turn, or restart with fresh provider context while keeping durable thread history.
+- **Provider Accounts Hub:** Settings → Providers & Accounts supports in-app browser OAuth, device-code sign-in, and vault-backed API keys rather than hand-editing daemon environment files.
+- **46-Agent ACP Registry:** sync, inspect, install, and auto-update the official cross-provider ACP agent catalog.
+- **Per-Thread Model / Effort Switching:** choose the provider, model, and reasoning effort for each thread without rewriting the agent.
+- **Projects + LINE OA Multi-Agent:** group repositories into projects, assign agent rosters, and route LINE OA group or channel work to the right teammates.
+- **Missions DAG:** durable long-running mission graphs with visible dependencies, progress, and recovery state.
+- **Quota Guard:** provider/account quota telemetry with a protected interactive human reserve.
+- **Connect Pairing + Remote SSH Tunnel Deploy:** zero-knowledge device pairing, plus desktop-assisted headless server install and loopback SSH tunnels.
+- **Checkpoints + Safe Worktree Recovery:** hidden Git checkpoints and dirty-worktree protection before cleanup or recovery actions.
+
+Still on the roadmap:
+
+- **Native iOS/Android Capacitor apps:** the mobile-first PWA and Connect pairing are real today; native store-ready shells are upcoming.
+- **Hosted zero-knowledge relay:** OpenSUI can run or use a relay today; a managed hosted relay service is upcoming.
+
 ## One-command install
 
 Release builds are single self-contained `opensui` binaries with the Web UI embedded; Rust and Node.js are **not** required on the machine that runs them.
@@ -29,9 +48,12 @@ Other channels:
 ```bash
 npm i -g @opensui/cli          # Codex-CLI-style npm wrapper
 npx @opensui/cli doctor        # one-shot machine check
-brew install nexus-tech-th/tap/opensui  # (formula template — publish to tap)
 docker compose up -d           # from a repository checkout, for headless Docker
 ```
+
+### Packaging Templates (Pre-Tap)
+
+[packaging/homebrew/opensui.rb](packaging/homebrew/opensui.rb) is a maintainer formula template prepared for the future `nexus-tech-th/tap` publication. It is **not** a published Homebrew tap yet, so `brew install nexus-tech-th/tap/opensui` is not a current one-line install command. Once the tap is live, maintainers can publish the formula after replacing its zero-filled SHA-256 placeholders with the real release checksums.
 
 The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use `opensui service status`, `opensui update`, and `opensui uninstall` for the verified lifecycle. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
 
@@ -81,6 +103,25 @@ Check the machine at any time with:
 ```bash
 cargo run -p opensui-cli -- doctor
 ```
+
+## Where Things Run (Daemon Host vs Browser / Desktop App)
+
+OpenSUI deliberately separates the durable control plane from the client surface.
+
+**Runs on the daemon host** — the machine running `opensui serve`:
+
+- AI provider CLI processes and local/OpenAI-compatible model calls
+- Git worktrees, commits, hidden checkpoints, and safe worktree recovery checks
+- Vault encryption, secret brokering, and redaction enforcement
+- Repository indexing, wiki/context packing, mission state, quota accounting, and SQLite durable state
+
+**Runs in the browser or desktop client** — the device you are holding:
+
+- The mobile-first UI, 3D Sui Droplet rendering, notifications, approvals, and review guides
+- External-browser opening and copy/paste handoff for provider sign-in
+- On the macOS/Linux desktop app, SSH host discovery, remote headless-server deployment, and loopback SSH tunnels using the desktop user's own SSH client/configuration
+
+A browser-only client cannot access local SSH keys or spawn provider CLIs by itself; it remains a control surface for the authenticated daemon. Closing a tab does not move execution away from the daemon host.
 
 ## Desktop app
 

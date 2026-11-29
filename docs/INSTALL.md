@@ -13,7 +13,7 @@ If no tagged release has been published yet, use the [from-source installation](
 | Windows PowerShell 5.1+ / pwsh 7+ | `irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 \| iex` |
 | npm global install | `npm i -g @opensui/cli` |
 | npm one-shot run | `npx @opensui/cli doctor` |
-| Homebrew | `brew install nexus-tech-th/tap/opensui` |
+| Homebrew (pre-tap) | Not published yet; see [Homebrew Packaging Template](#6-homebrew-packaging-template-pre-tap) |
 | Docker headless server | `docker compose up -d` from a checkout containing [docker-compose.yml](../docker-compose.yml) |
 | From source | See [From source](#7-from-source) |
 
@@ -31,6 +31,24 @@ The binary looks for a disk Web UI first for development overrides, then uses th
 3. `<current executable directory>/../share/opensui/web-ui`
 4. `<OPENSUI_DATA_DIR>/web-ui`
 5. the release binary's embedded Web UI
+
+## Day-1 Provider Sign-In (Zero Terminal Required)
+
+After the daemon is running, open the Web UI or desktop app and go to **Settings → Providers & Accounts**. Provider processes and secrets remain on the daemon host, while the browser or device-code portion of sign-in can happen on the phone, tablet, or computer you are actually holding. OpenSUI supports three sign-in paths:
+
+### 1. Browser OAuth / Device Code Login
+
+1. Choose the provider account and start sign-in.
+2. Use **Open in Browser** when the current device can open the provider authorization page, or **Copy Link** to move that link to another trusted device. If the provider uses a device-code flow, copy the code shown in the **Device Code** chip into the provider page.
+3. For a headless or remote VPS, the final browser redirect may point at a loopback port that exists only on the daemon host. Copy the full callback URL and paste it into **Paste Callback URL**. OpenSUI's loopback OAuth Tunnel validates the callback transaction and replays it only to the registered `http://127.0.0.1:<port>/callback` on the daemon host — no SSH port forwarding or manual terminal login is required.
+
+### 2. Vault API Keys
+
+Choose API-key authentication and paste the key once. Keys such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and `DEVIN_API_KEY` are stored write-only through `opensui-vault`; raw values are never persisted in SQLite, transcripts, or logs, and the UI does not read them back after saving.
+
+### 3. Local / OpenAI-Compatible Endpoints
+
+Choose the local/OpenAI-compatible provider and enter its `base_url` — for example `http://127.0.0.1:11434/v1` for Ollama, `http://127.0.0.1:8000/v1` for a typical vLLM server, or `http://127.0.0.1:1234/v1` for LM Studio; custom OpenAI-compatible servers use the same `base_url` field. OpenSUI uses live `/models` discovery so the selectable model list reflects the endpoint that is actually running. If a private endpoint requires a token, store that token through the vault rather than pasting it into chat.
 
 ## 2. Installer modes and smart environment detection
 
@@ -242,15 +260,16 @@ npx @opensui/cli doctor
 
 `@opensui/cli` is a small Node launcher with zero runtime dependencies. It selects the correct optional platform package when available, otherwise downloads the canonical GitHub release archive, verifies it against `SHA256SUMS.txt`, caches it under `~/.opensui/bin`, and forwards your terminal signals and exit code to the native binary. Node.js 18 or newer is required for the launcher only; the underlying OpenSUI runtime is the native binary.
 
-## 6. Homebrew installation
+## 6. Homebrew Packaging Template (Pre-Tap)
+
+The public `nexus-tech-th/tap` Homebrew tap is **not live yet**, so `brew install nexus-tech-th/tap/opensui` is not a published install command today.
+
+The canonical formula template is maintained in [packaging/homebrew/opensui.rb](../packaging/homebrew/opensui.rb) for maintainers preparing that tap. Tap maintainers must copy the real lowercase SHA-256 values from the release `SHA256SUMS.txt`; the repository template uses zero-filled placeholders that intentionally fail verification if copied unchanged.
+
+Once the tap is published, the intended user flow will be:
 
 ```bash
 brew install nexus-tech-th/tap/opensui
-```
-
-Start as a user service:
-
-```bash
 brew services start opensui
 ```
 
@@ -260,8 +279,6 @@ Or use OpenSUI's own service commands for the same loopback-first configuration:
 opensui service install --start
 opensui service status
 ```
-
-The canonical formula template is maintained in [packaging/homebrew/opensui.rb](../packaging/homebrew/opensui.rb). Tap maintainers must copy the real lowercase SHA-256 values from the release `SHA256SUMS.txt`; the repository template uses zero-filled placeholders that intentionally fail verification if copied unchanged.
 
 ## 7. From source
 
