@@ -1,12 +1,20 @@
 import { useEffect, useState } from 'react';
-import { BatteryCharging, Clock3, Coins, Cpu, HeartHandshake, TimerReset } from 'lucide-react';
+import { BatteryCharging, Clock3, Coins, Cpu, HeartHandshake, RefreshCw, TimerReset } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
+import { api, isOfflineQueueReceipt } from '../../lib/api';
 import { cx, formatCompactNumber, formatPct, formatUsd } from '../../lib/utils';
 import { providerColor } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
-import type { QuotaProviderLimitDto, RouterDecisionDto } from '../../types/protocol';
+import type { QuotaProbeAccountDto, QuotaProviderLimitDto, RouterDecisionDto } from '../../types/protocol';
+import { SpendBreakdown } from './SpendBreakdown';
+
+function formatProbeTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+}
 
 function countdownReset(iso: string | null | undefined, now: number): string {
   if (!iso) return 'no reset reported';
@@ -177,13 +185,60 @@ function SmartRouterSimulator() {
   );
 }
 
+type ProbeFeedback =
+  | { kind: 'queued' }
+  | {
+      kind: 'done';
+      probedAt: string;
+      accountCount: number;
+      okCount: number;
+      failedAccounts: QuotaProbeAccountDto[];
+    };
+
 export function QuotaDashboard() {
-  const { state } = useWorkspace();
+  const { state, refreshWorkspace, notify } = useWorkspace();
   const [now, setNow] = useState(Date.now());
+  const [probing, setProbing] = useState(false);
+  const [probeFeedback, setProbeFeedback] = useState<ProbeFeedback | null>(null);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  const runProbe = async () => {
+    if (state.connectionMode !== 'live') return;
+    setProbing(true);
+    try {
+      const result = await api.probeQuotaNow();
+      if (isOfflineQueueReceipt(result)) {
+        setProbeFeedback({ kind: 'queued' });
+        notify('Offline — quota probe queued for replay after reconnect.', 'info');
+        return;
+      }
+      const accounts = Array.isArray(result.accounts) ? result.accounts : [];
+      const accountCount = typeof result.account_count === 'number' ? result.account_count : accounts.length;
+      const okCount = typeof result.ok_count === 'number' ? result.ok_count : accounts.filter((a) => a.ok).length;
+      const failedAccounts = accounts.filter((account) => !account.ok);
+      setProbeFeedback({
+        kind: 'done',
+        probedAt: result.probed_at || new Date().toISOString(),
+        accountCount,
+        okCount,
+        failedAccounts,
+      });
+      if (failedAccounts.length > 0) {
+        notify(`Quota probe finished with ${failedAccounts.length} account failure(s).`, 'error');
+      } else {
+        notify(`Quota probe completed (${okCount}/${accountCount} accounts OK).`, 'success');
+      }
+      await refreshWorkspace();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to probe quota';
+      notify(`Unable to probe quota: ${message}`, 'error');
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const providers = state.quotaLimits?.providers ?? [];
   const reservePct = state.quotaLimits?.global_human_reserve_pct ?? null;
@@ -198,6 +253,33 @@ export function QuotaDashboard() {
         subtitle="Subscription limits, reset times, and spend — with a slice kept back for your own chats."
         actions={
           <>
+            <button
+              type="button"
+              disabled={probing || state.connectionMode !== 'live'}
+              onClick={() => void runProbe()}
+              className="cute-button h-9 max-md:min-h-10"
+              title={state.connectionMode === 'live' ? 'Ask the daemon to measure every provider account now' : 'Needs a live daemon'}
+              aria-busy={probing}
+            >
+              <RefreshCw className={cx('size-4', probing && 'animate-spin')} aria-hidden />
+              {probing ? 'Probing…' : 'Probe Quota Now'}
+            </button>
+            {probeFeedback?.kind === 'queued' && (
+              <span className="chip" data-tone="warn" aria-live="polite">Probe queued offline — waiting for reconnect</span>
+            )}
+            {probeFeedback?.kind === 'done' && (
+              <>
+                <span className="chip" data-tone="accent" aria-live="polite">Last probe {formatProbeTimestamp(probeFeedback.probedAt)}</span>
+                <span
+                  className="chip"
+                  data-tone={probeFeedback.failedAccounts.length > 0 ? (probeFeedback.okCount > 0 ? 'warn' : 'bad') : probeFeedback.accountCount > 0 ? 'good' : 'warn'}
+                >
+                  {probeFeedback.accountCount > 0
+                    ? `${probeFeedback.okCount}/${probeFeedback.accountCount} accounts OK`
+                    : '0 accounts probed'}
+                </span>
+              </>
+            )}
             <Stat value={formatPct(averageUse)} label="average use" />
             {reservePct !== null && <Stat value={formatPct(reservePct)} label="human reserve" tone="accent" />}
           </>
@@ -207,6 +289,18 @@ export function QuotaDashboard() {
           {state.connectionMode === 'demo' ? 'Demo telemetry.' : `${providers.length} account limit${providers.length === 1 ? '' : 's'} reported.`}
           {reservePct !== null && ` The striped end of each bar is the ${formatPct(reservePct)} reserve for your own turns.`}
         </div>
+        {probeFeedback?.kind === 'done' && probeFeedback.failedAccounts.length > 0 && (
+          <div role="alert" className="mt-2.5 rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn">
+            <div className="font-semibold">Some accounts failed during the last quota probe:</div>
+            <ul className="mt-1 list-inside list-disc text-ink-2">
+              {probeFeedback.failedAccounts.map((account) => (
+                <li key={account.account_id}>
+                  <span className="font-mono">{account.provider}</span> ({account.account_id}): {account.error ?? 'probe failed'}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </PageHeader>
 
       <PanelError panel="quotaLimits" />
@@ -235,6 +329,7 @@ export function QuotaDashboard() {
           </div>
         </div>
         <PanelError panel="quotaCosts" className="mb-3" />
+        {costs && costs.by_provider.length > 0 && <div className="mb-3"><SpendBreakdown costs={costs} /></div>}
         {costs && costs.by_provider.length > 0 && (
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
             {costs.by_provider.map((card) => (
