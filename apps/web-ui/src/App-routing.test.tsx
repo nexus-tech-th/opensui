@@ -19,6 +19,9 @@ describe('URL hash deep linking', () => {
     await harness.ready('live');
     await waitFor(() => expect(harness.value().state.activeView).toBe('attention'));
 
+    await act(async () => changeHash('#/projects'));
+    await waitFor(() => expect(harness.value().state.activeView).toBe('projects'));
+
     await act(async () => changeHash('#/quota'));
     await waitFor(() => expect(harness.value().state.activeView).toBe('quota'));
 

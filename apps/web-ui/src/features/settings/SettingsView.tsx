@@ -10,6 +10,7 @@ import { accessPolicyLabel, normalizeSandboxTier } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import { AcpSettingsCard } from './AcpSettingsCard';
 import { KnowledgeContextCard } from './KnowledgeContextCard';
+import { LineChannelsCard } from './LineChannelsCard';
 import { LivingWikiCard } from './LivingWikiCard';
 import { MemoryManagerCard } from './MemoryManagerCard';
 import { MissionFitCard } from './MissionFitCard';
@@ -164,6 +165,7 @@ export function SettingsView() {
         <AppearanceCard />
         <AcpSettingsCard />
       </div>
+      <LineChannelsCard />
       <LivingWikiCard />
       <MemoryManagerCard />
       <KnowledgeContextCard />

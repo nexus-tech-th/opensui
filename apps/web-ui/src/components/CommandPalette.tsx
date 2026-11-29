@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, FileText, Inbox, ListChecks, LucideIcon, MessageCircle, Plus, RefreshCw, Search, Settings, Smartphone, Target, Unlock, Zap } from 'lucide-react';
+import { Bot, FileText, FolderKanban, Inbox, ListChecks, LucideIcon, MessageCircle, Plus, RefreshCw, Search, Settings, Smartphone, Target, Unlock, Webhook, Zap } from 'lucide-react';
 import { useWorkspace, type ViewKey } from '../state/workspace';
 import { cx } from '../lib/utils';
 
@@ -42,6 +42,7 @@ export function CommandPalette() {
     const navigationDefinitions: Array<[ViewKey, string, string, LucideIcon]> = [
       ['home', 'Home / Chat', 'Droplet conversations', MessageCircle],
       ['attention', 'Needs You', 'Approvals and secrets waiting on you', Inbox],
+      ['projects', 'Team Projects', 'Repositories, agent rosters, and LINE routing', FolderKanban],
       ['missions', 'Missions', 'Long-running mission control', Target],
       ['quota', 'Quota', 'Provider budgets and usage', ListChecks],
       ['connect', 'Connect', 'Phones, pairing, and security', Smartphone],
@@ -88,6 +89,20 @@ export function CommandPalette() {
 
     const liveOnly = state.connectionMode === 'live';
     const actions: PaletteItem[] = [
+      {
+        id: 'nav:line-oa-settings',
+        title: 'LINE OA Channel Settings',
+        subtitle: 'Dedicated and group-hub channels, vault badges, and shared group history',
+        keywords: 'line oa channel webhook group hub mention shared history settings',
+        icon: Webhook,
+        run: () => {
+          setActiveView('settings');
+          window.setTimeout(() => {
+            const target = document.getElementById('line-oa-channels');
+            if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 80);
+        },
+      },
       {
         id: 'action:summon',
         title: 'Summon New Droplet',

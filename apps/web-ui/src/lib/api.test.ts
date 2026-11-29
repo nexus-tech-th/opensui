@@ -28,7 +28,46 @@ describe('Wave 3 API wire contract', () => {
   const createMissionBody = { title: 'Parity mission', mode: 'PARITY_SYNC' as const, repo_path: '/repo', goal: 'ship safely' };
   const createPlaybookBody = { slug: 'safe-pr-review', title: 'Safe PR Review', markdown: '# Safe PR Review' };
   const droplet = { name: 'Rin', status: 'IDLE' as const };
+  const createProjectBody = {
+    name: 'ERP Modernization',
+    repo_path: '/workspace/erp',
+    aliases: ['@erp'],
+    tags: ['finance'],
+    start_confirmation_mode: 'always_confirm' as const,
+  };
+  const projectAgentsBody = [{ agent_id: 'agent 1', role_in_project: 'Lead', is_primary: true }];
+  const createLineChannelBody = {
+    name: 'Ops OA',
+    routing_mode: 'dedicated' as const,
+    agent_id: 'agent 1',
+    mention_aliases: ['@mizu'],
+    owner_user_ids: ['Uowner'],
+    allowed_approver_user_ids: ['Ulead'],
+    allowed_group_ids: ['Cgroup'],
+    approval_actor_policy: 'owner_and_allowed_only' as const,
+    default_confirmation_mode: 'always_confirm' as const,
+    channel_secret: 'line-channel-secret',
+    channel_access_token: 'line-access-token',
+  };
+  const updateLineChannelBody = { name: 'Ops OA renamed', channel_secret: 'rotated-line-secret' };
+  const updateGroupBody = { default_project_id: 'proj 1', multi_project: true, allowed_agent_ids: ['agent 1'], retention_days: 30 };
   const cases: Array<{ name: string; invoke: () => Promise<unknown>; path: string; method: string; body?: unknown }> = [
+    { name: 'lists team projects', invoke: () => api.listProjects(), path: '/api/projects', method: 'GET' },
+    { name: 'creates a team project', invoke: () => api.createProject(createProjectBody), path: '/api/projects', method: 'POST', body: createProjectBody },
+    { name: 'loads project detail', invoke: () => api.getProject('proj 1'), path: '/api/projects/proj%201', method: 'GET' },
+    { name: 'updates a team project', invoke: () => api.updateProject('proj 1', { start_confirmation_mode: 'auto_start' }), path: '/api/projects/proj%201', method: 'PATCH', body: { start_confirmation_mode: 'auto_start' } },
+    { name: 'deletes a team project', invoke: () => api.deleteProject('proj 1'), path: '/api/projects/proj%201', method: 'DELETE', body: {} },
+    { name: 'replaces a project roster', invoke: () => api.setProjectAgents('proj 1', projectAgentsBody), path: '/api/projects/proj%201/agents', method: 'PUT', body: { agents: projectAgentsBody } },
+    { name: 'removes a project agent', invoke: () => api.removeProjectAgent('proj 1', 'agent 1'), path: '/api/projects/proj%201/agents/agent%201', method: 'DELETE', body: {} },
+    { name: 'lists LINE OA channels', invoke: () => api.listLineChannels(), path: '/api/channels/line', method: 'GET' },
+    { name: 'creates a LINE OA channel', invoke: () => api.createLineChannel(createLineChannelBody), path: '/api/channels/line', method: 'POST', body: createLineChannelBody },
+    { name: 'updates a LINE OA channel', invoke: () => api.updateLineChannel('line 1', updateLineChannelBody), path: '/api/channels/line/line%201', method: 'PATCH', body: updateLineChannelBody },
+    { name: 'deletes a LINE OA channel', invoke: () => api.deleteLineChannel('line 1'), path: '/api/channels/line/line%201', method: 'DELETE', body: {} },
+    { name: 'lists external chat groups', invoke: () => api.listExternalChatGroups(), path: '/api/channels/groups', method: 'GET' },
+    { name: 'updates external chat group history settings', invoke: () => api.updateExternalChatGroup('group 1', updateGroupBody), path: '/api/channels/groups/group%201', method: 'PATCH', body: updateGroupBody },
+    { name: 'searches external chat group messages', invoke: () => api.listExternalChatGroupMessages('group 1', { limit: 30, q: 'checkout rollout' }), path: '/api/channels/groups/group%201/messages?limit=30&q=checkout+rollout', method: 'GET' },
+    { name: 'lists pending LINE channel actions', invoke: () => api.listPendingChannelActions(), path: '/api/channels/actions/pending', method: 'GET' },
+    { name: 'resolves a pending LINE channel action', invoke: () => api.resolvePendingChannelAction('action 1', { decision: 'approve', project_id: 'proj 1' }), path: '/api/channels/actions/action%201/resolve', method: 'POST', body: { decision: 'approve', project_id: 'proj 1' } },
     { name: 'lists missions', invoke: () => api.listMissions(), path: '/api/missions', method: 'GET' },
     { name: 'creates a mission with a canonical mode', invoke: () => api.createMission(createMissionBody), path: '/api/missions', method: 'POST', body: createMissionBody },
     { name: 'pauses a mission', invoke: () => api.pauseMission('mission 1'), path: '/api/missions/mission%201/pause', method: 'POST', body: {} },
@@ -68,7 +107,7 @@ describe('Wave 3 API wire contract', () => {
     expect(calledPath).toBe(path);
     expect(init.method ?? 'GET').toBe(method);
     expect(init.headers).toMatchObject({ 'content-type': 'application/json' });
-    if (method === 'GET') expect(init.body).toBeUndefined();
+    if (method === 'GET' || method === 'DELETE') expect(init.body).toBeUndefined();
     else expect(init.body).toBe(JSON.stringify(body ?? {}));
   });
 
@@ -91,6 +130,15 @@ describe('Wave 3 API wire contract', () => {
     expect(failure.message).not.toContain('BEGIN PRIVATE KEY');
     expect(failure.message).not.toContain('MIIEpAIBAAKCAQEA');
     expect(failure.message).toMatch(/rejected the secret/i);
+  });
+
+  it('suppresses LINE channel error bodies so echoed channel secrets can never leak', async () => {
+    fetchMock.mockResolvedValue(new Response('LINE rejected line-channel-secret and line-access-token verbatim', { status: 400 }));
+    const failure = (await api.createLineChannel(createLineChannelBody).catch((error: unknown) => error)) as ApiError;
+    expect(failure.status).toBe(400);
+    expect(failure.message).not.toContain('line-channel-secret');
+    expect(failure.message).not.toContain('line-access-token');
+    expect(failure.message).toBe('Request failed (HTTP 400)');
   });
 
   it('refuses a secret reply that carries no vault reference', async () => {

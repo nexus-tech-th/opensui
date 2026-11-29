@@ -38,6 +38,21 @@ describe('CommandPalette', () => {
     expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
   });
 
+  it('jumps to Team Projects and finds LINE OA settings', async () => {
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'team projects' } });
+    fireEvent.keyDown(window, { key: 'Enter' });
+    await waitFor(() => expect(harness.value().state.activeView).toBe('projects'));
+
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'line oa' } });
+    expect(await screen.findByText('LINE OA Channel Settings')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Enter' });
+    await waitFor(() => expect(harness.value().state.activeView).toBe('settings'));
+  });
+
   it('executes instant actions such as Probe Quota Now', async () => {
     const harness = renderWithWorkspace(<CommandPalette />);
     await harness.ready('live');

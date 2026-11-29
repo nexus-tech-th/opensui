@@ -11,13 +11,20 @@ import type {
   ContextPackResultDto,
   CreateMissionRequest,
   CreatePlaybookRequest,
+  CreateProjectRequest,
   DelegatedTask,
+  ExternalChatGroupRecord,
+  ExternalChatMessageRecord,
   ForgePrGuideDto,
   ForgePrSummaryDto,
   KnowledgeDirectiveDto,
   KnowledgeScanResultDto,
+  LineChannelRecord,
   MissionSummaryDto,
   PlaybookSummaryDto,
+  PendingChannelActionRecord,
+  ProjectAgentAssignment,
+  ProjectSummary,
   ProviderCapability,
   QuotaCostsResponse,
   QuotaLimitsResponse,
@@ -1051,4 +1058,248 @@ export function createOfflineAgent(request: CreateAgentRequest): Agent {
     created_at: now,
     updated_at: now,
   };
+}
+
+export function createDemoProjects(): ProjectSummary[] {
+  return [
+    {
+      id: 'proj_parity',
+      name: 'Mobile Parity',
+      slug: 'mobile-parity',
+      description: 'Port the iOS app to Android with evidence-backed review loops.',
+      repo_path: '/workspace/opensui-mobile',
+      default_branch: 'main',
+      aliases: ['@parity', 'checkout'],
+      tags: ['mobile', 'android'],
+      start_confirmation_mode: 'confirm_when_unsure',
+      agent_count: 3,
+      bound_group_count: 1,
+      active_thread_count: 3,
+      created_at: minutesAgo(10_080),
+      updated_at: minutesAgo(12),
+      archived_at: null,
+    },
+    {
+      id: 'proj_ops',
+      name: 'LINE Ops Hub',
+      slug: 'line-ops-hub',
+      description: 'Coordinate owner requests arriving through the shared LINE OA group.',
+      repo_path: '/workspace/opensui-ops',
+      default_branch: 'main',
+      aliases: ['@erp', '@ops'],
+      tags: ['line', 'operations'],
+      start_confirmation_mode: 'always_confirm',
+      agent_count: 2,
+      bound_group_count: 1,
+      active_thread_count: 1,
+      created_at: minutesAgo(8_640),
+      updated_at: minutesAgo(24),
+      archived_at: null,
+    },
+  ];
+}
+
+export function createDemoProjectAssignments(): Record<string, ProjectAgentAssignment[]> {
+  return {
+    proj_parity: [
+      { project_id: 'proj_parity', agent_id: 'agent_kori', role_in_project: 'Lead', is_primary: true, created_at: minutesAgo(9_000), updated_at: minutesAgo(20) },
+      { project_id: 'proj_parity', agent_id: 'agent_mizu', role_in_project: 'QA', is_primary: false, created_at: minutesAgo(9_000), updated_at: minutesAgo(20) },
+      { project_id: 'proj_parity', agent_id: 'agent_sora', role_in_project: 'Review', is_primary: false, created_at: minutesAgo(9_000), updated_at: minutesAgo(20) },
+    ],
+    proj_ops: [
+      { project_id: 'proj_ops', agent_id: 'agent_sora', role_in_project: 'Lead', is_primary: true, created_at: minutesAgo(8_000), updated_at: minutesAgo(30) },
+      { project_id: 'proj_ops', agent_id: 'agent_aqua', role_in_project: 'Research', is_primary: false, created_at: minutesAgo(8_000), updated_at: minutesAgo(30) },
+    ],
+  };
+}
+
+export function createOfflineProject(input: CreateProjectRequest): ProjectSummary {
+  const now = isoNow();
+  return {
+    id: uid('proj'),
+    name: input.name.trim(),
+    slug: input.slug?.trim() || input.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project',
+    description: input.description?.trim() || null,
+    repo_path: input.repo_path.trim(),
+    default_branch: input.default_branch?.trim() || 'main',
+    aliases: input.aliases ?? [],
+    tags: input.tags ?? [],
+    start_confirmation_mode: input.start_confirmation_mode ?? 'always_confirm',
+    agent_count: 0,
+    bound_group_count: 0,
+    active_thread_count: 0,
+    created_at: now,
+    updated_at: now,
+    archived_at: null,
+  };
+}
+
+export function createDemoLineChannels(): LineChannelRecord[] {
+  return [
+    {
+      id: 'line_chan_dedicated',
+      name: 'Kori Direct OA',
+      routing_mode: 'dedicated',
+      agent_id: 'agent_kori',
+      bot_user_id: 'Udemo_kori_bot',
+      bot_display_name: 'Kori OA',
+      mention_aliases: ['@kori', '@parity'],
+      owner_user_ids: ['Uowner_demo'],
+      allowed_approver_user_ids: ['Ulead_demo'],
+      allowed_group_ids: [],
+      approval_actor_policy: 'owner_and_allowed_only',
+      default_confirmation_mode: 'confirm_when_unsure',
+      channel_secret_stored: true,
+      channel_access_token_stored: true,
+      enabled: true,
+      webhook_path: '/webhooks/line/line_chan_dedicated',
+      created_at: minutesAgo(4_320),
+      updated_at: minutesAgo(45),
+    },
+    {
+      id: 'line_chan_hub',
+      name: 'Team Group Hub OA',
+      routing_mode: 'group_hub',
+      agent_id: null,
+      bot_user_id: 'Udemo_hub_bot',
+      bot_display_name: 'OpenSUI Hub',
+      mention_aliases: ['@mizu', '@agent1', '@sui'],
+      owner_user_ids: ['Uowner_demo'],
+      allowed_approver_user_ids: ['Ulead_demo', 'Uops_demo'],
+      allowed_group_ids: ['Cdemo_team_group'],
+      approval_actor_policy: 'owner_and_allowed_only',
+      default_confirmation_mode: 'always_confirm',
+      channel_secret_stored: true,
+      channel_access_token_stored: false,
+      enabled: true,
+      webhook_path: '/webhooks/line/line_chan_hub',
+      created_at: minutesAgo(2_880),
+      updated_at: minutesAgo(16),
+    },
+  ];
+}
+
+export function createDemoExternalChatGroups(): ExternalChatGroupRecord[] {
+  return [
+    {
+      id: 'line_group_team',
+      channel_id: 'line_chan_hub',
+      platform: 'line',
+      external_group_id: 'Cdemo_team_group',
+      display_name: 'OpenSUI Team Group',
+      default_project_id: 'proj_ops',
+      multi_project: true,
+      allowed_agent_ids: ['agent_kori', 'agent_mizu', 'agent_sora'],
+      retention_days: 30,
+      message_count: 42,
+      deduplicated_message_count: 37,
+      last_message_at: minutesAgo(3),
+      created_at: minutesAgo(4_000),
+      updated_at: minutesAgo(3),
+    },
+    {
+      id: 'line_group_parity',
+      channel_id: 'line_chan_dedicated',
+      platform: 'line',
+      external_group_id: 'Cdemo_parity_group',
+      display_name: 'Mobile Parity War Room',
+      default_project_id: 'proj_parity',
+      multi_project: false,
+      allowed_agent_ids: ['agent_kori', 'agent_mizu'],
+      retention_days: 14,
+      message_count: 18,
+      deduplicated_message_count: 18,
+      last_message_at: minutesAgo(22),
+      created_at: minutesAgo(3_500),
+      updated_at: minutesAgo(22),
+    },
+  ];
+}
+
+export function createDemoExternalChatMessages(): ExternalChatMessageRecord[] {
+  return [
+    {
+      id: 'line_msg_1',
+      group_id: 'line_group_team',
+      external_message_id: 'evt_demo_1',
+      sender_user_id: 'Uowner_demo',
+      sender_display_name: 'Owner',
+      content: '@mizu please check whether checkout is ready for the ERP pilot.',
+      mentioned_agent_ids: ['agent_mizu'],
+      project_id: 'proj_ops',
+      created_at: minutesAgo(3),
+    },
+    {
+      id: 'line_msg_2',
+      group_id: 'line_group_team',
+      external_message_id: 'evt_demo_2',
+      sender_user_id: 'Ulead_demo',
+      sender_display_name: 'Ploy',
+      content: 'If unsure, ask before starting. This one touches production migration notes.',
+      mentioned_agent_ids: [],
+      project_id: 'proj_ops',
+      created_at: minutesAgo(7),
+    },
+    {
+      id: 'line_msg_3',
+      group_id: 'line_group_team',
+      external_message_id: 'evt_demo_3',
+      sender_user_id: 'Uowner_demo',
+      sender_display_name: 'Owner',
+      content: 'checkout rollout status?',
+      mentioned_agent_ids: [],
+      project_id: 'proj_ops',
+      created_at: minutesAgo(11),
+    },
+    {
+      id: 'line_msg_4',
+      group_id: 'line_group_parity',
+      external_message_id: 'evt_demo_4',
+      sender_user_id: 'Uowner_demo',
+      sender_display_name: 'Owner',
+      content: '@kori prepare the Login parity review when CI is green.',
+      mentioned_agent_ids: ['agent_kori'],
+      project_id: 'proj_parity',
+      created_at: minutesAgo(22),
+    },
+  ];
+}
+
+export function createDemoPendingChannelActions(): PendingChannelActionRecord[] {
+  return [
+    {
+      id: 'line_action_pick',
+      kind: 'pick_project',
+      status: 'pending',
+      channel_id: 'line_chan_hub',
+      group_id: 'line_group_team',
+      project_id: null,
+      agent_id: 'agent_mizu',
+      requester_user_id: 'Uowner_demo',
+      requester_display_name: 'Owner',
+      prompt: '@mizu please start the checkout investigation.',
+      summary: 'Mizu understood the request, but the message did not map confidently to one project.',
+      candidate_project_ids: ['proj_ops', 'proj_parity'],
+      created_at: minutesAgo(2),
+      expires_at: minutesFromNow(58),
+      resolved_at: null,
+    },
+    {
+      id: 'line_action_confirm',
+      kind: 'confirm_project_start',
+      status: 'pending',
+      channel_id: 'line_chan_dedicated',
+      group_id: 'line_group_parity',
+      project_id: 'proj_parity',
+      agent_id: 'agent_kori',
+      requester_user_id: 'Uowner_demo',
+      requester_display_name: 'Owner',
+      prompt: '@kori start the Login parity follow-up.',
+      summary: 'Kori is ready to start in Mobile Parity and is waiting for the required confirmation.',
+      candidate_project_ids: ['proj_parity'],
+      created_at: minutesAgo(5),
+      expires_at: minutesFromNow(55),
+      resolved_at: null,
+    },
+  ];
 }

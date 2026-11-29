@@ -1320,3 +1320,236 @@ export interface PatchMemoryNoteRequest {
   pinned?: boolean;
   essential?: boolean;
 }
+
+export type ProjectStartConfirmationMode = 'always_confirm' | 'confirm_when_unsure' | 'auto_start';
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  repo_path: string;
+  default_branch: string;
+  aliases: string[];
+  tags: string[];
+  start_confirmation_mode: ProjectStartConfirmationMode;
+  agent_count?: number;
+  bound_group_count?: number;
+  bound_groups_count?: number;
+  active_thread_count?: number;
+  created_at: string;
+  updated_at: string;
+  archived_at?: string | null;
+}
+
+export interface CreateProjectRequest {
+  name: string;
+  slug?: string;
+  description?: string;
+  repo_path: string;
+  default_branch?: string;
+  aliases?: string[];
+  tags?: string[];
+  start_confirmation_mode?: ProjectStartConfirmationMode;
+}
+
+export interface UpdateProjectRequest {
+  name?: string;
+  slug?: string;
+  description?: string;
+  repo_path?: string;
+  default_branch?: string;
+  aliases?: string[];
+  tags?: string[];
+  start_confirmation_mode?: ProjectStartConfirmationMode;
+}
+
+export interface ProjectAgentAssignment {
+  project_id: string;
+  agent_id: string;
+  role_in_project: string;
+  is_primary: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ProjectAgentAssignmentInput {
+  agent_id: string;
+  role_in_project: string;
+  is_primary: boolean;
+}
+
+export type ThreadRecord = Thread;
+
+export interface ProjectDetailResponse {
+  project: ProjectSummary;
+  agents: ProjectAgentAssignment[];
+  bound_groups: ExternalChatGroupRecord[];
+  threads: ThreadRecord[];
+}
+
+export interface ListProjectsResponse {
+  projects: ProjectSummary[];
+}
+
+export interface ProjectResponse {
+  project: ProjectSummary;
+}
+
+export interface ProjectAgentsResponse {
+  agents: ProjectAgentAssignment[];
+}
+
+export type LineRoutingMode = 'dedicated' | 'group_hub';
+export type LineApprovalActorPolicy = 'owner_and_allowed_only' | 'requester_or_allowed';
+export type LineConfirmationMode = ProjectStartConfirmationMode;
+
+export interface LineChannelRecord {
+  id: string;
+  name: string;
+  routing_mode: LineRoutingMode;
+  agent_id: string | null;
+  bot_user_id: string | null;
+  bot_display_name: string | null;
+  mention_aliases: string[];
+  owner_user_ids: string[];
+  allowed_approver_user_ids: string[];
+  allowed_group_ids: string[];
+  approval_actor_policy: LineApprovalActorPolicy;
+  default_confirmation_mode: LineConfirmationMode;
+  channel_secret_stored?: boolean;
+  channel_access_token_stored?: boolean;
+  has_channel_secret?: boolean;
+  has_channel_access_token?: boolean;
+  enabled?: boolean;
+  webhook_path?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateLineChannelRequest {
+  name: string;
+  routing_mode: LineRoutingMode;
+  agent_id?: string;
+  bot_user_id?: string;
+  bot_display_name?: string;
+  mention_aliases: string[];
+  owner_user_ids: string[];
+  allowed_approver_user_ids: string[];
+  allowed_group_ids: string[];
+  approval_actor_policy: LineApprovalActorPolicy;
+  default_confirmation_mode: LineConfirmationMode;
+  channel_secret: string;
+  channel_access_token: string;
+}
+
+export interface UpdateLineChannelRequest {
+  name?: string;
+  routing_mode?: LineRoutingMode;
+  agent_id?: string | null;
+  bot_user_id?: string | null;
+  bot_display_name?: string | null;
+  mention_aliases?: string[];
+  owner_user_ids?: string[];
+  allowed_approver_user_ids?: string[];
+  allowed_group_ids?: string[];
+  approval_actor_policy?: LineApprovalActorPolicy;
+  default_confirmation_mode?: LineConfirmationMode;
+  channel_secret?: string;
+  channel_access_token?: string;
+}
+
+export interface ListLineChannelsResponse {
+  channels: LineChannelRecord[];
+}
+
+export interface LineChannelResponse {
+  channel: LineChannelRecord;
+}
+
+export interface ExternalChatGroupRecord {
+  id: string;
+  channel_id: string | null;
+  platform: string;
+  external_group_id: string;
+  display_name: string;
+  default_project_id: string | null;
+  multi_project: boolean;
+  allowed_agent_ids: string[];
+  retention_days: number;
+  message_count?: number;
+  deduplicated_message_count?: number;
+  deduped_message_count?: number;
+  last_message_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpdateExternalChatGroupRequest {
+  default_project_id?: string | null;
+  multi_project?: boolean;
+  allowed_agent_ids?: string[];
+  retention_days?: number;
+}
+
+export interface ListExternalChatGroupsResponse {
+  groups: ExternalChatGroupRecord[];
+}
+
+export interface ExternalChatGroupResponse {
+  group: ExternalChatGroupRecord;
+}
+
+export interface ExternalChatMessageRecord {
+  id: string;
+  group_id: string;
+  external_message_id?: string | null;
+  sender_user_id: string | null;
+  sender_display_name: string | null;
+  content: string;
+  text?: string;
+  mentioned_agent_ids?: string[];
+  project_id?: string | null;
+  created_at: string;
+}
+
+export interface ListExternalChatMessagesResponse {
+  messages: ExternalChatMessageRecord[];
+}
+
+export type PendingChannelActionKind = 'confirm_project_start' | 'pick_project' | string;
+export type PendingChannelActionStatus = 'pending' | 'approved' | 'rejected' | string;
+
+export interface PendingChannelActionRecord {
+  id: string;
+  kind: PendingChannelActionKind;
+  status: PendingChannelActionStatus;
+  channel_id: string | null;
+  group_id: string | null;
+  project_id: string | null;
+  agent_id: string | null;
+  requester_user_id: string | null;
+  requester_display_name: string | null;
+  prompt: string;
+  summary?: string;
+  candidate_project_ids?: string[];
+  payload?: unknown;
+  resolution?: unknown;
+  created_at: string;
+  expires_at?: string | null;
+  resolved_at?: string | null;
+}
+
+export interface ListPendingChannelActionsResponse {
+  actions: PendingChannelActionRecord[];
+}
+
+export interface ResolvePendingChannelActionRequest {
+  decision: 'approve' | 'reject';
+  project_id?: string;
+}
+
+export interface ResolvePendingChannelActionResponse {
+  action: PendingChannelActionRecord;
+  thread_id?: string;
+}

@@ -12,8 +12,14 @@ import type {
   AttentionItem,
   ConnectDeviceDto,
   DelegatedTask,
+  ExternalChatGroupRecord,
+  ExternalChatMessageRecord,
   ForgePrSummaryDto,
+  LineChannelRecord,
   MissionSummaryDto,
+  PendingChannelActionRecord,
+  ProjectAgentAssignment,
+  ProjectSummary,
   ProviderCapability,
   Thread,
   ThreadMessage,
@@ -195,6 +201,12 @@ export function createFakeDaemon() {
     missions: [mission()],
     forgePrs: [pullRequest()],
     devices: [] as ConnectDeviceDto[],
+    projects: [] as ProjectSummary[],
+    projectAgents: {} as Record<string, ProjectAgentAssignment[]>,
+    lineChannels: [] as LineChannelRecord[],
+    externalGroups: [] as ExternalChatGroupRecord[],
+    externalMessages: {} as Record<string, ExternalChatMessageRecord[]>,
+    pendingChannelActions: [] as PendingChannelActionRecord[],
   };
   const calls: RecordedCall[] = [];
   const overrides = new Map<string, Handler>();
@@ -208,6 +220,163 @@ export function createFakeDaemon() {
     if (call.method === 'GET' && threadRoute) {
       const [, id, kind] = threadRoute;
       return json(kind === 'messages' ? data.messages[id] ?? [] : data.delegations[id] ?? []);
+    }
+    const now = () => new Date().toISOString();
+    const slugify = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+    const projectAgentsRoute = /^\/api\/projects\/([^/]+)\/agents(?:\/([^/]+))?$/.exec(path);
+    if (projectAgentsRoute) {
+      const [, projectId, agentId] = projectAgentsRoute;
+      if (call.method === 'PUT') {
+        const body = (call.body ?? {}) as { agents?: Array<{ agent_id: string; role_in_project: string; is_primary: boolean }> };
+        const stamp = now();
+        data.projectAgents[projectId] = (body.agents ?? []).map((input) => ({
+          project_id: projectId,
+          agent_id: input.agent_id,
+          role_in_project: input.role_in_project,
+          is_primary: input.is_primary,
+          created_at: stamp,
+          updated_at: stamp,
+        }));
+        return json({ agents: data.projectAgents[projectId] });
+      }
+      if (call.method === 'DELETE' && agentId) {
+        data.projectAgents[projectId] = (data.projectAgents[projectId] ?? []).filter((assignment) => assignment.agent_id !== agentId);
+        return json({ removed: true });
+      }
+    }
+    const projectRoute = /^\/api\/projects\/([^/]+)$/.exec(path);
+    if (projectRoute) {
+      const [, projectId] = projectRoute;
+      const project = data.projects.find((item) => item.id === projectId);
+      if (!project) return json({ error: 'not_found' }, 404);
+      if (call.method === 'GET') {
+        return json({
+          project,
+          agents: data.projectAgents[projectId] ?? [],
+          bound_groups: data.externalGroups.filter((group) => group.default_project_id === projectId),
+          threads: data.threads.filter((item) => item.project_id === projectId),
+        });
+      }
+      if (call.method === 'PATCH') {
+        Object.assign(project, call.body ?? {}, { id: project.id, updated_at: now() });
+        return json({ project });
+      }
+      if (call.method === 'DELETE') {
+        data.projects = data.projects.filter((item) => item.id !== projectId);
+        delete data.projectAgents[projectId];
+        return json({ deleted: true });
+      }
+    }
+    if (path === '/api/projects') {
+      if (call.method === 'GET') return json({ projects: data.projects });
+      if (call.method === 'POST') {
+        const body = (call.body ?? {}) as Partial<ProjectSummary> & { name: string; repo_path: string };
+        const stamp = now();
+        const project: ProjectSummary = {
+          id: `proj_${data.projects.length + 1}`,
+          name: body.name,
+          slug: body.slug || slugify(body.name),
+          description: body.description ?? null,
+          repo_path: body.repo_path,
+          default_branch: body.default_branch || 'main',
+          aliases: body.aliases ?? [],
+          tags: body.tags ?? [],
+          start_confirmation_mode: body.start_confirmation_mode ?? 'always_confirm',
+          agent_count: 0,
+          bound_group_count: 0,
+          active_thread_count: 0,
+          created_at: stamp,
+          updated_at: stamp,
+          archived_at: null,
+        };
+        data.projects.push(project);
+        return json({ project }, 201);
+      }
+    }
+    const lineChannelRoute = /^\/api\/channels\/line\/([^/]+)$/.exec(path);
+    if (lineChannelRoute) {
+      const [, channelId] = lineChannelRoute;
+      const channel = data.lineChannels.find((item) => item.id === channelId);
+      if (!channel) return json({ error: 'not_found' }, 404);
+      if (call.method === 'PATCH') {
+        const body = { ...(call.body ?? {}) } as Record<string, unknown>;
+        channel.channel_secret_stored = channel.channel_secret_stored || Boolean(body.channel_secret);
+        channel.channel_access_token_stored = channel.channel_access_token_stored || Boolean(body.channel_access_token);
+        delete body.channel_secret;
+        delete body.channel_access_token;
+        Object.assign(channel, body, { id: channel.id, updated_at: now() });
+        return json({ channel });
+      }
+      if (call.method === 'DELETE') {
+        data.lineChannels = data.lineChannels.filter((item) => item.id !== channelId);
+        return json({ deleted: true });
+      }
+    }
+    if (path === '/api/channels/line') {
+      if (call.method === 'GET') return json({ channels: data.lineChannels });
+      if (call.method === 'POST') {
+        const body = { ...(call.body ?? {}) } as Record<string, unknown>;
+        const stamp = now();
+        const id = `line_chan_${data.lineChannels.length + 1}`;
+        const channel: LineChannelRecord = {
+          id,
+          name: String(body.name ?? ''),
+          routing_mode: (body.routing_mode as LineChannelRecord['routing_mode']) ?? 'dedicated',
+          agent_id: (body.agent_id as string | null | undefined) ?? null,
+          bot_user_id: (body.bot_user_id as string | null | undefined) ?? null,
+          bot_display_name: (body.bot_display_name as string | null | undefined) ?? null,
+          mention_aliases: (body.mention_aliases as string[] | undefined) ?? [],
+          owner_user_ids: (body.owner_user_ids as string[] | undefined) ?? [],
+          allowed_approver_user_ids: (body.allowed_approver_user_ids as string[] | undefined) ?? [],
+          allowed_group_ids: (body.allowed_group_ids as string[] | undefined) ?? [],
+          approval_actor_policy: (body.approval_actor_policy as LineChannelRecord['approval_actor_policy']) ?? 'owner_and_allowed_only',
+          default_confirmation_mode: (body.default_confirmation_mode as LineChannelRecord['default_confirmation_mode']) ?? 'always_confirm',
+          channel_secret_stored: Boolean(body.channel_secret),
+          channel_access_token_stored: Boolean(body.channel_access_token),
+          enabled: true,
+          webhook_path: `/webhooks/line/${id}`,
+          created_at: stamp,
+          updated_at: stamp,
+        };
+        data.lineChannels.push(channel);
+        return json({ channel }, 201);
+      }
+    }
+    const groupMessagesRoute = /^\/api\/channels\/groups\/([^/]+)\/messages$/.exec(path);
+    if (call.method === 'GET' && groupMessagesRoute) {
+      const [, groupId] = groupMessagesRoute;
+      const query = new URL(call.path, 'http://daemon.test').searchParams;
+      const q = (query.get('q') ?? '').trim().toLowerCase();
+      const limit = Number.parseInt(query.get('limit') ?? '30', 10) || 30;
+      const messages = (data.externalMessages[groupId] ?? [])
+        .filter((item) => !q || `${item.sender_display_name ?? ''} ${item.content}`.toLowerCase().includes(q))
+        .slice(0, limit);
+      return json({ messages });
+    }
+    const groupRoute = /^\/api\/channels\/groups\/([^/]+)$/.exec(path);
+    if (groupRoute) {
+      const [, groupId] = groupRoute;
+      const group = data.externalGroups.find((item) => item.id === groupId);
+      if (!group) return json({ error: 'not_found' }, 404);
+      if (call.method === 'PATCH') {
+        Object.assign(group, call.body ?? {}, { id: group.id, updated_at: now() });
+        return json({ group });
+      }
+    }
+    if (path === '/api/channels/groups' && call.method === 'GET') return json({ groups: data.externalGroups });
+    if (path === '/api/channels/actions/pending' && call.method === 'GET') {
+      return json({ actions: data.pendingChannelActions.filter((action) => action.status === 'pending') });
+    }
+    const actionResolveRoute = /^\/api\/channels\/actions\/([^/]+)\/resolve$/.exec(path);
+    if (call.method === 'POST' && actionResolveRoute) {
+      const [, actionId] = actionResolveRoute;
+      const action = data.pendingChannelActions.find((item) => item.id === actionId);
+      if (!action) return json({ error: 'not_found' }, 404);
+      const body = (call.body ?? {}) as { decision?: 'approve' | 'reject'; project_id?: string };
+      action.status = body.decision === 'approve' ? 'approved' : 'rejected';
+      action.resolved_at = now();
+      if (body.project_id) action.project_id = body.project_id;
+      return json({ action, ...(body.decision === 'approve' ? { thread_id: `thread_${actionId}` } : {}) });
     }
     switch (key) {
       case 'GET /health':

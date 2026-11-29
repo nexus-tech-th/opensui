@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { BarChart3, Check, Inbox, MessageCircle, Palette, Settings, Smartphone, Target } from 'lucide-react';
+import { BarChart3, Check, FolderKanban, Inbox, MessageCircle, Palette, Settings, Smartphone, Target } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace, type BackdropKey, type ThemeKey, type ViewKey } from '../../state/workspace';
@@ -21,6 +21,7 @@ export interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { key: 'home', label: 'Chats', short: 'Chat', icon: MessageCircle, mobile: true },
   { key: 'attention', label: 'Needs You', short: 'Needs You', icon: Inbox, mobile: true },
+  { key: 'projects', label: 'Team Projects', short: 'Projects', icon: FolderKanban, mobile: true },
   { key: 'missions', label: 'Missions & Playbooks', short: 'Missions', icon: Target, also: ['playbooks'], mobile: true },
   { key: 'quota', label: 'Quota & Usage', short: 'Quota', icon: BarChart3, mobile: true },
   { key: 'connect', label: 'Connect & Security', short: 'Connect', icon: Smartphone, mobile: true },

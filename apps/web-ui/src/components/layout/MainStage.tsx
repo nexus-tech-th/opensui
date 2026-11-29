@@ -4,6 +4,7 @@ import { UnlockCard } from '../../features/auth/UnlockCard';
 import { ConnectView } from '../../features/connect/ConnectView';
 import { MissionsView, PlaybooksView } from '../../features/missions/MissionsView';
 import { NeedsYouInbox } from '../../features/needs-you-inbox/NeedsYouInbox';
+import { ProjectsView } from '../../features/projects/ProjectsView';
 import { QuotaDashboard } from '../../features/quota-dashboard/QuotaDashboard';
 import { SettingsView } from '../../features/settings/SettingsView';
 import { useWorkspace } from '../../state/workspace';
@@ -47,6 +48,8 @@ function ActiveView() {
   switch (state.activeView) {
     case 'attention':
       return <NeedsYouInbox />;
+    case 'projects':
+      return <ProjectsView />;
     case 'missions':
       return <MissionsView />;
     case 'playbooks':

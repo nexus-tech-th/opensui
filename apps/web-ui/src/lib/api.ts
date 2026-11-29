@@ -22,15 +22,18 @@ import type {
   CreateAgentRequest,
   CreateChannelRequest,
   CreateIcsTokenRequest,
+  CreateLineChannelRequest,
   CreateMemoryNoteRequest,
   CreateMissionRequest,
   CreateNotificationWebhookRequest,
   CreatePlaybookRequest,
+  CreateProjectRequest,
   CreateSecretRequest,
   CreateSecretRequestInput,
   CreateSecretResponse,
   DelegateTaskRequest,
   DelegatedTask,
+  ExternalChatGroupResponse,
   DeleteNotificationWebhookResponseDto,
   ForgePrGuideDto,
   ForgePrGuideRegenerateResponseDto,
@@ -43,6 +46,13 @@ import type {
   KnowledgeDirectiveDto,
   KnowledgeScanRequest,
   KnowledgeScanResultDto,
+  LineChannelRecord,
+  LineChannelResponse,
+  ListExternalChatGroupsResponse,
+  ListExternalChatMessagesResponse,
+  ListLineChannelsResponse,
+  ListPendingChannelActionsResponse,
+  ListProjectsResponse,
   MemoryNoteDto,
   MessageMode,
   MissionDagDto,
@@ -52,9 +62,14 @@ import type {
   OAuthTunnelCallbackRequest,
   OAuthTunnelStartRequest,
   PatchMemoryNoteRequest,
+  PendingChannelActionRecord,
   PauseAllAgentsResponse,
   PlaybookRunResponseDto,
   PlaybookSummaryDto,
+  ProjectAgentsResponse,
+  ProjectAgentAssignmentInput,
+  ProjectDetailResponse,
+  ProjectResponse,
   PostChannelMessageRequest,
   ProviderCapability,
   QueuedMailboxMessageDto,
@@ -68,6 +83,8 @@ import type {
   RouterDecisionDto,
   RouterRouteRequest,
   RunPlaybookRequest,
+  ResolvePendingChannelActionRequest,
+  ResolvePendingChannelActionResponse,
   SandboxCapabilitiesDto,
   SecretRequestDto,
   TakeoverResponseDto,
@@ -80,6 +97,9 @@ import type {
   TrackForgePrRequest,
   TurnCheckpoint,
   UpdateAgentRequest,
+  UpdateExternalChatGroupRequest,
+  UpdateLineChannelRequest,
+  UpdateProjectRequest,
   WikiPageDetailDto,
   WikiPagesResponseDto,
   WikiRegenerateResponseDto,
@@ -571,6 +591,44 @@ export const api = {
   cancelDelegation: (taskId: string, reason?: string) =>
     post<unknown>(`/api/delegations/${encodeId(taskId)}/cancel`, reason ? { reason } : {}),
   listCheckpoints: (threadId: string) => request<TurnCheckpoint[]>(`/api/threads/${encodeId(threadId)}/checkpoints`),
+
+  listProjects: () => request<ListProjectsResponse>('/api/projects'),
+  createProject: (body: CreateProjectRequest) => post<ProjectResponse>('/api/projects', body),
+  getProject: (projectId: string) => request<ProjectDetailResponse>(`/api/projects/${encodeId(projectId)}`),
+  updateProject: (projectId: string, body: UpdateProjectRequest) =>
+    patch<ProjectResponse>(`/api/projects/${encodeId(projectId)}`, body),
+  deleteProject: (projectId: string) => del<{ deleted: boolean }>(`/api/projects/${encodeId(projectId)}`),
+  setProjectAgents: (projectId: string, agents: ProjectAgentAssignmentInput[]) =>
+    request<ProjectAgentsResponse>(`/api/projects/${encodeId(projectId)}/agents`, {
+      method: 'PUT',
+      body: JSON.stringify({ agents }),
+    }),
+  removeProjectAgent: (projectId: string, agentId: string) =>
+    del<{ removed: boolean }>(`/api/projects/${encodeId(projectId)}/agents/${encodeId(agentId)}`),
+
+  listLineChannels: () => request<ListLineChannelsResponse>('/api/channels/line'),
+  createLineChannel: (body: CreateLineChannelRequest) =>
+    post<LineChannelResponse>('/api/channels/line', body, {
+      suppressErrorBody: true,
+      redactSecrets: [body.channel_secret, body.channel_access_token].filter((value): value is string => Boolean(value)),
+    }),
+  updateLineChannel: (channelId: string, body: UpdateLineChannelRequest) =>
+    patch<LineChannelResponse>(`/api/channels/line/${encodeId(channelId)}`, body, {
+      suppressErrorBody: true,
+      redactSecrets: [body.channel_secret, body.channel_access_token].filter((value): value is string => Boolean(value)),
+    }),
+  deleteLineChannel: (channelId: string) => del<{ deleted: boolean }>(`/api/channels/line/${encodeId(channelId)}`),
+  listExternalChatGroups: () => request<ListExternalChatGroupsResponse>('/api/channels/groups'),
+  updateExternalChatGroup: (groupId: string, body: UpdateExternalChatGroupRequest) =>
+    patch<ExternalChatGroupResponse>(`/api/channels/groups/${encodeId(groupId)}`, body),
+  listExternalChatGroupMessages: (groupId: string, options: { limit?: number; q?: string } = {}) =>
+    request<ListExternalChatMessagesResponse>(`/api/channels/groups/${encodeId(groupId)}/messages${query({
+      limit: options.limit == null ? null : String(options.limit),
+      q: options.q ?? null,
+    })}`),
+  listPendingChannelActions: () => request<ListPendingChannelActionsResponse>('/api/channels/actions/pending'),
+  resolvePendingChannelAction: (actionId: string, body: ResolvePendingChannelActionRequest) =>
+    post<ResolvePendingChannelActionResponse>(`/api/channels/actions/${encodeId(actionId)}/resolve`, body),
 
   listAttention: () => request<AttentionItem[]>('/api/attention'),
   resolveAttention: (attentionId: string, payload: unknown) =>

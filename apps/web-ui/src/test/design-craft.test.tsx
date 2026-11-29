@@ -104,13 +104,14 @@ describe('sidebar', () => {
 });
 
 describe('phone tab bar', () => {
-  it('offers the five thumb destinations and counts what is waiting', async () => {
+  it('offers the six thumb destinations and counts what is waiting', async () => {
     daemon.data.attention = [attention({ id: 'a' }), attention({ id: 'b' })];
     const harness = await renderLive(<MobileNav />);
     const bar = screen.getByRole('navigation', { name: 'Mobile navigation' });
     expect(within(bar).getAllByRole('button').map((button) => button.getAttribute('aria-label'))).toEqual([
       'Chat',
       'Needs You (2 waiting)',
+      'Projects',
       'Missions',
       'Quota',
       'Connect',

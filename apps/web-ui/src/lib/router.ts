@@ -12,6 +12,7 @@ export interface HashRoute {
 const VIEW_HASHES: Partial<Record<ViewKey, string>> = {
   home: 'chat',
   attention: 'needs-you',
+  projects: 'projects',
   missions: 'missions',
   playbooks: 'playbooks',
   quota: 'quota',
@@ -45,6 +46,8 @@ export function parseHashRoute(hash: string = typeof window === 'undefined' ? ''
     case 'needs-you':
     case 'attention':
       return { view: 'attention' };
+    case 'projects':
+      return { view: 'projects' };
     case 'missions':
       return { view: 'missions', missionId: unsegment(second) };
     case 'playbooks':
