@@ -1,3 +1,4 @@
+use crate::mcp_provisioned::provisioned_stdio_spec;
 use opensui_protocol::{
     ApplicationAuthKind, ApplicationCatalogEntry, ApplicationCredentialField,
     ApplicationCredentialTarget, ApplicationPromptExample, ApplicationTransport,
@@ -168,6 +169,12 @@ fn entry(
         prompts: prompts(slug, prompt_items),
         website_url: website_url.map(str::to_string),
         docs_url: docs_url.map(str::to_string),
+        stdio_provisioning: if transport == ApplicationTransport::Stdio {
+            provisioned_stdio_spec(slug).map(|spec| spec.provisioning())
+        } else {
+            None
+        },
+        stdio_availability: None,
     }
 }
 
@@ -344,8 +351,8 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "Microsoft",
             "🎭",
             "#16a34a",
-            "npx",
-            &["-y", "@playwright/mcp@0.0.86"],
+            provisioned_stdio_spec("playwright").unwrap().executable_path().as_str(),
+            &[],
             ApplicationAuthKind::Local,
             vec![],
             &[
@@ -365,8 +372,8 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "Microsoft",
             "🐘",
             "#336791",
-            "npx",
-            &["-y", "@microsoft/postgres-mcp@0.3.1", "run"],
+            provisioned_stdio_spec("postgresql").unwrap().executable_path().as_str(),
+            &["run"],
             ApplicationAuthKind::ApiKey,
             vec![env_secret(
                 "POSTGRES_MCP_CONNECTION_STRING",
@@ -445,8 +452,8 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "PaSympa",
             "🎮",
             "#5865f2",
-            "npx",
-            &["-y", "@pasympa/discord-mcp@2.6.2"],
+            provisioned_stdio_spec("discord").unwrap().executable_path().as_str(),
+            &[],
             ApplicationAuthKind::ApiKey,
             vec![env_secret(
                 "DISCORD_TOKEN",
@@ -607,8 +614,8 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "Brave Software",
             "🦁",
             "#fb542b",
-            "npx",
-            &["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"],
+            provisioned_stdio_spec("brave-search").unwrap().executable_path().as_str(),
+            &["--transport", "stdio"],
             ApplicationAuthKind::ApiKey,
             vec![env_secret(
                 "BRAVE_API_KEY",
@@ -721,6 +728,19 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "https://github.com/coddingtonbear/obsidian-local-rest-api",
         ),
     ]
+}
+
+pub async fn builtin_application_catalog_with_availability() -> Vec<ApplicationCatalogEntry> {
+    let mut catalog = builtin_application_catalog();
+    let host = crate::mcp_provisioned::probe_stdio_host().await;
+    for entry in &mut catalog {
+        if let Some(spec) = provisioned_stdio_spec(&entry.slug) {
+            entry.stdio_availability = Some(crate::mcp_provisioned::stdio_availability_with_host(
+                spec, &host,
+            ));
+        }
+    }
+    catalog
 }
 
 pub fn find_catalog_application(slug: &str) -> Option<ApplicationCatalogEntry> {
@@ -865,21 +885,38 @@ mod tests {
     }
 
     #[test]
-    fn builtin_stdio_npm_packages_are_exactly_version_pinned() {
-        let pins = [
-            ("playwright", "@playwright/mcp@0.0.86"),
-            ("postgresql", "@microsoft/postgres-mcp@0.3.1"),
-            ("discord", "@pasympa/discord-mcp@2.6.2"),
-            ("brave-search", "@brave/brave-search-mcp-server@2.2.0"),
-        ];
-        for (slug, package) in pins {
+    fn builtin_stdio_entries_use_exact_provisioned_npm_bins_never_npx() {
+        for slug in ["playwright", "postgresql", "discord", "brave-search"] {
             let entry = find_catalog_application(slug).unwrap();
-            assert!(
-                entry.default_args.iter().any(|arg| arg == package),
-                "{slug} must pin exact npm package {package}: {:?}",
-                entry.default_args
+            let spec = provisioned_stdio_spec(slug).unwrap();
+            assert_eq!(
+                entry.default_command.as_deref(),
+                Some(spec.executable_path().as_str())
             );
+            assert!(!entry
+                .default_args
+                .iter()
+                .any(|arg| arg == "-y" || arg.contains("@0.") || arg.contains("@2.")));
+            let provisioning = entry.stdio_provisioning.as_ref().unwrap();
+            assert_eq!(provisioning.npm_package, spec.npm_package);
+            assert_eq!(provisioning.npm_version, spec.npm_version);
+            assert_eq!(provisioning.npm_bin_name, spec.npm_bin_name);
+            assert_eq!(provisioning.npm_bin_path, spec.npm_bin_path);
+            assert_eq!(provisioning.executable_path, spec.executable_path());
+            assert_eq!(provisioning.minimum_node_version, "22.0.0");
+            assert!(provisioning.provision_command.contains("--app "));
+            assert!(provisioning.provision_command.contains(slug));
         }
+        assert_eq!(
+            find_catalog_application("postgresql").unwrap().default_args,
+            ["run"]
+        );
+        assert_eq!(
+            find_catalog_application("brave-search")
+                .unwrap()
+                .default_args,
+            ["--transport", "stdio"]
+        );
     }
 
     #[test]

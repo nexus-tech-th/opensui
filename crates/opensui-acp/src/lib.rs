@@ -7,6 +7,7 @@ pub mod handoff;
 pub mod instructions;
 pub mod mcp_app_client;
 mod mcp_process_group;
+pub mod mcp_provisioned;
 mod mcp_stdio_sandbox;
 pub mod providers;
 pub mod registry;
@@ -23,7 +24,10 @@ pub use adapter::{
     ProviderAdapter, ProviderCapabilities, ProviderError, ProviderTurnRequest,
     ProviderTurnResponse, TokenUsage,
 };
-pub use app_catalog::{builtin_application_catalog, find_catalog_application};
+pub use app_catalog::{
+    builtin_application_catalog, builtin_application_catalog_with_availability,
+    find_catalog_application,
+};
 pub use auth_runner::{ProviderAuthError, ProviderAuthManager, ProviderProbeOutcome};
 pub use handoff::{ContextHandoffService, PortableHandoffBundle};
 pub use instructions::{

@@ -207,7 +207,7 @@ For an application that requires a key or access token, obtain it from the provi
 
 `opensui apps permissions <id>` lists the current grants. To replace them, repeat `--allow` for every tool that should keep access. Use `--clear` to revoke all tool grants.
 
-Local stdio apps run on the daemon host. They require Linux with Bubblewrap, `prlimit` and user namespaces enabled.
+Local stdio apps run on the daemon host. They require Linux with Bubblewrap, `prlimit` and user namespaces enabled. The four built-in Playwright, PostgreSQL, Discord, and Brave Search entries use pre-provisioned, version-locked executables rather than `npx -y`; see [packaging/mcp-stdio/README.md](packaging/mcp-stdio/README.md) for exact host prerequisites and the one-time provisioning command.
 
 If an install receipt is lost, repeat `apps install` or `apps add` with the same `--request-id <UUID>` to recover the installation. After uninstalling, use a new request ID to reinstall.
 

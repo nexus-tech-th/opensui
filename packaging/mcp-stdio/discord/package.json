@@ -1,0 +1,13 @@
+{
+  "name": "opensui-mcp-stdio-discord",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Locked provisioning manifest for the OpenSUI discord MCP stdio runtime.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@pasympa/discord-mcp": "2.6.2"
+  }
+}

@@ -113,7 +113,18 @@ When `--system` and `--service` are combined, run the installer as root. It crea
 
 The generated systemd unit is hardened with `NoNewPrivileges=yes`, `PrivateTmp=yes`, `UMask=0077`, `Restart=on-failure`, and `RestartSec=3`. The daemon binds to `127.0.0.1:4310` unless you deliberately pass `--allow-remote`.
 
-### 3.2 Keep a user service running after logout
+### 3.2 Provision built-in local stdio MCP apps (optional)
+
+The Playwright, PostgreSQL, Discord, and Brave Search directory entries are local stdio servers. They run on this daemon host, not in the browser or phone used to open OpenSUI. From an OpenSUI source checkout on the Linux daemon host, install their pinned runtimes once:
+
+```bash
+sudo sh scripts/provision-mcp-stdio.sh
+sudo sh scripts/provision-mcp-stdio.sh --check
+```
+
+Host prerequisites are Linux user namespaces usable by Bubblewrap, `bwrap`, `prlimit`, Node.js 22 or newer as a system interpreter, npm for the one-time setup, and write access to `/usr/local/lib/opensui/mcp`. OpenSUI verifies exact npm bins and transitive lockfile integrity, disables package lifecycle scripts, and never runs `npx` or resolves packages during probes/tool calls. See [packaging/mcp-stdio/README.md](../packaging/mcp-stdio/README.md) for the full compatibility and Playwright-browser notes.
+
+### 3.3 Keep a user service running after logout
 
 User systemd services normally stop when the final login session ends. Enable lingering for the service account:
 
@@ -140,7 +151,7 @@ opensui service install --print-unit
 
 On macOS the same CLI manages a user LaunchAgent at `~/Library/LaunchAgents/dev.opensui.daemon.plist` and writes logs under `~/Library/Logs/opensui/`.
 
-### 3.3 Access through SSH port forwarding (recommended)
+### 3.4 Access through SSH port forwarding (recommended)
 
 Keep OpenSUI on loopback and forward the port only inside your SSH session:
 
@@ -154,7 +165,7 @@ Then open:
 http://127.0.0.1:4310/
 ```
 
-### 3.4 Access through Tailscale Serve
+### 3.5 Access through Tailscale Serve
 
 Tailscale Serve can terminate HTTPS and expose the loopback daemon only inside your tailnet. OpenSUI's DNS-rebinding protection accepts loopback `Host` headers by default, so allowlist the exact tailnet hostname (without a scheme or wildcard) before using the Tailscale URL:
 
@@ -178,7 +189,7 @@ tailscale serve off
 
 Keep tailnet ACLs restrictive. This still does not require changing OpenSUI's loopback bind.
 
-### 3.5 OpenSUI Connect zero-port E2EE pairing
+### 3.6 OpenSUI Connect zero-port E2EE pairing
 
 OpenSUI Connect is the zero-inbound-port option. The daemon makes an outbound WebSocket connection to a zero-knowledge relay; the relay forwards opaque ciphertext and does not need a public OpenSUI daemon port.
 
@@ -202,7 +213,7 @@ opensui pair start --device-name "My Phone"
 
 The CLI prints the session ID, short code, expiry, and SAS verification reminder. It intentionally does not print the QR URI because that URI contains the one-time pairing pre-shared key; use the graphical pairing surface to render it.
 
-### 3.6 Reverse proxy or direct non-loopback access
+### 3.7 Reverse proxy or direct non-loopback access
 
 Only use a non-loopback bind when a TLS reverse proxy and network access control are deliberately configured:
 

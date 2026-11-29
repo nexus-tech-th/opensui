@@ -227,6 +227,20 @@ export function demoApplicationHeaderPrefixes(fields: ApplicationCredentialField
 }
 
 export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
+  const stdioProvisioning = (slug: string, npmPackage: string, version: string, binName: string, binPath: string) => {
+    const installDir = `/usr/local/lib/opensui/mcp/${slug}/${version}`;
+    return {
+      npm_package: npmPackage,
+      npm_version: version,
+      npm_bin_name: binName,
+      npm_bin_path: binPath,
+      install_root: '/usr/local/lib/opensui/mcp',
+      install_dir: installDir,
+      executable_path: `${installDir}/node_modules/${npmPackage}/${binPath}`,
+      minimum_node_version: '22.0.0',
+      provision_command: `sudo sh scripts/provision-mcp-stdio.sh --app ${slug}`,
+    };
+  };
   const accessToken: ApplicationCredentialField = {
     key: 'Authorization',
     label: 'Access token',
@@ -492,11 +506,9 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "icon_color": "#16a34a",
     "transport": "stdio",
     "default_url": null,
-    "default_command": "npx",
-    "default_args": [
-      "-y",
-      "@playwright/mcp@0.0.86"
-    ],
+    "default_command": "/usr/local/lib/opensui/mcp/playwright/0.0.86/node_modules/@playwright/mcp/cli.js",
+    "default_args": [],
+    "stdio_provisioning": stdioProvisioning('playwright', '@playwright/mcp', '0.0.86', 'playwright-mcp', 'cli.js'),
     "auth_kind": "local",
     "credential_fields": [],
     "prompts": [
@@ -527,12 +539,11 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "icon_color": "#336791",
     "transport": "stdio",
     "default_url": null,
-    "default_command": "npx",
+    "default_command": "/usr/local/lib/opensui/mcp/postgresql/0.3.1/node_modules/@microsoft/postgres-mcp/bin/postgres-mcp.js",
     "default_args": [
-      "-y",
-      "@microsoft/postgres-mcp@0.3.1",
       "run"
     ],
+    "stdio_provisioning": stdioProvisioning('postgresql', '@microsoft/postgres-mcp', '0.3.1', 'postgres-mcp', 'bin/postgres-mcp.js'),
     "auth_kind": "api_key",
     "credential_fields": [
       {
@@ -669,11 +680,9 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "icon_color": "#5865f2",
     "transport": "stdio",
     "default_url": null,
-    "default_command": "npx",
-    "default_args": [
-      "-y",
-      "@pasympa/discord-mcp@2.6.2"
-    ],
+    "default_command": "/usr/local/lib/opensui/mcp/discord/2.6.2/node_modules/@pasympa/discord-mcp/dist/index.js",
+    "default_args": [],
+    "stdio_provisioning": stdioProvisioning('discord', '@pasympa/discord-mcp', '2.6.2', 'discord-mcp', 'dist/index.js'),
     "auth_kind": "api_key",
     "credential_fields": [
       {
@@ -958,13 +967,12 @@ export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
     "icon_color": "#fb542b",
     "transport": "stdio",
     "default_url": null,
-    "default_command": "npx",
+    "default_command": "/usr/local/lib/opensui/mcp/brave-search/2.2.0/node_modules/@brave/brave-search-mcp-server/dist/index.js",
     "default_args": [
-      "-y",
-      "@brave/brave-search-mcp-server@2.2.0",
       "--transport",
       "stdio"
     ],
+    "stdio_provisioning": stdioProvisioning('brave-search', '@brave/brave-search-mcp-server', '2.2.0', 'brave-search-mcp-server', 'dist/index.js'),
     "auth_kind": "api_key",
     "credential_fields": [
       {

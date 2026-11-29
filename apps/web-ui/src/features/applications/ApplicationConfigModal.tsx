@@ -35,6 +35,15 @@ interface ApplicationConfigModalProps {
   probeApplication: (application: InstalledApplication) => Promise<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>;
 }
 
+function stdioModalAvailability(entry: ApplicationCatalogEntry): { label: string; tone: 'good' | 'warn' | 'bad' | 'accent' } {
+  const availability = entry.stdio_availability;
+  if (!availability) return { label: 'Daemon check unavailable', tone: 'accent' };
+  if (availability.status === 'available') return { label: 'Ready on daemon', tone: 'good' };
+  if (availability.status === 'missing_runtime') return { label: 'Daemon runtime missing', tone: 'warn' };
+  if (availability.status === 'unsupported_platform') return { label: 'Unsupported daemon OS', tone: 'bad' };
+  return { label: 'Provisioning required', tone: 'warn' };
+}
+
 function parseArgs(value: string): string[] {
   return value.split('\n').map((line) => line.trim()).filter(Boolean);
 }
@@ -271,6 +280,15 @@ export function ApplicationConfigModal({
     }
   };
 
+  const copyProvisioningCommand = async (command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      notify('Provisioning command copied.', 'success');
+    } catch {
+      notify('Copy failed — select the provisioning command manually.', 'error');
+    }
+  };
+
   const title = editing ? `Configure ${editing.name}` : installEntry ? `Install ${installEntry.name}` : 'Add Custom App';
   const storedCredential = editing?.has_credentials;
 
@@ -342,6 +360,28 @@ export function ApplicationConfigModal({
               </div>
             )}
           </section>
+
+          {transport === 'stdio' && entry?.stdio_provisioning && (
+            <section className="inset grid gap-2.5 p-3" aria-label="Provisioned stdio runtime">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="chip" data-tone={stdioModalAvailability(entry).tone}>{stdioModalAvailability(entry).label}</span>
+                <span className="chip">npm {entry.stdio_provisioning.npm_package}@{entry.stdio_provisioning.npm_version}</span>
+                <span className="chip">Node {entry.stdio_provisioning.minimum_node_version}+</span>
+              </div>
+              <p className="text-[13px] leading-relaxed text-ink-2">
+                This local stdio server runs on the <strong>OpenSUI daemon host</strong>, which may be a remote Linux machine rather than this browser or phone. The daemon needs Linux user namespaces, Bubblewrap, and <code>prlimit</code>. Its pinned npm tree must be provisioned once as a read-only versioned artifact; OpenSUI never runs <code>npx -y</code> or resolves dependencies during probes or tool calls.
+              </p>
+              {entry.stdio_availability?.detail && <p className="rounded-xl bg-warn-soft px-3 py-2 text-[12.5px] text-warn">{entry.stdio_availability.detail}</p>}
+              <div className="grid gap-1 rounded-xl bg-sunken px-3 py-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-3">Run once on the daemon host</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[12px] text-ink">{entry.stdio_provisioning.provision_command}</code>
+                  <button type="button" onClick={() => void copyProvisioningCommand(entry.stdio_provisioning!.provision_command)} className="ghost-button min-h-11 px-2 text-xs md:min-h-8">Copy</button>
+                </div>
+                <span className="break-all font-mono text-[11px] text-ink-3">{entry.stdio_provisioning.executable_path}</span>
+              </div>
+            </section>
+          )}
 
           <section className="inset grid gap-3 p-3" aria-label="Vault credentials">
             <div className="flex items-start gap-2">

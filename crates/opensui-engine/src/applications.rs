@@ -3,8 +3,8 @@ use std::fmt;
 
 use chrono::{Duration, Utc};
 use opensui_acp::{
-    builtin_application_catalog, call_mcp_application_tool, find_catalog_application,
-    probe_mcp_application, McpToolCallOutcome,
+    builtin_application_catalog_with_availability, call_mcp_application_tool,
+    find_catalog_application, probe_mcp_application, McpToolCallOutcome,
 };
 use opensui_db::NewApplicationCredentialBinding;
 use opensui_mcp::{McpError, SessionClaims};
@@ -422,8 +422,8 @@ fn prepare_credential_metadata(
 }
 
 impl OrchestratorEngine {
-    pub fn application_catalog(&self) -> Vec<ApplicationCatalogEntry> {
-        builtin_application_catalog()
+    pub async fn application_catalog(&self) -> Vec<ApplicationCatalogEntry> {
+        builtin_application_catalog_with_availability().await
     }
 
     pub async fn create_application(

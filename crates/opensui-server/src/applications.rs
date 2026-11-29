@@ -36,7 +36,7 @@ async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         .await
         .map_err(|e| api_err(&state, e))?;
     Ok(Json(
-        json!({"applications": applications, "catalog": state.engine.application_catalog()}),
+        json!({"applications": applications, "catalog": state.engine.application_catalog().await}),
     ))
 }
 

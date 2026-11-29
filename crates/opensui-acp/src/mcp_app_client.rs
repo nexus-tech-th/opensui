@@ -1342,15 +1342,38 @@ impl StdioMcpSession {
             .command
             .as_deref()
             .ok_or_else(|| invalid_config("stdio application is missing its command"))?;
-        validate_stdio_command(command, &app.args)?;
+        let resolved = crate::mcp_provisioned::resolve_canonical_npx(command, &app.args);
+        let command = resolved
+            .as_ref()
+            .map(|wiring| wiring.command.as_str())
+            .unwrap_or(command);
+        let args = resolved
+            .as_ref()
+            .map(|wiring| wiring.args.as_slice())
+            .unwrap_or(&app.args);
+        validate_stdio_command(command, args)?;
         for key in injection.env.keys() {
             validate_env_key(key).map_err(invalid_config)?;
         }
         let home =
             EphemeralHome::create().map_err(|message| transport_error(redaction, message))?;
-        let plan = build_stdio_sandbox_plan(command, &app.args, &home.path)
+        let plan = build_stdio_sandbox_plan(command, args, &home.path)
             .await
-            .map_err(|message| transport_error(redaction, message))?;
+            .map_err(|message| {
+                if let Some(wiring) = &resolved {
+                    if cfg!(target_os = "linux") {
+                        return transport_error(
+                            redaction,
+                            format!(
+                                "{message}; canonical npx wiring for {} is pinned to a pre-provisioned executable and never falls back to npm. Provision it with `{}` on the daemon host",
+                                wiring.package_spec,
+                                crate::mcp_provisioned::MCP_STDIO_PROVISION_COMMAND
+                            ),
+                        );
+                    }
+                }
+                transport_error(redaction, message)
+            })?;
         let mut process = Command::new(&plan.program);
         #[cfg(target_os = "linux")]
         let credential_fd =
