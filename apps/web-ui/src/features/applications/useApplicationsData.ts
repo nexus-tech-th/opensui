@@ -1,4 +1,4 @@
-import { applicationWiringChanged } from '../../lib/wire';
+import { applicationNetworkAfterPatch, applicationWiringChanged } from '../../lib/wire';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../lib/api';
 import { isExplicitlyLocked } from '../../lib/runtime-config';
@@ -159,6 +159,7 @@ export function useApplicationsData(): ApplicationsData {
       tagline: body.tagline ?? entry?.tagline ?? 'Custom MCP application',
       category: body.category ?? entry?.category ?? 'Custom',
       transport: body.transport,
+      allow_stdio_network: body.allow_stdio_network ?? false,
       url: body.url ?? entry?.default_url ?? null,
       command: body.command ?? entry?.default_command ?? null,
       args: body.args ?? entry?.default_args ?? [],
@@ -199,6 +200,7 @@ export function useApplicationsData(): ApplicationsData {
     const updated: InstalledApplication = {
       ...existing,
       ...withoutSecretFields(body),
+      allow_stdio_network: applicationNetworkAfterPatch(existing, body),
       credential_keys: [...new Set([...existing.credential_keys, ...Object.keys(body.credentials ?? {}), ...Object.keys(body.header_prefixes ?? {})])],
       has_credentials: !body.clear_credentials && (rotated || (!wiringChanged && existing.has_credentials)),
       ...(resetTools ? { discovered_tools: [], last_probed_at: null, last_error: null } : {}),

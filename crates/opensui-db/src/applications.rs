@@ -212,8 +212,8 @@ pub(crate) async fn insert_application_row(
             id, slug, name, tagline, category, transport, url, command, args_json,
             auth_kind, credential_keys_json, header_prefixes_json, has_credentials,
             enabled, status, agent_access_mode, allowed_agent_ids_json,
-            discovered_tools_json, last_probed_at, last_error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            discovered_tools_json, last_probed_at, last_error, created_at, updated_at, allow_stdio_network
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&application.id)
@@ -238,6 +238,7 @@ pub(crate) async fn insert_application_row(
     .bind(&application.last_error)
     .bind(application.created_at.to_rfc3339())
     .bind(application.updated_at.to_rfc3339())
+    .bind(application.allow_stdio_network)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -256,7 +257,7 @@ pub(crate) async fn update_application_row(
             command = ?, args_json = ?, auth_kind = ?, credential_keys_json = ?,
             header_prefixes_json = ?, has_credentials = ?, enabled = ?, status = ?,
             agent_access_mode = ?, allowed_agent_ids_json = ?, discovered_tools_json = ?,
-            last_probed_at = ?, last_error = ?, created_at = ?, updated_at = ?
+            last_probed_at = ?, last_error = ?, created_at = ?, updated_at = ?, allow_stdio_network = ?
         WHERE id = ? AND updated_at = COALESCE(?, updated_at)
         "#,
     )
@@ -281,6 +282,7 @@ pub(crate) async fn update_application_row(
     .bind(&application.last_error)
     .bind(application.created_at.to_rfc3339())
     .bind(application.updated_at.to_rfc3339())
+    .bind(application.allow_stdio_network)
     .bind(&application.id)
     .bind(expected_revision.map(|revision| revision.to_rfc3339()))
     .execute(&mut *tx)
@@ -573,6 +575,7 @@ fn row_to_application(row: sqlx::sqlite::SqliteRow) -> DbResult<InstalledApplica
         tagline: row.try_get("tagline")?,
         category: row.try_get("category")?,
         transport: ApplicationTransport::from_db(&row.try_get::<String, _>("transport")?),
+        allow_stdio_network: row.try_get("allow_stdio_network")?,
         url: row.try_get("url")?,
         command: row.try_get("command")?,
         args: serde_json::from_str(&args_json)?,
@@ -615,6 +618,7 @@ mod tests {
             tagline: "test application".into(),
             category: "coding".into(),
             transport: ApplicationTransport::Http,
+            allow_stdio_network: false,
             url: Some("https://example.com/mcp".into()),
             command: None,
             args: vec![],
@@ -641,7 +645,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 20);
+        assert_eq!(migration_count, 21);
 
         let columns = sqlx::query("PRAGMA table_info(applications)")
             .fetch_all(db.pool())
@@ -686,6 +690,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(index_count, 2);
+    }
+
+    #[tokio::test]
+    async fn adding_stdio_network_consent_keeps_existing_installations_offline() {
+        use sqlx::Connection;
+        let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0017_applications.sql"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO applications(id,name,transport,command,created_at,updated_at) VALUES ('prior','Local','stdio','sh','2026-01-01','2026-01-01')")
+            .execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/0021_application_stdio_network.sql"
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let row =
+            sqlx::query("SELECT command,allow_stdio_network FROM applications WHERE id='prior'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(row.get::<String, _>("command"), "sh");
+        assert!(!row.get::<bool, _>("allow_stdio_network"));
+        assert!(sqlx::query("UPDATE applications SET allow_stdio_network=2")
+            .execute(&mut conn)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

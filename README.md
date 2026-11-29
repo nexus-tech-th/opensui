@@ -209,6 +209,8 @@ For an application that requires a key or access token, obtain it from the provi
 
 Local stdio apps run on the daemon host. They require Linux with Bubblewrap, `prlimit` and user namespaces enabled.
 
+Local commands start with a private network namespace and a 64 MiB temporary home. To connect a trusted command to external services, enable **Allow this command to use the daemon host's network** in its settings, or send `"allow_stdio_network": true` in its operator configuration. This grants access to local services and the internet, including the ability to send credentials to any destination. Changing the command or arguments requires fresh network consent. Changing network access clears previous Vault bindings, tool discovery, and Droplet permissions.
+
 If an install receipt is lost, repeat `apps install` or `apps add` with the same `--request-id <UUID>` to recover the installation. After uninstalling, use a new request ID to reinstall.
 
 When developing from a checkout without installing the binary, prefix these as `cargo run -p opensui-cli -- ...`. If a command reports that an endpoint is missing, restart the daemon from the same commit as the CLI; the client intentionally fails closed instead of emulating control-plane writes offline.

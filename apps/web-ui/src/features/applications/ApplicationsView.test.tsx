@@ -133,7 +133,12 @@ describe('Applications Hub', () => {
     fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Local Tools' } });
     fireEvent.change(dialog.getByLabelText(/^Transport/), { target: { value: 'stdio' } });
     fireEvent.change(dialog.getByLabelText(/^Command/), { target: { value: 'npx' } });
+    const network = dialog.getByRole('checkbox', { name: /daemon host's network/ }) as HTMLInputElement;
+    expect(network.checked).toBe(false);
+    fireEvent.click(network);
     fireEvent.change(dialog.getByLabelText(/Arguments/), { target: { value: '-y\nlocal-tools-mcp' } });
+    expect(network.checked).toBe(false);
+    fireEvent.click(network);
     fireEvent.click(dialog.getByRole('radio', { name: 'Selected droplets' }));
     fireEvent.click(dialog.getByRole('checkbox', { name: /Kori/ }));
     fireEvent.click(dialog.getByRole('button', { name: 'Add App' }));
@@ -141,6 +146,7 @@ describe('Applications Hub', () => {
     expect(daemon.callsTo('POST', '/api/applications')[1].body).toMatchObject({
       name: 'Local Tools',
       transport: 'stdio',
+      allow_stdio_network: true,
       command: 'npx',
       args: ['-y', 'local-tools-mcp'],
       agent_access_mode: 'selected_agents',

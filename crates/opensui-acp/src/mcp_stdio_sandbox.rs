@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
-use opensui_sandbox::{detect_os_roots, probe_binary, validate_extra_mount, ExtraBindMount};
+use opensui_sandbox::{detect_os_roots, validate_extra_mount, ExtraBindMount};
 
 #[cfg(target_os = "linux")]
 pub(crate) const STDIO_RLIMIT_NPROC: u64 = 64;
@@ -14,35 +16,27 @@ pub(crate) const STDIO_RLIMIT_NOFILE: u64 = 256;
 pub(crate) struct StdioSandboxPlan {
     pub(crate) program: PathBuf,
     pub(crate) args: Vec<OsString>,
-    pub(crate) cwd: PathBuf,
     pub(crate) env: BTreeMap<String, String>,
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) async fn build_stdio_sandbox_plan(
+pub(crate) fn build_stdio_sandbox_plan(
     _command: &str,
     _args: &[String],
-    _home: &Path,
+    _allow_network: bool,
 ) -> Result<StdioSandboxPlan, String> {
     Err("stdio MCP applications require the Linux Bubblewrap sandbox; no protective sandbox is available on this platform, so execution is refused".into())
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn build_stdio_sandbox_plan(
+pub(crate) fn build_stdio_sandbox_plan(
     command: &str,
     args: &[String],
-    home: &Path,
+    allow_network: bool,
 ) -> Result<StdioSandboxPlan, String> {
-    let probe = probe_binary("bwrap", &["--version"]).await;
-    if !probe.available {
-        return Err(format!(
-            "stdio MCP applications require Linux Bubblewrap (bwrap) for least-privilege execution; install bubblewrap or use a remote HTTP MCP application ({})",
-            probe.details.unwrap_or_else(|| "bwrap is unavailable".into())
-        ));
-    }
-    let bwrap = probe
-        .path
-        .ok_or_else(|| "bwrap probe did not return an executable path".to_string())?;
+    let bwrap = trusted_system_binary("/usr/bin/bwrap")?;
+    let prlimit = trusted_system_binary("/usr/bin/prlimit")?;
+    let home = Path::new("/tmp/opensui-home");
     let executable = resolve_executable(command)?;
     let mut mounts = Vec::new();
     collect_executable_mounts(&executable, &mut mounts, 0)?;
@@ -61,10 +55,17 @@ pub(crate) async fn build_stdio_sandbox_plan(
         OsString::from("/proc"),
         OsString::from("--dev"),
         OsString::from("/dev"),
+        OsString::from("--size"),
+        OsString::from("16777216"),
+        OsString::from("--tmpfs"),
+        OsString::from("/dev/shm"),
+        OsString::from("--size"),
+        OsString::from("67108864"),
         OsString::from("--tmpfs"),
         OsString::from("/tmp"),
-        OsString::from("--bind"),
-        home.as_os_str().to_os_string(),
+        OsString::from("--perms"),
+        OsString::from("0700"),
+        OsString::from("--dir"),
         home.as_os_str().to_os_string(),
     ]);
     for mount in mounts {
@@ -72,10 +73,10 @@ pub(crate) async fn build_stdio_sandbox_plan(
         argv.push(mount.source.into_os_string());
         argv.push(mount.target.into_os_string());
     }
-    // Tier-1 Bubblewrap cannot enforce egress allowlists. Networking is deliberately
-    // shared for remote stdio MCP connectors, while the filesystem and environment
-    // remain isolated. Operators needing no network must not install those connectors.
-    argv.push(OsString::from("--share-net"));
+    argv.extend(["--remount-ro", "/", "--remount-ro", "/dev"].map(OsString::from));
+    if allow_network {
+        argv.push(OsString::from("--share-net"));
+    }
     argv.push(OsString::from("--chdir"));
     argv.push(home.as_os_str().to_os_string());
     argv.push(OsString::from("--"));
@@ -83,7 +84,6 @@ pub(crate) async fn build_stdio_sandbox_plan(
     // can apply (the host user already exceeds it). `prlimit` is therefore the
     // first in-namespace program and execs the pinned MCP executable directly,
     // without shell expansion or implicit host paths.
-    let prlimit = resolve_executable("prlimit")?;
     argv.push(prlimit.into_os_string());
     argv.push(OsString::from(format!("--nproc={STDIO_RLIMIT_NPROC}")));
     argv.push(OsString::from(format!("--nofile={STDIO_RLIMIT_NOFILE}")));
@@ -112,9 +112,28 @@ pub(crate) async fn build_stdio_sandbox_plan(
     Ok(StdioSandboxPlan {
         program: bwrap,
         args: argv,
-        cwd: home.to_path_buf(),
         env,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn trusted_system_binary(location: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let unavailable = || {
+        format!("Local stdio apps require a root-owned system executable at {location}. Install Bubblewrap and util-linux on the daemon host.")
+    };
+    let path = Path::new(location);
+    let canonical = path.canonicalize().map_err(|_| unavailable())?;
+    for item in path.ancestors().chain(canonical.ancestors()) {
+        let metadata = std::fs::metadata(item).map_err(|_| unavailable())?;
+        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(unavailable());
+        }
+    }
+    if !executable_file(&canonical) {
+        return Err(unavailable());
+    }
+    Ok(canonical)
 }
 
 /// Bubblewrap reads the app's environment from an anonymous descriptor. Its own

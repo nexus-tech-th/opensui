@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +13,6 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
-use uuid::Uuid;
 
 use crate::acp_protocol::read_bounded_line;
 use crate::mcp_process_group::ProcessGroupSupervisor;
@@ -1273,46 +1271,12 @@ fn validate_env_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct EphemeralHome {
-    path: PathBuf,
-}
-
-impl EphemeralHome {
-    fn create() -> Result<Self, String> {
-        for _ in 0..16 {
-            let path =
-                std::env::temp_dir().join(format!("opensui-mcp-home-{}", Uuid::new_v4().simple()));
-            match std::fs::create_dir(&path) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-                    }
-                    return Ok(Self { path });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(format!("failed to create isolated HOME directory: {err}")),
-            }
-        }
-        Err("failed to allocate a unique isolated HOME directory".into())
-    }
-}
-
-impl Drop for EphemeralHome {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 struct StdioMcpSession {
     process_group: ProcessGroupSupervisor,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_task: tokio::task::JoinHandle<()>,
-    _home: EphemeralHome,
 }
 
 #[cfg(target_os = "linux")]
@@ -1346,10 +1310,7 @@ impl StdioMcpSession {
         for key in injection.env.keys() {
             validate_env_key(key).map_err(invalid_config)?;
         }
-        let home =
-            EphemeralHome::create().map_err(|message| transport_error(redaction, message))?;
-        let plan = build_stdio_sandbox_plan(command, &app.args, &home.path)
-            .await
+        let plan = build_stdio_sandbox_plan(command, &app.args, app.allow_stdio_network)
             .map_err(|message| transport_error(redaction, message))?;
         let mut process = Command::new(&plan.program);
         #[cfg(target_os = "linux")]
@@ -1359,7 +1320,7 @@ impl StdioMcpSession {
             )?;
         process
             .args(&plan.args)
-            .current_dir(&plan.cwd)
+            .current_dir("/")
             .env_clear()
             .envs(&plan.env)
             .stdin(Stdio::piped())
@@ -1404,7 +1365,6 @@ impl StdioMcpSession {
             stdout: BufReader::new(stdout),
             stderr_tail,
             stderr_task,
-            _home: home,
         })
     }
 

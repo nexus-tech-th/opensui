@@ -18,13 +18,23 @@ import {
   type ThreadMessage,
 } from '../types/protocol';
 
-export function applicationWiringChanged(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
-  const { args, header_prefixes: prefixes } = patch;
+function applicationProcessChanged(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
+  const { args } = patch;
   return (patch.transport !== undefined && patch.transport !== app.transport)
-    || (patch.url !== undefined && patch.url !== app.url)
     || (patch.command !== undefined && patch.command !== app.command)
+    || (args !== undefined && (args.length !== app.args.length || args.some((arg, i) => arg !== app.args[i])));
+}
+
+export function applicationNetworkAfterPatch(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
+  return patch.allow_stdio_network ?? (Boolean(app.allow_stdio_network) && !applicationProcessChanged(app, patch));
+}
+
+export function applicationWiringChanged(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
+  const prefixes = patch.header_prefixes;
+  return applicationProcessChanged(app, patch)
+    || (patch.allow_stdio_network !== undefined && patch.allow_stdio_network !== Boolean(app.allow_stdio_network))
+    || (patch.url !== undefined && patch.url !== app.url)
     || (patch.auth_kind !== undefined && patch.auth_kind !== app.auth_kind)
-    || (args !== undefined && (args.length !== app.args.length || args.some((arg, i) => arg !== app.args[i])))
     || (prefixes !== undefined && (Object.keys(prefixes).length !== Object.keys(app.header_prefixes).length
       || Object.entries(prefixes).some(([key, prefix]) => app.header_prefixes[key] !== prefix)));
 }

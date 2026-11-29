@@ -47,6 +47,8 @@ pub struct CreateApplicationInput {
     pub category: Option<String>,
     #[serde(default)]
     pub transport: Option<ApplicationTransport>,
+    #[serde(default)]
+    pub allow_stdio_network: bool,
     #[serde(default, deserialize_with = "nullable_string")]
     pub url: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable_string")]
@@ -92,6 +94,8 @@ pub struct UpdateApplicationInput {
     pub category: Option<String>,
     #[serde(default)]
     pub transport: Option<ApplicationTransport>,
+    #[serde(default)]
+    pub allow_stdio_network: Option<bool>,
     #[serde(default, deserialize_with = "nullable_string")]
     pub url: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable_string")]
@@ -172,7 +176,7 @@ fn catalog_wiring(entry: &ApplicationCatalogEntry) -> (Vec<String>, BTreeMap<Str
 }
 
 fn wiring_context_hash(app: &InstalledApplication) -> String {
-    let value = json!({
+    let mut value = json!({
         "version": 1,
         "transport": app.transport,
         "url": app.url,
@@ -181,6 +185,10 @@ fn wiring_context_hash(app: &InstalledApplication) -> String {
         "auth_kind": app.auth_kind,
         "header_prefixes": app.header_prefixes,
     });
+    // Preserve existing credential and grant bindings for offline stdio and HTTP apps.
+    if app.allow_stdio_network {
+        value["allow_stdio_network"] = Value::Bool(true);
+    }
     blake3::hash(value.to_string().as_bytes())
         .to_hex()
         .to_string()
@@ -273,6 +281,11 @@ fn validate_metadata_secret_free(
 }
 
 fn validate_transport_shape(app: &InstalledApplication) -> EngineResult<()> {
+    if app.allow_stdio_network && app.transport != ApplicationTransport::Stdio {
+        return Err(invalid(
+            "Host network access is only available for stdio applications.",
+        ));
+    }
     match app.transport {
         ApplicationTransport::Http => {
             if app.url.as_deref().is_none_or(|url| url.is_empty()) || app.command.is_some() {
@@ -496,6 +509,7 @@ impl OrchestratorEngine {
                 .or_else(|| catalog.as_ref().map(|entry| entry.category.clone()))
                 .unwrap_or_else(|| "coding".into()),
             transport,
+            allow_stdio_network: input.allow_stdio_network,
             url: choose_nullable(
                 input.url,
                 catalog.as_ref().and_then(|entry| entry.default_url.clone()),
@@ -594,6 +608,12 @@ impl OrchestratorEngine {
         if let Some(args) = input.args {
             app.args = args;
         }
+        let same_process = app.transport == current.transport
+            && app.command == current.command
+            && app.args == current.args;
+        app.allow_stdio_network = input
+            .allow_stdio_network
+            .unwrap_or(same_process && current.allow_stdio_network);
         if let Some(auth_kind) = input.auth_kind {
             app.auth_kind = auth_kind;
         }

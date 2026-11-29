@@ -1197,6 +1197,7 @@ function demoInstalledApplication(input: {
     tagline: catalog.tagline,
     category: catalog.category,
     transport: catalog.transport,
+    allow_stdio_network: false,
     url: catalog.default_url,
     command: catalog.default_command,
     args: catalog.default_args,

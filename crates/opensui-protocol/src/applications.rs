@@ -201,6 +201,9 @@ pub struct InstalledApplication {
     pub tagline: String,
     pub category: String,
     pub transport: ApplicationTransport,
+    /// Operator consent for the stdio process to share the daemon host's network.
+    #[serde(default)]
+    pub allow_stdio_network: bool,
     pub url: Option<String>,
     pub command: Option<String>,
     pub args: Vec<String>,
@@ -290,6 +293,7 @@ mod tests {
             tagline: "Repositories and issues".into(),
             category: "coding".into(),
             transport: ApplicationTransport::Http,
+            allow_stdio_network: false,
             url: Some("https://api.githubcopilot.com/mcp/".into()),
             command: None,
             args: vec![],

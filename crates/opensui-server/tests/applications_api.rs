@@ -154,6 +154,68 @@ fn vault_entry_count(root: &Path) -> usize {
     vault.as_object().unwrap().len()
 }
 
+#[tokio::test]
+async fn stdio_network_requires_operator_consent_bound_to_the_command() {
+    let root = tempfile::tempdir().unwrap();
+    let router = build_router(engine(root.path()).await);
+    let created = operator(
+        &router,
+        Method::POST,
+        API,
+        json!({
+            "name":"Local fixture", "transport":"stdio", "command":"true", "auth_kind":"api_key",
+            "credentials":{"APP_TOKEN":APP_KEY}
+        }),
+    )
+    .await;
+    assert_eq!(created["application"]["allow_stdio_network"], false);
+    assert_eq!(created["application"]["has_credentials"], true);
+    let path = format!("{API}/{}", created["application"]["id"].as_str().unwrap());
+    let shared = operator(
+        &router,
+        Method::PATCH,
+        &path,
+        json!({"allow_stdio_network":true}),
+    )
+    .await;
+    assert_eq!(shared["application"]["has_credentials"], false);
+    assert_eq!(vault_entry_count(root.path()), 0);
+    let renewed = operator(
+        &router,
+        Method::PATCH,
+        &path,
+        json!({"credentials":{"APP_TOKEN":APP_KEY}}),
+    )
+    .await;
+    assert_eq!(renewed["application"]["allow_stdio_network"], true);
+    assert_eq!(renewed["application"]["has_credentials"], true);
+    drop(router);
+    let router = build_router(engine(root.path()).await);
+    let renamed = operator(
+        &router,
+        Method::PATCH,
+        &path,
+        json!({"name":"Same command"}),
+    )
+    .await;
+    assert_eq!(renamed["application"]["allow_stdio_network"], true);
+    let changed = operator(&router, Method::PATCH, &path, json!({"args":["--version"]})).await;
+    assert_eq!(changed["application"]["allow_stdio_network"], false);
+    assert_eq!(changed["application"]["has_credentials"], false);
+    let (status, _) = request(
+        &router,
+        OPERATOR,
+        Method::POST,
+        API,
+        json!({
+            "name":"HTTP fixture", "transport":"http", "url":"https://example.invalid/mcp",
+            "allow_stdio_network":true
+        }),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+}
+
 #[derive(Clone)]
 struct NotesFixture {
     calls: Arc<AtomicUsize>,

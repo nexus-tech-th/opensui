@@ -2,7 +2,7 @@
  * An in-memory stand-in for `opensui serve` that follows the Wave 3 wire contract, records every
  * request, and lets a test fail or replace any single route.
  */
-import { applicationWiringChanged } from '../lib/wire';
+import { applicationNetworkAfterPatch, applicationWiringChanged } from '../lib/wire';
 import { render, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
@@ -479,6 +479,7 @@ export function createFakeDaemon() {
           tagline: body.tagline ?? entry?.tagline ?? 'Custom MCP application',
           category: body.category ?? entry?.category ?? 'Custom',
           transport: body.transport,
+          allow_stdio_network: body.allow_stdio_network ?? false,
           url: body.url ?? entry?.default_url ?? null,
           command: body.command ?? entry?.default_command ?? null,
           args: body.args ?? entry?.default_args ?? [],
@@ -541,6 +542,7 @@ export function createFakeDaemon() {
         delete scalarPatch.credentials;
         delete scalarPatch.clear_credentials;
         Object.assign(application, scalarPatch, {
+          allow_stdio_network: applicationNetworkAfterPatch(application, body),
           id: application.id,
           credential_keys: credentialKeys,
           has_credentials: application.has_credentials,

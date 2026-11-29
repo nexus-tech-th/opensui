@@ -381,6 +381,7 @@ mod tests {
             tagline: "test".into(),
             category: "coding".into(),
             transport: ApplicationTransport::Http,
+            allow_stdio_network: false,
             url: Some("https://example.com/mcp".into()),
             command: None,
             args: vec![],

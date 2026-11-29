@@ -432,6 +432,7 @@ export interface InstalledApplication {
   tagline: string;
   category: string;
   transport: ApplicationTransport;
+  allow_stdio_network: boolean;
   url: string | null;
   command: string | null;
   args: string[];
@@ -459,6 +460,7 @@ export interface CreateApplicationRequest {
   tagline?: string;
   category?: string;
   transport: ApplicationTransport;
+  allow_stdio_network?: boolean;
   url?: string | null;
   command?: string | null;
   args?: string[];
@@ -475,6 +477,7 @@ export interface UpdateApplicationRequest {
   tagline?: string;
   category?: string;
   transport?: ApplicationTransport;
+  allow_stdio_network?: boolean;
   url?: string | null;
   command?: string | null;
   args?: string[];

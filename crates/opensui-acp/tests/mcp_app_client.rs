@@ -20,6 +20,7 @@ fn http_app(url: &str) -> InstalledApplication {
         tagline: "test".into(),
         category: "coding".into(),
         transport: ApplicationTransport::Http,
+        allow_stdio_network: false,
         url: Some(url.into()),
         command: None,
         args: vec![],
@@ -48,6 +49,7 @@ fn stdio_app(command: &str, env_key: &str) -> InstalledApplication {
         tagline: "test".into(),
         category: "coding".into(),
         transport: ApplicationTransport::Stdio,
+        allow_stdio_network: false,
         url: None,
         command: Some(command.into()),
         args: vec![],
@@ -670,6 +672,7 @@ async fn sandboxed_stdio_cannot_read_unmounted_sentinel_and_has_isolated_env_and
     std::fs::write(&sentinel, "host-secret-outside-sandbox").unwrap();
     let script_path = dir.path().join("probe-sandbox.sh");
     let host_home = std::env::var("HOME").unwrap_or_default();
+    let host_net = std::fs::read_link("/proc/self/ns/net").unwrap();
     let script = format!(
         r#"#!/usr/bin/env bash
 sentinel=denied
@@ -677,7 +680,12 @@ sentinel=denied
 home=isolated
 [ "$HOME" = '{}' ] && home=host
 nproc=$(ulimit -u 2>/dev/null || echo unknown)
-observation="sentinel=$sentinel,home=$home,nproc=$nproc"
+net=$(readlink /proc/self/ns/net)
+fs_bytes() {{ echo $(( $(stat -f -c %S "$1") * $(stat -f -c %b "$1") )); }}
+scratch=$(fs_bytes "$HOME")
+shm=$(fs_bytes /dev/shm)
+mode=$(stat -c %a "$HOME")
+observation="sentinel=$sentinel,home=$home,nproc=$nproc,net=$net,scratch=$scratch,shm=$shm,mode=$mode"
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"sandbox-test","version":"1"}},"capabilities":{{}}}}}}' ;;
@@ -691,7 +699,7 @@ done
     std::fs::write(&script_path, script).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let app = stdio_app(&script_path.to_string_lossy(), "FAKE_MCP_TOKEN");
+    let mut app = stdio_app(&script_path.to_string_lossy(), "FAKE_MCP_TOKEN");
     let credentials =
         BTreeMap::from([("FAKE_MCP_TOKEN".to_string(), "sandbox-secret".to_string())]);
     let probe = probe_mcp_application(&app, &credentials).await.unwrap();
@@ -699,6 +707,20 @@ done
     assert!(description.contains("sentinel=denied"), "{description}");
     assert!(description.contains("home=isolated"), "{description}");
     assert!(description.contains("nproc=64"), "{description}");
+    assert!(
+        description.contains("scratch=67108864,shm=16777216,mode=700"),
+        "{description}"
+    );
+    let shared_namespace = format!("net={}", host_net.display());
+    assert!(description.contains("net=net:["), "{description}");
+    assert!(!description.contains(&shared_namespace), "{description}");
+    app.allow_stdio_network = true;
+    let shared = probe_mcp_application(&app, &credentials).await.unwrap();
+    assert!(shared.tools[0]
+        .description
+        .as_ref()
+        .unwrap()
+        .contains(&shared_namespace));
 }
 
 #[cfg(target_os = "linux")]

@@ -112,6 +112,7 @@ export function ApplicationConfigModal({
   const [tagline, setTagline] = useState(editing?.tagline ?? installEntry?.tagline ?? '');
   const [category, setCategory] = useState(editing?.category ?? installEntry?.category ?? 'Custom');
   const [transport, setTransport] = useState<ApplicationTransport>(editing?.transport ?? installEntry?.transport ?? 'http');
+  const [allowStdioNetwork, setAllowStdioNetwork] = useState(editing?.allow_stdio_network ?? false);
   const [url, setUrl] = useState(editing?.url ?? installEntry?.default_url ?? '');
   const [command, setCommand] = useState(editing?.command ?? installEntry?.default_command ?? '');
   const [argsText, setArgsText] = useState((editing?.args ?? installEntry?.default_args ?? []).join('\n'));
@@ -167,6 +168,7 @@ export function ApplicationConfigModal({
   }
   const wiring = {
     transport,
+    ...(transport === 'stdio' ? { allow_stdio_network: allowStdioNetwork } : {}),
     url: transport === 'http' ? url.trim() : null,
     command: transport === 'stdio' ? command.trim() : null,
     args: transport === 'stdio' ? parseArgs(argsText) : [],
@@ -312,6 +314,7 @@ export function ApplicationConfigModal({
                 <select value={transport} disabled={Boolean(installEntry)} onChange={(event) => {
                   const next = event.target.value as ApplicationTransport;
                   setTransport(next);
+                  setAllowStdioNetwork(false);
                   setCustomCredentialKey(next === 'http' ? 'Authorization' : 'API_KEY');
                 }} className="field">
                   <option value="http">HTTP MCP</option>
@@ -334,10 +337,16 @@ export function ApplicationConfigModal({
             ) : (
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="field-label">Command
-                  <input value={command} onChange={(event) => setCommand(event.target.value)} className="field font-mono" placeholder="npx" required />
+                  <input value={command} onChange={(event) => { setCommand(event.target.value); setAllowStdioNetwork(false); }} className="field font-mono" placeholder="/usr/local/bin/mcp-server" required />
                 </label>
                 <label className="field-label">Arguments · one per line
-                  <textarea value={argsText} onChange={(event) => setArgsText(event.target.value)} className="field min-h-20 font-mono" placeholder={'-y\nexample-mcp-server'} />
+                  <textarea value={argsText} onChange={(event) => { setArgsText(event.target.value); setAllowStdioNetwork(false); }} className="field min-h-20 font-mono" />
+                </label>
+                <label className="flex items-start gap-2 sm:col-span-2">
+                  <input type="checkbox" checked={allowStdioNetwork} onChange={(event) => setAllowStdioNetwork(event.target.checked)} aria-describedby="stdio-network-help" />
+                  <span>Allow this command to use the daemon host's network
+                    <span id="stdio-network-help" className="hint block">The process can reach local services and send its Vault credentials to any destination. Leave this off for offline tools.</span>
+                  </span>
                 </label>
               </div>
             )}
