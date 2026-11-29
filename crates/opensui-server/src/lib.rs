@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+pub mod embedded_ui;
+
 #[derive(Clone)]
 struct CachedIdempotentResponse {
     status: StatusCode,
@@ -196,14 +198,22 @@ pub async fn serve(
     bind: std::net::SocketAddr,
     engine: Arc<OrchestratorEngine>,
 ) -> Result<(), std::io::Error> {
-    let router = build_router(engine);
+    serve_with_web_dist(bind, engine, embedded_ui::resolve_web_dist_dir(None)).await
+}
+
+pub async fn serve_with_web_dist(
+    bind: std::net::SocketAddr,
+    engine: Arc<OrchestratorEngine>,
+    web_dist: Option<PathBuf>,
+) -> Result<(), std::io::Error> {
+    let router = build_router_with_web_dist(engine, web_dist);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("OpenSUI (水) daemon listening on http://{bind}");
     axum::serve(listener, router).await
 }
 
 pub fn build_router(engine: Arc<OrchestratorEngine>) -> Router {
-    build_router_with_web_dist(engine, web_dist_dir())
+    build_router_with_web_dist(engine, embedded_ui::resolve_web_dist_dir(None))
 }
 
 pub fn build_router_with_web_dist(
@@ -398,6 +408,8 @@ pub fn build_router_with_web_dist(
         router = router.fallback_service(
             ServeDir::new(&dist).fallback(ServeFile::new(dist.join("index.html"))),
         );
+    } else if embedded_ui::embedded_web_ui_available() {
+        router = router.fallback(embedded_ui::embedded_web_ui_fallback);
     }
 
     router
@@ -877,14 +889,6 @@ fn constant_time_token_eq(a: &str, b: &str) -> bool {
         .zip(hb.as_bytes().iter())
         .fold(0u8, |acc, (x, y)| acc | (x ^ y))
         == 0
-}
-
-fn web_dist_dir() -> Option<PathBuf> {
-    let candidate = std::env::var("OPENSUI_WEB_DIST")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("./apps/web-ui/dist"));
-    candidate.join("index.html").is_file().then_some(candidate)
 }
 
 async fn update_agent(

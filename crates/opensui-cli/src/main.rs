@@ -1,18 +1,29 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use opensui_acp::{AcpRegistryManager, ProviderRegistry};
 use opensui_cli::bootstrap::{
     ai_cli_probes, git_available, initialize_data_dir, inspect_migration_count,
-    load_or_create_daemon_token, resolve_data_dir, web_dist_dir,
+    load_or_create_daemon_token, resolve_data_dir,
 };
 use opensui_cli::client::{
     encode_uri_component, probe_health, redact_secret_text, DaemonClient, DEFAULT_DAEMON_URL,
 };
+use opensui_cli::env_detect::{
+    detect_environment, detect_environment_from, EnvironmentProbe, EnvironmentProfile,
+    EnvironmentReport,
+};
 use opensui_cli::render::{
     array_field, bool_field, f64_field, inline_text, render_pairing_offer, str_field, u64_field,
+};
+use opensui_cli::self_update::{
+    perform_self_update, purge_data_dir, remove_installed_binary, SelfUpdateOptions,
+    DEFAULT_RELEASE_REPOSITORY,
+};
+use opensui_cli::service::{
+    self, background_service_status, install_config_from_host, install_service,
 };
 use opensui_connect::IdentityKeypair;
 use opensui_db::Database;
@@ -29,6 +40,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[derive(Parser)]
 #[command(
     name = "opensui",
+    version,
     about = "OpenSUI (水) — Autonomous Multi-Agent Coding Control Plane"
 )]
 struct Cli {
@@ -47,6 +59,9 @@ enum Commands {
         /// Install and build the web UI PWA before printing next steps
         #[arg(long, default_value_t = false)]
         build_ui: bool,
+        /// Override installation guidance for this host profile
+        #[arg(long, value_enum, default_value_t = InstallProfile::Auto)]
+        profile: InstallProfile,
     },
     /// Start the headless OpenSUI Rust daemon (HTTP + WebSocket + Control-Plane MCP)
     Serve {
@@ -58,6 +73,39 @@ enum Commands {
         /// Zero-knowledge relay WebSocket URL used by the daemon's outbound relay client
         #[arg(long)]
         relay_url: Option<String>,
+    },
+    /// Install, start, inspect, and remove the OpenSUI background service
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// Check for or install a verified OpenSUI release binary update
+    #[command(alias = "upgrade")]
+    Update {
+        /// Only check the latest release; never download or replace the binary
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Install a specific v<semver> release tag instead of the latest release
+        #[arg(long)]
+        version: Option<String>,
+        /// GitHub release repository in owner/name form
+        #[arg(long, default_value = DEFAULT_RELEASE_REPOSITORY)]
+        repo: String,
+    },
+    /// Safely remove the service and current binary while preserving user data by default
+    Uninstall {
+        /// Confirm without an interactive prompt
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+        /// Also delete the OpenSUI data directory, vault, and SQLite state
+        #[arg(long, default_value_t = false)]
+        purge_data: bool,
+        /// Remove the system-level service instead of the user service
+        #[arg(long, default_value_t = false)]
+        system: bool,
+        /// Override development-binary safety checks after explicit confirmation
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Manage the official Zed ACP agent registry through the live daemon
     Acp {
@@ -138,6 +186,73 @@ enum Commands {
         url: String,
         #[arg(long, env = "OPENSUI_MCP_TOKEN")]
         token: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum InstallProfile {
+    Auto,
+    Server,
+    Desktop,
+}
+
+impl InstallProfile {
+    fn override_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Server => Some("server"),
+            Self::Desktop => Some("desktop"),
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install the hardened systemd unit or launchd agent for this host
+    Install {
+        #[arg(long, default_value = "127.0.0.1:4310")]
+        bind: SocketAddr,
+        /// Explicitly opt into exposing the authenticated control plane off-loopback
+        #[arg(long, default_value_t = false)]
+        allow_remote: bool,
+        /// Zero-knowledge relay WebSocket URL used by the daemon's outbound relay client
+        #[arg(long)]
+        relay_url: Option<String>,
+        /// Install as a system service instead of a user service (Linux systemd only)
+        #[arg(long, default_value_t = false)]
+        system: bool,
+        /// Start the service immediately after installation
+        #[arg(long, default_value_t = false)]
+        start: bool,
+        /// Print the generated unit/plist without installing it
+        #[arg(long, default_value_t = false)]
+        print_unit: bool,
+    },
+    Start {
+        #[arg(long, default_value_t = false)]
+        system: bool,
+    },
+    Stop {
+        #[arg(long, default_value_t = false)]
+        system: bool,
+    },
+    Restart {
+        #[arg(long, default_value_t = false)]
+        system: bool,
+    },
+    Status {
+        #[arg(long, default_value_t = false)]
+        system: bool,
+    },
+    Logs {
+        #[arg(long, default_value_t = 50)]
+        lines: u32,
+        #[arg(long, default_value_t = false)]
+        system: bool,
+    },
+    Uninstall {
+        #[arg(long, default_value_t = false)]
+        system: bool,
     },
 }
 
@@ -376,7 +491,7 @@ async fn main() -> Result<()> {
     let db_path = data_dir.join("state.sqlite");
 
     match cli.command {
-        Commands::Init { build_ui } => cmd_init(&data_dir, build_ui).await?,
+        Commands::Init { build_ui, profile } => cmd_init(&data_dir, build_ui, profile).await?,
         Commands::Acp { action } => cmd_acp(&data_dir, action).await?,
         Commands::Doctor => cmd_doctor(&data_dir).await?,
         Commands::Serve {
@@ -384,6 +499,18 @@ async fn main() -> Result<()> {
             allow_remote,
             relay_url,
         } => cmd_serve(&data_dir, bind, allow_remote, relay_url).await?,
+        Commands::Service { action } => cmd_service(&data_dir, action).await?,
+        Commands::Update {
+            check,
+            version,
+            repo,
+        } => cmd_update(check, version, repo).await?,
+        Commands::Uninstall {
+            yes,
+            purge_data,
+            system,
+            force,
+        } => cmd_uninstall(&data_dir, yes, purge_data, system, force).await?,
         Commands::Status => cmd_status(&daemon_client(&data_dir)?).await?,
         Commands::Agent { action } => match action {
             AgentAction::List { offline } => {
@@ -537,11 +664,80 @@ fn daemon_client(data_dir: &Path) -> Result<DaemonClient> {
     Ok(DaemonClient::from_env(data_dir)?)
 }
 
-async fn cmd_init(data_dir: &Path, build_ui: bool) -> Result<()> {
+fn environment_report_for_profile(profile: InstallProfile) -> EnvironmentReport {
+    let mut probe = EnvironmentProbe::capture();
+    if let Some(value) = profile.override_value() {
+        probe
+            .env
+            .insert("OPENSUI_INSTALL_PROFILE".to_string(), value.to_string());
+    }
+    detect_environment_from(probe)
+}
+
+enum WebUiMode {
+    Disk(PathBuf),
+    Embedded,
+    NotBuilt,
+}
+
+impl WebUiMode {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Disk(_) => "READY (disk)",
+            Self::Embedded => "READY (embedded)",
+            Self::NotBuilt => "NOT BUILT",
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::Disk(path) => path.display().to_string(),
+            Self::Embedded => "embedded in this opensui binary".to_string(),
+            Self::NotBuilt => "no disk dist or embedded assets found".to_string(),
+        }
+    }
+}
+
+fn detect_web_ui_mode(data_dir: &Path) -> WebUiMode {
+    if let Some(dist) = opensui_server::embedded_ui::resolve_web_dist_dir(Some(data_dir)) {
+        WebUiMode::Disk(dist)
+    } else if opensui_server::embedded_ui::embedded_web_ui_available() {
+        WebUiMode::Embedded
+    } else {
+        WebUiMode::NotBuilt
+    }
+}
+
+fn print_environment_profile(report: &EnvironmentReport) {
+    println!(
+        "  Environment profile:  {} ({} {}; recommended {} install)",
+        report.profile.as_str(),
+        report.os,
+        report.arch,
+        report.recommended_install_mode
+    );
+}
+
+fn print_profile_next_steps(report: &EnvironmentReport) {
+    println!("Next steps — copy and paste:");
+    if report.profile == EnvironmentProfile::Desktop {
+        println!("  opensui serve");
+        println!("  open http://127.0.0.1:4310/");
+        println!("  opensui pair start");
+    } else {
+        println!("  opensui service install --start");
+        println!("  ssh -N -L 4310:127.0.0.1:4310 <user>@<host>");
+        println!("  opensui pair start");
+    }
+}
+
+async fn cmd_init(data_dir: &Path, build_ui: bool, profile: InstallProfile) -> Result<()> {
     if build_ui {
         println!("Building OpenSUI web UI with pnpm...");
     }
     let report = initialize_data_dir(data_dir, build_ui).await?;
+    let environment = environment_report_for_profile(profile);
+    let web_ui = detect_web_ui_mode(data_dir);
     println!("OpenSUI (水) init complete");
     println!("  Data Dir:            {}", report.data_dir.display());
     println!(
@@ -558,29 +754,20 @@ async fn cmd_init(data_dir: &Path, build_ui: bool) -> Result<()> {
             ""
         }
     );
+    print_environment_profile(&environment);
     println!(
-        "  Web UI PWA dist:     [{}] {}",
-        if report.web_ui_ready {
-            "READY"
-        } else {
-            "NOT BUILT"
-        },
-        report.web_ui_dist.display()
+        "  Web UI PWA:          [{}] {}",
+        web_ui.label(),
+        web_ui.detail()
     );
-    if !report.web_ui_ready {
+    if matches!(web_ui, WebUiMode::NotBuilt) {
         println!(
             "  Build web UI:        pnpm --dir apps/web-ui install && pnpm --dir apps/web-ui build"
         );
     }
     print_environment_readiness().await;
     println!();
-    println!("Next steps — copy and paste:");
-    println!("  cargo install --path crates/opensui-cli");
-    println!("  opensui serve --bind 127.0.0.1:4310");
-    println!("  pnpm --dir apps/desktop install && pnpm --dir apps/desktop dev");
-    println!("  opensui pair start --device-name \"My Phone\"");
-    println!();
-    println!("Headless mode: skip the desktop command and open http://127.0.0.1:4310/ after `opensui serve` starts.");
+    print_profile_next_steps(&environment);
     Ok(())
 }
 
@@ -729,9 +916,150 @@ async fn cmd_acp(data_dir: &Path, action: AcpAction) -> Result<()> {
     Ok(())
 }
 
+fn print_service_lines(lines: Vec<String>) {
+    for line in lines {
+        println!("{line}");
+    }
+}
+
+async fn cmd_service(data_dir: &Path, action: ServiceAction) -> Result<()> {
+    match action {
+        ServiceAction::Install {
+            bind,
+            allow_remote,
+            relay_url,
+            system,
+            start,
+            print_unit,
+        } => {
+            let config = install_config_from_host(data_dir, bind, allow_remote, relay_url, system)?;
+            print_service_lines(install_service(&config, start, print_unit).await?);
+        }
+        ServiceAction::Start { system } => {
+            print_service_lines(service::start_service(system).await?)
+        }
+        ServiceAction::Stop { system } => print_service_lines(service::stop_service(system).await?),
+        ServiceAction::Restart { system } => {
+            print_service_lines(service::restart_service(system).await?)
+        }
+        ServiceAction::Status { system } => {
+            println!("{}", service::service_status(system).await?);
+        }
+        ServiceAction::Logs { lines, system } => {
+            println!("{}", service::service_logs(system, lines).await?);
+        }
+        ServiceAction::Uninstall { system } => {
+            print_service_lines(service::uninstall_service(system).await?)
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_update(check: bool, version: Option<String>, repo: String) -> Result<()> {
+    let options = SelfUpdateOptions::for_current_executable(version, repo, check)?;
+    let outcome = perform_self_update(&options).await?;
+    let latest = &outcome.check.target_version;
+    if outcome.checked_only {
+        if outcome.check.update_available {
+            println!(
+                "OpenSUI update available: {} → {} ({})",
+                outcome.check.current_version, latest, outcome.check.target_triple
+            );
+            println!("Run `opensui update` to verify and install {latest}.");
+        } else {
+            println!(
+                "OpenSUI {} is up to date ({latest}).",
+                outcome.check.current_version
+            );
+        }
+    } else if outcome.updated {
+        println!(
+            "OpenSUI updated: {} → {} ({} verified bytes)",
+            outcome.check.current_version, latest, outcome.installed_bytes
+        );
+        println!("Restart any running OpenSUI service to use the new binary.");
+    } else {
+        println!(
+            "OpenSUI {} is already at {}; no replacement was needed.",
+            outcome.check.current_version, latest
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_uninstall(
+    data_dir: &Path,
+    yes: bool,
+    purge_data: bool,
+    system: bool,
+    force: bool,
+) -> Result<()> {
+    if !yes {
+        println!("OpenSUI uninstall will stop the service and remove the current binary.");
+        println!(
+            "Data directory preserved by default: {}",
+            data_dir.display()
+        );
+        if purge_data {
+            println!("WARNING: --purge-data will permanently delete that data directory.");
+        }
+        print!("Type 'uninstall' to continue: ");
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        let mut confirmation = String::new();
+        std::io::stdin().read_line(&mut confirmation)?;
+        if confirmation.trim() != "uninstall" {
+            anyhow::bail!("uninstall aborted; no files were removed");
+        }
+    }
+
+    match service::uninstall_service(system).await {
+        Ok(lines) => print_service_lines(lines),
+        Err(err) => eprintln!("Warning: service cleanup incomplete: {err}"),
+    }
+
+    let current_exe = std::env::current_exe().context("locate current opensui executable")?;
+    if remove_installed_binary(&current_exe, force)? {
+        println!("Removed opensui binary: {}", current_exe.display());
+    } else {
+        println!(
+            "opensui binary was already absent: {}",
+            current_exe.display()
+        );
+    }
+
+    if purge_data {
+        if purge_data_dir(data_dir)? {
+            println!("Purged OpenSUI data directory: {}", data_dir.display());
+        } else {
+            println!(
+                "OpenSUI data directory was already absent: {}",
+                data_dir.display()
+            );
+        }
+    } else {
+        println!(
+            "Preserved OpenSUI data, vault, and SQLite state: {}",
+            data_dir.display()
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_doctor(data_dir: &Path) -> Result<()> {
     println!("OpenSUI (水) Doctor — Environment Readiness");
     println!("───────────────────────────────────────────");
+    println!("  Version:              {}", env!("CARGO_PKG_VERSION"));
+    match std::env::current_exe() {
+        Ok(binary) => println!("  Binary:               {}", binary.display()),
+        Err(_) => println!("  Binary:               [unknown]"),
+    }
+    let environment = detect_environment();
+    print_environment_profile(&environment);
+    println!(
+        "  Background service:   {}",
+        background_service_status().await
+    );
     let data_ready = data_dir.is_dir();
     println!(
         "  Data Dir:            [{}] {}",
@@ -803,17 +1131,13 @@ async fn cmd_doctor(data_dir: &Path) -> Result<()> {
     );
 
     print_environment_readiness().await;
-    let dist = web_dist_dir();
+    let web_ui = detect_web_ui_mode(data_dir);
     println!(
-        "  Web UI PWA dist:     [{}] {}",
-        if dist.join("index.html").is_file() {
-            "READY"
-        } else {
-            "NOT BUILT"
-        },
-        dist.display()
+        "  Web UI PWA:          [{}] {}",
+        web_ui.label(),
+        web_ui.detail()
     );
-    if !dist.join("index.html").is_file() {
+    if matches!(web_ui, WebUiMode::NotBuilt) {
         println!(
             "  Web UI build:        pnpm --dir apps/web-ui install && pnpm --dir apps/web-ui build"
         );
@@ -838,18 +1162,22 @@ async fn cmd_serve(
         );
     }
     if let Some(relay) = relay_url {
-        let parsed = reqwest::Url::parse(&relay)
-            .map_err(|_| anyhow::anyhow!("--relay-url must be a valid ws:// or wss:// URL"))?;
-        if !matches!(parsed.scheme(), "ws" | "wss") {
-            anyhow::bail!("--relay-url must use ws:// or wss://");
-        }
+        opensui_cli::service::validate_relay_url(&relay)
+            .map_err(|err| anyhow::anyhow!("invalid --relay-url: {err}"))?;
         std::env::set_var("OPENSUI_RELAY_URL", &relay);
         println!("Relay client: OPENSUI_RELAY_URL is configured for this daemon process");
     }
 
-    let dist = web_dist_dir();
-    if dist.join("index.html").is_file() {
-        println!("Web UI PWA: serving {} at http://{bind}/", dist.display());
+    let environment = detect_environment();
+    print_environment_profile(&environment);
+    let web_dist = opensui_server::embedded_ui::resolve_web_dist_dir(Some(data_dir));
+    if let Some(dist) = &web_dist {
+        println!(
+            "Web UI PWA: serving disk dist {} at http://{bind}/",
+            dist.display()
+        );
+    } else if opensui_server::embedded_ui::embedded_web_ui_available() {
+        println!("Web UI PWA: serving embedded assets at http://{bind}/");
     } else {
         println!("Web UI PWA: dist not found; daemon will serve API/WebSocket only");
         println!("Build it with: pnpm --dir apps/web-ui install && pnpm --dir apps/web-ui build");
@@ -862,7 +1190,7 @@ async fn cmd_serve(
         "Daemon authentication enabled; token file: {}",
         data_dir.join("daemon.token").display()
     );
-    opensui_server::serve(bind, engine).await?;
+    opensui_server::serve_with_web_dist(bind, engine, web_dist).await?;
     Ok(())
 }
 

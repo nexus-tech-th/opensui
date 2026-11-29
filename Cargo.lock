@@ -1740,6 +1740,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "flate2",
  "opensui-acp",
  "opensui-connect",
  "opensui-db",
@@ -1753,12 +1754,15 @@ dependencies = [
  "regex",
  "reqwest",
  "serde_json",
+ "sha2",
  "sqlx",
+ "tar",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
