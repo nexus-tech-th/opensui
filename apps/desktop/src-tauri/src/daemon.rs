@@ -1392,11 +1392,40 @@ mod tests {
 
     #[cfg(unix)]
     fn unused_loopback_port() -> u16 {
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("test loopback listener binds")
-            .local_addr()
-            .expect("test listener address is available")
-            .port()
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+
+        for _ in 0..8 {
+            let listener =
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("test loopback listener binds");
+            let listen_addr = listener
+                .local_addr()
+                .expect("test listener address is available");
+            let client = TcpStream::connect(listen_addr).expect("test loopback client connects");
+            let port = client
+                .local_addr()
+                .expect("test client address is available")
+                .port();
+            let (mut server, _) = listener.accept().expect("test loopback client is accepted");
+            drop(client);
+            server
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .expect("test server read timeout is configured");
+            let mut eof = [0_u8; 1];
+            if !matches!(server.read(&mut eof), Ok(0)) {
+                continue;
+            }
+            drop(server);
+            drop(listener);
+
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => return port,
+                Ok(probe) => drop(probe),
+                Err(_) => {}
+            }
+        }
+
+        panic!("failed to reserve a closed loopback test port")
     }
 
     #[cfg(unix)]
