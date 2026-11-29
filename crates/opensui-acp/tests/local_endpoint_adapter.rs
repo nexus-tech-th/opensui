@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use opensui_acp::{LocalOpenAiAdapter, ProviderAdapter, ProviderTurnRequest};
 use opensui_protocol::{AccessPolicy, RuntimeInstructionsProfile, SandboxTier};
@@ -116,4 +117,88 @@ async fn local_adapter_rejects_invalid_endpoint_schemes_and_userinfo_without_ech
             .to_string();
         assert!(!err.contains(endpoint), "{err}");
     }
+}
+
+fn start_fixed_response_server(status_line: &str, body: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let status_line = status_line.to_string();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 {status_line}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+    });
+    format!("http://127.0.0.1:{port}/v1")
+}
+
+#[tokio::test]
+async fn local_adapter_disables_redirects_so_bearer_prompts_cannot_be_forwarded() {
+    let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_hits = Arc::new(Mutex::new(0usize));
+    let hits_thread = Arc::clone(&target_hits);
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = target_listener.accept() {
+            *hits_thread.lock().unwrap() += 1;
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+            )
+            .unwrap();
+        }
+    });
+    let redirect = start_fixed_response_server("307 Temporary Redirect", String::new());
+    // Rewriting the port in the test URL keeps the malicious redirect target loopback-only
+    // while still proving the adapter never follows it.
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirect_port = redirect_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = redirect_listener.accept() {
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{target_port}/v1/chat/completions\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )
+            .unwrap();
+        }
+    });
+    let _unused = redirect;
+    let err = LocalOpenAiAdapter::with_base_url("http://127.0.0.1:1/unused")
+        .execute_turn(request(Some(format!(
+            "http://127.0.0.1:{redirect_port}/v1"
+        ))))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("307"), "{err}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *target_hits.lock().unwrap(),
+        0,
+        "redirect target must never be contacted"
+    );
+}
+
+#[tokio::test]
+async fn local_adapter_discards_oversized_sse_line_and_parses_following_line() {
+    let oversized = "x".repeat(300 * 1024);
+    let body = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{oversized}\"}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"survived\"}}}}]}}\n\ndata: [DONE]\n\n"
+    );
+    let base = start_fixed_response_server("200 OK", body);
+    let response = LocalOpenAiAdapter::with_base_url("http://127.0.0.1:1/unused")
+        .execute_turn(request(Some(base)))
+        .await
+        .unwrap();
+    assert_eq!(response.assistant_text, "survived");
 }

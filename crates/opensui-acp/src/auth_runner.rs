@@ -10,15 +10,19 @@ use opensui_protocol::{
 use opensui_vault::RedactionRegistry;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 const SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_ACTIVE_SESSIONS: usize = 8;
+const MAX_TOTAL_SESSIONS: usize = 64;
+const TERMINAL_SESSION_RETENTION: Duration = Duration::from_secs(60);
 const MAX_OUTPUT_LINES: usize = 64;
 const MAX_OUTPUT_LINE_BYTES: usize = 2_048;
+const MAX_CAPTURED_LINE_BYTES: usize = 8 * 1024;
+const MAX_COMMAND_STREAM_BYTES: usize = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
@@ -71,7 +75,6 @@ pub struct ProviderAuthManager {
 struct ProviderAuthManagerInner {
     sessions: StdMutex<HashMap<String, AuthSessionEntry>>,
     command_overrides: StdRwLock<HashMap<String, String>>,
-    client: reqwest::Client,
     ttl: Duration,
     max_active_sessions: usize,
 }
@@ -87,6 +90,9 @@ struct AuthSessionState {
     cancel_tx: Option<oneshot::Sender<ProviderAuthSessionStatus>>,
     redaction: RedactionRegistry,
     stdin_secrets: Vec<String>,
+    created_at: DateTime<Utc>,
+    terminal_at: Option<DateTime<Utc>>,
+    requested_terminal_status: Option<ProviderAuthSessionStatus>,
 }
 
 impl Drop for ProviderAuthManagerInner {
@@ -107,16 +113,10 @@ impl Default for ProviderAuthManager {
 
 impl ProviderAuthManager {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(PROBE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             inner: Arc::new(ProviderAuthManagerInner {
                 sessions: StdMutex::new(HashMap::new()),
                 command_overrides: StdRwLock::new(HashMap::new()),
-                client,
                 ttl: SESSION_TTL,
                 max_active_sessions: MAX_ACTIVE_SESSIONS,
             }),
@@ -291,6 +291,9 @@ impl ProviderAuthManager {
             cancel_tx: Some(cancel_tx),
             redaction: RedactionRegistry::new(),
             stdin_secrets: Vec::new(),
+            created_at: now,
+            terminal_at: None,
+            requested_terminal_status: None,
         }));
         self.inner
             .sessions
@@ -303,6 +306,7 @@ impl ProviderAuthManager {
                     pid: Arc::clone(&pid),
                 },
             );
+        self.sweep_expired_sessions().await;
 
         let stdout_task = tokio::spawn(read_output_lines(stdout, Arc::clone(&state)));
         let stderr_task = tokio::spawn(read_output_lines(stderr, Arc::clone(&state)));
@@ -320,6 +324,7 @@ impl ProviderAuthManager {
     }
 
     pub async fn get_session(&self, session_id: &str) -> Option<ProviderAuthSessionPublic> {
+        self.sweep_expired_sessions().await;
         let entry = self.session_entry(session_id)?;
         let public = entry.state.lock().await.public.clone();
         Some(public)
@@ -346,6 +351,7 @@ impl ProviderAuthManager {
         session_id: &str,
         input: &str,
     ) -> Result<(), ProviderAuthError> {
+        self.sweep_expired_sessions().await;
         if input.is_empty() || input.contains(['\r', '\n']) {
             return Err(ProviderAuthError::InvalidInput(
                 "stdin secret must be a single non-empty line".into(),
@@ -356,7 +362,7 @@ impl ProviderAuthManager {
             .ok_or_else(|| ProviderAuthError::NotFound(session_id.into()))?;
         let stdin = {
             let mut state = entry.state.lock().await;
-            if state.public.status.is_terminal() {
+            if state.public.status.is_terminal() || state.requested_terminal_status.is_some() {
                 return Err(ProviderAuthError::InvalidInput(
                     "cannot submit stdin to a terminal auth session".into(),
                 ));
@@ -375,6 +381,7 @@ impl ProviderAuthManager {
     }
 
     pub async fn cancel_session(&self, session_id: &str) -> Result<bool, ProviderAuthError> {
+        self.sweep_expired_sessions().await;
         let entry = self
             .session_entry(session_id)
             .ok_or_else(|| ProviderAuthError::NotFound(session_id.into()))?;
@@ -382,16 +389,24 @@ impl ProviderAuthManager {
         if state.public.status.is_terminal() {
             return Ok(false);
         }
-        state.public.status = ProviderAuthSessionStatus::Cancelled;
-        if let Some(tx) = state.cancel_tx.take() {
-            let _ = tx.send(ProviderAuthSessionStatus::Cancelled);
+        if state.requested_terminal_status.is_none() {
+            state.requested_terminal_status = Some(ProviderAuthSessionStatus::Cancelled);
+            if let Some(tx) = state.cancel_tx.take() {
+                let _ = tx.send(ProviderAuthSessionStatus::Cancelled);
+            }
         }
+        drop(state);
         kill_process_group(entry.pid.load(AtomicOrdering::SeqCst));
         Ok(true)
     }
 
+    /// Sweep expired/retained terminal sessions and enforce the total retained-session
+    /// ceiling. Expiry is requested through the child monitor (rather than finalized here)
+    /// so stdout/stderr drains are finished before terminal secret material is zeroed.
     pub async fn sweep_expired_sessions(&self) -> usize {
         let now = Utc::now();
+        let retention = chrono::Duration::from_std(TERMINAL_SESSION_RETENTION)
+            .unwrap_or_else(|_| chrono::Duration::seconds(60));
         let entries = self
             .inner
             .sessions
@@ -400,30 +415,56 @@ impl ProviderAuthManager {
             .iter()
             .map(|(id, entry)| (id.clone(), entry.state.clone()))
             .collect::<Vec<_>>();
-        let mut expired = Vec::new();
+        let total_sessions = entries.len();
+        let mut remove = Vec::new();
+        let mut terminal = Vec::new();
         for (id, state) in entries {
             let mut guard = state.lock().await;
-            if guard.public.expires_at <= now {
-                if !guard.public.status.is_terminal() {
-                    guard.public.status = ProviderAuthSessionStatus::Expired;
-                    if let Some(tx) = guard.cancel_tx.take() {
-                        let _ = tx.send(ProviderAuthSessionStatus::Expired);
-                    }
+            if guard.public.status.is_terminal() {
+                let terminal_at = guard.terminal_at.unwrap_or_else(|| {
+                    guard.terminal_at = Some(now);
+                    now
+                });
+                if terminal_at + retention <= now {
+                    remove.push(id);
+                } else {
+                    terminal.push((id, terminal_at, guard.created_at));
                 }
-                expired.push(id);
+            } else if guard.public.expires_at <= now && guard.requested_terminal_status.is_none() {
+                guard.requested_terminal_status = Some(ProviderAuthSessionStatus::Expired);
+                if let Some(tx) = guard.cancel_tx.take() {
+                    let _ = tx.send(ProviderAuthSessionStatus::Expired);
+                }
             }
         }
-        if !expired.is_empty() {
+
+        if total_sessions > MAX_TOTAL_SESSIONS {
+            let mut excess = total_sessions
+                .saturating_sub(remove.len())
+                .saturating_sub(MAX_TOTAL_SESSIONS);
+            terminal.sort_by_key(|(_, terminal_at, created_at)| (*terminal_at, *created_at));
+            for (id, _, _) in terminal {
+                if excess == 0 {
+                    break;
+                }
+                if !remove.contains(&id) {
+                    remove.push(id);
+                    excess -= 1;
+                }
+            }
+        }
+
+        if !remove.is_empty() {
             let mut sessions = self
                 .inner
                 .sessions
                 .lock()
                 .expect("provider auth sessions lock");
-            for id in &expired {
+            for id in &remove {
                 sessions.remove(id);
             }
         }
-        expired.len()
+        remove.len()
     }
 
     pub async fn logout_provider_cli(
@@ -687,8 +728,18 @@ impl ProviderAuthManager {
     ) -> ProviderProbeOutcome {
         let raw = base_url.unwrap_or("http://127.0.0.1:11434/v1");
         let mut outcome = ProviderProbeOutcome::new(true, "local endpoint probe");
-        let endpoint = match crate::providers::validate_http_endpoint_url(raw) {
+        let endpoint = match crate::providers::validate_endpoint_destination(raw).await {
             Ok(v) => v,
+            Err(err) => {
+                outcome.auth_state = ProviderAuthState::Error;
+                outcome.summary = "invalid local endpoint".into();
+                outcome.error = Some(err);
+                return outcome;
+            }
+        };
+        let endpoint_url = endpoint.normalized_url.clone();
+        let client = match crate::providers::pinned_endpoint_client(&endpoint, PROBE_TIMEOUT) {
+            Ok(client) => client,
             Err(err) => {
                 outcome.auth_state = ProviderAuthState::Error;
                 outcome.summary = "invalid local endpoint".into();
@@ -700,7 +751,7 @@ impl ProviderAuthManager {
         if let Some(key) = api_key {
             redaction.register_secret(key);
         }
-        let mut request = self.inner.client.get(format!("{endpoint}/models"));
+        let mut request = client.get(format!("{endpoint_url}/models"));
         if let Some(key) = api_key {
             match reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
                 Ok(value) => request = request.header(reqwest::header::AUTHORIZATION, value),
@@ -717,25 +768,45 @@ impl ProviderAuthManager {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
-                    let body = response.text().await.unwrap_or_default();
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                        if let Some(data) = json.get("data").and_then(|v| v.as_array()) {
-                            outcome.discovered_models = data
-                                .iter()
-                                .filter_map(|item| {
-                                    item.get("id").and_then(|v| v.as_str()).map(str::to_string)
-                                })
-                                .collect();
+                    match crate::providers::read_response_text_capped(
+                        response,
+                        crate::providers::MAX_MODELS_RESPONSE_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(body) => {
+                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                                if let Some(data) = json.get("data").and_then(|v| v.as_array()) {
+                                    outcome.discovered_models = data
+                                        .iter()
+                                        .filter_map(|item| {
+                                            item.get("id")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::to_string)
+                                        })
+                                        .collect();
+                                }
+                            }
+                            outcome.auth_state = ProviderAuthState::SignedIn;
+                            outcome.account_label = Some(endpoint_url.clone());
+                            outcome.summary = format!(
+                                "local endpoint reachable; {} models discovered",
+                                outcome.discovered_models.len()
+                            );
+                        }
+                        Err(err) => {
+                            outcome.auth_state = ProviderAuthState::Error;
+                            outcome.summary = "local endpoint response exceeded safety cap".into();
+                            outcome.error = Some(redaction.redact_text(&err));
                         }
                     }
-                    outcome.auth_state = ProviderAuthState::SignedIn;
-                    outcome.account_label = Some(endpoint.clone());
-                    outcome.summary = format!(
-                        "local endpoint reachable; {} models discovered",
-                        outcome.discovered_models.len()
-                    );
                 } else {
-                    let body = response.text().await.unwrap_or_default();
+                    let body = crate::providers::read_response_text_capped(
+                        response,
+                        crate::providers::MAX_ERROR_RESPONSE_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|err| format!("<error body unavailable: {err}>"));
                     outcome.auth_state = if status.as_u16() == 401 || status.as_u16() == 403 {
                         if api_key.is_some() {
                             ProviderAuthState::Expired
@@ -795,6 +866,37 @@ struct ProbeCommandOutput {
     status: std::process::ExitStatus,
 }
 
+async fn read_stream_capped<R>(mut reader: R, buffer: Arc<AsyncMutex<Vec<u8>>>, max_bytes: usize)
+where
+    R: AsyncRead + Unpin,
+{
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(len) => {
+                let mut guard = buffer.lock().await;
+                let remaining = max_bytes.saturating_sub(guard.len());
+                if remaining > 0 {
+                    let keep = remaining.min(len);
+                    guard.extend_from_slice(&chunk[..keep]);
+                }
+            }
+        }
+    }
+}
+
+async fn finish_capped_reader(
+    mut task: tokio::task::JoinHandle<()>,
+    buffer: Arc<AsyncMutex<Vec<u8>>>,
+) -> Vec<u8> {
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut task).await;
+    if !task.is_finished() {
+        task.abort();
+    }
+    buffer.lock().await.clone()
+}
+
 async fn run_bounded_command(
     program: &str,
     args: &[&str],
@@ -811,34 +913,130 @@ async fn run_bounded_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let result = tokio::time::timeout(timeout, command.output()).await;
-    match result {
-        Ok(Ok(output)) => Ok(ProbeCommandOutput {
-            stdout: String::from_utf8_lossy(&output.stdout)
-                .chars()
-                .take(64_000)
-                .collect(),
-            stderr: String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(64_000)
-                .collect(),
-            status: output.status,
-        }),
-        Ok(Err(err)) => Err(format!("spawn failed: {err}")),
-        Err(_) => Err(format!(
-            "command timed out after {} seconds",
-            timeout.as_secs()
-        )),
-    }
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("spawn failed: {err}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "probe stdout was not piped".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "probe stderr was not piped".to_string())?;
+    let stdout_buffer = Arc::new(AsyncMutex::new(Vec::new()));
+    let stderr_buffer = Arc::new(AsyncMutex::new(Vec::new()));
+    let stdout_task = tokio::spawn(read_stream_capped(
+        stdout,
+        Arc::clone(&stdout_buffer),
+        MAX_COMMAND_STREAM_BYTES,
+    ));
+    let stderr_task = tokio::spawn(read_stream_capped(
+        stderr,
+        Arc::clone(&stderr_buffer),
+        MAX_COMMAND_STREAM_BYTES,
+    ));
+
+    let waited = tokio::time::timeout(timeout, child.wait()).await;
+    let status = match waited {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => {
+            let _ = finish_capped_reader(stdout_task, stdout_buffer).await;
+            let _ = finish_capped_reader(stderr_task, stderr_buffer).await;
+            return Err(format!("command wait failed: {err}"));
+        }
+        Err(_) => {
+            kill_process_group(child.id().unwrap_or(0));
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = finish_capped_reader(stdout_task, stdout_buffer).await;
+            let _ = finish_capped_reader(stderr_task, stderr_buffer).await;
+            return Err(format!(
+                "command timed out after {} seconds",
+                timeout.as_secs()
+            ));
+        }
+    };
+    let stdout = finish_capped_reader(stdout_task, stdout_buffer).await;
+    let stderr = finish_capped_reader(stderr_task, stderr_buffer).await;
+    Ok(ProbeCommandOutput {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        status,
+    })
 }
 
-async fn read_output_lines<R>(reader: R, state: Arc<AsyncMutex<AuthSessionState>>)
+async fn emit_captured_output_line(state: &Arc<AsyncMutex<AuthSessionState>>, line: &[u8]) {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = String::from_utf8_lossy(line);
+    append_output_line(state, &line).await;
+}
+
+async fn read_output_lines<R>(mut reader: R, state: Arc<AsyncMutex<AuthSessionState>>)
 where
     R: AsyncRead + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        append_output_line(&state, &line).await;
+    let mut chunk = [0u8; 4 * 1024];
+    let mut line = Vec::with_capacity(1024);
+    let mut discarding_oversized_line = false;
+    loop {
+        let len = match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(_) => break,
+        };
+        for byte in chunk[..len].iter().copied() {
+            if byte == b'\n' {
+                if !discarding_oversized_line {
+                    emit_captured_output_line(&state, &line).await;
+                }
+                line.clear();
+                discarding_oversized_line = false;
+            } else if discarding_oversized_line {
+                continue;
+            } else if line.len() < MAX_CAPTURED_LINE_BYTES {
+                line.push(byte);
+            } else {
+                line.clear();
+                discarding_oversized_line = true;
+            }
+        }
+    }
+    if !discarding_oversized_line && !line.is_empty() {
+        emit_captured_output_line(&state, &line).await;
+    }
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_string()
+}
+
+fn zeroize_string(value: &mut String) {
+    unsafe {
+        for byte in value.as_mut_vec().iter_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    value.clear();
+}
+
+fn clear_terminal_session_material(state: &mut AuthSessionState) {
+    for secret in &mut state.stdin_secrets {
+        zeroize_string(secret);
+    }
+    state.stdin_secrets.clear();
+    state.redaction = RedactionRegistry::new();
+    state.stdin = None;
+    if state.terminal_at.is_none() {
+        state.terminal_at = Some(Utc::now());
     }
 }
 
@@ -851,7 +1049,7 @@ async fn append_output_line(state: &Arc<AsyncMutex<AuthSessionState>>, line: &st
         }
     }
     if redacted.len() > MAX_OUTPUT_LINE_BYTES {
-        redacted.truncate(MAX_OUTPUT_LINE_BYTES);
+        redacted = truncate_utf8_bytes(&redacted, MAX_OUTPUT_LINE_BYTES);
     }
     if redacted.trim().is_empty() {
         return;
@@ -886,8 +1084,8 @@ async fn monitor_login_child(
     expires_at: DateTime<Utc>,
     ttl: Duration,
     state: Arc<AsyncMutex<AuthSessionState>>,
-    stdout_task: tokio::task::JoinHandle<()>,
-    stderr_task: tokio::task::JoinHandle<()>,
+    mut stdout_task: tokio::task::JoinHandle<()>,
+    mut stderr_task: tokio::task::JoinHandle<()>,
 ) {
     enum Ended {
         Natural(Result<std::process::ExitStatus, std::io::Error>),
@@ -901,22 +1099,37 @@ async fn monitor_login_child(
         _ = &mut timeout => Ended::Forced(ProviderAuthSessionStatus::Expired),
     };
     let (final_status, exit_result) = match ended {
-        Ended::Natural(result) => (None, Some(result)),
+        Ended::Natural(result) => {
+            // Once wait() returns the OS PID is reaped and may be reused. Zero the
+            // killable process-group token before any output draining or final locking.
+            pid.store(0, AtomicOrdering::SeqCst);
+            (None, Some(result))
+        }
         Ended::Forced(status) => {
             kill_process_group(pid.load(AtomicOrdering::SeqCst));
             let _ = child.start_kill();
             let result = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            pid.store(0, AtomicOrdering::SeqCst);
             (Some(status), result.ok())
         }
     };
-    let _ = tokio::time::timeout(Duration::from_millis(300), stdout_task).await;
-    let _ = tokio::time::timeout(Duration::from_millis(300), stderr_task).await;
+    let _ = tokio::time::timeout(Duration::from_millis(300), &mut stdout_task).await;
+    if !stdout_task.is_finished() {
+        stdout_task.abort();
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(300), &mut stderr_task).await;
+    if !stderr_task.is_finished() {
+        stderr_task.abort();
+    }
     let mut guard = state.lock().await;
     if !guard.public.status.is_terminal() {
-        guard.public.status = final_status.unwrap_or_else(|| match &exit_result {
-            Some(Ok(status)) if status.success() => ProviderAuthSessionStatus::Completed,
-            _ => ProviderAuthSessionStatus::Failed,
-        });
+        guard.public.status = guard
+            .requested_terminal_status
+            .or(final_status)
+            .unwrap_or_else(|| match &exit_result {
+                Some(Ok(status)) if status.success() => ProviderAuthSessionStatus::Completed,
+                _ => ProviderAuthSessionStatus::Failed,
+            });
     }
     if guard.public.status == ProviderAuthSessionStatus::Failed && guard.public.error.is_none() {
         guard.public.error = match exit_result {
@@ -932,6 +1145,9 @@ async fn monitor_login_child(
         ));
     }
     guard.public.expires_at = expires_at;
+    if guard.public.status.is_terminal() {
+        clear_terminal_session_material(&mut guard);
+    }
 }
 
 fn kill_process_group(pid: u32) {
@@ -1129,5 +1345,153 @@ mod tests {
         );
         assert!(logged);
         assert_eq!(label.as_deref(), Some("dev@example.com / OpenSUI / oauth"));
+    }
+    fn test_session_state() -> Arc<AsyncMutex<AuthSessionState>> {
+        let now = Utc::now();
+        Arc::new(AsyncMutex::new(AuthSessionState {
+            public: ProviderAuthSessionPublic {
+                session_id: "pas_test".into(),
+                instance_id: "pinst_test".into(),
+                provider_id: "claude-code".into(),
+                method: ProviderAuthMethod::CliHosted,
+                status: ProviderAuthSessionStatus::Starting,
+                authorization_url: None,
+                device_code: None,
+                callback_port: None,
+                oauth_tunnel_session_id: None,
+                instructions: String::new(),
+                output_tail: Vec::new(),
+                account_label: None,
+                expires_at: now + chrono::Duration::minutes(10),
+                error: None,
+            },
+            stdin: None,
+            cancel_tx: None,
+            redaction: RedactionRegistry::new(),
+            stdin_secrets: Vec::new(),
+            created_at: now,
+            terminal_at: None,
+            requested_terminal_status: None,
+        }))
+    }
+
+    #[test]
+    fn utf8_truncation_never_splits_multibyte_characters() {
+        let text = format!("{}🦀", "a".repeat(10));
+        let truncated = truncate_utf8_bytes(&text, 12);
+        assert_eq!(truncated.len(), 10);
+        assert!(truncated.bytes().all(|byte| byte == b'a'));
+        assert_eq!(truncate_utf8_bytes(&text, 14), text);
+        assert_eq!(truncate_utf8_bytes("🦀", 2), "");
+    }
+
+    #[tokio::test]
+    async fn newline_less_login_output_is_discarded_after_line_cap_without_oom() {
+        let state = test_session_state();
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&vec![b'x'; 100 * 1024]).await.unwrap();
+            writer.write_all(b"\nshort line\n").await.unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_output_lines(reader, Arc::clone(&state)),
+        )
+        .await
+        .unwrap();
+        writer_task.await.unwrap();
+        let guard = state.lock().await;
+        assert_eq!(guard.public.output_tail, vec!["short line".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn terminal_completion_zeroes_stdin_secrets_and_clears_reused_pid_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("claude");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'Open https://auth.example.com/login\\n'\nIFS= read -r token\nprintf 'echoed %s\\n' \"$token\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manager = ProviderAuthManager::new()
+            .with_command_override("claude-code", script.to_string_lossy().to_string());
+        let session = manager
+            .start_login_session(
+                "pinst_test",
+                "claude-code",
+                ProviderAuthMethod::OAuthBrowser,
+                None,
+            )
+            .await
+            .unwrap();
+        let secret = "manualtoken123456";
+        manager
+            .submit_stdin_secret(&session.session_id, secret)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let current = manager.get_session(&session.session_id).await.unwrap();
+            if current.status == ProviderAuthSessionStatus::Completed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session did not complete"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let entry = manager.session_entry(&session.session_id).unwrap();
+        assert_eq!(entry.pid.load(AtomicOrdering::SeqCst), 0);
+        let guard = entry.state.lock().await;
+        assert!(guard.stdin_secrets.is_empty());
+        assert!(guard.terminal_at.is_some());
+        assert_eq!(guard.redaction.redact_text(secret), secret);
+    }
+
+    #[tokio::test]
+    async fn terminal_sessions_are_bounded_and_removed_after_retention_grace() {
+        let manager = ProviderAuthManager::new();
+        let now = Utc::now();
+        for index in 0..(MAX_TOTAL_SESSIONS + 1) {
+            let state = test_session_state();
+            {
+                let mut guard = state.lock().await;
+                guard.public.status = ProviderAuthSessionStatus::Completed;
+                guard.created_at = now - chrono::Duration::milliseconds(index as i64);
+                guard.terminal_at = Some(now - chrono::Duration::milliseconds(index as i64));
+            }
+            manager.inner.sessions.lock().unwrap().insert(
+                format!("pas_bound_{index}"),
+                AuthSessionEntry {
+                    state,
+                    pid: Arc::new(AtomicU32::new(0)),
+                },
+            );
+        }
+        manager.sweep_expired_sessions().await;
+        assert_eq!(
+            manager.inner.sessions.lock().unwrap().len(),
+            MAX_TOTAL_SESSIONS
+        );
+
+        let entries = manager
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|entry| Arc::clone(&entry.state))
+            .collect::<Vec<_>>();
+        for state in entries {
+            state.lock().await.terminal_at = Some(Utc::now() - chrono::Duration::seconds(120));
+        }
+        manager.sweep_expired_sessions().await;
+        assert_eq!(manager.inner.sessions.lock().unwrap().len(), 0);
     }
 }

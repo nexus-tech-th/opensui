@@ -415,40 +415,41 @@ impl Database {
         now: DateTime<Utc>,
     ) -> DbResult<Thread> {
         let now_s = now.to_rfc3339();
-        let result = if reset_session {
-            sqlx::query(
-                r#"
-                UPDATE threads
-                SET provider = ?, provider_instance_id = ?, model = ?, reasoning_effort = ?,
-                    provider_session_id = NULL, session_epoch = session_epoch + 1, updated_at = ?
-                WHERE id = ?
-                "#,
-            )
-            .bind(provider)
-            .bind(provider_instance_id)
-            .bind(model)
-            .bind(reasoning_effort)
-            .bind(&now_s)
-            .bind(thread_id)
-            .execute(self.pool())
-            .await?
-        } else {
-            sqlx::query(
-                r#"
-                UPDATE threads
-                SET provider = ?, provider_instance_id = ?, model = ?, reasoning_effort = ?, updated_at = ?
-                WHERE id = ?
-                "#,
-            )
-            .bind(provider)
-            .bind(provider_instance_id)
-            .bind(model)
-            .bind(reasoning_effort)
-            .bind(&now_s)
-            .bind(thread_id)
-            .execute(self.pool())
-            .await?
-        };
+        // The reset invariant is enforced inside the SQL statement itself: SQLite's
+        // `IS`/`IS NOT` comparisons are NULL-safe, so changing either provider or
+        // provider instance always clears the disposable native session and bumps the
+        // epoch even when the caller forgot to request a reset. A model-only edit with
+        // the same provider+instance remains the sole preservation path.
+        let result = sqlx::query(
+            r#"
+            UPDATE threads
+            SET provider = ?, provider_instance_id = ?, model = ?, reasoning_effort = ?,
+                provider_session_id = CASE
+                    WHEN ? OR provider IS NOT ? OR provider_instance_id IS NOT ? THEN NULL
+                    ELSE provider_session_id
+                END,
+                session_epoch = session_epoch + CASE
+                    WHEN ? OR provider IS NOT ? OR provider_instance_id IS NOT ? THEN 1
+                    ELSE 0
+                END,
+                updated_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(provider)
+        .bind(provider_instance_id)
+        .bind(model)
+        .bind(reasoning_effort)
+        .bind(reset_session)
+        .bind(provider)
+        .bind(provider_instance_id)
+        .bind(reset_session)
+        .bind(provider)
+        .bind(provider_instance_id)
+        .bind(&now_s)
+        .bind(thread_id)
+        .execute(self.pool())
+        .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("thread {thread_id}")));
         }
@@ -3161,11 +3162,12 @@ mod tests {
         );
         assert_eq!(switched.model, "swe-2-1-medium");
         assert_eq!(switched.reasoning_effort, "max");
+        assert_eq!(switched.provider_session_id, None);
         assert_eq!(
-            switched.provider_session_id.as_deref(),
-            Some("native-session-1")
+            switched.session_epoch,
+            epoch_before + 1,
+            "changing provider must force a session reset even when reset_session=false"
         );
-        assert_eq!(switched.session_epoch, epoch_before);
 
         let reset = db
             .update_thread_execution(
@@ -3182,7 +3184,87 @@ mod tests {
         assert_eq!(reset.provider, "codex");
         assert_eq!(reset.provider_instance_id, None);
         assert_eq!(reset.provider_session_id, None);
-        assert_eq!(reset.session_epoch, epoch_before + 1);
+        assert_eq!(reset.session_epoch, epoch_before + 2);
+    }
+
+    #[tokio::test]
+    async fn update_thread_execution_preserves_session_for_model_only_change() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        let thread = db
+            .create_thread(
+                &agent.id,
+                None,
+                RelationshipToParent::Root,
+                "Model-only target edit",
+                RuntimeInstructionsProfile::Worker,
+                AccessPolicy::AskFirst,
+                "devin",
+                "swe-2-1-medium",
+                "max",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let thread = db
+            .update_thread_execution(
+                &thread.id,
+                "devin",
+                Some("pinst_devin"),
+                "swe-2-1-medium",
+                "max",
+                false,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let resumed = db
+            .update_thread_session(
+                &thread.id,
+                "devin",
+                "swe-2-1-medium",
+                Some("devin-native-session"),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let epoch_before = resumed.session_epoch;
+        let edited = db
+            .update_thread_execution(
+                &thread.id,
+                "devin",
+                Some("pinst_devin"),
+                "swe-2-1-medium-202511",
+                "high",
+                false,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.model, "swe-2-1-medium-202511");
+        assert_eq!(
+            edited.provider_session_id.as_deref(),
+            Some("devin-native-session")
+        );
+        assert_eq!(edited.session_epoch, epoch_before);
+
+        let instance_changed = db
+            .update_thread_execution(
+                &thread.id,
+                "devin",
+                Some("pinst_devin_work"),
+                "swe-2-1-medium-202511",
+                "high",
+                false,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(instance_changed.provider_session_id, None);
+        assert_eq!(instance_changed.session_epoch, epoch_before + 1);
     }
 
     #[tokio::test]

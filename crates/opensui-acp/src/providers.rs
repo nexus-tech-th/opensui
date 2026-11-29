@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -382,6 +383,8 @@ fn push_executable_mounts(
 
 const MAX_COPIED_AUTH_BYTES: u64 = 256 * 1024;
 const SANDBOX_HOME_PREFIX: &str = "opensui-sbx-home-";
+const DEVIN_PROMPT_DIR_PREFIX: &str = "opensui-devin-prompt-";
+const DEVIN_PROMPT_FILE_PLACEHOLDER: &str = "__OPENSUI_DEVIN_PROMPT_FILE__";
 
 fn is_non_secret_auth_metadata_key(key_lower: &str) -> bool {
     matches!(
@@ -670,7 +673,7 @@ pub fn sweep_stale_sandbox_homes() -> usize {
     sweep_stale_sandbox_homes_in(&sandbox_home_base_dir())
 }
 
-fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
+fn sweep_stale_pid_dirs_in(base: &Path, prefix: &str) -> usize {
     let Ok(entries) = std::fs::read_dir(base) else {
         return 0;
     };
@@ -681,7 +684,7 @@ fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Some(suffix) = name_str.strip_prefix(SANDBOX_HOME_PREFIX) else {
+        let Some(suffix) = name_str.strip_prefix(prefix) else {
             continue;
         };
         let path = entry.path();
@@ -728,6 +731,10 @@ fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
         }
     }
     removed
+}
+
+fn sweep_stale_sandbox_homes_in(base: &Path) -> usize {
+    sweep_stale_pid_dirs_in(base, SANDBOX_HOME_PREFIX)
 }
 
 /// Ephemeral per-turn sandbox HOME directory (`0700`, removed on drop).
@@ -900,13 +907,15 @@ fn provider_sandbox_mounts(
 
 /// Execute a provider CLI through the exact requested sandbox tier. Tier 1/2 are
 /// fail-closed: this helper never silently falls back to Tier 0.
+#[allow(clippy::too_many_arguments)]
 async fn execute_provider_cli<P>(
     req: &ProviderTurnRequest,
     provider: &'static str,
     program: &str,
-    args: Vec<String>,
+    mut args: Vec<String>,
     stdin_text: Option<String>,
     extra_env: BTreeMap<String, String>,
+    prompt_file_content: Option<&str>,
     delta_parser: P,
 ) -> Result<CliRunOutput, ProviderError>
 where
@@ -950,6 +959,38 @@ where
         );
         sandbox_home_env = home.env_overrides();
         Some(home)
+    } else {
+        None
+    };
+
+    let _prompt_file_guard = if let Some(prompt) = prompt_file_content {
+        let guard = DevinPromptFileGuard::write(
+            prompt,
+            req.sandbox_tier,
+            _sandbox_home_guard.as_ref().map(|home| home.path()),
+        )?;
+        let path = guard
+            .path()
+            .to_str()
+            .ok_or_else(|| ProviderError::ExecutionFailed {
+                provider: provider.into(),
+                message: "Devin prompt file path is not valid UTF-8".into(),
+            })?
+            .to_string();
+        let mut replaced = false;
+        for arg in &mut args {
+            if arg == DEVIN_PROMPT_FILE_PLACEHOLDER {
+                *arg = path.clone();
+                replaced = true;
+            }
+        }
+        if !replaced {
+            return Err(ProviderError::ExecutionFailed {
+                provider: provider.into(),
+                message: "Devin prompt file placeholder missing from CLI arguments".into(),
+            });
+        }
+        Some(guard)
     } else {
         None
     };
@@ -1220,6 +1261,83 @@ impl Drop for SecureTempFile {
     }
 }
 
+/// Dedicated `0700` temporary directory for Devin prompt files outside the user's
+/// git worktree. The encoded daemon PID lets later starts sweep only orphaned dirs
+/// whose owner process is gone, so a daemon SIGKILL cannot leave prompt material behind.
+struct IsolatedDevinPromptDir {
+    root: PathBuf,
+}
+
+impl IsolatedDevinPromptDir {
+    fn create() -> Result<Self, ProviderError> {
+        static STARTUP_SWEEP: OnceLock<()> = OnceLock::new();
+        STARTUP_SWEEP.get_or_init(|| {
+            let _ = sweep_stale_pid_dirs_in(&sandbox_home_base_dir(), DEVIN_PROMPT_DIR_PREFIX);
+        });
+        let raw_dir = sandbox_home_base_dir().join(format!(
+            "{DEVIN_PROMPT_DIR_PREFIX}{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&raw_dir)?;
+        let root = raw_dir.canonicalize().unwrap_or(raw_dir);
+        Ok(Self { root })
+    }
+}
+
+impl Drop for IsolatedDevinPromptDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct DevinPromptFileGuard {
+    file: SecureTempFile,
+    _isolated_dir: Option<IsolatedDevinPromptDir>,
+}
+
+impl DevinPromptFileGuard {
+    fn write(
+        prompt: &str,
+        tier: SandboxTier,
+        sandbox_home: Option<&Path>,
+    ) -> Result<Self, ProviderError> {
+        if tier == SandboxTier::Tier2RootlessContainer {
+            return Err(ProviderError::ExecutionFailed {
+                provider: "devin".into(),
+                message: "Devin prompt-file isolation is unavailable under Tier-2 containers; refusing to place prompts inside the git workspace".into(),
+            });
+        }
+        if tier == SandboxTier::Tier1OsSandbox {
+            let home = sandbox_home.ok_or_else(|| ProviderError::ExecutionFailed {
+                provider: "devin".into(),
+                message: "Tier-1 Devin execution missing ephemeral sandbox home".into(),
+            })?;
+            let file = SecureTempFile::write_text(prompt, "opensui-devin-prompt", home)?;
+            return Ok(Self {
+                file,
+                _isolated_dir: None,
+            });
+        }
+        let dir = IsolatedDevinPromptDir::create()?;
+        let file = SecureTempFile::write_text(prompt, "opensui-devin-prompt", &dir.root)?;
+        Ok(Self {
+            file,
+            _isolated_dir: Some(dir),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.file.path
+    }
+}
+
 fn bridge_program() -> String {
     std::env::current_exe()
         .ok()
@@ -1369,6 +1487,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             args,
             Some(prompt),
             env.clone(),
+            None,
             claude_delta_parser(),
         )
         .await?;
@@ -1556,6 +1675,7 @@ impl ProviderAdapter for CodexCliAdapter {
             args,
             Some(prompt),
             std::mem::take(&mut env),
+            None,
             codex_delta_parser(),
         )
         .await?;
@@ -1742,6 +1862,7 @@ impl ProviderAdapter for OpenCodeAcpAdapter {
             args,
             None,
             env,
+            None,
             opencode_delta_parser(),
         )
         .await?;
@@ -2208,6 +2329,7 @@ impl ProviderAdapter for GeminiCliAdapter {
             args,
             None,
             env,
+            None,
             gemini_delta_parser(),
         )
         .await?;
@@ -2305,8 +2427,6 @@ impl ProviderAdapter for DevinCliAdapter {
             req.system_instructions,
             compose_cli_prompt(&req)
         );
-        let prompt_file =
-            SecureTempFile::write_text(&prompt, "opensui-devin-prompt", &req.working_dir)?;
         let permission_mode = match req.permission_ceiling {
             AccessPolicy::WorkspaceOnly | AccessPolicy::AskFirst => "normal",
             AccessPolicy::AutonomousPr => "smart",
@@ -2321,7 +2441,7 @@ impl ProviderAdapter for DevinCliAdapter {
             "--respect-workspace-trust".into(),
             "false".into(),
             "--prompt-file".into(),
-            prompt_file.path.to_string_lossy().to_string(),
+            DEVIN_PROMPT_FILE_PLACEHOLDER.into(),
         ];
         if let Some(sid) = &req.resume_session_id {
             args.extend(["--resume".into(), sid.clone()]);
@@ -2333,6 +2453,7 @@ impl ProviderAdapter for DevinCliAdapter {
             args,
             None,
             mcp_env(&req),
+            Some(&prompt),
             devin_delta_parser(),
         )
         .await?;
@@ -2370,10 +2491,15 @@ impl ProviderAdapter for DevinCliAdapter {
     }
 }
 
-/// Validate a local/OpenAI-compatible HTTP endpoint before use. Loopback and
-/// private-network hosts are intentionally allowed (that is the point of the
-/// local provider), but whitespace/control characters, userinfo, fragments, and
-/// non-http(s) schemes are rejected fail-closed. Errors never echo the raw URL.
+pub(crate) const MAX_MODELS_RESPONSE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+
+/// Validate a local/OpenAI-compatible HTTP endpoint before use. Loopback,
+/// RFC1918/ULA private-network hosts, Tailscale CGNAT, and public unicast hosts are
+/// intentionally allowed (that is the point of the local provider), but whitespace/control
+/// characters, userinfo, query strings, fragments, and non-http(s) schemes are rejected
+/// fail-closed. Errors never echo the raw URL.
 pub(crate) fn validate_http_endpoint_url(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.len() > 2048 {
         return Err("endpoint URL must be 1..=2048 characters".into());
@@ -2394,17 +2520,216 @@ pub(crate) fn validate_http_endpoint_url(raw: &str) -> Result<String, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("endpoint URL userinfo is forbidden".into());
     }
+    if parsed.query().is_some() {
+        return Err("endpoint URL query strings are forbidden".into());
+    }
     if parsed.fragment().is_some() {
         return Err("endpoint URL fragments are forbidden".into());
     }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedHttpEndpoint {
+    pub normalized_url: String,
+    pub host: String,
+    pub resolved_addrs: Vec<SocketAddr>,
+}
+
+fn ipv4_is_forbidden_endpoint(ip: &Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_unspecified()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || matches!(
+            octets,
+            [0, _, _, _]
+                | [192, 0, 0, _]
+                | [192, 0, 2, _]
+                | [192, 88, 99, _]
+                | [198, 18 | 19, _, _]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+                | [240..=255, _, _, _]
+        )
+}
+
+fn ipv6_is_forbidden_endpoint(ip: &Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return ipv4_is_forbidden_endpoint(&mapped);
+    }
+    let segments = ip.segments();
+    // fe80::/10 link-local (including the cloud metadata reachability risk it represents).
+    if (segments[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // 2001:db8::/32 documentation and 2001:2::/48 benchmarking ranges.
+    if (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+    {
+        return true;
+    }
+    // Deprecated IPv4-compatible IPv6 notation (::a.b.c.d). Loopback and unspecified
+    // were handled above; any other embedded address is evaluated by the IPv4 policy.
+    if segments[..6].iter().all(|segment| *segment == 0) && !ip.is_loopback() {
+        let high = segments[6];
+        let low = segments[7];
+        let embedded = Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8);
+        return ipv4_is_forbidden_endpoint(&embedded);
+    }
+    false
+}
+
+fn ip_is_forbidden_endpoint(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ipv4_is_forbidden_endpoint(&ip),
+        IpAddr::V6(ip) => ipv6_is_forbidden_endpoint(&ip),
+    }
+}
+
+/// Resolve and validate an endpoint immediately before use, then return the exact
+/// socket addresses that the HTTP client must be pinned to. This closes DNS-rebinding
+/// and host-to-metadata-endpoint bypasses while still allowing loopback, private LAN,
+/// Tailscale CGNAT, and normal public unicast destinations.
+pub(crate) async fn validate_endpoint_destination(
+    raw: &str,
+) -> Result<ValidatedHttpEndpoint, String> {
+    let normalized_url = validate_http_endpoint_url(raw)?;
+    let parsed =
+        reqwest::Url::parse(&normalized_url).map_err(|_| "endpoint URL is invalid".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "endpoint URL must include a host".to_string())?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let host_ip_text = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host.as_str());
+    let resolved_addrs = if let Ok(ip) = host_ip_text.parse::<IpAddr>() {
+        if ip_is_forbidden_endpoint(ip) {
+            return Err("endpoint IP destination is forbidden".into());
+        }
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let resolved = tokio::net::lookup_host((host_ip_text, port))
+            .await
+            .map_err(|err| format!("endpoint DNS resolution failed: {err}"))?
+            .collect::<Vec<_>>();
+        if resolved.is_empty() {
+            return Err("endpoint DNS resolution returned no addresses".into());
+        }
+        if resolved
+            .iter()
+            .any(|address| ip_is_forbidden_endpoint(address.ip()))
+        {
+            return Err("endpoint host resolves to a forbidden IP destination".into());
+        }
+        resolved
+    };
+    Ok(ValidatedHttpEndpoint {
+        normalized_url,
+        host,
+        resolved_addrs,
+    })
+}
+
+pub(crate) fn pinned_endpoint_client(
+    endpoint: &ValidatedHttpEndpoint,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&endpoint.host, &endpoint.resolved_addrs)
+        .build()
+        .map_err(|err| format!("failed to build validated endpoint client: {err}"))
+}
+
+/// Read a response body chunk-by-chunk with a hard byte ceiling. Unlike
+/// `Response::text()`, a newline-less or infinite response can never grow memory
+/// without bound. Over-limit bodies fail closed rather than being parsed as trusted JSON.
+pub(crate) async fn read_response_text_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length as usize > max_bytes)
+    {
+        return Err(format!("response body exceeds {max_bytes} byte cap"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("failed to read response body: {err}"))?
+    {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return Err(format!("response body exceeds {max_bytes} byte cap"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn consume_openai_sse_line(
+    line_bytes: &[u8],
+    assistant: &mut String,
+    usage: &mut TokenUsage,
+    on_delta: Option<&(dyn Fn(String) + Send + Sync)>,
+) {
+    let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+    let line = String::from_utf8_lossy(line_bytes);
+    let line = line.trim();
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+        return;
+    };
+    if data == "[DONE]" {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return;
+    };
+    if let Some(delta) = value
+        .pointer("/choices/0/delta/content")
+        .and_then(|value| value.as_str())
+    {
+        assistant.push_str(delta);
+        if let Some(callback) = on_delta {
+            callback(delta.to_string());
+        }
+    }
+    if let Some(usage_value) = value.get("usage") {
+        *usage = TokenUsage {
+            uncached_input_tokens: usage_value
+                .get("prompt_tokens")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            cached_input_tokens: usage_value
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            output_tokens: usage_value
+                .get("completion_tokens")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            reasoning_tokens: usage_value
+                .pointer("/completion_tokens_details/reasoning_tokens")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+        };
+    }
+}
+
 /// Local OpenAI-compatible HTTP adapter for Ollama (`http://127.0.0.1:11434/v1`) or vLLM.
 #[derive(Debug, Clone)]
 pub struct LocalOpenAiAdapter {
     base_url: String,
-    client: reqwest::Client,
 }
 
 impl Default for LocalOpenAiAdapter {
@@ -2419,10 +2744,6 @@ impl LocalOpenAiAdapter {
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(180))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }
@@ -2454,12 +2775,21 @@ impl ProviderAdapter for LocalOpenAiAdapter {
         for value in req.secret_env.values() {
             redaction.register_secret(value);
         }
-        let base_url =
-            validate_http_endpoint_url(req.endpoint_url.as_deref().unwrap_or(&self.base_url))
+        let endpoint =
+            validate_endpoint_destination(req.endpoint_url.as_deref().unwrap_or(&self.base_url))
+                .await
                 .map_err(|message| ProviderError::ExecutionFailed {
                     provider: "local".into(),
                     message,
                 })?;
+        let base_url = endpoint.normalized_url.clone();
+        let client =
+            pinned_endpoint_client(&endpoint, Duration::from_secs(180)).map_err(|message| {
+                ProviderError::ExecutionFailed {
+                    provider: "local".into(),
+                    message,
+                }
+            })?;
         let url = format!("{base_url}/chat/completions");
         let body = serde_json::json!({
             "model": req.model,
@@ -2469,7 +2799,7 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                 {"role":"user","content":compose_cli_prompt(&req)}
             ]
         });
-        let mut request = self.client.post(&url).json(&body);
+        let mut request = client.post(&url).json(&body);
         if let Some(api_key) = req
             .secret_env
             .get("OPENAI_API_KEY")
@@ -2498,7 +2828,9 @@ impl ProviderAdapter for LocalOpenAiAdapter {
             });
         }
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_response_text_capped(resp, MAX_ERROR_RESPONSE_BYTES)
+                .await
+                .unwrap_or_else(|err| format!("<error body unavailable: {err}>"));
             return Err(ProviderError::ExecutionFailed {
                 provider: "local".into(),
                 message: redaction.redact_text(&format!("HTTP {status}: {text}")),
@@ -2506,7 +2838,8 @@ impl ProviderAdapter for LocalOpenAiAdapter {
         }
         let mut assistant = String::new();
         let mut usage = TokenUsage::default();
-        let mut buffered = String::new();
+        let mut buffered = Vec::new();
+        let mut discarding_oversized_line = false;
         while let Some(chunk) = resp
             .chunk()
             .await
@@ -2515,49 +2848,37 @@ impl ProviderAdapter for LocalOpenAiAdapter {
                 message: redaction.redact_text(&e.to_string()),
             })?
         {
-            buffered.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(ix) = buffered.find('\n') {
-                let line = buffered[..ix].trim().to_string();
-                buffered.drain(..=ix);
-                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-                    continue;
-                };
-                if data == "[DONE]" {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-                    continue;
-                };
-                if let Some(delta) = v
-                    .pointer("/choices/0/delta/content")
-                    .and_then(|v| v.as_str())
-                {
-                    assistant.push_str(delta);
-                    if let Some(callback) = &req.on_delta {
-                        callback(delta.to_string())
+            for byte in chunk.iter().copied() {
+                if byte == b'\n' {
+                    if !discarding_oversized_line {
+                        consume_openai_sse_line(
+                            &buffered,
+                            &mut assistant,
+                            &mut usage,
+                            req.on_delta.as_deref(),
+                        );
                     }
-                }
-                if let Some(u) = v.get("usage") {
-                    usage = TokenUsage {
-                        uncached_input_tokens: u
-                            .get("prompt_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0),
-                        cached_input_tokens: u
-                            .pointer("/prompt_tokens_details/cached_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0),
-                        output_tokens: u
-                            .get("completion_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0),
-                        reasoning_tokens: u
-                            .pointer("/completion_tokens_details/reasoning_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0),
-                    };
+                    buffered.clear();
+                    discarding_oversized_line = false;
+                } else if discarding_oversized_line {
+                    continue;
+                } else if buffered.len() < MAX_SSE_LINE_BYTES {
+                    buffered.push(byte);
+                } else {
+                    // Drop the remainder of this single overlarge event line while continuing
+                    // to drain the HTTP stream. The buffer itself can never grow past the cap.
+                    buffered.clear();
+                    discarding_oversized_line = true;
                 }
             }
+        }
+        if !discarding_oversized_line && !buffered.is_empty() {
+            consume_openai_sse_line(
+                &buffered,
+                &mut assistant,
+                &mut usage,
+                req.on_delta.as_deref(),
+            );
         }
         Ok(ProviderTurnResponse {
             provider_session_id: format!("local_{}", Uuid::new_v4().simple()),
@@ -2639,5 +2960,104 @@ mod tests {
             target_dir.exists(),
             "symlink target must never be followed or deleted"
         );
+    }
+    #[tokio::test]
+    async fn endpoint_validation_rejects_queries_fragments_and_forbidden_ip_targets() {
+        for bad in [
+            "http://127.0.0.1:11434/v1?api_key=secret",
+            "http://127.0.0.1:11434/v1#fragment",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://0.0.0.0/",
+            "http://255.255.255.255/",
+            "http://224.0.0.1/",
+            "http://192.0.2.1/",
+            "http://198.51.100.1/",
+            "http://203.0.113.1/",
+            "http://198.18.0.1/",
+            "http://[fe80::1]/",
+            "http://[2001:db8::1]/",
+        ] {
+            assert!(
+                validate_endpoint_destination(bad).await.is_err(),
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_validation_allows_loopback_private_tailscale_and_public_unicast() {
+        for good in [
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://10.10.0.8:8000/v1",
+            "http://172.16.20.4:8000/v1",
+            "http://192.168.1.20:8000/v1",
+            "http://100.64.1.5:8000/v1",
+            "http://8.8.8.8/v1",
+        ] {
+            let validated = validate_endpoint_destination(good)
+                .await
+                .unwrap_or_else(|err| panic!("{good} must be allowed: {err}"));
+            assert!(!validated.resolved_addrs.is_empty());
+        }
+    }
+
+    #[test]
+    fn devin_prompt_file_uses_0700_isolated_dir_outside_workspace_and_cleans_up() {
+        let workspace = tempfile::tempdir().unwrap();
+        let guard =
+            DevinPromptFileGuard::write("secret prompt", SandboxTier::Tier0LocalTrusted, None)
+                .unwrap();
+        let path = guard.path().to_path_buf();
+        let dir = path.parent().unwrap().to_path_buf();
+        assert!(!path.starts_with(workspace.path()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret prompt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(guard);
+        assert!(
+            !dir.exists(),
+            "isolated prompt directory must be removed on drop"
+        );
+    }
+
+    #[test]
+    fn stale_devin_prompt_dirs_sweep_only_dead_pid_dirs_without_following_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dead = tmp
+            .path()
+            .join(format!("{DEVIN_PROMPT_DIR_PREFIX}99999999-deadbeef"));
+        let live = tmp.path().join(format!(
+            "{DEVIN_PROMPT_DIR_PREFIX}{}-live",
+            std::process::id()
+        ));
+        let target = tmp.path().join("target");
+        let symlink = tmp
+            .path()
+            .join(format!("{DEVIN_PROMPT_DIR_PREFIX}99999999-link"));
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join("prompt.txt"), "secret").unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &symlink).unwrap();
+        assert_eq!(
+            sweep_stale_pid_dirs_in(tmp.path(), DEVIN_PROMPT_DIR_PREFIX),
+            1
+        );
+        assert!(!dead.exists());
+        assert!(live.exists());
+        assert!(target.exists());
     }
 }

@@ -10,6 +10,8 @@ use uuid::Uuid;
 use crate::error::{ConnectError, ConnectResult};
 
 pub const OAUTH_TUNNEL_TTL: Duration = Duration::from_secs(15 * 60);
+pub const MAX_OAUTH_TUNNEL_SESSIONS: usize = 64;
+pub const MAX_AUTH_URL_BYTES: usize = 4096;
 const MAX_CALLBACK_URL_BYTES: usize = 8 * 1024;
 const MAX_CALLBACK_QUERY_PARAMS: usize = 32;
 const MIN_CALLBACK_PORT: u16 = 1024;
@@ -136,6 +138,11 @@ impl OAuthTunnelManager {
                 "callback port is outside the allowed loopback range".to_string(),
             ));
         }
+        if authorization_url.len() > MAX_AUTH_URL_BYTES {
+            return Err(ConnectError::OAuthTunnel(
+                "authorization URL exceeds the 4096 byte safety cap".to_string(),
+            ));
+        }
         let url = Url::parse(authorization_url)?;
         validate_authorization_url(&url)?;
         let mut state = None;
@@ -165,10 +172,37 @@ impl OAuthTunnelManager {
             validated_callback: None,
         };
         let public = session.public(&session_id);
-        self.sessions
-            .lock()
-            .expect("oauth tunnel sessions lock")
-            .insert(session_id, session);
+        let mut guard = self.sessions.lock().expect("oauth tunnel sessions lock");
+        sweep_expired_sessions(&mut guard, Utc::now());
+        let active = guard
+            .values()
+            .filter(|existing| !oauth_status_is_terminal(existing.status))
+            .count();
+        if active >= MAX_OAUTH_TUNNEL_SESSIONS {
+            return Err(ConnectError::OAuthTunnel(
+                "too many active oauth tunnel sessions; wait for expiry or complete an existing flow".to_string(),
+            ));
+        }
+        if guard.len() >= MAX_OAUTH_TUNNEL_SESSIONS {
+            let mut terminal_ids = guard
+                .iter()
+                .filter(|(_, existing)| oauth_status_is_terminal(existing.status))
+                .map(|(id, existing)| (id.clone(), existing.expires_at))
+                .collect::<Vec<_>>();
+            terminal_ids.sort_by_key(|(_, expires_at)| *expires_at);
+            for (id, _) in terminal_ids {
+                if guard.len() < MAX_OAUTH_TUNNEL_SESSIONS {
+                    break;
+                }
+                guard.remove(&id);
+            }
+        }
+        if guard.len() >= MAX_OAUTH_TUNNEL_SESSIONS {
+            return Err(ConnectError::OAuthTunnel(
+                "oauth tunnel session table is full with active flows".to_string(),
+            ));
+        }
+        guard.insert(session_id, session);
         Ok(public)
     }
 
@@ -189,6 +223,7 @@ impl OAuthTunnelManager {
         callback_url: &str,
     ) -> ConnectResult<OAuthTunnelSessionPublic> {
         let mut guard = self.sessions.lock().expect("oauth tunnel sessions lock");
+        sweep_expired_sessions(&mut guard, Utc::now());
         let session = guard.get_mut(session_id).ok_or_else(|| {
             ConnectError::OAuthTunnel("oauth tunnel session not found".to_string())
         })?;
@@ -268,6 +303,30 @@ impl OAuthTunnelManager {
             }
         }
     }
+}
+
+fn oauth_status_is_terminal(status: OAuthTunnelStatus) -> bool {
+    matches!(
+        status,
+        OAuthTunnelStatus::Completed | OAuthTunnelStatus::Failed | OAuthTunnelStatus::Expired
+    )
+}
+
+fn sweep_expired_sessions(
+    sessions: &mut HashMap<String, OAuthTunnelSession>,
+    now: DateTime<Utc>,
+) -> usize {
+    let expired = sessions
+        .iter()
+        .filter(|(_, session)| {
+            session.expires_at <= now || session.status == OAuthTunnelStatus::Expired
+        })
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    for id in &expired {
+        sessions.remove(id);
+    }
+    expired.len()
 }
 
 fn ensure_live(session: &OAuthTunnelSession, now: DateTime<Utc>) -> ConnectResult<()> {
@@ -446,5 +505,45 @@ mod tests {
                 &format!("http://127.0.0.1:45678/callback?code=x&state={state}")
             )
             .is_err());
+    }
+    #[test]
+    fn authorization_url_is_byte_capped() {
+        let manager = OAuthTunnelManager::new();
+        let long_url = format!(
+            "{}&padding={}",
+            auth_url("state-0123456789"),
+            "x".repeat(5000)
+        );
+        let err = manager
+            .register_session("claude", 45678, &long_url)
+            .expect_err("oversized authorization URL must fail closed");
+        assert!(err.to_string().contains("4096 byte"), "{err}");
+    }
+
+    #[test]
+    fn active_tunnel_sessions_are_bounded() {
+        let manager = OAuthTunnelManager::new();
+        for _ in 0..MAX_OAUTH_TUNNEL_SESSIONS {
+            manager
+                .register_session("claude", 45678, &auth_url("state-0123456789"))
+                .unwrap();
+        }
+        let err = manager
+            .register_session("claude", 45678, &auth_url("state-0123456789"))
+            .expect_err("65th active tunnel must be rejected");
+        assert!(err.to_string().contains("too many active"), "{err}");
+    }
+
+    #[test]
+    fn expired_tunnels_are_swept_on_registration() {
+        let manager = OAuthTunnelManager::with_ttl(Duration::from_millis(1));
+        manager
+            .register_session("claude", 45678, &auth_url("state-0123456789"))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        manager
+            .register_session("claude", 45678, &auth_url("state-0123456789"))
+            .unwrap();
+        assert_eq!(manager.sessions.lock().unwrap().len(), 1);
     }
 }

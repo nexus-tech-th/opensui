@@ -52,12 +52,61 @@ struct SealedEntry {
     consumed: bool,
 }
 
+/// Master-key bytes whose backing memory is explicitly overwritten on drop without
+/// relying on external crate dependencies.
+#[derive(Clone)]
+struct ZeroizedKey([u8; 32]);
+
+impl ZeroizedKey {
+    fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    fn as_mut_bytes(&mut self) -> &mut [u8; 32] {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizedKey {
+    fn drop(&mut self) {
+        secure_zero_bytes(&mut self.0);
+    }
+}
+
+/// Hex-encoded key material whose string backing memory is overwritten on drop.
+struct ZeroizedString(String);
+
+impl ZeroizedString {
+    fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizedString {
+    fn drop(&mut self) {
+        unsafe {
+            for byte in self.0.as_mut_vec().iter_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Isolated ChaCha20-Poly1305 local secret broker (v0).
 /// Keeps raw secrets encrypted in memory, issues HMAC-bound one-use references,
 /// and automatically registers every secret with `RedactionRegistry`.
 #[derive(Clone)]
 pub struct SecretBroker {
-    master_key: [u8; 32],
+    master_key: ZeroizedKey,
     entries: Arc<RwLock<HashMap<String, SealedEntry>>>,
     redaction: RedactionRegistry,
     persistence_path: Option<std::path::PathBuf>,
@@ -65,8 +114,8 @@ pub struct SecretBroker {
 
 impl SecretBroker {
     pub fn new(redaction: RedactionRegistry) -> Self {
-        let mut master_key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut master_key);
+        let mut master_key = ZeroizedKey::new([0u8; 32]);
+        rand::thread_rng().fill_bytes(master_key.as_mut_bytes());
         Self {
             master_key,
             entries: Arc::new(RwLock::new(HashMap::new())),
@@ -98,15 +147,15 @@ impl SecretBroker {
             let _ =
                 std::fs::set_permissions(master_key_path, std::fs::Permissions::from_mode(0o600));
         }
-        let mut master_key = [0u8; 32];
-        for (ix, chunk) in key_hex.as_bytes().chunks(2).take(32).enumerate() {
+        let mut master_key = ZeroizedKey::new([0u8; 32]);
+        for (ix, chunk) in key_hex.as_str().as_bytes().chunks(2).take(32).enumerate() {
             let hex = std::str::from_utf8(chunk).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "vault master key is not valid hex",
                 )
             })?;
-            master_key[ix] = u8::from_str_radix(hex, 16).map_err(|_| {
+            master_key.as_mut_bytes()[ix] = u8::from_str_radix(hex, 16).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "vault master key is not valid hex",
@@ -135,7 +184,7 @@ impl SecretBroker {
     }
 
     fn rehydrate_file_backed_redactions(&self) -> std::io::Result<()> {
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
         let guard = self.entries.read().expect("vault lock");
         for entry in guard.values() {
             if entry.consumed || entry.ciphertext.is_empty() || Utc::now() >= entry.expires_at {
@@ -209,7 +258,7 @@ impl SecretBroker {
         }
         self.redaction.register_secret(plaintext);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let ciphertext = cipher
@@ -285,7 +334,7 @@ impl SecretBroker {
             return Err(VaultError::ScopeMismatch);
         }
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
         let plain_bytes = cipher
             .decrypt(Nonce::from_slice(&entry.nonce), entry.ciphertext.as_ref())
             .map_err(|_| VaultError::Crypto)?;
@@ -335,7 +384,7 @@ impl SecretBroker {
             return Err(VaultError::ScopeMismatch);
         }
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
         let plain_bytes = cipher
             .decrypt(Nonce::from_slice(&entry.nonce), entry.ciphertext.as_ref())
             .map_err(|_| VaultError::Crypto)?;
@@ -363,7 +412,7 @@ impl SecretBroker {
         )
         .fetch_all(pool)
         .await?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.master_key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.master_key.as_bytes()));
         let mut registered = 0usize;
         for (nonce_hex, ciphertext_hex, expires_at) in rows {
             if vault_expiry_is_expired(&expires_at) {
@@ -381,7 +430,7 @@ impl SecretBroker {
     }
 
     fn compute_mac(&self, id: &str, scope: &SecretScope, expires_at: DateTime<Utc>) -> String {
-        let mut hasher = blake3::Hasher::new_keyed(&self.master_key);
+        let mut hasher = blake3::Hasher::new_keyed(self.master_key.as_bytes());
         hasher.update(id.as_bytes());
         hasher.update(b"|");
         hasher.update(scope.thread_id.as_bytes());
@@ -395,14 +444,18 @@ impl SecretBroker {
     }
 }
 
-fn read_or_create_master_key(master_key_path: &std::path::Path) -> std::io::Result<String> {
+fn read_or_create_master_key(master_key_path: &std::path::Path) -> std::io::Result<ZeroizedString> {
     match std::fs::read_to_string(master_key_path) {
-        Ok(existing) => validate_master_key_hex(&existing),
+        Ok(existing) => validate_master_key_hex(ZeroizedString::new(existing)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut key = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut key);
-            let encoded = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            secure_zero_bytes(&mut key);
+            let mut key = ZeroizedKey::new([0u8; 32]);
+            rand::thread_rng().fill_bytes(key.as_mut_bytes());
+            let encoded = ZeroizedString::new(
+                key.as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            );
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -413,13 +466,13 @@ fn read_or_create_master_key(master_key_path: &std::path::Path) -> std::io::Resu
             match options.open(master_key_path) {
                 Ok(mut file) => {
                     use std::io::Write;
-                    file.write_all(encoded.as_bytes())?;
+                    file.write_all(encoded.as_str().as_bytes())?;
                     file.sync_all()?;
                     Ok(encoded)
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     let existing = std::fs::read_to_string(master_key_path)?;
-                    validate_master_key_hex(&existing)
+                    validate_master_key_hex(ZeroizedString::new(existing))
                 }
                 Err(err) => Err(err),
             }
@@ -428,10 +481,10 @@ fn read_or_create_master_key(master_key_path: &std::path::Path) -> std::io::Resu
     }
 }
 
-fn validate_master_key_hex(existing: &str) -> std::io::Result<String> {
-    let trimmed = existing.trim();
+fn validate_master_key_hex(existing: ZeroizedString) -> std::io::Result<ZeroizedString> {
+    let trimmed = existing.as_str().trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(trimmed.to_string())
+        Ok(ZeroizedString::new(trimmed.to_string()))
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -540,7 +593,7 @@ mod tests {
         let reg = RedactionRegistry::new();
         let broker = SecretBroker::new(reg.clone());
         let plaintext = "restart-secret-canary-123456";
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&broker.master_key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(broker.master_key.as_bytes()));
         let nonce = [7u8; 12];
         let ciphertext = cipher
             .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
@@ -632,7 +685,7 @@ mod tests {
 
         let db = opensui_db::Database::connect_in_memory().await.unwrap();
         let broker = SecretBroker::new(fresh.clone());
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&broker.master_key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(broker.master_key.as_bytes()));
         let nonce = [8u8; 12];
         let ciphertext = cipher
             .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
@@ -668,11 +721,9 @@ mod tests {
                 .is_err(),
             "vault must refuse secrets shorter than 6 bytes that redaction skips"
         );
-        assert!(
-            broker
-                .store_secret(scope.clone(), "   ab   ", Duration::minutes(5), false)
-                .is_err()
-        );
+        assert!(broker
+            .store_secret(scope.clone(), "   ab   ", Duration::minutes(5), false)
+            .is_err());
         assert!(
             broker
                 .store_secret(scope.clone(), "ab    cd", Duration::minutes(5), false)
@@ -697,7 +748,9 @@ mod tests {
             .store_secret(scope, "a b c d e f", Duration::minutes(5), false)
             .unwrap();
         assert!(!accepted.id.is_empty());
-        assert!(registry.redact_text("a b c d e f").contains("[REDACTED_SECRET]"));
+        assert!(registry
+            .redact_text("a b c d e f")
+            .contains("[REDACTED_SECRET]"));
 
         let sys_ref = broker
             .store_secret(
@@ -734,5 +787,19 @@ mod tests {
             registry.redact_text("ephemeral-only-secret-canary-999"),
             "ephemeral-only-secret-canary-999"
         );
+    }
+    #[test]
+    fn zeroized_key_drop_overwrites_master_key_bytes() {
+        let layout = std::alloc::Layout::new::<ZeroizedKey>();
+        assert_eq!(layout.size(), 32);
+        unsafe {
+            let raw = std::alloc::alloc(layout) as *mut ZeroizedKey;
+            assert!(!raw.is_null());
+            raw.write(ZeroizedKey::new([0xA5; 32]));
+            std::ptr::drop_in_place(raw);
+            let bytes = std::slice::from_raw_parts(raw as *const u8, 32);
+            assert!(bytes.iter().all(|byte| *byte == 0));
+            std::alloc::dealloc(raw as *mut u8, layout);
+        }
     }
 }
