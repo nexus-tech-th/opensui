@@ -125,6 +125,29 @@ describe('Team Projects workspace', () => {
     expect(await screen.findAllByText('Auto-start')).not.toHaveLength(0);
   });
 
+
+  it('demo mode renders fallback projects and saves roster/routing locally without network writes', async () => {
+    const daemon = installFakeDaemon();
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<ProjectsView />);
+    await harness.ready('demo');
+
+    const parity = await screen.findByRole('button', { name: 'Select project Mobile Parity' });
+    expect(within(parity).getByText('@parity')).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/projects')).toHaveLength(0);
+
+    fireEvent.click(await screen.findByLabelText('Assign Aqua to project'));
+    fireEvent.change(screen.getByLabelText('Project role for Aqua'), { target: { value: 'Mobile QA' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save roster/ }));
+    await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByText('Aqua')).toBeTruthy());
+    expect(daemon.callsTo('PUT', '/api/projects/proj_parity/agents')).toHaveLength(0);
+
+    fireEvent.change(screen.getByLabelText('LINE start confirmation'), { target: { value: 'auto_start' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save routing/ }));
+    await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByText('Auto-start')).toBeTruthy());
+    expect(daemon.callsTo('PATCH', '/api/projects/proj_parity')).toHaveLength(0);
+  });
+
   it('resolves a pending LINE project confirmation with Approve & Start', async () => {
     const daemon = installFakeDaemon();
     seedProjects(daemon);

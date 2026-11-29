@@ -26,6 +26,13 @@ function missing(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
 }
 
+function scrubChannelSecrets(channel: LineChannelRecord): LineChannelRecord {
+  const scrubbed = { ...channel } as LineChannelRecord & { channel_secret?: string; channel_access_token?: string };
+  delete scrubbed.channel_secret;
+  delete scrubbed.channel_access_token;
+  return scrubbed;
+}
+
 export function useLineChannelsData() {
   const { state, notify } = useWorkspace();
   const [channels, setChannels] = useState<LineChannelRecord[]>([]);
@@ -75,7 +82,7 @@ export function useLineChannelsData() {
     if (!mountedRef.current) return;
     const errors: string[] = [];
     const channelsMissing = channelsResult.status === 'rejected' && missing(channelsResult.reason);
-    if (channelsResult.status === 'fulfilled') setChannels(channelsResult.value.channels ?? []);
+    if (channelsResult.status === 'fulfilled') setChannels((channelsResult.value.channels ?? []).map(scrubChannelSecrets));
     else if (!channelsMissing) errors.push(describe(channelsResult.reason));
     if (groupsResult.status === 'fulfilled') setGroups(groupsResult.value.groups ?? []);
     else if (missing(groupsResult.reason)) {
@@ -113,8 +120,9 @@ export function useLineChannelsData() {
     runMutation('line-channel:create', `LINE OA channel “${input.name}” saved.`, async () => {
       if (state.connectionMode === 'live') {
         const reply = await api.createLineChannel(input);
-        setChannels((current) => [reply.channel, ...current.filter((channel) => channel.id !== reply.channel.id)]);
-        return reply.channel;
+        const channel = scrubChannelSecrets(reply.channel);
+        setChannels((current) => [channel, ...current.filter((item) => item.id !== channel.id)]);
+        return channel;
       }
       const now = isoNow();
       const id = uid('line_chan');
@@ -147,29 +155,27 @@ export function useLineChannelsData() {
     runMutation(`line-channel:${channelId}`, `LINE OA channel “${input.name ?? channelId}” updated.`, async () => {
       if (state.connectionMode === 'live') {
         const reply = await api.updateLineChannel(channelId, input);
-        setChannels((current) => current.map((channel) => channel.id === channelId ? reply.channel : channel));
-        return reply.channel;
+        const updatedChannel = scrubChannelSecrets(reply.channel);
+        setChannels((current) => current.map((channel) => channel.id === channelId ? updatedChannel : channel));
+        return updatedChannel;
       }
-      let updated: LineChannelRecord | null = null;
-      setChannels((current) => current.map((channel) => {
-        if (channel.id !== channelId) return channel;
-        const {
-          channel_secret: _secret,
-          channel_access_token: _token,
-          ...safe
-        } = input;
-        updated = {
-          ...channel,
-          ...safe,
-          channel_secret_stored: channel.channel_secret_stored || Boolean(input.channel_secret),
-          channel_access_token_stored: channel.channel_access_token_stored || Boolean(input.channel_access_token),
-          updated_at: isoNow(),
-        };
-        return updated;
-      }));
-      if (!updated) throw new Error('Channel is no longer available');
+      const existing = channels.find((channel) => channel.id === channelId);
+      if (!existing) throw new Error('Channel is no longer available');
+      const {
+        channel_secret: _secret,
+        channel_access_token: _token,
+        ...safe
+      } = input;
+      const updated: LineChannelRecord = {
+        ...existing,
+        ...safe,
+        channel_secret_stored: existing.channel_secret_stored || Boolean(input.channel_secret),
+        channel_access_token_stored: existing.channel_access_token_stored || Boolean(input.channel_access_token),
+        updated_at: isoNow(),
+      };
+      setChannels((current) => current.map((channel) => channel.id === channelId ? updated : channel));
       return updated;
-    }), [runMutation, state.connectionMode]);
+    }), [channels, runMutation, state.connectionMode]);
 
   const deleteChannel = useCallback(async (channelId: string): Promise<boolean> => {
     const result = await runMutation(`line-channel:${channelId}:delete`, 'LINE OA channel deleted.', async () => {
@@ -187,15 +193,12 @@ export function useLineChannelsData() {
         setGroups((current) => current.map((group) => group.id === groupId ? reply.group : group));
         return reply.group;
       }
-      let updated: ExternalChatGroupRecord | null = null;
-      setGroups((current) => current.map((group) => {
-        if (group.id !== groupId) return group;
-        updated = { ...group, ...input, updated_at: isoNow() };
-        return updated;
-      }));
-      if (!updated) throw new Error('Group is no longer available');
+      const existing = groups.find((group) => group.id === groupId);
+      if (!existing) throw new Error('Group is no longer available');
+      const updated: ExternalChatGroupRecord = { ...existing, ...input, updated_at: isoNow() };
+      setGroups((current) => current.map((group) => group.id === groupId ? updated : group));
       return updated;
-    }), [runMutation, state.connectionMode]);
+    }), [groups, runMutation, state.connectionMode]);
 
   const searchGroupMessages = useCallback(async (groupId: string, q = '', limit = 30): Promise<ExternalChatMessageRecord[]> => {
     if (state.connectionMode === 'live') {

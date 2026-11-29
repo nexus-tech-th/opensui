@@ -159,22 +159,19 @@ export function useProjectsData() {
         setProjects((current) => current.map((project) => project.id === projectId ? reply.project : project));
         return reply.project;
       }
-      let updated: ProjectSummary | null = null;
-      setProjects((current) => current.map((project) => {
-        if (project.id !== projectId) return project;
-        updated = {
-          ...project,
-          ...input,
-          description: input.description !== undefined ? input.description.trim() || null : project.description,
-          aliases: input.aliases ?? project.aliases,
-          tags: input.tags ?? project.tags,
-          updated_at: isoNow(),
-        };
-        return updated;
-      }));
-      if (!updated) throw new Error('Project is no longer available');
+      const existing = projects.find((project) => project.id === projectId);
+      if (!existing) throw new Error('Project is no longer available');
+      const updated: ProjectSummary = {
+        ...existing,
+        ...input,
+        description: input.description !== undefined ? input.description.trim() || null : existing.description,
+        aliases: input.aliases ?? existing.aliases,
+        tags: input.tags ?? existing.tags,
+        updated_at: isoNow(),
+      };
+      setProjects((current) => current.map((project) => project.id === projectId ? updated : project));
       return updated;
-    }), [runMutation, state.connectionMode]);
+    }), [projects, runMutation, state.connectionMode]);
 
   const saveProjectAgents = useCallback(async (projectId: string, assignments: ProjectAgentAssignmentInput[]): Promise<boolean> => {
     const result = await runMutation(`project:${projectId}:agents`, 'Project team roster saved.', async () => {

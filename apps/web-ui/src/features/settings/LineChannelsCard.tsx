@@ -26,7 +26,7 @@ function routingModeLabel(mode: LineRoutingMode): string {
 }
 
 function webhookUrl(channel: LineChannelRecord): string {
-  const path = channel.webhook_path ?? `/webhooks/line/${channel.id}`;
+  const path = channel.webhook_url ?? channel.webhook_path ?? `/webhooks/line/${channel.id}`;
   return path.startsWith('/') || /^https?:\/\//i.test(path) ? path : `/${path}`;
 }
 

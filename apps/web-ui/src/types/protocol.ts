@@ -1423,6 +1423,7 @@ export interface LineChannelRecord {
   has_channel_access_token?: boolean;
   enabled?: boolean;
   webhook_path?: string;
+  webhook_url?: string;
   created_at: string;
   updated_at: string;
 }

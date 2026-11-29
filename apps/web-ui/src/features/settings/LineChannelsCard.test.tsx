@@ -103,6 +103,39 @@ describe('LINE OA multi-agent channels settings', () => {
     expect(await screen.findByText('Company Group Hub')).toBeTruthy();
   });
 
+
+  it('demo mode uses local fallback channels and mutations without network writes or secret retention', async () => {
+    const daemon = installFakeDaemon();
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<LineChannelsCard />);
+    await harness.ready('demo');
+
+    expect(await screen.findByText('Kori Direct OA')).toBeTruthy();
+    expect(screen.getByText('Team Group Hub OA')).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/channels/line')).toHaveLength(0);
+
+    const editor = within(screen.getByRole('form', { name: 'Add LINE OA channel' }));
+    fillCommonChannelFields(editor, 'Offline Preview OA');
+    fireEvent.change(editor.getByLabelText('Bound droplet'), { target: { value: 'agent_kori' } });
+    const secret = editor.getByLabelText('Channel secret') as HTMLInputElement;
+    const token = editor.getByLabelText('Channel access token') as HTMLInputElement;
+    fireEvent.change(secret, { target: { value: 'offline-secret' } });
+    fireEvent.change(token, { target: { value: 'offline-token' } });
+    fireEvent.click(editor.getByRole('button', { name: 'Create channel' }));
+
+    expect(await screen.findByText('Offline Preview OA')).toBeTruthy();
+    expect(secret.value).toBe('');
+    expect(token.value).toBe('');
+    expect(document.body.textContent).not.toContain('offline-secret');
+    expect(daemon.callsTo('POST', '/api/channels/line')).toHaveLength(0);
+
+    const group = screen.getByRole('article', { name: 'Shared LINE group OpenSUI Team Group' });
+    const projectSelect = within(group).getByLabelText('Default project for OpenSUI Team Group') as HTMLSelectElement;
+    fireEvent.change(projectSelect, { target: { value: 'proj_parity' } });
+    await waitFor(() => expect(projectSelect.value).toBe('proj_parity'));
+    expect(daemon.callsTo('PATCH', '/api/channels/groups/line_group_team')).toHaveLength(0);
+  });
+
   it('copies the exact webhook URL and displays only vault stored/missing badges', async () => {
     const daemon = installFakeDaemon();
     seedLineData(daemon);
