@@ -313,10 +313,12 @@ fn finish_status(app: &mut InstalledApplication, complete: bool, invalidate_prob
     } else {
         match app.status {
             ApplicationStatus::Disabled | ApplicationStatus::NeedsCredentials => {
-                if app.discovered_tools.is_empty() {
-                    ApplicationStatus::NotTested
-                } else {
+                if app.last_error.is_some() {
+                    ApplicationStatus::Error
+                } else if app.last_probed_at.is_some() || !app.discovered_tools.is_empty() {
                     ApplicationStatus::Connected
+                } else {
+                    ApplicationStatus::NotTested
                 }
             }
             other => other,
@@ -611,12 +613,12 @@ impl OrchestratorEngine {
         validate_metadata_secret_free(&app, self.redaction(), &supplied)?;
 
         let wiring_changed = wiring_context_hash(&current) != wiring_context_hash(&app);
-        let clear =
-            input.clear_credentials.unwrap_or(false) || !credentials_required(app.auth_kind);
         let old_bindings = self
             .db()
             .list_application_credential_bindings(application_id)
             .await?;
+        let clear = input.clear_credentials.unwrap_or(false)
+            || (!credentials_required(app.auth_kind) && !old_bindings.is_empty());
         let mut merged: BTreeMap<String, NewApplicationCredentialBinding> = BTreeMap::new();
         if !clear && !wiring_changed {
             for binding in old_bindings.iter() {
@@ -877,7 +879,9 @@ impl OrchestratorEngine {
                 .application_tool_grant_is_current(snapshot, tool_name, wiring)
                 .await?
             {
-                return Err(invalid("application permissions changed before the tool call"));
+                return Err(invalid(
+                    "application permissions changed before the tool call",
+                ));
             }
         }
         let mut outcome = call_mcp_application_tool(snapshot, &credentials, tool_name, arguments)
@@ -1184,7 +1188,7 @@ mod tests {
     }
 
     async fn notes_server(
-        secret: &'static str,
+        bearer: Option<&'static str>,
     ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -1198,8 +1202,9 @@ mod tests {
                 let counted = Arc::clone(&counted);
                 tokio::spawn(async move {
                     let raw = read_request(&mut stream).await;
-                    let authorized = raw.lines().any(|line| {
-                        line.eq_ignore_ascii_case(&format!("authorization: Bearer {secret}"))
+                    let authorized = bearer.is_none_or(|secret| {
+                        let header = format!("authorization: Bearer {secret}");
+                        raw.lines().any(|line| line.eq_ignore_ascii_case(&header))
                     });
                     let body_start = raw.find("\r\n\r\n").map(|ix| ix + 4).unwrap_or(raw.len());
                     let rpc: Value =
@@ -1273,7 +1278,7 @@ mod tests {
 
     #[tokio::test]
     async fn credential_lifecycle_restart_rotation_acl_permissions_and_delete() {
-        let (url, calls, server) = notes_server(SECRET).await;
+        let (url, calls, server) = notes_server(Some(SECRET)).await;
         let root = tempfile::tempdir().unwrap();
         let first = engine(root.path()).await;
         let input: CreateApplicationInput = serde_json::from_value(json!({
@@ -1583,9 +1588,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn editing_credentialless_application_preserves_discovery_and_tool_grants() {
+        let (url, _, server) = notes_server(None).await;
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path()).await;
+        let input = serde_json::from_value(json!({
+            "name":"Notes", "transport":"http", "url":url, "auth_kind":"none"
+        }))
+        .unwrap();
+        let app = engine.create_application(input).await.unwrap();
+        let (probed, _) = engine.probe_application(&app.id).await.unwrap();
+        engine
+            .set_application_agent_tools(&app.id, vec!["read_note".into()])
+            .await
+            .unwrap();
+
+        let edit = serde_json::from_value(json!({
+            "name":"Shared Notes", "agent_access_mode":"selected_agents", "allowed_agent_ids":[]
+        }))
+        .unwrap();
+        let edited = engine.update_application(&app.id, edit).await.unwrap();
+        assert_eq!(edited.status, ApplicationStatus::Connected);
+        assert_eq!(edited.last_probed_at, probed.last_probed_at);
+        assert_eq!(edited.discovered_tools, probed.discovered_tools);
+        assert_eq!(
+            engine.application_agent_tools(&app.id).await.unwrap(),
+            ["read_note"]
+        );
+        server.abort();
+        let _ = server.await;
+        assert!(engine.probe_application(&app.id).await.is_err());
+        let pause = serde_json::from_value(json!({"enabled":false})).unwrap();
+        engine.update_application(&app.id, pause).await.unwrap();
+        let resume = serde_json::from_value(json!({"enabled":true})).unwrap();
+        let resumed = engine.update_application(&app.id, resume).await.unwrap();
+        assert_eq!(resumed.status, ApplicationStatus::Error);
+        assert!(resumed.last_error.is_some());
+    }
+
+    #[tokio::test]
     async fn wiring_change_invalidates_old_credentials_until_explicitly_rotated() {
-        let (first_url, first_calls, first_server) = notes_server(SECRET).await;
-        let (second_url, second_calls, second_server) = notes_server(SECRET).await;
+        let (first_url, first_calls, first_server) = notes_server(Some(SECRET)).await;
+        let (second_url, second_calls, second_server) = notes_server(Some(SECRET)).await;
         let root = tempfile::tempdir().unwrap();
         let engine = engine(root.path()).await;
         let input: CreateApplicationInput = serde_json::from_value(json!({

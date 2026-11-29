@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../lib/api';
-import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, demoApplicationHeaderPrefixes } from '../../lib/demo-data';
+import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, demoApplicationHeaderPrefixes, demoApplicationWiringChanged } from '../../lib/demo-data';
 import { isoNow, uid } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type {
@@ -35,11 +35,11 @@ function requiresCredentials(application: Pick<InstalledApplication, 'auth_kind'
   return application.auth_kind === 'api_key' || application.auth_kind === 'oauth_link';
 }
 
-function deriveStatus(application: Pick<InstalledApplication, 'enabled' | 'auth_kind' | 'has_credentials' | 'discovered_tools' | 'last_error'>): InstalledApplication['status'] {
+function deriveStatus(application: Pick<InstalledApplication, 'enabled' | 'auth_kind' | 'has_credentials' | 'discovered_tools' | 'last_error' | 'last_probed_at'>): InstalledApplication['status'] {
   if (!application.enabled) return 'disabled';
   if (requiresCredentials(application) && !application.has_credentials) return 'needs_credentials';
   if (application.last_error) return 'error';
-  return application.discovered_tools.length > 0 ? 'connected' : 'not_tested';
+  return application.last_probed_at || application.discovered_tools.length > 0 ? 'connected' : 'not_tested';
 }
 
 function upsertApplication(items: InstalledApplication[], application: InstalledApplication): InstalledApplication[] {
@@ -53,18 +53,6 @@ function withoutSecretFields(body: UpdateApplicationRequest): Omit<UpdateApplica
   delete clean.credentials;
   delete clean.clear_credentials;
   return clean;
-}
-
-function sameStringList(left: string[], right: string[]): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function destinationChanged(existing: InstalledApplication, body: UpdateApplicationRequest): boolean {
-  if (body.transport !== undefined && body.transport !== existing.transport) return true;
-  if (body.url !== undefined && body.url !== existing.url) return true;
-  if (body.command !== undefined && body.command !== existing.command) return true;
-  if (body.args !== undefined && !sameStringList(body.args, existing.args)) return true;
-  return false;
 }
 
 function sortedExactTools(tools: string[]): string[] {
@@ -196,17 +184,18 @@ export function useApplicationsData(): ApplicationsData {
     if (!existing) throw new Error('This application is no longer installed.');
     invalidatePendingListResponses();
     const rotated = Object.values(body.credentials ?? {}).some(Boolean);
-    const changedDestination = destinationChanged(existing, body);
+    const wiringChanged = demoApplicationWiringChanged(existing, body);
+    const resetTools = wiringChanged || rotated || body.clear_credentials;
     const updated: InstalledApplication = {
       ...existing,
       ...withoutSecretFields(body),
       credential_keys: [...new Set([...existing.credential_keys, ...Object.keys(body.credentials ?? {}), ...Object.keys(body.header_prefixes ?? {})])],
-      has_credentials: body.clear_credentials ? false : rotated ? true : existing.has_credentials,
-      ...(changedDestination ? { discovered_tools: [], last_probed_at: null, last_error: null } : {}),
+      has_credentials: !body.clear_credentials && (rotated || (!wiringChanged && existing.has_credentials)),
+      ...(resetTools ? { discovered_tools: [], last_probed_at: null, last_error: null } : {}),
       updated_at: isoNow(),
     };
     updated.status = deriveStatus(updated);
-    if (changedDestination) delete demoAgentToolsRef.current[appId];
+    if (resetTools) delete demoAgentToolsRef.current[appId];
     setApplications((current) => current.map((item) => (item.id === appId ? updated : item)));
     return updated;
   }, [applications, invalidatePendingListResponses, state.connectionMode]);
@@ -265,9 +254,13 @@ export function useApplicationsData(): ApplicationsData {
       return { tools: sortedExactTools(reply.tools ?? exactTools) };
     }
     if (state.connectionMode !== 'demo') throw unavailableInMode();
+    const discovered = applications.find((app) => app.id === appId)?.discovered_tools;
+    if (!discovered || exactTools.some((name) => !discovered.some((tool) => tool.name === name))) {
+      throw new Error('Only currently discovered tools can be allowed.');
+    }
     demoAgentToolsRef.current = { ...demoAgentToolsRef.current, [appId]: exactTools };
     return { tools: exactTools };
-  }, [state.connectionMode]);
+  }, [applications, state.connectionMode]);
 
   return {
     applications,

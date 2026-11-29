@@ -5,7 +5,7 @@
 import { render, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
-import { demoApplicationHeaderPrefixes, createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, defaultDroplet } from '../lib/demo-data';
+import { demoApplicationHeaderPrefixes, demoApplicationWiringChanged, createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, defaultDroplet } from '../lib/demo-data';
 import { useWorkspace, WorkspaceProvider, type ConnectionMode } from '../state/workspace';
 import type {
   Agent,
@@ -514,6 +514,9 @@ export function createFakeDaemon() {
             return json({ error: 'tools_must_be_exact_names' }, 400);
           }
           const tools = [...new Set(body.tools as string[])].sort();
+          if (tools.some((name) => !application.discovered_tools.some((tool) => tool.name === name))) {
+            return json({ error: 'tools_not_in_current_discovery' }, 400);
+          }
           data.applicationToolGrants[applicationId] = tools;
           return json({ tools });
         }
@@ -522,17 +525,9 @@ export function createFakeDaemon() {
         const body = (call.body ?? {}) as UpdateApplicationRequest;
         const credentials = body.credentials ?? {};
         const rotated = Object.values(credentials).some((value) => Boolean(value));
-        const changedDestination = Boolean(
-          (body.transport !== undefined && body.transport !== application.transport)
-          || (body.url !== undefined && body.url !== application.url)
-          || (body.command !== undefined && body.command !== application.command)
-          || (body.args !== undefined && (body.args.length !== application.args.length || body.args.some((value, index) => value !== application.args[index]))),
-        );
-        if (body.clear_credentials) {
-          application.has_credentials = false;
-        } else if (rotated) {
-          application.has_credentials = true;
-        }
+        const wiringChanged = demoApplicationWiringChanged(application, body);
+        const resetTools = wiringChanged || rotated || body.clear_credentials;
+        application.has_credentials = !body.clear_credentials && (rotated || (!wiringChanged && application.has_credentials));
         const credentialKeys = [...new Set([
           ...application.credential_keys,
           ...Object.keys(credentials),
@@ -547,7 +542,7 @@ export function createFakeDaemon() {
           has_credentials: application.has_credentials,
           updated_at: now(),
         });
-        if (changedDestination) {
+        if (resetTools) {
           application.discovered_tools = [];
           application.last_probed_at = null;
           application.last_error = null;
@@ -555,8 +550,9 @@ export function createFakeDaemon() {
         }
         if (!application.enabled) application.status = 'disabled';
         else if ((application.auth_kind === 'api_key' || application.auth_kind === 'oauth_link') && !application.has_credentials) application.status = 'needs_credentials';
-        else if (changedDestination) application.status = 'not_tested';
-        else if (application.status === 'disabled' || application.status === 'needs_credentials') application.status = application.discovered_tools.length ? 'connected' : 'not_tested';
+        else if (resetTools) application.status = 'not_tested';
+        else if (application.last_error) application.status = 'error';
+        else if (application.status === 'disabled' || application.status === 'needs_credentials') application.status = application.last_probed_at || application.discovered_tools.length ? 'connected' : 'not_tested';
         return json({ application });
       }
       if (!action && call.method === 'DELETE') {

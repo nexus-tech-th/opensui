@@ -476,13 +476,56 @@ describe('Applications Hub', () => {
     expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(0);
   });
 
+  it('closes the editor on sign-out and discards a late save before it can start a probe', async () => {
+    let releaseReceipt!: () => void;
+    const pendingReceipt = new Promise<void>((resolve) => { releaseReceipt = resolve; });
+    daemon.on('POST /api/applications', async (call) => {
+      const committed = await daemon.builtIn(call);
+      await pendingReceipt;
+      return committed;
+    });
+    daemon.on('GET /api/agents', () => daemon.callsTo('POST', '/api/auth/logout').length
+      ? json({ error: 'unauthorized' }, 401) : json(daemon.data.agents));
+    const harness = await renderApplications();
+    fireEvent.click(screen.getByRole('button', { name: /Custom App/ }));
+    const dialog = within(await screen.findByRole('dialog'));
+    fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Private workspace app' } });
+    fireEvent.change(dialog.getByLabelText(/MCP server URL/), { target: { value: 'https://example.test/mcp' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save & Test Connection' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1));
+    const saved = daemon.data.applications.find((app) => app.name === 'Private workspace app')!;
+    await act(async () => { await harness.value().signOut(); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    await act(async () => { releaseReceipt(); });
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('Private workspace app')).toBeNull();
+    expect(daemon.callsTo('POST', `/api/applications/${saved.id}/probe`)).toHaveLength(0);
+    expect(harness.value().state.notices.some((notice) => notice.message.includes(saved.name))).toBe(false);
+  });
+
+  it('can revoke a stored grant even after discovery returns no tools', async () => {
+    const github = daemon.data.applications.find((app) => app.id === 'app_github')!;
+    github.discovered_tools = [];
+    daemon.data.applicationToolGrants[github.id] = ['retired_tool'];
+    await renderApplications();
+    const card = within(installedCard(github.id));
+    fireEvent.click(card.getByText('Discovered tools (0)'));
+    const stale = await card.findByRole('checkbox', { name: 'Allow retired_tool' }) as HTMLInputElement;
+    expect(stale.checked).toBe(true);
+    expect(card.getByText('0 of 0 discovered tools allowed.')).toBeTruthy();
+    fireEvent.click(stale);
+    fireEvent.click(card.getByRole('button', { name: 'Save tool permissions' }));
+    await waitFor(() => expect(daemon.data.applicationToolGrants[github.id]).toEqual([]));
+    expect(card.queryByText('retired_tool')).toBeNull();
+  });
 
   it('loads deny-all tool permissions and saves sorted exact names for allow and revoke', async () => {
     await renderApplications();
     const card = installedCard('app_github');
     await waitFor(() => expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(1));
     expect(await within(card).findByText(/No tools currently allowed/)).toBeTruthy();
-    expect(within(card).getByText(/0 of 3 tools can be called/)).toBeTruthy();
+    expect(within(card).getByText(/0 of 3 discovered tools allowed/)).toBeTruthy();
     expect(within(card).getAllByText('Read-like action')).toHaveLength(2);
     expect(within(card).getByText('May affect external services')).toBeTruthy();
 
@@ -497,7 +540,7 @@ describe('Applications Hub', () => {
     expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[0].body).toEqual({
       tools: ['github_search', 'github_update'],
     });
-    expect(await within(card).findByText(/2 of 3 tools can be called/)).toBeTruthy();
+    expect(await within(card).findByText(/2 of 3 discovered tools allowed/)).toBeTruthy();
 
     fireEvent.click(update);
     fireEvent.click(within(card).getByRole('button', { name: 'Save tool permissions' }));
@@ -505,7 +548,7 @@ describe('Applications Hub', () => {
     expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[1].body).toEqual({
       tools: ['github_search'],
     });
-    expect(await within(card).findByText(/1 of 3 tools can be called/)).toBeTruthy();
+    expect(await within(card).findByText(/1 of 3 discovered tools allowed/)).toBeTruthy();
   });
 
   it('reports tool permission load errors and retries them', async () => {
@@ -537,7 +580,7 @@ describe('Applications Hub', () => {
     fireEvent.click(within(card).getByRole('button', { name: 'Retry save' }));
     await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(2));
     expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[1].body).toEqual({ tools: ['github_search'] });
-    expect(await within(card).findByText(/1 of 3 tools can be called/)).toBeTruthy();
+    expect(await within(card).findByText(/1 of 3 discovered tools allowed/)).toBeTruthy();
   });
 
   it('keeps demo tool permissions local without real agent-tool calls', async () => {
@@ -551,12 +594,12 @@ describe('Applications Hub', () => {
 
     fireEvent.click(within(card).getByRole('checkbox', { name: 'Allow github_search' }));
     fireEvent.click(within(card).getByRole('button', { name: 'Save tool permissions' }));
-    expect(await within(card).findByText(/1 of 3 tools can be called/)).toBeTruthy();
+    expect(await within(card).findByText(/1 of 3 discovered tools allowed/)).toBeTruthy();
     expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(0);
 
     fireEvent.click(screen.getByRole('tab', { name: /App Directory/ }));
     fireEvent.click(screen.getByRole('tab', { name: /Installed Apps/ }));
-    expect(await within(installedCard('app_github')).findByText(/1 of 3 tools can be called/)).toBeTruthy();
+    expect(await within(installedCard('app_github')).findByText(/1 of 3 discovered tools allowed/)).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(0);
   });
 
@@ -582,4 +625,23 @@ describe('Applications Hub', () => {
     expect(within(card).getByText('Not Tested')).toBeTruthy();
   });
 
+  it.each(['demo', 'live'] as const)('requires new tool grants after rotating credentials in %s', async (mode) => {
+    daemon.setOffline(mode === 'demo');
+    const harness = renderWithWorkspace(<ApplicationsView />);
+    await harness.ready(mode);
+    await screen.findByText('GitHub');
+    const card = within(installedCard('app_github'));
+    fireEvent.click(await card.findByRole('checkbox', { name: 'Allow github_search' }));
+    fireEvent.click(card.getByRole('button', { name: 'Save tool permissions' }));
+    await card.findByText('1 of 3 discovered tools allowed.');
+
+    fireEvent.click(card.getByRole('button', { name: 'Configure' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    fireEvent.change(dialog.getByLabelText(/GitHub personal access token/), { target: { value: 'replacement-test-only' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await card.findByText('Not Tested');
+    fireEvent.click(card.getByRole('button', { name: 'Test & Discover' }));
+    await card.findByText('0 of 3 discovered tools allowed.');
+    expect((card.getByRole('checkbox', { name: 'Allow github_search' }) as HTMLInputElement).checked).toBe(false);
+  });
 });

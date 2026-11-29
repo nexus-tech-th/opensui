@@ -38,6 +38,7 @@ import type {
   SuiDropletConfig,
   Thread,
   ThreadMessage,
+  UpdateApplicationRequest,
 } from '../types/protocol';
 import { crockfordBase32Code, isoNow, uid } from './utils';
 import { groupPairingCode, PAIRING_CODE_LENGTH } from './wire';
@@ -224,6 +225,17 @@ export function createDemoMissions(): MissionSummaryDto[] {
 
 export function demoApplicationHeaderPrefixes(fields: ApplicationCredentialField[]): Record<string, string> {
   return Object.fromEntries(fields.filter((field) => field.target === 'header').map((field) => [field.key, field.header_prefix ?? '']));
+}
+
+export function demoApplicationWiringChanged(app: InstalledApplication, patch: UpdateApplicationRequest): boolean {
+  const { args, header_prefixes: prefixes } = patch;
+  return (patch.transport !== undefined && patch.transport !== app.transport)
+    || (patch.url !== undefined && patch.url !== app.url)
+    || (patch.command !== undefined && patch.command !== app.command)
+    || (patch.auth_kind !== undefined && patch.auth_kind !== app.auth_kind)
+    || (args !== undefined && (args.length !== app.args.length || args.some((arg, i) => arg !== app.args[i])))
+    || (prefixes !== undefined && (Object.keys(prefixes).length !== Object.keys(app.header_prefixes).length
+      || Object.entries(prefixes).some(([key, prefix]) => app.header_prefixes[key] !== prefix)));
 }
 
 export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {

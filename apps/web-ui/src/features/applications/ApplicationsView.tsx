@@ -197,7 +197,7 @@ function InstalledApplicationCard({ application, entry, busyAction, loadAgentToo
               {application.last_error && <p className="mt-2 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs text-bad">{application.last_error}</p>}
             </div>
           </div>
-          {application.discovered_tools.length > 0 && (
+          {(application.discovered_tools.length > 0 || application.last_probed_at !== null) && (
             <details className="mt-3 rounded-xl border border-line bg-sunken/60 px-3 py-1.5">
               <summary className="flex min-h-11 cursor-pointer list-none items-center gap-1.5 text-[12.5px] font-semibold text-ink-2 md:min-h-8"><ChevronDown className="size-3.5" /> Discovered tools ({application.discovered_tools.length})</summary>
               <ApplicationToolPermissions application={application} loadAgentTools={loadAgentTools} saveAgentTools={saveAgentTools} />
@@ -278,6 +278,11 @@ function CatalogCard({ entry, installed, onInstall, onCopy, onOpenDocs }: {
 }
 
 export function ApplicationsView() {
+  const { state } = useWorkspace();
+  return <ApplicationsPanel key={state.connectionMode} />;
+}
+
+function ApplicationsPanel() {
   const { state, notify } = useWorkspace();
   const applicationsData = useApplicationsData();
   const { applications, catalog, loading, error, unsupported } = applicationsData;
@@ -287,6 +292,12 @@ export function ApplicationsView() {
   const [editor, setEditor] = useState<ApplicationEditorTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const defaultTabChosen = useRef(false);
+  const active = useRef(true);
+
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
   useEffect(() => {
     if (defaultTabChosen.current || loading) return;
@@ -312,9 +323,9 @@ export function ApplicationsView() {
     setBusyAction(key);
     try {
       await task();
-      notify(success, 'success');
+      if (active.current) notify(success, 'success');
     } catch (taskError) {
-      notify(applicationError(taskError, 'The application action failed.'), 'error');
+      if (active.current) notify(applicationError(taskError, 'The application action failed.'), 'error');
     } finally {
       setBusyAction(null);
     }
@@ -324,9 +335,9 @@ export function ApplicationsView() {
     setBusyAction(`probe:${application.id}`);
     try {
       const reply = await applicationsData.probeApplication(application);
-      notify(reply.summary, 'success');
+      if (active.current) notify(reply.summary, 'success');
     } catch (probeError) {
-      notify(applicationError(probeError, `Unable to test ${application.name}.`), 'error');
+      if (active.current) notify(applicationError(probeError, `Unable to test ${application.name}.`), 'error');
     } finally {
       setBusyAction(null);
     }

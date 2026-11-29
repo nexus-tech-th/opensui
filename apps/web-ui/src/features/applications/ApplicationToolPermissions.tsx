@@ -41,7 +41,6 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
 
   useEffect(() => {
     const request = ++requestRef.current;
-    let active = true;
     setLoadState('loading');
     setLoadError(null);
     setSaveError(null);
@@ -50,28 +49,27 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
     setSelectedTools([]);
     loadAgentTools(application.id)
       .then((reply) => {
-        if (!active || request !== requestRef.current) return;
+        if (request !== requestRef.current) return;
         const tools = sortedExactTools(reply.tools);
         setServerTools(tools);
         setSelectedTools(tools);
         setLoadState('ready');
       })
       .catch((error) => {
-        if (!active || request !== requestRef.current) return;
+        if (request !== requestRef.current) return;
         setLoadError(applicationError(error, 'Unable to load tool permissions.'));
         setLoadState('error');
       });
     return () => {
-      active = false;
+      requestRef.current += 1;
     };
   }, [application.id, destinationKey, loadAgentTools, reloadNonce]);
 
   const discoveredByName = new Map(application.discovered_tools.map((tool) => [tool.name, tool]));
   const rowNames = sortedExactTools([...discoveredByName.keys(), ...serverTools]);
   const dirty = loadState === 'ready' && !sameTools(selectedTools, serverTools);
-  const callableSummary = dirty
-    ? `${serverTools.length} of ${rowNames.length} tools can be called now; ${selectedTools.length} selected unsaved.`
-    : `${serverTools.length} of ${rowNames.length} tools can be called.`;
+  const grantedCount = serverTools.filter((name) => discoveredByName.has(name)).length;
+  const hasUnavailableSelection = selectedTools.some((name) => !discoveredByName.has(name));
 
   const toggleTool = (toolName: string) => {
     setSaveError(null);
@@ -81,7 +79,7 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
   };
 
   const save = async () => {
-    if (!dirty || saving) return;
+    if (!dirty || saving || hasUnavailableSelection) return;
     const request = requestRef.current;
     setSaving(true);
     setSaveError(null);
@@ -104,7 +102,7 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
     <div className="grid gap-2 pb-2" data-tool-permissions={application.id}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-[12.5px] font-semibold text-ink">Tools droplets may use</h4>
-        {loadState === 'ready' && <span className="hint" aria-live="polite">{callableSummary}</span>}
+        {loadState === 'ready' && <span className="hint" aria-live="polite">{grantedCount} of {discoveredByName.size} discovered tools allowed.</span>}
       </div>
       <p className="hint">
         Exact tool names only. Grants compose with per-droplet application access and Rust permission ceilings; they never widen either. MCP annotations are untrusted, so impact labels are conservative name-based hints.
@@ -167,8 +165,8 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
             <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{saveError}</div>
           )}
           <div className="flex flex-wrap items-center justify-end gap-2">
-            {dirty && <span className="hint mr-auto">Unsaved permission changes</span>}
-            <button type="button" onClick={() => void save()} disabled={!dirty || saving} className={cx('outline-button min-h-11 px-3 text-xs md:min-h-8', dirty && 'border-accent-line text-accent')}>
+            {dirty && <span className="hint mr-auto">{hasUnavailableSelection ? 'Uncheck unavailable tools before saving.' : 'Unsaved permission changes'}</span>}
+            <button type="button" onClick={() => void save()} disabled={!dirty || saving || hasUnavailableSelection} className={cx('outline-button min-h-11 px-3 text-xs md:min-h-8', dirty && 'border-accent-line text-accent')}>
               {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
               {saving ? 'Saving…' : saveError ? 'Retry save' : 'Save tool permissions'}
             </button>

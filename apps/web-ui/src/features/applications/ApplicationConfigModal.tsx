@@ -248,16 +248,19 @@ export function ApplicationConfigModal({
         };
         saved = await createApplication(body);
       }
+      if (!dialogRef.current) return;
       let tested = false;
       if (probeAfter) {
         setEditing(saved);
         setClearStoredKeys(false);
         try {
           const probe = await probeApplication(saved);
+          if (!dialogRef.current) return;
           setEditing(probe.application);
           tested = true;
           setProbeSummary(`${probe.summary} Discovered tools: ${probe.tools.map((tool) => tool.name).join(', ')}`);
         } catch (probeError) {
+          if (!dialogRef.current) return;
           setProbeSummary(`Saved, but the connection test failed: ${applicationError(probeError, 'probe failed')}`);
         }
       }
