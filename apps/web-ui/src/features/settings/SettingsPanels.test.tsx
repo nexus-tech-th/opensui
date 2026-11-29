@@ -79,13 +79,23 @@ describe('settings category tabs', () => {
     expect(screen.getByRole('tab', { name: 'Providers & Accounts' }).getAttribute('aria-selected')).toBe('true');
   });
 
-  it('honors the LINE OA channels hash deep link by opening the integrations category', async () => {
+  it('honors both legacy and canonical LINE OA channels hash deep links', async () => {
     window.history.replaceState(null, '', `${window.location.pathname}#line-oa-channels`);
     await renderLive(<SettingsView />);
 
     expect(screen.getByRole('tab', { name: 'Channels & Integrations' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText('LINE OA multi-agent channels')).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Providers & Accounts' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Providers & Accounts' }));
+    expect(window.location.hash).toBe('#/settings');
+
+    act(() => {
+      window.location.hash = '#/settings/channels/line-oa-channels';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    expect(screen.getByRole('tab', { name: 'Channels & Integrations' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('LINE OA multi-agent channels')).toBeTruthy();
   });
 });
 

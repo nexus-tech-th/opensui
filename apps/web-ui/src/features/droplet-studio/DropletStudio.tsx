@@ -329,14 +329,22 @@ function StudioDialog() {
     setValidation(null);
   }, [workspacePath]);
 
-  const missing = [
+  const coreMissing = [
     !name.trim() && 'a name',
     !roleTitle.trim() && 'a role title',
     !provider && 'a provider',
     !model.trim() && 'a model',
     !isAbsoluteWorkspacePath(workspacePath) && 'a workspace path',
-    !prompt.trim() && 'standing instructions',
   ].filter((item): item is string => Boolean(item));
+  const policyMissing = [!prompt.trim() && 'standing instructions'].filter((item): item is string => Boolean(item));
+  const missing = [...coreMissing, ...policyMissing];
+  const firstMissingTab: StudioTab | null = coreMissing.length > 0 ? 'core' : policyMissing.length > 0 ? 'policy' : null;
+  const tabMissingCount: Record<StudioTab, number> = {
+    core: coreMissing.length,
+    look: 0,
+    advanced: 0,
+    policy: policyMissing.length,
+  };
 
   const update = <K extends keyof SuiDropletConfig>(key: K, value: SuiDropletConfig[K]) => {
     setConfig((current) => ({ ...current, [key]: value }));
@@ -542,6 +550,7 @@ function StudioDialog() {
                 <div className="flex min-w-max gap-1 rounded-xl bg-sunken p-1">
                   {STUDIO_TABS.map((item, index) => {
                     const selected = studioTab === item.key;
+                    const missingCount = tabMissingCount[item.key];
                     return (
                       <button
                         key={item.key}
@@ -554,11 +563,20 @@ function StudioDialog() {
                         tabIndex={selected ? 0 : -1}
                         onClick={() => selectStudioTab(item.key)}
                         className={cx(
-                          'min-h-11 rounded-[10px] px-3.5 text-[13px] font-semibold whitespace-nowrap transition-colors md:min-h-10',
+                          'inline-flex min-h-11 items-center gap-1.5 rounded-[10px] px-3.5 text-[13px] font-semibold whitespace-nowrap transition-colors md:min-h-10',
                           selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:bg-hover hover:text-ink',
                         )}
                       >
                         {item.label}
+                        {missingCount > 0 && (
+                          <span
+                            aria-hidden="true"
+                            className="inline-flex size-4 items-center justify-center rounded-full bg-warn-soft text-[10px] font-bold text-warn"
+                            title={`${missingCount} required field${missingCount === 1 ? '' : 's'} remaining`}
+                          >
+                            {missingCount}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -865,8 +883,21 @@ function StudioDialog() {
                 {archiveBusy ? 'Archiving…' : confirmArchive ? 'Confirm archive' : 'Archive droplet'}
               </button>
             )}
-            <span className="min-w-0 text-xs text-ink-3 max-md:order-first max-md:w-full md:ml-2 md:flex-1 md:truncate" title={missing.length > 0 ? `Still needs ${missing.join(', ')}.` : undefined}>
-              {missing.length > 0 && `Still needs ${missing.join(', ')}.`}
+            <span className="flex min-w-0 items-center gap-2 text-xs text-ink-3 max-md:order-first max-md:w-full md:ml-2 md:flex-1" title={missing.length > 0 ? `Still needs ${missing.join(', ')}.` : undefined}>
+              {missing.length > 0 && (
+                <>
+                  <span className="min-w-0 truncate">Still needs {missing.join(', ')}.</span>
+                  {firstMissingTab && studioTab !== firstMissingTab && (
+                    <button
+                      type="button"
+                      onClick={() => selectStudioTab(firstMissingTab, true)}
+                      className="shrink-0 font-semibold text-accent underline underline-offset-2 hover:text-ink"
+                    >
+                      Go to {firstMissingTab === 'core' ? 'Core Setup' : 'Policy & Instructions'}
+                    </button>
+                  )}
+                </>
+              )}
             </span>
             <div className="ml-auto flex items-center gap-2">
               <button type="button" onClick={closeStudio} className="outline-button h-9 px-3.5 max-md:h-11">

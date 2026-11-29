@@ -96,11 +96,13 @@ describe('Team Projects workspace', () => {
 
     const initialSaveRoster = screen.getByRole('button', { name: /Save agent roster/ }) as HTMLButtonElement;
     expect(initialSaveRoster.className).toContain('outline-button');
+    expect(initialSaveRoster.disabled).toBe(true);
     fireEvent.click(await screen.findByLabelText('Assign Aqua to project'));
     fireEvent.change(screen.getByLabelText('Project role for Aqua'), { target: { value: 'QA' } });
     const saveRoster = screen.getByRole('button', { name: /Save agent roster/ }) as HTMLButtonElement;
     fireEvent.click(screen.getByLabelText('Make Aqua primary lead'));
     expect(saveRoster.className).toContain('cute-button');
+    expect(saveRoster.disabled).toBe(false);
     fireEvent.click(saveRoster);
 
     await waitFor(() => expect(daemon.callsTo('PUT', '/api/projects/proj_parity/agents')).toHaveLength(1));
@@ -120,9 +122,11 @@ describe('Team Projects workspace', () => {
 
     const saveRouting = screen.getByRole('button', { name: /Save LINE routing/ }) as HTMLButtonElement;
     expect(saveRouting.className).toContain('outline-button');
+    expect(saveRouting.disabled).toBe(true);
     fireEvent.change(screen.getByLabelText(/^Aliases/), { target: { value: '@parity, android' } });
     fireEvent.change(screen.getByLabelText('LINE start confirmation'), { target: { value: 'auto_start' } });
     expect(saveRouting.className).toContain('cute-button');
+    expect(saveRouting.disabled).toBe(false);
     fireEvent.click(saveRouting);
 
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/projects/proj_parity')).toHaveLength(1));

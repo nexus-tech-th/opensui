@@ -71,7 +71,7 @@ function TeamRosterEditor({
     <section className="inset p-3" aria-labelledby={`team-roster-${project.id}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 id={`team-roster-${project.id}`} className="section-title flex items-center gap-2"><Users className="size-4 text-ink-3" /> Team roster</h3>
-        <button type="button" disabled={busy} onClick={() => void save()} className={cx(rosterDirty ? 'cute-button' : 'outline-button', 'min-h-11')}><Save className="size-4" /> {busy ? 'Saving…' : 'Save agent roster'}</button>
+        <button type="button" disabled={busy || !rosterDirty} onClick={() => void save()} className={cx(rosterDirty ? 'cute-button' : 'outline-button', 'min-h-11')}><Save className="size-4" /> {busy ? 'Saving…' : 'Save agent roster'}</button>
       </div>
       <div className="mt-3 grid gap-2">
         {visibleAgents.map((agent) => {
@@ -132,6 +132,7 @@ function RoutingSettingsForm({
   return (
     <form className="inset grid gap-3 p-3" aria-labelledby={`routing-settings-${project.id}`} onSubmit={(event) => {
       event.preventDefault();
+      if (!routingDirty || busy) return;
       void onUpdate(project.id, {
         description: description.trim(),
         aliases: parseListInput(aliases),
@@ -162,7 +163,7 @@ function RoutingSettingsForm({
         </select>
       </label>
       <div className="flex justify-end">
-        <button type="submit" disabled={busy} className={cx(routingDirty ? 'cute-button' : 'outline-button', 'min-h-11')}><Save className="size-4" /> {busy ? 'Saving…' : 'Save LINE routing'}</button>
+        <button type="submit" disabled={busy || !routingDirty} className={cx(routingDirty ? 'cute-button' : 'outline-button', 'min-h-11')}><Save className="size-4" /> {busy ? 'Saving…' : 'Save LINE routing'}</button>
       </div>
     </form>
   );
@@ -185,7 +186,10 @@ export function ProjectDetailPanel({
 }) {
   const { setActiveView } = useWorkspace();
   const jumpToLineSettings = () => {
-    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#line-oa-channels`);
+    const lineHash = '#/settings/channels/line-oa-channels';
+    if (window.location.hash !== lineHash) {
+      window.location.hash = lineHash;
+    }
     setActiveView('settings');
     window.setTimeout(() => {
       const target = document.getElementById('line-oa-channels');

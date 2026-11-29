@@ -111,18 +111,21 @@ function ProviderEditor({ target, catalog, onClose, onSaved }: {
         } as CreateProviderInstanceRequest);
         saved = (await api.createProviderInstance(body as CreateProviderInstanceRequest)).instance;
       }
+      let probeCompleted = false;
       if (probeAfter) {
         try {
           const probe = await api.probeProviderInstance(saved.id);
           saved = probe.instance;
+          probeCompleted = true;
           setProbeSummary(`${probe.summary}${probe.discovered_models.length ? ` · models: ${probe.discovered_models.join(', ')}` : ''}`);
         } catch (probeError) {
           notify(`${saved.display_name} saved, but probing failed: ${errorMessage(probeError, 'probe failed')}`, 'error');
         }
       }
       onSaved(saved);
-      notify(`${saved.display_name} saved${probeAfter ? ' and probed' : ''}.`, 'success');
-      if (!probeAfter || probeSummary !== null) onClose();
+      notify(`${saved.display_name} saved${probeCompleted ? ' and probed' : ''}.`, 'success');
+      // Keep the dialog open after "Save & discover models" so the user can inspect the discovered models summary.
+      if (!probeAfter) onClose();
     } catch (saveError) {
       setError(errorMessage(saveError, 'Provider account could not be saved.'));
     } finally {

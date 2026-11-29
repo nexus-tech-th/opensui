@@ -105,6 +105,10 @@ export function CommandPalette() {
         keywords: 'line oa channel webhook group hub mention shared history settings',
         icon: Webhook,
         run: () => {
+          const lineHash = '#/settings/channels/line-oa-channels';
+          if (window.location.hash !== lineHash) {
+            window.location.hash = lineHash;
+          }
           setActiveView('settings');
           window.setTimeout(() => {
             const target = document.getElementById('line-oa-channels');

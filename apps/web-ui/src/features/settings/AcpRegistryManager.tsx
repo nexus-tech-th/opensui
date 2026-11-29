@@ -279,10 +279,12 @@ export function AcpRegistryManager() {
             <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="agent name, id, description…" spellCheck={false} className="field h-9 pl-8" />
           </div>
         </label>
-        <div>
+        <div className="min-w-0">
           <div className="eyebrow mb-1">Filter</div>
-          <div className="segmented" role="group" aria-label="ACP registry filter">
-            {FILTERS.map((item) => <button key={item.key} type="button" aria-pressed={filter === item.key} onClick={() => setFilter(item.key)}>{item.label}</button>)}
+          <div className="max-w-full overflow-x-auto pb-0.5">
+            <div className="segmented" role="group" aria-label="ACP registry filter">
+              {FILTERS.map((item) => <button key={item.key} type="button" aria-pressed={filter === item.key} onClick={() => setFilter(item.key)}>{item.label}</button>)}
+            </div>
           </div>
         </div>
       </div>

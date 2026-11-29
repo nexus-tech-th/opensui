@@ -94,7 +94,15 @@ export function HashRouteSync() {
 
   useEffect(() => {
     if (!initialized.current || applyingHash.current || state.connectionMode === 'connecting' || state.connectionMode === 'locked') return;
-    const desired = hashForRoute(routeFromWorkspace(state));
+    const workspaceRoute = routeFromWorkspace(state);
+    if (workspaceRoute.view === 'settings' && workspaceRoute.studioAgentId === undefined) {
+      const currentHashRoute = parseHashRoute();
+      if (currentHashRoute.view === 'settings') {
+        workspaceRoute.settingsCategory = currentHashRoute.settingsCategory;
+        workspaceRoute.settingsAnchor = currentHashRoute.settingsAnchor;
+      }
+    }
+    const desired = hashForRoute(workspaceRoute);
     if (window.location.hash !== desired) {
       if (initialCanonicalWritePending.current) {
         // Boot/hydration normalization must not create a phantom pre-hydration history entry;

@@ -1,5 +1,19 @@
 import type { ViewKey } from '../state/workspace-reducer';
 
+export type SettingsCategory = 'providers' | 'general' | 'channels' | 'workspace' | 'security';
+
+const SETTINGS_CATEGORIES: ReadonlySet<string> = new Set<SettingsCategory>([
+  'providers',
+  'general',
+  'channels',
+  'workspace',
+  'security',
+]);
+
+export function isSettingsCategory(value: string | undefined): value is SettingsCategory {
+  return Boolean(value && SETTINGS_CATEGORIES.has(value));
+}
+
 export interface HashRoute {
   view: ViewKey;
   agentId?: string;
@@ -7,6 +21,8 @@ export interface HashRoute {
   missionId?: string;
   studioAgentId?: string | null;
   deskPet?: boolean;
+  settingsCategory?: SettingsCategory;
+  settingsAnchor?: string;
 }
 
 const VIEW_HASHES: Partial<Record<ViewKey, string>> = {
@@ -58,8 +74,22 @@ export function parseHashRoute(hash: string = typeof window === 'undefined' ? ''
       return { view: 'home', studioAgentId: second ? unsegment(second) : null };
     case 'connect':
       return { view: 'connect' };
-    case 'settings':
-      return { view: 'settings' };
+    case 'settings': {
+      const parsedCategory = unsegment(second);
+      const settingsCategory = isSettingsCategory(parsedCategory) ? parsedCategory : undefined;
+      const parsedAnchor = settingsCategory ? unsegment(third) : undefined;
+      return {
+        view: 'settings',
+        ...(settingsCategory ? { settingsCategory } : {}),
+        ...(parsedAnchor ? { settingsAnchor: parsedAnchor } : {}),
+      };
+    }
+    case 'line-oa-channels':
+      return {
+        view: 'settings',
+        settingsCategory: 'channels',
+        settingsAnchor: 'line-oa-channels',
+      };
     case 'desk-pet':
       return { view: 'home', deskPet: true };
     default:
@@ -75,6 +105,11 @@ export function hashForRoute(route: HashRoute): string {
     return `#/${base}${route.agentId ? `/${segment(route.agentId)}` : ''}${route.agentId && route.threadId ? `/${segment(route.threadId)}` : ''}`;
   }
   if (route.view === 'missions' && route.missionId) return `#/missions/${segment(route.missionId)}`;
+  if (route.view === 'settings' && (route.settingsCategory || route.settingsAnchor)) {
+    const category = route.settingsCategory ?? 'providers';
+    if (route.settingsAnchor) return `#/settings/${segment(category)}/${segment(route.settingsAnchor)}`;
+    return category === 'providers' ? '#/settings' : `#/settings/${segment(category)}`;
+  }
   return `#/${base}`;
 }
 

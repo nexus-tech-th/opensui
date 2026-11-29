@@ -5,6 +5,7 @@ import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader } from '../../components/ui/primitives';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { currentRuntimeConfig, type ApiConfigSource } from '../../lib/runtime-config';
+import { hashForRoute, parseHashRoute, type SettingsCategory } from '../../lib/router';
 import { cx } from '../../lib/utils';
 import { accessPolicyLabel, normalizeSandboxTier } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
@@ -121,8 +122,6 @@ function AppearanceCard() {
   );
 }
 
-type SettingsCategory = 'providers' | 'general' | 'channels' | 'workspace' | 'security';
-
 const SETTINGS_CATEGORIES: Array<{ key: SettingsCategory; label: string }> = [
   { key: 'providers', label: 'Providers & Accounts' },
   { key: 'general', label: 'General & Appearance' },
@@ -131,8 +130,13 @@ const SETTINGS_CATEGORIES: Array<{ key: SettingsCategory; label: string }> = [
   { key: 'security', label: 'Security & Sandbox' },
 ];
 
-function categoryFromHash(): SettingsCategory {
-  return window.location.hash === '#line-oa-channels' ? 'channels' : 'providers';
+function settingsRouteFromHash(): { category: SettingsCategory; anchor?: string } {
+  const parsed = parseHashRoute();
+  if (parsed.view !== 'settings') return { category: 'providers' };
+  return {
+    category: parsed.settingsCategory ?? 'providers',
+    anchor: parsed.settingsAnchor,
+  };
 }
 
 function SettingsCategoryPanel({ category }: { category: SettingsCategory }) {
@@ -165,28 +169,38 @@ function SettingsCategoryPanel({ category }: { category: SettingsCategory }) {
 
 export function SettingsView() {
   const { state } = useWorkspace();
-  const [category, setCategory] = useState<SettingsCategory>(categoryFromHash);
+  const [category, setCategory] = useState<SettingsCategory>(() => settingsRouteFromHash().category);
+  const [anchor, setAnchor] = useState<string | undefined>(() => settingsRouteFromHash().anchor);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
-    const onHashChange = () => {
-      if (window.location.hash === '#line-oa-channels') setCategory('channels');
+    const syncFromHash = () => {
+      const parsed = parseHashRoute();
+      if (parsed.view !== 'settings') return;
+      setCategory(parsed.settingsCategory ?? 'providers');
+      setAnchor(parsed.settingsAnchor);
     };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    window.addEventListener('hashchange', syncFromHash);
+    return () => window.removeEventListener('hashchange', syncFromHash);
   }, []);
 
   useEffect(() => {
-    if (category !== 'channels' || window.location.hash !== '#line-oa-channels') return;
+    if (!anchor) return;
+    const targetId = anchor === 'line-oa' ? 'line-oa-channels' : anchor;
     const frame = window.requestAnimationFrame(() => {
-      const target = document.getElementById('line-oa-channels');
+      const target = document.getElementById(targetId);
       if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [category]);
+  }, [anchor, category]);
 
   const selectCategory = (next: SettingsCategory, focus = false) => {
     setCategory(next);
+    setAnchor(undefined);
+    const nextHash = hashForRoute({ view: 'settings', settingsCategory: next });
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+    }
     if (focus) {
       const index = SETTINGS_CATEGORIES.findIndex((item) => item.key === next);
       tabRefs.current[index]?.focus();
