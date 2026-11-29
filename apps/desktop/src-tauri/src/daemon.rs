@@ -637,6 +637,8 @@ pub enum DaemonOwnershipProofError {
     DaemonTokenReadFailed { reason: String },
     #[error("a cryptographically random adoption nonce could not be generated ({reason})")]
     NonceGenerationFailed { reason: String },
+    #[error("the adoption-proof endpoint is not yet accepting loopback connections")]
+    ProofEndpointUnavailable,
     #[error("the adoption-proof request could not be completed ({reason})")]
     ProofRequestFailed { reason: String },
     #[error("the adoption-proof response was not HTTP 200 with the required JSON shape")]
@@ -663,6 +665,14 @@ fn verify_daemon_ownership(
             });
         }
     };
+    verify_daemon_ownership_with_token(adoption_proof_url, &token, timeout)
+}
+
+pub(crate) fn verify_daemon_ownership_with_token(
+    adoption_proof_url: &Url,
+    daemon_token: &str,
+    timeout: Duration,
+) -> Result<(), DaemonOwnershipProofError> {
     let nonce = generate_adoption_nonce()?;
     let body = serde_json::to_vec(&serde_json::json!({ "nonce": nonce }))
         .expect("serializing a fixed hexadecimal nonce as JSON cannot fail");
@@ -674,10 +684,20 @@ fn verify_daemon_ownership(
         timeout,
         ADOPTION_PROOF_MAX_RESPONSE_BYTES,
     )
-    .map_err(|error| DaemonOwnershipProofError::ProofRequestFailed {
-        reason: error.to_string(),
+    .map_err(|error| match error {
+        crate::loopback_http::LoopbackHttpError::Connect(source)
+            if matches!(
+                source.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            DaemonOwnershipProofError::ProofEndpointUnavailable
+        }
+        error => DaemonOwnershipProofError::ProofRequestFailed {
+            reason: error.to_string(),
+        },
     })?;
-    validate_adoption_proof_response(&response, &token, &nonce)
+    validate_adoption_proof_response(&response, daemon_token, &nonce)
 }
 
 fn generate_adoption_nonce() -> Result<String, DaemonOwnershipProofError> {
