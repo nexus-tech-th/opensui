@@ -30,23 +30,16 @@ struct CachedIdempotentResponse {
     stored_at: std::time::Instant,
 }
 
-enum IdempotencyEntry {
-    InFlight {
-        done_tx: Arc<tokio::sync::watch::Sender<bool>>,
-        started_at: std::time::Instant,
-    },
-    Completed(CachedIdempotentResponse),
-    CompletedOversized {
-        stored_at: std::time::Instant,
-    },
+enum CompletedIdempotency {
+    Response(CachedIdempotentResponse),
+    Oversized { stored_at: std::time::Instant },
 }
 
-impl IdempotencyEntry {
-    fn timestamp(&self) -> std::time::Instant {
+impl CompletedIdempotency {
+    fn stored_at(&self) -> std::time::Instant {
         match self {
-            Self::InFlight { started_at, .. } => *started_at,
-            Self::Completed(resp) => resp.stored_at,
-            Self::CompletedOversized { stored_at, .. } => *stored_at,
+            Self::Response(resp) => resp.stored_at,
+            Self::Oversized { stored_at } => *stored_at,
         }
     }
 }
@@ -68,8 +61,11 @@ struct IdempotencyGuard {
 impl IdempotencyGuard {
     fn complete(mut self, response: CachedIdempotentResponse) {
         self.settled = true;
-        self.store
-            .finish(&self.key, IdempotencyEntry::Completed(response));
+        self.store.finish(
+            &self.key,
+            &self.done_tx,
+            CompletedIdempotency::Response(response),
+        );
         let _ = self.done_tx.send(true);
     }
 
@@ -77,7 +73,8 @@ impl IdempotencyGuard {
         self.settled = true;
         self.store.finish(
             &self.key,
-            IdempotencyEntry::CompletedOversized {
+            &self.done_tx,
+            CompletedIdempotency::Oversized {
                 stored_at: std::time::Instant::now(),
             },
         );
@@ -94,66 +91,59 @@ impl Drop for IdempotencyGuard {
     }
 }
 
+#[derive(Default)]
+struct IdempotencyMaps {
+    /// Active in-flight mutations: NEVER TTL-expired and NEVER capacity-evicted.
+    in_flight: std::collections::HashMap<String, Arc<tokio::sync::watch::Sender<bool>>>,
+    /// Bounded TTL cache of completed mutations (independent of active in-flight slots).
+    completed: std::collections::HashMap<String, CompletedIdempotency>,
+}
+
 #[derive(Clone, Default)]
 struct IdempotencyStore {
-    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, IdempotencyEntry>>>,
+    maps: Arc<std::sync::Mutex<IdempotencyMaps>>,
 }
 
 impl IdempotencyStore {
-    const MAX_ENTRIES: usize = 512;
+    const MAX_COMPLETED_ENTRIES: usize = 512;
     const MAX_CACHE_BODY_BYTES: usize = 256 * 1024;
     const TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-    fn prune(
-        guard: &mut std::collections::HashMap<String, IdempotencyEntry>,
+    fn prune_completed(
+        completed: &mut std::collections::HashMap<String, CompletedIdempotency>,
         now: std::time::Instant,
     ) {
-        guard.retain(|_, value| now.duration_since(value.timestamp()) <= Self::TTL);
-        while guard.len() >= Self::MAX_ENTRIES {
-            // Evict oldest completed entry first; never evict an active in-flight slot if avoidable.
-            let oldest_completed = guard
+        completed.retain(|_, value| now.duration_since(value.stored_at()) <= Self::TTL);
+        while completed.len() >= Self::MAX_COMPLETED_ENTRIES {
+            let Some(oldest_key) = completed
                 .iter()
-                .filter(|(_, v)| !matches!(v, IdempotencyEntry::InFlight { .. }))
-                .min_by_key(|(_, v)| v.timestamp())
-                .map(|(k, _)| k.clone());
-            let victim = oldest_completed.or_else(|| {
-                guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.timestamp())
-                    .map(|(k, _)| k.clone())
-            });
-            let Some(victim) = victim else { break };
-            guard.remove(&victim);
+                .min_by_key(|(_, value)| value.stored_at())
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            completed.remove(&oldest_key);
         }
     }
 
     fn claim(&self, key: &str) -> IdempotencyClaim {
-        let mut guard = self.entries.lock().expect("idempotency lock");
+        let mut guard = self.maps.lock().expect("idempotency lock");
         let now = std::time::Instant::now();
-        if let Some(entry) = guard.get(key) {
-            if now.duration_since(entry.timestamp()) <= Self::TTL {
+        if let Some(done_tx) = guard.in_flight.get(key) {
+            return IdempotencyClaim::Wait(done_tx.subscribe());
+        }
+        if let Some(entry) = guard.completed.get(key) {
+            if now.duration_since(entry.stored_at()) <= Self::TTL {
                 return match entry {
-                    IdempotencyEntry::InFlight { done_tx, .. } => {
-                        IdempotencyClaim::Wait(done_tx.subscribe())
-                    }
-                    IdempotencyEntry::Completed(resp) => IdempotencyClaim::Replay(resp.clone()),
-                    IdempotencyEntry::CompletedOversized { .. } => {
-                        IdempotencyClaim::ReplayOversized
-                    }
+                    CompletedIdempotency::Response(resp) => IdempotencyClaim::Replay(resp.clone()),
+                    CompletedIdempotency::Oversized { .. } => IdempotencyClaim::ReplayOversized,
                 };
             }
-            guard.remove(key);
+            guard.completed.remove(key);
         }
-        Self::prune(&mut guard, now);
         let (tx, _rx) = tokio::sync::watch::channel(false);
         let done_tx = Arc::new(tx);
-        guard.insert(
-            key.to_string(),
-            IdempotencyEntry::InFlight {
-                done_tx: Arc::clone(&done_tx),
-                started_at: now,
-            },
-        );
+        guard.in_flight.insert(key.to_string(), Arc::clone(&done_tx));
         IdempotencyClaim::Acquired(IdempotencyGuard {
             store: self.clone(),
             key: key.to_string(),
@@ -162,21 +152,35 @@ impl IdempotencyStore {
         })
     }
 
-    fn finish(&self, key: &str, entry: IdempotencyEntry) {
-        let mut guard = self.entries.lock().expect("idempotency lock");
+    fn finish(
+        &self,
+        key: &str,
+        expected_tx: &Arc<tokio::sync::watch::Sender<bool>>,
+        entry: CompletedIdempotency,
+    ) {
+        let mut guard = self.maps.lock().expect("idempotency lock");
+        // Ownership check: only the active in-flight holder can transition this key to completed.
+        let matches_owner = matches!(
+            guard.in_flight.get(key),
+            Some(done_tx) if Arc::ptr_eq(done_tx, expected_tx)
+        );
+        if !matches_owner {
+            return;
+        }
+        guard.in_flight.remove(key);
         let now = std::time::Instant::now();
-        Self::prune(&mut guard, now);
-        guard.insert(key.to_string(), entry);
+        Self::prune_completed(&mut guard.completed, now);
+        guard.completed.insert(key.to_string(), entry);
     }
 
     fn abort(&self, key: &str, expected_tx: &Arc<tokio::sync::watch::Sender<bool>>) {
-        let mut guard = self.entries.lock().expect("idempotency lock");
+        let mut guard = self.maps.lock().expect("idempotency lock");
         let matches_owner = matches!(
-            guard.get(key),
-            Some(IdempotencyEntry::InFlight { done_tx, .. }) if Arc::ptr_eq(done_tx, expected_tx)
+            guard.in_flight.get(key),
+            Some(done_tx) if Arc::ptr_eq(done_tx, expected_tx)
         );
         if matches_owner {
-            guard.remove(key);
+            guard.in_flight.remove(key);
         }
     }
 }
@@ -2775,5 +2779,35 @@ mod idempotency_tests {
         assert_eq!(retry.status(), StatusCode::CONFLICT);
         assert!(retry.headers().contains_key("x-idempotency-replayed"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn in_flight_entry_is_never_evicted_by_completed_cache_pressure() {
+        let store = IdempotencyStore::default();
+        let active_guard = match store.claim("active-key") {
+            IdempotencyClaim::Acquired(g) => g,
+            _ => panic!("expected initial claim"),
+        };
+
+        // Flood more than MAX_COMPLETED_ENTRIES completed keys.
+        for i in 0..(IdempotencyStore::MAX_COMPLETED_ENTRIES + 64) {
+            let g = match store.claim(&format!("done-{i}")) {
+                IdempotencyClaim::Acquired(g) => g,
+                _ => panic!("expected claim for done-{i}"),
+            };
+            g.complete(CachedIdempotentResponse {
+                status: StatusCode::OK,
+                content_type: Some("application/json".into()),
+                body: Bytes::from_static(b"{}"),
+                stored_at: std::time::Instant::now(),
+            });
+        }
+
+        // The active in-flight key must still force duplicates to wait, never re-acquire.
+        assert!(
+            matches!(store.claim("active-key"), IdempotencyClaim::Wait(_)),
+            "active in-flight entry must never be evicted by completed entries"
+        );
+        drop(active_guard);
     }
 }
