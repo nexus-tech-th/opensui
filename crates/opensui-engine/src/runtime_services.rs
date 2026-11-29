@@ -318,6 +318,7 @@ impl OrchestratorEngine {
                 "source_head_sha": p.source_head_sha,
                 "stale": p.stale,
                 "generated_at": p.generated_at,
+                "source_count": p.source_count,
             })).collect::<Vec<_>>() ,
         }))
     }
@@ -335,6 +336,7 @@ impl OrchestratorEngine {
             "source_head_sha": page.summary.source_head_sha,
             "stale": page.summary.stale,
             "generated_at": page.summary.generated_at,
+            "source_count": page.sources.len(),
             "body_md": page.body_md,
             "markdown": format!("{}\n\n```mermaid\n{}\n```\n", page.body_md, page.diagram_mermaid.as_deref().unwrap_or("")),
             "diagram_mermaid": page.diagram_mermaid,

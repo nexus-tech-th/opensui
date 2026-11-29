@@ -887,11 +887,12 @@ export interface ForgePrGuideRegenerateResponseDto {
 export interface AcpRegistryDocumentDto {
   version: string;
   agents: AcpRegistryAgentDto[];
-  extensions: AcpRegistryAgentDto[];
+  extensions?: AcpRegistryAgentDto[];
 }
 
 export interface AcpRegistryAgentDto {
   id: string;
+  provider_id?: string;
   name: string;
   version: string;
   description: string;
@@ -901,7 +902,15 @@ export interface AcpRegistryAgentDto {
   license?: string | null;
   license_url?: string | null;
   icon?: string | null;
-  distribution: AcpDistributionDto;
+  distribution?: AcpDistributionDto;
+  distribution_kind?: AcpDistributionKind;
+  installed?: boolean;
+  installed_version?: string | null;
+  previous_version?: string | null;
+  checksum_verified?: boolean;
+  update_available?: boolean;
+  disabled?: boolean;
+  pinned_version?: string | null;
   preview?: AcpPreviewChannelDto | null;
 }
 
@@ -968,6 +977,9 @@ export interface InstalledAcpAgentDto {
 }
 
 export interface AcpRegistryCatalogDto extends AcpRegistryDocumentDto {
+  last_synced_at?: string | null;
+  auto_update_enabled?: boolean;
+  auto_update_mode?: string;
   source?: AcpRegistrySource;
   etag?: string | null;
   fetched_at?: string | null;

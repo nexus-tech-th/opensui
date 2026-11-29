@@ -98,6 +98,7 @@ pub struct WikiPageSummary {
     pub source_head_sha: String,
     pub stale: bool,
     pub generated_at: String,
+    pub source_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -498,7 +499,8 @@ impl IndexRepository {
             r#"
             SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
                    parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
-                   p.stale, p.generated_at
+                   p.stale, p.generated_at,
+                   (SELECT COUNT(*) FROM wiki_page_sources s WHERE s.wiki_page_id = p.id) AS source_count
             FROM wiki_pages p
             LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
             WHERE p.repo_index_id = ?
@@ -522,7 +524,8 @@ impl IndexRepository {
             r#"
             SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
                    parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
-                   p.stale, p.generated_at, p.body_md, p.diagram_mermaid
+                   p.stale, p.generated_at, p.body_md, p.diagram_mermaid,
+                   (SELECT COUNT(*) FROM wiki_page_sources s WHERE s.wiki_page_id = p.id) AS source_count
             FROM wiki_pages p
             LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
             WHERE p.repo_index_id = ? AND p.page_key = ?
@@ -541,7 +544,8 @@ impl IndexRepository {
             r#"
             SELECT p.id, p.repo_index_id, p.page_key, p.title, p.purpose,
                    parent.page_key AS parent_page_key, p.generated_by, p.source_head_sha,
-                   p.stale, p.generated_at, p.body_md, p.diagram_mermaid
+                   p.stale, p.generated_at, p.body_md, p.diagram_mermaid,
+                   (SELECT COUNT(*) FROM wiki_page_sources s WHERE s.wiki_page_id = p.id) AS source_count
             FROM wiki_pages p
             LEFT JOIN wiki_pages parent ON parent.id = p.parent_page_id
             WHERE p.id = ?
@@ -1182,5 +1186,6 @@ fn row_to_wiki_summary(row: &sqlx::sqlite::SqliteRow) -> IndexResult<WikiPageSum
         source_head_sha: row.try_get("source_head_sha")?,
         stale: row.try_get::<i64, _>("stale")? != 0,
         generated_at: row.try_get("generated_at")?,
+        source_count: row.try_get::<i64, _>("source_count")?.max(0) as usize,
     })
 }
