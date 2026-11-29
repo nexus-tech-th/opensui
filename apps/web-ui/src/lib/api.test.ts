@@ -486,3 +486,51 @@ describe('provider accounts, execution, archive, and filesystem API contract', (
 
 
 });
+
+describe('applications API wire contract and secret suppression', () => {
+  it('uses the exact application collection, mutation, probe, and tool-call routes', async () => {
+    const createBody = {
+      slug: 'brave-search',
+      name: 'Brave Search',
+      transport: 'stdio' as const,
+      command: 'npx',
+      args: ['-y', '@brave/brave-search-mcp-server'],
+      credentials: { BRAVE_API_KEY: 'brave-secret' },
+      agent_access_mode: 'selected_agents' as const,
+      allowed_agent_ids: ['agent 1'],
+    };
+    const updateBody = { enabled: false, credentials: { BRAVE_API_KEY: 'rotated-brave-secret' } };
+    const callBody = { tool_name: 'brave_search', arguments: { query: 'mcp auth' } };
+    const cases: Array<{ invoke: () => Promise<unknown>; method: string; path: string; body?: unknown }> = [
+      { invoke: () => api.listApplications(), method: 'GET', path: '/api/applications' },
+      { invoke: () => api.createApplication(createBody), method: 'POST', path: '/api/applications', body: createBody },
+      { invoke: () => api.updateApplication('app 1', updateBody), method: 'PATCH', path: '/api/applications/app%201', body: updateBody },
+      { invoke: () => api.deleteApplication('app 1'), method: 'DELETE', path: '/api/applications/app%201' },
+      { invoke: () => api.probeApplication('app 1'), method: 'POST', path: '/api/applications/app%201/probe', body: {} },
+      { invoke: () => api.callApplicationTool('app 1', callBody), method: 'POST', path: '/api/applications/app%201/call', body: callBody },
+    ];
+    for (const item of cases) {
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValue(jsonResponse({}));
+      await item.invoke();
+      const [path, init] = lastCall();
+      expect(path).toBe(item.path);
+      expect(init.method ?? 'GET').toBe(item.method);
+      if (item.body === undefined) expect(init.body).toBeUndefined();
+      else expect(JSON.parse(String(init.body))).toEqual(item.body);
+    }
+  });
+
+  it('sends write-only credential values while suppressing echoed error bodies for create and update', async () => {
+    fetchMock.mockResolvedValue(new Response('daemon echoed brave-create-secret verbatim', { status: 400 }));
+    await expect(api.createApplication({
+      name: 'Search', transport: 'stdio', command: 'npx', credentials: { BRAVE_API_KEY: 'brave-create-secret' },
+    })).rejects.toMatchObject({ status: 400, message: 'Request failed (HTTP 400)' });
+    expect(JSON.parse(String(lastCall()[1].body)).credentials).toEqual({ BRAVE_API_KEY: 'brave-create-secret' });
+
+    fetchMock.mockResolvedValue(new Response('daemon echoed brave-update-secret verbatim', { status: 400 }));
+    await expect(api.updateApplication('app_1', { credentials: { BRAVE_API_KEY: 'brave-update-secret' } }))
+      .rejects.toMatchObject({ status: 400, message: 'Request failed (HTTP 400)' });
+    expect(JSON.parse(String(lastCall()[1].body)).credentials).toEqual({ BRAVE_API_KEY: 'brave-update-secret' });
+  });
+});

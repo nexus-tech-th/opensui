@@ -1,6 +1,7 @@
 import { CloudOff, RefreshCw } from 'lucide-react';
 import { useOfflineStatus } from '../../lib/offline-outbox';
 import { UnlockCard } from '../../features/auth/UnlockCard';
+import { ApplicationsView } from '../../features/applications/ApplicationsView';
 import { ConnectView } from '../../features/connect/ConnectView';
 import { MissionsView, PlaybooksView } from '../../features/missions/MissionsView';
 import { NeedsYouInbox } from '../../features/needs-you-inbox/NeedsYouInbox';
@@ -54,6 +55,8 @@ function ActiveView() {
       return <MissionsView />;
     case 'playbooks':
       return <PlaybooksView />;
+    case 'apps':
+      return <ApplicationsView />;
     case 'quota':
       return <QuotaDashboard />;
     case 'connect':

@@ -1,0 +1,210 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, ApiError } from '../../lib/api';
+import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications } from '../../lib/demo-data';
+import { isoNow, uid } from '../../lib/utils';
+import { useWorkspace } from '../../state/workspace';
+import type {
+  ApplicationCatalogEntry,
+  ApplicationToolSummary,
+  CreateApplicationRequest,
+  InstalledApplication,
+  UpdateApplicationRequest,
+} from '../../types/protocol';
+
+export interface ApplicationsData {
+  applications: InstalledApplication[];
+  catalog: ApplicationCatalogEntry[];
+  loading: boolean;
+  error: string | null;
+  unsupported: boolean;
+  reload: () => Promise<boolean>;
+  createApplication: (body: CreateApplicationRequest) => Promise<InstalledApplication>;
+  updateApplication: (appId: string, body: UpdateApplicationRequest) => Promise<InstalledApplication>;
+  deleteApplication: (appId: string) => Promise<void>;
+  probeApplication: (appId: string) => Promise<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>;
+}
+
+export function applicationError(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function requiresCredentials(application: Pick<InstalledApplication, 'auth_kind'>): boolean {
+  return application.auth_kind === 'api_key' || application.auth_kind === 'oauth_link';
+}
+
+function deriveStatus(application: Pick<InstalledApplication, 'enabled' | 'auth_kind' | 'has_credentials' | 'discovered_tools' | 'last_error'>): InstalledApplication['status'] {
+  if (!application.enabled) return 'disabled';
+  if (requiresCredentials(application) && !application.has_credentials) return 'needs_credentials';
+  if (application.last_error) return 'error';
+  return application.discovered_tools.length > 0 ? 'connected' : 'not_tested';
+}
+
+function upsertApplication(items: InstalledApplication[], application: InstalledApplication): InstalledApplication[] {
+  return items.some((item) => item.id === application.id)
+    ? items.map((item) => (item.id === application.id ? application : item))
+    : [application, ...items];
+}
+
+function withoutSecretFields(body: UpdateApplicationRequest): Omit<UpdateApplicationRequest, 'credentials' | 'clear_credentials'> {
+  const clean = { ...body };
+  delete clean.credentials;
+  delete clean.clear_credentials;
+  return clean;
+}
+
+export function useApplicationsData(): ApplicationsData {
+  const { state } = useWorkspace();
+  const [applications, setApplications] = useState<InstalledApplication[]>([]);
+  const [catalog, setCatalog] = useState<ApplicationCatalogEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [unsupported, setUnsupported] = useState(false);
+  const requestRef = useRef(0);
+  const demoSeededRef = useRef(false);
+
+  const reload = useCallback(async () => {
+    if (state.connectionMode === 'connecting' || state.connectionMode === 'locked') return false;
+    if (state.connectionMode === 'demo') {
+      if (!demoSeededRef.current) {
+        demoSeededRef.current = true;
+        setApplications(createDemoApplications());
+        setCatalog(createDemoApplicationCatalog());
+      }
+      setError(null);
+      setUnsupported(false);
+      return true;
+    }
+    const request = ++requestRef.current;
+    setLoading(true);
+    try {
+      const reply = await api.listApplications();
+      if (request !== requestRef.current) return false;
+      setApplications(reply.applications ?? []);
+      setCatalog(reply.catalog ?? []);
+      setError(null);
+      setUnsupported(false);
+      return true;
+    } catch (loadError) {
+      if (request !== requestRef.current) return false;
+      if (loadError instanceof ApiError && loadError.status === 404) {
+        setApplications([]);
+        setCatalog([]);
+        setUnsupported(true);
+        setError(null);
+      } else {
+        setError(applicationError(loadError, 'Unable to load applications.'));
+      }
+      return false;
+    } finally {
+      if (request === requestRef.current) setLoading(false);
+    }
+  }, [state.connectionMode]);
+
+  useEffect(() => {
+    requestRef.current += 1;
+    setLoading(false);
+    setError(null);
+    if (state.connectionMode === 'connecting' || state.connectionMode === 'locked') return;
+    void reload();
+  }, [reload, state.connectionMode]);
+
+  const createApplication = useCallback(async (body: CreateApplicationRequest): Promise<InstalledApplication> => {
+    if (state.connectionMode === 'live') {
+      const reply = await api.createApplication(body);
+      setApplications((current) => upsertApplication(current, reply.application));
+      return reply.application;
+    }
+    const now = isoNow();
+    const entry = catalog.find((item) => item.slug === body.slug) ?? createDemoApplicationCatalog().find((item) => item.slug === body.slug);
+    const authKind = body.auth_kind ?? entry?.auth_kind ?? 'none';
+    const hasCredentials = Object.values(body.credentials ?? {}).some(Boolean) || authKind === 'none' || authKind === 'local';
+    const application: InstalledApplication = {
+      id: uid('app'),
+      slug: body.slug ?? null,
+      name: body.name,
+      tagline: body.tagline ?? entry?.tagline ?? 'Custom MCP application',
+      category: body.category ?? entry?.category ?? 'Custom',
+      transport: body.transport,
+      url: body.url ?? entry?.default_url ?? null,
+      command: body.command ?? entry?.default_command ?? null,
+      args: body.args ?? entry?.default_args ?? [],
+      auth_kind: authKind,
+      credential_keys: entry?.credential_fields.map((field) => field.key) ?? Object.keys(body.credentials ?? {}),
+      header_prefixes: body.header_prefixes ?? Object.fromEntries((entry?.credential_fields ?? []).filter((field) => field.header_prefix).map((field) => [field.key, field.header_prefix as string])),
+      has_credentials: hasCredentials,
+      enabled: body.enabled !== false,
+      status: 'not_tested',
+      agent_access_mode: body.agent_access_mode ?? 'all_agents',
+      allowed_agent_ids: body.allowed_agent_ids ?? [],
+      discovered_tools: [],
+      last_probed_at: null,
+      last_error: null,
+      created_at: now,
+      updated_at: now,
+    };
+    application.status = deriveStatus(application);
+    setApplications((current) => [application, ...current]);
+    return application;
+  }, [catalog, state.connectionMode]);
+
+  const updateApplication = useCallback(async (appId: string, body: UpdateApplicationRequest): Promise<InstalledApplication> => {
+    if (state.connectionMode === 'live') {
+      const reply = await api.updateApplication(appId, body);
+      setApplications((current) => upsertApplication(current, reply.application));
+      return reply.application;
+    }
+    const existing = applications.find((item) => item.id === appId);
+    if (!existing) throw new Error('This application is no longer installed.');
+    const rotated = Object.values(body.credentials ?? {}).some(Boolean);
+    const updated: InstalledApplication = {
+      ...existing,
+      ...withoutSecretFields(body),
+      has_credentials: body.clear_credentials ? false : rotated ? true : existing.has_credentials,
+      updated_at: isoNow(),
+    };
+    updated.status = deriveStatus(updated);
+    setApplications((current) => current.map((item) => (item.id === appId ? updated : item)));
+    return updated;
+  }, [applications, state.connectionMode]);
+
+  const deleteApplication = useCallback(async (appId: string) => {
+    if (state.connectionMode === 'live') await api.deleteApplication(appId);
+    setApplications((current) => current.filter((item) => item.id !== appId));
+  }, [state.connectionMode]);
+
+  const probeApplication = useCallback(async (appId: string) => {
+    if (state.connectionMode === 'live') {
+      const reply = await api.probeApplication(appId);
+      setApplications((current) => upsertApplication(current, reply.application));
+      return reply;
+    }
+    const existing = applications.find((item) => item.id === appId);
+    if (!existing) throw new Error('This application is no longer installed.');
+    if (!existing.enabled) throw new Error('Enable this application before testing it.');
+    if (requiresCredentials(existing) && !existing.has_credentials) throw new Error('Add credentials before testing this connection.');
+    const tools = createDemoApplicationTools(existing);
+    const application: InstalledApplication = {
+      ...existing,
+      discovered_tools: tools,
+      status: 'connected',
+      last_probed_at: isoNow(),
+      last_error: null,
+      updated_at: isoNow(),
+    };
+    setApplications((current) => current.map((item) => (item.id === appId ? application : item)));
+    return { application, tools, summary: `${application.name} connected — ${tools.length} tools discovered.` };
+  }, [applications, state.connectionMode]);
+
+  return {
+    applications,
+    catalog,
+    loading,
+    error,
+    unsupported,
+    reload,
+    createApplication,
+    updateApplication,
+    deleteApplication,
+    probeApplication,
+  };
+}

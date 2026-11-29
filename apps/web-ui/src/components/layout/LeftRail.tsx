@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { BarChart3, Check, FolderKanban, Inbox, MessageCircle, Palette, Search, Settings, Smartphone, Target } from 'lucide-react';
+import { BarChart3, Blocks, Check, FolderKanban, Inbox, MessageCircle, Palette, Search, Settings, Smartphone, Target } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
 import { cx } from '../../lib/utils';
 import { useWorkspace, type BackdropKey, type ThemeKey, type ViewKey } from '../../state/workspace';
@@ -24,6 +24,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'attention', label: 'Needs You', short: 'Needs You', icon: Inbox, mobile: true },
   { key: 'projects', label: 'Team Projects', short: 'Projects', icon: FolderKanban, mobile: true },
   { key: 'missions', label: 'Missions & Playbooks', short: 'Missions', icon: Target, also: ['playbooks'], mobile: true },
+  { key: 'apps', label: 'Applications', short: 'Apps', icon: Blocks, mobile: false },
   { key: 'quota', label: 'Quota & Usage', short: 'Quota', icon: BarChart3, mobile: false },
   { key: 'connect', label: 'Connect & Security', short: 'Connect', icon: Smartphone, mobile: false },
   { key: 'settings', label: 'Settings', short: 'Settings', icon: Settings, mobile: false },

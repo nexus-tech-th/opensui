@@ -31,6 +31,7 @@ const VIEW_HASHES: Partial<Record<ViewKey, string>> = {
   projects: 'projects',
   missions: 'missions',
   playbooks: 'playbooks',
+  apps: 'apps',
   quota: 'quota',
   connect: 'connect',
   settings: 'settings',
@@ -68,6 +69,9 @@ export function parseHashRoute(hash: string = typeof window === 'undefined' ? ''
       return { view: 'missions', missionId: unsegment(second) };
     case 'playbooks':
       return { view: 'playbooks' };
+    case 'apps':
+    case 'applications':
+      return { view: 'apps' };
     case 'quota':
       return { view: 'quota' };
     case 'studio':

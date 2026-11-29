@@ -1,7 +1,11 @@
 import type {
   AccessPolicy,
   Agent,
+  ApplicationCatalogEntry,
+  ApplicationCredentialField,
+  ApplicationToolSummary,
   AttentionItem,
+  InstalledApplication,
   ConnectDeviceDto,
   CreateAgentRequest,
   ConnectPairCompleteRequest,
@@ -215,6 +219,1012 @@ export function createDemoMissions(): MissionSummaryDto[] {
       updated_at: minutesAgo(11),
     },
   ];
+}
+
+
+export function createDemoApplicationCatalog(): ApplicationCatalogEntry[] {
+  return [
+  {
+    "slug": "github",
+    "name": "GitHub",
+    "tagline": "Issues, PRs, code search, and repository automation",
+    "description": "GitHub's hosted MCP server for reading repositories, triaging issues, reviewing pull requests, and coordinating development work.",
+    "category": "coding",
+    "creator_name": "GitHub",
+    "icon_emoji": "🐙",
+    "icon_color": "#6e56cf",
+    "transport": "http",
+    "default_url": "https://api.githubcopilot.com/mcp/",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "Authorization",
+        "label": "GitHub personal access token",
+        "target": "header",
+        "header_prefix": "Bearer ",
+        "placeholder": "Paste a fine-grained GitHub token",
+        "required": true,
+        "help": "Use a least-privilege fine-grained token scoped only to the repositories agents need."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "github-prompt-1",
+        "text": "Summarize the open pull requests that need my review."
+      },
+      {
+        "id": "github-prompt-2",
+        "text": "Find the issue about the login regression and draft a implementation plan."
+      },
+      {
+        "id": "github-prompt-3",
+        "text": "Compare the latest CI failure with the most recent passing commit."
+      }
+    ],
+    "website_url": "https://github.com",
+    "docs_url": "https://github.com/github/github-mcp-server"
+  },
+  {
+    "slug": "linear",
+    "name": "Linear",
+    "tagline": "Issue tracking and product execution",
+    "description": "Linear's authenticated remote MCP server for searching, creating, updating, and triaging issues, projects, cycles, and documents.",
+    "category": "productivity",
+    "creator_name": "Linear",
+    "icon_emoji": "📐",
+    "icon_color": "#5e6ad2",
+    "transport": "http",
+    "default_url": "https://mcp.linear.app/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "linear-prompt-1",
+        "text": "Show my highest-priority open Linear issues for this week."
+      },
+      {
+        "id": "linear-prompt-2",
+        "text": "Create a bug issue for the intermittent checkout failure with reproduction steps."
+      },
+      {
+        "id": "linear-prompt-3",
+        "text": "Summarize blockers across the current cycle."
+      }
+    ],
+    "website_url": "https://linear.app",
+    "docs_url": "https://linear.app/docs/mcp"
+  },
+  {
+    "slug": "sentry",
+    "name": "Sentry",
+    "tagline": "Errors, traces, and release health",
+    "description": "Sentry's hosted MCP server for investigating production errors, analyzing performance traces, triaging issues, and searching Sentry documentation.",
+    "category": "coding",
+    "creator_name": "Sentry",
+    "icon_emoji": "🚨",
+    "icon_color": "#f43f5e",
+    "transport": "http",
+    "default_url": "https://mcp.sentry.dev/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "sentry-prompt-1",
+        "text": "Find the most frequent production error in the last 24 hours and explain the stack trace."
+      },
+      {
+        "id": "sentry-prompt-2",
+        "text": "Compare release health before and after the latest deploy."
+      },
+      {
+        "id": "sentry-prompt-3",
+        "text": "List unresolved issues affecting checkout and suggest the next fix."
+      }
+    ],
+    "website_url": "https://sentry.io",
+    "docs_url": "https://mcp.sentry.dev/"
+  },
+  {
+    "slug": "supabase",
+    "name": "Supabase",
+    "tagline": "Postgres projects, edge functions, and schema help",
+    "description": "Supabase's hosted MCP server for inspecting projects, querying database metadata, reading docs, and managing development resources with account-scoped permissions.",
+    "category": "coding",
+    "creator_name": "Supabase",
+    "icon_emoji": "⚡",
+    "icon_color": "#3ecf8e",
+    "transport": "http",
+    "default_url": "https://mcp.supabase.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "supabase-prompt-1",
+        "text": "Inspect the schema for the orders table and suggest a safe migration."
+      },
+      {
+        "id": "supabase-prompt-2",
+        "text": "Explain why this Supabase query is slow and propose indexes."
+      },
+      {
+        "id": "supabase-prompt-3",
+        "text": "Find the relevant Supabase docs for row-level security policies."
+      }
+    ],
+    "website_url": "https://supabase.com",
+    "docs_url": "https://supabase.com/docs/guides/ai-tools/mcp"
+  },
+  {
+    "slug": "cloudflare",
+    "name": "Cloudflare",
+    "tagline": "Workers, DNS, R2, Zero Trust, and docs",
+    "description": "Cloudflare's managed MCP server exposes the Cloudflare API and developer documentation through a compact search-and-execute interface.",
+    "category": "coding",
+    "creator_name": "Cloudflare",
+    "icon_emoji": "☁️",
+    "icon_color": "#f97316",
+    "transport": "http",
+    "default_url": "https://mcp.cloudflare.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "cloudflare-prompt-1",
+        "text": "List recent Workers deployment failures and inspect the relevant logs."
+      },
+      {
+        "id": "cloudflare-prompt-2",
+        "text": "Find the Cloudflare documentation for durable object migrations."
+      },
+      {
+        "id": "cloudflare-prompt-3",
+        "text": "Audit the DNS records for the staging domain before release."
+      }
+    ],
+    "website_url": "https://cloudflare.com",
+    "docs_url": "https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/"
+  },
+  {
+    "slug": "vercel",
+    "name": "Vercel",
+    "tagline": "Projects, deployments, logs, and web analytics",
+    "description": "Vercel's official remote MCP server for navigating documentation, managing projects and deployments, inspecting logs, and querying analytics.",
+    "category": "coding",
+    "creator_name": "Vercel",
+    "icon_emoji": "▲",
+    "icon_color": "#111827",
+    "transport": "http",
+    "default_url": "https://mcp.vercel.com",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "vercel-prompt-1",
+        "text": "Explain why the latest preview deployment failed."
+      },
+      {
+        "id": "vercel-prompt-2",
+        "text": "List production deployments from this week and flag risky changes."
+      },
+      {
+        "id": "vercel-prompt-3",
+        "text": "Find the Vercel documentation for rolling back a deployment."
+      }
+    ],
+    "website_url": "https://vercel.com",
+    "docs_url": "https://vercel.com/docs/agent-resources/vercel-mcp"
+  },
+  {
+    "slug": "context7",
+    "name": "Context7",
+    "tagline": "Fresh library documentation in context",
+    "description": "Upstash Context7 provides current, version-specific library documentation and code examples through a hosted MCP endpoint or local stdio server.",
+    "category": "coding",
+    "creator_name": "Upstash",
+    "icon_emoji": "📚",
+    "icon_color": "#8b5cf6",
+    "transport": "http",
+    "default_url": "https://mcp.context7.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "Authorization",
+        "label": "Context7 API key",
+        "target": "header",
+        "header_prefix": "Bearer ",
+        "placeholder": "Paste your Context7 API key",
+        "required": true,
+        "help": "Create a key in the Context7 dashboard; store it in the vault, never in project config."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "context7-prompt-1",
+        "text": "Look up the current React Three Fiber API for adaptive rendering."
+      },
+      {
+        "id": "context7-prompt-2",
+        "text": "Find examples for the latest Stripe webhook signature verification."
+      },
+      {
+        "id": "context7-prompt-3",
+        "text": "Compare the current Tokio timeout and interval APIs before editing the runtime loop."
+      }
+    ],
+    "website_url": "https://context7.com",
+    "docs_url": "https://context7.com/docs/resources/all-clients"
+  },
+  {
+    "slug": "playwright",
+    "name": "Playwright",
+    "tagline": "Deterministic browser automation",
+    "description": "Microsoft's Playwright MCP server drives real browsers through structured accessibility snapshots for verification, reproduction, and end-to-end automation.",
+    "category": "automation",
+    "creator_name": "Microsoft",
+    "icon_emoji": "🎭",
+    "icon_color": "#16a34a",
+    "transport": "stdio",
+    "default_url": null,
+    "default_command": "npx",
+    "default_args": [
+      "-y",
+      "@playwright/mcp"
+    ],
+    "auth_kind": "local",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "playwright-prompt-1",
+        "text": "Open the local preview, reproduce the broken checkout flow, and report the exact failing step."
+      },
+      {
+        "id": "playwright-prompt-2",
+        "text": "Verify that the new mobile navigation can be used with keyboard controls."
+      },
+      {
+        "id": "playwright-prompt-3",
+        "text": "Capture the console errors produced when the settings page loads."
+      }
+    ],
+    "website_url": "https://playwright.dev",
+    "docs_url": "https://playwright.dev/docs/getting-started-mcp"
+  },
+  {
+    "slug": "postgresql",
+    "name": "PostgreSQL",
+    "tagline": "Schema inspection, SQL generation, and query analysis",
+    "description": "Microsoft's PostgreSQL MCP server connects agents to saved PostgreSQL profiles for schema design, analytics, performance diagnosis, and safe query workflows.",
+    "category": "data_analytics",
+    "creator_name": "Microsoft",
+    "icon_emoji": "🐘",
+    "icon_color": "#336791",
+    "transport": "stdio",
+    "default_url": null,
+    "default_command": "npx",
+    "default_args": [
+      "-y",
+      "@microsoft/postgres-mcp",
+      "run"
+    ],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "POSTGRES_MCP_CONNECTION_STRING",
+        "label": "PostgreSQL connection string",
+        "target": "env",
+        "header_prefix": null,
+        "placeholder": "postgres://user:password@host:5432/database",
+        "required": true,
+        "help": "Use a least-privilege read-only role whenever possible; writes should require an explicit operator choice."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "postgresql-prompt-1",
+        "text": "Inspect the database schema and propose the safest migration for the new applications table."
+      },
+      {
+        "id": "postgresql-prompt-2",
+        "text": "Explain the slow query plan and recommend indexes without changing data."
+      },
+      {
+        "id": "postgresql-prompt-3",
+        "text": "Generate a read-only SQL query for weekly active projects."
+      }
+    ],
+    "website_url": "https://www.postgresql.org",
+    "docs_url": "https://github.com/microsoft/postgres-mcp"
+  },
+  {
+    "slug": "atlassian",
+    "name": "Atlassian",
+    "tagline": "Jira, Confluence, and Teamwork Graph context",
+    "description": "Atlassian's remote MCP server connects agents to Jira work items, Confluence knowledge, and cross-product teamwork context using Atlassian account permissions.",
+    "category": "productivity",
+    "creator_name": "Atlassian",
+    "icon_emoji": "🔷",
+    "icon_color": "#2563eb",
+    "transport": "http",
+    "default_url": "https://mcp.atlassian.com/v2/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "atlassian-prompt-1",
+        "text": "Summarize the Jira issues blocking the mobile release."
+      },
+      {
+        "id": "atlassian-prompt-2",
+        "text": "Find the Confluence runbook for production database failover."
+      },
+      {
+        "id": "atlassian-prompt-3",
+        "text": "Draft a Jira comment with the verified root cause and remediation plan."
+      }
+    ],
+    "website_url": "https://www.atlassian.com",
+    "docs_url": "https://support.atlassian.com/atlassian-ai-gateway/docs/get-started-with-the-atlassian-remote-mcp-server/"
+  },
+  {
+    "slug": "notion",
+    "name": "Notion",
+    "tagline": "Workspace search, docs, and knowledge capture",
+    "description": "Notion's hosted MCP server searches and updates workspace pages, databases, and documentation while respecting Notion workspace permissions.",
+    "category": "documents",
+    "creator_name": "Notion",
+    "icon_emoji": "📝",
+    "icon_color": "#737373",
+    "transport": "http",
+    "default_url": "https://mcp.notion.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "notion-prompt-1",
+        "text": "Find the launch checklist and summarize unfinished owner actions."
+      },
+      {
+        "id": "notion-prompt-2",
+        "text": "Create a decision record for the selected MCP gateway design."
+      },
+      {
+        "id": "notion-prompt-3",
+        "text": "Search product specs mentioning per-agent application access control."
+      }
+    ],
+    "website_url": "https://www.notion.com",
+    "docs_url": "https://developers.notion.com/guides/mcp/get-started-with-mcp"
+  },
+  {
+    "slug": "slack",
+    "name": "Slack",
+    "tagline": "Channel context, messaging, and team coordination",
+    "description": "Slack's remote MCP server lets approved agents read channel context and coordinate messages inside workspaces where the integration is allowed.",
+    "category": "productivity",
+    "creator_name": "Slack Technologies",
+    "icon_emoji": "💬",
+    "icon_color": "#7c3aed",
+    "transport": "http",
+    "default_url": "https://mcp.slack.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "slack-prompt-1",
+        "text": "Summarize the incident channel since the last deploy without reposting secrets."
+      },
+      {
+        "id": "slack-prompt-2",
+        "text": "Draft a concise status update for the engineering channel."
+      },
+      {
+        "id": "slack-prompt-3",
+        "text": "Find the discussion that decided the migration freeze date."
+      }
+    ],
+    "website_url": "https://slack.com",
+    "docs_url": "https://docs.slack.dev/ai/slack-mcp-server/connect-to-harnesses/"
+  },
+  {
+    "slug": "discord",
+    "name": "Discord",
+    "tagline": "Community channels, moderation, and events",
+    "description": "A community-maintained Discord MCP server that connects your own Discord bot to channels, messages, moderation, roles, forums, webhooks, and events.",
+    "category": "productivity",
+    "creator_name": "PaSympa",
+    "icon_emoji": "🎮",
+    "icon_color": "#5865f2",
+    "transport": "stdio",
+    "default_url": null,
+    "default_command": "npx",
+    "default_args": [
+      "-y",
+      "@pasympa/discord-mcp"
+    ],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "DISCORD_TOKEN",
+        "label": "Discord bot token",
+        "target": "env",
+        "header_prefix": null,
+        "placeholder": "Paste your Discord bot token",
+        "required": true,
+        "help": "Use a dedicated bot with only the guild permissions and channel access the agents need."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "discord-prompt-1",
+        "text": "Summarize unread support-forum threads that mention installation failures."
+      },
+      {
+        "id": "discord-prompt-2",
+        "text": "Draft a release announcement for the community channel."
+      },
+      {
+        "id": "discord-prompt-3",
+        "text": "List upcoming community events and identify missing owners."
+      }
+    ],
+    "website_url": "https://discord.com",
+    "docs_url": "https://pasympa.github.io/discord-mcp/"
+  },
+  {
+    "slug": "google-calendar",
+    "name": "Google Calendar",
+    "tagline": "Schedule awareness and meeting coordination",
+    "description": "Google Calendar's remote MCP server can list calendars, inspect events, check availability, and manage meetings using Google account permissions.",
+    "category": "productivity",
+    "creator_name": "Google",
+    "icon_emoji": "📅",
+    "icon_color": "#0ea5e9",
+    "transport": "http",
+    "default_url": "https://calendarmcp.googleapis.com/mcp/v1",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "google-calendar-prompt-1",
+        "text": "Find a 30-minute slot tomorrow when the platform team is available."
+      },
+      {
+        "id": "google-calendar-prompt-2",
+        "text": "Summarize today’s meetings that are relevant to the launch review."
+      },
+      {
+        "id": "google-calendar-prompt-3",
+        "text": "Create a reminder event for the migration freeze checkpoint."
+      }
+    ],
+    "website_url": "https://calendar.google.com",
+    "docs_url": "https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server"
+  },
+  {
+    "slug": "airtable",
+    "name": "Airtable",
+    "tagline": "Bases, records, interfaces, and lightweight workflows",
+    "description": "Airtable's MCP server connects agents to permitted bases for searching records, updating tables, analyzing data, and managing lightweight operational workflows.",
+    "category": "productivity",
+    "creator_name": "Airtable",
+    "icon_emoji": "🧮",
+    "icon_color": "#f59e0b",
+    "transport": "http",
+    "default_url": "https://mcp.airtable.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "Authorization",
+        "label": "Airtable personal access token",
+        "target": "header",
+        "header_prefix": "Bearer ",
+        "placeholder": "Paste an Airtable personal access token",
+        "required": true,
+        "help": "Scope the token to only the bases and record/schema permissions the agents need."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "airtable-prompt-1",
+        "text": "Find customers in the rollout tracker who are waiting on the mobile beta."
+      },
+      {
+        "id": "airtable-prompt-2",
+        "text": "Add a row to the research intake table with today’s competitive findings."
+      },
+      {
+        "id": "airtable-prompt-3",
+        "text": "Summarize records in the launch checklist by owner and status."
+      }
+    ],
+    "website_url": "https://airtable.com",
+    "docs_url": "https://airtable.com/developers/agents/mcp/getting-started"
+  },
+  {
+    "slug": "todoist",
+    "name": "Todoist",
+    "tagline": "Tasks, projects, and daily execution",
+    "description": "Todoist's hosted MCP server reads, creates, organizes, and updates tasks and projects after a browser OAuth connection.",
+    "category": "productivity",
+    "creator_name": "Doist",
+    "icon_emoji": "✅",
+    "icon_color": "#ef4444",
+    "transport": "http",
+    "default_url": "https://ai.todoist.net/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "todoist-prompt-1",
+        "text": "Plan today’s highest-impact tasks around the release checklist."
+      },
+      {
+        "id": "todoist-prompt-2",
+        "text": "Create a follow-up task to verify the database migration on staging."
+      },
+      {
+        "id": "todoist-prompt-3",
+        "text": "Show overdue tasks that should be delegated or rescheduled."
+      }
+    ],
+    "website_url": "https://todoist.com",
+    "docs_url": "https://developer.todoist.com/api/v1/todoist-mcp.md"
+  },
+  {
+    "slug": "figma",
+    "name": "Figma",
+    "tagline": "Design context, components, and canvas workflows",
+    "description": "Figma's hosted MCP server provides design-file context, component information, and canvas workflows to supported MCP clients after Figma sign-in.",
+    "category": "design",
+    "creator_name": "Figma",
+    "icon_emoji": "🎨",
+    "icon_color": "#ec4899",
+    "transport": "http",
+    "default_url": "https://mcp.figma.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "figma-prompt-1",
+        "text": "Inspect the droplet onboarding frame and summarize spacing, typography, and component states."
+      },
+      {
+        "id": "figma-prompt-2",
+        "text": "Compare the approved empty-state design with the current implementation notes."
+      },
+      {
+        "id": "figma-prompt-3",
+        "text": "Extract the exact copy and visual hierarchy for the mobile approval card."
+      }
+    ],
+    "website_url": "https://www.figma.com",
+    "docs_url": "https://developers.figma.com/docs/figma-mcp-server/"
+  },
+  {
+    "slug": "stripe",
+    "name": "Stripe",
+    "tagline": "Payments APIs, docs, and financial operations",
+    "description": "Stripe's MCP server exposes Stripe API tools and documentation search using OAuth or an agent API key with account-scoped permissions.",
+    "category": "automation",
+    "creator_name": "Stripe",
+    "icon_emoji": "💳",
+    "icon_color": "#635bff",
+    "transport": "http",
+    "default_url": "https://mcp.stripe.com",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "Authorization",
+        "label": "Stripe agent API key",
+        "target": "header",
+        "header_prefix": "Bearer ",
+        "placeholder": "Paste a restricted Stripe agent key",
+        "required": true,
+        "help": "Prefer a restricted agent key with the minimum payment, billing, or read permissions required."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "stripe-prompt-1",
+        "text": "Look up the current Stripe webhook signature verification steps."
+      },
+      {
+        "id": "stripe-prompt-2",
+        "text": "Summarize recent failed payments without exposing cardholder data."
+      },
+      {
+        "id": "stripe-prompt-3",
+        "text": "Draft a safe test plan for the new subscription upgrade flow."
+      }
+    ],
+    "website_url": "https://stripe.com",
+    "docs_url": "https://docs.stripe.com/mcp"
+  },
+  {
+    "slug": "posthog",
+    "name": "PostHog",
+    "tagline": "Product analytics, flags, errors, and HogQL",
+    "description": "PostHog's hosted MCP server helps agents inspect analytics, feature flags, errors, support signals, and HogQL queries across US or EU regions.",
+    "category": "data_analytics",
+    "creator_name": "PostHog",
+    "icon_emoji": "🦔",
+    "icon_color": "#f97316",
+    "transport": "http",
+    "default_url": "https://mcp.posthog.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "posthog-prompt-1",
+        "text": "Analyze activation funnel drop-off after the latest onboarding change."
+      },
+      {
+        "id": "posthog-prompt-2",
+        "text": "Inspect the feature flag rollout and list affected cohorts."
+      },
+      {
+        "id": "posthog-prompt-3",
+        "text": "Run a HogQL query for weekly retention by signup cohort."
+      }
+    ],
+    "website_url": "https://posthog.com",
+    "docs_url": "https://posthog.com/docs/model-context-protocol"
+  },
+  {
+    "slug": "bigquery",
+    "name": "BigQuery",
+    "tagline": "Warehouse metadata and governed SQL analytics",
+    "description": "Google Cloud's BigQuery MCP server exposes dataset and table metadata plus governed analytics tools through Google Cloud permissions.",
+    "category": "data_analytics",
+    "creator_name": "Google Cloud",
+    "icon_emoji": "📊",
+    "icon_color": "#4285f4",
+    "transport": "http",
+    "default_url": "https://bigquery.googleapis.com/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "oauth_link",
+    "credential_fields": [],
+    "prompts": [
+      {
+        "id": "bigquery-prompt-1",
+        "text": "List datasets relevant to product analytics and describe their tables."
+      },
+      {
+        "id": "bigquery-prompt-2",
+        "text": "Profile the events table before writing a retention query."
+      },
+      {
+        "id": "bigquery-prompt-3",
+        "text": "Explain how to optimize a costly scheduled BigQuery query."
+      }
+    ],
+    "website_url": "https://cloud.google.com/bigquery",
+    "docs_url": "https://docs.cloud.google.com/bigquery/docs/reference/mcp"
+  },
+  {
+    "slug": "brave-search",
+    "name": "Brave Search",
+    "tagline": "Independent web, news, image, and local search",
+    "description": "Brave's official search MCP server provides web search, news, images, videos, local results, and grounded answer capabilities through the Brave Search API.",
+    "category": "research",
+    "creator_name": "Brave Software",
+    "icon_emoji": "🦁",
+    "icon_color": "#fb542b",
+    "transport": "stdio",
+    "default_url": null,
+    "default_command": "npx",
+    "default_args": [
+      "-y",
+      "@brave/brave-search-mcp-server",
+      "--transport",
+      "stdio"
+    ],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "BRAVE_API_KEY",
+        "label": "Brave Search API key",
+        "target": "env",
+        "header_prefix": null,
+        "placeholder": "Paste your Brave Search API key",
+        "required": true,
+        "help": "Use a Search plan key unless grounded Answers access is explicitly required."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "brave-search-prompt-1",
+        "text": "Research current best practices for MCP streamable HTTP authentication."
+      },
+      {
+        "id": "brave-search-prompt-2",
+        "text": "Find recent release notes for the upstream framework before upgrading."
+      },
+      {
+        "id": "brave-search-prompt-3",
+        "text": "Compare three credible sources about SQLite WAL busy-timeout behavior."
+      }
+    ],
+    "website_url": "https://brave.com/search/api/",
+    "docs_url": "https://github.com/brave/brave-search-mcp-server/"
+  },
+  {
+    "slug": "firecrawl",
+    "name": "Firecrawl",
+    "tagline": "Web scraping, crawling, search, and extraction",
+    "description": "Firecrawl's hosted MCP server scrapes pages, searches the web, crawls sites, maps URLs, and extracts structured data for research and automation.",
+    "category": "research",
+    "creator_name": "Firecrawl",
+    "icon_emoji": "🔥",
+    "icon_color": "#ea580c",
+    "transport": "http",
+    "default_url": "https://mcp.firecrawl.dev/v2/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "Authorization",
+        "label": "Firecrawl API key",
+        "target": "header",
+        "header_prefix": "Bearer ",
+        "placeholder": "Paste your Firecrawl API key",
+        "required": true,
+        "help": "Use a key scoped to the workspace that should pay for crawl and extraction usage."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "firecrawl-prompt-1",
+        "text": "Scrape the competitor changelog and summarize relevant MCP security updates."
+      },
+      {
+        "id": "firecrawl-prompt-2",
+        "text": "Map the documentation site before choosing pages for deep extraction."
+      },
+      {
+        "id": "firecrawl-prompt-3",
+        "text": "Extract structured pricing data from the approved public source."
+      }
+    ],
+    "website_url": "https://firecrawl.dev",
+    "docs_url": "https://github.com/firecrawl/firecrawl-mcp-server"
+  },
+  {
+    "slug": "exa",
+    "name": "Exa",
+    "tagline": "Neural web search and research-grade fetching",
+    "description": "Exa's hosted MCP server provides web search, code search, page fetching, research agents, and Exa Connect tools.",
+    "category": "research",
+    "creator_name": "Exa",
+    "icon_emoji": "🔎",
+    "icon_color": "#0f766e",
+    "transport": "http",
+    "default_url": "https://mcp.exa.ai/mcp",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "x-api-key",
+        "label": "Exa API key",
+        "target": "header",
+        "header_prefix": null,
+        "placeholder": "Paste your Exa API key",
+        "required": true,
+        "help": "Create a key in the Exa dashboard; the key is sent as the x-api-key header."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "exa-prompt-1",
+        "text": "Find high-quality recent sources about MCP authorization and summarize disagreements."
+      },
+      {
+        "id": "exa-prompt-2",
+        "text": "Search for examples of DNS pinning in hardened HTTP clients."
+      },
+      {
+        "id": "exa-prompt-3",
+        "text": "Research how competitor agent products expose per-application permissions."
+      }
+    ],
+    "website_url": "https://exa.ai",
+    "docs_url": "https://exa.ai/docs/get-started/exa-mcp"
+  },
+  {
+    "slug": "apify",
+    "name": "Apify",
+    "tagline": "Thousands of scraping and automation actors",
+    "description": "Apify's official MCP server discovers and runs Actors for web scraping, data extraction, browser automation, monitoring, and marketplace tools.",
+    "category": "automation",
+    "creator_name": "Apify",
+    "icon_emoji": "🤖",
+    "icon_color": "#22c55e",
+    "transport": "http",
+    "default_url": "https://mcp.apify.com",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "Authorization",
+        "label": "Apify API token",
+        "target": "header",
+        "header_prefix": "Bearer ",
+        "placeholder": "Paste your Apify API token",
+        "required": true,
+        "help": "Create a token in Apify Console and use the least-capable workspace permissions available."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "apify-prompt-1",
+        "text": "Find an Actor that extracts public product reviews and compare its input schema."
+      },
+      {
+        "id": "apify-prompt-2",
+        "text": "Run the approved sitemap extraction Actor and summarize the structured output."
+      },
+      {
+        "id": "apify-prompt-3",
+        "text": "Inspect the last Actor run failure before retrying with narrower input."
+      }
+    ],
+    "website_url": "https://apify.com",
+    "docs_url": "https://docs.apify.com/mcp"
+  },
+  {
+    "slug": "obsidian",
+    "name": "Obsidian",
+    "tagline": "Local vault notes through the REST plugin",
+    "description": "The Obsidian Local REST API plugin's built-in MCP server exposes live vault notes, search, metadata, and commands on loopback with bearer authentication.",
+    "category": "documents",
+    "creator_name": "Obsidian Local REST API",
+    "icon_emoji": "🪶",
+    "icon_color": "#7c3aed",
+    "transport": "http",
+    "default_url": "http://127.0.0.1:27123/mcp/",
+    "default_command": null,
+    "default_args": [],
+    "auth_kind": "api_key",
+    "credential_fields": [
+      {
+        "key": "Authorization",
+        "label": "Obsidian Local REST API key",
+        "target": "header",
+        "header_prefix": "Bearer ",
+        "placeholder": "Paste the plugin-generated API key",
+        "required": true,
+        "help": "Copy the key from Obsidian Settings → Community Plugins → Local REST API. Prefer the plain loopback endpoint only on a trusted machine."
+      }
+    ],
+    "prompts": [
+      {
+        "id": "obsidian-prompt-1",
+        "text": "Search my vault for notes about MCP gateway design and summarize open questions."
+      },
+      {
+        "id": "obsidian-prompt-2",
+        "text": "Append today’s architecture decision to the correct engineering note."
+      },
+      {
+        "id": "obsidian-prompt-3",
+        "text": "Find todos in project notes that are due this week."
+      }
+    ],
+    "website_url": "https://obsidian.md",
+    "docs_url": "https://github.com/coddingtonbear/obsidian-local-rest-api"
+  }
+] as ApplicationCatalogEntry[];
+}
+
+function demoTools(slug: string): ApplicationToolSummary[] {
+  const prefix = slug.replaceAll('-', '_');
+  return [
+    { name: `${prefix}_search`, description: 'Search records, pages, or resources visible to the connected account.', input_schema: { type: 'object' } },
+    { name: `${prefix}_get`, description: 'Read one record with the exact ids returned by search.', input_schema: { type: 'object' } },
+    { name: `${prefix}_update`, description: 'Prepare a reviewable update through the brokered MCP gateway.', input_schema: { type: 'object' } },
+  ];
+}
+
+function demoInstalledApplication(input: {
+  id: string;
+  slug: string;
+  status: InstalledApplication['status'];
+  enabled?: boolean;
+  hasCredentials?: boolean;
+  access?: InstalledApplication['agent_access_mode'];
+  allowedAgentIds?: string[];
+  tools?: ApplicationToolSummary[];
+  lastError?: string | null;
+  probedMinutesAgo?: number | null;
+}): InstalledApplication {
+  const catalog = createDemoApplicationCatalog().find((entry) => entry.slug === input.slug);
+  if (!catalog) throw new Error(`unknown demo application ${input.slug}`);
+  const enabled = input.enabled ?? true;
+  const hasCredentials = input.hasCredentials ?? (catalog.auth_kind === 'none' || catalog.auth_kind === 'local');
+  return {
+    id: input.id,
+    slug: catalog.slug,
+    name: catalog.name,
+    tagline: catalog.tagline,
+    category: catalog.category,
+    transport: catalog.transport,
+    url: catalog.default_url,
+    command: catalog.default_command,
+    args: catalog.default_args,
+    auth_kind: catalog.auth_kind,
+    credential_keys: catalog.credential_fields.map((field) => field.key),
+    header_prefixes: Object.fromEntries(catalog.credential_fields.filter((field) => field.header_prefix).map((field) => [field.key, field.header_prefix as string])),
+    has_credentials: hasCredentials,
+    enabled,
+    status: input.status,
+    agent_access_mode: input.access ?? 'all_agents',
+    allowed_agent_ids: input.allowedAgentIds ?? [],
+    discovered_tools: input.tools ?? [],
+    last_probed_at: input.probedMinutesAgo == null ? null : minutesAgo(input.probedMinutesAgo),
+    last_error: input.lastError ?? null,
+    created_at: minutesAgo(2_880),
+    updated_at: minutesAgo(38),
+  };
+}
+
+export function createDemoApplications(): InstalledApplication[] {
+  return [
+    demoInstalledApplication({
+      id: 'app_github', slug: 'github', status: 'connected', hasCredentials: true, tools: demoTools('github'), probedMinutesAgo: 18,
+    }),
+    demoInstalledApplication({
+      id: 'app_posthog', slug: 'posthog', status: 'needs_credentials', hasCredentials: false, access: 'selected_agents', allowedAgentIds: ['agent_kori', 'agent_mizu'],
+    }),
+    demoInstalledApplication({
+      id: 'app_figma', slug: 'figma', status: 'error', lastError: 'The provider connection could not be reached during the last brokered probe.', probedMinutesAgo: 54,
+    }),
+    demoInstalledApplication({
+      id: 'app_context7', slug: 'context7', status: 'not_tested', hasCredentials: true,
+    }),
+    demoInstalledApplication({
+      id: 'app_obsidian', slug: 'obsidian', status: 'disabled', enabled: false, hasCredentials: true,
+    }),
+  ];
+}
+
+export function createDemoApplicationTools(application: Pick<InstalledApplication, 'slug' | 'name'>): ApplicationToolSummary[] {
+  return demoTools(application.slug ?? application.name.toLowerCase().replace(/[^a-z0-9]+/g, '_'));
 }
 
 export function createOfflineMission(input: CreateMissionRequest): MissionSummaryDto {

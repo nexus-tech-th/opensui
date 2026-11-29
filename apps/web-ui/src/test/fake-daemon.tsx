@@ -5,11 +5,15 @@
 import { render, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
-import { defaultDroplet } from '../lib/demo-data';
+import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, defaultDroplet } from '../lib/demo-data';
 import { useWorkspace, WorkspaceProvider, type ConnectionMode } from '../state/workspace';
 import type {
   Agent,
+  ApplicationCatalogEntry,
   AttentionItem,
+  CreateApplicationRequest,
+  InstalledApplication,
+  UpdateApplicationRequest,
   ConnectDeviceDto,
   DelegatedTask,
   ExternalChatGroupRecord,
@@ -250,6 +254,8 @@ export function text(body: string, status: number): Response {
 export function createFakeDaemon() {
   const data = {
     providerInstances: [providerInstance()],
+    applications: createDemoApplications(),
+    applicationCatalog: createDemoApplicationCatalog(),
     providerCatalog: [providerCatalogEntry(), providerCatalogEntry({ provider_id: 'ollama', display_name: 'Local / Ollama', category: 'local_endpoint', supported_auth_methods: ['local_endpoint', 'api_key'], default_auth_method: 'local_endpoint', supports_base_url: true, default_base_url: 'http://127.0.0.1:11434/v1', models: ['llama3.1'], binary_available: false, api_key_env_var: null })],
     providers: [
       provider({ provider_id: 'codex', display_name: 'Codex', binary_available: false, models: ['gpt-5-codex'] }),
@@ -444,6 +450,90 @@ export function createFakeDaemon() {
       const selectedProjectId = body.selected_project_id ?? body.project_id;
       if (selectedProjectId) action.selected_project_id = selectedProjectId;
       return json({ action, ...(body.decision === 'approve' ? { thread_id: `thread_${actionId}` } : {}) });
+    }
+    if (path === '/api/applications') {
+      if (call.method === 'GET') return json({ applications: data.applications, catalog: data.applicationCatalog });
+      if (call.method === 'POST') {
+        const body = (call.body ?? {}) as CreateApplicationRequest;
+        const entry = data.applicationCatalog.find((item) => item.slug === body.slug);
+        const credentials = body.credentials ?? {};
+        const credentialKeys = entry?.credential_fields.map((field) => field.key) ?? Object.keys(credentials);
+        const hasCredentials = Object.values(credentials).some((value) => Boolean(value)) || body.auth_kind === 'none' || body.auth_kind === 'local' || entry?.auth_kind === 'none' || entry?.auth_kind === 'local';
+        const authKind = body.auth_kind ?? entry?.auth_kind ?? 'none';
+        const stamp = now();
+        const application: InstalledApplication = {
+          id: `app_${data.applications.length + 1}`,
+          slug: body.slug ?? null,
+          name: body.name || entry?.name || 'Custom app',
+          tagline: body.tagline ?? entry?.tagline ?? 'Custom MCP application',
+          category: body.category ?? entry?.category ?? 'Custom',
+          transport: body.transport,
+          url: body.url ?? entry?.default_url ?? null,
+          command: body.command ?? entry?.default_command ?? null,
+          args: body.args ?? entry?.default_args ?? [],
+          auth_kind: authKind,
+          credential_keys: credentialKeys,
+          header_prefixes: body.header_prefixes ?? Object.fromEntries((entry?.credential_fields ?? []).filter((field) => field.header_prefix).map((field) => [field.key, field.header_prefix as string])),
+          has_credentials: hasCredentials,
+          enabled: body.enabled !== false,
+          status: body.enabled === false ? 'disabled' : (authKind === 'api_key' || authKind === 'oauth_link') && !hasCredentials ? 'needs_credentials' : 'not_tested',
+          agent_access_mode: body.agent_access_mode ?? 'all_agents',
+          allowed_agent_ids: body.allowed_agent_ids ?? [],
+          discovered_tools: [],
+          last_probed_at: null,
+          last_error: null,
+          created_at: stamp,
+          updated_at: stamp,
+        };
+        data.applications.push(application);
+        return json({ application }, 201);
+      }
+    }
+    const applicationRoute = /^\/api\/applications\/([^/]+)(?:\/(probe|call))?$/.exec(path);
+    if (applicationRoute) {
+      const [, applicationId, action] = applicationRoute;
+      const application = data.applications.find((item) => item.id === applicationId);
+      if (!application) return json({ error: 'not_found' }, 404);
+      if (!action && call.method === 'PATCH') {
+        const body = (call.body ?? {}) as UpdateApplicationRequest;
+        const credentials = body.credentials ?? {};
+        const rotated = Object.values(credentials).some((value) => Boolean(value));
+        if (body.clear_credentials) {
+          application.has_credentials = false;
+        } else if (rotated) {
+          application.has_credentials = true;
+        }
+        const scalarPatch = { ...body } as Record<string, unknown>;
+        delete scalarPatch.credentials;
+        delete scalarPatch.clear_credentials;
+        Object.assign(application, scalarPatch, {
+          id: application.id,
+          credential_keys: application.credential_keys,
+          has_credentials: application.has_credentials,
+          updated_at: now(),
+        });
+        if (!application.enabled) application.status = 'disabled';
+        else if ((application.auth_kind === 'api_key' || application.auth_kind === 'oauth_link') && !application.has_credentials) application.status = 'needs_credentials';
+        else if (application.status === 'disabled' || application.status === 'needs_credentials') application.status = application.discovered_tools.length ? 'connected' : 'not_tested';
+        return json({ application });
+      }
+      if (!action && call.method === 'DELETE') {
+        data.applications = data.applications.filter((item) => item.id !== applicationId);
+        return json({ deleted: true, application_id: applicationId });
+      }
+      if (action === 'probe' && call.method === 'POST') {
+        if (!application.enabled) return json({ error: 'application_disabled' }, 409);
+        if ((application.auth_kind === 'api_key' || application.auth_kind === 'oauth_link') && !application.has_credentials) return json({ error: 'credentials_required' }, 409);
+        const tools = createDemoApplicationTools(application);
+        Object.assign(application, { discovered_tools: tools, status: 'connected', last_probed_at: now(), last_error: null, updated_at: now() });
+        return json({ application, tools, summary: `${application.name} connected — ${tools.length} tools discovered.` });
+      }
+      if (action === 'call' && call.method === 'POST') {
+        const body = (call.body ?? {}) as { tool_name?: string; arguments?: unknown };
+        const tool = application.discovered_tools.find((item) => item.name === body.tool_name);
+        if (!tool) return json({ error: 'tool_not_found' }, 404);
+        return json({ tool_name: tool.name, result: { ok: true, echoed_arguments: body.arguments ?? {} }, is_error: false });
+      }
     }
     const agentRoute = /^\/api\/agents\/([^/]+)(?:\/(restore))?$/.exec(path);
     if (agentRoute) {
