@@ -2682,15 +2682,15 @@ pub(crate) fn pinned_endpoint_client(
 }
 
 /// Read a response body chunk-by-chunk with a hard byte ceiling. Unlike
-/// `Response::text()`, a newline-less or infinite response can never grow memory
+/// `Response::bytes()`, a newline-less or infinite response can never grow memory
 /// without bound. Over-limit bodies fail closed rather than being parsed as trusted JSON.
-pub(crate) async fn read_response_text_capped(
+pub(crate) async fn read_response_bytes_capped(
     mut response: reqwest::Response,
     max_bytes: usize,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     if response
         .content_length()
-        .is_some_and(|length| length as usize > max_bytes)
+        .is_some_and(|length| length > max_bytes as u64)
     {
         return Err(format!("response body exceeds {max_bytes} byte cap"));
     }
@@ -2705,6 +2705,14 @@ pub(crate) async fn read_response_text_capped(
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
+}
+
+pub(crate) async fn read_response_text_capped(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let bytes = read_response_bytes_capped(response, max_bytes).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

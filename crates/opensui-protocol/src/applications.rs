@@ -164,12 +164,26 @@ pub struct ApplicationCatalogEntry {
     pub docs_url: Option<String>,
 }
 
+pub const MAX_APPLICATION_ERROR_BYTES: usize = 4 * 1024;
+pub const MAX_APPLICATION_TOOL_SCHEMA_BYTES: usize = 32 * 1024;
+pub const MAX_APPLICATION_TOOL_ANNOTATIONS_BYTES: usize = 8 * 1024;
+pub const MAX_APPLICATION_DISCOVERED_TOOLS_JSON_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ApplicationToolSummary {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: Option<serde_json::Value>,
+    /// Untrusted server-supplied descriptive annotations. They are metadata only:
+    /// hints such as `readOnlyHint` must never authorize a tool by themselves.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<serde_json::Value>,
+    /// Untrusted server-supplied output schema retained for validation/display.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 /// Operator-visible installed application metadata. Credential values are
@@ -206,6 +220,28 @@ pub struct InstalledApplication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_summary_omits_missing_optional_metadata_and_reads_old_json() {
+        let old_json = r#"{"name":"search","description":null,"input_schema":null}"#;
+        let decoded: ApplicationToolSummary = serde_json::from_str(old_json).unwrap();
+        assert_eq!(decoded.annotations, None);
+        assert_eq!(decoded.output_schema, None);
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), old_json);
+
+        let with_metadata = ApplicationToolSummary {
+            name: "search".into(),
+            description: None,
+            input_schema: Some(serde_json::json!({"type":"object"})),
+            annotations: Some(serde_json::json!({"readOnlyHint":true})),
+            output_schema: Some(serde_json::json!({"type":"object"})),
+        };
+        let encoded = serde_json::to_string(&with_metadata).unwrap();
+        assert!(encoded.contains("annotations"));
+        assert!(encoded.contains("output_schema"));
+        let round_trip: ApplicationToolSummary = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(round_trip, with_metadata);
+    }
 
     #[test]
     fn db_spellings_round_trip_through_stable_wire_values() {

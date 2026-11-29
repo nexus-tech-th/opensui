@@ -1,0 +1,396 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+use opensui_sandbox::{detect_os_roots, probe_binary, validate_extra_mount, ExtraBindMount};
+
+pub(crate) const STDIO_RLIMIT_NPROC: u64 = 64;
+pub(crate) const STDIO_RLIMIT_NOFILE: u64 = 256;
+
+#[derive(Debug, Clone)]
+pub(crate) struct StdioSandboxPlan {
+    pub(crate) program: PathBuf,
+    pub(crate) args: Vec<OsString>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) env: BTreeMap<String, String>,
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn build_stdio_sandbox_plan(
+    _command: &str,
+    _args: &[String],
+    _injected_env: &BTreeMap<String, String>,
+    _home: &Path,
+) -> Result<StdioSandboxPlan, String> {
+    Err("stdio MCP applications require the Linux Bubblewrap sandbox; no protective sandbox is available on this platform, so execution is refused".into())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn build_stdio_sandbox_plan(
+    command: &str,
+    args: &[String],
+    injected_env: &BTreeMap<String, String>,
+    home: &Path,
+) -> Result<StdioSandboxPlan, String> {
+    let probe = probe_binary("bwrap", &["--version"]).await;
+    if !probe.available {
+        return Err(format!(
+            "stdio MCP applications require Linux Bubblewrap (bwrap) for least-privilege execution; install bubblewrap or use a remote HTTP MCP application ({})",
+            probe.details.unwrap_or_else(|| "bwrap is unavailable".into())
+        ));
+    }
+    let bwrap = probe
+        .path
+        .ok_or_else(|| "bwrap probe did not return an executable path".to_string())?;
+    let executable = resolve_executable(command)?;
+    let mut mounts = Vec::new();
+    collect_executable_mounts(&executable, &mut mounts, 0)?;
+    for arg in args {
+        collect_file_argument_mount(arg, &mut mounts)?;
+    }
+
+    let mut argv = vec![
+        OsString::from("--unshare-all"),
+        OsString::from("--die-with-parent"),
+        OsString::from("--new-session"),
+    ];
+    push_os_runtime_mounts(&mut argv);
+    argv.extend([
+        OsString::from("--proc"),
+        OsString::from("/proc"),
+        OsString::from("--dev"),
+        OsString::from("/dev"),
+        OsString::from("--tmpfs"),
+        OsString::from("/tmp"),
+        OsString::from("--bind"),
+        home.as_os_str().to_os_string(),
+        home.as_os_str().to_os_string(),
+    ]);
+    for mount in mounts {
+        argv.push(OsString::from("--ro-bind"));
+        argv.push(mount.source.into_os_string());
+        argv.push(mount.target.into_os_string());
+    }
+    // Tier-1 Bubblewrap cannot enforce egress allowlists. Networking is deliberately
+    // shared for remote stdio MCP connectors, while the filesystem and environment
+    // remain isolated. Operators needing no network must not install those connectors.
+    argv.push(OsString::from("--share-net"));
+    argv.push(OsString::from("--chdir"));
+    argv.push(home.as_os_str().to_os_string());
+    argv.push(OsString::from("--"));
+    // Bubblewrap must create the user namespace before the tighter process ceiling
+    // can apply (the host user already exceeds it). `prlimit` is therefore the
+    // first in-namespace program and execs the pinned MCP executable directly,
+    // without shell expansion or implicit host paths.
+    let prlimit = resolve_executable("prlimit")?;
+    argv.push(prlimit.into_os_string());
+    argv.push(OsString::from(format!("--nproc={STDIO_RLIMIT_NPROC}")));
+    argv.push(OsString::from(format!("--nofile={STDIO_RLIMIT_NOFILE}")));
+    argv.push(OsString::from("--core=0"));
+    argv.push(OsString::from("--"));
+    argv.push(executable.into_os_string());
+    argv.extend(args.iter().map(OsString::from));
+
+    let mut env = BTreeMap::from([
+        ("PATH".into(), safe_child_path().to_string()),
+        ("HOME".into(), home.to_string_lossy().into_owned()),
+        ("TMPDIR".into(), "/tmp".into()),
+        (
+            "XDG_CACHE_HOME".into(),
+            home.join(".cache").to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_CONFIG_HOME".into(),
+            home.join(".config").to_string_lossy().into_owned(),
+        ),
+        ("LANG".into(), "C.UTF-8".into()),
+        ("USER".into(), "opensui".into()),
+        ("LOGNAME".into(), "opensui".into()),
+    ]);
+    env.extend(injected_env.clone());
+
+    Ok(StdioSandboxPlan {
+        program: bwrap,
+        args: argv,
+        cwd: home.to_path_buf(),
+        env,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn safe_child_path() -> &'static str {
+    "/usr/local/bin:/usr/bin:/bin"
+}
+
+#[cfg(target_os = "linux")]
+fn push_os_runtime_mounts(args: &mut Vec<OsString>) {
+    // Reuse OpenSUI's verified merged-/usr-aware OS root detection, but do not
+    // inherit its broad /etc mount. Network/TLS resolution needs only a small
+    // verified set of config files and certificate roots.
+    for root in detect_os_roots()
+        .into_iter()
+        .filter(|root| root.target != Path::new("/etc"))
+    {
+        if let Some(target) = root.symlink_target {
+            args.push(OsString::from("--symlink"));
+            args.push(OsString::from(target));
+            args.push(root.target.into_os_string());
+        } else {
+            args.push(OsString::from("--ro-bind"));
+            args.push(root.source.into_os_string());
+            args.push(root.target.into_os_string());
+        }
+    }
+
+    args.push(OsString::from("--dir"));
+    args.push(OsString::from("/etc"));
+    for file in [
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/nsswitch.conf",
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/host.conf",
+        "/etc/gai.conf",
+        "/etc/localtime",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ssl/openssl.cnf",
+    ] {
+        push_verified_etc_path(args, Path::new(file));
+    }
+    for directory in [
+        "/etc/ssl/certs",
+        "/etc/ca-certificates",
+        "/etc/pki/tls/certs",
+    ] {
+        push_verified_etc_path(args, Path::new(directory));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn push_verified_etc_path(args: &mut Vec<OsString>, path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let canonical = if metadata.file_type().is_symlink() {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    if !(canonical.is_file() || canonical.is_dir()) {
+        return;
+    }
+    args.push(OsString::from("--ro-bind"));
+    args.push(canonical.into_os_string());
+    args.push(path.as_os_str().to_os_string());
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_executable(command: &str) -> Result<PathBuf, String> {
+    let candidate = if command.contains('/') {
+        let path = PathBuf::from(command);
+        if !path.is_absolute() {
+            return Err(
+                "stdio command paths must be absolute inside the sandboxed execution policy".into(),
+            );
+        }
+        path
+    } else {
+        let mut found = None;
+        for directory in ["/usr/local/bin", "/usr/bin", "/bin"] {
+            let candidate = Path::new(directory).join(command);
+            if executable_file(&candidate) {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            format!(
+                "stdio command '{command}' was not found on the fixed sandbox executable path; use an absolute trusted executable path"
+            )
+        })?
+    };
+    if !executable_file(&candidate) {
+        return Err(format!(
+            "stdio command '{}' is not an executable regular file",
+            candidate.display()
+        ));
+    }
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|err| format!("failed to resolve stdio command path safely: {err}"))?;
+    if !executable_file(&canonical) {
+        return Err(format!(
+            "resolved stdio command '{}' is not an executable regular file",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+#[cfg(target_os = "linux")]
+fn executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_executable_mounts(
+    executable: &Path,
+    mounts: &mut Vec<ExtraBindMount>,
+    depth: u8,
+) -> Result<(), String> {
+    if depth > 4 {
+        return Err("stdio executable interpreter chain is too deep".into());
+    }
+    push_executable_mount(executable, mounts)?;
+    if let Some(interpreter) = read_shebang_interpreter(executable) {
+        let interpreter = resolve_executable(&interpreter)?;
+        if interpreter != executable {
+            collect_executable_mounts(&interpreter, mounts, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn push_executable_mount(
+    executable: &Path,
+    mounts: &mut Vec<ExtraBindMount>,
+) -> Result<(), String> {
+    if covered_by_os_runtime(executable) {
+        return Ok(());
+    }
+    if let Some(root) = runtime_package_root(executable) {
+        return push_read_only_mount(mounts, root.clone(), root);
+    }
+    push_read_only_mount(mounts, executable.to_path_buf(), executable.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+fn collect_file_argument_mount(arg: &str, mounts: &mut Vec<ExtraBindMount>) -> Result<(), String> {
+    if !arg.starts_with('/') {
+        return Ok(());
+    }
+    let path = Path::new(arg);
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|err| format!("failed to resolve file argument safely: {err}"))?;
+    if canonical == path && covered_by_os_runtime(&canonical) {
+        return Ok(());
+    }
+    push_read_only_mount(mounts, canonical, path.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+fn push_read_only_mount(
+    mounts: &mut Vec<ExtraBindMount>,
+    source: PathBuf,
+    target: PathBuf,
+) -> Result<(), String> {
+    if source == target && covered_by_os_runtime(&source) {
+        return Ok(());
+    }
+    if cache_like_path(&source) || cache_like_path(&target) {
+        return Err(format!(
+            "stdio sandbox refuses to mount writable package cache path {}",
+            source.display()
+        ));
+    }
+    let mount = ExtraBindMount::read_only(source, target);
+    validate_extra_mount(&mount).map_err(|err| format!("unsafe stdio sandbox mount: {err}"))?;
+    if !mounts
+        .iter()
+        .any(|existing| existing.source == mount.source && existing.target == mount.target)
+    {
+        mounts.push(mount);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn covered_by_os_runtime(path: &Path) -> bool {
+    ["/usr", "/bin", "/sbin", "/lib", "/lib64"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+#[cfg(target_os = "linux")]
+fn cache_like_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component.as_os_str().to_str(),
+            Some(".cache" | ".npm" | "_cacache" | "pnpm-store" | ".pnpm-store")
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn runtime_package_root(executable: &Path) -> Option<PathBuf> {
+    if covered_by_os_runtime(executable) || cache_like_path(executable) {
+        return None;
+    }
+    for ancestor in executable.ancestors().skip(1) {
+        if ancestor == Path::new("/") || cache_like_path(ancestor) {
+            continue;
+        }
+        let has_runtime_binary = ["node", "python3", "python", "ruby"]
+            .iter()
+            .any(|name| executable_file(&ancestor.join("bin").join(name)));
+        if has_runtime_binary && ancestor.join("lib").is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_shebang_interpreter(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let read = file.read(&mut buf).ok()?;
+    let header = std::str::from_utf8(&buf[..read]).ok()?;
+    let first_line = header.lines().next()?;
+    let rest = first_line.strip_prefix("#!")?.trim();
+    let mut parts = rest.split_whitespace();
+    let interpreter = parts.next()?;
+    if interpreter.ends_with("/env") || interpreter == "env" {
+        parts
+            .find(|part| !part.starts_with('-') && !part.contains('='))
+            .map(str::to_string)
+    } else {
+        Some(interpreter.to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_commands_resolve_only_from_the_fixed_system_path() {
+        let sh = resolve_executable("sh").unwrap();
+        assert!(sh.starts_with("/usr") || sh.starts_with("/bin"));
+        assert!(resolve_executable("definitely-not-an-opensui-mcp-command").is_err());
+        assert!(resolve_executable("relative/path").is_err());
+    }
+
+    #[test]
+    fn cache_like_mounts_are_refused_even_when_read_only() {
+        let mut mounts = Vec::new();
+        let source = PathBuf::from("/home/example/.cache/package/bin/tool");
+        let err = push_read_only_mount(&mut mounts, source.clone(), source).unwrap_err();
+        assert!(err.contains("package cache"), "{err}");
+    }
+}

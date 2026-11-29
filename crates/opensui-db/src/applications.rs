@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use opensui_protocol::{
     ApplicationAgentAccessMode, ApplicationAuthKind, ApplicationStatus, ApplicationToolSummary,
-    ApplicationTransport, InstalledApplication,
+    ApplicationTransport, InstalledApplication, MAX_APPLICATION_DISCOVERED_TOOLS_JSON_BYTES,
+    MAX_APPLICATION_ERROR_BYTES, MAX_APPLICATION_TOOL_ANNOTATIONS_BYTES,
+    MAX_APPLICATION_TOOL_SCHEMA_BYTES,
 };
 use sqlx::Row;
 
@@ -178,11 +180,8 @@ impl Database {
         probed_at: DateTime<Utc>,
         last_error: Option<&str>,
     ) -> DbResult<InstalledApplication> {
-        if discovered_tools.len() > 256 {
-            return Err(DbError::InvalidInput(
-                "application probe cannot persist more than 256 tools".into(),
-            ));
-        }
+        validate_discovered_tools(&discovered_tools)?;
+        validate_last_error(last_error)?;
         let tools_json = serde_json::to_string(&discovered_tools)?;
         let probed = probed_at.to_rfc3339();
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -332,12 +331,63 @@ fn validate_application(application: &InstalledApplication) -> DbResult<()> {
     for agent_id in &application.allowed_agent_ids {
         validate_metadata_text(agent_id, 128, "allowed agent id")?;
     }
-    if application.discovered_tools.len() > 256 {
+    validate_discovered_tools(&application.discovered_tools)?;
+    validate_last_error(application.last_error.as_deref())?;
+    Ok(())
+}
+
+fn json_len(value: &impl serde::Serialize) -> DbResult<usize> {
+    serde_json::to_string(value)
+        .map(|encoded| encoded.len())
+        .map_err(Into::into)
+}
+
+fn validate_last_error(last_error: Option<&str>) -> DbResult<()> {
+    let Some(error) = last_error else {
+        return Ok(());
+    };
+    if error.len() > MAX_APPLICATION_ERROR_BYTES {
+        return Err(DbError::InvalidInput(format!(
+            "application last_error must be at most {MAX_APPLICATION_ERROR_BYTES} bytes"
+        )));
+    }
+    if error
+        .chars()
+        .any(|ch| ch == '\0' || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')))
+    {
+        return Err(DbError::InvalidInput(
+            "application last_error contains forbidden control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_metadata_value(
+    value: Option<&serde_json::Value>,
+    max_bytes: usize,
+    label: &str,
+) -> DbResult<()> {
+    let Some(value) = value else { return Ok(()) };
+    if !value.is_object() {
+        return Err(DbError::InvalidInput(format!(
+            "discovered tool {label} must be a JSON object"
+        )));
+    }
+    if json_len(value)? > max_bytes {
+        return Err(DbError::InvalidInput(format!(
+            "discovered tool {label} must be at most {max_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_discovered_tools(tools: &[ApplicationToolSummary]) -> DbResult<()> {
+    if tools.len() > 256 {
         return Err(DbError::InvalidInput(
             "application cannot persist more than 256 discovered tools".into(),
         ));
     }
-    for tool in &application.discovered_tools {
+    for tool in tools {
         validate_metadata_text(&tool.name, 256, "discovered tool name")?;
         if let Some(description) = &tool.description {
             if description.len() > 16_384 {
@@ -346,6 +396,26 @@ fn validate_application(application: &InstalledApplication) -> DbResult<()> {
                 ));
             }
         }
+        validate_metadata_value(
+            tool.input_schema.as_ref(),
+            MAX_APPLICATION_TOOL_SCHEMA_BYTES,
+            "input schema",
+        )?;
+        validate_metadata_value(
+            tool.output_schema.as_ref(),
+            MAX_APPLICATION_TOOL_SCHEMA_BYTES,
+            "output schema",
+        )?;
+        validate_metadata_value(
+            tool.annotations.as_ref(),
+            MAX_APPLICATION_TOOL_ANNOTATIONS_BYTES,
+            "annotations",
+        )?;
+    }
+    if json_len(&tools)? > MAX_APPLICATION_DISCOVERED_TOOLS_JSON_BYTES {
+        return Err(DbError::InvalidInput(format!(
+            "discovered tool metadata must be at most {MAX_APPLICATION_DISCOVERED_TOOLS_JSON_BYTES} serialized bytes"
+        )));
     }
     Ok(())
 }
@@ -549,11 +619,14 @@ mod tests {
         let db = Database::connect_in_memory().await.unwrap();
         let mut app = application("github", ApplicationAgentAccessMode::AllAgents);
         app.credential_keys.push("x-api-key".into());
-        app.header_prefixes.insert("x-api-key".into(), String::new());
+        app.header_prefixes
+            .insert("x-api-key".into(), String::new());
         app.discovered_tools = vec![ApplicationToolSummary {
             name: "get_issue".into(),
             description: Some("Read one issue".into()),
             input_schema: Some(serde_json::json!({"type":"object"})),
+            annotations: None,
+            output_schema: None,
         }];
         db.create_application(&app).await.unwrap();
 
@@ -578,6 +651,8 @@ mod tests {
                         name: "list_issues".into(),
                         description: None,
                         input_schema: None,
+                        annotations: None,
+                        output_schema: None,
                     },
                     ApplicationToolSummary {
                         name: "create_issue".into(),
@@ -585,6 +660,8 @@ mod tests {
                         input_schema: Some(
                             serde_json::json!({"type":"object","required":["title"]}),
                         ),
+                        annotations: Some(serde_json::json!({"readOnlyHint": false})),
+                        output_schema: Some(serde_json::json!({"type":"object"})),
                     },
                 ],
                 probed_at,
@@ -611,6 +688,44 @@ mod tests {
             db.get_application(&app.id).await,
             Err(DbError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn application_probe_validation_bounds_metadata_and_last_error_before_persistence() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let app = application("bounded", ApplicationAgentAccessMode::AllAgents);
+        db.create_application(&app).await.unwrap();
+        let oversized_schema = serde_json::json!({"type":"object","padding":"p".repeat(33_000)});
+        let tool = ApplicationToolSummary {
+            name: "oversized".into(),
+            description: None,
+            input_schema: Some(oversized_schema),
+            annotations: None,
+            output_schema: None,
+        };
+        let err = db
+            .update_application_probe(
+                &app.id,
+                ApplicationStatus::Connected,
+                vec![tool],
+                Utc::now(),
+                None,
+            )
+            .await
+            .expect_err("oversized schema must be rejected");
+        assert!(matches!(err, DbError::InvalidInput(_)), "{err}");
+
+        let err = db
+            .update_application_probe(
+                &app.id,
+                ApplicationStatus::Error,
+                vec![],
+                Utc::now(),
+                Some(&"x".repeat(MAX_APPLICATION_ERROR_BYTES + 1)),
+            )
+            .await
+            .expect_err("oversized last_error must be rejected");
+        assert!(matches!(err, DbError::InvalidInput(_)), "{err}");
     }
 
     #[tokio::test]

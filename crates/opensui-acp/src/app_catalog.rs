@@ -345,7 +345,7 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "🎭",
             "#16a34a",
             "npx",
-            &["-y", "@playwright/mcp"],
+            &["-y", "@playwright/mcp@0.0.86"],
             ApplicationAuthKind::Local,
             vec![],
             &[
@@ -366,7 +366,7 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "🐘",
             "#336791",
             "npx",
-            &["-y", "@microsoft/postgres-mcp", "run"],
+            &["-y", "@microsoft/postgres-mcp@0.3.1", "run"],
             ApplicationAuthKind::ApiKey,
             vec![env_secret(
                 "POSTGRES_MCP_CONNECTION_STRING",
@@ -446,7 +446,7 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "🎮",
             "#5865f2",
             "npx",
-            &["-y", "@pasympa/discord-mcp"],
+            &["-y", "@pasympa/discord-mcp@2.6.2"],
             ApplicationAuthKind::ApiKey,
             vec![env_secret(
                 "DISCORD_TOKEN",
@@ -608,7 +608,7 @@ pub fn builtin_application_catalog() -> Vec<ApplicationCatalogEntry> {
             "🦁",
             "#fb542b",
             "npx",
-            &["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"],
+            &["-y", "@brave/brave-search-mcp-server@2.2.0", "--transport", "stdio"],
             ApplicationAuthKind::ApiKey,
             vec![env_secret(
                 "BRAVE_API_KEY",
@@ -836,7 +836,8 @@ mod tests {
             }
             if entry.auth_kind == ApplicationAuthKind::OAuthLink {
                 assert!(entry.credential_fields.iter().any(|field| {
-                    field.key == "Authorization" && field.header_prefix.as_deref() == Some("Bearer ")
+                    field.key == "Authorization"
+                        && field.header_prefix.as_deref() == Some("Bearer ")
                 }));
             }
             for field in &entry.credential_fields {
@@ -860,6 +861,24 @@ mod tests {
                     entry.slug
                 );
             }
+        }
+    }
+
+    #[test]
+    fn builtin_stdio_npm_packages_are_exactly_version_pinned() {
+        let pins = [
+            ("playwright", "@playwright/mcp@0.0.86"),
+            ("postgresql", "@microsoft/postgres-mcp@0.3.1"),
+            ("discord", "@pasympa/discord-mcp@2.6.2"),
+            ("brave-search", "@brave/brave-search-mcp-server@2.2.0"),
+        ];
+        for (slug, package) in pins {
+            let entry = find_catalog_application(slug).unwrap();
+            assert!(
+                entry.default_args.iter().any(|arg| arg == package),
+                "{slug} must pin exact npm package {package}: {:?}",
+                entry.default_args
+            );
         }
     }
 
