@@ -29,6 +29,7 @@ import {
 } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type { ConnectDeviceDto, ConnectPairingSessionDto } from '../../types/protocol';
+import { NotificationsAndFeedsPanel } from './NotificationsAndFeedsPanel';
 
 export const DEFAULT_DEVICE_NAME = 'My Companion Phone';
 const PLATFORMS = ['ios', 'android', 'ipados', 'macos', 'linux', 'windows'];
@@ -364,6 +365,8 @@ export function ConnectView() {
           </section>
         </div>
       </div>
+
+      <NotificationsAndFeedsPanel />
     </Page>
   );
 }

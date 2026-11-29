@@ -8,7 +8,11 @@ import { currentRuntimeConfig, type ApiConfigSource } from '../../lib/runtime-co
 import { cx } from '../../lib/utils';
 import { accessPolicyLabel, normalizeSandboxTier } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
+import { AcpSettingsCard } from './AcpSettingsCard';
 import { KnowledgeContextCard } from './KnowledgeContextCard';
+import { LivingWikiCard } from './LivingWikiCard';
+import { MemoryManagerCard } from './MemoryManagerCard';
+import { MissionFitCard } from './MissionFitCard';
 
 const SOURCE_LABELS: Record<ApiConfigSource, string> = {
   'same-origin': 'Same origin (served by the daemon or the dev proxy)',
@@ -153,11 +157,15 @@ export function SettingsView() {
     <Page width="max-w-[960px]">
       <PageHeader title="Settings" subtitle="How you’re connected, which providers are installed, and what your droplets are allowed to do." />
       <div className="grid items-start gap-3 md:grid-cols-2">
+        <MissionFitCard />
         <ConnectionCard />
         <ProvidersCard />
         <TrustCard />
         <AppearanceCard />
+        <AcpSettingsCard />
       </div>
+      <LivingWikiCard />
+      <MemoryManagerCard />
       <KnowledgeContextCard />
       {state.connectionMode === 'demo' && (
         <div className="card flex items-start gap-3 p-4">
