@@ -298,6 +298,12 @@ impl SecretBroker {
         id: &str,
     ) -> Result<bool, VaultError> {
         let Some(entry) = entries.remove(id) else {
+            // A previous revoke may have renamed the snapshot and then failed its
+            // directory sync. A retry must confirm durability before reporting absence.
+            if let Some(path) = &self.persistence_path {
+                self.sync_entries_parent_directory(path)
+                    .map_err(|_| VaultError::PersistenceUncertain)?;
+            }
             return Ok(false);
         };
         if let Err(error) = self.persist_entries(entries) {
@@ -603,20 +609,26 @@ fn read_or_create_master_key(master_key_path: &std::path::Path) -> std::io::Resu
                 hex.push(HEX[(byte & 0x0f) as usize] as char);
             }
             let encoded = ZeroizedString::new(hex);
-            match create_new_secret_file_options().open(master_key_path) {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    file.write_all(encoded.as_str().as_bytes())?;
-                    file.sync_all()?;
-                    drop(file);
+            // Publish only a complete, file-synced key. Concurrent openers can
+            // only see the winning key, including when this writer is interrupted.
+            use std::io::Write;
+            let parent = master_key_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut candidate = tempfile::NamedTempFile::new_in(parent)?;
+            candidate.write_all(encoded.as_str().as_bytes())?;
+            candidate.as_file().sync_all()?;
+            match candidate.persist_noclobber(master_key_path) {
+                Ok(_) => {
                     sync_parent_directory(master_key_path)?;
                     Ok(encoded)
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let existing = std::fs::read_to_string(master_key_path)?;
                     validate_and_sync_master_key(ZeroizedString::new(existing), master_key_path)
                 }
-                Err(err) => Err(err),
+                Err(err) => Err(err.error),
             }
         }
         Err(err) => Err(err),
@@ -904,7 +916,10 @@ mod tests {
         ));
         assert!(!memory_entry_keys(&broker).contains(&revocable.id));
         assert_memory_matches_snapshot(&broker, &entries);
-        assert!(matches!(broker.try_drop_secret(&revocable.id), Ok(false)));
+        assert!(matches!(
+            broker.try_drop_secret(&revocable.id),
+            Err(VaultError::PersistenceUncertain)
+        ));
 
         assert!(broker.drop_secret(&best_effort.id));
         assert!(!memory_entry_keys(&broker).contains(&best_effort.id));
@@ -935,6 +950,7 @@ mod tests {
         broker
             .fail_directory_sync
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(broker.try_drop_secret(&revocable.id), Ok(false)));
         let visible_keys = memory_entry_keys(&broker);
         let reopened =
             SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
@@ -1072,6 +1088,26 @@ mod tests {
         assert!(!redacted.contains("sk-restart-canary-9999"));
         assert!(redacted.contains("[REDACTED_SECRET]"));
     }
+    #[test]
+    fn concurrent_first_openers_read_one_complete_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.key");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        read_or_create_master_key(&path).unwrap()
+                    })
+                })
+                .collect();
+            let keys: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(keys.iter().all(|key| key.as_str() == keys[0].as_str()));
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn corrupt_master_key_fails_closed_without_overwriting() {
         let temp = tempfile::tempdir().unwrap();
