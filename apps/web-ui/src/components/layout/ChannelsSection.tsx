@@ -36,6 +36,7 @@ export function ChannelsSection() {
   const [channels, setChannels] = useState<ChannelSummaryDto[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [sectionOpen, setSectionOpen] = useState(false);
   const [openChannelId, setOpenChannelId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
@@ -68,8 +69,8 @@ export function ChannelsSection() {
   }, [live, notify]);
 
   useEffect(() => {
-    if (live) void loadChannels();
-  }, [live, loadChannels]);
+    if (live && sectionOpen) void loadChannels();
+  }, [live, sectionOpen, loadChannels]);
 
   const loadMessages = useCallback(async (channelId: string) => {
     try {
@@ -144,9 +145,12 @@ export function ChannelsSection() {
   };
 
   const heading = (
-    <div className="mt-4 mb-1.5 flex items-center justify-between gap-2 px-1.5">
-      <h2 className="eyebrow">Sui Channels</h2>
-      {live && (
+    <div className="mt-4 mb-1.5 flex items-center gap-1 px-1.5">
+      <button type="button" onClick={() => setSectionOpen((value) => !value)} aria-expanded={sectionOpen} className="flex min-w-0 flex-1 items-center gap-1 rounded-md py-0.5 text-left hover:bg-hover">
+        <span className="eyebrow">Sui Channels</span>
+        {sectionOpen ? <ChevronDown className="size-3 text-ink-3" /> : <ChevronRight className="size-3 text-ink-3" />}
+      </button>
+      {sectionOpen && live && (
         <button type="button" onClick={() => setCreateOpen((value) => !value)} aria-expanded={createOpen} className="ghost-button h-6 px-1.5 text-[11px] max-md:min-h-11 max-md:px-2.5" disabled={state.agents.length === 0}>
           <Plus className="size-3.5" /> New
         </button>
@@ -158,10 +162,12 @@ export function ChannelsSection() {
     return (
       <section aria-label="Sui Channels">
         {heading}
-        <div className="inset mx-0.5 px-2.5 py-2">
-          <div className="flex items-center gap-2 text-[12.5px] font-medium text-ink-2"><MessageCircle className="size-4 text-accent" /> Team rooms appear here</div>
-          <p className="hint mt-1">Demo preview: connect to a live daemon to create channels, post to the lead, and watch deterministic anti-loop badges.</p>
-        </div>
+        {sectionOpen && (
+          <div className="inset mx-0.5 px-2.5 py-2">
+            <div className="flex items-center gap-2 text-[12.5px] font-medium text-ink-2"><MessageCircle className="size-4 text-accent" /> Team rooms appear here</div>
+            <p className="hint mt-1">Demo preview: connect to a live daemon to create channels, post to the lead, and watch deterministic anti-loop badges.</p>
+          </div>
+        )}
       </section>
     );
   }
@@ -169,6 +175,8 @@ export function ChannelsSection() {
   return (
     <section aria-label="Sui Channels">
       {heading}
+      {sectionOpen && (
+        <>
       {createOpen && (
         <form onSubmit={(event) => void createChannel(event)} className="card mx-0.5 mb-2 p-2.5">
           <label className="field-label text-[11.5px]">
@@ -285,6 +293,8 @@ export function ChannelsSection() {
         )}
         {loading && channels.length === 0 && <p className="hint px-1.5 py-1" role="status">Gathering channels…</p>}
       </div>
+        </>
+      )}
     </section>
   );
 }

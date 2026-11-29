@@ -42,7 +42,7 @@ function speechRecognition(): SpeechRecognitionCtor | null {
 const modes: Array<{ key: MessageMode; label: string; hint: string; icon: typeof Mic }> = [
   { key: 'queue', label: 'Queue', hint: 'Waits its turn, first in first out', icon: ListOrdered },
   { key: 'steer', label: 'Steer', hint: 'Redirects the turn that is running now', icon: CornerDownRight },
-  { key: 'restart', label: 'Restart', hint: 'Starts over with a fresh provider context', icon: RotateCcw },
+  { key: 'restart', label: 'Restart', hint: 'Starts a fresh provider session', icon: RotateCcw },
 ];
 
 function MentionMenu({
@@ -294,7 +294,17 @@ export function Composer() {
           </span>
           <div className="segmented ml-1 max-[419px]:order-6 max-[419px]:ml-0 max-[419px]:mt-1 max-[419px]:w-full" role="group" aria-label="Message mode">
             {modes.map((item) => (
-              <button key={item.key} type="button" onClick={() => setMode(item.key)} aria-pressed={mode === item.key} title={item.hint} className="max-md:h-11! max-md:px-2.5! max-[419px]:flex-1">
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setMode(item.key)}
+                aria-pressed={mode === item.key}
+                title={item.hint}
+                className={cx(
+                  'max-md:h-11! max-md:px-2.5! max-[419px]:flex-1',
+                  item.key === 'restart' && mode === 'restart' && 'bg-warn-soft font-semibold text-warn ring-1 ring-warn/30 ring-inset',
+                )}
+              >
                 <item.icon className="size-3.5 max-[419px]:hidden" />
                 {item.label}
               </button>
@@ -302,8 +312,9 @@ export function Composer() {
           </div>
           {thread && <PlanModeToggle thread={thread} className="max-[419px]:order-3" />}
           <span className="ml-auto hidden min-w-0 truncate pr-1.5 text-[11px] text-ink-3 lg:block">⌘/Ctrl ↵ to send</span>
-          <button type="button" onClick={submit} disabled={!content.trim() || !thread} className="cute-button size-8 shrink-0 px-0! max-lg:ml-auto max-md:size-11 max-[419px]:order-4" aria-label="Send message" title="Send (Ctrl/Cmd+Enter)">
+          <button type="button" onClick={submit} disabled={!content.trim() || !thread} className="cute-button size-11 shrink-0 px-0! max-lg:ml-auto max-[419px]:order-4 sm:h-9 sm:w-auto sm:px-3.5!" aria-label="Send message" title="Send (Ctrl/Cmd+Enter)">
             <ArrowUp className="size-[18px]" strokeWidth={2.4} />
+            <span className="hidden sm:inline">Send</span>
           </button>
         </div>
       </div>
@@ -311,7 +322,7 @@ export function Composer() {
         <span role="status" className="min-w-0 flex-1 truncate max-[419px]:basis-full">
           {statusLine}
         </span>
-        <span className="hidden shrink-0 sm:inline">{activeMode.hint}</span>
+        <span className={cx('shrink-0', mode === 'restart' ? 'font-medium text-warn' : 'hidden sm:inline')}>{activeMode.hint}</span>
       </div>
     </footer>
   );

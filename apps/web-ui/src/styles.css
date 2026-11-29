@@ -9,6 +9,10 @@
   --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", "Noto Sans Thai Variable", "Noto Sans Thai", -apple-system,
     BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --radius-control: 8px;
+  --radius-inset: 10px;
+  --radius-popover: 12px;
+  --radius-card: 14px;
 }
 
 /* Semantic colours follow the theme, so utilities such as `bg-surface` never need a dark variant. */
@@ -36,6 +40,10 @@
   --color-warn-soft: var(--warn-soft);
   --color-bad: var(--bad);
   --color-bad-soft: var(--bad-soft);
+  --color-danger-bg: var(--danger-bg);
+  --color-danger-bg-hover: var(--danger-bg-hover);
+  --color-danger-border: var(--danger-border);
+  --color-danger-fg: var(--danger-fg);
   --color-iris: var(--iris);
   --color-iris-soft: var(--iris-soft);
   --shadow-card: var(--card-shadow);
@@ -62,8 +70,13 @@
   --accent-bright: #0ea5e9;
   --accent-soft: rgba(14, 165, 233, 0.1);
   --accent-line: rgba(14, 165, 233, 0.38);
-  --primary: #0f172a;
+  --primary: #0b4f6c;
+  --primary-hover: #083d54;
   --on-primary: #ffffff;
+  --danger-bg: #9f1239;
+  --danger-bg-hover: #7f1d34;
+  --danger-border: #7f1d34;
+  --danger-fg: #ffffff;
   --good: #047857;
   --good-soft: rgba(16, 185, 129, 0.11);
   --good-dot: #10b981;
@@ -114,7 +127,12 @@
   --accent-soft: rgba(56, 189, 248, 0.13);
   --accent-line: rgba(125, 216, 255, 0.36);
   --primary: #8fdcff;
+  --primary-hover: #b5e9ff;
   --on-primary: #06131d;
+  --danger-bg: #fb7185;
+  --danger-bg-hover: #fda4af;
+  --danger-border: #fecdd3;
+  --danger-fg: #2a020a;
   --good: #4ade9f;
   --good-soft: rgba(52, 211, 153, 0.13);
   --good-dot: #34d399;
@@ -251,7 +269,7 @@ button:disabled {
     justify-content: center;
     gap: 6px;
     border: 1px solid transparent;
-    border-radius: 8px;
+    border-radius: var(--radius-control);
     padding: 0 12px;
     color: var(--on-primary);
     background: var(--primary);
@@ -263,7 +281,7 @@ button:disabled {
   }
 
   .cute-button:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--primary) 86%, var(--accent-bright));
+    background: var(--primary-hover);
   }
 
   .cute-button:active:not(:disabled) {
@@ -276,7 +294,7 @@ button:disabled {
     justify-content: center;
     gap: 6px;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: var(--radius-control);
     color: var(--ink-2);
     background: var(--surface);
     font-size: 12.5px;
@@ -297,7 +315,7 @@ button:disabled {
     align-items: center;
     justify-content: center;
     gap: 6px;
-    border-radius: 8px;
+    border-radius: var(--radius-control);
     color: var(--ink-3);
     font-size: 12.5px;
     font-weight: 500;
@@ -317,7 +335,7 @@ button:disabled {
     justify-content: center;
     gap: 6px;
     border: 1px solid var(--line-strong);
-    border-radius: 8px;
+    border-radius: var(--radius-control);
     padding: 0 12px;
     color: var(--ink);
     background: var(--surface);
@@ -352,24 +370,49 @@ button:disabled {
     align-items: center;
     justify-content: center;
     gap: 6px;
-    border-radius: 8px;
+    border: 1px solid var(--danger-border);
+    border-radius: var(--radius-control);
     padding: 0 12px;
-    color: #ffffff;
-    background: #e11d48;
+    color: var(--danger-fg);
+    background: var(--danger-bg);
     font-size: 13px;
     font-weight: 600;
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  }
+
+  .danger-solid:hover:not(:disabled) {
+    border-color: var(--danger-bg-hover);
+    background: var(--danger-bg-hover);
+  }
+
+  .btn-sm {
+    height: 32px;
+    min-height: 32px;
+    padding-inline: 10px;
+  }
+
+  .btn-md {
+    height: 36px;
+    min-height: 36px;
+    padding-inline: 12px;
+  }
+
+  .btn-lg {
+    height: 40px;
+    min-height: 40px;
+    padding-inline: 14px;
   }
 
   .card {
     border: 1px solid var(--line);
-    border-radius: 14px;
+    border-radius: var(--radius-card);
     background: var(--surface);
     box-shadow: var(--card-shadow);
   }
 
   .inset {
     border: 1px solid var(--line);
-    border-radius: 10px;
+    border-radius: var(--radius-inset);
     background: var(--sunken);
   }
 
@@ -378,7 +421,7 @@ button:disabled {
     width: 100%;
     height: 36px;
     border: 1px solid var(--line-strong);
-    border-radius: 8px;
+    border-radius: var(--radius-control);
     padding: 0 11px;
     color: var(--ink);
     background: var(--surface);
@@ -498,6 +541,70 @@ button:disabled {
     background: var(--iris-soft);
   }
 
+  /* Interactive chip: visually pill-like, but with a real button affordance and target size. */
+  .chip-button {
+    display: inline-flex;
+    max-width: 100%;
+    min-height: 32px;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-control);
+    padding: 0 9px;
+    color: var(--ink-2);
+    background: var(--surface);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.35;
+    white-space: nowrap;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  }
+
+  .chip-button:hover:not(:disabled) {
+    border-color: var(--accent-line);
+    color: var(--ink);
+    background: color-mix(in srgb, var(--accent-bright) 7%, var(--surface));
+  }
+
+  .chip-button:active:not(:disabled),
+  .chip-button[aria-pressed="true"] {
+    border-color: var(--accent-line);
+    color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.06);
+  }
+
+  .chip-button[data-tone="good"] {
+    border-color: color-mix(in srgb, var(--good) 24%, transparent);
+    color: var(--good);
+    background: var(--good-soft);
+  }
+
+  .chip-button[data-tone="warn"] {
+    border-color: color-mix(in srgb, var(--warn) 30%, transparent);
+    color: var(--warn);
+    background: var(--warn-soft);
+  }
+
+  .chip-button[data-tone="bad"] {
+    border-color: color-mix(in srgb, var(--bad) 28%, transparent);
+    color: var(--bad);
+    background: var(--bad-soft);
+  }
+
+  .chip-button[data-tone="accent"] {
+    border-color: var(--accent-line);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .chip-button[data-tone="iris"] {
+    border-color: color-mix(in srgb, var(--iris) 28%, transparent);
+    color: var(--iris);
+    background: var(--iris-soft);
+  }
+
   .status-dot {
     display: inline-block;
     width: 7px;
@@ -575,7 +682,7 @@ button:disabled {
   /* Popovers sit over busy content, so they are opaque. */
   .popover-panel {
     border: 1px solid var(--line-strong);
-    border-radius: 12px;
+    border-radius: var(--radius-popover);
     color: var(--ink);
     background: var(--raised);
     box-shadow: var(--pop-shadow);
@@ -655,6 +762,15 @@ button:disabled {
   .skeleton-line {
     border-radius: 999px;
     background: var(--sunken);
+  }
+}
+
+
+/* Coarse pointers need one consistent 44px target even on tablets wider than the phone breakpoints. */
+@media (pointer: coarse) {
+  :is(.cute-button, .outline-button, .icon-button, .ghost-button, .chip-button) {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

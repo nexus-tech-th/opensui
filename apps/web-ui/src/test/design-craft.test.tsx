@@ -2,8 +2,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageBubble } from '../components/layout/ChatStream';
+import { CommandPalette } from '../components/CommandPalette';
 import { MobileNav } from '../components/layout/MobileNav';
-import { Sidebar } from '../components/layout/Sidebar';
+import { Sidebar, WORKING_NOW_STATUSES } from '../components/layout/Sidebar';
 import { PrGuide, reconcileRisk } from '../components/review/PrGuide';
 import { CssDroplet } from '../components/sui-droplet-3d/CssDroplet';
 import { EYE_COLOR, EYE_STYLES, eyeExpression, eyeStyle } from '../components/sui-droplet-3d/eyes';
@@ -92,32 +93,60 @@ describe('the face is two jet-black eyes and nothing else', () => {
 });
 
 describe('sidebar', () => {
-  it('shows every droplet exactly once, whether pinned or not', async () => {
+  it('defines the exact covenant Working Now statuses', () => {
+    expect(WORKING_NOW_STATUSES).toEqual([
+      'CODING',
+      'PLANNING',
+      'VERIFYING',
+      'SELF_HEALING',
+      'WAITING_FOR_CHILDREN',
+      'ROUTINE_CHECKING',
+      'COMPACTING',
+      'FAILOVER_SWITCHING',
+      'RATE_LIMIT_WAITING',
+      'WAITING_TEAMMATE',
+    ]);
+  });
+
+  it('uses Working Now, Pinned, and folders as one deduplicated hierarchy', async () => {
     daemon.data.agents = [agent(), agent({ id: 'second', name: 'Mei', status: 'CODING' }), agent({ id: 'third', name: 'Tan' })];
     const harness = await renderLive(<Sidebar />);
     const rows = () => Array.from(document.querySelectorAll<HTMLElement>('[data-agent-row]'), (row) => row.dataset.agentRow).sort();
+    expect(screen.getByText('Working Now')).toBeTruthy();
+    expect(screen.getByText('Pinned')).toBeTruthy();
     expect(rows()).toEqual(['live_agent', 'second', 'third']);
+    expect(screen.getAllByRole('img', { name: 'Mei droplet' })).toHaveLength(1);
+
     await act(async () => harness.value().togglePin('second'));
     expect(rows()).toEqual(['live_agent', 'second', 'third']);
     expect(screen.getAllByRole('img', { name: 'Mei droplet' })).toHaveLength(1);
+    expect(screen.getByText(/Pinned droplets that are working appear above/)).toBeTruthy();
   });
 });
 
 describe('phone tab bar', () => {
-  it('offers the six thumb destinations and counts what is waiting', async () => {
+  it('offers five primary tabs, stages overflow in More, and opens Search & Commands', async () => {
     daemon.data.attention = [attention({ id: 'a' }), attention({ id: 'b' })];
-    const harness = await renderLive(<MobileNav />);
+    const harness = await renderLive(<><MobileNav /><CommandPalette /></>);
     const bar = screen.getByRole('navigation', { name: 'Mobile navigation' });
     expect(within(bar).getAllByRole('button').map((button) => button.getAttribute('aria-label'))).toEqual([
-      'Chat',
+      'Chats',
       'Needs You (2 waiting)',
       'Projects',
       'Missions',
-      'Quota',
-      'Connect',
+      'More',
     ]);
-    fireEvent.click(within(bar).getByRole('button', { name: 'Quota' }));
+
+    fireEvent.click(within(bar).getByRole('button', { name: 'More' }));
+    const menu = screen.getByRole('menu', { name: 'More navigation' });
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Quota', 'Connect', 'Settings', 'Search & Commands⌘K']);
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Quota' }));
     expect(harness.value().state.activeView).toBe('quota');
+    expect(within(bar).getByRole('button', { name: 'More' }).getAttribute('aria-current')).toBe('page');
+
+    fireEvent.click(within(bar).getByRole('button', { name: 'More' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Search & Commands/ }));
+    expect(await screen.findByRole('dialog', { name: 'Command palette' })).toBeTruthy();
   });
 });
 

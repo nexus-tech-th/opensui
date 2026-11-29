@@ -54,13 +54,13 @@ export function PrDecision({ pr }: { pr: ForgePrSummaryDto }) {
   }
 
   return (
-    <>
-      <button type="button" disabled={busy} onClick={() => void reviewPullRequest(pr.id, 'approve')} className="cute-button min-h-11">
+    <div className="flex w-full min-w-0 flex-col gap-2.5 sm:w-auto sm:flex-row">
+      <button type="button" disabled={busy} onClick={() => void reviewPullRequest(pr.id, 'approve')} className="cute-button min-h-11 justify-center">
         <Check className="size-4" /> {busy ? 'Sending…' : `Approve PR #${pr.number}`}
       </button>
-      <button type="button" disabled={busy} onClick={() => setCommenting(true)} className="outline-button min-h-11" data-tone="bad">
-        Request Changes
+      <button type="button" disabled={busy} onClick={() => setCommenting(true)} className="outline-button min-h-11 justify-center" data-tone="bad">
+        Request changes
       </button>
-    </>
+    </div>
   );
 }

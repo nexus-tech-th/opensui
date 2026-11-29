@@ -32,7 +32,7 @@ export function PlanModeToggle({ thread, className }: { thread: Thread; classNam
       disabled={busy}
       onClick={() => void toggle()}
       data-tone={plan ? 'iris' : undefined}
-      className={cx('chip min-h-7 shrink-0 cursor-pointer whitespace-nowrap px-2 max-md:min-h-11 max-md:px-2.5', plan && 'font-semibold', className)}
+      className={cx('chip-button shrink-0 whitespace-nowrap px-2 max-md:min-h-11 max-md:px-2.5', plan && 'font-semibold', className)}
     >
       <ListChecks className="size-3.5" />
       Plan
@@ -162,7 +162,7 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
         aria-expanded={open}
         aria-label="Organize thread"
         title="Organize, snooze, fork, or archive this thread"
-        className="ghost-button size-8 max-md:size-11"
+        className="ghost-button size-9 max-md:size-11"
       >
         <MoreHorizontal className="size-4" />
       </button>

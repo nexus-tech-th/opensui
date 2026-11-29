@@ -164,7 +164,7 @@ export function ThreadExecutionSwitcher({ thread, agent }: { thread: Thread; age
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((value) => !value)}
-        className="chip max-w-56 cursor-pointer truncate whitespace-nowrap"
+        className="chip-button max-w-[148px] truncate whitespace-nowrap sm:max-w-[210px]"
         data-tone="accent"
         aria-expanded={open}
         aria-label={`Thread execution: ${label}`}
@@ -237,7 +237,7 @@ export function ProjectBadge({ projectId }: { projectId?: string | null }) {
   if (!projectId) return null;
   const project = projects.projects.find((item) => item.id === projectId);
   return (
-    <span className="chip max-w-36 truncate whitespace-nowrap" data-tone="iris" title={project ? `${project.name} · ${project.repo_path}` : projectId}>
+    <span className="chip max-w-36 truncate whitespace-nowrap max-sm:hidden" data-tone="iris" title={project ? `${project.name} · ${project.repo_path}` : projectId}>
       <FolderKanban className="size-3" /> {project?.name ?? 'Project'}
     </span>
   );

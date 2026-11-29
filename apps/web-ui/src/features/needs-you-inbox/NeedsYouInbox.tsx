@@ -184,7 +184,7 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
         <h3 className="mt-2 text-sm leading-snug font-semibold text-ink">
           <span className="font-mono text-[13px] font-medium text-ink-3">#{pr.number}</span> {pr.title}
         </h3>
-        <p className="mt-1 font-mono text-[11.5px] leading-relaxed break-all text-ink-3">
+        <p className="mt-1 font-mono text-xs leading-relaxed break-all text-ink-3">
           {pr.repo} · {pr.branch}
         </p>
 
@@ -202,7 +202,7 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <PrDecision pr={pr} />
-          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} className="ghost-button min-h-11 px-2">
+          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
             {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
             ดู 60s Review Guide
           </button>
@@ -240,7 +240,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
             <span className="chip capitalize" data-tone={meta.tone}>
               <Icon className="size-3" /> {meta.label}
             </span>
-            <span className="text-[11.5px] text-ink-3">
+            <span className="text-xs text-ink-3">
               {agent ? `${agent.name} · ` : ''}
               {timeAgo(item.created_at)}
             </span>
@@ -282,7 +282,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
                   ['45–60s', 'approve or request changes'],
                 ].map(([when, what]) => (
                   <li key={when} className="inset px-2.5 py-2">
-                    <span className="font-mono text-[11px] font-medium text-ink tabular-nums">{when}</span> {what}
+                    <span className="font-mono text-xs font-medium text-ink tabular-nums">{when}</span> {what}
                   </li>
                 ))}
               </ol>
@@ -317,7 +317,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
             );
           })}
           {item.thread_id && (
-            <button type="button" onClick={() => selectThread(item.thread_id ?? '')} className="ghost-button min-h-11 px-2">
+            <button type="button" onClick={() => selectThread(item.thread_id ?? '')} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
               Open thread
               <ArrowUpRight className="size-3.5" />
             </button>
@@ -388,7 +388,7 @@ function TrackPrForm() {
       <button type="button" onClick={() => setOpen((current) => !current)} aria-expanded={open} className="flex min-h-11 w-full items-center justify-between gap-2 px-1 text-left">
         <span>
           <span id="track-pr-title" className="block text-[13px] font-semibold text-ink"><Plus className="mr-1 inline size-3.5 text-accent" /> Track PR</span>
-          <span className="block text-[11.5px] text-ink-3">Paste a PR URL or owner/repo#123 to pull it into this inbox.</span>
+          <span className="block text-xs text-ink-3">Paste a PR URL or owner/repo#123 to pull it into this inbox.</span>
         </span>
         {open ? <ChevronUp className="size-4 text-ink-3" /> : <ChevronDown className="size-4 text-ink-3" />}
       </button>
@@ -603,7 +603,7 @@ export function NeedsYouInbox() {
                 selected ? 'bg-accent-soft text-accent shadow-[inset_0_0_0_1px_var(--accent-soft)]' : 'text-ink-2 hover:bg-hover hover:text-ink',
               )}
             >
-              {tab.label} <span className="ml-1 font-mono text-[11px] tabular-nums">{counts[tab.id]}</span>
+              {tab.label} <span className="ml-1 font-mono text-xs tabular-nums">{counts[tab.id]}</span>
             </button>
           );
         })}

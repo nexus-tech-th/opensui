@@ -381,6 +381,22 @@ describe('honest 60-second PR guide', () => {
   });
 });
 
+describe('pull request decision hierarchy', () => {
+  it('stacks approve and request-change actions on mobile with a clear gap', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+
+    await renderInbox();
+    const approve = await screen.findByRole('button', { name: 'Approve PR #7' });
+    const pair = approve.parentElement!;
+    expect(pair.className).toContain('flex-col');
+    expect(pair.className).toContain('sm:flex-row');
+    expect(pair.className).toContain('gap-2.5');
+    expect(screen.getByRole('button', { name: 'Request changes' })).toBeTruthy();
+  });
+});
+
 describe('one-thumb inbox filtering', () => {
   it('filters secrets, PR approvals, tracked PRs, and other approvals accurately', async () => {
     daemon.data.attention = [
