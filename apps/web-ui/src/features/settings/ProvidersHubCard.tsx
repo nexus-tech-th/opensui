@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { CheckCircle2, CircleAlert, CloudCog, FlaskConical, KeyRound, Loader2, LogIn, LogOut, Package2, Plus, RefreshCw, Server, Settings2, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { CheckCircle2, CircleAlert, CloudCog, FlaskConical, KeyRound, Loader2, LogIn, LogOut, MoreHorizontal, Package2, Plus, RefreshCw, Settings2, Trash2, X } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
-import { api, ApiError } from '../../lib/api';
+import { useDismissable } from '../../hooks/useDismissable';
+import { useDropletOccluder } from '../../components/sui-droplet-3d';
+import { api } from '../../lib/api';
 import { cx, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type { CreateProviderInstanceRequest, ProviderCatalogEntry, ProviderInstance, UpdateProviderInstanceRequest } from '../../types/protocol';
@@ -36,7 +38,7 @@ function binaryLabel(instance: ProviderInstance, entry?: ProviderCatalogEntry | 
 
 function authLabel(instance: ProviderInstance): { label: string; tone?: 'good' | 'warn' | 'bad' | 'accent' } {
   if (instance.auth_state === 'signed_in') return { label: instance.account_label ? `Signed In · ${instance.account_label}` : 'Signed In', tone: 'good' };
-  if (instance.has_api_key) return { label: 'API Key in Vault', tone: 'good' };
+  if (instance.has_api_key) return { label: 'Vault API Key', tone: 'good' };
   if (instance.auth_state === 'pending') return { label: 'Sign-In Pending', tone: 'accent' };
   if (instance.auth_state === 'expired') return { label: 'Expired', tone: 'warn' };
   if (instance.auth_state === 'error') return { label: 'Error', tone: 'bad' };
@@ -219,6 +221,253 @@ function ProviderEditor({ target, catalog, onClose, onSaved }: {
   );
 }
 
+type ProviderPrimaryAction = 'sign-in' | 're-auth' | 'retest' | 'continue-sign-in' | 'configure';
+
+function primaryActionFor(instance: ProviderInstance): ProviderPrimaryAction {
+  if (instance.auth_state === 'expired') return 're-auth';
+  if (instance.auth_state === 'error') return 'retest';
+  if (instance.auth_state === 'pending') return 'continue-sign-in';
+  if (instance.auth_state === 'signed_in') return 'configure';
+  return 'sign-in';
+}
+
+function primaryActionMeta(action: ProviderPrimaryAction): { label: string; icon: ReactNode } {
+  if (action === 're-auth') return { label: 'Re-auth', icon: <LogIn className="size-3.5" /> };
+  if (action === 'retest') return { label: 'Retest', icon: <FlaskConical className="size-3.5" /> };
+  if (action === 'continue-sign-in') return { label: 'Continue Sign-In', icon: <LogIn className="size-3.5" /> };
+  if (action === 'configure') return { label: 'Configure', icon: <Settings2 className="size-3.5" /> };
+  return { label: 'Sign In', icon: <LogIn className="size-3.5" /> };
+}
+
+function ProviderMenuItem({ label, detail, icon, onClick, disabled, danger = false }: {
+  label: string;
+  detail?: string;
+  icon?: ReactNode;
+  onClick: () => void;
+  disabled?: boolean;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      disabled={disabled}
+      className={cx(
+        'ghost-button h-auto min-h-11 w-full items-start justify-start gap-2 px-2.5 py-2 text-left text-[13px] md:min-h-9',
+        danger ? 'text-bad hover:bg-bad-soft!' : 'text-ink',
+      )}
+    >
+      {icon}
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{label}</span>
+        {detail && <span className="block truncate text-[11px] font-normal text-ink-3">{detail}</span>}
+      </span>
+    </button>
+  );
+}
+
+function ProviderActionsMenu({ instance, primaryAction, busyAction, onSignIn, onConfigure, onProbe, onLogout, onRemove }: {
+  instance: ProviderInstance;
+  primaryAction: ProviderPrimaryAction;
+  busyAction: string | null;
+  onSignIn: () => void;
+  onConfigure: () => void;
+  onProbe: () => void;
+  onLogout: () => void;
+  onRemove: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => {
+    setOpen(false);
+    setConfirmRemove(false);
+  }, []);
+  useDismissable(open, close, panelRef, triggerRef);
+  useDropletOccluder(panelRef, open);
+
+  useEffect(() => {
+    if (!open) return;
+    panelRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
+  }, [open]);
+
+  const busy = busyAction !== null;
+  const probing = busyAction === `probe:${instance.id}`;
+  const removing = busyAction === `remove:${instance.id}`;
+  const signingOut = busyAction === `logout:${instance.id}`;
+  const canSignOut = instance.auth_state === 'signed_in' || instance.has_api_key;
+  const signInLabel = canSignOut ? 'Re-auth' : 'Sign In';
+  const signActionIsPrimary = primaryAction === 'sign-in' || primaryAction === 're-auth' || primaryAction === 'continue-sign-in';
+
+  const choose = (action: () => void) => {
+    close();
+    action();
+    triggerRef.current?.focus();
+  };
+
+  const menuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowDown', 'ArrowUp', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const items = Array.from(panelRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? []);
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? items.length - 1
+        : (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+  };
+
+  return (
+    <div className="relative shrink-0">
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`More actions for ${instance.display_name}`}
+        title="More actions"
+        className="ghost-button size-11 md:size-9"
+      >
+        <MoreHorizontal className="size-4" />
+      </button>
+      {open && (
+        <div ref={panelRef} role="menu" aria-label={`Actions for ${instance.display_name}`} onKeyDown={menuKeyDown} className="popover-panel absolute top-full right-0 z-50 mt-1.5 w-60 p-1.5">
+          {!signActionIsPrimary && (
+            <ProviderMenuItem
+              label={signInLabel}
+              detail={instance.enabled ? 'Open the provider sign-in flow' : 'Enable this account before signing in'}
+              icon={<LogIn className="mt-0.5 size-4 shrink-0 text-ink-3" />}
+              disabled={!instance.enabled}
+              onClick={() => choose(onSignIn)}
+            />
+          )}
+          {primaryAction !== 'configure' && (
+            <ProviderMenuItem
+              label="Configure / API Key"
+              detail="Endpoint, model, vault key, default flags"
+              icon={<KeyRound className="mt-0.5 size-4 shrink-0 text-ink-3" />}
+              onClick={() => choose(onConfigure)}
+            />
+          )}
+          {primaryAction !== 'retest' && (
+            <ProviderMenuItem
+              label={probing ? 'Testing connection…' : 'Test connection'}
+              detail="Probe the provider without exposing secrets"
+              icon={probing ? <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin text-accent" /> : <FlaskConical className="mt-0.5 size-4 shrink-0 text-ink-3" />}
+              disabled={busy}
+              onClick={() => choose(onProbe)}
+            />
+          )}
+          {canSignOut && (
+            <ProviderMenuItem
+              label={signingOut ? 'Signing out…' : 'Sign out'}
+              detail="Vault keys stay hidden and are never exported"
+              icon={<LogOut className="mt-0.5 size-4 shrink-0 text-ink-3" />}
+              disabled={busy}
+              onClick={() => choose(onLogout)}
+            />
+          )}
+          <div role="separator" className="mx-1.5 my-1 border-t border-line" />
+          <ProviderMenuItem
+            label={removing ? 'Removing…' : confirmRemove ? 'Confirm remove' : 'Remove…'}
+            detail={confirmRemove ? 'Second explicit click deletes this account' : 'Requires a second confirmation click'}
+            icon={<Trash2 className="mt-0.5 size-4 shrink-0 text-bad" />}
+            disabled={busy}
+            danger
+            onClick={() => {
+              if (!confirmRemove) {
+                setConfirmRemove(true);
+                return;
+              }
+              choose(onRemove);
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ProviderInstanceRow({ instance, entry, busyAction, onSignIn, onConfigure, onProbe, onLogout, onRemove }: {
+  instance: ProviderInstance;
+  entry: ProviderCatalogEntry | undefined;
+  busyAction: string | null;
+  onSignIn: () => void;
+  onConfigure: () => void;
+  onProbe: () => void;
+  onLogout: () => void;
+  onRemove: () => void;
+}) {
+  const binary = binaryLabel(instance, entry);
+  const auth = authLabel(instance);
+  const primaryAction = primaryActionFor(instance);
+  const primary = primaryActionMeta(primaryAction);
+  const busy = busyAction !== null;
+  const probing = busyAction === `probe:${instance.id}`;
+
+  const runPrimary = () => {
+    if (primaryAction === 'configure') onConfigure();
+    else if (primaryAction === 'retest') onProbe();
+    else onSignIn();
+  };
+
+  return (
+    <li data-provider-instance={instance.id} className="card p-3 shadow-none">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[14px] font-semibold text-ink">{instance.display_name}</span>
+            {instance.is_default && <span className="chip" data-tone="accent">default</span>}
+            {!instance.enabled && <span className="chip">disabled</span>}
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
+            <span className="font-mono">{instance.provider_id}</span>
+            {instance.base_url && <span className="max-w-full truncate font-mono">{instance.base_url}</span>}
+            {instance.default_model && <span>model {instance.default_model}</span>}
+            {instance.default_reasoning_effort && <span>effort {instance.default_reasoning_effort}</span>}
+            {instance.last_checked_at && <span>checked {timeAgo(instance.last_checked_at)}</span>}
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <span className="chip" data-tone={binary.tone}>{binary.label}</span>
+            <span className="chip" data-tone={auth.tone}>{auth.tone === 'good' && <CheckCircle2 className="size-3" />}{auth.label}</span>
+          </div>
+          {instance.last_error && <p className="mt-2 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs text-bad">{instance.last_error}</p>}
+        </div>
+        <div className="flex shrink-0 content-start items-start justify-end gap-1.5 max-sm:w-full">
+          <button
+            type="button"
+            onClick={runPrimary}
+            disabled={(primaryAction !== 'configure' && primaryAction !== 'retest' && !instance.enabled) || (primaryAction === 'retest' && busy)}
+            className={cx(
+              primaryAction === 'configure' ? 'outline-button' : 'cute-button',
+              'min-h-11 px-3 text-xs max-sm:flex-1 md:min-h-9',
+            )}
+          >
+            {primaryAction === 'retest' && probing ? <Loader2 className="size-3.5 animate-spin" /> : primary.icon}
+            {primaryAction === 'retest' && probing ? 'Retesting…' : primary.label}
+          </button>
+          <ProviderActionsMenu
+            instance={instance}
+            primaryAction={primaryAction}
+            busyAction={busyAction}
+            onSignIn={onSignIn}
+            onConfigure={onConfigure}
+            onProbe={onProbe}
+            onLogout={onLogout}
+            onRemove={onRemove}
+          />
+        </div>
+      </div>
+    </li>
+  );
+}
+
 export function ProvidersHubCard() {
   const { state, notify, loadAcpRegistry } = useWorkspace();
   const live = state.connectionMode === 'live';
@@ -227,7 +476,6 @@ export function ProvidersHubCard() {
   const [loginInstance, setLoginInstance] = useState<ProviderInstance | null>(null);
   const [editor, setEditor] = useState<EditorTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
 
   useEffect(() => {
     if (live && !state.acpRegistry) void loadAcpRegistry();
@@ -270,11 +518,6 @@ export function ProvidersHubCard() {
   };
 
   const runRemove = async (instance: ProviderInstance) => {
-    if (confirmRemove !== instance.id) {
-      setConfirmRemove(instance.id);
-      return;
-    }
-    setConfirmRemove(null);
     setBusyAction(`remove:${instance.id}`);
     try {
       await api.deleteProviderInstance(instance.id);
@@ -347,54 +590,19 @@ export function ProvidersHubCard() {
           )}
 
           <ul className="grid gap-2">
-            {providers.instances.map((instance) => {
-              const entry = entriesById.get(instance.provider_id);
-              const binary = binaryLabel(instance, entry);
-              const auth = authLabel(instance);
-              const busy = busyAction !== null;
-              return (
-                <li key={instance.id} data-provider-instance={instance.id} className="card p-3 shadow-none">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[14px] font-semibold text-ink">{instance.display_name}</span>
-                        {instance.is_default && <span className="chip" data-tone="accent">default</span>}
-                        {!instance.enabled && <span className="chip">disabled</span>}
-                      </div>
-                      <div className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
-                        <span className="font-mono">{instance.provider_id}</span>
-                        {instance.base_url && <span className="max-w-full truncate font-mono">{instance.base_url}</span>}
-                        {instance.default_model && <span>model {instance.default_model}</span>}
-                        {instance.default_reasoning_effort && <span>effort {instance.default_reasoning_effort}</span>}
-                        {instance.last_checked_at && <span>checked {timeAgo(instance.last_checked_at)}</span>}
-                      </div>
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        <span className="chip" data-tone={binary.tone}>{binary.label}</span>
-                        <span className="chip" data-tone={auth.tone}>{auth.tone === 'good' && <CheckCircle2 className="size-3" />}{auth.label}</span>
-                      </div>
-                      {instance.last_error && <p className="mt-2 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs text-bad">{instance.last_error}</p>}
-                    </div>
-                    <div className="flex shrink-0 flex-wrap content-start justify-end gap-1.5 max-sm:w-full">
-                      <button type="button" onClick={() => setLoginInstance(instance)} disabled={!instance.enabled} className="cute-button h-8 px-2.5 text-xs">
-                        <LogIn className="size-3.5" /> {instance.auth_state === 'signed_in' || instance.has_api_key ? 'Re-auth' : 'Sign In'}
-                      </button>
-                      <button type="button" onClick={() => setEditor({ mode: 'edit', instance, entry: entry ?? null })} className="outline-button h-8 px-2.5 text-xs">
-                        <KeyRound className="size-3.5" /> API Key / Configure
-                      </button>
-                      <button type="button" onClick={() => void runProbe(instance)} disabled={busy} className="outline-button h-8 px-2.5 text-xs">
-                        {busyAction === `probe:${instance.id}` ? <Loader2 className="size-3.5 animate-spin" /> : <FlaskConical className="size-3.5" />} Probe / Test
-                      </button>
-                      <button type="button" onClick={() => void runLogout(instance)} disabled={busy} className="outline-button h-8 px-2.5 text-xs">
-                        <LogOut className="size-3.5" /> Sign Out
-                      </button>
-                      <button type="button" onClick={() => void runRemove(instance)} disabled={busy} className={cx('outline-button h-8 px-2.5 text-xs', confirmRemove === instance.id && 'border-warn text-warn')}>
-                        <Trash2 className="size-3.5" /> {busyAction === `remove:${instance.id}` ? 'Removing…' : confirmRemove === instance.id ? 'Confirm Remove' : 'Remove'}
-                      </button>
-                    </div>
-                  </div>
-                </li>
-              );
-            })}
+            {providers.instances.map((instance) => (
+              <ProviderInstanceRow
+                key={instance.id}
+                instance={instance}
+                entry={entriesById.get(instance.provider_id)}
+                busyAction={busyAction}
+                onSignIn={() => setLoginInstance(instance)}
+                onConfigure={() => setEditor({ mode: 'edit', instance, entry: entriesById.get(instance.provider_id) ?? null })}
+                onProbe={() => void runProbe(instance)}
+                onLogout={() => void runLogout(instance)}
+                onRemove={() => void runRemove(instance)}
+              />
+            ))}
           </ul>
 
           {quickEntries.length > 0 && (

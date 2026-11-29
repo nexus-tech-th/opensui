@@ -94,10 +94,14 @@ describe('Team Projects workspace', () => {
     seedProjects(daemon);
     await renderProjects(daemon);
 
+    const initialSaveRoster = screen.getByRole('button', { name: /Save agent roster/ }) as HTMLButtonElement;
+    expect(initialSaveRoster.className).toContain('outline-button');
     fireEvent.click(await screen.findByLabelText('Assign Aqua to project'));
     fireEvent.change(screen.getByLabelText('Project role for Aqua'), { target: { value: 'QA' } });
+    const saveRoster = screen.getByRole('button', { name: /Save agent roster/ }) as HTMLButtonElement;
     fireEvent.click(screen.getByLabelText('Make Aqua primary lead'));
-    fireEvent.click(screen.getByRole('button', { name: /Save roster/ }));
+    expect(saveRoster.className).toContain('cute-button');
+    fireEvent.click(saveRoster);
 
     await waitFor(() => expect(daemon.callsTo('PUT', '/api/projects/proj_parity/agents')).toHaveLength(1));
     const body = daemon.callsTo('PUT', '/api/projects/proj_parity/agents')[0].body as {
@@ -114,9 +118,12 @@ describe('Team Projects workspace', () => {
     seedProjects(daemon);
     await renderProjects(daemon);
 
+    const saveRouting = screen.getByRole('button', { name: /Save LINE routing/ }) as HTMLButtonElement;
+    expect(saveRouting.className).toContain('outline-button');
     fireEvent.change(screen.getByLabelText(/^Aliases/), { target: { value: '@parity, android' } });
     fireEvent.change(screen.getByLabelText('LINE start confirmation'), { target: { value: 'auto_start' } });
-    fireEvent.click(screen.getByRole('button', { name: /Save routing/ }));
+    expect(saveRouting.className).toContain('cute-button');
+    fireEvent.click(saveRouting);
 
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/projects/proj_parity')).toHaveLength(1));
     const body = daemon.callsTo('PATCH', '/api/projects/proj_parity')[0].body as Record<string, unknown>;
@@ -138,12 +145,12 @@ describe('Team Projects workspace', () => {
 
     fireEvent.click(await screen.findByLabelText('Assign Aqua to project'));
     fireEvent.change(screen.getByLabelText('Project role for Aqua'), { target: { value: 'Mobile QA' } });
-    fireEvent.click(screen.getByRole('button', { name: /Save roster/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Save agent roster/ }));
     await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByText('Aqua')).toBeTruthy());
     expect(daemon.callsTo('PUT', '/api/projects/proj_parity/agents')).toHaveLength(0);
 
     fireEvent.change(screen.getByLabelText('LINE start confirmation'), { target: { value: 'auto_start' } });
-    fireEvent.click(screen.getByRole('button', { name: /Save routing/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Save LINE routing/ }));
     await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByText('Auto-start')).toBeTruthy());
     expect(daemon.callsTo('PATCH', '/api/projects/proj_parity')).toHaveLength(0);
   });

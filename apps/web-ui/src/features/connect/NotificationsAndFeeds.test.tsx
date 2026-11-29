@@ -68,6 +68,28 @@ function installIcsTokens() {
   return { rawToken };
 }
 
+
+describe('connect section priority tabs', () => {
+  it('puts companion pairing first and moves remote SSH servers behind the second tab', async () => {
+    await renderLive(<ConnectView />);
+    const tablist = screen.getByRole('tablist', { name: 'Connect sections' });
+    expect(screen.getByRole('tab', { name: 'Companion Devices' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('Pair a companion device')).toBeTruthy();
+    expect(screen.getByText('Paired Devices')).toBeTruthy();
+    expect(screen.getByText('Sandbox & Trust Tier')).toBeTruthy();
+    expect(screen.queryByText('Remote Servers (SSH)')).toBeNull();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: 'Remote SSH Servers' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('Remote Servers (SSH)')).toBeTruthy();
+    expect(screen.queryByText('Pair a companion device')).toBeNull();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowLeft' });
+    expect(screen.getByRole('tab', { name: 'Companion Devices' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('Pair a companion device')).toBeTruthy();
+  });
+});
+
 describe('notification webhooks manager', () => {
   it('creates through a masked uncontrolled input that is cleared immediately, lists, and deletes', async () => {
     installWebhooks();

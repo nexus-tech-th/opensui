@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { installFakeDaemon, json, providerInstance, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import { ProvidersHubCard } from './ProvidersHubCard';
 
 let daemon: FakeDaemon;
@@ -14,6 +14,17 @@ async function renderHub() {
   await harness.ready('live');
   await waitFor(() => expect(document.querySelector('[data-provider-instance="pi_claude"]')).toBeTruthy());
   return harness;
+}
+
+function cardForProvider(name: string): HTMLElement {
+  const card = screen.getByText(name).closest('[data-provider-instance]');
+  expect(card).not.toBeNull();
+  return card as HTMLElement;
+}
+
+function openActions(card: HTMLElement, name = 'Claude Code') {
+  fireEvent.click(within(card).getByRole('button', { name: `More actions for ${name}` }));
+  return within(card).getByRole('menu', { name: `Actions for ${name}` });
 }
 
 describe('ProvidersHubCard and ProviderLoginModal', () => {
@@ -111,10 +122,12 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/login_race/submit')[0].body).toEqual({ cancel: true });
   });
 
-  it('stores a vault key without echoing it back, probes, signs out, and removes an account after confirmation', async () => {
+  it('stores a vault key without echoing it back, probes, signs out, and removes an account after explicit menu confirmation', async () => {
     await renderHub();
-    const card = screen.getByText('Claude Code').closest('[data-provider-instance]') as HTMLElement;
-    fireEvent.click(within(card).getByRole('button', { name: /API Key \/ Configure/ }));
+    const card = cardForProvider('Claude Code');
+
+    let menu = openActions(card);
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Configure \/ API Key/ }));
     const editor = within(await screen.findByRole('dialog', { name: /Configure Claude Code/ }));
     fireEvent.change(editor.getByLabelText(/API key/), { target: { value: 'sk-rotate-me' } });
     fireEvent.click(editor.getByRole('button', { name: 'Save Provider' }));
@@ -124,13 +137,56 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     expect(patch.rawBody).toContain('sk-rotate-me');
     await waitFor(() => expect(screen.queryByRole('dialog', { name: /Configure Claude Code/ })).toBeNull());
 
-    fireEvent.click(within(card).getByRole('button', { name: /Probe \/ Test/ }));
+    menu = openActions(card);
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Test connection/ }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/probe')).toHaveLength(1));
-    fireEvent.click(within(card).getByRole('button', { name: /Sign Out/ }));
+
+    menu = openActions(card);
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Sign out/ }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/logout')).toHaveLength(1));
-    fireEvent.click(within(card).getByRole('button', { name: /^Remove$/ }));
-    fireEvent.click(within(card).getByRole('button', { name: /Confirm Remove/ }));
+
+    menu = openActions(card);
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Remove…/ }));
+    expect(daemon.callsTo('DELETE', '/api/provider-instances/pi_claude')).toHaveLength(0);
+    fireEvent.click(within(card).getByRole('menuitem', { name: /Confirm remove/ }));
     await waitFor(() => expect(daemon.callsTo('DELETE', '/api/provider-instances/pi_claude')).toHaveLength(1));
+  });
+
+  it('uses exactly one state-driven primary action per provider row', async () => {
+    daemon.data.providerInstances = [
+      providerInstance(),
+      providerInstance({ id: 'pi_expired', display_name: 'Expired Provider', auth_state: 'expired', is_default: false }),
+      providerInstance({ id: 'pi_error', display_name: 'Error Provider', auth_state: 'error', is_default: false, last_error: 'probe failed' }),
+      providerInstance({ id: 'pi_pending', display_name: 'Pending Provider', auth_state: 'pending', is_default: false }),
+      providerInstance({ id: 'pi_signed_in', display_name: 'Healthy Provider', auth_state: 'signed_in', account_label: 'owner@example.com', is_default: false }),
+    ];
+    await renderHub();
+
+    expect(within(cardForProvider('Claude Code')).getByRole('button', { name: 'Sign In' })).toBeTruthy();
+    expect(within(cardForProvider('Expired Provider')).getByRole('button', { name: 'Re-auth' })).toBeTruthy();
+    expect(within(cardForProvider('Error Provider')).getByRole('button', { name: 'Retest' })).toBeTruthy();
+    expect(within(cardForProvider('Pending Provider')).getByRole('button', { name: 'Continue Sign-In' })).toBeTruthy();
+    const healthyConfigure = within(cardForProvider('Healthy Provider')).getByRole('button', { name: 'Configure' }) as HTMLButtonElement;
+    expect(healthyConfigure.className).toContain('outline-button');
+    expect(healthyConfigure.className).not.toContain('cute-button');
+    expect(within(cardForProvider('Healthy Provider')).getByText('Signed In · owner@example.com')).toBeTruthy();
+  });
+
+  it('closes the overflow menu with Escape and outside press without deleting the account', async () => {
+    await renderHub();
+    const card = cardForProvider('Claude Code');
+    const trigger = within(card).getByRole('button', { name: 'More actions for Claude Code' });
+
+    fireEvent.click(trigger);
+    expect(within(card).getByRole('menu', { name: 'Actions for Claude Code' })).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(within(card).queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    fireEvent.pointerDown(document.body);
+    expect(within(card).queryByRole('menu')).toBeNull();
+    expect(daemon.callsTo('DELETE', '/api/provider-instances/pi_claude')).toHaveLength(0);
   });
 
   it('exposes registry uninstall, disable, pin, and reset controls through the daemon routes', async () => {

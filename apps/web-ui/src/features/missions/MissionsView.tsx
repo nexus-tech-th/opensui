@@ -300,6 +300,7 @@ export function MissionsView() {
   const { state, selectMission, loadTakeovers } = useWorkspace();
   const titleRef = useRef<HTMLInputElement>(null);
   const autoSelectedRef = useRef(false);
+  const [missionComposerOpen, setMissionComposerOpen] = useState(false);
   const missions = state.missions;
   const aggregateProgress = missions.length ? Math.round(missions.reduce((sum, mission) => sum + mission.progress_pct, 0) / missions.length) : null;
   const activeItems = missions.reduce((sum, mission) => sum + mission.active_items, 0);
@@ -328,6 +329,11 @@ export function MissionsView() {
       autoSelectedRef.current = true;
     }
   }, [missions, selectMission, state.connectionMode, state.selectedMissionId]);
+
+  const openMissionComposer = () => {
+    setMissionComposerOpen(true);
+    window.setTimeout(() => titleRef.current?.focus(), 0);
+  };
 
   return (
     <Page>
@@ -359,7 +365,7 @@ export function MissionsView() {
               mascot="curious"
               mood="PLANNING"
               action={
-                <button type="button" onClick={() => titleRef.current?.focus()} className="cute-button">
+                <button type="button" onClick={openMissionComposer} className="cute-button">
                   Create your first mission
                 </button>
               }
@@ -368,7 +374,14 @@ export function MissionsView() {
             </EmptyState>
           )}
         </section>
-        <NewMissionCard titleRef={titleRef} />
+        <section className="grid min-w-0 gap-2" aria-label="Mission authoring">
+          <button type="button" onClick={() => (missionComposerOpen ? setMissionComposerOpen(false) : openMissionComposer())} aria-expanded={missionComposerOpen} className={missionComposerOpen ? 'outline-button justify-self-start max-md:min-h-11' : 'cute-button justify-self-start max-md:min-h-11'}>
+            <Plus className="size-4" /> {missionComposerOpen ? 'Hide mission form' : '+ New Mission'}
+          </button>
+          <div inert={!missionComposerOpen} className={cx(!missionComposerOpen && 'max-h-0 overflow-hidden opacity-0 pointer-events-none')}>
+            <NewMissionCard titleRef={titleRef} />
+          </div>
+        </section>
       </div>
 
       {state.connectionMode === 'live' && selectedMission && <LiveMissionInspector mission={selectedMission} />}
@@ -449,6 +462,11 @@ function NewPlaybookCard({ slugRef }: { slugRef: RefObject<HTMLInputElement | nu
 export function PlaybooksView() {
   const { state } = useWorkspace();
   const slugRef = useRef<HTMLInputElement>(null);
+  const [playbookComposerOpen, setPlaybookComposerOpen] = useState(false);
+  const openPlaybookComposer = () => {
+    setPlaybookComposerOpen(true);
+    window.setTimeout(() => slugRef.current?.focus(), 0);
+  };
   return (
     <Page>
       <PageHeader
@@ -467,7 +485,7 @@ export function PlaybooksView() {
               title="No playbooks yet"
               mascot="cozy"
               action={
-                <button type="button" onClick={() => slugRef.current?.focus()} className="cute-button">
+                <button type="button" onClick={openPlaybookComposer} className="cute-button">
                   Start from the template
                 </button>
               }
@@ -476,7 +494,14 @@ export function PlaybooksView() {
             </EmptyState>
           )}
         </section>
-        <NewPlaybookCard slugRef={slugRef} />
+        <section className="grid min-w-0 gap-2" aria-label="Playbook authoring">
+          <button type="button" onClick={() => (playbookComposerOpen ? setPlaybookComposerOpen(false) : openPlaybookComposer())} aria-expanded={playbookComposerOpen} className={playbookComposerOpen ? 'outline-button justify-self-start max-md:min-h-11' : 'cute-button justify-self-start max-md:min-h-11'}>
+            <Plus className="size-4" /> {playbookComposerOpen ? 'Hide playbook form' : '+ New Playbook'}
+          </button>
+          <div inert={!playbookComposerOpen} className={cx(!playbookComposerOpen && 'max-h-0 overflow-hidden opacity-0 pointer-events-none')}>
+            <NewPlaybookCard slugRef={slugRef} />
+          </div>
+        </section>
       </div>
 
       {state.connectionMode === 'demo' && (

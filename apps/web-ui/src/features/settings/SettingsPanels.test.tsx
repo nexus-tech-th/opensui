@@ -34,9 +34,58 @@ function memoryNote(overrides: Partial<MemoryNoteDto> = {}): MemoryNoteDto {
 beforeEach(() => {
   daemon = installFakeDaemon();
   clipboardText = [];
+  window.history.replaceState(null, '', window.location.pathname);
   Object.defineProperty(window.navigator, 'clipboard', {
     configurable: true,
     value: { writeText: vi.fn(async (value: string) => { clipboardText.push(value); }) },
+  });
+});
+
+describe('settings category tabs', () => {
+  it('groups every settings panel into calm keyboard-navigable categories', async () => {
+    await renderLive(<SettingsView />);
+
+    const tablist = screen.getByRole('tablist', { name: 'Settings categories' });
+    expect(screen.getByRole('tab', { name: 'Providers & Accounts' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('heading', { name: 'Providers & Accounts' })).toBeTruthy();
+    expect(screen.getByText('First-run mission fit')).toBeTruthy();
+    expect(screen.queryByText('Daemon connection')).toBeNull();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: 'General & Appearance' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('Daemon connection')).toBeTruthy();
+    expect(screen.getByText('Appearance')).toBeTruthy();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: 'Channels & Integrations' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('LINE OA multi-agent channels')).toBeTruthy();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: 'Workspace & Memory' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('Git-backed Memory')).toBeTruthy();
+    expect(screen.getByText('Knowledge & Context Pack')).toBeTruthy();
+    expect(screen.getByText('Living Repo Wiki')).toBeTruthy();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: 'Security & Sandbox' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('Sandbox & access')).toBeTruthy();
+    expect(screen.queryByText('Daemon connection')).toBeNull();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: 'Providers & Accounts' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(tablist, { key: 'End' });
+    expect(screen.getByRole('tab', { name: 'Security & Sandbox' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(tablist, { key: 'Home' });
+    expect(screen.getByRole('tab', { name: 'Providers & Accounts' }).getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('honors the LINE OA channels hash deep link by opening the integrations category', async () => {
+    window.history.replaceState(null, '', `${window.location.pathname}#line-oa-channels`);
+    await renderLive(<SettingsView />);
+
+    expect(screen.getByRole('tab', { name: 'Channels & Integrations' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('LINE OA multi-agent channels')).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Providers & Accounts' })).toBeNull();
   });
 });
 
@@ -88,6 +137,7 @@ describe('living repo wiki viewer', () => {
   it('loads pages, renders citations and Mermaid as safe SVG, and regenerates', async () => {
     installWiki();
     await renderLive(<SettingsView />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Workspace & Memory' }));
 
     await waitFor(() => expect(daemon.callsTo('GET', '/api/index/wiki').length).toBeGreaterThan(0));
     expect(daemon.callsTo('GET', '/api/index/wiki')[0].path).toContain('repo_path=%2Fhome%2Fdev%2Fcode%2Fservice-api');

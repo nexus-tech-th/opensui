@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import QRCode from 'qrcode';
 import {
   CheckCircle2,
@@ -34,6 +34,13 @@ import { RemoteSshServersCard } from './RemoteSshServersCard';
 
 export const DEFAULT_DEVICE_NAME = 'My Companion Phone';
 const PLATFORMS = ['ios', 'android', 'ipados', 'macos', 'linux', 'windows'];
+
+type ConnectTab = 'companion' | 'ssh';
+
+const CONNECT_TABS: Array<{ key: ConnectTab; label: string }> = [
+  { key: 'companion', label: 'Companion Devices' },
+  { key: 'ssh', label: 'Remote SSH Servers' },
+];
 
 /**
  * The pairing URI carries the one-time pre-shared key. It is turned into QR modules and nothing
@@ -197,6 +204,8 @@ export function ConnectView() {
   const [copied, setCopied] = useState(false);
   const [expired, setExpired] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [connectTab, setConnectTab] = useState<ConnectTab>('companion');
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pairing = state.activePairing;
   const sandbox = state.sandboxCapabilities;
   const secondsLeft = pairing ? Math.max(0, Math.floor((new Date(pairing.expires_at).getTime() - now) / 1000)) : 0;
@@ -239,6 +248,27 @@ export function ConnectView() {
 
   const activeDevices = state.connectDevices.filter((device) => !device.revoked);
 
+  const selectConnectTab = (next: ConnectTab, focus = false) => {
+    setConnectTab(next);
+    if (focus) {
+      const index = CONNECT_TABS.findIndex((item) => item.key === next);
+      tabRefs.current[index]?.focus();
+    }
+  };
+
+  const onConnectTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = CONNECT_TABS.findIndex((item) => item.key === connectTab);
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? CONNECT_TABS.length - 1
+        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + CONNECT_TABS.length) % CONNECT_TABS.length;
+    selectConnectTab(CONNECT_TABS[nextIndex].key, true);
+  };
+
   return (
     <Page>
       <PageHeader
@@ -247,8 +277,35 @@ export function ConnectView() {
         actions={<Stat value={state.panelErrors.devices ? '?' : activeDevices.length} label="paired devices" tone="good" />}
       />
 
-      <RemoteSshServersCard />
+      <div className="overflow-x-auto rounded-2xl bg-sunken p-1" role="tablist" aria-label="Connect sections" onKeyDown={onConnectTabListKeyDown}>
+        <div className="flex min-w-max gap-1">
+          {CONNECT_TABS.map((item, index) => {
+            const selected = connectTab === item.key;
+            return (
+              <button
+                key={item.key}
+                ref={(node) => { tabRefs.current[index] = node; }}
+                type="button"
+                role="tab"
+                id={`connect-tab-${item.key}`}
+                aria-selected={selected}
+                aria-controls={`connect-panel-${item.key}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => selectConnectTab(item.key)}
+                className={cx(
+                  'min-h-11 rounded-xl px-3.5 text-[13px] font-semibold whitespace-nowrap transition-colors md:min-h-10',
+                  selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:bg-hover hover:text-ink',
+                )}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
+      {connectTab === 'companion' ? (
+        <div role="tabpanel" id="connect-panel-companion" aria-labelledby="connect-tab-companion" className="grid min-w-0 gap-4">
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,500px)_minmax(0,1fr)]">
         <section className="card p-4">
           <h2 className="section-title flex items-center gap-2"><QrCode className="size-4 text-accent" /> Pair a companion device</h2>
@@ -369,7 +426,13 @@ export function ConnectView() {
         </div>
       </div>
 
-      <NotificationsAndFeedsPanel />
+          <NotificationsAndFeedsPanel />
+        </div>
+      ) : (
+        <div role="tabpanel" id="connect-panel-ssh" aria-labelledby="connect-tab-ssh" className="min-w-0">
+          <RemoteSshServersCard />
+        </div>
+      )}
     </Page>
   );
 }

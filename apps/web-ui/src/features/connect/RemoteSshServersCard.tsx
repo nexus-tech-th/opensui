@@ -438,27 +438,56 @@ function SshHostCard({
         <div role="alert" className="mt-2 rounded-[10px] bg-bad-soft px-2.5 py-2 text-xs text-bad">{targetValidation.error}</div>
       )}
 
-      <div className="mt-3 grid gap-2 rounded-[10px] bg-sunken px-2.5 py-2 sm:grid-cols-3">
-        <InstallOptionCheckbox label="Install systemd service" checked={installOptions.installService} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'installService', value)} />
-        <InstallOptionCheckbox label="Dry run" checked={installOptions.dryRun} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'dryRun', value)} />
-        <InstallOptionCheckbox label="Build from source" checked={installOptions.fromSource} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'fromSource', value)} />
-      </div>
+      <details className="mt-3 rounded-[10px] bg-sunken px-2.5 py-2">
+        <summary className="min-h-9 cursor-pointer list-none text-xs font-semibold text-ink-2 select-none">
+          Advanced install options
+        </summary>
+        <div className="grid gap-2 pt-2 sm:grid-cols-3">
+          <InstallOptionCheckbox label="Install systemd service" checked={installOptions.installService} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'installService', value)} />
+          <InstallOptionCheckbox label="Dry run" checked={installOptions.dryRun} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'dryRun', value)} />
+          <InstallOptionCheckbox label="Build from source" checked={installOptions.fromSource} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'fromSource', value)} />
+        </div>
+      </details>
 
-      <div className="mt-3 flex flex-wrap gap-1.5">
-        <button type="button" disabled={!actionable || probe?.status === 'loading'} onClick={() => onProbe(row.target)} className="outline-button max-md:min-h-10">
-          <ShieldCheck className="size-3.5" /> {probe?.status === 'loading' ? 'Checking…' : 'Check Server'}
-        </button>
-        <button type="button" disabled={!actionable || installRunning} onClick={() => onInstall(row)} className="cute-button max-md:min-h-10">
-          <Terminal className="size-3.5" /> {installRunning ? 'Installing…' : 'Install Headless Server'}
-        </button>
+      <div className="mt-3 flex flex-wrap items-center gap-1.5">
         {tunnel ? (
-          <button type="button" disabled={tunnelBusy} onClick={() => onStopTunnel(row.target)} className="outline-button max-md:min-h-10" data-tone="bad">
-            <Square className="size-3.5" /> {tunnelBusy ? 'Stopping…' : 'Stop Tunnel'}
-          </button>
-        ) : (
-          <button type="button" disabled={!actionable || tunnelBusy} onClick={() => onStartTunnel(row.target)} className="outline-button max-md:min-h-10">
+          <a
+            href={tunnel.local_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(event) => {
+              event.preventDefault();
+              void openExternalUrl(tunnel.local_url).catch(() => undefined);
+            }}
+            className="cute-button max-md:min-h-10"
+          >
+            <ExternalLink className="size-3.5" /> Open
+          </a>
+        ) : probe?.status === 'done' && probe.result.reachable && probe.result.opensui_installed ? (
+          <button type="button" disabled={!actionable || tunnelBusy} onClick={() => onStartTunnel(row.target)} className="cute-button max-md:min-h-10">
             <ExternalLink className="size-3.5" /> {tunnelBusy ? 'Connecting…' : 'Connect Tunnel'}
           </button>
+        ) : probe?.status === 'done' && probe.result.reachable ? (
+          <button type="button" disabled={!actionable || installRunning} onClick={() => onInstall(row)} className="cute-button max-md:min-h-10">
+            <Terminal className="size-3.5" /> {installRunning ? 'Installing…' : 'Install OpenSUI'}
+          </button>
+        ) : (
+          <button type="button" disabled={!actionable || probe?.status === 'loading'} onClick={() => onProbe(row.target)} className="cute-button max-md:min-h-10">
+            <ShieldCheck className="size-3.5" /> {probe?.status === 'loading' ? 'Checking…' : 'Check Server'}
+          </button>
+        )}
+        {probe?.status === 'done' && probe.result.reachable && (
+          <button type="button" disabled={!actionable} onClick={() => onProbe(row.target)} className="outline-button max-md:min-h-10">
+            <ShieldCheck className="size-3.5" /> Recheck Server
+          </button>
+        )}
+        {tunnel && (
+          <>
+            <CopyButton value={tunnel.local_url} label="Copy URL" copiedLabel="Copied" />
+            <button type="button" disabled={tunnelBusy} onClick={() => onStopTunnel(row.target)} className="outline-button max-md:min-h-10" data-tone="bad">
+              <Square className="size-3.5" /> {tunnelBusy ? 'Disconnecting…' : 'Disconnect'}
+            </button>
+          </>
         )}
       </div>
 
@@ -473,21 +502,6 @@ function SshHostCard({
             <code className="min-w-0 flex-1 basis-48 break-all font-mono text-[11.5px] font-semibold text-ink">{tunnel.local_url}</code>
           </div>
           <div className="mt-1 text-[11px] text-ink-3">local port {tunnel.local_port} forwards to remote port {tunnel.remote_port}</div>
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            <CopyButton value={tunnel.local_url} label="Copy URL" copiedLabel="Copied" />
-            <a
-              href={tunnel.local_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(event) => {
-                event.preventDefault();
-                void openExternalUrl(tunnel.local_url).catch(() => undefined);
-              }}
-              className="cute-button max-md:min-h-10"
-            >
-              <ExternalLink className="size-3.5" /> Open
-            </a>
-          </div>
         </div>
       )}
 

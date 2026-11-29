@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, Loader2, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
 import { EyePair } from '../../components/sui-droplet-3d/CssDroplet';
@@ -182,6 +182,30 @@ function Step({ number, title, children }: { number: number; title: string; chil
   );
 }
 
+type StudioTab = 'core' | 'look' | 'advanced' | 'policy';
+
+const STUDIO_TABS: Array<{ key: StudioTab; label: string }> = [
+  { key: 'core', label: 'Core Setup' },
+  { key: 'look', label: 'Look' },
+  { key: 'advanced', label: 'Advanced' },
+  { key: 'policy', label: 'Policy & Instructions' },
+];
+
+function StudioTabPanel({ tab, activeTab, children }: { tab: StudioTab; activeTab: StudioTab; children: ReactNode }) {
+  const active = tab === activeTab;
+  return (
+    <div
+      role="tabpanel"
+      id={`studio-panel-${tab}`}
+      aria-labelledby={`studio-tab-${tab}`}
+      inert={!active}
+      className={cx('grid gap-5', !active && 'max-h-0 overflow-hidden opacity-0 pointer-events-none')}
+    >
+      {children}
+    </div>
+  );
+}
+
 const optional = 'font-normal text-ink-3';
 
 function ArchivedDropletsSection() {
@@ -281,8 +305,10 @@ function StudioDialog() {
   const [validatingPath, setValidatingPath] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
+  const [studioTab, setStudioTab] = useState<StudioTab>('core');
 
   const dialogRef = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const closeRef = useRef<HTMLButtonElement>(null);
   const pressStartedOnBackdrop = useRef(false);
   useDialogFocus(true, closeStudio, dialogRef, closeRef);
@@ -422,6 +448,27 @@ function StudioDialog() {
 
   const title = editing ? `Editing ${editing.name}` : 'Summon a new droplet';
 
+  const selectStudioTab = (next: StudioTab, focus = false) => {
+    setStudioTab(next);
+    if (focus) {
+      const index = STUDIO_TABS.findIndex((item) => item.key === next);
+      tabRefs.current[index]?.focus();
+    }
+  };
+
+  const onStudioTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = STUDIO_TABS.findIndex((item) => item.key === studioTab);
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? STUDIO_TABS.length - 1
+        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + STUDIO_TABS.length) % STUDIO_TABS.length;
+    selectStudioTab(STUDIO_TABS[nextIndex].key, true);
+  };
+
   return (
     <div
       className="fixed inset-0 z-[55] flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] md:p-6"
@@ -445,7 +492,7 @@ function StudioDialog() {
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line py-2.5 pr-2.5 pl-4 md:pl-5">
           <div className="min-w-0">
             <h2 id="studio-title" className="text-base leading-tight font-semibold tracking-[-0.02em]">3D Droplet Studio</h2>
-            <div className="mt-0.5 truncate text-xs text-ink-3">{title} · Shape → Material → Color → Eyes & Props</div>
+            <div className="mt-0.5 truncate text-xs text-ink-3">{title} · Core Setup → Look → Advanced → Policy</div>
           </div>
           <button ref={closeRef} type="button" onClick={closeStudio} className="ghost-button size-9 shrink-0 max-md:size-11" aria-label="Close droplet studio">
             <X className="size-5" />
@@ -460,7 +507,7 @@ function StudioDialog() {
         >
           <div className="chat-scroll min-h-0 flex-1 overflow-y-auto md:grid md:grid-cols-[300px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden lg:grid-cols-[400px_minmax(0,1fr)]">
             <section className="chat-scroll flex flex-col gap-3 border-b border-line p-4 md:min-h-0 md:overflow-y-auto md:border-r md:border-b-0" aria-label="Live preview">
-              <div className="studio-stage relative h-[min(340px,36vh)] min-h-56 shrink-0 overflow-hidden rounded-xl border border-line">
+              <div className="studio-stage relative h-28 min-h-28 shrink-0 overflow-hidden rounded-xl border border-line md:h-[min(340px,36vh)] md:min-h-56">
                 <div className="droplet-floor" />
                 <DropletView size="hero" config={config} status={previewStatus} spin scale={0.9} className="absolute inset-0" label="Live swaying droplet preview" modal />
                 <div className="chip absolute bottom-2.5 left-2.5 bg-surface!">{statusLabel(previewStatus)}</div>
@@ -490,209 +537,264 @@ function StudioDialog() {
               </div>
             </section>
 
-            <div className="chat-scroll flex flex-col gap-6 p-4 md:min-h-0 md:overflow-y-auto md:p-5">
-              <Step number={1} title="Shape">
-                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 xl:grid-cols-5">
-                  {shapes.map((shape) => (
-                    <OptionButton key={shape.key} selected={config.shape === shape.key} hint={shape.hint} onClick={() => update('shape', shape.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
-                      <ShapeGlyph shape={shape.key} color={config.primary_color} />
-                      <span className="text-xs leading-tight">{shape.label}</span>
-                    </OptionButton>
-                  ))}
+            <div className="chat-scroll flex flex-col gap-5 p-4 md:min-h-0 md:overflow-y-auto md:p-5">
+              <div className="sticky top-0 z-10 -mx-1 overflow-x-auto bg-surface px-1 pb-2" role="tablist" aria-label="Droplet studio sections" onKeyDown={onStudioTabListKeyDown}>
+                <div className="flex min-w-max gap-1 rounded-xl bg-sunken p-1">
+                  {STUDIO_TABS.map((item, index) => {
+                    const selected = studioTab === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        ref={(node) => { tabRefs.current[index] = node; }}
+                        type="button"
+                        role="tab"
+                        id={`studio-tab-${item.key}`}
+                        aria-selected={selected}
+                        aria-controls={`studio-panel-${item.key}`}
+                        tabIndex={selected ? 0 : -1}
+                        onClick={() => selectStudioTab(item.key)}
+                        className={cx(
+                          'min-h-11 rounded-[10px] px-3.5 text-[13px] font-semibold whitespace-nowrap transition-colors md:min-h-10',
+                          selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:bg-hover hover:text-ink',
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
                 </div>
-              </Step>
-              <Step number={2} title="Material">
-                <div className="grid grid-cols-2 gap-1.5">
-                  {materials.map((material) => (
-                    <OptionButton key={material.key} selected={config.material === material.key} onClick={() => update('material', material.key)} className="flex items-center gap-2.5 p-2">
-                      <span className="size-8 shrink-0 rounded-full shadow-sm" style={{ background: swatch(material.key, config.primary_color) }} aria-hidden />
-                      <span className="min-w-0">
-                        <span className="block leading-tight">{material.label}</span>
-                        <span className="block truncate text-[11px] leading-snug font-normal text-ink-3">{material.hint}</span>
-                      </span>
-                    </OptionButton>
-                  ))}
-                </div>
-              </Step>
-              <Step number={3} title="Color & Core Glow">
-                <div className="grid grid-cols-3 gap-1.5">
-                  {([
-                    ['primary_color', 'Body'],
-                    ['core_glow_color', 'Core Glow'],
-                    ['accent_color', 'Accent'],
-                  ] as const).map(([key, text]) => (
-                    <label key={key} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border border-line p-1.5 text-xs font-semibold text-ink hover:border-line-strong">
-                      <input type="color" value={config[key]} onChange={(event) => update(key, event.target.value)} className="size-8 shrink-0 cursor-pointer rounded-lg border-0 bg-transparent p-0" />
-                      <span className="min-w-0">
-                        <span className="block truncate leading-tight">{text}</span>
-                        <span className="block truncate font-mono text-[10.5px] font-normal text-ink-3 uppercase">{config[key]}</span>
-                      </span>
-                    </label>
-                  ))}
-                </div>
-              </Step>
-              <Step number={4} title="Eye Expression & Props">
-                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-                  {RESTING_EXPRESSIONS.map((expression) => (
-                    <OptionButton key={expression} selected={config.resting_expression === expression} hint={EXPRESSION_HINTS[expression]} onClick={() => update('resting_expression', expression)} className="flex flex-col items-center gap-1.5 px-1.5 py-2">
-                      <ExpressionGlyph expression={expression} color={config.primary_color} />
-                      <span className="text-xs leading-tight">{label(expression)}</span>
-                    </OptionButton>
-                  ))}
-                </div>
-                <div className="mt-3 grid gap-2.5 sm:grid-cols-3">
-                  <label className="field-label">Headgear
-                    <select value={config.headgear} onChange={(event) => update('headgear', event.target.value as DropletHeadgear)} className="field">
-                      {headgear.map((item) => <option key={item} value={item}>{label(item)}</option>)}
-                    </select>
-                  </label>
-                  <label className="field-label">Eyewear
-                    <select value={config.eyewear} onChange={(event) => update('eyewear', event.target.value as DropletEyewear)} className="field">
-                      {eyewear.map((item) => <option key={item} value={item}>{label(item)}</option>)}
-                    </select>
-                  </label>
-                  <label className="field-label">Particles
-                    <select value={config.particles} onChange={(event) => update('particles', event.target.value as DropletParticles)} className="field">
-                      {particles.map((item) => <option key={item} value={item}>{label(item)}</option>)}
-                    </select>
-                  </label>
-                </div>
-              </Step>
-              <section className="border-t border-line pt-5">
-                <h3 className="section-title mb-3">Teammate details</h3>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="field-label">Name
-                    <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Nami" className="field" />
-                  </label>
-                  <label className="field-label">Role title
-                    <input value={roleTitle} onChange={(event) => setRoleTitle(event.target.value)} placeholder="Mobile QA Specialist" className="field" />
-                  </label>
-                </div>
+              </div>
 
-                <fieldset className="mt-3" disabled={Boolean(editing)}>
-                  <legend className="text-xs font-medium text-ink-2">Execution role</legend>
-                  <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-                    {ROLES.map((role) => (
-                      <label key={role.key} className={cx('role-option cursor-pointer rounded-[10px] border p-2.5 transition-colors', executionRole === role.key ? 'border-accent-bright bg-accent-soft' : 'border-line bg-surface hover:border-line-strong', editing && 'cursor-not-allowed opacity-60')}>
-                        <input type="radio" name="execution-role" value={role.key} checked={executionRole === role.key} onChange={() => setExecutionRole(role.key)} className="sr-only" />
-                        <span className="block text-[12.5px] font-semibold text-ink">{role.label}</span>
-                        <span className="block text-[11.5px] text-ink-3">{role.hint}</span>
-                      </label>
-                    ))}
+              <StudioTabPanel tab="core" activeTab={studioTab}>
+                <section>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="section-title">Core setup</h3>
+                    {editing && (
+                      <button type="button" onClick={() => openStudio(null)} className="ghost-button h-9 px-2 text-xs max-md:min-h-11">
+                        <Copy className="size-3.5" /> Summon another
+                      </button>
+                    )}
                   </div>
-                </fieldset>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <label className="field-label">Name
+                      <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Nami" className="field" />
+                    </label>
+                    <label className="field-label">Role title
+                      <input value={roleTitle} onChange={(event) => setRoleTitle(event.target.value)} placeholder="Mobile QA Specialist" className="field" />
+                    </label>
+                  </div>
 
-                <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-                  <label className="field-label">
-                    <span>Project quick-fill <span className={optional}>optional</span></span>
-                    <select
-                      value=""
-                      onChange={(event) => {
-                        const project = projects.projects.find((item) => item.id === event.target.value);
-                        if (project) setWorkspacePath(project.repo_path);
-                      }}
-                      className="field"
-                    >
-                      <option value="">Choose a project repository…</option>
-                      {projects.projects.map((project) => <option key={project.id} value={project.id}>{project.name} · {project.repo_path}</option>)}
-                    </select>
-                  </label>
-                  <div className="hint flex items-center gap-1 pb-2"><FolderKanban className="size-3.5 text-accent" /> fills workspace path</div>
-                </div>
-                <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-                  <label className="field-label">
-                    <span>Workspace path <span className={optional}>on the daemon host</span></span>
-                    <input
-                      value={workspacePath}
-                      onChange={(event) => setWorkspacePath(event.target.value)}
-                      list="studio-workspace-paths"
-                      placeholder="/home/you/projects/my-repo"
-                      spellCheck={false}
-                      aria-invalid={Boolean(pathError)}
-                      className="field font-mono md:text-[12.5px]!"
-                    />
-                  </label>
-                  <button type="button" onClick={() => void validateWorkspacePath()} disabled={validatingPath || !workspacePath.trim()} className="outline-button h-10 px-3 text-xs max-md:min-h-11">
-                    {validatingPath ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />}
-                    {validatingPath ? 'Validating…' : 'Validate Path'}
-                  </button>
-                </div>
-                <datalist id="studio-workspace-paths">
-                  {knownPaths.map((path) => <option key={path} value={path} />)}
-                </datalist>
-                {pathError && <p className="mt-1 text-xs text-bad">{pathError}</p>}
-                {validation && <p role="status" className={cx('mt-1 rounded-lg px-2.5 py-1.5 text-xs', validation.tone === 'good' && 'bg-good-soft text-good', validation.tone === 'warn' && 'bg-warn-soft text-warn', validation.tone === 'bad' && 'bg-bad-soft text-bad')}>{validation.text}</p>}
-
-                <PanelError panel="providers" className="mt-3" />
-                <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  <label className="field-label">Provider
-                    <select
-                      value={provider}
-                      onChange={(event) => {
-                        setChosenProvider(event.target.value);
-                        setChosenModel(null);
-                        setCustomModel(false);
-                        setProviderInstanceId(null);
-                      }}
-                      className="field"
-                    >
-                      {!provider && <option value="">No installed provider</option>}
-                      {provider && !capability && <option value={provider}>{provider} (current)</option>}
-                      {state.providers.filter((item) => item.provider_id !== 'mock' || item.provider_id === provider).map((item) => (
-                        <option key={item.provider_id} value={item.provider_id} disabled={!item.binary_available && item.provider_id !== provider}>
-                          {item.display_name}{item.binary_available ? '' : ' — CLI not found'}
-                        </option>
+                  <fieldset className="mt-3" disabled={Boolean(editing)}>
+                    <legend className="text-xs font-medium text-ink-2">Execution role</legend>
+                    <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                      {ROLES.map((role) => (
+                        <label key={role.key} className={cx('role-option cursor-pointer rounded-[10px] border p-2.5 transition-colors', executionRole === role.key ? 'border-accent-bright bg-accent-soft' : 'border-line bg-surface hover:border-line-strong', editing && 'cursor-not-allowed opacity-60')}>
+                          <input type="radio" name="execution-role" value={role.key} checked={executionRole === role.key} onChange={() => setExecutionRole(role.key)} className="sr-only" />
+                          <span className="block text-[12.5px] font-semibold text-ink">{role.label}</span>
+                          <span className="block text-[11.5px] text-ink-3">{role.hint}</span>
+                        </label>
                       ))}
-                    </select>
-                  </label>
-                  <label className="field-label">Model
-                    {!typingModel ? (
+                    </div>
+                  </fieldset>
+
+                  <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+                    <label className="field-label">
+                      <span>Project quick-fill <span className={optional}>optional</span></span>
                       <select
-                        value={model}
+                        value=""
                         onChange={(event) => {
-                          if (event.target.value === CUSTOM_MODEL) {
-                            setCustomModel(true);
-                            setChosenModel('');
-                          } else setChosenModel(event.target.value);
+                          const project = projects.projects.find((item) => item.id === event.target.value);
+                          if (project) setWorkspacePath(project.repo_path);
                         }}
                         className="field"
                       >
-                        {model && !models.includes(model) && <option value={model}>{model} (current)</option>}
-                        {models.map((item) => <option key={item} value={item}>{item}</option>)}
-                        <option value={CUSTOM_MODEL}>Type a model id…</option>
+                        <option value="">Choose a project repository…</option>
+                        {projects.projects.map((project) => <option key={project.id} value={project.id}>{project.name} · {project.repo_path}</option>)}
                       </select>
-                    ) : (
-                      <input value={model} onChange={(event) => setChosenModel(event.target.value)} placeholder="model id" spellCheck={false} className="field" />
-                    )}
-                  </label>
-                </div>
-                <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  <label className="field-label">Primary provider instance
-                    <select value={providerInstanceId ?? ''} onChange={(event) => {
-                      const nextId = event.target.value || null;
-                      setProviderInstanceId(nextId);
-                      const next = providerInstances.instances.find((item) => item.id === nextId);
-                      if (next) {
-                        setChosenProvider(next.provider_id);
-                        if (next.default_model) setChosenModel(next.default_model);
-                        if (next.default_reasoning_effort) setEffort(next.default_reasoning_effort);
-                      }
-                    }} className="field">
-                      <option value="">Legacy provider CLI</option>
-                      {providerInstances.instances.filter((item) => item.enabled).map((item) => (
-                        <option key={item.id} value={item.id}>{item.display_name} · {item.provider_id}{item.account_label ? ` · ${item.account_label}` : ''}</option>
-                      ))}
-                      {providerInstanceId && !providerInstances.instances.some((item) => item.id === providerInstanceId) && <option value={providerInstanceId}>Current provider instance</option>}
-                    </select>
-                  </label>
-                  <label className="field-label">Reasoning effort
-                    <select value={effort} onChange={(event) => setEffort(event.target.value)} className="field">
-                      {REASONING_EFFORTS.map((item) => <option key={item} value={item}>{item}</option>)}
-                    </select>
-                  </label>
-                </div>
+                    </label>
+                    <div className="hint flex items-center gap-1 pb-2"><FolderKanban className="size-3.5 text-accent" /> fills workspace path</div>
+                  </div>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+                    <label className="field-label">
+                      <span>Workspace path <span className={optional}>on the daemon host</span></span>
+                      <input
+                        value={workspacePath}
+                        onChange={(event) => setWorkspacePath(event.target.value)}
+                        list="studio-workspace-paths"
+                        placeholder="/home/you/projects/my-repo"
+                        spellCheck={false}
+                        aria-invalid={Boolean(pathError)}
+                        className="field font-mono md:text-[12.5px]!"
+                      />
+                    </label>
+                    <button type="button" onClick={() => void validateWorkspacePath()} disabled={validatingPath || !workspacePath.trim()} className="outline-button h-10 px-3 text-xs max-md:min-h-11">
+                      {validatingPath ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />}
+                      {validatingPath ? 'Validating…' : 'Validate Path'}
+                    </button>
+                  </div>
+                  <datalist id="studio-workspace-paths">
+                    {knownPaths.map((path) => <option key={path} value={path} />)}
+                  </datalist>
+                  {pathError && <p className="mt-1 text-xs text-bad">{pathError}</p>}
+                  {validation && <p role="status" className={cx('mt-1 rounded-lg px-2.5 py-1.5 text-xs', validation.tone === 'good' && 'bg-good-soft text-good', validation.tone === 'warn' && 'bg-warn-soft text-warn', validation.tone === 'bad' && 'bg-bad-soft text-bad')}>{validation.text}</p>}
 
-                <section className="mt-3 rounded-xl border border-line bg-surface p-3" aria-labelledby="backup-models-title">
+                  <PanelError panel="providers" className="mt-3" />
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <label className="field-label">Provider
+                      <select
+                        value={provider}
+                        onChange={(event) => {
+                          setChosenProvider(event.target.value);
+                          setChosenModel(null);
+                          setCustomModel(false);
+                          setProviderInstanceId(null);
+                        }}
+                        className="field"
+                      >
+                        {!provider && <option value="">No installed provider</option>}
+                        {provider && !capability && <option value={provider}>{provider} (current)</option>}
+                        {state.providers.filter((item) => item.provider_id !== 'mock' || item.provider_id === provider).map((item) => (
+                          <option key={item.provider_id} value={item.provider_id} disabled={!item.binary_available && item.provider_id !== provider}>
+                            {item.display_name}{item.binary_available ? '' : ' — CLI not found'}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field-label">Model
+                      {!typingModel ? (
+                        <select
+                          value={model}
+                          onChange={(event) => {
+                            if (event.target.value === CUSTOM_MODEL) {
+                              setCustomModel(true);
+                              setChosenModel('');
+                            } else setChosenModel(event.target.value);
+                          }}
+                          className="field"
+                        >
+                          {model && !models.includes(model) && <option value={model}>{model} (current)</option>}
+                          {models.map((item) => <option key={item} value={item}>{item}</option>)}
+                          <option value={CUSTOM_MODEL}>Type a model id…</option>
+                        </select>
+                      ) : (
+                        <input value={model} onChange={(event) => setChosenModel(event.target.value)} placeholder="model id" spellCheck={false} className="field" />
+                      )}
+                    </label>
+                  </div>
+                  {live && !preferred && !state.panelErrors.providers && (
+                    <p role="alert" className="mt-2 rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn">
+                      No provider CLI was detected on the daemon host. Install one (for example Claude Code or Codex), then refresh.
+                    </p>
+                  )}
+                </section>
+              </StudioTabPanel>
+
+              <StudioTabPanel tab="look" activeTab={studioTab}>
+                <Step number={1} title="Shape">
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 xl:grid-cols-5">
+                    {shapes.map((shape) => (
+                      <OptionButton key={shape.key} selected={config.shape === shape.key} hint={shape.hint} onClick={() => update('shape', shape.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
+                        <ShapeGlyph shape={shape.key} color={config.primary_color} />
+                        <span className="text-xs leading-tight">{shape.label}</span>
+                      </OptionButton>
+                    ))}
+                  </div>
+                </Step>
+                <Step number={2} title="Material">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {materials.map((material) => (
+                      <OptionButton key={material.key} selected={config.material === material.key} onClick={() => update('material', material.key)} className="flex items-center gap-2.5 p-2">
+                        <span className="size-8 shrink-0 rounded-full shadow-sm" style={{ background: swatch(material.key, config.primary_color) }} aria-hidden />
+                        <span className="min-w-0">
+                          <span className="block leading-tight">{material.label}</span>
+                          <span className="block truncate text-[11px] leading-snug font-normal text-ink-3">{material.hint}</span>
+                        </span>
+                      </OptionButton>
+                    ))}
+                  </div>
+                </Step>
+                <Step number={3} title="Color & Core Glow">
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      ['primary_color', 'Body'],
+                      ['core_glow_color', 'Core Glow'],
+                      ['accent_color', 'Accent'],
+                    ] as const).map(([key, text]) => (
+                      <label key={key} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border border-line p-1.5 text-xs font-semibold text-ink hover:border-line-strong">
+                        <input type="color" value={config[key]} onChange={(event) => update(key, event.target.value)} className="size-8 shrink-0 cursor-pointer rounded-lg border-0 bg-transparent p-0" />
+                        <span className="min-w-0">
+                          <span className="block truncate leading-tight">{text}</span>
+                          <span className="block truncate font-mono text-[10.5px] font-normal text-ink-3 uppercase">{config[key]}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </Step>
+                <Step number={4} title="Eye Expression & Props">
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                    {RESTING_EXPRESSIONS.map((expression) => (
+                      <OptionButton key={expression} selected={config.resting_expression === expression} hint={EXPRESSION_HINTS[expression]} onClick={() => update('resting_expression', expression)} className="flex flex-col items-center gap-1.5 px-1.5 py-2">
+                        <ExpressionGlyph expression={expression} color={config.primary_color} />
+                        <span className="text-xs leading-tight">{label(expression)}</span>
+                      </OptionButton>
+                    ))}
+                  </div>
+                  <div className="mt-3 grid gap-2.5 sm:grid-cols-3">
+                    <label className="field-label">Headgear
+                      <select value={config.headgear} onChange={(event) => update('headgear', event.target.value as DropletHeadgear)} className="field">
+                        {headgear.map((item) => <option key={item} value={item}>{label(item)}</option>)}
+                      </select>
+                    </label>
+                    <label className="field-label">Eyewear
+                      <select value={config.eyewear} onChange={(event) => update('eyewear', event.target.value as DropletEyewear)} className="field">
+                        {eyewear.map((item) => <option key={item} value={item}>{label(item)}</option>)}
+                      </select>
+                    </label>
+                    <label className="field-label">Particles
+                      <select value={config.particles} onChange={(event) => update('particles', event.target.value as DropletParticles)} className="field">
+                        {particles.map((item) => <option key={item} value={item}>{label(item)}</option>)}
+                      </select>
+                    </label>
+                  </div>
+                </Step>
+                <div className="flex justify-end border-t border-line pt-3">
+                  <button type="button" onClick={() => setConfig(defaultDroplet)} className="outline-button h-9 px-3 max-md:min-h-11" title="Reset the droplet’s look to the default">
+                    <RotateCcw className="size-3.5" /> Reset look
+                  </button>
+                </div>
+              </StudioTabPanel>
+
+              <StudioTabPanel tab="advanced" activeTab={studioTab}>
+                <section>
+                  <h3 className="section-title mb-3">Advanced routing</h3>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="field-label">Primary provider instance
+                      <select value={providerInstanceId ?? ''} onChange={(event) => {
+                        const nextId = event.target.value || null;
+                        setProviderInstanceId(nextId);
+                        const next = providerInstances.instances.find((item) => item.id === nextId);
+                        if (next) {
+                          setChosenProvider(next.provider_id);
+                          if (next.default_model) setChosenModel(next.default_model);
+                          if (next.default_reasoning_effort) setEffort(next.default_reasoning_effort);
+                        }
+                      }} className="field">
+                        <option value="">Legacy provider CLI</option>
+                        {providerInstances.instances.filter((item) => item.enabled).map((item) => (
+                          <option key={item.id} value={item.id}>{item.display_name} · {item.provider_id}{item.account_label ? ` · ${item.account_label}` : ''}</option>
+                        ))}
+                        {providerInstanceId && !providerInstances.instances.some((item) => item.id === providerInstanceId) && <option value={providerInstanceId}>Current provider instance</option>}
+                      </select>
+                    </label>
+                    <label className="field-label">Reasoning effort
+                      <select value={effort} onChange={(event) => setEffort(event.target.value)} className="field">
+                        {REASONING_EFFORTS.map((item) => <option key={item} value={item}>{item}</option>)}
+                      </select>
+                    </label>
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-line bg-surface p-3" aria-labelledby="backup-models-title">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h4 id="backup-models-title" className="text-[13px] font-semibold text-ink">Backup failover models</h4>
@@ -726,60 +828,55 @@ function StudioDialog() {
                 </section>
 
                 <AcpRegistryPicker currentProvider={provider} onUseAgent={useAcpProvider} />
-                {live && !preferred && !state.panelErrors.providers && (
-                  <p role="alert" className="mt-2 rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn">
-                    No provider CLI was detected on the daemon host. Install one (for example Claude Code or Codex), then refresh.
-                  </p>
-                )}
+              </StudioTabPanel>
 
-                <label className="field-label mt-3">Access policy
-                  <select value={accessPolicy} onChange={(event) => setAccessPolicy(event.target.value as AccessPolicy)} className="field">
-                    {ACCESS_POLICIES.map((item) => <option key={item} value={item}>{ACCESS_POLICY_LABELS[item].label}</option>)}
-                  </select>
-                </label>
-                <p className={cx('mt-1 text-xs', accessPolicy === 'FULL_AUTO_MERGE' ? 'text-warn' : 'text-ink-3')}>{ACCESS_POLICY_LABELS[accessPolicy].hint}</p>
+              <StudioTabPanel tab="policy" activeTab={studioTab}>
+                <section>
+                  <h3 className="section-title mb-3">Policy & instructions</h3>
+                  <label className="field-label">Access policy
+                    <select value={accessPolicy} onChange={(event) => setAccessPolicy(event.target.value as AccessPolicy)} className="field">
+                      {ACCESS_POLICIES.map((item) => <option key={item} value={item}>{ACCESS_POLICY_LABELS[item].label}</option>)}
+                    </select>
+                  </label>
+                  <p className={cx('mt-1 text-xs', accessPolicy === 'FULL_AUTO_MERGE' ? 'text-warn' : 'text-ink-3')}>{ACCESS_POLICY_LABELS[accessPolicy].hint}</p>
 
-                <label className="field-label mt-3">Standing instructions
-                  <textarea
-                    value={prompt}
-                    onChange={(event) => setPrompt(event.target.value)}
-                    placeholder="Verify mobile UI parity with browser and emulator evidence before asking me."
-                    rows={3}
-                    className="field resize-none"
-                  />
-                </label>
-                {editing && <p className="hint mt-2">Workspace, instructions, provider account, effort, and failover chain can be changed safely; execution role remains a summon-time security boundary.</p>}
-                <ArchivedDropletsSection />
-              </section>
+                  <label className="field-label mt-4">Standing instructions
+                    <textarea
+                      value={prompt}
+                      onChange={(event) => setPrompt(event.target.value)}
+                      placeholder="Verify mobile UI parity with browser and emulator evidence before asking me."
+                      rows={4}
+                      className="field resize-none"
+                    />
+                  </label>
+                  {editing && <p className="hint mt-2">Workspace, instructions, provider account, effort, and failover chain can be changed safely; execution role remains a summon-time security boundary.</p>}
+                </section>
+              </StudioTabPanel>
+
+              <ArchivedDropletsSection />
             </div>
           </div>
 
           {/* Outside every scroll container, so the way out and the way forward never leave the screen. */}
           <footer className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-line bg-surface px-3 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] md:px-5 md:py-3">
             {editing && (
-              <button type="button" onClick={() => void archiveEditing()} disabled={archiveBusy} className={cx('outline-button h-9 px-2.5 max-md:h-11', confirmArchive && 'border-warn text-warn')} title="Archive this droplet without deleting its history">
+              <button type="button" onClick={() => void archiveEditing()} disabled={archiveBusy} className={cx('danger-solid h-9 px-3 max-md:h-11', confirmArchive && 'ring-2 ring-warn')} title="Archive this droplet without deleting its history">
                 {archiveBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Archive className="size-3.5" />}
-                {archiveBusy ? 'Archiving…' : confirmArchive ? 'Confirm Archive' : 'Archive Droplet'}
-              </button>
-            )}
-            <button type="button" onClick={() => setConfig(defaultDroplet)} className="ghost-button h-9 px-2 max-md:h-11" title="Reset the droplet’s look to the default">
-              <RotateCcw className="size-3.5" /> Reset look
-            </button>
-            {editing && (
-              <button type="button" onClick={() => openStudio(null)} className="ghost-button h-9 px-2 max-sm:hidden">
-                <Copy className="size-3.5" /> Summon another
+                {archiveBusy ? 'Archiving…' : confirmArchive ? 'Confirm archive' : 'Archive droplet'}
               </button>
             )}
             <span className="min-w-0 text-xs text-ink-3 max-md:order-first max-md:w-full md:ml-2 md:flex-1 md:truncate" title={missing.length > 0 ? `Still needs ${missing.join(', ')}.` : undefined}>
               {missing.length > 0 && `Still needs ${missing.join(', ')}.`}
             </span>
-            <button type="button" onClick={closeStudio} className="outline-button ml-auto h-9 px-3.5 max-md:h-11">
-              Cancel
-            </button>
-            <button type="submit" disabled={busy || missing.length > 0} className="cute-button h-9 px-4 max-md:h-11">
-              {editing ? <Save className="size-4" /> : <Plus className="size-4" />}
-              {busy ? 'Working…' : editing ? 'Save Changes' : 'Summon Droplet'}
-            </button>
+            <div className="ml-auto flex items-center gap-2">
+              <button type="button" onClick={closeStudio} className="outline-button h-9 px-3.5 max-md:h-11">
+                Cancel
+              </button>
+              <button type="submit" disabled={busy || missing.length > 0} className="cute-button h-9 px-4 max-md:h-11">
+                {editing ? <Save className="size-4" /> : <Plus className="size-4" />}
+                {busy ? 'Working…' : editing ? 'Save Changes' : 'Summon Droplet'}
+              </button>
+            </div>
           </footer>
         </form>
       </div>

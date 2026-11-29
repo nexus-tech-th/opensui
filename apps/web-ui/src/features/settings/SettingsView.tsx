@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { CloudOff, Link2, Palette, ShieldCheck } from 'lucide-react';
 import { BACKDROP_OPTIONS, THEME_OPTIONS } from '../../components/layout/LeftRail';
 import { PanelError } from '../../components/ui/PanelError';
@@ -121,28 +121,136 @@ function AppearanceCard() {
   );
 }
 
+type SettingsCategory = 'providers' | 'general' | 'channels' | 'workspace' | 'security';
+
+const SETTINGS_CATEGORIES: Array<{ key: SettingsCategory; label: string }> = [
+  { key: 'providers', label: 'Providers & Accounts' },
+  { key: 'general', label: 'General & Appearance' },
+  { key: 'channels', label: 'Channels & Integrations' },
+  { key: 'workspace', label: 'Workspace & Memory' },
+  { key: 'security', label: 'Security & Sandbox' },
+];
+
+function categoryFromHash(): SettingsCategory {
+  return window.location.hash === '#line-oa-channels' ? 'channels' : 'providers';
+}
+
+function SettingsCategoryPanel({ category }: { category: SettingsCategory }) {
+  if (category === 'general') {
+    return (
+      <div className="grid items-start gap-3 md:grid-cols-2">
+        <ConnectionCard />
+        <AppearanceCard />
+      </div>
+    );
+  }
+  if (category === 'channels') return <LineChannelsCard />;
+  if (category === 'workspace') {
+    return (
+      <div className="grid items-start gap-3">
+        <MemoryManagerCard />
+        <KnowledgeContextCard />
+        <LivingWikiCard />
+      </div>
+    );
+  }
+  if (category === 'security') return <TrustCard />;
+  return (
+    <div className="grid items-start gap-3">
+      <ProvidersHubCard />
+      <MissionFitCard />
+    </div>
+  );
+}
+
 export function SettingsView() {
   const { state } = useWorkspace();
+  const [category, setCategory] = useState<SettingsCategory>(categoryFromHash);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash === '#line-oa-channels') setCategory('channels');
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    if (category !== 'channels' || window.location.hash !== '#line-oa-channels') return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = document.getElementById('line-oa-channels');
+      if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [category]);
+
+  const selectCategory = (next: SettingsCategory, focus = false) => {
+    setCategory(next);
+    if (focus) {
+      const index = SETTINGS_CATEGORIES.findIndex((item) => item.key === next);
+      tabRefs.current[index]?.focus();
+    }
+  };
+
+  const onTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = SETTINGS_CATEGORIES.findIndex((item) => item.key === category);
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? SETTINGS_CATEGORIES.length - 1
+        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + SETTINGS_CATEGORIES.length) % SETTINGS_CATEGORIES.length;
+    selectCategory(SETTINGS_CATEGORIES[nextIndex].key, true);
+  };
+
   return (
     <Page width="max-w-[960px]">
       <PageHeader title="Settings" subtitle="How you’re connected, which providers are installed, and what your droplets are allowed to do." />
-      <ProvidersHubCard />
-      <div className="grid items-start gap-3 md:grid-cols-2">
-        <MissionFitCard />
-        <ConnectionCard />
-        <TrustCard />
-        <AppearanceCard />
-      </div>
-      <LineChannelsCard />
-      <LivingWikiCard />
-      <MemoryManagerCard />
-      <KnowledgeContextCard />
       {state.connectionMode === 'demo' && (
         <div className="card flex items-start gap-3 p-4">
           <CloudOff className="mt-0.5 size-4 shrink-0 text-ink-3" />
           <div className="text-[13px] text-ink-2"><b className="font-semibold text-ink">Offline demo mode is active.</b> Start <code className="md-inline-code">opensui serve</code> and refresh to use your real agents, threads, and approvals.</div>
         </div>
       )}
+
+      <div className="overflow-x-auto rounded-2xl bg-sunken p-1" role="tablist" aria-label="Settings categories" onKeyDown={onTabListKeyDown}>
+        <div className="flex min-w-max gap-1">
+          {SETTINGS_CATEGORIES.map((item, index) => {
+            const selected = category === item.key;
+            return (
+              <button
+                key={item.key}
+                ref={(node) => { tabRefs.current[index] = node; }}
+                type="button"
+                role="tab"
+                id={`settings-tab-${item.key}`}
+                aria-selected={selected}
+                aria-controls={`settings-panel-${item.key}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => selectCategory(item.key)}
+                className={cx(
+                  'min-h-11 rounded-xl px-3.5 text-[13px] font-semibold whitespace-nowrap transition-colors md:min-h-10',
+                  selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:bg-hover hover:text-ink',
+                )}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div
+        role="tabpanel"
+        id={`settings-panel-${category}`}
+        aria-labelledby={`settings-tab-${category}`}
+        className="min-w-0"
+      >
+        <SettingsCategoryPanel category={category} />
+      </div>
     </Page>
   );
 }

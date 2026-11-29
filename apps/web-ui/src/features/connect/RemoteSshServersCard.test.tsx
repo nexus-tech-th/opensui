@@ -187,16 +187,21 @@ describe('RemoteSshServersCard desktop mode', () => {
     expect(within(card).getByText(/Add the key to ssh-agent/)).toBeTruthy();
   });
 
-  it('runs a one-click install with toggles, live log events, and a completion status', async () => {
+  it('runs a readiness-sequenced one-click install with collapsed advanced toggles, live log events, and a completion status', async () => {
     const install = deferred<SshInstallResult>();
     vi.mocked(installOpensuiOverSsh).mockReturnValue(install.promise);
+    vi.mocked(probeSshHost).mockResolvedValue({ ...reachableProbe, opensui_installed: false, opensui_version: null, daemon_running: false });
     renderDesktop();
     const card = await hostCard();
 
+    expect(within(card).queryByRole('button', { name: 'Install OpenSUI' })).toBeNull();
+    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
+    await within(card).findByText('Not installed yet');
+    fireEvent.click(within(card).getByText('Advanced install options'));
     const systemdToggle = within(card).getByLabelText('Install systemd service');
     expect((systemdToggle as HTMLInputElement).checked).toBe(true);
     fireEvent.click(within(card).getByLabelText('Dry run'));
-    fireEvent.click(within(card).getByRole('button', { name: 'Install Headless Server' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Install OpenSUI' }));
 
     await waitFor(() => expect(vi.mocked(installOpensuiOverSsh)).toHaveBeenCalledWith({
       target: 'builder',
@@ -237,10 +242,13 @@ describe('RemoteSshServersCard desktop mode', () => {
   it('keeps only the newest 200 live install log lines', async () => {
     const install = deferred<SshInstallResult>();
     vi.mocked(installOpensuiOverSsh).mockReturnValue(install.promise);
+    vi.mocked(probeSshHost).mockResolvedValue({ ...reachableProbe, opensui_installed: false, opensui_version: null, daemon_running: false });
     renderDesktop();
     const card = await hostCard();
 
-    fireEvent.click(within(card).getByRole('button', { name: 'Install Headless Server' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
+    await within(card).findByText('Not installed yet');
+    fireEvent.click(within(card).getByRole('button', { name: 'Install OpenSUI' }));
     await waitFor(() => expect(vi.mocked(installOpensuiOverSsh)).toHaveBeenCalled());
     act(() => {
       for (let index = 0; index < 205; index += 1) {
@@ -267,6 +275,8 @@ describe('RemoteSshServersCard desktop mode', () => {
     renderDesktop();
     const card = await hostCard();
 
+    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
+    await within(card).findByText('Installed v0.1.0 (Running)');
     fireEvent.click(within(card).getByRole('button', { name: 'Connect Tunnel' }));
     await waitFor(() => expect(vi.mocked(startSshTunnel)).toHaveBeenCalledWith({ target: 'builder' }));
     expect(await within(card).findByText('http://127.0.0.1:4510')).toBeTruthy();
@@ -276,7 +286,7 @@ describe('RemoteSshServersCard desktop mode', () => {
     await waitFor(() => expect(clipboardText).toContain('http://127.0.0.1:4510'));
     expect(within(card).getByRole('link', { name: 'Open' }).getAttribute('href')).toBe('http://127.0.0.1:4510');
 
-    fireEvent.click(within(card).getByRole('button', { name: 'Stop Tunnel' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Disconnect' }));
     await waitFor(() => expect(vi.mocked(stopSshTunnel)).toHaveBeenCalledWith('builder'));
     await waitFor(() => expect(within(card).queryByText('http://127.0.0.1:4510')).toBeNull());
   });
@@ -299,6 +309,8 @@ describe('RemoteSshServersCard desktop mode', () => {
     const card = await hostCard();
     await waitFor(() => expect(vi.mocked(listSshTunnels)).toHaveBeenCalledTimes(1));
 
+    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
+    await within(card).findByText('Installed v0.1.0 (Running)');
     fireEvent.click(within(card).getByRole('button', { name: 'Connect Tunnel' }));
     await waitFor(() => expect(vi.mocked(startSshTunnel)).toHaveBeenCalledWith({ target: 'builder' }));
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
@@ -315,7 +327,7 @@ describe('RemoteSshServersCard desktop mode', () => {
     });
     expect(within(card).getByText('http://127.0.0.1:4510')).toBeTruthy();
 
-    fireEvent.click(within(card).getByRole('button', { name: 'Stop Tunnel' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Disconnect' }));
     await waitFor(() => expect(vi.mocked(stopSshTunnel)).toHaveBeenCalledWith('builder'));
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(vi.mocked(listSshTunnels)).toHaveBeenCalledTimes(3));

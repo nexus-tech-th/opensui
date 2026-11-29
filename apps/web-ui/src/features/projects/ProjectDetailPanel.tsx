@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, GitBranch, Save, Users } from 'lucide-react';
 import { CssDroplet } from '../../components/sui-droplet-3d/CssDroplet';
 import { cx } from '../../lib/utils';
@@ -48,6 +48,16 @@ function TeamRosterEditor({
   const setPrimary = (agentId: string) => {
     setDraft((current) => current.map((assignment) => ({ ...assignment, is_primary: assignment.agent_id === agentId })));
   };
+  const rosterDirty = useMemo(() => {
+    const normalize = (rows: ProjectAgentAssignmentInput[]) => rows
+      .map((assignment) => ({ agent_id: assignment.agent_id, role_in_project: assignment.role_in_project.trim() || 'Teammate', is_primary: Boolean(assignment.is_primary) }))
+      .sort((a, b) => a.agent_id.localeCompare(b.agent_id));
+    return JSON.stringify(normalize(draft)) !== JSON.stringify(normalize(detail.agents.map((assignment) => ({
+      agent_id: assignment.agent_id,
+      role_in_project: assignment.role_in_project,
+      is_primary: assignment.is_primary,
+    }))));
+  }, [draft, detail.agents]);
   const save = async () => {
     const rows = draft.map((assignment, index) => ({
       ...assignment,
@@ -61,7 +71,7 @@ function TeamRosterEditor({
     <section className="inset p-3" aria-labelledby={`team-roster-${project.id}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 id={`team-roster-${project.id}`} className="section-title flex items-center gap-2"><Users className="size-4 text-ink-3" /> Team roster</h3>
-        <button type="button" disabled={busy} onClick={() => void save()} className="cute-button min-h-11"><Save className="size-4" /> {busy ? 'Saving…' : 'Save roster'}</button>
+        <button type="button" disabled={busy} onClick={() => void save()} className={cx(rosterDirty ? 'cute-button' : 'outline-button', 'min-h-11')}><Save className="size-4" /> {busy ? 'Saving…' : 'Save agent roster'}</button>
       </div>
       <div className="mt-3 grid gap-2">
         {visibleAgents.map((agent) => {
@@ -113,6 +123,12 @@ function RoutingSettingsForm({
     setTags(joinListInput(projectTags(project)));
     setMode(project.start_confirmation_mode ?? 'always_confirm');
   }, [project]);
+  const routingDirty = useMemo(() => (
+    description.trim() !== (project.description ?? '').trim()
+    || JSON.stringify(parseListInput(aliases)) !== JSON.stringify(projectAliases(project))
+    || JSON.stringify(parseListInput(tags)) !== JSON.stringify(projectTags(project))
+    || mode !== (project.start_confirmation_mode ?? 'always_confirm')
+  ), [aliases, description, mode, project, tags]);
   return (
     <form className="inset grid gap-3 p-3" aria-labelledby={`routing-settings-${project.id}`} onSubmit={(event) => {
       event.preventDefault();
@@ -146,7 +162,7 @@ function RoutingSettingsForm({
         </select>
       </label>
       <div className="flex justify-end">
-        <button type="submit" disabled={busy} className="cute-button min-h-11"><Save className="size-4" /> {busy ? 'Saving…' : 'Save routing'}</button>
+        <button type="submit" disabled={busy} className={cx(routingDirty ? 'cute-button' : 'outline-button', 'min-h-11')}><Save className="size-4" /> {busy ? 'Saving…' : 'Save LINE routing'}</button>
       </div>
     </form>
   );
@@ -169,6 +185,7 @@ export function ProjectDetailPanel({
 }) {
   const { setActiveView } = useWorkspace();
   const jumpToLineSettings = () => {
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#line-oa-channels`);
     setActiveView('settings');
     window.setTimeout(() => {
       const target = document.getElementById('line-oa-channels');

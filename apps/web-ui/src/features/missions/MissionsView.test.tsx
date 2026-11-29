@@ -300,6 +300,31 @@ describe('human takeover banner', () => {
   });
 });
 
+
+describe('calm authoring disclosure', () => {
+  it('collapses mission authoring behind + New Mission and opens it from the empty-state CTA', async () => {
+    daemon.data.missions = [];
+    await renderLive(<MissionsView />);
+    expect(screen.getByRole('button', { name: '+ New Mission' }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText('Start a new mission').closest('.card')?.parentElement?.className).toContain('max-h-0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create your first mission' }));
+    expect(await screen.findByRole('button', { name: 'Hide mission form' })).toBeTruthy();
+    expect(screen.getByLabelText('Mission title')).toBeTruthy();
+  });
+
+  it('collapses the playbook markdown editor behind + New Playbook and opens it from the template CTA', async () => {
+    daemon.on('GET /api/playbooks', () => json([]));
+    await renderLive(<PlaybooksView />);
+    expect(screen.getByRole('button', { name: '+ New Playbook' }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText('Create playbook').closest('.card')?.parentElement?.className).toContain('max-h-0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start from the template' }));
+    expect(await screen.findByRole('button', { name: 'Hide playbook form' })).toBeTruthy();
+    expect(screen.getByLabelText('PLAYBOOK.md')).toBeTruthy();
+  });
+});
+
 describe('interactive playbook runner', () => {
   it('Run Playbook invokes POST /api/playbooks/{id}/run and renders the real run outcome', async () => {
     daemon.on('GET /api/playbooks', () => json([playbook()]));

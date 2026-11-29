@@ -18,6 +18,26 @@ async function openStudio(subject: string | null = 'live_agent') {
 }
 
 describe('Droplet Studio execution upgrades', () => {
+
+  it('stages core, look, advanced, and policy inputs behind keyboard-accessible tabs', async () => {
+    await openStudio(null);
+    const tablist = screen.getByRole('tablist', { name: 'Droplet studio sections' });
+    expect(screen.getByRole('tab', { name: 'Core Setup' }).getAttribute('aria-selected')).toBe('true');
+    expect(document.getElementById('studio-panel-look')?.hasAttribute('inert')).toBe(true);
+    expect(document.querySelector('.studio-stage')?.className).toContain('h-28');
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Look' }));
+    expect(screen.getByRole('tab', { name: 'Look' }).getAttribute('aria-selected')).toBe('true');
+    expect(document.getElementById('studio-panel-core')?.hasAttribute('inert')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Reset look' })).toBeTruthy();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' });
+    expect(screen.getByRole('tab', { name: 'Advanced' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(tablist, { key: 'End' });
+    expect(screen.getByRole('tab', { name: 'Policy & Instructions' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(tablist, { key: 'Home' });
+    expect(screen.getByRole('tab', { name: 'Core Setup' }).getAttribute('aria-selected')).toBe('true');
+  });
   it('edits reasoning effort, failover chain, workspace, standing instructions, and provider instance in the agent patch', async () => {
     const harness = await openStudio('live_agent');
     fireEvent.change(screen.getByLabelText('Primary provider instance'), { target: { value: 'pi_claude' } });
@@ -58,10 +78,10 @@ describe('Droplet Studio execution upgrades', () => {
 
   it('archives only after confirmation and restores archived droplets', async () => {
     await openStudio('live_agent');
-    fireEvent.click(screen.getByRole('button', { name: 'Archive Droplet' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Archive droplet' }));
     expect(daemon.callsTo('DELETE', '/api/agents/live_agent')).toHaveLength(0);
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Confirm Archive' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm archive' }));
     });
     await waitFor(() => expect(daemon.callsTo('DELETE', '/api/agents/live_agent')).toHaveLength(1));
 
