@@ -1,0 +1,10 @@
+.git/
+target/
+**/target/
+node_modules/
+**/node_modules/
+apps/web-ui/dist/
+apps/desktop/src-tauri/target/
+*.sqlite*
+**/*.sqlite*
+.env*

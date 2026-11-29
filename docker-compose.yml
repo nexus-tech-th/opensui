@@ -1,0 +1,57 @@
+services:
+  opensui:
+    build: .
+    image: opensui:latest
+    container_name: opensui
+    restart: unless-stopped
+    init: true
+
+    # Linux headless default: host networking preserves the image's safe
+    # loopback-only bind while making http://127.0.0.1:4310 available on the
+    # Docker host. A process bound to loopback inside an isolated container
+    # network cannot receive Docker-published port traffic. Host networking is
+    # Linux-only and trades network-namespace isolation for that loopback-only
+    # listener; use the bridge reverse-proxy alternative below if preferred.
+    network_mode: host
+
+    # Reverse proxy, Docker Desktop, or bridge-network deployment:
+    #   1. Remove network_mode: host.
+    #   2. Uncomment the command and ports below.
+    #   3. Put TLS termination and network access control in front of OpenSUI.
+    # --allow-remote is required because 0.0.0.0 is intentionally non-loopback.
+    # command: ["serve", "--bind", "0.0.0.0:4310", "--allow-remote"]
+    # ports:
+    #   - "127.0.0.1:4310:4310"  # host-loopback only; never use "4310:4310" on a public host
+
+    environment:
+      OPENSUI_DATA_DIR: /data
+      HOME: /home/opensui
+
+    volumes:
+      # Durable control-plane state: SQLite WAL database, daemon token, vault,
+      # worktrees, artifacts, and Connect identity.
+      - opensui-data:/data
+      # Durable provider CLI caches/logins. Remove this volume if you prefer
+      # fully ephemeral provider credentials.
+      - opensui-home:/home/opensui
+
+    # Root filesystem is immutable; only /data, /home/opensui, and /tmp write.
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,mode=1777,size=1g"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+
+    # Access patterns with the default host-network loopback bind:
+    #   SSH tunnel:  ssh -N -L 4310:127.0.0.1:4310 user@server
+    #   Tailscale:   tailscale serve --bg http://127.0.0.1:4310
+    #   OpenSUI Connect: no inbound port is needed; use a zero-knowledge relay,
+    #   for example by overriding the command with:
+    #     ["serve", "--bind", "127.0.0.1:4310", "--relay-url", "wss://relay.example/ws"]
+
+volumes:
+  opensui-data:
+  opensui-home:

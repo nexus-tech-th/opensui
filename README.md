@@ -7,9 +7,37 @@ OpenSUI is a Rust control plane for running durable AI coding agents with SQLite
 
 The long-form product and architecture blueprint lives in [docs/SPEC.md](docs/SPEC.md). The implementation is active alpha software: the control-plane foundations are real and tested, while several advanced roadmap surfaces are still being completed. Treat the specification as the destination and this README as the current zero-to-working path.
 
+## One-command install
+
+Release builds are single self-contained `opensui` binaries with the Web UI embedded; Rust and Node.js are **not** required on the machine that runs them.
+
+```bash
+# macOS / Linux — auto-detect headless server vs desktop
+curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh
+
+# Headless Linux server + hardened systemd service
+curl -fsSL https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.sh | sh -s -- --mode server --service
+```
+
+```powershell
+# Windows PowerShell
+irm https://raw.githubusercontent.com/nexus-tech-th/opensui/main/scripts/install.ps1 | iex
+```
+
+Other channels:
+
+```bash
+npm i -g @opensui/cli          # Codex-CLI-style npm wrapper
+npx @opensui/cli doctor        # one-shot machine check
+brew install nexus-tech-th/tap/opensui
+docker compose up -d           # from a repository checkout, for headless Docker
+```
+
+The installer detects headless servers, containers, WSL, SSH sessions, and GUI desktops; `--mode auto|server|desktop|cli` can override it. After installation use `opensui service status`, `opensui update`, and `opensui uninstall` for the verified lifecycle. Read the full matrix, headless server playbook, Tailscale/Connect access patterns, security model, and fallback source build in [docs/INSTALL.md](docs/INSTALL.md).
+
 ## Prerequisites
 
-Required for the headless daemon and CLI:
+Required for building and developing the headless daemon and CLI from source:
 
 - Rust stable (workspace `rust-version` is **1.82** or newer)
 - Git
@@ -172,6 +200,8 @@ The root [justfile](justfile) provides the common workflows:
 ```bash
 just setup         # fetch Rust deps, install UI deps, initialize OpenSUI
 just build-ui      # install and build apps/web-ui
+just build-release # build the release binary with embedded Web UI
+just install-local # install that binary to ~/.local/bin/opensui
 just serve         # run the daemon on 127.0.0.1:4310
 just dev-desktop   # run the Tauri desktop development shell
 just doctor        # environment and daemon readiness report
@@ -196,6 +226,7 @@ Desktop-host verification is documented in [apps/desktop/README.md](apps/desktop
 
 ## Documentation
 
+- [Installation, Headless Server Playbook & Upgrade/Uninstall Lifecycle](docs/INSTALL.md)
 - [Master Product, Architecture & 3-Year Startup Specification (v3.0)](docs/SPEC.md)
 - [UI/UX and 3D Sui Droplet Addendum](docs/UI_ADDENDUM.md)
 - [T3 Code Orchestrator V2 Research Notes](docs/RESEARCH_T3CODE.md)

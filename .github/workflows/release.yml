@@ -1,0 +1,382 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (for example 0.1.0 or v0.1.0). Defaults to the workspace package version."
+        required: false
+        type: string
+
+# The release publication job needs contents:write. Every other job narrows
+# this token back to the minimum permission it needs.
+permissions:
+  contents: write
+
+concurrency:
+  group: opensui-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-web-ui:
+    name: Build Web UI
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release-meta.outputs.version }}
+      tag: ${{ steps.release-meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Resolve release version
+        id: release-meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version || '' }}
+        run: |
+          set -euo pipefail
+          raw="${INPUT_VERSION}"
+          if [ -z "$raw" ]; then
+            case "$GITHUB_REF" in
+              refs/tags/v*)
+                raw="$GITHUB_REF_NAME"
+                ;;
+              *)
+                raw="$(awk '
+                  /^\[workspace\.package\]/ { in_package = 1; next }
+                  /^\[/ { in_package = 0 }
+                  in_package && /^version = / {
+                    gsub(/"/, "", $3)
+                    print $3
+                    exit
+                  }
+                ' Cargo.toml)"
+                ;;
+            esac
+          fi
+          version="${raw#v}"
+          semver_regex='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$version" =~ $semver_regex ]]; then
+            echo "Invalid release version '$raw'. Use semver such as 0.1.0 or v0.1.0." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 10.13.1
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/web-ui/pnpm-lock.yaml
+
+      - name: Install Web UI dependencies
+        run: pnpm --dir apps/web-ui install --frozen-lockfile
+
+      - name: Build Web UI
+        run: pnpm --dir apps/web-ui build
+
+      - name: Upload Web UI distribution
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: web-ui-dist
+          path: apps/web-ui/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build-cli:
+    name: Build CLI (${{ matrix.target }})
+    needs: build-web-ui
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+    env:
+      TARGET: ${{ matrix.target }}
+      RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download Web UI distribution
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: web-ui-dist
+          path: apps/web-ui/dist
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.85.0 --profile minimal
+          rustup default 1.85.0
+          rustup target add --toolchain 1.85.0 "$TARGET"
+          rustc --version
+          cargo --version
+
+      - name: Build self-contained OpenSUI binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin opensui --features embed-web-ui --target "$TARGET"
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        id: package-unix
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="opensui-v${RELEASE_VERSION}-${TARGET}.tar.gz"
+          mkdir -p dist stage
+          cp "target/${TARGET}/release/opensui" stage/opensui
+          chmod 0755 stage/opensui
+          tar -czf "dist/${archive}" -C stage opensui
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        id: package-windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = "opensui-v${env:RELEASE_VERSION}-${env:TARGET}.zip"
+          New-Item -ItemType Directory -Force -Path dist,stage | Out-Null
+          Copy-Item "target\${env:TARGET}\release\opensui.exe" "stage\opensui.exe"
+          Compress-Archive -Path "stage\opensui.exe" -DestinationPath "dist\$archive" -Force
+          "archive=$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload CLI archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - build-web-ui
+      - build-cli
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
+      RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
+    steps:
+      - name: Download CLI archives
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          pattern: cli-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Validate archives and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+          import sys
+          import tarfile
+          import zipfile
+
+          version = os.environ["RELEASE_VERSION"]
+          root = pathlib.Path("release-assets")
+          expected = [
+              f"opensui-v{version}-x86_64-unknown-linux-gnu.tar.gz",
+              f"opensui-v{version}-aarch64-unknown-linux-gnu.tar.gz",
+              f"opensui-v{version}-aarch64-apple-darwin.tar.gz",
+              f"opensui-v{version}-x86_64-apple-darwin.tar.gz",
+              f"opensui-v{version}-x86_64-pc-windows-msvc.zip",
+          ]
+
+          errors = []
+          for name in expected:
+              path = root / name
+              if not path.is_file():
+                  errors.append(f"missing release asset: {name}")
+                  continue
+              if name.endswith(".tar.gz"):
+                  with tarfile.open(path, "r:gz") as archive:
+                      names = [member.name for member in archive.getmembers()]
+                  if names != ["opensui"]:
+                      errors.append(f"{name} entries must be exactly ['opensui'], got {names!r}")
+              else:
+                  with zipfile.ZipFile(path) as archive:
+                      names = archive.namelist()
+                  if names != ["opensui.exe"]:
+                      errors.append(f"{name} entries must be exactly ['opensui.exe'], got {names!r}")
+
+          unexpected = sorted(
+              path.name
+              for path in root.iterdir()
+              if path.is_file() and path.name not in expected and path.name != "SHA256SUMS.txt"
+          )
+          if unexpected:
+              errors.append(f"unexpected files in release-assets: {unexpected!r}")
+
+          if errors:
+              for error in errors:
+                  print(f"error: {error}", file=sys.stderr)
+              sys.exit(1)
+
+          lines = []
+          for name in expected:
+              digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
+              lines.append(f"{digest}  {name}")
+          (root / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          for line in lines:
+              if not re.fullmatch(r"[0-9a-f]{64}  opensui-v\S+", line):
+                  raise SystemExit(f"invalid SHA256SUMS line: {line!r}")
+          print("validated 5 canonical release archives and generated SHA256SUMS.txt")
+          PY
+          (cd release-assets && sha256sum --check SHA256SUMS.txt)
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: OpenSUI ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          prerelease: ${{ contains(env.RELEASE_VERSION, '-') }}
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
+
+  publish-npm:
+    name: Publish npm packages
+    needs:
+      - build-web-ui
+      - publish-release
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.build-web-ui.outputs.version }}
+      RELEASE_TAG: ${{ needs.build-web-ui.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download CLI archives
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          pattern: cli-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org/
+
+      - name: Generate platform npm packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/generate-npm-platform-pkgs.mjs \
+            --version "$RELEASE_VERSION" \
+            --artifacts-dir release-assets \
+            --out-dir dist/npm
+
+      - name: Synchronize package versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const version = process.env.RELEASE_VERSION;
+          const rootPackagePath = path.join('packages', 'cli', 'package.json');
+          const rootPackage = JSON.parse(fs.readFileSync(rootPackagePath, 'utf8'));
+          rootPackage.version = version;
+          for (const name of Object.keys(rootPackage.optionalDependencies ?? {})) {
+            rootPackage.optionalDependencies[name] = version;
+          }
+          fs.writeFileSync(rootPackagePath, `${JSON.stringify(rootPackage, null, 2)}\n`);
+
+          const expectedPackages = new Set([
+            '@opensui/cli-linux-x64',
+            '@opensui/cli-linux-arm64',
+            '@opensui/cli-darwin-arm64',
+            '@opensui/cli-darwin-x64',
+            '@opensui/cli-win32-x64',
+          ]);
+          const packageDirs = [];
+          function walk(directory, depth) {
+            if (depth > 5) return;
+            for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+              if (entry.name === 'node_modules' || entry.name === '.git') continue;
+              const fullPath = path.join(directory, entry.name);
+              if (entry.isDirectory()) {
+                walk(fullPath, depth + 1);
+              } else if (entry.name === 'package.json') {
+                const pkg = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+                if (expectedPackages.has(pkg.name)) {
+                  pkg.version = version;
+                  fs.writeFileSync(fullPath, `${JSON.stringify(pkg, null, 2)}\n`);
+                  packageDirs.push(path.dirname(fullPath));
+                }
+              }
+            }
+          }
+          walk('.', 0);
+          packageDirs.sort();
+          if (packageDirs.length !== expectedPackages.size) {
+            throw new Error(`expected ${expectedPackages.size} generated platform packages, found ${packageDirs.length}: ${packageDirs.join(', ')}`);
+          }
+          fs.writeFileSync('platform-package-dirs.txt', `${packageDirs.join('\n')}\n`);
+          console.log(`prepared platform packages:\n${packageDirs.join('\n')}`);
+          NODE
+
+      - name: Publish platform packages
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r package_dir; do
+            echo "Publishing ${package_dir}"
+            npm publish --provenance --access public "$package_dir"
+          done < platform-package-dirs.txt
+
+      - name: Publish @opensui/cli
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public ./packages/cli

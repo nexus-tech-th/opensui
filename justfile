@@ -11,6 +11,15 @@ build-ui:
     pnpm --dir apps/web-ui install
     pnpm --dir apps/web-ui build
 
+build-release: build-ui
+    cargo build --release --locked --bin opensui --features embed-web-ui
+
+install-local: build-release
+    mkdir -p "$HOME/.local/bin"
+    cp target/release/opensui "$HOME/.local/bin/opensui"
+    chmod 0755 "$HOME/.local/bin/opensui"
+    echo "Installed release binary with embedded Web UI to $HOME/.local/bin/opensui"
+
 serve:
     cargo run -p opensui-cli -- serve --bind 127.0.0.1:4310
 
