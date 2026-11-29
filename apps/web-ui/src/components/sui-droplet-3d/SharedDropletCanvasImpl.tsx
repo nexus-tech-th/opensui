@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useSyncExternalStore, type RefObject } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { View } from '@react-three/drei/web/View';
 import { NeutralToneMapping } from 'three';
@@ -129,6 +129,7 @@ function SweepAndClear() {
 
 export default function SharedDropletCanvasImpl({ eventSource }: { eventSource: RefObject<HTMLElement> }) {
   const reducedMotion = useReducedMotion();
+  const hasVisibleViews = useSyncExternalStore(subscribeFrameBudget, shouldRenderDroplets, () => false);
   useEffect(() => setFrameBudgetReducedMotion(reducedMotion), [reducedMotion]);
 
   return (
@@ -141,6 +142,7 @@ export default function SharedDropletCanvasImpl({ eventSource }: { eventSource: 
       gl={{ alpha: true, antialias: true, powerPreference: 'default' }}
       // Neutral keeps each agent's own colour; the default filmic curve washed pastels out.
       onCreated={({ gl }) => {
+        gl.setClearColor(0, 0);
         gl.toneMapping = NeutralToneMapping;
       }}
       style={{
@@ -150,6 +152,7 @@ export default function SharedDropletCanvasImpl({ eventSource }: { eventSource: 
         height: '100vh',
         zIndex: 60,
         pointerEvents: 'none',
+        visibility: hasVisibleViews ? 'visible' : 'hidden',
       }}
       aria-hidden
     >

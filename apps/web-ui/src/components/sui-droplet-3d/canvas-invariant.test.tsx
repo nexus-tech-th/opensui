@@ -1,9 +1,11 @@
 /** AGENTS.md 3D rule: one shared WebGL context, drei <View> scissoring, adaptive frame rate. */
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import App from '../../App';
 import { installFakeDaemon } from '../../test/fake-daemon';
+import { registerDropletFrameNeeds } from './frameBudget';
+import SharedDropletCanvasImpl from './SharedDropletCanvasImpl';
 
 const canvasProps = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 
@@ -34,6 +36,20 @@ describe('single shared canvas', () => {
     expect(Object.keys(sources).length).toBeGreaterThan(20);
     expect(owners).toHaveLength(1);
     expect(owners[0]).toContain('SharedDropletCanvasImpl.tsx');
+  });
+
+  it('hides a dormant WebGL surface and shows it again for the next visible droplet', () => {
+    render(<SharedDropletCanvasImpl eventSource={{ current: document.body }} />);
+    const surface = () => canvasProps.at(-1)?.style;
+    expect(surface()).toMatchObject({ visibility: 'hidden' });
+
+    let registration: ReturnType<typeof registerDropletFrameNeeds>;
+    act(() => {
+      registration = registerDropletFrameNeeds({ active: false, hovered: false });
+    });
+    expect(surface()).toMatchObject({ visibility: 'visible' });
+    act(() => registration.release());
+    expect(surface()).toMatchObject({ visibility: 'hidden' });
   });
 
   it('mounts one canvas for many droplets, on the default GPU, with a manual frame loop', async () => {
