@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# End-to-end tests for scripts/install.sh. The installer itself is exercised
+# through POSIX `sh`; this harness may use bash for orchestration convenience.
+set -euo pipefail
+
+ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+INSTALLER="$ROOT_DIR/scripts/install.sh"
+TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/opensui-installer-tests.XXXXXX")
+SERVER_PID=""
+TESTS_PASSED=0
+
+cleanup() {
+    if [[ -n "$SERVER_PID" ]]; then
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    rm -rf "$TMPROOT"
+}
+trap cleanup EXIT INT TERM
+
+fail() {
+    printf 'not ok - %s\n' "$*" >&2
+    exit 1
+}
+
+pass() {
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf 'ok %d - %s\n' "$TESTS_PASSED" "$*"
+}
+
+need_command() {
+    command -v "$1" >/dev/null 2>&1 || fail "required test dependency '$1' is missing"
+}
+
+assert_grep() {
+    local needle=$1
+    local file=$2
+    grep -q -- "$needle" "$file" || {
+        printf '%s\n' "--- $file ---" >&2
+        cat "$file" >&2 || true
+        fail "expected '$needle' in $file"
+    }
+}
+
+need_command python3
+need_command tar
+need_command sh
+
+sh -n "$INSTALLER" || fail 'sh -n syntax check failed'
+pass 'sh -n syntax check'
+if command -v dash >/dev/null 2>&1; then
+    dash -n "$INSTALLER" || fail 'dash -n syntax check failed'
+    pass 'dash -n strict POSIX syntax check'
+fi
+if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck --shell=sh "$INSTALLER" || fail 'shellcheck failed'
+    pass 'shellcheck static analysis'
+else
+    printf 'info - shellcheck not installed; skipping optional static analysis\n'
+fi
+
+TEST_PATH=/usr/local/bin:/usr/bin:/bin
+TEST_HOME="$TMPROOT/home"
+mkdir -p "$TEST_HOME"
+
+# Detection: SSH without a display must resolve to a headless server.
+DETECT_OUT="$TMPROOT/detect-headless.out"
+env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    DISPLAY= WAYLAND_DISPLAY= SSH_CONNECTION='10.0.0.2 22 10.0.0.1 443' \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 \
+    sh "$INSTALLER" --detect-only >"$DETECT_OUT"
+assert_grep '^PROFILE=headless-server$' "$DETECT_OUT"
+assert_grep '^MODE=server$' "$DETECT_OUT"
+assert_grep '^IS_SSH=true$' "$DETECT_OUT"
+pass 'detect-only resolves simulated SSH host as headless server'
+
+# Detection: an explicit simulated container wins even when a display variable exists.
+DETECT_OUT="$TMPROOT/detect-container.out"
+env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    DISPLAY=':0' WAYLAND_DISPLAY= SSH_CONNECTION= \
+    OPENSUI_TEST_CONTAINER=1 OPENSUI_TEST_WSL=0 \
+    sh "$INSTALLER" --detect-only >"$DETECT_OUT"
+assert_grep '^PROFILE=container$' "$DETECT_OUT"
+assert_grep '^MODE=server$' "$DETECT_OUT"
+assert_grep '^IS_CONTAINER=true$' "$DETECT_OUT"
+pass 'detect-only resolves simulated container profile'
+
+# Detection: a local display without SSH/container/WSL is a desktop.
+DETECT_OUT="$TMPROOT/detect-desktop.out"
+env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    DISPLAY=':0' WAYLAND_DISPLAY= SSH_CONNECTION= \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 \
+    sh "$INSTALLER" --detect-only >"$DETECT_OUT"
+assert_grep '^PROFILE=desktop$' "$DETECT_OUT"
+assert_grep '^MODE=desktop$' "$DETECT_OUT"
+assert_grep '^HAS_DISPLAY=true$' "$DETECT_OUT"
+pass 'detect-only resolves simulated GUI desktop'
+
+# Dry-run in server mode must print a complete plan without creating the prefix.
+DRY_BIN="$TMPROOT/dry-server-bin"
+DRY_OUT="$TMPROOT/dry-server.out"
+env -i PATH="$TEST_PATH" HOME="$TEST_HOME" OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= \
+    sh "$INSTALLER" --dry-run --mode server --version v0.1.0 --prefix "$DRY_BIN" --no-modify-path >"$DRY_OUT"
+assert_grep '^DRY_RUN=true$' "$DRY_OUT"
+assert_grep '^MODE=server$' "$DRY_OUT"
+assert_grep '^VERSION=v0.1.0$' "$DRY_OUT"
+assert_grep "^INSTALL_DIR=$DRY_BIN\$" "$DRY_OUT"
+assert_grep '^ARCHIVE_NAME=opensui-v0.1.0-.*\.tar\.gz$' "$DRY_OUT"
+[[ ! -e "$DRY_BIN" ]] || fail 'server dry-run created its installation prefix'
+pass 'dry-run prints server installation plan without mutation'
+
+# Dry-run in desktop mode likewise plans the CLI plus optional desktop artifact check.
+DRY_BIN="$TMPROOT/dry-desktop-bin"
+DRY_OUT="$TMPROOT/dry-desktop.out"
+env -i PATH="$TEST_PATH" HOME="$TEST_HOME" OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY=':0' \
+    sh "$INSTALLER" --dry-run --mode desktop --version v0.1.0 --prefix "$DRY_BIN" --no-modify-path >"$DRY_OUT"
+assert_grep '^DRY_RUN=true$' "$DRY_OUT"
+assert_grep '^MODE=desktop$' "$DRY_OUT"
+assert_grep '^DESKTOP_ASSET=' "$DRY_OUT"
+assert_grep 'optional verified desktop artifact' "$DRY_OUT"
+[[ ! -e "$DRY_BIN" ]] || fail 'desktop dry-run created its installation prefix'
+pass 'dry-run prints desktop installation plan without mutation'
+
+# Build a mock release whose layout and names exactly match the canonical contract.
+OS_NAME=$(uname -s)
+ARCH_NAME=$(uname -m)
+case "$OS_NAME" in
+    Linux) OS_PART=linux ;;
+    Darwin) OS_PART=darwin ;;
+    *) fail "unsupported test host OS $OS_NAME" ;;
+esac
+case "$ARCH_NAME" in
+    x86_64|amd64) ARCH_PART=x86_64 ;;
+    aarch64|arm64) ARCH_PART=aarch64 ;;
+    *) fail "unsupported test host architecture $ARCH_NAME" ;;
+esac
+if [[ "$OS_PART" == linux ]]; then
+    TARGET="$ARCH_PART-unknown-linux-gnu"
+else
+    TARGET="$ARCH_PART-apple-darwin"
+fi
+VERSION=v0.1.0
+ARCHIVE_NAME="opensui-$VERSION-$TARGET.tar.gz"
+RELEASE_ROOT="$TMPROOT/mock-release"
+RELEASE_DIR="$RELEASE_ROOT/download/$VERSION"
+STAGING_DIR="$TMPROOT/mock-staging"
+mkdir -p "$RELEASE_DIR" "$STAGING_DIR"
+
+cat >"$STAGING_DIR/opensui" <<'FAKEBIN'
+#!/bin/sh
+if [ "${1:-}" = "init" ]; then
+    if [ -n "${OPENSUI_FAKE_INIT_LOG:-}" ]; then
+        printf 'fake init executed\n' >>"$OPENSUI_FAKE_INIT_LOG"
+    fi
+    exit 0
+fi
+if [ "${1:-}" = "service" ]; then
+    exit 0
+fi
+printf 'fake opensui executable\n'
+exit 0
+FAKEBIN
+chmod 0755 "$STAGING_DIR/opensui"
+tar -czf "$RELEASE_DIR/$ARCHIVE_NAME" -C "$STAGING_DIR" opensui
+python3 - "$RELEASE_DIR/$ARCHIVE_NAME" "$RELEASE_DIR/SHA256SUMS.txt" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+archive = pathlib.Path(sys.argv[1])
+manifest = pathlib.Path(sys.argv[2])
+digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+manifest.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+PY
+
+SERVER_SCRIPT="$TMPROOT/mock_server.py"
+PORT_FILE="$TMPROOT/mock-server.port"
+cat >"$SERVER_SCRIPT" <<'PY'
+import functools
+import http.server
+import pathlib
+import socketserver
+import sys
+
+root = sys.argv[1]
+port_file = pathlib.Path(sys.argv[2])
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+with Server(("127.0.0.1", 0), handler) as httpd:
+    port_file.write_text(str(httpd.server_address[1]), encoding="utf-8")
+    httpd.serve_forever()
+PY
+python3 "$SERVER_SCRIPT" "$RELEASE_ROOT" "$PORT_FILE" >"$TMPROOT/mock-server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 100); do
+    [[ -s "$PORT_FILE" ]] && break
+    sleep 0.05
+done
+[[ -s "$PORT_FILE" ]] || fail 'mock release server did not start'
+PORT=$(cat "$PORT_FILE")
+BASE_URL="http://127.0.0.1:$PORT"
+pass 'loopback mock release server started'
+
+GOOD_PREFIX="$TMPROOT/good-bin"
+GOOD_OUT="$TMPROOT/good-install.out"
+GOOD_ERR="$TMPROOT/good-install.err"
+INIT_LOG="$TMPROOT/fake-init.log"
+if ! env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
+    OPENSUI_INSTALL_BASE_URL="$BASE_URL" OPENSUI_FAKE_INIT_LOG="$INIT_LOG" \
+    sh "$INSTALLER" --prefix "$GOOD_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    >"$GOOD_OUT" 2>"$GOOD_ERR"; then
+    cat "$GOOD_OUT" >&2 || true
+    cat "$GOOD_ERR" >&2 || true
+    fail 'mock release installation exited non-zero'
+fi
+assert_grep 'SHA-256 checksum verified' "$GOOD_OUT"
+[[ -x "$GOOD_PREFIX/opensui" ]] || fail 'installed opensui is not executable'
+[[ -f "$INIT_LOG" ]] || fail 'installed binary init command was not executed'
+assert_grep 'fake init executed' "$INIT_LOG"
+[[ $("$GOOD_PREFIX/opensui") == 'fake opensui executable' ]] || fail 'installed binary does not execute correctly'
+if compgen -G "$GOOD_PREFIX/.opensui-install.*" >/dev/null; then
+    fail 'temporary atomic-install files were left behind'
+fi
+pass 'loopback release downloads, verifies, atomically installs, initializes, and executes'
+
+# Tamper the archive after the valid manifest has been written. The installer
+# must reject it before extraction and must not install anything.
+python3 - "$RELEASE_DIR/$ARCHIVE_NAME" <<'PY'
+import pathlib
+import sys
+
+archive = pathlib.Path(sys.argv[1])
+data = bytearray(archive.read_bytes())
+data[min(20, len(data) - 1)] ^= 0x01
+archive.write_bytes(data)
+PY
+BAD_PREFIX="$TMPROOT/bad-bin"
+BAD_OUT="$TMPROOT/bad-install.out"
+BAD_ERR="$TMPROOT/bad-install.err"
+if env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
+    OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
+    sh "$INSTALLER" --prefix "$BAD_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    >"$BAD_OUT" 2>"$BAD_ERR"; then
+    cat "$BAD_OUT" >&2 || true
+    fail 'tampered archive unexpectedly installed successfully'
+fi
+assert_grep 'checksum mismatch' "$BAD_ERR"
+[[ ! -e "$BAD_PREFIX/opensui" ]] || fail 'tampered binary was installed'
+pass 'tampered archive fails closed and is not installed'
+
+# A checksum-valid but unsafe archive must also fail before extraction. This
+# proves archive validation is independent of transport/archive integrity.
+rm -f "$STAGING_DIR/opensui"
+ln -s /etc/passwd "$STAGING_DIR/opensui"
+rm -f "$RELEASE_DIR/$ARCHIVE_NAME"
+tar -czf "$RELEASE_DIR/$ARCHIVE_NAME" -C "$STAGING_DIR" opensui
+python3 - "$RELEASE_DIR/$ARCHIVE_NAME" "$RELEASE_DIR/SHA256SUMS.txt" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+archive = pathlib.Path(sys.argv[1])
+manifest = pathlib.Path(sys.argv[2])
+digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+manifest.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+PY
+LINK_PREFIX="$TMPROOT/link-bin"
+LINK_OUT="$TMPROOT/link-install.out"
+LINK_ERR="$TMPROOT/link-install.err"
+if env -i PATH="$TEST_PATH" HOME="$TEST_HOME" \
+    OPENSUI_TEST_CONTAINER=0 OPENSUI_TEST_WSL=0 SSH_CONNECTION= DISPLAY= WAYLAND_DISPLAY= \
+    OPENSUI_INSTALL_BASE_URL="$BASE_URL" \
+    sh "$INSTALLER" --prefix "$LINK_PREFIX" --no-modify-path --mode server --version "$VERSION" \
+    >"$LINK_OUT" 2>"$LINK_ERR"; then
+    cat "$LINK_OUT" >&2 || true
+    fail 'symlink archive unexpectedly installed successfully'
+fi
+assert_grep 'non-regular member' "$LINK_ERR"
+[[ ! -e "$LINK_PREFIX/opensui" ]] || fail 'symlink archive member was installed'
+pass 'checksum-valid symlink archive fails closed before extraction'
+
+printf '\nAll %d installer end-to-end tests passed.\n' "$TESTS_PASSED"
