@@ -1,0 +1,180 @@
+import { useEffect, useRef, useState } from 'react';
+import { CircleAlert, Loader2 } from 'lucide-react';
+import { cx } from '../../lib/utils';
+import { useWorkspace } from '../../state/workspace';
+import type { ApplicationAgentToolPermissions, InstalledApplication } from '../../types/protocol';
+import { applicationError } from './useApplicationsData';
+
+interface ApplicationToolPermissionsProps {
+  application: InstalledApplication;
+  loadAgentTools: (appId: string) => Promise<ApplicationAgentToolPermissions>;
+  saveAgentTools: (appId: string, tools: string[]) => Promise<ApplicationAgentToolPermissions>;
+}
+
+type LoadState = 'loading' | 'ready' | 'error';
+
+const READ_LIKE_TOOL = /(^|[_-])(search|get|list|read|fetch|query|find|lookup)([_-]|$)/;
+
+function sortedExactTools(tools: string[]): string[] {
+  return [...new Set(tools)].sort();
+}
+
+function sameTools(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((tool, index) => tool === right[index]);
+}
+
+function impactLabel(toolName: string): string {
+  return READ_LIKE_TOOL.test(toolName.toLowerCase()) ? 'Read-like action' : 'May affect external services';
+}
+
+export function ApplicationToolPermissions({ application, loadAgentTools, saveAgentTools }: ApplicationToolPermissionsProps) {
+  const { notify } = useWorkspace();
+  const [loadState, setLoadState] = useState<LoadState>('loading');
+  const [serverTools, setServerTools] = useState<string[]>([]);
+  const [selectedTools, setSelectedTools] = useState<string[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const requestRef = useRef(0);
+  const destinationKey = JSON.stringify([application.transport, application.url, application.command, application.args]);
+
+  useEffect(() => {
+    const request = ++requestRef.current;
+    let active = true;
+    setLoadState('loading');
+    setLoadError(null);
+    setSaveError(null);
+    setSaving(false);
+    setServerTools([]);
+    setSelectedTools([]);
+    loadAgentTools(application.id)
+      .then((reply) => {
+        if (!active || request !== requestRef.current) return;
+        const tools = sortedExactTools(reply.tools);
+        setServerTools(tools);
+        setSelectedTools(tools);
+        setLoadState('ready');
+      })
+      .catch((error) => {
+        if (!active || request !== requestRef.current) return;
+        setLoadError(applicationError(error, 'Unable to load tool permissions.'));
+        setLoadState('error');
+      });
+    return () => {
+      active = false;
+    };
+  }, [application.id, destinationKey, loadAgentTools, reloadNonce]);
+
+  const discoveredByName = new Map(application.discovered_tools.map((tool) => [tool.name, tool]));
+  const rowNames = sortedExactTools([...discoveredByName.keys(), ...serverTools]);
+  const dirty = loadState === 'ready' && !sameTools(selectedTools, serverTools);
+  const callableSummary = dirty
+    ? `${serverTools.length} of ${rowNames.length} tools can be called now; ${selectedTools.length} selected unsaved.`
+    : `${serverTools.length} of ${rowNames.length} tools can be called.`;
+
+  const toggleTool = (toolName: string) => {
+    setSaveError(null);
+    setSelectedTools((current) => current.includes(toolName)
+      ? current.filter((tool) => tool !== toolName)
+      : sortedExactTools([...current, toolName]));
+  };
+
+  const save = async () => {
+    if (!dirty || saving) return;
+    const request = requestRef.current;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const reply = await saveAgentTools(application.id, selectedTools);
+      if (request !== requestRef.current) return;
+      const tools = sortedExactTools(reply.tools);
+      setServerTools(tools);
+      setSelectedTools(tools);
+      notify(`Tool permissions saved for ${application.name}.`, 'success');
+    } catch (error) {
+      if (request !== requestRef.current) return;
+      setSaveError(applicationError(error, 'Unable to save tool permissions.'));
+    } finally {
+      if (request === requestRef.current) setSaving(false);
+    }
+  };
+
+  return (
+    <div className="grid gap-2 pb-2" data-tool-permissions={application.id}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="text-[12.5px] font-semibold text-ink">Tools droplets may use</h4>
+        {loadState === 'ready' && <span className="hint" aria-live="polite">{callableSummary}</span>}
+      </div>
+      <p className="hint">
+        Exact tool names only. Grants compose with per-droplet application access and Rust permission ceilings; they never widen either. MCP annotations are untrusted, so impact labels are conservative name-based hints.
+      </p>
+      {loadState === 'loading' && (
+        <div role="status" className="flex min-h-11 items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-[13px] text-ink-2">
+          <Loader2 className="size-3.5 animate-spin text-accent" /> Loading tool permissions…
+        </div>
+      )}
+      {loadState === 'error' && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">
+          <CircleAlert className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1">{loadError}</span>
+          <button type="button" onClick={() => setReloadNonce((value) => value + 1)} className="outline-button min-h-11 px-2.5 text-xs md:min-h-8">Retry load</button>
+        </div>
+      )}
+      {loadState === 'ready' && (
+        <>
+          {serverTools.length === 0 && (
+            <div className="rounded-xl border border-line bg-sunken/70 px-3 py-2 text-[12.5px] text-ink-2">
+              No tools currently allowed — the engine default is deny all.
+            </div>
+          )}
+          {rowNames.length > 0 ? (
+            <ul className="grid gap-1.5">
+              {rowNames.map((toolName) => {
+                const discovered = discoveredByName.get(toolName);
+                const externalImpact = impactLabel(toolName) !== 'Read-like action';
+                const checked = selectedTools.includes(toolName);
+                return (
+                  <li key={toolName} className="rounded-lg bg-surface px-2.5 py-2">
+                    <label className="flex min-h-11 items-start gap-2 text-[13px] text-ink-2">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={saving}
+                        onChange={() => toggleTool(toolName)}
+                        aria-label={`Allow ${toolName}`}
+                        className="mt-1 size-4 shrink-0 accent-[var(--accent)]"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[12px] font-semibold text-ink">{toolName}</span>
+                          <span className="chip" data-tone={externalImpact ? 'warn' : undefined}>{impactLabel(toolName)}</span>
+                          {!discovered && <span className="chip" data-tone="bad">Not in current discovery</span>}
+                        </span>
+                        <span className="mt-0.5 block text-[11.5px] text-ink-3">
+                          {discovered?.description ?? 'This grant is not present in the latest discovery result. Revoke it or test the connection again.'}
+                        </span>
+                      </span>
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <div className="rounded-xl border border-line bg-surface px-3 py-2 text-[13px] text-ink-3">No discovered tool names are available yet.</div>
+          )}
+          {saveError && (
+            <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{saveError}</div>
+          )}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {dirty && <span className="hint mr-auto">Unsaved permission changes</span>}
+            <button type="button" onClick={() => void save()} disabled={!dirty || saving} className={cx('outline-button min-h-11 px-3 text-xs md:min-h-8', dirty && 'border-accent-line text-accent')}>
+              {saving ? <Loader2 className="size-3.5 animate-spin" /> : null}
+              {saving ? 'Saving…' : saveError ? 'Retry save' : 'Save tool permissions'}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

@@ -7,8 +7,9 @@ import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
-import type { ApplicationCatalogEntry, ApplicationStatus, InstalledApplication } from '../../types/protocol';
+import type { ApplicationAgentToolPermissions, ApplicationCatalogEntry, ApplicationStatus, InstalledApplication } from '../../types/protocol';
 import { ApplicationConfigModal, type ApplicationEditorTarget } from './ApplicationConfigModal';
+import { ApplicationToolPermissions } from './ApplicationToolPermissions';
 import { applicationError, useApplicationsData } from './useApplicationsData';
 
 const CATEGORY_FILTERS = [
@@ -24,6 +25,12 @@ const CATEGORY_FILTERS = [
 
 type ApplicationTab = 'installed' | 'directory';
 type PrimaryAction = 'credentials' | 'test' | 'configure' | 'enable';
+
+function editorKey(target: ApplicationEditorTarget): string {
+  if (target.mode === 'install') return `install:${target.entry.slug}`;
+  if (target.mode === 'custom') return 'custom';
+  return `edit:${target.application.id}:${target.initialSection ?? 'connection'}`;
+}
 
 function statusMeta(status: ApplicationStatus): { label: string; tone?: 'good' | 'warn' | 'bad' | 'accent' } {
   if (status === 'connected') return { label: 'Connected', tone: 'good' };
@@ -140,10 +147,12 @@ function ApplicationActionsMenu({ application, busyAction, onProbe, onConfigure,
   );
 }
 
-function InstalledApplicationCard({ application, entry, busyAction, onProbe, onConfigure, onAccess, onToggleEnabled, onRemove }: {
+function InstalledApplicationCard({ application, entry, busyAction, loadAgentTools, saveAgentTools, onProbe, onConfigure, onAccess, onToggleEnabled, onRemove }: {
   application: InstalledApplication;
   entry: ApplicationCatalogEntry | undefined;
   busyAction: string | null;
+  loadAgentTools: (appId: string) => Promise<ApplicationAgentToolPermissions>;
+  saveAgentTools: (appId: string, tools: string[]) => Promise<ApplicationAgentToolPermissions>;
   onProbe: () => void;
   onConfigure: () => void;
   onAccess: () => void;
@@ -191,14 +200,7 @@ function InstalledApplicationCard({ application, entry, busyAction, onProbe, onC
           {application.discovered_tools.length > 0 && (
             <details className="mt-3 rounded-xl border border-line bg-sunken/60 px-3 py-1.5">
               <summary className="flex min-h-11 cursor-pointer list-none items-center gap-1.5 text-[12.5px] font-semibold text-ink-2 md:min-h-8"><ChevronDown className="size-3.5" /> Discovered tools ({application.discovered_tools.length})</summary>
-              <ul className="grid gap-1.5 pb-2">
-                {application.discovered_tools.map((tool) => (
-                  <li key={tool.name} className="rounded-lg bg-surface px-2.5 py-2">
-                    <div className="font-mono text-[12px] font-semibold text-ink">{tool.name}</div>
-                    {tool.description && <div className="mt-0.5 text-[11.5px] text-ink-3">{tool.description}</div>}
-                  </li>
-                ))}
-              </ul>
+              <ApplicationToolPermissions application={application} loadAgentTools={loadAgentTools} saveAgentTools={saveAgentTools} />
             </details>
           )}
         </div>
@@ -390,6 +392,8 @@ export function ApplicationsView() {
                   application={application}
                   entry={application.slug ? entriesBySlug.get(application.slug) : undefined}
                   busyAction={busyAction}
+                  loadAgentTools={applicationsData.getApplicationAgentTools}
+                  saveAgentTools={applicationsData.putApplicationAgentTools}
                   onProbe={() => void probe(application)}
                   onConfigure={() => setEditor({ mode: 'edit', application })}
                   onAccess={() => setEditor({ mode: 'edit', application, initialSection: 'access' })}
@@ -429,6 +433,7 @@ export function ApplicationsView() {
 
       {editor && (
         <ApplicationConfigModal
+          key={editorKey(editor)}
           target={editor}
           catalog={catalog}
           agents={state.agents}

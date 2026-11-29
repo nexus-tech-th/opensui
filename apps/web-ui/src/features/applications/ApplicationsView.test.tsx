@@ -1,6 +1,6 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { agent, installFakeDaemon, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { agent, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import { ApplicationsView } from './ApplicationsView';
 
 let daemon: FakeDaemon;
@@ -144,7 +144,7 @@ describe('Applications Hub', () => {
       command: 'npx',
       args: ['-y', 'local-tools-mcp'],
       agent_access_mode: 'selected_agents',
-      allowed_agent_ids: ['agent_mizu'],
+      allowed_agent_ids: ['agent_kori'],
     });
   });
 
@@ -251,4 +251,335 @@ describe('Applications Hub', () => {
     expect(body.credentials).toBeUndefined();
     expect(JSON.stringify(body)).not.toContain('secret');
   });
+
+  it('reuses one client request id when a create receipt is lost', async () => {
+    const initialCount = daemon.data.applications.length;
+    let createCalls = 0;
+    daemon.on('POST /api/applications', async (call) => {
+      createCalls += 1;
+      const response = await daemon.builtIn(call);
+      if (createCalls === 1) throw new TypeError('fetch failed');
+      return response;
+    });
+    await renderApplications();
+    openDirectory();
+    fireEvent.click(within(catalogCard('brave-search')).getByRole('button', { name: /Install/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Install Brave Search' }));
+    fireEvent.change(dialog.getByLabelText(/Brave Search API key/), { target: { value: 'lost-receipt-secret' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Install App' }));
+
+    expect(await dialog.findByText(/Cannot reach the OpenSUI daemon/)).toBeTruthy();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1));
+    expect(daemon.data.applications).toHaveLength(initialCount + 1);
+    const firstBody = daemon.callsTo('POST', '/api/applications')[0].body as Record<string, unknown>;
+    expect(firstBody.client_request_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+    fireEvent.click(dialog.getByRole('button', { name: 'Install App' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Install Brave Search' })).toBeNull());
+    const secondBody = daemon.callsTo('POST', '/api/applications')[1].body as Record<string, unknown>;
+    expect(secondBody.client_request_id).toBe(firstBody.client_request_id);
+    expect(daemon.data.applications).toHaveLength(initialCount + 1);
+    expect(daemon.data.applications.filter((application) => application.slug === 'brave-search')).toHaveLength(1);
+  });
+
+  it('repairs an absent legacy Authorization prefix to the catalog Bearer scheme', async () => {
+    const github = daemon.data.applications.find((application) => application.id === 'app_github');
+    expect(github).toBeTruthy();
+    delete github!.header_prefixes.Authorization;
+    await renderApplications();
+
+    fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
+    expect(daemon.callsTo('PATCH', '/api/applications/app_github')[0].body).toMatchObject({
+      header_prefixes: { Authorization: 'Bearer ' },
+    });
+  });
+
+  it('preserves explicitly empty raw header markers on older HTTP records', async () => {
+    const github = daemon.data.applications.find((application) => application.id === 'app_github');
+    expect(github).toBeTruthy();
+    daemon.data.applications.unshift({
+      ...github!,
+      id: 'app_legacy_raw',
+      slug: null,
+      name: 'Legacy Raw',
+      credential_keys: ['Authorization', 'x-api-key'],
+      header_prefixes: { Authorization: '', 'x-api-key': '' },
+    });
+    await renderApplications();
+
+    fireEvent.click(within(installedCard('app_legacy_raw')).getByRole('button', { name: 'Configure' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure Legacy Raw' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_legacy_raw')).toHaveLength(1));
+    expect(daemon.callsTo('PATCH', '/api/applications/app_legacy_raw')[0].body).toMatchObject({
+      header_prefixes: { Authorization: '', 'x-api-key': '' },
+    });
+  });
+
+  it('repairs an older empty-key OAuth app when a replacement token is saved', async () => {
+    const github = daemon.data.applications.find((application) => application.id === 'app_github');
+    const linear = daemon.data.applicationCatalog.find((entry) => entry.slug === 'linear');
+    expect(github).toBeTruthy();
+    expect(linear).toBeTruthy();
+    daemon.data.applications.unshift({
+      ...github!,
+      id: 'app_legacy_linear',
+      slug: 'linear',
+      name: 'Linear',
+      tagline: linear!.tagline,
+      category: linear!.category,
+      transport: 'http',
+      url: linear!.default_url,
+      command: null,
+      args: [],
+      auth_kind: 'oauth_link',
+      credential_keys: [],
+      header_prefixes: {},
+      has_credentials: false,
+      status: 'needs_credentials',
+      discovered_tools: [],
+      last_probed_at: null,
+    });
+    await renderApplications();
+
+    fireEvent.click(within(installedCard('app_legacy_linear')).getByRole('button', { name: 'Add Credentials' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure Linear' }));
+    fireEvent.change(dialog.getByLabelText(/^Access token/), { target: { value: 'linear-repair-token' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_legacy_linear')).toHaveLength(1));
+    expect(daemon.callsTo('PATCH', '/api/applications/app_legacy_linear')[0].body).toMatchObject({
+      auth_kind: 'oauth_link',
+      credentials: { Authorization: 'linear-repair-token' },
+      header_prefixes: { Authorization: 'Bearer ' },
+    });
+    expect(daemon.data.applications.find((application) => application.id === 'app_legacy_linear')?.credential_keys).toEqual(['Authorization']);
+  });
+
+  it('derives stdio credential wiring and requires explicit replacement after a destination change', async () => {
+    await renderApplications();
+    fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
+
+    fireEvent.change(dialog.getByLabelText(/^Transport/), { target: { value: 'stdio' } });
+    expect(dialog.getByText(/stdio environment/)).toBeTruthy();
+    fireEvent.change(dialog.getByLabelText(/^Command/), { target: { value: 'npx' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    expect((await dialog.findByRole('alert')).textContent).toMatch(/Clear the stored keys or enter replacement values/);
+    expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(0);
+
+    fireEvent.change(dialog.getByLabelText(/GitHub personal access token/), { target: { value: 'stdio-replacement-secret' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
+    const body = daemon.callsTo('PATCH', '/api/applications/app_github')[0].body as Record<string, unknown>;
+    expect(body).toMatchObject({
+      transport: 'stdio',
+      url: null,
+      command: 'npx',
+      args: [],
+      header_prefixes: {},
+      credentials: { Authorization: 'stdio-replacement-secret' },
+    });
+    expect(body.clear_credentials).toBeUndefined();
+  });
+
+  it('permits an empty selected droplet scope as explicit deny-all', async () => {
+    daemon.data.agents = [
+      agent({ id: 'agent_kori', name: 'Kori', role_title: 'Backend Lead' }),
+      agent({ id: 'agent_mizu', name: 'Mizu', role_title: 'QA Engineer' }),
+    ];
+    await renderApplications();
+    const card = installedCard('app_posthog');
+    fireEvent.click(within(card).getByRole('button', { name: 'More actions for PostHog' }));
+    fireEvent.click(within(card).getByRole('menuitem', { name: /Droplet Access/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure PostHog' }));
+
+    fireEvent.click(dialog.getByRole('radio', { name: 'All droplets' }));
+    fireEvent.click(dialog.getByRole('radio', { name: 'Selected droplets' }));
+    expect((dialog.getByRole('checkbox', { name: /Kori/ }) as HTMLInputElement).checked).toBe(false);
+    expect((dialog.getByRole('checkbox', { name: /Mizu/ }) as HTMLInputElement).checked).toBe(false);
+    expect(dialog.getByText(/0 droplets — all droplets denied/)).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_posthog')).toHaveLength(1));
+    expect(daemon.callsTo('PATCH', '/api/applications/app_posthog')[0].body).toMatchObject({
+      agent_access_mode: 'selected_agents',
+      allowed_agent_ids: [],
+    });
+  });
+
+  it('scrolls the access editor into view once rather than on each rerender', async () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { value: scrollIntoView, configurable: true, writable: true });
+    try {
+      await renderApplications();
+      const card = installedCard('app_posthog');
+      fireEvent.click(within(card).getByRole('button', { name: 'More actions for PostHog' }));
+      fireEvent.click(within(card).getByRole('menuitem', { name: /Droplet Access/ }));
+      const dialog = within(await screen.findByRole('dialog', { name: 'Configure PostHog' }));
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
+      fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'PostHog Analytics' } });
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', original);
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    }
+  });
+
+  it('ignores a pending list refresh after a successful mutation', async () => {
+    const staleApplications = JSON.parse(JSON.stringify(daemon.data.applications)) as typeof daemon.data.applications;
+    let listCalls = 0;
+    let releasePendingList: () => void = () => undefined;
+    daemon.on('GET /api/applications', (call) => {
+      listCalls += 1;
+      if (listCalls === 1) return daemon.builtIn(call);
+      if (listCalls === 2) {
+        return new Promise<Response>((resolve) => {
+          releasePendingList = () => resolve(json({ applications: staleApplications, catalog: daemon.data.applicationCatalog }));
+        });
+      }
+      return daemon.builtIn(call);
+    });
+    await renderApplications();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(listCalls).toBe(2));
+    fireEvent.click(within(installedCard('app_obsidian')).getByRole('button', { name: 'Enable' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_obsidian')).toHaveLength(1));
+    await act(async () => {
+      releasePendingList();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(within(installedCard('app_obsidian')).queryByRole('button', { name: 'Enable' })).toBeNull();
+    expect(within(installedCard('app_obsidian')).getByRole('button', { name: 'Test & Discover' })).toBeTruthy();
+  });
+
+  it('clears stale applications when locked and never falls back to demo mutations', async () => {
+    daemon.on('GET /api/agents', () => daemon.callsTo('POST', '/api/auth/logout').length ? json({ error: 'unauthorized' }, 401) : json(daemon.data.agents));
+    const harness = await renderApplications();
+    await act(async () => {
+      expect(await harness.value().signOut()).toBe(true);
+    });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    await waitFor(() => expect(screen.queryByText('GitHub')).toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: /Custom App/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Add Custom App' }));
+    fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Locked App' } });
+    fireEvent.change(dialog.getByLabelText(/MCP server URL/), { target: { value: 'https://locked.example.com/mcp' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Add App' }));
+    expect(await dialog.findByText(/only while the daemon is live or demo mode is active/)).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(0);
+  });
+
+
+  it('loads deny-all tool permissions and saves sorted exact names for allow and revoke', async () => {
+    await renderApplications();
+    const card = installedCard('app_github');
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(1));
+    expect(await within(card).findByText(/No tools currently allowed/)).toBeTruthy();
+    expect(within(card).getByText(/0 of 3 tools can be called/)).toBeTruthy();
+    expect(within(card).getAllByText('Read-like action')).toHaveLength(2);
+    expect(within(card).getByText('May affect external services')).toBeTruthy();
+
+    const search = within(card).getByRole('checkbox', { name: 'Allow github_search' }) as HTMLInputElement;
+    const update = within(card).getByRole('checkbox', { name: 'Allow github_update' }) as HTMLInputElement;
+    expect(search.checked).toBe(false);
+    expect(update.checked).toBe(false);
+    fireEvent.click(update);
+    fireEvent.click(search);
+    fireEvent.click(within(card).getByRole('button', { name: 'Save tool permissions' }));
+    await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(1));
+    expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[0].body).toEqual({
+      tools: ['github_search', 'github_update'],
+    });
+    expect(await within(card).findByText(/2 of 3 tools can be called/)).toBeTruthy();
+
+    fireEvent.click(update);
+    fireEvent.click(within(card).getByRole('button', { name: 'Save tool permissions' }));
+    await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(2));
+    expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[1].body).toEqual({
+      tools: ['github_search'],
+    });
+    expect(await within(card).findByText(/1 of 3 tools can be called/)).toBeTruthy();
+  });
+
+  it('reports tool permission load errors and retries them', async () => {
+    daemon.on('GET /api/applications/app_github/agent-tools', () => json({ error: 'permission load exploded' }, 500));
+    await renderApplications();
+    const card = installedCard('app_github');
+    expect(await within(card).findByText(/permission load exploded/)).toBeTruthy();
+
+    daemon.restore('GET /api/applications/app_github/agent-tools');
+    fireEvent.click(within(card).getByRole('button', { name: 'Retry load' }));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(2));
+    expect(await within(card).findByText(/No tools currently allowed/)).toBeTruthy();
+  });
+
+  it('keeps tool selections after a save error and retries the same explicit grant', async () => {
+    let failSave = true;
+    daemon.on('PUT /api/applications/app_github/agent-tools', (call) => failSave ? json({ error: 'grant write exploded' }, 500) : daemon.builtIn(call));
+    await renderApplications();
+    const card = installedCard('app_github');
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(1));
+    const search = within(card).getByRole('checkbox', { name: 'Allow github_search' }) as HTMLInputElement;
+    fireEvent.click(search);
+    fireEvent.click(within(card).getByRole('button', { name: 'Save tool permissions' }));
+    await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(1));
+    expect(await within(card).findByText(/grant write exploded/)).toBeTruthy();
+    expect(search.checked).toBe(true);
+
+    failSave = false;
+    fireEvent.click(within(card).getByRole('button', { name: 'Retry save' }));
+    await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(2));
+    expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[1].body).toEqual({ tools: ['github_search'] });
+    expect(await within(card).findByText(/1 of 3 tools can be called/)).toBeTruthy();
+  });
+
+  it('keeps demo tool permissions local without real agent-tool calls', async () => {
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<ApplicationsView />);
+    await harness.ready('demo');
+    await screen.findByText('GitHub');
+    const card = installedCard('app_github');
+    expect(await within(card).findByText(/No tools currently allowed/)).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(0);
+
+    fireEvent.click(within(card).getByRole('checkbox', { name: 'Allow github_search' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Save tool permissions' }));
+    expect(await within(card).findByText(/1 of 3 tools can be called/)).toBeTruthy();
+    expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('tab', { name: /App Directory/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /Installed Apps/ }));
+    expect(await within(installedCard('app_github')).findByText(/1 of 3 tools can be called/)).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(0);
+  });
+
+  it('drops discovered tools and explicit grants when the application destination changes', async () => {
+    await renderApplications();
+    const card = installedCard('app_github');
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(1));
+    fireEvent.click(within(card).getByRole('checkbox', { name: 'Allow github_search' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Save tool permissions' }));
+    await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(1));
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Configure' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
+    fireEvent.change(dialog.getByLabelText(/MCP server URL/), { target: { value: 'https://mcp.example.com/new' } });
+    fireEvent.change(dialog.getByLabelText(/GitHub personal access token/), { target: { value: 'new-endpoint-secret' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
+
+    const updated = daemon.data.applications.find((application) => application.id === 'app_github');
+    expect(updated?.discovered_tools).toEqual([]);
+    expect(daemon.data.applicationToolGrants.app_github).toBeUndefined();
+    await waitFor(() => expect(within(card).queryByRole('checkbox', { name: 'Allow github_search' })).toBeNull());
+    expect(within(card).getByText('Not Tested')).toBeTruthy();
+  });
+
 });

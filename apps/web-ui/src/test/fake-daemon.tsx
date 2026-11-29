@@ -256,6 +256,8 @@ export function createFakeDaemon() {
     providerInstances: [providerInstance()],
     applications: createDemoApplications(),
     applicationCatalog: createDemoApplicationCatalog(),
+    applicationToolGrants: {} as Record<string, string[]>,
+    applicationCreateRequests: {} as Record<string, string>,
     providerCatalog: [providerCatalogEntry(), providerCatalogEntry({ provider_id: 'ollama', display_name: 'Local / Ollama', category: 'local_endpoint', supported_auth_methods: ['local_endpoint', 'api_key'], default_auth_method: 'local_endpoint', supports_base_url: true, default_base_url: 'http://127.0.0.1:11434/v1', models: ['llama3.1'], binary_available: false, api_key_env_var: null })],
     providers: [
       provider({ provider_id: 'codex', display_name: 'Codex', binary_available: false, models: ['gpt-5-codex'] }),
@@ -455,6 +457,12 @@ export function createFakeDaemon() {
       if (call.method === 'GET') return json({ applications: data.applications, catalog: data.applicationCatalog });
       if (call.method === 'POST') {
         const body = (call.body ?? {}) as CreateApplicationRequest;
+        const clientRequestId = typeof body.client_request_id === 'string' && body.client_request_id ? body.client_request_id : null;
+        if (clientRequestId) {
+          const existingId = data.applicationCreateRequests[clientRequestId];
+          const existing = existingId ? data.applications.find((item) => item.id === existingId) : undefined;
+          if (existing) return json({ application: existing });
+        }
         const entry = data.applicationCatalog.find((item) => item.slug === body.slug);
         const credentials = body.credentials ?? {};
         const credentialKeys = entry?.credential_fields.map((field) => field.key) ?? [...new Set([...Object.keys(body.header_prefixes ?? {}), ...Object.keys(credentials)])];
@@ -486,39 +494,74 @@ export function createFakeDaemon() {
           updated_at: stamp,
         };
         data.applications.push(application);
+        if (clientRequestId) data.applicationCreateRequests[clientRequestId] = application.id;
         return json({ application }, 201);
       }
     }
-    const applicationRoute = /^\/api\/applications\/([^/]+)(?:\/(probe|call))?$/.exec(path);
+    const applicationRoute = /^\/api\/applications\/([^/]+)(?:\/(probe|call|agent-tools))?$/.exec(path);
     if (applicationRoute) {
-      const [, applicationId, action] = applicationRoute;
+      const [, encodedApplicationId, action] = applicationRoute;
+      const applicationId = decodeURIComponent(encodedApplicationId);
       const application = data.applications.find((item) => item.id === applicationId);
       if (!application) return json({ error: 'not_found' }, 404);
+      if (action === 'agent-tools') {
+        if (call.method === 'GET') {
+          return json({ tools: [...new Set(data.applicationToolGrants[applicationId] ?? [])].sort() });
+        }
+        if (call.method === 'PUT') {
+          const body = (call.body ?? {}) as { tools?: unknown };
+          if (!Array.isArray(body.tools) || body.tools.some((tool) => typeof tool !== 'string' || !tool)) {
+            return json({ error: 'tools_must_be_exact_names' }, 400);
+          }
+          const tools = [...new Set(body.tools as string[])].sort();
+          data.applicationToolGrants[applicationId] = tools;
+          return json({ tools });
+        }
+      }
       if (!action && call.method === 'PATCH') {
         const body = (call.body ?? {}) as UpdateApplicationRequest;
         const credentials = body.credentials ?? {};
         const rotated = Object.values(credentials).some((value) => Boolean(value));
+        const changedDestination = Boolean(
+          (body.transport !== undefined && body.transport !== application.transport)
+          || (body.url !== undefined && body.url !== application.url)
+          || (body.command !== undefined && body.command !== application.command)
+          || (body.args !== undefined && (body.args.length !== application.args.length || body.args.some((value, index) => value !== application.args[index]))),
+        );
         if (body.clear_credentials) {
           application.has_credentials = false;
         } else if (rotated) {
           application.has_credentials = true;
         }
+        const credentialKeys = [...new Set([
+          ...application.credential_keys,
+          ...Object.keys(credentials),
+          ...Object.keys(body.header_prefixes ?? {}),
+        ])];
         const scalarPatch = { ...body } as Record<string, unknown>;
         delete scalarPatch.credentials;
         delete scalarPatch.clear_credentials;
         Object.assign(application, scalarPatch, {
           id: application.id,
-          credential_keys: application.credential_keys,
+          credential_keys: credentialKeys,
           has_credentials: application.has_credentials,
           updated_at: now(),
         });
+        if (changedDestination) {
+          application.discovered_tools = [];
+          application.last_probed_at = null;
+          application.last_error = null;
+          delete data.applicationToolGrants[applicationId];
+        }
         if (!application.enabled) application.status = 'disabled';
         else if ((application.auth_kind === 'api_key' || application.auth_kind === 'oauth_link') && !application.has_credentials) application.status = 'needs_credentials';
+        else if (changedDestination) application.status = 'not_tested';
         else if (application.status === 'disabled' || application.status === 'needs_credentials') application.status = application.discovered_tools.length ? 'connected' : 'not_tested';
         return json({ application });
       }
       if (!action && call.method === 'DELETE') {
         data.applications = data.applications.filter((item) => item.id !== applicationId);
+        delete data.applicationToolGrants[applicationId];
         return json({ deleted: true, application_id: applicationId });
       }
       if (action === 'probe' && call.method === 'POST') {
@@ -861,6 +904,7 @@ export function createFakeDaemon() {
     data,
     calls,
     fetch,
+    builtIn,
     on(key: string, handler: Handler) {
       overrides.set(key, handler);
     },

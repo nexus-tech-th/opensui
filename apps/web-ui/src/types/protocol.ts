@@ -452,6 +452,7 @@ export type ApplicationCredentials = Record<string, string>;
 
 export interface CreateApplicationRequest {
   slug?: string | null;
+  client_request_id?: string;
   name: string;
   tagline?: string;
   category?: string;
@@ -487,6 +488,10 @@ export interface UpdateApplicationRequest {
 export interface CallApplicationToolRequest {
   tool_name: string;
   arguments?: unknown;
+}
+
+export interface ApplicationAgentToolPermissions {
+  tools: string[];
 }
 
 export interface ProviderAuthSessionPublic {
