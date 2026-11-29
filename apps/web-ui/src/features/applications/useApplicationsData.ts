@@ -1,6 +1,7 @@
 import { applicationWiringChanged } from '../../lib/wire';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../lib/api';
+import { isExplicitlyLocked } from '../../lib/runtime-config';
 import { createDemoApplicationCatalog, createDemoApplicationTools, createDemoApplications, demoApplicationHeaderPrefixes } from '../../lib/demo-data';
 import { isoNow, uid } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
@@ -64,6 +65,13 @@ function unavailableInMode(): Error {
   return new Error('Applications are available only while the daemon is live or demo mode is active.');
 }
 
+async function whileUnlocked<T>(request: () => Promise<T>): Promise<T> {
+  if (isExplicitlyLocked()) throw unavailableInMode();
+  const reply = await request();
+  if (isExplicitlyLocked()) throw unavailableInMode();
+  return reply;
+}
+
 export function useApplicationsData(): ApplicationsData {
   const { state } = useWorkspace();
   const [applications, setApplications] = useState<InstalledApplication[]>([]);
@@ -95,7 +103,7 @@ export function useApplicationsData(): ApplicationsData {
     const request = ++requestRef.current;
     setLoading(true);
     try {
-      const reply = await api.listApplications();
+      const reply = await whileUnlocked(() => api.listApplications());
       if (request !== requestRef.current) return false;
       setApplications(reply.applications ?? []);
       setCatalog(reply.catalog ?? []);
@@ -133,7 +141,7 @@ export function useApplicationsData(): ApplicationsData {
 
   const createApplication = useCallback(async (body: CreateApplicationRequest): Promise<InstalledApplication> => {
     if (state.connectionMode === 'live') {
-      const reply = await api.createApplication(body);
+      const reply = await whileUnlocked(() => api.createApplication(body));
       invalidatePendingListResponses();
       setApplications((current) => upsertApplication(current, reply.application));
       return reply.application;
@@ -175,7 +183,7 @@ export function useApplicationsData(): ApplicationsData {
 
   const updateApplication = useCallback(async (appId: string, body: UpdateApplicationRequest): Promise<InstalledApplication> => {
     if (state.connectionMode === 'live') {
-      const reply = await api.updateApplication(appId, body);
+      const reply = await whileUnlocked(() => api.updateApplication(appId, body));
       invalidatePendingListResponses();
       setApplications((current) => upsertApplication(current, reply.application));
       return reply.application;
@@ -185,6 +193,7 @@ export function useApplicationsData(): ApplicationsData {
     if (!existing) throw new Error('This application is no longer installed.');
     invalidatePendingListResponses();
     const rotated = Object.values(body.credentials ?? {}).some(Boolean);
+    if (body.clear_credentials && rotated) throw new Error('Choose either clearing or replacing the stored keys.');
     const wiringChanged = applicationWiringChanged(existing, body);
     const resetTools = wiringChanged || rotated || body.clear_credentials;
     const updated: InstalledApplication = {
@@ -203,7 +212,7 @@ export function useApplicationsData(): ApplicationsData {
 
   const deleteApplication = useCallback(async (appId: string) => {
     if (state.connectionMode === 'live') {
-      await api.deleteApplication(appId);
+      await whileUnlocked(() => api.deleteApplication(appId));
       invalidatePendingListResponses();
     } else if (state.connectionMode !== 'demo') {
       throw unavailableInMode();
@@ -217,7 +226,7 @@ export function useApplicationsData(): ApplicationsData {
   const probeApplication = useCallback(async (existing: InstalledApplication) => {
     const appId = existing.id;
     if (state.connectionMode === 'live') {
-      const reply = await api.probeApplication(appId);
+      const reply = await whileUnlocked(() => api.probeApplication(appId));
       invalidatePendingListResponses();
       setApplications((current) => upsertApplication(current, reply.application));
       return reply;
@@ -241,7 +250,7 @@ export function useApplicationsData(): ApplicationsData {
 
   const getApplicationAgentTools = useCallback(async (appId: string): Promise<ApplicationAgentToolPermissions> => {
     if (state.connectionMode === 'live') {
-      const reply = await api.getApplicationAgentTools(appId);
+      const reply = await whileUnlocked(() => api.getApplicationAgentTools(appId));
       return { tools: sortedExactTools(reply.tools ?? []) };
     }
     if (state.connectionMode !== 'demo') throw unavailableInMode();
@@ -251,7 +260,7 @@ export function useApplicationsData(): ApplicationsData {
   const putApplicationAgentTools = useCallback(async (appId: string, tools: string[]): Promise<ApplicationAgentToolPermissions> => {
     const exactTools = sortedExactTools(tools);
     if (state.connectionMode === 'live') {
-      const reply = await api.putApplicationAgentTools(appId, exactTools);
+      const reply = await whileUnlocked(() => api.putApplicationAgentTools(appId, exactTools));
       return { tools: sortedExactTools(reply.tools ?? exactTools) };
     }
     if (state.connectionMode !== 'demo') throw unavailableInMode();

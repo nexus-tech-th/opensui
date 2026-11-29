@@ -381,6 +381,27 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         json!({"action":"set_interaction_mode","interaction_mode":"default"}),
     )
     .await;
+    let agent_path = format!("/api/agents/{agent}");
+    operator(
+        &router,
+        Method::PATCH,
+        &agent_path,
+        json!({"access_policy":"ASK_FIRST"}),
+    )
+    .await;
+    let after_policy_change = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
+    assert!(
+        after_policy_change["result"]["isError"] == true
+            || after_policy_change["error"].is_object()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    operator(
+        &router,
+        Method::PATCH,
+        &agent_path,
+        json!({"access_policy":"FULL_AUTO_MERGE"}),
+    )
+    .await;
     for denied in [&outsider, &plan] {
         let response = mcp_tool(&router, denied, "app_call_tool", args.clone()).await;
         assert!(response["result"]["isError"] == true || response["error"].is_object());

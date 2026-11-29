@@ -4,6 +4,7 @@ import { useDismissable } from '../../hooks/useDismissable';
 import { useDropletOccluder } from '../../components/sui-droplet-3d';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
+import { isExplicitlyLocked } from '../../lib/runtime-config';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
@@ -293,6 +294,7 @@ function ApplicationsPanel() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const defaultTabChosen = useRef(false);
   const active = useRef(true);
+  const canNotify = () => active.current && (state.connectionMode !== 'live' || !isExplicitlyLocked());
 
   useEffect(() => {
     active.current = true;
@@ -323,9 +325,9 @@ function ApplicationsPanel() {
     setBusyAction(key);
     try {
       await task();
-      if (active.current) notify(success, 'success');
+      if (canNotify()) notify(success, 'success');
     } catch (taskError) {
-      if (active.current) notify(applicationError(taskError, 'The application action failed.'), 'error');
+      if (canNotify()) notify(applicationError(taskError, 'The application action failed.'), 'error');
     } finally {
       setBusyAction(null);
     }
@@ -335,9 +337,9 @@ function ApplicationsPanel() {
     setBusyAction(`probe:${application.id}`);
     try {
       const reply = await applicationsData.probeApplication(application);
-      if (active.current) notify(reply.summary, 'success');
+      if (canNotify()) notify(reply.summary, 'success');
     } catch (probeError) {
-      if (active.current) notify(applicationError(probeError, `Unable to test ${application.name}.`), 'error');
+      if (canNotify()) notify(applicationError(probeError, `Unable to test ${application.name}.`), 'error');
     } finally {
       setBusyAction(null);
     }

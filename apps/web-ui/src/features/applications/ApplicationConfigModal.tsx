@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ExternalLink, FlaskConical, KeyRound, Loader2, LockKeyhole, ShieldCheck, X } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
+import { isExplicitlyLocked } from '../../lib/runtime-config';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
 import { applicationWiringChanged } from '../../lib/wire';
@@ -103,7 +104,7 @@ export function ApplicationConfigModal({
   updateApplication,
   probeApplication,
 }: ApplicationConfigModalProps) {
-  const { notify } = useWorkspace();
+  const { notify, state } = useWorkspace();
   const [editing, setEditing] = useState(target.mode === 'edit' ? target.application : null);
   const installEntry = target.mode === 'install' ? target.entry : null;
   const entry = installEntry ?? (editing?.slug ? catalog.find((item) => item.slug === editing.slug) ?? null : null);
@@ -128,6 +129,7 @@ export function ApplicationConfigModal({
   const clientRequestIdRef = useRef<string | null>(null);
   if (!clientRequestIdRef.current) clientRequestIdRef.current = createClientRequestId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const editorIsCurrent = () => dialogRef.current && (state.connectionMode !== 'live' || !isExplicitlyLocked());
   const closeRef = useRef<HTMLButtonElement>(null);
   const accessSectionRef = useRef<HTMLElement>(null);
   const accessScrollDoneRef = useRef(false);
@@ -244,26 +246,26 @@ export function ApplicationConfigModal({
         };
         saved = await createApplication(body);
       }
-      if (!dialogRef.current) return;
+      if (!editorIsCurrent()) return;
       let tested = false;
       if (probeAfter) {
         setEditing(saved);
         setClearStoredKeys(false);
         try {
           const probe = await probeApplication(saved);
-          if (!dialogRef.current) return;
+          if (!editorIsCurrent()) return;
           setEditing(probe.application);
           tested = true;
           setProbeSummary(`${probe.summary} Discovered tools: ${probe.tools.map((tool) => tool.name).join(', ')}`);
         } catch (probeError) {
-          if (!dialogRef.current) return;
+          if (!editorIsCurrent()) return;
           setProbeSummary(`Saved, but the connection test failed: ${applicationError(probeError, 'probe failed')}`);
         }
       }
       notify(`${saved.name} saved${tested ? ' and tested' : ''}.`, 'success');
       if (!probeAfter) onClose();
     } catch (saveError) {
-      setError(applicationError(saveError, 'The application could not be saved.'));
+      if (editorIsCurrent()) setError(applicationError(saveError, 'The application could not be saved.'));
     } finally {
       setBusy(null);
     }

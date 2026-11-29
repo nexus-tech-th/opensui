@@ -497,14 +497,21 @@ describe('Applications Hub', () => {
 
   it('closes the editor on sign-out and discards a late save before it can start a probe', async () => {
     let releaseReceipt!: () => void;
+    let releaseHydration!: () => void;
+    let loadingAfterLogout = false;
     const pendingReceipt = new Promise<void>((resolve) => { releaseReceipt = resolve; });
+    const pendingHydration = new Promise<void>((resolve) => { releaseHydration = resolve; });
     daemon.on('POST /api/applications', async (call) => {
       const committed = await daemon.builtIn(call);
       await pendingReceipt;
       return committed;
     });
-    daemon.on('GET /api/agents', () => daemon.callsTo('POST', '/api/auth/logout').length
-      ? json({ error: 'unauthorized' }, 401) : json(daemon.data.agents));
+    daemon.on('GET /api/agents', async () => {
+      if (!daemon.callsTo('POST', '/api/auth/logout').length) return json(daemon.data.agents);
+      loadingAfterLogout = true;
+      await pendingHydration;
+      return json({ error: 'unauthorized' }, 401);
+    });
     const harness = await renderApplications();
     fireEvent.click(screen.getByRole('button', { name: /Custom App/ }));
     const dialog = within(await screen.findByRole('dialog'));
@@ -513,9 +520,16 @@ describe('Applications Hub', () => {
     fireEvent.click(dialog.getByRole('button', { name: 'Save & Test Connection' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1));
     const saved = daemon.data.applications.find((app) => app.name === 'Private workspace app')!;
-    await act(async () => { await harness.value().signOut(); });
-    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    let signedOut!: Promise<boolean>;
+    await act(async () => { signedOut = harness.value().signOut(); });
+    await waitFor(() => expect(loadingAfterLogout).toBe(true));
+    expect(harness.value().state.connectionMode).toBe('live');
+    expect(screen.queryByRole('dialog')).toBeTruthy();
     await act(async () => { releaseReceipt(); });
+    expect(daemon.callsTo('POST', `/api/applications/${saved.id}/probe`)).toHaveLength(0);
+    expect(screen.queryByText('Private workspace app')).toBeNull();
+    await act(async () => { releaseHydration(); expect(await signedOut).toBe(true); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
 
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByText('Private workspace app')).toBeNull();

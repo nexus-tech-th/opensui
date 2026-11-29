@@ -1651,13 +1651,44 @@ mod tests {
             engine.application_agent_tools(&app.id).await.unwrap(),
             ["read_note"]
         );
+        // Model a successful discovery that withdrew the server's last tool.
+        let empty = engine
+            .db()
+            .update_application_probe_if_current(
+                &app.id,
+                edited.updated_at,
+                ApplicationStatus::Connected,
+                vec![],
+                Utc::now(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let toggle = |enabled| serde_json::from_value(json!({"enabled":enabled})).unwrap();
+        engine
+            .update_application(&app.id, toggle(false))
+            .await
+            .unwrap();
+        let resumed = engine
+            .update_application(&app.id, toggle(true))
+            .await
+            .unwrap();
+        assert_eq!(resumed.status, ApplicationStatus::Connected);
+        assert_eq!(resumed.last_probed_at, empty.last_probed_at);
+        assert!(resumed.discovered_tools.is_empty());
+
         server.abort();
         let _ = server.await;
         assert!(engine.probe_application(&app.id).await.is_err());
-        let pause = serde_json::from_value(json!({"enabled":false})).unwrap();
-        engine.update_application(&app.id, pause).await.unwrap();
-        let resume = serde_json::from_value(json!({"enabled":true})).unwrap();
-        let resumed = engine.update_application(&app.id, resume).await.unwrap();
+        engine
+            .update_application(&app.id, toggle(false))
+            .await
+            .unwrap();
+        let resumed = engine
+            .update_application(&app.id, toggle(true))
+            .await
+            .unwrap();
         assert_eq!(resumed.status, ApplicationStatus::Error);
         assert!(resumed.last_error.is_some());
     }

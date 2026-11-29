@@ -207,7 +207,7 @@ For an application that requires a key or access token, obtain it from the provi
 
 `opensui apps permissions <id>` lists the current grants. To replace them, repeat `--allow` for every tool that should keep access. Use `--clear` to revoke all tool grants.
 
-Local stdio apps run on the daemon host. They require Linux, Bubblewrap and permission to create user namespaces.
+Local stdio apps run on the daemon host. They require Linux with Bubblewrap, `prlimit` and user namespaces enabled.
 
 If an install receipt is lost, repeat `apps install` or `apps add` with the same `--request-id <UUID>` to recover the installation. After uninstalling, use a new request ID to reinstall.
 

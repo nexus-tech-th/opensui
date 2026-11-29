@@ -528,6 +528,7 @@ export function createFakeDaemon() {
         const body = (call.body ?? {}) as UpdateApplicationRequest;
         const credentials = body.credentials ?? {};
         const rotated = Object.values(credentials).some((value) => Boolean(value));
+        if (body.clear_credentials && rotated) return json({ error: 'clear_and_replace_credentials' }, 400);
         const wiringChanged = applicationWiringChanged(application, body);
         const resetTools = wiringChanged || rotated || body.clear_credentials;
         application.has_credentials = !body.clear_credentials && (rotated || (!wiringChanged && application.has_credentials));
