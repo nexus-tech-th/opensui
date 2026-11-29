@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { CircleAlert, Loader2 } from 'lucide-react';
+import { ApiError } from '../../lib/api';
 import { cx } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
-import type { ApplicationAgentToolPermissions, InstalledApplication } from '../../types/protocol';
-import { applicationError } from './useApplicationsData';
+import type { InstalledApplication } from '../../types/protocol';
+import { applicationError, type ApplicationsData } from './useApplicationsData';
 
 interface ApplicationToolPermissionsProps {
   application: InstalledApplication;
-  loadAgentTools: (appId: string) => Promise<ApplicationAgentToolPermissions>;
-  saveAgentTools: (appId: string, tools: string[]) => Promise<ApplicationAgentToolPermissions>;
+  loadAgentTools: ApplicationsData['getApplicationAgentTools'];
+  saveAgentTools: ApplicationsData['putApplicationAgentTools'];
+  reloadApplications: ApplicationsData['reload'];
 }
 
-type LoadState = 'loading' | 'ready' | 'error';
+type LoadState = 'loading' | 'ready' | 'error' | 'conflict';
 
 const READ_LIKE_TOOL = /(^|[_-])(search|get|list|read|fetch|query|find|lookup)([_-]|$)/;
 
@@ -27,7 +29,7 @@ function impactLabel(toolName: string): string {
   return READ_LIKE_TOOL.test(toolName.toLowerCase()) ? 'Read-like action' : 'May affect external services';
 }
 
-export function ApplicationToolPermissions({ application, loadAgentTools, saveAgentTools }: ApplicationToolPermissionsProps) {
+export function ApplicationToolPermissions({ application, loadAgentTools, saveAgentTools, reloadApplications }: ApplicationToolPermissionsProps) {
   const { notify } = useWorkspace();
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [serverTools, setServerTools] = useState<string[]>([]);
@@ -37,7 +39,7 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
   const [saving, setSaving] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const requestRef = useRef(0);
-  const destinationKey = JSON.stringify([application.transport, application.url, application.command, application.args]);
+  const loadedRevision = useRef(application.updated_at);
 
   useEffect(() => {
     const request = ++requestRef.current;
@@ -51,6 +53,7 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
       .then((reply) => {
         if (request !== requestRef.current) return;
         const tools = sortedExactTools(reply.tools);
+        loadedRevision.current = application.updated_at;
         setServerTools(tools);
         setSelectedTools(tools);
         setLoadState('ready');
@@ -63,7 +66,7 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
     return () => {
       requestRef.current += 1;
     };
-  }, [application.id, destinationKey, loadAgentTools, reloadNonce]);
+  }, [application.id, application.updated_at, loadAgentTools, reloadNonce]);
 
   const discoveredByName = new Map(application.discovered_tools.map((tool) => [tool.name, tool]));
   const rowNames = sortedExactTools([...discoveredByName.keys(), ...serverTools]);
@@ -84,7 +87,10 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
     setSaving(true);
     setSaveError(null);
     try {
-      const reply = await saveAgentTools(application.id, selectedTools);
+      const reply = await saveAgentTools(application.id, selectedTools, {
+        application_revision: loadedRevision.current,
+        tools: serverTools,
+      });
       if (request !== requestRef.current) return;
       const tools = sortedExactTools(reply.tools);
       setServerTools(tools);
@@ -92,10 +98,21 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
       notify(`Tool permissions saved for ${application.name}.`, 'success');
     } catch (error) {
       if (request !== requestRef.current) return;
+      if (error instanceof ApiError && error.status === 409) {
+        setLoadError('The application or its permissions changed. Reload to review the current tool grants.');
+        setLoadState('conflict');
+        return;
+      }
       setSaveError(applicationError(error, 'Unable to save tool permissions.'));
     } finally {
       if (request === requestRef.current) setSaving(false);
     }
+  };
+
+  const reloadPermissions = async () => {
+    const request = requestRef.current;
+    if (loadState === 'conflict' && !(await reloadApplications())) return;
+    if (request === requestRef.current) setReloadNonce((value) => value + 1);
   };
 
   return (
@@ -112,11 +129,13 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
           <Loader2 className="size-3.5 animate-spin text-accent" /> Loading tool permissions…
         </div>
       )}
-      {loadState === 'error' && (
+      {(loadState === 'error' || loadState === 'conflict') && (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">
           <CircleAlert className="size-4 shrink-0" />
           <span className="min-w-0 flex-1">{loadError}</span>
-          <button type="button" onClick={() => setReloadNonce((value) => value + 1)} className="outline-button min-h-11 px-2.5 text-xs md:min-h-8">Retry load</button>
+          <button type="button" onClick={() => void reloadPermissions()} className="outline-button min-h-11 px-2.5 text-xs md:min-h-8">
+            {loadState === 'conflict' ? 'Reload permissions' : 'Retry load'}
+          </button>
         </div>
       )}
       {loadState === 'ready' && (

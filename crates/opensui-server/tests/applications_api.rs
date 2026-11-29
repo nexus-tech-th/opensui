@@ -249,6 +249,22 @@ async fn stdio_network_requires_operator_consent_bound_to_the_command() {
     let (status, _) = request(
         &router,
         OPERATOR,
+        Method::PATCH,
+        &path,
+        json!({
+            "name":"From old editor", "args":[], "allow_stdio_network":true,
+            "base_revision":renamed["application"]["updated_at"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        operator(&router, Method::GET, &path, Value::Null).await,
+        changed
+    );
+    let (status, _) = request(
+        &router,
+        OPERATOR,
         Method::POST,
         API,
         json!({
@@ -513,16 +529,40 @@ async fn applications_persist_and_enforce_droplet_access_at_call_time() {
         assert!(response["result"]["isError"] == true || response["error"].is_object());
     }
     operator(&router, Method::PUT, &agent_tools, json!({"tools":[]})).await;
+    let revision = &probe["application"]["updated_at"];
+    let (status, _) = request(&router, OPERATOR, Method::PUT, &agent_tools, json!({
+        "tools":["read_note"], "if_current":{"application_revision":revision, "tools":["read_note"]}
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        operator(&router, Method::GET, &agent_tools, Value::Null).await["tools"],
+        json!([])
+    );
     let revoked_tool = mcp_tool(&router, &worker, "app_call_tool", args.clone()).await;
     assert!(revoked_tool["result"]["isError"] == true || revoked_tool["error"].is_object());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    operator(
+    let changed = operator(
         &router,
-        Method::PUT,
-        &agent_tools,
-        json!({"tools":["read_note"]}),
+        Method::PATCH,
+        &path,
+        json!({"tagline":"Current team notes"}),
     )
     .await;
+    let (status, _) = request(
+        &router,
+        OPERATOR,
+        Method::PUT,
+        &agent_tools,
+        json!({
+            "tools":["read_note"], "if_current":{"application_revision":revision, "tools":[]}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let allowed = operator(&router, Method::PUT, &agent_tools, json!({
+        "tools":["read_note"], "if_current":{"application_revision":changed["application"]["updated_at"], "tools":[]}
+    })).await;
+    assert_eq!(allowed["tools"], json!(["read_note"]));
 
     // Change the ACL after the worker token has successfully called the tool.
     operator(

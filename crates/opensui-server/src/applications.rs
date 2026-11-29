@@ -3,7 +3,10 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use opensui_engine::applications::{CreateApplicationInput, UpdateApplicationInput};
+use opensui_engine::applications::{
+    ApplicationToolGrantSnapshot, CreateApplicationInput, UpdateApplicationInput,
+};
+use opensui_engine::EngineError;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -31,6 +34,16 @@ fn input<T>(body: Result<Json<T>, JsonRejection>) -> ApiResult<T> {
         .map_err(|err| (err.status(), "Invalid application request body".into()))
 }
 
+fn mutation_error(state: &AppState, error: EngineError) -> (StatusCode, String) {
+    if let EngineError::Conflict(message) = error {
+        return (
+            StatusCode::CONFLICT,
+            state.engine.redaction().redact_text(&message),
+        );
+    }
+    api_err(state, error)
+}
+
 async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let applications = state
         .engine
@@ -51,7 +64,7 @@ async fn install(
         .engine
         .create_application(input(body)?)
         .await
-        .map_err(|e| api_err(&state, e))?;
+        .map_err(|e| mutation_error(&state, e))?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"application": application})),
@@ -84,7 +97,7 @@ async fn update(
         .engine
         .update_application(&id, body)
         .await
-        .map_err(|e| api_err(&state, e))?;
+        .map_err(|e| mutation_error(&state, e))?;
     Ok(Json(json!({"application": application})))
 }
 
@@ -107,6 +120,7 @@ async fn uninstall(
 #[serde(deny_unknown_fields)]
 struct AgentToolGrants {
     tools: Vec<String>,
+    if_current: Option<ApplicationToolGrantSnapshot>,
 }
 
 async fn agent_tools(
@@ -126,11 +140,12 @@ async fn set_agent_tools(
     Path(id): Path<String>,
     body: Result<Json<AgentToolGrants>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
+    let body = input(body)?;
     let tools = state
         .engine
-        .set_application_agent_tools(&id, input(body)?.tools)
+        .set_application_agent_tools_if_unchanged(&id, body.tools, body.if_current.as_ref())
         .await
-        .map_err(|e| api_err(&state, e))?;
+        .map_err(|e| mutation_error(&state, e))?;
     Ok(Json(json!({ "tools": tools })))
 }
 

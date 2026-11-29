@@ -8,10 +8,10 @@ import { isExplicitlyLocked } from '../../lib/runtime-config';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
-import type { ApplicationAgentToolPermissions, ApplicationCatalogEntry, ApplicationStatus, InstalledApplication } from '../../types/protocol';
+import type { ApplicationCatalogEntry, ApplicationStatus, InstalledApplication } from '../../types/protocol';
 import { ApplicationConfigModal, type ApplicationEditorTarget } from './ApplicationConfigModal';
 import { ApplicationToolPermissions } from './ApplicationToolPermissions';
-import { applicationError, useApplicationsData } from './useApplicationsData';
+import { applicationError, useApplicationsData, type ApplicationsData } from './useApplicationsData';
 
 const CATEGORY_FILTERS = [
   { value: 'all', label: 'All' },
@@ -148,12 +148,13 @@ function ApplicationActionsMenu({ application, busyAction, onProbe, onConfigure,
   );
 }
 
-function InstalledApplicationCard({ application, entry, busyAction, loadAgentTools, saveAgentTools, onProbe, onConfigure, onAccess, onToggleEnabled, onRemove }: {
+function InstalledApplicationCard({ application, entry, busyAction, loadAgentTools, saveAgentTools, reloadApplications, onProbe, onConfigure, onAccess, onToggleEnabled, onRemove }: {
   application: InstalledApplication;
   entry: ApplicationCatalogEntry | undefined;
   busyAction: string | null;
-  loadAgentTools: (appId: string) => Promise<ApplicationAgentToolPermissions>;
-  saveAgentTools: (appId: string, tools: string[]) => Promise<ApplicationAgentToolPermissions>;
+  loadAgentTools: ApplicationsData['getApplicationAgentTools'];
+  saveAgentTools: ApplicationsData['putApplicationAgentTools'];
+  reloadApplications: ApplicationsData['reload'];
   onProbe: () => void;
   onConfigure: () => void;
   onAccess: () => void;
@@ -201,7 +202,7 @@ function InstalledApplicationCard({ application, entry, busyAction, loadAgentToo
           {(application.discovered_tools.length > 0 || application.last_probed_at !== null) && (
             <details className="mt-3 rounded-xl border border-line bg-sunken/60 px-3 py-1.5">
               <summary className="flex min-h-11 cursor-pointer list-none items-center gap-1.5 text-[12.5px] font-semibold text-ink-2 md:min-h-8"><ChevronDown className="size-3.5" /> Discovered tools ({application.discovered_tools.length})</summary>
-              <ApplicationToolPermissions application={application} loadAgentTools={loadAgentTools} saveAgentTools={saveAgentTools} />
+              <ApplicationToolPermissions application={application} loadAgentTools={loadAgentTools} saveAgentTools={saveAgentTools} reloadApplications={reloadApplications} />
             </details>
           )}
         </div>
@@ -407,6 +408,7 @@ function ApplicationsPanel() {
                   busyAction={busyAction}
                   loadAgentTools={applicationsData.getApplicationAgentTools}
                   saveAgentTools={applicationsData.putApplicationAgentTools}
+                  reloadApplications={applicationsData.reload}
                   onProbe={() => void probe(application)}
                   onConfigure={() => setEditor({ mode: 'edit', application })}
                   onAccess={() => setEditor({ mode: 'edit', application, initialSection: 'access' })}

@@ -7,6 +7,7 @@ import { isoNow, uid } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type {
   ApplicationAgentToolPermissions,
+  ApplicationToolGrantSnapshot,
   ApplicationCatalogEntry,
   ApplicationToolSummary,
   CreateApplicationRequest,
@@ -26,7 +27,7 @@ export interface ApplicationsData {
   deleteApplication: (appId: string) => Promise<void>;
   probeApplication: (application: InstalledApplication) => Promise<{ application: InstalledApplication; tools: ApplicationToolSummary[]; summary: string }>;
   getApplicationAgentTools: (appId: string) => Promise<ApplicationAgentToolPermissions>;
-  putApplicationAgentTools: (appId: string, tools: string[]) => Promise<ApplicationAgentToolPermissions>;
+  putApplicationAgentTools: (appId: string, tools: string[], snapshot: ApplicationToolGrantSnapshot) => Promise<ApplicationAgentToolPermissions>;
 }
 
 export function applicationError(error: unknown, fallback: string): string {
@@ -258,15 +259,20 @@ export function useApplicationsData(): ApplicationsData {
     return { tools: sortedExactTools(demoAgentToolsRef.current[appId] ?? []) };
   }, [state.connectionMode]);
 
-  const putApplicationAgentTools = useCallback(async (appId: string, tools: string[]): Promise<ApplicationAgentToolPermissions> => {
+  const putApplicationAgentTools = useCallback(async (appId: string, tools: string[], snapshot: ApplicationToolGrantSnapshot): Promise<ApplicationAgentToolPermissions> => {
     const exactTools = sortedExactTools(tools);
     if (state.connectionMode === 'live') {
-      const reply = await whileUnlocked(() => api.putApplicationAgentTools(appId, exactTools));
+      const reply = await whileUnlocked(() => api.putApplicationAgentTools(appId, exactTools, snapshot));
       return { tools: sortedExactTools(reply.tools ?? exactTools) };
     }
     if (state.connectionMode !== 'demo') throw unavailableInMode();
-    const discovered = applications.find((app) => app.id === appId)?.discovered_tools;
-    if (!discovered || exactTools.some((name) => !discovered.some((tool) => tool.name === name))) {
+    const application = applications.find((app) => app.id === appId);
+    const stored = demoAgentToolsRef.current[appId] ?? [];
+    if (!application || snapshot.application_revision !== application.updated_at
+      || stored.length !== snapshot.tools.length || stored.some((tool) => !snapshot.tools.includes(tool))) {
+      throw new ApiError('Tool permissions have changed.', 409);
+    }
+    if (exactTools.some((name) => !application.discovered_tools.some((tool) => tool.name === name))) {
       throw new Error('Only currently discovered tools can be allowed.');
     }
     demoAgentToolsRef.current = { ...demoAgentToolsRef.current, [appId]: exactTools };

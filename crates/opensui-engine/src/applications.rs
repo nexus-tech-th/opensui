@@ -23,6 +23,14 @@ const MAX_SAFE_ERROR_CHARS: usize = 600;
 
 pub type ApplicationCredentials = BTreeMap<String, String>;
 
+/// The application configuration and grants an operator actually saw before editing.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationToolGrantSnapshot {
+    pub application_revision: chrono::DateTime<Utc>,
+    pub tools: Vec<String>,
+}
+
 fn nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -790,8 +798,23 @@ impl OrchestratorEngine {
         application_id: &str,
         tools: Vec<String>,
     ) -> EngineResult<Vec<String>> {
+        self.set_application_agent_tools_if_unchanged(application_id, tools, None)
+            .await
+    }
+
+    pub async fn set_application_agent_tools_if_unchanged(
+        &self,
+        application_id: &str,
+        tools: Vec<String>,
+        snapshot: Option<&ApplicationToolGrantSnapshot>,
+    ) -> EngineResult<Vec<String>> {
         let _write_guard = self.application_write_lock.lock().await;
         let application = self.db().get_application(application_id).await?;
+        if snapshot.is_some_and(|seen| seen.application_revision != application.updated_at) {
+            return Err(EngineError::Conflict(
+                "Reload the application and its tool permissions.".into(),
+            ));
+        }
         let mut unique = Vec::new();
         let mut seen = BTreeSet::new();
         for tool in tools {
@@ -814,16 +837,17 @@ impl OrchestratorEngine {
         }
         let persisted = self
             .db()
-            .replace_application_agent_tools_if_current(
+            .replace_application_agent_tools_if_unchanged(
                 application_id,
                 application.updated_at,
                 &unique,
                 &wiring_context_hash(&application),
+                snapshot.map(|seen| seen.tools.as_slice()),
             )
             .await?;
         if !persisted {
-            return Err(invalid(
-                "application changed while replacing tool grants; retry with current discovery",
+            return Err(EngineError::Conflict(
+                "Reload the application and its tool permissions.".into(),
             ));
         }
         self.application_agent_tools(application_id).await

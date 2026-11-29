@@ -616,6 +616,7 @@ describe('Applications Hub', () => {
     await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(1));
     expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[0].body).toEqual({
       tools: ['github_search', 'github_update'],
+      if_current: { application_revision: expect.any(String), tools: [] },
     });
     expect(await within(card).findByText(/2 of 3 discovered tools allowed/)).toBeTruthy();
 
@@ -624,6 +625,7 @@ describe('Applications Hub', () => {
     await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(2));
     expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[1].body).toEqual({
       tools: ['github_search'],
+      if_current: { application_revision: expect.any(String), tools: ['github_search', 'github_update'] },
     });
     expect(await within(card).findByText(/1 of 3 discovered tools allowed/)).toBeTruthy();
   });
@@ -656,8 +658,29 @@ describe('Applications Hub', () => {
     failSave = false;
     fireEvent.click(within(card).getByRole('button', { name: 'Retry save' }));
     await waitFor(() => expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(2));
-    expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[1].body).toEqual({ tools: ['github_search'] });
+    expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[1].body)
+      .toEqual(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')[0].body);
     expect(await within(card).findByText(/1 of 3 discovered tools allowed/)).toBeTruthy();
+  });
+
+  it('requires a fresh selection when another operator revokes a tool', async () => {
+    daemon.data.applicationToolGrants.app_github = ['github_update'];
+    await renderApplications();
+    const card = within(installedCard('app_github'));
+    await card.findByText(/1 of 3 discovered tools allowed/);
+    fireEvent.click(card.getByRole('checkbox', { name: 'Allow github_search' }));
+    daemon.data.applicationToolGrants.app_github = [];
+    fireEvent.click(card.getByRole('button', { name: 'Save tool permissions' }));
+    const reload = await card.findByRole('button', { name: 'Reload permissions' });
+    expect(daemon.data.applicationToolGrants.app_github).toEqual([]);
+    expect(card.queryByRole('button', { name: 'Retry save' })).toBeNull();
+    fireEvent.click(reload);
+    await card.findByText(/0 of 3 discovered tools allowed/);
+    expect((card.getByRole('checkbox', { name: 'Allow github_update' }) as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(card.getByRole('checkbox', { name: 'Allow github_search' }));
+    fireEvent.click(card.getByRole('button', { name: 'Save tool permissions' }));
+    await card.findByText(/1 of 3 discovered tools allowed/);
+    expect(daemon.data.applicationToolGrants.app_github).toEqual(['github_search']);
   });
 
   it('keeps demo tool permissions local without real agent-tool calls', async () => {

@@ -222,8 +222,29 @@ impl Database {
         tool_names: &[String],
         wiring_hash: &str,
     ) -> DbResult<bool> {
+        self.replace_application_agent_tools_if_unchanged(
+            application_id,
+            expected_updated_at,
+            tool_names,
+            wiring_hash,
+            None,
+        )
+        .await
+    }
+
+    pub async fn replace_application_agent_tools_if_unchanged(
+        &self,
+        application_id: &str,
+        expected_updated_at: DateTime<Utc>,
+        tool_names: &[String],
+        wiring_hash: &str,
+        expected_tools: Option<&[String]>,
+    ) -> DbResult<bool> {
         validate_tool_names(tool_names)?;
         validate_wiring_hash(wiring_hash)?;
+        if let Some(expected) = expected_tools {
+            validate_tool_names(expected)?;
+        }
         let expected = expected_updated_at.to_rfc3339();
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let current: Option<String> =
@@ -233,6 +254,21 @@ impl Database {
                 .await?;
         if current.as_deref() != Some(expected.as_str()) {
             return Ok(false);
+        }
+        if let Some(expected) = expected_tools {
+            let stored: Vec<String> = sqlx::query_scalar(
+                "SELECT tool_name FROM application_agent_tool_grants
+                 WHERE application_id = ? AND wiring_hash = ? ORDER BY tool_name",
+            )
+            .bind(application_id)
+            .bind(wiring_hash)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+            expected.sort_unstable();
+            if stored != expected {
+                return Ok(false);
+            }
         }
         sqlx::query("DELETE FROM application_agent_tool_grants WHERE application_id = ?")
             .bind(application_id)

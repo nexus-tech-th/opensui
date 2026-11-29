@@ -11,6 +11,7 @@ import { useWorkspace, WorkspaceProvider, type ConnectionMode } from '../state/w
 import type {
   Agent,
   ApplicationCatalogEntry,
+  ApplicationToolGrantSnapshot,
   AttentionItem,
   CreateApplicationRequest,
   InstalledApplication,
@@ -514,9 +515,16 @@ export function createFakeDaemon() {
           return json({ tools: [...new Set(data.applicationToolGrants[applicationId] ?? [])].sort() });
         }
         if (call.method === 'PUT') {
-          const body = (call.body ?? {}) as { tools?: unknown };
+          const body = (call.body ?? {}) as { tools?: unknown; if_current?: ApplicationToolGrantSnapshot };
           if (!Array.isArray(body.tools) || body.tools.some((tool) => typeof tool !== 'string' || !tool)) {
             return json({ error: 'tools_must_be_exact_names' }, 400);
+          }
+          if (body.if_current) {
+            const granted = [...(data.applicationToolGrants[applicationId] ?? [])].sort();
+            if (body.if_current.application_revision !== application.updated_at
+              || JSON.stringify([...body.if_current.tools].sort()) !== JSON.stringify(granted)) {
+              return json({ error: 'tool_permissions_changed' }, 409);
+            }
           }
           const tools = [...new Set(body.tools as string[])].sort();
           if (tools.some((name) => !application.discovered_tools.some((tool) => tool.name === name))) {

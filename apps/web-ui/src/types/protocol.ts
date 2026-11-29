@@ -500,6 +500,11 @@ export interface ApplicationAgentToolPermissions {
   tools: string[];
 }
 
+export interface ApplicationToolGrantSnapshot {
+  application_revision: string;
+  tools: string[];
+}
+
 export interface ProviderAuthSessionPublic {
   session_id: string;
   instance_id: string;

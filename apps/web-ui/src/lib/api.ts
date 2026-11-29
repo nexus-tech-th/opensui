@@ -6,6 +6,7 @@ import type {
   AcpSyncReportDto,
   Agent,
   ApplicationAgentToolPermissions,
+  ApplicationToolGrantSnapshot,
   ApplicationCatalogEntry,
   ApplicationToolSummary,
   CallApplicationToolRequest,
@@ -841,9 +842,10 @@ export const api = {
     ),
   getApplicationAgentTools: (appId: string) =>
     request<ApplicationAgentToolPermissions>(`/api/applications/${encodeId(appId)}/agent-tools`),
-  putApplicationAgentTools: (appId: string, tools: string[]) =>
+  putApplicationAgentTools: (appId: string, tools: string[], snapshot: ApplicationToolGrantSnapshot) =>
     put<ApplicationAgentToolPermissions>(`/api/applications/${encodeId(appId)}/agent-tools`, {
       tools: [...new Set(tools)].sort(),
+      if_current: snapshot,
     }),
   callApplicationTool: (appId: string, body: CallApplicationToolRequest) =>
     post<{ tool_name: string; result: unknown; is_error: boolean }>(`/api/applications/${encodeId(appId)}/call`, body),
