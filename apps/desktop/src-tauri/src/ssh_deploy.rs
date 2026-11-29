@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -27,7 +27,8 @@ const INSTALL_LOG_TRUNCATED_LINE: &str =
 const TUNNEL_STOP_GRACE: Duration = Duration::from_millis(700);
 const TUNNEL_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const TUNNEL_STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const TUNNEL_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+const TUNNEL_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const TUNNEL_HEALTH_RESPONSE_LIMIT_BYTES: u64 = 8 * 1024;
 const TUNNEL_STDERR_CAPTURE_LIMIT_BYTES: usize = 8 * 1024;
 const TUNNEL_STDERR_JOIN_GRACE: Duration = Duration::from_millis(250);
 const INSTALL_READER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -806,7 +807,7 @@ pub fn probe_ssh_host_with_ssh_binary(target: &str, ssh_binary: &Path) -> SshHos
         .arg("-o")
         .arg("ConnectTimeout=8")
         .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
+        .arg("StrictHostKeyChecking=yes")
         .arg("--")
         .arg(target)
         .arg(REMOTE_PROBE_SCRIPT)
@@ -950,7 +951,7 @@ fn probe_hint_for_failure(target: &str, stderr: &str, timed_out: bool) -> String
         )
     } else if lower.contains("host key verification failed") {
         format!(
-            "The host key for `{target}` is not trusted yet. Connect once in a terminal with `ssh {target}` and verify the fingerprint, then retry."
+            "Host key is not yet in ~/.ssh/known_hosts. Verify the server's fingerprint once in a terminal with `ssh {target}` before probing, installing, or opening a tunnel. If the host key changed unexpectedly, do not trust it until you verify it with the server operator."
         )
     } else if lower.contains("could not resolve hostname")
         || lower.contains("name or service not known")
@@ -1591,7 +1592,8 @@ impl SshTunnelSupervisor {
         if remote_port == 0 {
             return Err("remote tunnel port must be between 1 and 65535".to_owned());
         }
-        if let Some(local_port) = local_port {
+        let requested_local_port = local_port.filter(|port| *port != 0);
+        if let Some(local_port) = requested_local_port {
             if local_port < 1024 {
                 return Err(
                     "local tunnel bind ports below 1024 are privileged and are not allowed"
@@ -1620,7 +1622,7 @@ impl SshTunnelSupervisor {
                 .collect::<HashSet<_>>()
         };
 
-        let local_port = match local_port {
+        let local_port = match requested_local_port {
             Some(port) => port,
             None => select_free_loopback_port(&excluded_ports)?,
         };
@@ -1773,6 +1775,60 @@ struct StartedTunnelChild {
     stderr_reader: Option<TunnelStderrCapture>,
 }
 
+enum TunnelHealthProbeOutcome {
+    Ready,
+    NotReady,
+    Rejected(String),
+}
+
+fn probe_tunnel_health(local_port: u16) -> TunnelHealthProbeOutcome {
+    let health_url = url::Url::parse(&format!("http://127.0.0.1:{local_port}/health"))
+        .expect("a numeric loopback tunnel port always forms a valid health URL");
+    match crate::loopback_http::request_with_response_limit(
+        "GET",
+        &health_url,
+        None,
+        None,
+        TUNNEL_HEALTH_PROBE_TIMEOUT,
+        TUNNEL_HEALTH_RESPONSE_LIMIT_BYTES,
+    ) {
+        Ok(response) if is_opensui_tunnel_health_response(&response) => {
+            TunnelHealthProbeOutcome::Ready
+        }
+        Ok(response) => TunnelHealthProbeOutcome::Rejected(format!(
+            "HTTP {} did not identify as an OpenSUI daemon health response",
+            response.status
+        )),
+        Err(crate::loopback_http::LoopbackHttpError::Connect(source))
+            if matches!(
+                source.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            TunnelHealthProbeOutcome::NotReady
+        }
+        Err(error) => {
+            TunnelHealthProbeOutcome::Rejected(format!("OpenSUI health probe failed: {error}"))
+        }
+    }
+}
+
+fn is_opensui_tunnel_health_response(
+    response: &crate::loopback_http::LoopbackHttpResponse,
+) -> bool {
+    if response.status != 200 {
+        return false;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+        return false;
+    };
+    body.get("status").and_then(serde_json::Value::as_str) == Some("ok")
+        && matches!(
+            body.get("service").and_then(serde_json::Value::as_str),
+            Some("opensui") | Some("opensui-server")
+        )
+}
+
 fn spawn_tunnel_child_when_ready(
     command: &mut Command,
     local_port: u16,
@@ -1789,7 +1845,6 @@ fn spawn_tunnel_child_when_ready(
         .take()
         .map(|stderr| spawn_tunnel_stderr_capture(stderr, TUNNEL_STDERR_CAPTURE_LIMIT_BYTES));
     let started_at = Instant::now();
-    let probe_address = SocketAddr::from(([127, 0, 0, 1], local_port));
 
     loop {
         match child.try_wait() {
@@ -1814,8 +1869,8 @@ fn spawn_tunnel_child_when_ready(
             return Err(tunnel_start_timeout_error(local_port, &stderr));
         }
 
-        if TcpStream::connect_timeout(&probe_address, TUNNEL_STARTUP_PROBE_TIMEOUT).is_ok() {
-            match child.try_wait() {
+        match probe_tunnel_health(local_port) {
+            TunnelHealthProbeOutcome::Ready => match child.try_wait() {
                 Ok(Some(status)) => {
                     kill_tunnel_process_group(&mut child);
                     let stderr = capture_tunnel_stderr(stderr_reader);
@@ -1834,7 +1889,13 @@ fn spawn_tunnel_child_when_ready(
                         "failed to inspect ssh tunnel after 127.0.0.1:{local_port} opened: {error}: {stderr}"
                     ));
                 }
+            },
+            TunnelHealthProbeOutcome::Rejected(reason) => {
+                kill_tunnel_process_group(&mut child);
+                let stderr = capture_tunnel_stderr(stderr_reader);
+                return Err(tunnel_start_health_error(local_port, &reason, &stderr));
             }
+            TunnelHealthProbeOutcome::NotReady => {}
         }
 
         thread::sleep(TUNNEL_STARTUP_POLL_INTERVAL);
@@ -1852,6 +1913,17 @@ fn capture_tunnel_stderr(stderr_reader: Option<TunnelStderrCapture>) -> String {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+fn tunnel_start_health_error(local_port: u16, reason: &str, stderr: &str) -> String {
+    let stderr_detail = if stderr.is_empty() {
+        String::new()
+    } else {
+        format!("; ssh stderr: {stderr}")
+    };
+    format!(
+        "refusing to trust the listener on 127.0.0.1:{local_port}: {reason}; the SSH tunnel child was terminated{stderr_detail}"
+    )
 }
 
 fn tunnel_start_exit_error(local_port: u16, status: ExitStatus, stderr: &str) -> String {
@@ -2561,9 +2633,20 @@ s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", int(sys.argv[1])))
 s.listen(16)
+health_body = b"{\"status\":\"ok\",\"service\":\"opensui\",\"version\":\"0.1.0\"}"
 while True:
     connection, _ = s.accept()
-    connection.close()
+    try:
+        connection.settimeout(1)
+        request = connection.recv(8192)
+        if request.startswith(b"GET /health "):
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + health_body)
+        else:
+            connection.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{}")
+    except OSError:
+        pass
+    finally:
+        connection.close()
 ' "$local_port"
 "#
     }
@@ -2643,10 +2726,13 @@ while True:
                 "-o",
                 "ConnectTimeout=8",
                 "-o",
-                "StrictHostKeyChecking=accept-new",
+                "StrictHostKeyChecking=yes",
                 "--"
             ]
         );
+        assert!(!args
+            .iter()
+            .any(|argument| argument == "StrictHostKeyChecking=accept-new"));
         assert_eq!(args[7], "server");
         assert!(args[8].contains("OPENSUI_PROBE_OS"));
         assert!(args[8].contains("OPENSUI_PROBE_DAEMON_HEALTHY"));
@@ -2688,6 +2774,27 @@ while True:
         let hint = result.hint.expect("authentication hint is present");
         assert!(hint.contains("ssh-copy-id user@server"));
         assert!(hint.contains("IdentityFile"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_ssh_host_host_key_failure_gives_manual_verification_hint() {
+        let temp = TestTempDir::new("probe-host-key");
+        let fake = write_fake_ssh(
+            &temp.path,
+            "echo 'Host key verification failed.' >&2\nexit 255\n",
+        );
+
+        let result = probe_ssh_host_with_ssh_binary("user@server", &fake);
+        assert!(!result.reachable);
+        assert!(result
+            .error
+            .expect("host key error is present")
+            .contains("Host key verification failed"));
+        let hint = result.hint.expect("host key guidance hint is present");
+        assert!(hint.contains("Host key is not yet in ~/.ssh/known_hosts"));
+        assert!(hint.contains("ssh user@server"));
+        assert!(hint.contains("before probing, installing, or opening a tunnel"));
     }
 
     #[cfg(unix)]
@@ -3222,6 +3329,48 @@ exit 0
         assert!(supervisor.list_tunnels().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_rejects_rogue_non_opensui_listener_and_reaps_child() {
+        let temp = TestTempDir::new("tunnel-rogue-listener");
+        let pid_file = temp.path.join("rogue-ssh.pid");
+        let rogue_listener = fake_ssh_tunnel_listener_body().replace(
+            "opensui\\\",\\\"version",
+            "definitely-not-opensui\\\",\\\"version",
+        );
+        assert!(rogue_listener.contains("definitely-not-opensui"));
+        let fake = write_fake_ssh(
+            &temp.path,
+            &format!(
+                "printf '%s' \"$$\" > {}\n{}",
+                shell_quote_path(&pid_file),
+                rogue_listener
+            ),
+        );
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+
+        let error = supervisor
+            .start_tunnel("rogue-listener", None, Some(4310))
+            .expect_err("a non-OpenSUI listener must never be trusted as a tunnel");
+
+        assert!(
+            error.contains("refusing to trust the listener")
+                && error.contains("did not identify as an OpenSUI daemon health response"),
+            "unexpected rogue listener error: {error}"
+        );
+        assert!(supervisor.list_tunnels().is_empty());
+        let pid = fs::read_to_string(&pid_file)
+            .expect("rogue fake ssh pid was captured")
+            .trim()
+            .parse::<u32>()
+            .expect("rogue fake ssh pid is numeric");
+        #[cfg(target_os = "linux")]
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "rogue tunnel child pid {pid} was not killed and reaped"
+        );
+    }
+
     #[test]
     fn tunnel_supervisor_rejects_invalid_targets_zero_remote_and_privileged_local_ports() {
         let supervisor = SshTunnelSupervisor::with_ssh_binary(Path::new("definitely-not-ssh"));
@@ -3230,7 +3379,25 @@ exit 0
             .is_err());
         assert!(supervisor.start_tunnel("server", None, Some(0)).is_err());
         assert!(supervisor.start_tunnel("server", Some(1023), None).is_err());
-        assert!(supervisor.start_tunnel("server", Some(0), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tunnel_supervisor_treats_zero_local_port_as_safe_automatic_selection() {
+        let temp = TestTempDir::new("tunnel-zero-local-port");
+        let fake = write_fake_ssh(&temp.path, fake_ssh_tunnel_listener_body());
+        let supervisor = SshTunnelSupervisor::with_ssh_binary(&fake);
+
+        let info = supervisor
+            .start_tunnel("server", Some(0), None)
+            .expect("zero local port selects a safe ephemeral loopback port");
+
+        assert!(info.local_port >= 1024);
+        assert_eq!(
+            info.local_url,
+            format!("http://127.0.0.1:{}", info.local_port)
+        );
+        assert!(supervisor.stop_tunnel("server").expect("tunnel stops"));
     }
 
     #[cfg(unix)]
@@ -3384,6 +3551,11 @@ s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", port))
 s.listen(4)
 conn, _ = s.accept()
+conn.settimeout(1)
+request = conn.recv(8192)
+if request.startswith(b"GET /health "):
+    body = b"{{\"status\":\"ok\",\"service\":\"opensui\",\"version\":\"0.1.0\"}}"
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
 conn.close()
 s.close()
 time.sleep(0.15)
@@ -3419,6 +3591,41 @@ exit 0
                 !Path::new(&format!("/proc/{descendant_pid}")).exists(),
                 "descendant pid {descendant_pid} survived natural-exit reap cleanup"
             );
+        }
+    }
+
+    #[test]
+    fn tunnel_health_response_requires_http_200_ok_opensui_identity() {
+        for body in [
+            br#"{"status":"ok","service":"opensui","version":"0.1.0"}"#.as_slice(),
+            br#"{"status":"ok","service":"opensui-server","version":"0.1.0"}"#.as_slice(),
+        ] {
+            assert!(is_opensui_tunnel_health_response(
+                &crate::loopback_http::LoopbackHttpResponse {
+                    status: 200,
+                    body: body.to_vec(),
+                }
+            ));
+        }
+
+        for (status, body) in [
+            (401, br#"{"status":"ok","service":"opensui"}"#.as_slice()),
+            (
+                200,
+                br#"{"status":"ok","service":"definitely-not-opensui"}"#.as_slice(),
+            ),
+            (
+                200,
+                br#"{"status":"degraded","service":"opensui"}"#.as_slice(),
+            ),
+            (200, b"not json".as_slice()),
+        ] {
+            assert!(!is_opensui_tunnel_health_response(
+                &crate::loopback_http::LoopbackHttpResponse {
+                    status,
+                    body: body.to_vec(),
+                }
+            ));
         }
     }
 
