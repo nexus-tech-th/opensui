@@ -1,3 +1,4 @@
+pub mod application_credentials;
 pub mod applications;
 pub mod error;
 pub mod pool;
@@ -6,6 +7,9 @@ pub mod providers;
 pub mod repos;
 pub mod stream_batcher;
 
+pub use application_credentials::{
+    ApplicationAgentToolGrant, ApplicationCredentialBinding, NewApplicationCredentialBinding,
+};
 pub use error::{DbError, DbResult};
 pub use pool::Database;
 pub use projects_channels::{

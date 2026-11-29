@@ -1,4 +1,5 @@
 pub mod acp_registry_runtime;
+pub mod applications;
 pub mod control_plane;
 pub mod error;
 pub mod mission_runtime;

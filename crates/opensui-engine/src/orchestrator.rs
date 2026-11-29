@@ -144,6 +144,9 @@ pub struct OrchestratorEngine {
     /// instance update/delete metadata changes.
     pub(crate) turn_provider_credential_names:
         std::sync::Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// Serializes operator PATCH/DELETE credential binding read-modify-write cycles.
+    /// Network and subprocess MCP I/O deliberately occurs outside this lock.
+    pub(crate) application_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// RAII cleanup for a turn's cancellation registration: once the turn ends (for any
@@ -458,6 +461,7 @@ impl OrchestratorEngine {
             provider_api_key_ids: std::sync::RwLock::new(provider_api_key_ids),
             provider_api_key_index_path,
             turn_provider_credential_names: std::sync::Mutex::new(HashMap::new()),
+            application_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -5049,6 +5053,24 @@ impl ControlPlaneBackend for OrchestratorEngine {
             .await
             .map(|v| self.redaction().redact_json(&v))
     }
+
+    async fn list_applications_for_session(
+        &self,
+        claims: &SessionClaims,
+    ) -> Result<Vec<serde_json::Value>, McpError> {
+        self.list_applications_for_session_impl(claims).await
+    }
+
+    async fn call_application_tool_for_session(
+        &self,
+        claims: &SessionClaims,
+        application_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.call_application_tool_for_session_impl(claims, application_id, tool_name, arguments)
+            .await
+    }
 }
 
 /// Newtype wrapper enabling `Arc<OrchestratorEngine>` to implement `ControlPlaneBackend`
@@ -5295,6 +5317,30 @@ impl ControlPlaneBackend for EngineMcpBackend {
         args: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
         ControlPlaneBackend::quota_probe(self.0.as_ref(), caller, args).await
+    }
+
+    async fn list_applications_for_session(
+        &self,
+        claims: &SessionClaims,
+    ) -> Result<Vec<serde_json::Value>, McpError> {
+        ControlPlaneBackend::list_applications_for_session(self.0.as_ref(), claims).await
+    }
+
+    async fn call_application_tool_for_session(
+        &self,
+        claims: &SessionClaims,
+        application_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        ControlPlaneBackend::call_application_tool_for_session(
+            self.0.as_ref(),
+            claims,
+            application_id,
+            tool_name,
+            arguments,
+        )
+        .await
     }
 
     async fn project_list(&self, caller: &SessionClaims) -> Result<serde_json::Value, McpError> {

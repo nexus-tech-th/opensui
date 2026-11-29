@@ -18,42 +18,8 @@ impl Database {
         application: &InstalledApplication,
     ) -> DbResult<InstalledApplication> {
         validate_application(application)?;
-        let encoded = ApplicationRowEncoding::try_from(application)?;
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query(
-            r#"
-            INSERT INTO applications (
-                id, slug, name, tagline, category, transport, url, command, args_json,
-                auth_kind, credential_keys_json, header_prefixes_json, has_credentials,
-                enabled, status, agent_access_mode, allowed_agent_ids_json,
-                discovered_tools_json, last_probed_at, last_error, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&application.id)
-        .bind(&application.slug)
-        .bind(&application.name)
-        .bind(&application.tagline)
-        .bind(&application.category)
-        .bind(application.transport.as_str())
-        .bind(&application.url)
-        .bind(&application.command)
-        .bind(&encoded.args_json)
-        .bind(application.auth_kind.as_str())
-        .bind(&encoded.credential_keys_json)
-        .bind(&encoded.header_prefixes_json)
-        .bind(application.has_credentials as i64)
-        .bind(application.enabled as i64)
-        .bind(application.status.as_str())
-        .bind(application.agent_access_mode.as_str())
-        .bind(&encoded.allowed_agent_ids_json)
-        .bind(&encoded.discovered_tools_json)
-        .bind(application.last_probed_at.map(|d| d.to_rfc3339()))
-        .bind(&application.last_error)
-        .bind(application.created_at.to_rfc3339())
-        .bind(application.updated_at.to_rfc3339())
-        .execute(&mut *tx)
-        .await?;
+        insert_application_row(&mut tx, application).await?;
         tx.commit().await?;
         self.get_application(&application.id).await
     }
@@ -125,44 +91,9 @@ impl Database {
         application: &InstalledApplication,
     ) -> DbResult<InstalledApplication> {
         validate_application(application)?;
-        let encoded = ApplicationRowEncoding::try_from(application)?;
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let result = sqlx::query(
-            r#"
-            UPDATE applications SET
-                slug = ?, name = ?, tagline = ?, category = ?, transport = ?, url = ?,
-                command = ?, args_json = ?, auth_kind = ?, credential_keys_json = ?,
-                header_prefixes_json = ?, has_credentials = ?, enabled = ?, status = ?,
-                agent_access_mode = ?, allowed_agent_ids_json = ?, discovered_tools_json = ?,
-                last_probed_at = ?, last_error = ?, created_at = ?, updated_at = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(&application.slug)
-        .bind(&application.name)
-        .bind(&application.tagline)
-        .bind(&application.category)
-        .bind(application.transport.as_str())
-        .bind(&application.url)
-        .bind(&application.command)
-        .bind(&encoded.args_json)
-        .bind(application.auth_kind.as_str())
-        .bind(&encoded.credential_keys_json)
-        .bind(&encoded.header_prefixes_json)
-        .bind(application.has_credentials as i64)
-        .bind(application.enabled as i64)
-        .bind(application.status.as_str())
-        .bind(application.agent_access_mode.as_str())
-        .bind(&encoded.allowed_agent_ids_json)
-        .bind(&encoded.discovered_tools_json)
-        .bind(application.last_probed_at.map(|d| d.to_rfc3339()))
-        .bind(&application.last_error)
-        .bind(application.created_at.to_rfc3339())
-        .bind(application.updated_at.to_rfc3339())
-        .bind(&application.id)
-        .execute(&mut *tx)
-        .await?;
-        if result.rows_affected() == 0 {
+        let rows_affected = update_application_row(&mut tx, application).await?;
+        if rows_affected == 0 {
             return Err(DbError::NotFound(format!("application {}", application.id)));
         }
         tx.commit().await?;
@@ -208,6 +139,52 @@ impl Database {
         self.get_application(application_id).await
     }
 
+    /// Persist a probe only when the application row is still the exact snapshot that
+    /// initiated network/process I/O. A concurrent PATCH/DELETE changes `updated_at` (or
+    /// removes the row), causing this method to return `Ok(None)` instead of letting a
+    /// stale probe overwrite newer operator intent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_application_probe_if_current(
+        &self,
+        application_id: &str,
+        expected_updated_at: DateTime<Utc>,
+        status: ApplicationStatus,
+        discovered_tools: Vec<ApplicationToolSummary>,
+        probed_at: DateTime<Utc>,
+        last_error: Option<&str>,
+    ) -> DbResult<Option<InstalledApplication>> {
+        if discovered_tools.len() > 256 {
+            return Err(DbError::InvalidInput(
+                "application probe cannot persist more than 256 tools".into(),
+            ));
+        }
+        let tools_json = serde_json::to_string(&discovered_tools)?;
+        let probed = probed_at.to_rfc3339();
+        let expected = expected_updated_at.to_rfc3339();
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE applications
+            SET status = ?, discovered_tools_json = ?, last_probed_at = ?, last_error = ?, updated_at = ?
+            WHERE id = ? AND updated_at = ?
+            "#,
+        )
+        .bind(status.as_str())
+        .bind(&tools_json)
+        .bind(&probed)
+        .bind(last_error)
+        .bind(&probed)
+        .bind(application_id)
+        .bind(&expected)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_application(application_id).await.map(Some)
+    }
+
     pub async fn delete_application(&self, application_id: &str) -> DbResult<bool> {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query("DELETE FROM applications WHERE id = ?")
@@ -217,6 +194,95 @@ impl Database {
         tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
+}
+
+pub(crate) async fn insert_application_row(
+    tx: &mut sqlx::SqliteConnection,
+    application: &InstalledApplication,
+) -> DbResult<()> {
+    let encoded = ApplicationRowEncoding::try_from(application)?;
+    sqlx::query(
+        r#"
+        INSERT INTO applications (
+            id, slug, name, tagline, category, transport, url, command, args_json,
+            auth_kind, credential_keys_json, header_prefixes_json, has_credentials,
+            enabled, status, agent_access_mode, allowed_agent_ids_json,
+            discovered_tools_json, last_probed_at, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&application.id)
+    .bind(&application.slug)
+    .bind(&application.name)
+    .bind(&application.tagline)
+    .bind(&application.category)
+    .bind(application.transport.as_str())
+    .bind(&application.url)
+    .bind(&application.command)
+    .bind(&encoded.args_json)
+    .bind(application.auth_kind.as_str())
+    .bind(&encoded.credential_keys_json)
+    .bind(&encoded.header_prefixes_json)
+    .bind(application.has_credentials as i64)
+    .bind(application.enabled as i64)
+    .bind(application.status.as_str())
+    .bind(application.agent_access_mode.as_str())
+    .bind(&encoded.allowed_agent_ids_json)
+    .bind(&encoded.discovered_tools_json)
+    .bind(application.last_probed_at.map(|d| d.to_rfc3339()))
+    .bind(&application.last_error)
+    .bind(application.created_at.to_rfc3339())
+    .bind(application.updated_at.to_rfc3339())
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn update_application_row(
+    tx: &mut sqlx::SqliteConnection,
+    application: &InstalledApplication,
+) -> DbResult<u64> {
+    let encoded = ApplicationRowEncoding::try_from(application)?;
+    let result = sqlx::query(
+        r#"
+        UPDATE applications SET
+            slug = ?, name = ?, tagline = ?, category = ?, transport = ?, url = ?,
+            command = ?, args_json = ?, auth_kind = ?, credential_keys_json = ?,
+            header_prefixes_json = ?, has_credentials = ?, enabled = ?, status = ?,
+            agent_access_mode = ?, allowed_agent_ids_json = ?, discovered_tools_json = ?,
+            last_probed_at = ?, last_error = ?, created_at = ?, updated_at = ?
+        WHERE id = ?
+        "#,
+    )
+    .bind(&application.slug)
+    .bind(&application.name)
+    .bind(&application.tagline)
+    .bind(&application.category)
+    .bind(application.transport.as_str())
+    .bind(&application.url)
+    .bind(&application.command)
+    .bind(&encoded.args_json)
+    .bind(application.auth_kind.as_str())
+    .bind(&encoded.credential_keys_json)
+    .bind(&encoded.header_prefixes_json)
+    .bind(application.has_credentials as i64)
+    .bind(application.enabled as i64)
+    .bind(application.status.as_str())
+    .bind(application.agent_access_mode.as_str())
+    .bind(&encoded.allowed_agent_ids_json)
+    .bind(&encoded.discovered_tools_json)
+    .bind(application.last_probed_at.map(|d| d.to_rfc3339()))
+    .bind(&application.last_error)
+    .bind(application.created_at.to_rfc3339())
+    .bind(application.updated_at.to_rfc3339())
+    .bind(&application.id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+pub(crate) fn validate_application_row(application: &InstalledApplication) -> DbResult<()> {
+    validate_application(application)
 }
 
 struct ApplicationRowEncoding {
@@ -497,7 +563,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 17);
+        assert_eq!(migration_count, 19);
 
         let columns = sqlx::query("PRAGMA table_info(applications)")
             .fetch_all(db.pool())
