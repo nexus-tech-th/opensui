@@ -432,6 +432,18 @@ describe('interactive playbook runner', () => {
     expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(0);
   });
 
+  it('lets ordinary inputs that merely contain credential words through', async () => {
+    daemon.on('GET /api/playbooks', () => json([playbook()]));
+    await renderLive(<PlaybooksView />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
+    fireEvent.change(screen.getByLabelText(/JSON inputs/), {
+      target: { value: '{"token_budget":4096,"max_tokens":2048,"secretary_name":"Mizu","password_hint":"ask Kori","note":"Bearer authentication is disabled"}' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1));
+  });
+
   it('keeps invalid playbooks disabled with an honest PIR graph hint', async () => {
     daemon.on('GET /api/playbooks', () => json([playbook({ id: 'pb_invalid', is_valid: false })]));
     await renderLive(<PlaybooksView />);

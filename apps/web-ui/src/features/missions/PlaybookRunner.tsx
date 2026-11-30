@@ -72,17 +72,23 @@ function RunReport({ result }: { result: PlaybookRunResponseDto }) {
   );
 }
 
-// A UX guard only: the daemon must enforce the same rule. Keys match as whole words in any casing or
-// separator style, so `aws_secret_access_key`, `githubToken` and `X-Api-Key` are all caught.
-const SENSITIVE_KEY_WORDS = /(?:^|_)(?:secret|secrets|api_?key|apikey|password|passwd|pwd|token|tokens|access_?key|private_?key|session_?key|credential|credentials|authorization|cookie|bearer)(?:_|$)/;
-const SENSITIVE_KEY_SUFFIX = /(?:secret|token|password|apikey|privatekey|accesskey)$/;
+// A UX guard only: the daemon enforces the same rule. A key is sensitive when its last word (or last
+// two words) names a credential, in any casing or separator style: `deploy_token`, `client_secret`,
+// `githubToken`, `X-Api-Key` and `aws_secret_access_key` are caught, while `token_budget`,
+// `max_tokens`, `secretary_name` and `password_hint` are ordinary inputs.
+const SENSITIVE_LAST_WORDS = new Set(['secret', 'secrets', 'token', 'password', 'passwd', 'pwd', 'credential', 'credentials', 'authorization', 'cookie', 'bearer', 'apikey']);
+const SENSITIVE_LAST_PAIRS = new Set(['api key', 'access key', 'private key', 'secret key', 'session key']);
 const SENSITIVE_INPUT_KEY = {
   test(key: string): boolean {
-    const words = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/[^a-z0-9]+/g, '_');
-    return SENSITIVE_KEY_WORDS.test(words) || SENSITIVE_KEY_SUFFIX.test(words.replace(/_/g, ''));
+    const words = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    if (words.length === 0) return false;
+    const last = words[words.length - 1];
+    return SENSITIVE_LAST_WORDS.has(last) || (words.length > 1 && SENSITIVE_LAST_PAIRS.has(`${words[words.length - 2]} ${last}`));
   },
 };
-const SENSITIVE_INPUT_VALUE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,})/i;
+// Bearer/Basic only counts when what follows looks like a credential (long, letters and digits), so
+// prose such as "Bearer authentication is disabled" is not mistaken for one.
+const SENSITIVE_INPUT_VALUE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|xoxe\.xox[a-z]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:bearer|basic)\s+(?=[A-Za-z0-9._~+/=-]*\d)(?=[A-Za-z0-9._~+/=-]*[A-Za-z])[A-Za-z0-9._~+/=-]{16,})/i;
 
 function isVaultRef(value: unknown): boolean {
   return typeof value === 'string' && /^(?:opensui-secret:\/\/|sec_)/.test(value.trim());
