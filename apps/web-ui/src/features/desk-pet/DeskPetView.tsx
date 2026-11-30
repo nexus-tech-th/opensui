@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FocusEvent, type KeyboardEvent, type PointerEvent, type RefObject } from 'react';
-import { CirclePause, ExternalLink } from 'lucide-react';
+import { ArrowRight, CirclePause, ExternalLink } from 'lucide-react';
 import { DropletView, SharedDropletCanvas } from '../../components/sui-droplet-3d';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { api } from '../../lib/api';
 import { defaultDroplet } from '../../lib/demo-data';
 import { invokeTauri, isTauriRuntime, startWindowDrag } from '../../lib/tauri';
+import { AWAY_LABELS, deskPetDestination, pauseHint } from './destination';
 import { useDeskPetStatus } from './useDeskPetStatus';
 
 const DRAG_THRESHOLD_PX = 4;
@@ -38,13 +39,17 @@ function activateFromKeyboard(event: KeyboardEvent<HTMLButtonElement>, action: (
 
 /**
  * The whole 180×180 floating window: one sculptural droplet on a transparent background, reacting
- * to the workspace. Drag it to move the desktop window; tap it for a one-line status peek.
+ * to the workspace. Drag it to move the desktop window; tap it for a one-line status peek, and
+ * follow the peek (or double-click) through to whatever the droplet is showing.
  */
 export function DeskPetView() {
   const rootRef = useRef<HTMLElement>(null);
+  const bodyRef = useRef<HTMLButtonElement>(null);
   const pet = useDeskPetStatus();
   const reducedMotion = useReducedMotion();
   const [peek, setPeek] = useState(false);
+  /** The peek stays up while its link is hovered or focused, so it cannot vanish mid-tap. */
+  const [peekHeld, setPeekHeld] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [focusWithin, setFocusWithin] = useState(false);
@@ -65,10 +70,14 @@ export function DeskPetView() {
   }, []);
 
   useEffect(() => {
-    if (!peek) return;
+    if (!peek || peekHeld) return;
     const timer = window.setTimeout(() => setPeek(false), PEEK_MS);
     return () => window.clearTimeout(timer);
-  }, [peek, pet.caption]);
+  }, [peek, peekHeld, pet.caption]);
+
+  useEffect(() => {
+    if (!peek) setPeekHeld(false);
+  }, [peek]);
 
   const onPointerDown = (event: PointerEvent) => {
     if (event.button !== 0) return;
@@ -95,6 +104,9 @@ export function DeskPetView() {
     setGrabbing(false);
   };
 
+  const destination = deskPetDestination(pet);
+  const destinationHash = destination.hash;
+
   const openMainWindow = useCallback(async () => {
     if (isTauriRuntime()) {
       try {
@@ -106,9 +118,9 @@ export function DeskPetView() {
     }
     const url = new URL(window.location.href);
     url.searchParams.delete('mode');
-    url.hash = '';
+    url.hash = destinationHash;
     window.location.assign(url.toString());
-  }, []);
+  }, [destinationHash]);
 
   const pauseDisabled = pauseBusy || pet.focus === null || ['connecting', 'offline', 'locked', 'paused'].includes(pet.mood);
   const refreshDeskPet = pet.refresh;
@@ -131,6 +143,7 @@ export function DeskPetView() {
   };
 
   const countLabel = pet.attentionCount > 99 ? '99+' : String(pet.attentionCount);
+  const awayLabel = AWAY_LABELS[pet.mood];
   const controlsStyle: CSSProperties = {
     position: 'fixed',
     top: 10,
@@ -156,6 +169,13 @@ export function DeskPetView() {
       className="desk-pet"
       data-testid="desk-pet"
       data-mood={pet.mood}
+      // The desktop window is transparent; a browser tab gets a soft backdrop instead of bare white.
+      data-host={isTauriRuntime() ? 'desktop' : 'browser'}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape' || !peek) return;
+        setPeek(false);
+        bodyRef.current?.focus();
+      }}
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => setHovered(false)}
       onFocus={() => setFocusWithin(true)}
@@ -163,6 +183,7 @@ export function DeskPetView() {
     >
       <span className="desk-pet-glow" aria-hidden />
       <button
+        ref={bodyRef}
         type="button"
         className="desk-pet-body"
         data-grabbing={grabbing}
@@ -219,7 +240,7 @@ export function DeskPetView() {
           type="button"
           style={pauseButtonStyle}
           aria-label="Pause all agents"
-          title="Pause all agents"
+          title={pauseHint(pet)}
           disabled={pauseDisabled}
           aria-busy={pauseBusy}
           onClick={() => void pauseAllAgents()}
@@ -230,8 +251,32 @@ export function DeskPetView() {
         </button>
       </div>
       <span className="desk-pet-grip" aria-hidden />
-      <div role="status" aria-live="polite" className={peek ? 'desk-pet-peek' : 'sr-only'}>
-        {pet.caption}
+      {awayLabel && !peek && (
+        // A napping droplet looks the same whether paused or cut off, so say which.
+        <span className="desk-pet-chip" data-testid="desk-pet-chip" aria-hidden>
+          {awayLabel}
+        </span>
+      )}
+      <div className={peek ? 'desk-pet-peek' : undefined}>
+        <div role="status" aria-live="polite" className={peek ? 'desk-pet-peek-text' : 'sr-only'} title={peek ? pet.caption : undefined}>
+          {pet.caption}
+        </div>
+        {peek && (
+          <button
+            type="button"
+            className="desk-pet-peek-open"
+            aria-label={destination.label}
+            title={destination.label}
+            onClick={() => void openMainWindow()}
+            onPointerEnter={() => setPeekHeld(true)}
+            onPointerLeave={() => setPeekHeld(false)}
+            onFocus={() => setPeekHeld(true)}
+            onBlur={() => setPeekHeld(false)}
+          >
+            {destination.action}
+            <ArrowRight size={12} strokeWidth={2.6} aria-hidden />
+          </button>
+        )}
       </div>
       <SharedDropletCanvas eventSource={rootRef as unknown as RefObject<HTMLElement>} />
     </main>

@@ -1113,14 +1113,20 @@ html.desk-pet-mode #root {
   -webkit-user-select: none;
 }
 
+/* Only outside the desktop shell: there the window itself is see-through. */
+.desk-pet[data-host="browser"] {
+  background: var(--stage-studio);
+}
+
 .desk-pet > .desk-pet-glow,
 .desk-pet > .desk-pet-body {
   grid-area: 1 / 1;
 }
 
 .desk-pet-glow {
-  width: 200px;
-  height: 200px;
+  /* Never wider than the window, or its soft edge is cut into a hard square. */
+  width: min(200px, 100vw, 100vh);
+  height: min(200px, 100vw, 100vh);
   border-radius: 999px;
   background: radial-gradient(closest-side, rgba(96, 205, 255, 0.4), rgba(96, 205, 255, 0.2) 45%, rgba(96, 205, 255, 0.06) 74%, transparent);
   pointer-events: none;
@@ -1175,20 +1181,31 @@ html.desk-pet-mode #root {
 
 .desk-pet-pill {
   position: fixed;
-  top: calc(50% - 74px);
-  right: calc(50% - 74px);
+  top: max(6px, calc(50% - 76px));
+  right: max(6px, calc(50% - 76px));
   z-index: 61;
-  min-width: 22px;
-  height: 22px;
+  min-width: 26px;
+  height: 26px;
   border-radius: 999px;
-  background: #f43f5e;
-  padding: 0 6px;
+  background: #be123c;
+  padding: 0 7px;
   color: #ffffff;
-  font: 600 12px/22px var(--font-sans);
+  font: 700 13px/26px var(--font-sans);
   font-variant-numeric: tabular-nums;
   text-align: center;
   box-shadow: 0 0 0 2px #ffffff, 0 4px 12px rgba(159, 18, 57, 0.35);
   pointer-events: none;
+}
+
+/* A ring that keeps rippling outward until the request is answered. */
+.desk-pet-pill::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border: 2px solid #fb7185;
+  border-radius: inherit;
+  opacity: 0;
+  animation: desk-pet-ping 1.8s ease-out infinite;
 }
 
 /* The little handle that says "you can drag me". */
@@ -1212,24 +1229,94 @@ html.desk-pet-mode #root {
   opacity: 1;
 }
 
-.desk-pet-peek {
+.desk-pet-peek,
+.desk-pet-chip {
   position: fixed;
-  right: 10px;
-  bottom: 14px;
-  left: 10px;
   z-index: 61;
-  overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.94);
-  padding: 5px 10px;
   color: #f8fafc;
-  font: 500 11px/1.4 var(--font-sans);
-  text-align: center;
+  font: 600 11px/1.4 var(--font-sans);
+  box-shadow: 0 8px 20px rgba(2, 6, 23, 0.28);
+}
+
+.desk-pet-peek {
+  right: 8px;
+  bottom: 13px;
+  left: 8px;
+  display: flex;
+  max-width: 264px;
+  margin: 0 auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 3px 3px 11px;
+}
+
+.desk-pet-peek-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  box-shadow: 0 8px 20px rgba(2, 6, 23, 0.28);
+}
+
+.desk-pet-peek-open {
+  display: inline-flex;
+  min-height: 24px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  border-radius: 999px;
+  background: #bae6fd;
+  padding: 0 8px 0 10px;
+  color: #082f49;
+  font: inherit;
+  cursor: pointer;
+}
+
+.desk-pet-peek-open:hover {
+  background: #e0f2fe;
+}
+
+.desk-pet-peek-open:focus-visible,
+.desk-pet-controls button:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 2px;
+}
+
+.desk-pet-chip {
+  bottom: 11px;
+  left: 50%;
+  translate: -50% 0;
+  padding: 2px 10px;
+  white-space: nowrap;
   pointer-events: none;
+}
+
+/* In a widget-sized window a napping droplet makes room, so the state chip never covers it. */
+@media (max-height: 220px) {
+  .desk-pet:is([data-mood="connecting"], [data-mood="offline"], [data-mood="locked"]) .desk-pet-droplet {
+    scale: 0.88;
+    translate: 0 -9px;
+  }
+
+  .desk-pet:is([data-mood="connecting"], [data-mood="offline"], [data-mood="locked"]) .droplet-floor {
+    bottom: calc(12% + 18px);
+  }
+}
+
+/* Touch screens get full-size targets for the two quick controls and the peek link. */
+@media (pointer: coarse) {
+  .desk-pet-controls button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .desk-pet-peek-open {
+    min-height: 44px;
+  }
 }
 
 .desk-pet-sparkles i {
@@ -1244,19 +1331,19 @@ html.desk-pet-mode #root {
 }
 
 .desk-pet-sparkles i:nth-child(1) {
-  top: 30px;
-  left: 28px;
+  top: calc(50% - 60px);
+  left: calc(50% - 62px);
 }
 
 .desk-pet-sparkles i:nth-child(2) {
-  top: 22px;
-  right: 40px;
+  top: calc(50% - 68px);
+  right: calc(50% - 50px);
   animation-delay: 350ms;
 }
 
 .desk-pet-sparkles i:nth-child(3) {
-  right: 22px;
-  bottom: 48px;
+  top: calc(50% + 24px);
+  right: calc(50% - 68px);
   animation-delay: 700ms;
 }
 
@@ -1278,6 +1365,11 @@ html.desk-pet-mode #root {
 @keyframes desk-pet-beckon {
   0%, 100% { transform: scale(0.94); opacity: 0.75; }
   50% { transform: scale(1.06); opacity: 1; }
+}
+
+@keyframes desk-pet-ping {
+  0% { opacity: 0.9; transform: scale(1); }
+  70%, 100% { opacity: 0; transform: scale(1.55); }
 }
 
 @keyframes desk-pet-sparkle {
