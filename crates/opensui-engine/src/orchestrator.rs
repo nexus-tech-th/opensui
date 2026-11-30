@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use opensui_acp::{
     AcpRegistryManager, ContextHandoffService, ProviderAuthManager, ProviderError,
@@ -47,36 +48,7 @@ fn generate_daemon_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Human-readable pairing labels are remote-controlled input. Strip every delimiter that could
-/// reshape the legacy summary sentence before using one in text; structured clients use context.
-fn sanitize_pairing_display_label(label: &str) -> String {
-    let mut out = String::new();
-    let mut pending_space = false;
-    for ch in label.chars() {
-        if ch == '`' || ch.is_control() {
-            pending_space = pending_space || ch.is_whitespace();
-            continue;
-        }
-        if ch.is_whitespace() {
-            pending_space = true;
-            continue;
-        }
-        if pending_space && !out.is_empty() {
-            out.push(' ');
-        }
-        pending_space = false;
-        out.push(ch);
-        if out.chars().count() >= 60 {
-            break;
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        "unnamed device".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
+const CONNECT_PARENT_SCOPES: [&str; 4] = ["full-access", "task-delegate", "read-only", "approval-required"];
 
 fn connect_platform_context_label(platform: &opensui_connect::DevicePlatform) -> String {
     match platform {
@@ -90,25 +62,141 @@ fn connect_platform_context_label(platform: &opensui_connect::DevicePlatform) ->
     }
 }
 
-fn pairing_attention_summary(request: &opensui_connect::RemotePairingApprovalRequest) -> String {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SafePairingMetadata {
+    device_id: String,
+    device_label: String,
+    platform: String,
+    requested_scopes: Vec<String>,
+}
+
+fn contains_pairing_secret_material(value: &str, encoded_psk: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
+    value.contains(encoded_psk) || lowered.contains("opensui://pair") || lowered.contains("psk=")
+}
+
+fn validate_pairing_request_metadata(
+    request: &opensui_connect::RemotePairingApprovalRequest,
+    encoded_psk: &str,
+) -> opensui_connect::ConnectResult<SafePairingMetadata> {
+    let invalid = || opensui_connect::ConnectError::InvalidInput("remote pairing metadata is invalid".into());
+    let device_id = request.device.device_id.trim();
+    if device_id.is_empty()
+        || device_id.len() > 128
+        || !device_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+        || contains_pairing_secret_material(device_id, encoded_psk)
+    {
+        return Err(invalid());
+    }
+    if request.device.label.len() > 120 {
+        return Err(invalid());
+    }
+    let device_label = opensui_connect::sanitize_pairing_display_label(&request.device.label, 60);
+    if device_label.is_empty() || contains_pairing_secret_material(&request.device.label, encoded_psk) {
+        return Err(invalid());
+    }
+    let platform = connect_platform_context_label(&request.device.platform);
+    if platform.is_empty()
+        || platform.len() > 32
+        || !platform.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
+        || contains_pairing_secret_material(&platform, encoded_psk)
+    {
+        return Err(invalid());
+    }
+    if request.requested_scopes.len() > 16 {
+        return Err(invalid());
+    }
+    let mut scopes = Vec::new();
+    for scope in &request.requested_scopes {
+        let scope = scope.trim();
+        if !CONNECT_PARENT_SCOPES.contains(&scope) || contains_pairing_secret_material(scope, encoded_psk) {
+            return Err(invalid());
+        }
+        if !scopes.iter().any(|existing| existing == scope) {
+            scopes.push(scope.to_string());
+        }
+    }
+    if scopes.is_empty() {
+        return Err(invalid());
+    }
+    scopes.sort();
+    Ok(SafePairingMetadata {
+        device_id: device_id.to_string(),
+        device_label,
+        platform,
+        requested_scopes: scopes,
+    })
+}
+
+fn pairing_attention_summary(
+    request: &opensui_connect::RemotePairingApprovalRequest,
+    metadata: &SafePairingMetadata,
+) -> String {
     format!(
         "Remote device `{}` ({}) requests scopes {}. Compare SAS `{}` on both devices before approving.",
-        sanitize_pairing_display_label(&request.device.label),
-        request.device.device_id,
-        request.requested_scopes.join(", "),
+        metadata.device_label,
+        metadata.device_id,
+        metadata.requested_scopes.join(", "),
         request.sas
     )
 }
 
-fn pairing_attention_context(request: &opensui_connect::RemotePairingApprovalRequest) -> serde_json::Value {
+fn pairing_attention_context(
+    request: &opensui_connect::RemotePairingApprovalRequest,
+    metadata: &SafePairingMetadata,
+) -> serde_json::Value {
     json!({
         "type": "device_pairing",
-        "device_id": request.device.device_id.clone(),
-        "device_label": request.device.label.clone(),
-        "platform": connect_platform_context_label(&request.device.platform),
-        "requested_scopes": request.requested_scopes.clone(),
-        "sas": request.sas.clone(),
+        "pairing_session_id": request.pairing_session_id,
+        "device_id": metadata.device_id,
+        "device_label": metadata.device_label,
+        "platform": metadata.platform,
+        "requested_scopes": metadata.requested_scopes,
+        "sas": request.sas,
     })
+}
+
+fn encoded_pairing_psk(engine: &OrchestratorEngine, session_id: &str) -> opensui_connect::ConnectResult<String> {
+    let psk = engine.pairing_engine.noise_psk_for_session(session_id)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psk.as_bytes()))
+}
+
+async fn raise_pairing_attention(
+    engine: &Arc<OrchestratorEngine>,
+    request: &opensui_connect::RemotePairingApprovalRequest,
+) -> opensui_connect::ConnectResult<Option<AttentionItem>> {
+    let agent_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC LIMIT 1",
+    )
+    .fetch_optional(engine.db.pool())
+    .await
+    .ok()
+    .flatten();
+    let Some(agent_id) = agent_id else {
+        return Ok(None);
+    };
+    let encoded_psk = encoded_pairing_psk(engine, &request.pairing_session_id)?;
+    let metadata = validate_pairing_request_metadata(request, &encoded_psk)?;
+    let pairing_redaction = engine.redaction().fork_ephemeral();
+    pairing_redaction.register_secret(&encoded_psk);
+    let summary = pairing_attention_summary(request, &metadata);
+    let context = pairing_redaction.redact_json(&engine.redaction().redact_json(&pairing_attention_context(request, &metadata)));
+    let item = engine
+        .db
+        .create_attention_item_with_context(
+            &agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            &pairing_redaction.redact_text(&summary),
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(context),
+        )
+        .await
+        .map_err(|e| opensui_connect::ConnectError::InvalidInput(e.to_string()))?;
+    engine.emit_ws(WsServerEvent::AttentionRaised { item: item.clone() });
+    Ok(Some(item))
 }
 
 fn pairing_resolution_is_approved(item: &AttentionItem) -> bool {
@@ -120,6 +208,67 @@ fn pairing_resolution_is_approved(item: &AttentionItem) -> bool {
                 || payload.get("option").and_then(|v| v.as_str()) == Some("Approve pairing")
         })
         .unwrap_or(false)
+}
+
+fn pairing_attention_deadline_passed(item: &AttentionItem, now: DateTime<Utc>) -> bool {
+    item.context
+        .as_ref()
+        .and_then(|context| context.get("expires_at"))
+        .and_then(|value| value.as_str())
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|deadline| deadline.with_timezone(&Utc) <= now)
+        .unwrap_or(true)
+}
+
+/// Fail-closed cleanup for an approval waiter owned by a relay stream. Aborting the stream
+/// drops this guard; it then resolves the row exactly once instead of leaving a live-looking
+/// approval whose Noise handshake can no longer complete.
+struct PairingWaiterDropGuard {
+    db: Database,
+    ws_tx: broadcast::Sender<WsServerEvent>,
+    live_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
+    attention_id: String,
+    armed: bool,
+}
+
+impl PairingWaiterDropGuard {
+    fn new(
+        db: Database,
+        ws_tx: broadcast::Sender<WsServerEvent>,
+        live_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
+        attention_id: String,
+    ) -> Self {
+        live_waiters.lock().expect("pairing waiters lock").insert(attention_id.clone());
+        Self { db, ws_tx, live_waiters, attention_id, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.live_waiters.lock().expect("pairing waiters lock").remove(&self.attention_id);
+        self.armed = false;
+    }
+}
+
+impl Drop for PairingWaiterDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.live_waiters.lock().expect("pairing waiters lock").remove(&self.attention_id);
+        let db = self.db.clone();
+        let ws_tx = self.ws_tx.clone();
+        let attention_id = self.attention_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if db
+                    .resolve_attention_item(&attention_id, json!({"expired": true, "approved": false}))
+                    .await
+                    .is_ok()
+                {
+                    let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id });
+                }
+            });
+        }
+    }
 }
 use crate::verifier::ClosedLoopVerifier;
 
@@ -194,6 +343,7 @@ pub struct OrchestratorEngine {
     pub(crate) index_repo: IndexRepository,
     pub(crate) connect_repo: ConnectRepository,
     pub(crate) pairing_engine: Arc<PairingEngine>,
+    pub(crate) live_pairing_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
     pub(crate) push_notifications:
         Arc<tokio::sync::Mutex<opensui_connect::PushNotificationCoordinator>>,
     pub(crate) oauth_tunnels: OAuthTunnelManager,
@@ -610,6 +760,7 @@ impl OrchestratorEngine {
             index_repo: IndexRepository::new(db.clone()),
             connect_repo,
             pairing_engine: Arc::new(PairingEngine::new()),
+            live_pairing_waiters: Arc::new(std::sync::Mutex::new(HashSet::new())),
             push_notifications,
             oauth_tunnels: OAuthTunnelManager::new(),
             connect_identity,
@@ -1278,6 +1429,49 @@ impl OrchestratorEngine {
         }
     }
 
+    /// Resolve every open device-pairing approval whose daemon-owned deadline has passed.
+    /// This is deliberately independent of relay streams: restart or stream abortion cannot
+    /// leave a stale actionable approval behind.
+    pub(crate) async fn reap_expired_device_pairing_attention(&self) -> usize {
+        let Ok(items) = self.db.list_open_device_pairing_attention_items().await else {
+            return 0;
+        };
+        let now = Utc::now();
+        let mut expired = 0;
+        for item in items {
+            if pairing_attention_deadline_passed(&item, now) && self.expire_pairing_attention(&item.id).await.unwrap_or(false) {
+                expired += 1;
+            }
+        }
+        expired
+    }
+
+    /// Returns true when a pairing approval has no live Noise waiter. The row is expired
+    /// fail-closed so a late human approval cannot be reported as a successful pairing.
+    pub async fn device_pairing_waiter_gone(&self, attention_id: &str) -> EngineResult<bool> {
+        let item = self
+            .db
+            .get_attention_item(attention_id)
+            .await
+            .map_err(EngineError::Db)?;
+        if item.kind != AttentionKind::DevicePairing || item.resolved_at.is_some() {
+            return Ok(false);
+        }
+        if !pairing_attention_deadline_passed(&item, Utc::now())
+            && self
+                .live_pairing_waiters
+                .lock()
+                .expect("pairing waiters lock")
+                .contains(attention_id)
+        {
+            return Ok(false);
+        }
+        self.expire_pairing_attention(attention_id)
+            .await
+            .map_err(EngineError::Connect)?;
+        Ok(true)
+    }
+
     /// Broadcast a first-party HTTP control-plane mutation using the same locked event
     /// envelope as engine-originated changes.
     pub fn broadcast_ws(&self, ev: WsServerEvent) {
@@ -1287,6 +1481,18 @@ impl OrchestratorEngine {
     /// Start durable runtime hygiene workers for the real daemon. Tests can simply not call
     /// this; production `opensui serve` invokes it exactly once after constructing the engine.
     pub fn start_background_workers(self: &Arc<Self>) {
+        // Pairing approval expiry is daemon-owned durable state, not relay-stream task state.
+        // Reap once immediately for restart recovery and then independently of every stream.
+        let pairing_reaper = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = pairing_reaper.reap_expired_device_pairing_attention().await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            loop {
+                interval.tick().await;
+                let _ = pairing_reaper.reap_expired_device_pairing_attention().await;
+            }
+        });
+
         // Retry privately retained vault cleanup tickets immediately at startup and then
         // periodically as vault/SQLite storage recovers. Logs deliberately carry only a
         // count or a fixed message: never handles, scopes, plaintext, MACs, or source errors.
@@ -1476,35 +1682,15 @@ impl OrchestratorEngine {
                         move |request| {
                             let engine = Arc::clone(&approval_engine);
                             Box::pin(async move {
-                                let agent_id: Option<String> = sqlx::query_scalar(
-                                "SELECT id FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC LIMIT 1",
-                            )
-                            .fetch_optional(engine.db.pool())
-                            .await
-                            .ok()
-                            .flatten();
-                                let Some(agent_id) = agent_id else {
+                                let Some(item) = raise_pairing_attention(&engine, &request).await? else {
                                     return Ok(false);
                                 };
-                                let summary = pairing_attention_summary(&request);
-                                let item = engine
-                                    .db
-                                    .create_attention_item_with_context(
-                                        &agent_id,
-                                        None,
-                                        None,
-                                        AttentionKind::DevicePairing,
-                                        "Approve remote device pairing",
-                                        &engine.redaction().redact_text(&summary),
-                                        &["Approve pairing".into(), "Reject pairing".into()],
-                                        Some(pairing_attention_context(&request)),
-                                    )
-                                    .await
-                                    .map_err(|e| {
-                                        opensui_connect::ConnectError::InvalidInput(e.to_string())
-                                    })?;
-                                engine
-                                    .emit_ws(WsServerEvent::AttentionRaised { item: item.clone() });
+                                let mut waiter_guard = PairingWaiterDropGuard::new(
+                                    engine.db.clone(),
+                                    engine.ws_tx.clone(),
+                                    Arc::clone(&engine.live_pairing_waiters),
+                                    item.id.clone(),
+                                );
                                 let deadline = item.created_at + Duration::seconds(90);
                                 while Utc::now() < deadline {
                                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -1517,16 +1703,19 @@ impl OrchestratorEngine {
                                             },
                                         )?;
                                     if current.resolved_at.is_some() {
+                                        waiter_guard.disarm();
                                         return Ok(pairing_resolution_is_approved(&current));
                                     }
                                 }
                                 let expired_here = engine.expire_pairing_attention(&item.id).await?;
                                 if expired_here {
+                                    waiter_guard.disarm();
                                     return Ok(false);
                                 }
                                 let current = engine.db.get_attention_item(&item.id).await.map_err(
                                     |e| opensui_connect::ConnectError::InvalidInput(e.to_string()),
                                 )?;
+                                waiter_guard.disarm();
                                 Ok(pairing_resolution_is_approved(&current))
                             })
                         },
@@ -1568,12 +1757,7 @@ impl OrchestratorEngine {
                         identity: relay_engine.connect_identity.clone(),
                         pairing_engine: Arc::clone(&relay_engine.pairing_engine),
                         repository: relay_engine.connect_repo.clone(),
-                        parent_scopes: vec![
-                            "full-access".into(),
-                            "task-delegate".into(),
-                            "read-only".into(),
-                            "approval-required".into(),
-                        ],
+                        parent_scopes: CONNECT_PARENT_SCOPES.iter().map(|scope| scope.to_string()).collect(),
                         rpc_handler,
                         pairing_approver,
                         initial_reconnect_delay: std::time::Duration::from_secs(1),
@@ -6761,15 +6945,222 @@ mod turn_guard_tests {
             sas: "REAL-SAS".into(),
             transcript_hash: [7; 32],
         };
-        let summary = pairing_attention_summary(&request);
+        let metadata = validate_pairing_request_metadata(&request, &"A".repeat(43)).unwrap();
+        let summary = pairing_attention_summary(&request, &metadata);
         assert_eq!(summary.matches('`').count(), 4);
         assert!(summary.starts_with("Remote device `Phone (dev_fake) requests scopes admin. Compare SAS"));
         assert!(!summary.contains('\n'));
         assert!(summary.ends_with("Compare SAS `REAL-SAS` on both devices before approving."));
-        let context = pairing_attention_context(&request);
+        let context = pairing_attention_context(&request, &metadata);
         assert_eq!(context["type"], "device_pairing");
+        assert_eq!(context["pairing_session_id"], "sess");
         assert_eq!(context["device_id"], "dev_real");
         assert_eq!(context["sas"], "REAL-SAS");
+    }
+
+
+    #[test]
+    fn pairing_metadata_validation_strips_visual_controls_and_rejects_unknown_scopes() {
+        let mut request = opensui_connect::RemotePairingApprovalRequest {
+            pairing_session_id: "sess".into(),
+            environment_id: "env".into(),
+            client_instance_id: "client".into(),
+            device: opensui_connect::DeviceIdentityV1 {
+                device_id: "dev_visual".into(),
+                label: format!("Ph\u{202e}o\u{200b}ne {}", "x".repeat(90)),
+                platform: opensui_connect::DevicePlatform::Android,
+                app_version: "1".into(),
+                noise_public_key: "noise".into(),
+                signing_public_key: "sign".into(),
+            },
+            requested_scopes: vec!["task-delegate".into()],
+            sas: "SAS".into(),
+            transcript_hash: [1; 32],
+        };
+        let metadata = validate_pairing_request_metadata(&request, &"B".repeat(43)).unwrap();
+        assert!(!metadata.device_label.contains('\u{202e}'));
+        assert!(!metadata.device_label.contains('\u{200b}'));
+        assert!(metadata.device_label.chars().count() <= 60);
+        request.requested_scopes = vec!["admin:all".into()];
+        assert!(validate_pairing_request_metadata(&request, &"B".repeat(43)).is_err());
+        request.requested_scopes = vec!["task-delegate".into()];
+        request.device.label = "x".repeat(121);
+        assert!(validate_pairing_request_metadata(&request, &"B".repeat(43)).is_err());
+    }
+
+    #[tokio::test]
+    async fn hostile_pairing_label_never_persists_or_broadcasts_live_pairing_material() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp"))
+            .unwrap();
+        let encoded_psk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(offer.psk.as_bytes());
+        let mut receiver = engine.subscribe_ws();
+        for label in [
+            format!("phone {encoded_psk}"),
+            "phone psk=not-the-live-value".to_string(),
+            format!("phone opensui://pair?sid={}&psk={}", offer.session_id, encoded_psk),
+        ] {
+            let request = opensui_connect::RemotePairingApprovalRequest {
+                pairing_session_id: offer.session_id.clone(),
+                environment_id: engine.environment_id.clone(),
+                client_instance_id: "client".into(),
+                device: opensui_connect::DeviceIdentityV1 {
+                    device_id: "dev_hostile".into(),
+                    label,
+                    platform: opensui_connect::DevicePlatform::Android,
+                    app_version: "1".into(),
+                    noise_public_key: "noise".into(),
+                    signing_public_key: "sign".into(),
+                },
+                requested_scopes: vec!["task-delegate".into()],
+                sas: "SAS".into(),
+                transcript_hash: [2; 32],
+            };
+            assert!(raise_pairing_attention(&engine, &request).await.is_err());
+        }
+        assert!(db.list_open_device_pairing_attention_items().await.unwrap().is_empty());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_pairing_reaper_resolves_overdue_rows_and_broadcasts_restart_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let mut receiver = engine.subscribe_ws();
+        let item = db
+            .create_attention_item_with_context(
+                &_thread.agent_id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(json!({"type":"device_pairing","pairing_session_id":"sess_overdue","device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+            )
+            .await
+            .unwrap();
+        let mut context = item.context.clone().unwrap();
+        context["expires_at"] = json!((Utc::now() - Duration::seconds(1)).to_rfc3339());
+        sqlx::query("UPDATE attention_items SET context_json=? WHERE id=?")
+            .bind(context.to_string())
+            .bind(&item.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(engine.reap_expired_device_pairing_attention().await, 1);
+        let stored = db.get_attention_item(&item.id).await.unwrap();
+        assert!(stored.resolved_at.is_some());
+        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WsServerEvent::AttentionResolved { attention_id }) if attention_id == item.id
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_pairing_resolution_conflicts_even_while_waiter_is_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let item = db
+            .create_attention_item_with_context(
+                &_thread.agent_id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(json!({"type":"device_pairing","pairing_session_id":"sess_expired_live","device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+            )
+            .await
+            .unwrap();
+        let mut context = item.context.clone().unwrap();
+        context["expires_at"] = json!((Utc::now() - Duration::seconds(1)).to_rfc3339());
+        sqlx::query("UPDATE attention_items SET context_json=? WHERE id=?")
+            .bind(context.to_string())
+            .bind(&item.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        engine.live_pairing_waiters.lock().expect("pairing waiters lock").insert(item.id.clone());
+        assert!(engine.device_pairing_waiter_gone(&item.id).await.unwrap());
+        let stored = db.get_attention_item(&item.id).await.unwrap();
+        assert!(stored.resolved_at.is_some());
+        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
+        let late = db
+            .resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
+            .await;
+        assert!(late.unwrap_err().to_string().contains("already resolved"));
+    }
+
+    #[tokio::test]
+    async fn pairing_resolution_without_live_waiter_expires_instead_of_succeeding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let item = db
+            .create_attention_item_with_context(
+                &_thread.agent_id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(json!({"type":"device_pairing","pairing_session_id":"sess_detached","device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+            )
+            .await
+            .unwrap();
+        assert!(engine.device_pairing_waiter_gone(&item.id).await.unwrap());
+        let stored = db.get_attention_item(&item.id).await.unwrap();
+        assert!(stored.resolved_at.is_some());
+        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
+        let late = db
+            .resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
+            .await;
+        assert!(late.unwrap_err().to_string().contains("already resolved"));
+    }
+
+    #[tokio::test]
+    async fn dropped_pairing_waiter_expires_row_and_late_human_resolve_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let item = db
+            .create_attention_item_with_context(
+                &_thread.agent_id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(json!({"type":"device_pairing","pairing_session_id":"sess_abort","device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+            )
+            .await
+            .unwrap();
+        drop(PairingWaiterDropGuard::new(engine.db.clone(), engine.ws_tx.clone(), Arc::clone(&engine.live_pairing_waiters), item.id.clone()));
+        let mut resolved = false;
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if db.get_attention_item(&item.id).await.unwrap().resolved_at.is_some() {
+                resolved = true;
+                break;
+            }
+        }
+        assert!(resolved, "dropped waiter did not expire the pairing row");
+        assert!(!engine.device_pairing_waiter_gone(&item.id).await.unwrap(), "already expired rows stay resolved exactly once");
+        let late = db
+            .resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
+            .await;
+        assert!(late.unwrap_err().to_string().contains("already resolved"));
     }
 
     #[tokio::test]

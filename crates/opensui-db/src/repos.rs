@@ -2955,6 +2955,17 @@ impl Database {
 
     /// Resolve exactly once. Missing rows are 404-able and already-resolved rows are
     /// 409-able rather than being silently overwritten.
+    /// Open device-pairing approvals are control-plane state independent of any relay stream.
+    /// The engine reaper scans this small set and uses the structured daemon deadline in context.
+    pub async fn list_open_device_pairing_attention_items(&self) -> DbResult<Vec<AttentionItem>> {
+        let rows = sqlx::query(
+            "SELECT * FROM attention_items WHERE kind = 'DEVICE_PAIRING' AND resolved_at IS NULL ORDER BY created_at ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_attention).collect()
+    }
+
     pub async fn resolve_attention_item(
         &self,
         attention_id: &str,
@@ -4342,8 +4353,10 @@ mod tests {
             db.resolve_attention_item(&item.id, serde_json::json!({"choice":"Approve pairing"})),
             db.resolve_attention_item(&item.id, serde_json::json!({"choice":"Approve pairing"})),
         );
-        assert_ne!(first.is_ok(), second.is_ok(), "exactly one concurrent resolve may succeed");
-        let err = if first.is_err() { first.unwrap_err() } else { second.unwrap_err() };
+        let err = match (first, second) {
+            (Err(err), Ok(_)) | (Ok(_), Err(err)) => err,
+            other => panic!("exactly one concurrent resolve may succeed: {other:?}"),
+        };
         assert!(err.to_string().contains("already resolved"));
     }
 

@@ -1722,6 +1722,7 @@ export function createDemoPairingAttention(sessionId: string, deviceName = 'My C
     options: ['Approve pairing', 'Reject pairing'],
     context: {
       type: 'device_pairing',
+      pairing_session_id: sessionId,
       device_id: deviceId,
       device_label: label,
       platform: 'ios',

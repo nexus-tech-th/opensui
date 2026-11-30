@@ -1043,9 +1043,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         dispatch({ type: 'remove-attention', attentionId: item.id });
         if (isPairingApprovalItem(item) && payload.choice === PAIRING_APPROVE_CHOICE) {
           const deviceId = pairingDeviceId(item);
-          const contextLabel = pairingContext(item)?.device_label;
+          const structured = pairingContext(item);
+          const contextLabel = structured?.device_label;
           const active = stateRef.current.activePairing;
-          if (deviceId && active && item.id === `att_pair_${active.offer.session_id}`) {
+          const sessionMatches = !structured || (active !== null && structured.pairing_session_id === active.offer.session_id);
+          if (deviceId && active && sessionMatches) {
             dispatch({ type: 'upsert-connect-device', device: createDemoEnrolledConnectDevice(deviceId, contextLabel ?? 'Demo companion') });
             dispatch({ type: 'pairing-device-approved', deviceId });
           }
@@ -1067,7 +1069,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       if (isPairingApprovalItem(item) && payload.choice === PAIRING_APPROVE_CHOICE) {
         const deviceId = pairingDeviceId(item);
-        if (deviceId) dispatch({ type: 'pairing-device-approved', deviceId });
+        const structured = pairingContext(item);
+        const active = stateRef.current.activePairing;
+        const sessionMatches = !structured
+          || (active !== null && structured.pairing_session_id === active.offer.session_id);
+        if (deviceId && sessionMatches) dispatch({ type: 'pairing-device-approved', deviceId });
       }
       vaultRefsRef.current.delete(item.id);
       dispatch({ type: 'remove-attention', attentionId: item.id });

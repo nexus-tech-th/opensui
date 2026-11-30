@@ -20,7 +20,7 @@ use opensui_engine::provider_control::{
 };
 use opensui_mcp::{JsonRpcRequest, McpServer};
 use opensui_protocol::{
-    AcpAgentConfigUpdateRequest, AgentStatus, CreateAgentRequest, CreateLineChannelRequest,
+    AcpAgentConfigUpdateRequest, AgentStatus, AttentionKind, CreateAgentRequest, CreateLineChannelRequest,
     CreateProjectRequest, CreatedBy, DelegateTaskRequest, ProjectAgentAssignmentInput,
     ProjectSummary, ProviderAuthMethod, QueueMode, UpdateAgentRequest, UpdateLineChannelRequest,
     UpdateProjectRequest, UpdateThreadExecutionRequest, WorkState, WsServerEvent,
@@ -1781,6 +1781,21 @@ async fn resolve_attention(
         ));
     }
     let redacted = state.engine.redaction().redact_json(&payload);
+    if let Ok(existing) = state.engine.db().get_attention_item(&attention_id).await {
+        if existing.kind == AttentionKind::DevicePairing
+            && existing.resolved_at.is_none()
+            && state
+                .engine
+                .device_pairing_waiter_gone(&attention_id)
+                .await
+                .map_err(|e| api_err(&state, e))?
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "attention item is already resolved because the pairing waiter is gone".into(),
+            ));
+        }
+    }
     let linked_action = state
         .engine
         .db()
@@ -4175,5 +4190,94 @@ mod idempotency_tests {
                 "expected secret guard to allow: {ok}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pairing_attention_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn late_pairing_resolve_without_live_waiter_is_conflict_and_marks_expired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let engine = OrchestratorEngine::new(
+            db.clone(),
+            opensui_acp::ProviderRegistry::new(),
+            tmp.path().join("worktrees"),
+            opensui_vault::RedactionRegistry::new(),
+            None,
+        );
+        let agent = engine
+            .create_agent(CreateAgentRequest {
+                name: "pairing-test".into(),
+                role_title: "Orchestrator".into(),
+                execution_role: opensui_protocol::ExecutionRole::Orchestrator,
+                workspace_path: tmp.path().to_string_lossy().to_string(),
+                standing_instructions: String::new(),
+                droplet_config: Default::default(),
+                primary_provider: "mock".into(),
+                primary_provider_instance_id: None,
+                primary_model: "mock-model".into(),
+                reasoning_effort: "medium".into(),
+                backup_models: vec![],
+                delegation_policy: Default::default(),
+                access_policy: opensui_protocol::AccessPolicy::WorkspaceOnly,
+                busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
+                handoff_token_cap: 8000,
+                auto_compact_threshold_pct: 75,
+            })
+            .await
+            .unwrap();
+        let item = db
+            .create_attention_item_with_context(
+                &agent.id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(json!({
+                    "type":"device_pairing",
+                    "pairing_session_id":"sess_detached",
+                    "device_id":"dev_detached",
+                    "device_label":"Phone",
+                    "platform":"android",
+                    "requested_scopes":["read-only"],
+                    "sas":"SAS"
+                })),
+            )
+            .await
+            .unwrap();
+        let mcp = McpServer::new(
+            engine.mcp_sessions().clone(),
+            Arc::new(EngineMcpBackend(Arc::clone(&engine))),
+        );
+        let state = AppState {
+            engine,
+            mcp,
+            idempotency: IdempotencyStore::default(),
+            allowed_hosts: AllowedHosts::default(),
+        };
+        let router = Router::new()
+            .route("/api/attention/{attention_id}/resolve", post(resolve_attention))
+            .with_state(state);
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/attention/{}/resolve", item.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(r#"{"choice":"Approve pairing"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let stored = db.get_attention_item(&item.id).await.unwrap();
+        assert!(stored.resolved_at.is_some());
+        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
     }
 }
