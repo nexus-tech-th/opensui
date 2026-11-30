@@ -46,6 +46,10 @@ function tableAlignments(line: string): TableAlign[] | null {
   return cells.map((cell) => (cell.startsWith(':') && cell.endsWith(':') ? 'center' : cell.endsWith(':') ? 'right' : 'left'));
 }
 
+/** Beyond these a "table" is more likely hostile or broken output than something to lay out. */
+const MAX_TABLE_COLUMNS = 32;
+const MAX_TABLE_CELLS = 4000;
+
 function paddedCells<T>(cells: T[], width: number, fallback: T): T[] {
   return Array.from({ length: width }, (_, index) => cells[index] ?? fallback);
 }
@@ -74,13 +78,22 @@ export function parseMarkdown(source: string, lineBreak = ' '): Block[] {
     const alignments = index + 1 < lines.length && line.includes('|') ? tableAlignments(lines[index + 1]) : null;
     if (alignments) {
       flush();
+      const start = index;
       const header = splitTableRow(line);
       const rows: string[][] = [];
       for (index += 2; index < lines.length && lines[index].trim() && lines[index].includes('|'); index += 1) {
         rows.push(splitTableRow(lines[index]));
       }
       index -= 1;
-      const width = Math.max(header.length, alignments.length, ...rows.map((row) => row.length));
+      // Ragged rows keep their authored cells, so the table is as wide as its widest row. Padding
+      // every row to that width is rows × columns, which a few thousand characters of hostile agent
+      // output could blow up into millions of cells; past a fixed budget the table stays plain text.
+      let width = Math.max(header.length, alignments.length);
+      for (const row of rows) if (row.length > width) width = row.length;
+      if (width === 0 || width > MAX_TABLE_COLUMNS || width * (rows.length + 1) > MAX_TABLE_CELLS) {
+        blocks.push({ kind: 'code', language: '', text: lines.slice(start, index + 1).join('\n') });
+        continue;
+      }
       blocks.push({
         kind: 'table',
         header: paddedCells(header, width, ''),

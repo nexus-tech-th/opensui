@@ -175,7 +175,7 @@ export function DelegatedTaskCard({ task, parentAgent }: { task: DelegatedTask; 
       <div className="delegation-row">
         <button
           type="button"
-          className="ghost-button delegation-disclosure size-7 shrink-0 self-start max-md:size-9"
+          className="ghost-button delegation-disclosure size-7 shrink-0 self-start max-md:size-11 pointer-coarse:size-11"
           onClick={() => setExpanded((value) => !value)}
           aria-expanded={expanded}
           aria-label={`${expanded ? 'Hide' : 'Show'} details for ${task.title}`}
@@ -213,10 +213,10 @@ export function DelegatedTaskCard({ task, parentAgent }: { task: DelegatedTask; 
           </span>
           {running && (
             <div className="delegation-action-buttons">
-              <button ref={steerButtonRef} type="button" className="ghost-button h-7 px-2 max-md:h-9" aria-expanded={bar === 'steer'} onClick={() => setBar(bar === 'steer' ? null : 'steer')}>
+              <button ref={steerButtonRef} type="button" className="ghost-button h-7 px-2 max-md:h-11 pointer-coarse:h-11" aria-expanded={bar === 'steer'} onClick={() => setBar(bar === 'steer' ? null : 'steer')}>
                 Steer
               </button>
-              <button ref={cancelButtonRef} type="button" className="ghost-button size-7 hover:text-bad! max-md:size-9" aria-expanded={bar === 'cancel'} onClick={() => setBar(bar === 'cancel' ? null : 'cancel')} aria-label={`Cancel ${task.title}`} title="Cancel subagent">
+              <button ref={cancelButtonRef} type="button" className="ghost-button size-7 hover:text-bad! max-md:size-11 pointer-coarse:size-11" aria-expanded={bar === 'cancel'} onClick={() => setBar(bar === 'cancel' ? null : 'cancel')} aria-label={`Cancel ${task.title}`} title="Cancel subagent">
                 <X className="size-4" aria-hidden />
               </button>
             </div>

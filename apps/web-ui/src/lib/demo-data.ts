@@ -1521,7 +1521,7 @@ export function createDemoForgePrGuide(prId: string): ForgePrGuideDto {
       {
         order: 3,
         title: 'Check evidence, then decide',
-        file_path: risky ? 'artifacts/ci/verification.md' : 'artifacts/auth/login-parity.md',
+        file_path: risky ? '.github/workflows/android-ci.yml' : 'feature/auth/src/test/java/LoginViewModelTest.kt',
         explanation: risky
           ? 'A clean-sandbox reproduction and bounded retry receipt are attached; no infinite self-healing loop ran.'
           : '42/42 unit tests, lint, screen recording, and hidden rollback checkpoint are attached. Approve if the hotspot looks right.',
@@ -1566,6 +1566,31 @@ const demoLoginGuideEvidence = {
         '+    }',
         '+    BiometricButton(enabled = canUseBiometrics, onClick = onBiometric)',
         '     PrimaryButton(text = stringResource(R.string.sign_in), onClick = onSubmit)',
+      ],
+    },
+    {
+      path: 'feature/auth/src/main/res/values/strings.xml',
+      header: '@@ -4,3 +4,4 @@',
+      lines: [
+        '     <string name="sign_in">Sign in</string>',
+        '+    <string name="login_error_generic">We could not sign you in. Check your details and try again.</string>',
+        ' </resources>',
+      ],
+    },
+    {
+      path: 'feature/auth/src/test/java/LoginViewModelTest.kt',
+      header: '@@ -31,3 +31,12 @@ class LoginViewModelTest',
+      lines: [
+        '     @Test fun emitsLoadingThenSignedIn() = runTest { /* … */ }',
+        '+',
+        '+    @Test fun ignoresDoubleSubmitWhileLoading() = runTest {',
+        '+        viewModel.onSubmit("a@b.co", "pw")',
+        '+        viewModel.onSubmit("a@b.co", "pw")',
+        '+        assertEquals(1, repository.loginCalls)',
+        '+    }',
+        '+',
+        '+    @Test fun mapsFailureToErrorState() = runTest { /* … */ }',
+        ' }',
       ],
     },
   ],

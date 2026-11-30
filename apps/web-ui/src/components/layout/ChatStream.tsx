@@ -414,7 +414,12 @@ export function ChatStream() {
       }
       if (!created) return;
       openThread(created);
-      notify(`Branched into “${created.title}”.`, 'success');
+      notify(
+        state.connectionMode === 'live'
+          ? `Branched into “${created.title}”.`
+          : `Demo branch “${created.title}” created. Offline demo branches start empty; a live daemon copies the conversation up to this message.`,
+        'success',
+      );
     } catch (error) {
       const detail = error instanceof Error && error.message ? `: ${error.message}` : '';
       notify(`Could not branch from this message${detail}`, 'error');

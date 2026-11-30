@@ -338,7 +338,29 @@ export function parseUnifiedDiffHunks(diff: string): Map<string, GuideDiffHunkVi
     hunk = null;
   };
 
+  // Remaining old/new rows of the open hunk, from its "@@ -a,b +c,d @@" header.
+  let oldLeft = 0;
+  let newLeft = 0;
+
   for (const raw of diff.split(/\r?\n/)) {
+    const prefix = raw[0];
+    if (hunk && prefix === '\\') {
+      hunk.lines.push(lineFromPrefix(raw));
+      continue;
+    }
+    // Inside a hunk body every row is classified by its first column, so "---x" is a removed "--x"
+    // and "+++x" an added "++x" (decrements, increments, SQL comments), never a file header.
+    const bodyRow = prefix === ' ' || prefix === '+' || prefix === '-' || raw === '';
+    if (hunk && bodyRow && (oldLeft > 0 || newLeft > 0)) {
+      if (prefix === '-') oldLeft -= 1;
+      else if (prefix === '+') newLeft -= 1;
+      else {
+        oldLeft -= 1;
+        newLeft -= 1;
+      }
+      hunk.lines.push(lineFromPrefix(raw));
+      continue;
+    }
     if (raw.startsWith('diff --git ')) {
       flushHunk();
       currentPath = null;
@@ -346,21 +368,24 @@ export function parseUnifiedDiffHunks(diff: string): Map<string, GuideDiffHunkVi
       continue;
     }
     if (raw.startsWith('--- ')) {
+      flushHunk();
       oldPath = stripGitPath(raw.slice(4));
       continue;
     }
     if (raw.startsWith('+++ ')) {
+      flushHunk();
       currentPath = stripGitPath(raw.slice(4)) ?? oldPath;
       continue;
     }
     if (raw.startsWith('@@')) {
       flushHunk();
+      const counts = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(raw);
+      // A header without counts cannot bound its body; read until the next header instead.
+      oldLeft = counts ? (counts[1] === undefined ? 1 : Number(counts[1])) : Number.POSITIVE_INFINITY;
+      newLeft = counts ? (counts[2] === undefined ? 1 : Number(counts[2])) : Number.POSITIVE_INFINITY;
       if (currentPath) hunk = { id: `unified-${hunkIndex++}`, header: raw, lines: [] };
       continue;
     }
-    if (!hunk) continue;
-    if (raw.startsWith('+++') || raw.startsWith('---')) continue;
-    hunk.lines.push(lineFromPrefix(raw));
   }
   flushHunk();
   return out;

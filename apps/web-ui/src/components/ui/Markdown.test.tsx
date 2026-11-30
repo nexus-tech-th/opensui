@@ -33,6 +33,20 @@ describe('chat Markdown craft', () => {
     expect(container.querySelector('pre')?.tabIndex).toBe(0);
   });
 
+  it('keeps a hostile wide-and-long table as plain text instead of expanding it into millions of cells', () => {
+    const wide = `| ${Array.from({ length: 400 }, (_, i) => `h${i}`).join(' | ')} |`;
+    const source = [wide, `| ${Array.from({ length: 400 }, () => '---').join(' | ')} |`, ...Array.from({ length: 3000 }, () => '| x |')].join('\n');
+    const started = performance.now();
+    const blocks = parseMarkdown(source);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].kind).toBe('code');
+
+    const narrowButLong = ['| a | b |', '| --- | --- |', ...Array.from({ length: 2500 }, () => '| 1 | 2 |')].join('\n');
+    expect(parseMarkdown(narrowButLong)[0].kind).toBe('code');
+    expect(parseMarkdown('| a | b |\n| --- | --- |\n| 1 | 2 |')[0].kind).toBe('table');
+  });
+
   it('keeps ragged table cells instead of dropping authored content', () => {
     const blocks = parseMarkdown('| a | b |\n| --- | --- |\n| one | two | three |');
     expect(blocks[0]).toMatchObject({ kind: 'table', rows: [['one', 'two', 'three']] });

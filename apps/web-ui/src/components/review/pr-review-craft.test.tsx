@@ -5,7 +5,7 @@ import type { ForgePrGuideDto } from '../../types/protocol';
 import { ReviewGuideCard } from '../chat/ReviewGuideCard';
 import { PrDecision } from './PrDecision';
 import { PrGuide } from './PrGuide';
-import { normalizePrGuide } from './guide-model';
+import { normalizePrGuide, parseUnifiedDiffHunks } from './guide-model';
 
 let daemon: FakeDaemon;
 
@@ -225,6 +225,37 @@ describe('60-second guide craft', () => {
       deletions: 1,
     });
   });
+  it('keeps ++ and -- source lines inside a hunk and still reads the next file header', () => {
+    const diff = [
+      'diff --git a/src/counter.ts b/src/counter.ts',
+      '--- a/src/counter.ts',
+      '+++ b/src/counter.ts',
+      '@@ -1,3 +1,3 @@',
+      ' let total = 0;',
+      '---oldCounter;',
+      '+++newCounter;',
+      ' export { total };',
+      '\\ No newline at end of file',
+      '--- a/src/other.sql',
+      '+++ b/src/other.sql',
+      '@@ -1 +1 @@',
+      '--- an old SQL comment',
+      '+-- a new SQL comment',
+    ].join('\n');
+    const hunks = parseUnifiedDiffHunks(diff);
+    expect(hunks.get('src/counter.ts')?.[0].lines).toEqual([
+      { kind: 'context', text: 'let total = 0;' },
+      { kind: 'remove', text: '--oldCounter;' },
+      { kind: 'add', text: '++newCounter;' },
+      { kind: 'context', text: 'export { total };' },
+      { kind: 'meta', text: '\\ No newline at end of file' },
+    ]);
+    expect(hunks.get('src/other.sql')?.[0].lines).toEqual([
+      { kind: 'remove', text: '-- an old SQL comment' },
+      { kind: 'add', text: '-- a new SQL comment' },
+    ]);
+  });
+
   it('shows reported zero CI counts and says "no required checks" only when all three are zero', () => {
     const view = render(<PrGuide guide={inlineDiffGuide({ verification_proof: { ci_summary: { required_passing: 0 } } })} />);
     expect(screen.getByText('0 passing')).toBeTruthy();

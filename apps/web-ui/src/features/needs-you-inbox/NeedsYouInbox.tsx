@@ -234,7 +234,7 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <PrDecision pr={pr} />
-          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} aria-controls={guidePanelId} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
+          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} aria-controls={open ? guidePanelId : undefined} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
             {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
             {REVIEW_GUIDE_LABEL}
           </button>
@@ -308,7 +308,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
 
         {item.kind === 'DIFF_APPROVAL' && (
           <div className="mt-2">
-            <button type="button" onClick={() => setGuideOpen((open) => !open)} aria-expanded={guideOpen} aria-controls={guidePanelId} className="ghost-button -ml-2 min-h-11 px-2 text-accent!">
+            <button type="button" onClick={() => setGuideOpen((open) => !open)} aria-expanded={guideOpen} aria-controls={guideOpen ? guidePanelId : undefined} className="ghost-button -ml-2 min-h-11 px-2 text-accent!">
               {guideOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
               {REVIEW_GUIDE_LABEL}
             </button>
