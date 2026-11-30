@@ -621,7 +621,7 @@ describe('LINE project confirmations', () => {
       thread_id: null,
       title: 'Approve remote device pairing',
       summary: 'Remote device `Pocket Phone` (dev_pair) requests scopes task-delegate. Compare SAS `AAAA-BBBB-CCCC` on both devices before approving.',
-      context: { type: 'device_pairing', device_id: 'dev_pair', device_label: 'Pocket Phone', platform: 'android', requested_scopes: ['task-delegate'], sas: 'AAAA-BBBB-CCCC', expires_at: new Date(Date.now() + 90_000).toISOString() },
+      context: { type: 'device_pairing', pairing_session_id: 'sess_pair', device_id: 'dev_pair', device_label: 'Pocket Phone', platform: 'android', requested_scopes: ['task-delegate'], sas: 'AAAA-BBBB-CCCC', expires_at: new Date(Date.now() + 90_000).toISOString() },
       options: ['Approve pairing', 'Reject pairing'],
       created_at: new Date().toISOString(),
     })];

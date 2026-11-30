@@ -6,6 +6,7 @@ import {
   PAIRING_APPROVE_CHOICE,
   PAIRING_REJECT_CHOICE,
   pairingApprovalSecondsLeft,
+  KNOWN_PAIRING_SCOPES,
   pairingContext,
   parsePairingApprovalSummary,
 } from '../../lib/pairing';
@@ -43,15 +44,16 @@ export function PairingApprovalDetails({ item }: { item: AttentionItem }) {
       {context ? (
         <div className="mt-1 grid gap-2 text-[13.5px] text-ink-2">
           <p className="leading-relaxed">
-            Remote device{' '}<span className="font-semibold text-ink">{context.device_label}</span>{' '}requests pairing access.
+            The phone requests pairing access.
           </p>
           <dl className="grid gap-1.5 text-xs">
+            <div className="flex flex-wrap gap-x-2 gap-y-1"><dt className="font-semibold text-ink-3">Name the phone reports</dt><dd className="break-all">{context.device_label}</dd></div>
             <div className="flex flex-wrap gap-x-2 gap-y-1"><dt className="font-semibold text-ink-3">Device id</dt><dd className="font-mono break-all">{context.device_id}</dd></div>
             {context.platform && <div className="flex flex-wrap gap-x-2 gap-y-1"><dt className="font-semibold text-ink-3">Platform</dt><dd>{context.platform}</dd></div>}
-            <div className="flex flex-wrap gap-x-2 gap-y-1"><dt className="font-semibold text-ink-3">Scopes</dt><dd>{context.requested_scopes.join(', ')}</dd></div>
+            <div className="flex flex-wrap gap-x-2 gap-y-1"><dt className="font-semibold text-ink-3">Scopes</dt><dd>{context.requested_scopes.filter((scope) => KNOWN_PAIRING_SCOPES.has(scope)).join(', ') || 'No recognized scopes'}</dd></div>
           </dl>
           <div className="rounded-xl border border-line bg-sunken px-3 py-2.5">
-            <div className="eyebrow">Safety code</div>
+            <div className="eyebrow">Safety code from OpenSUI</div>
             <div className="mt-1 font-mono text-lg font-semibold tracking-[0.08em] break-all text-ink" data-testid="pairing-sas">{context.sas}</div>
           </div>
         </div>

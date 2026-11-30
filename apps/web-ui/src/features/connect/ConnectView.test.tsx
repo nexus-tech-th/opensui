@@ -33,6 +33,7 @@ function pairingAttention(overrides: Partial<AttentionItem> = {}): AttentionItem
     options: ['Approve pairing', 'Reject pairing'],
     context: {
       type: 'device_pairing',
+      pairing_session_id: 'sess_pair',
       device_id: 'dev_approved',
       device_label: 'Pocket Phone',
       platform: 'android',
@@ -132,7 +133,9 @@ describe('honest companion pairing', () => {
     expect(document.getElementById(describedBy!)?.textContent).toContain('Approve only if the code on your phone matches exactly');
     expect(approve.className).toContain('outline-button');
     expect(approve.className).not.toContain('cute-button');
-    expect(screen.getByText(/Remote device/)).toBeTruthy();
+    expect(screen.getByText('The phone requests pairing access.')).toBeTruthy();
+    expect(screen.getByText('Name the phone reports')).toBeTruthy();
+    expect(screen.getByText('Safety code from OpenSUI')).toBeTruthy();
     expect(screen.getByText('AAAA-BBBB-CCCC')).toBeTruthy();
     await act(async () => {
       fireEvent.click(approve);
@@ -204,6 +207,39 @@ describe('honest companion pairing', () => {
     daemon.data.devices = [device()];
     await flushTimers(3_000);
     expect(harness.value().state.activePairing).not.toBeNull();
+    expect(screen.queryByText('Just paired')).toBeNull();
+  });
+
+  it('does not settle session B when the user approves stale session A', async () => {
+    daemon.data.attention = [pairingAttention({
+      id: 'att_pairing_a',
+      context: {
+        type: 'device_pairing',
+        pairing_session_id: 'sess_a',
+        device_id: 'dev_a',
+        device_label: 'Old Phone',
+        platform: 'android',
+        requested_scopes: ['read-only'],
+        sas: 'AAAA-BBBB-CCCC',
+        expires_at: new Date(Date.now() + 90_000).toISOString(),
+      },
+    })];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    daemon.on('POST /api/connect/pair', () => pairingOffer());
+    await startPairing();
+    await flushTimers();
+    expect(harness.value().state.activePairing?.offer.session_id).toBe('sess_pair');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
+      await Promise.resolve();
+    });
+    expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
+    daemon.data.devices = [device({ device_id: 'dev_a', name: 'Old Phone' })];
+    await flushTimers(3_100);
+    expect(harness.value().state.activePairing).not.toBeNull();
+    expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
     expect(screen.queryByText('Just paired')).toBeNull();
   });
 

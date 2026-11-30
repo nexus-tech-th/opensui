@@ -23,6 +23,62 @@ pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
 const CODE_LEN: usize = 12;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+
+/// Unicode format characters can reorder, hide, or visually splice remote-controlled display
+/// text even when a client technically renders it as a plain string.
+fn is_visual_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{13438}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// Human-readable device labels are remote-controlled input. Strip delimiters, Cc/Cf visual
+/// controls, bidi controls, and zero-width characters before approval display or durable
+/// enrollment; collapse whitespace and cap the result at `max_chars` Unicode scalar values.
+pub fn sanitize_pairing_display_label(label: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in label.chars() {
+        if ch == '`' || ch.is_control() || is_visual_format_control(ch) {
+            pending_space = pending_space || ch.is_whitespace();
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRouteHint {
     pub kind: String,
@@ -463,6 +519,8 @@ impl PairingEngine {
         issuer: &IdentityKeypair,
         input: RemoteNoiseEnrollmentInput,
     ) -> ConnectResult<RemoteNoiseEnrollment> {
+        let mut input = input;
+        input.device.label = sanitize_pairing_display_label(&input.device.label, 120);
         if input.pairing_session_id.trim().is_empty()
             || input.device.device_id.trim().is_empty()
             || input.device.device_id.len() > 128
@@ -874,13 +932,16 @@ mod tests {
         let device_identity = IdentityKeypair::generate();
         let offer = engine.create_session(config()).unwrap();
         let transcript = [9u8; 32];
+        let mut input = remote_input(&offer, &device_identity, transcript);
+        input.device.label = format!("Rem\u{202e}o\u{200b}te `phone` {}", "x".repeat(140));
         let enrollment = engine
-            .complete_remote_noise_enrollment(
-                &issuer,
-                remote_input(&offer, &device_identity, transcript),
-            )
+            .complete_remote_noise_enrollment(&issuer, input)
             .unwrap();
         assert_eq!(enrollment.new_device.paired_via, "remote-noise-xxpsk3");
+        assert!(!enrollment.new_device.label.contains('\u{202e}'));
+        assert!(!enrollment.new_device.label.contains('\u{200b}'));
+        assert!(!enrollment.new_device.label.contains('`'));
+        assert!(enrollment.new_device.label.chars().count() <= 120);
         assert_eq!(
             enrollment.new_device.noise_public_key,
             device_identity.noise_public_key_b64()

@@ -3,9 +3,11 @@ import type { AttentionItem } from '../types/protocol';
 export const PAIRING_APPROVE_CHOICE = 'Approve pairing';
 export const PAIRING_REJECT_CHOICE = 'Reject pairing';
 export const PAIRING_APPROVAL_WINDOW_MS = 90_000;
+export const KNOWN_PAIRING_SCOPES = new Set(['approval-required', 'full-access', 'read-only', 'task-delegate']);
 
 export interface DevicePairingContext {
   type: 'device_pairing';
+  pairing_session_id?: string;
   device_id: string;
   device_label: string;
   platform?: string;
@@ -31,6 +33,7 @@ export function parseDevicePairingContext(value: unknown): DevicePairingContext 
   ) return null;
   return {
     type: 'device_pairing',
+    pairing_session_id: typeof value.pairing_session_id === 'string' ? value.pairing_session_id : undefined,
     device_id: value.device_id,
     device_label: value.device_label,
     platform: typeof value.platform === 'string' ? value.platform : undefined,
