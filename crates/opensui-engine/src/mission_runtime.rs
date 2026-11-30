@@ -9,9 +9,10 @@ use opensui_missions::{
     drivers::greenfield::{GreenfieldMilestoneSpec, GreenfieldSliceSpec},
     CrossPlatformParityDriver, ExecutionTelemetry, GreenfieldBuildDriver, LockMode, Mission,
     MissionAttempt, MissionItemStatus, MissionKind, MissionPlan, MissionPlanStatus, MissionStatus,
-    ParityLayer, ParityModuleSpec, PlannedMissionItem, PlaybookIr, PlaybookNodeKind, PlaybookRun,
-    ProviderCapacitySnapshot, StructuredMissionPlan, StuckDetector, TakeoverDelta,
-    TakeoverLeaseStateMachine, TakeoverStatus, ZeroLlmGitWatcher,
+    ParityLayer, ParityModuleSpec, PlannedMissionItem, PlaybookIr, PlaybookNodeKind,
+    PlaybookNodeStatus, PlaybookRun, PlaybookRunStatus, ProviderCapacitySnapshot,
+    StructuredMissionPlan, StuckDetector, TakeoverDelta, TakeoverLeaseStateMachine, TakeoverStatus,
+    ZeroLlmGitWatcher,
 };
 use opensui_protocol::{
     AttentionKind, CreatedBy, DelegateTaskRequest, DelegationMode, DelegationRole, IsolationMode,
@@ -1219,14 +1220,86 @@ impl OrchestratorEngine {
             })
             .unwrap_or_default();
         let now = Utc::now();
+        let mut pending_human = Vec::new();
         let (mut run, initial_steps) = if let Some(run_id) = resume_run_id {
             let mut restored = self.mission_repo.get_playbook_run(run_id).await?;
-            let mut steps = restored.replay_incomplete_steps();
-            steps.extend(
+            // Conservative resume recovery policy: only RUNNING and WAITING_HUMAN runs
+            // are resumable. Terminal or otherwise non-resumable runs return a
+            // non-echoing conflict and are unchanged. PENDING nodes are emitted
+            // normally. READY/RUNNING nodes are uncertain because they may have
+            // partially run; they are never re-executed. Each is failed with
+            // "interrupted before completion; it may have partially run — check its
+            // effects and start a new run", and the run is FAILED with that error. A
+            // legacy empty-command verify node instead fails closed with
+            // "verification not configured" because there is nothing to execute.
+            // WAITING_HUMAN nodes keep waiting without a new attention item or another
+            // attempt; their existing unresolved item and resolution path continue the
+            // run. No downstream steps are emitted for a failed run.
+            if !matches!(
+                restored.status,
+                PlaybookRunStatus::Running | PlaybookRunStatus::WaitingHuman
+            ) {
+                return Err(EngineError::Conflict(
+                    "playbook run is terminal or non-resumable and cannot be resumed".into(),
+                ));
+            }
+            let uncertain_nodes = restored
+                .ir
+                .nodes
+                .keys()
+                .filter(|node_id| {
+                    matches!(
+                        restored.node_states.get(*node_id).map(|state| state.status),
+                        Some(PlaybookNodeStatus::Ready | PlaybookNodeStatus::Running)
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let interrupted_error = "interrupted before completion; it may have partially run — check its effects and start a new run";
+            if let Some(legacy_verify) = uncertain_nodes.iter().find(|node_id| {
+                matches!(
+                    restored.ir.nodes.get(*node_id).map(|node| &node.kind),
+                    Some(PlaybookNodeKind::ClosedLoopVerify(config))
+                        if config.commands.iter().all(|command| command.trim().is_empty())
+                )
+            }) {
                 restored
-                    .emit_ready_steps(true, now)
-                    .map_err(EngineError::Mission)?,
+                    .fail_node_terminal(legacy_verify, "verification not configured", now)
+                    .map_err(EngineError::Mission)?;
+                self.mission_repo
+                    .update_playbook_run(&restored, Some("verification not configured"))
+                    .await?;
+                return Err(EngineError::InvalidState(
+                    "verification not configured".into(),
+                ));
+            }
+            if !uncertain_nodes.is_empty() {
+                for node_id in &uncertain_nodes {
+                    restored
+                        .fail_node_terminal(node_id, interrupted_error, now)
+                        .map_err(EngineError::Mission)?;
+                }
+                self.mission_repo
+                    .update_playbook_run(&restored, Some(interrupted_error))
+                    .await?;
+                return Err(EngineError::InvalidState(interrupted_error.into()));
+            }
+            pending_human.extend(
+                restored
+                    .ir
+                    .nodes
+                    .keys()
+                    .filter(|node_id| {
+                        matches!(
+                            restored.node_states.get(*node_id).map(|state| state.status),
+                            Some(PlaybookNodeStatus::WaitingHuman)
+                        )
+                    })
+                    .cloned(),
             );
+            let steps = restored
+                .emit_ready_steps(true, now)
+                .map_err(EngineError::Mission)?;
             (restored, steps)
         } else {
             let mission_id = body
@@ -1249,7 +1322,6 @@ impl OrchestratorEngine {
             (run, steps)
         };
         let mut executed = Vec::new();
-        let mut pending_human = Vec::new();
         let mut steps: VecDeque<_> = initial_steps.into_iter().collect();
         while let Some(step) = steps.pop_front() {
             run.mark_started(&step.node_id, Utc::now())

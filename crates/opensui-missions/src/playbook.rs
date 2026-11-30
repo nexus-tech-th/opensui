@@ -975,53 +975,12 @@ impl PlaybookRun {
             created_at: now,
             updated_at: now,
         };
-        let mut steps = run.replay_incomplete_steps();
-        steps.extend(run.emit_ready_steps(true, now)?);
+        // Checkpoint restore must never re-execute uncertain READY/RUNNING work or
+        // duplicate WAITING_HUMAN gates. Only still-PENDING nodes can become ready here;
+        // the engine-owned resume path applies the conservative failure policy for
+        // interrupted nodes before any execution.
+        let steps = run.emit_ready_steps(true, now)?;
         Ok((run, steps))
-    }
-
-    pub fn replay_incomplete_steps(&self) -> Vec<PlaybookStepIntent> {
-        self.ir
-            .topological_order()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|node_id| {
-                let state = self.node_states.get(&node_id)?;
-                if !matches!(
-                    state.status,
-                    PlaybookNodeStatus::Ready
-                        | PlaybookNodeStatus::Running
-                        | PlaybookNodeStatus::WaitingHuman
-                ) {
-                    return None;
-                }
-                let prefix = format!("{}:{}:", self.id, node_id);
-                let step_key = self
-                    .emitted_step_keys
-                    .iter()
-                    .filter(|key| key.starts_with(&prefix))
-                    .max_by_key(|key| {
-                        key.rsplit(':')
-                            .next()
-                            .and_then(|attempt| attempt.parse::<u32>().ok())
-                            .unwrap_or(0)
-                    })
-                    .cloned()?;
-                let node = self.ir.nodes.get(&node_id)?;
-                Some(PlaybookStepIntent {
-                    run_id: self.id.clone(),
-                    node_id: node_id.clone(),
-                    node_kind: node_kind_name(&node.kind).to_string(),
-                    step_key,
-                    inputs: self.inputs_for_node(&node_id),
-                    sandbox_tier: node
-                        .sandbox_tier
-                        .unwrap_or(self.ir.policies.minimum_sandbox_tier),
-                    secret_scopes: self.ir.policies.secret_scopes.clone(),
-                    replayed: true,
-                })
-            })
-            .collect()
     }
 
     fn ready_node_ids(&self) -> Vec<String> {
@@ -1223,10 +1182,10 @@ mod tests {
         let checkpoint = run.checkpoint(now).unwrap();
         let (restored, replayed) =
             PlaybookRun::restore(sample_ir(), inputs, &checkpoint, now).unwrap();
-        assert_eq!(replayed.len(), 1);
-        assert_eq!(replayed[0].node_id, "implement");
-        assert!(replayed[0].replayed);
-        assert!(replayed.iter().all(|step| step.node_id != "discover"));
+        assert!(
+            replayed.is_empty(),
+            "an already emitted READY step is uncertain and must never be replayed"
+        );
         assert_eq!(restored.replay_seq, 1);
         assert_eq!(
             restored.node_states["discover"].status,

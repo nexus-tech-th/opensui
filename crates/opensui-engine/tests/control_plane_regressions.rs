@@ -4,6 +4,10 @@ use opensui_acp::{MockProviderAdapter, ProviderRegistry};
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
 use opensui_missions::{PlaybookIr, PlaybookNodeKind, PlaybookNodeStatus, PlaybookRun};
+use opensui_protocol::{
+    AccessPolicy, AttentionKind, BusyMessageMode, CreateAgentRequest, ExecutionRole,
+    SuiDropletConfig,
+};
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 
@@ -53,6 +57,36 @@ fn verify_ir(id: &str, commands: Value) -> Value {
         },
         "edges": []
     })
+}
+
+async fn persist_playbook_run(
+    db: &Database,
+    run: &PlaybookRun,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let checkpoint = run.checkpoint(now).unwrap();
+    sqlx::query(
+        "INSERT INTO playbook_runs (
+            id, mission_id, thread_id, playbook_id, playbook_version, ir_json, inputs_json,
+            status, checkpoint_json, outputs_json, error, started_at, finished_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)",
+    )
+    .bind(&run.id)
+    .bind(None::<&str>)
+    .bind(None::<&str>)
+    .bind(&run.ir.id)
+    .bind(&run.ir.version)
+    .bind(serde_json::to_string(&run.ir).unwrap())
+    .bind(serde_json::to_string(&run.inputs).unwrap())
+    .bind(run.status.as_str())
+    .bind(serde_json::to_string(&checkpoint).unwrap())
+    .bind(serde_json::to_string(&run.outputs).unwrap())
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .execute(db.pool())
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -353,53 +387,225 @@ async fn legacy_empty_verify_run_fails_closed_and_stops() {
     assert_eq!(error.as_deref(), Some("verification not configured"));
 }
 
+#[tokio::test]
+async fn interrupted_ready_or_running_verify_fails_without_reexecution() {
+    const INTERRUPTED: &str = "interrupted before completion; it may have partially run — check its effects and start a new run";
+
+    for initial_status in [PlaybookNodeStatus::Ready, PlaybookNodeStatus::Running] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine, db) = engine_fixture(&tmp).await;
+        let playbook = engine
+            .create_playbook(
+                "interrupted-side-effect-verify",
+                "Interrupted Side-Effect Verify",
+                "# Interrupted Side-Effect Verify
+",
+            )
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let ir: PlaybookIr = serde_json::from_value(verify_ir(
+            &playbook.id,
+            json!(["printf x >> probe-append.txt"]),
+        ))
+        .unwrap();
+        let (mut interrupted_run, initial_steps) =
+            PlaybookRun::start(ir, Default::default(), now).unwrap();
+        assert_eq!(initial_steps.len(), 1);
+        assert!(interrupted_run
+            .emitted_step_keys
+            .contains(&initial_steps[0].step_key));
+        let expected_attempts = if initial_status == PlaybookNodeStatus::Running {
+            1
+        } else {
+            0
+        };
+        let state = interrupted_run.node_states.get_mut("verify").unwrap();
+        state.status = initial_status;
+        state.attempts = expected_attempts;
+        std::fs::write(tmp.path().join("probe-append.txt"), "x").unwrap();
+        persist_playbook_run(&db, &interrupted_run, now).await;
+
+        let err = engine
+            .run_playbook(
+                &playbook.id,
+                &json!({ "run_id": interrupted_run.id, "repo_path": tmp.path() }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(INTERRUPTED),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("probe-append.txt")).unwrap(),
+            "x",
+            "resume must never re-execute the side-effecting command"
+        );
+        let row: (String, Option<String>, String) =
+            sqlx::query_as("SELECT status, error, checkpoint_json FROM playbook_runs WHERE id = ?")
+                .bind(&interrupted_run.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(row.0, "FAILED");
+        assert_eq!(row.1.as_deref(), Some(INTERRUPTED));
+        let checkpoint: Value = serde_json::from_str(&row.2).unwrap();
+        assert_eq!(checkpoint["node_states"]["verify"]["status"], "FAILED");
+        assert_eq!(
+            checkpoint["node_states"]["verify"]["attempts"], expected_attempts,
+            "resume must not increment attempts"
+        );
+    }
+}
 
 #[tokio::test]
-async fn interrupted_valid_verify_run_replays_ready_step_and_completes() {
+async fn waiting_human_resume_reuses_existing_attention_without_another_attempt() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_fixture(&tmp).await;
     let playbook = engine
         .create_playbook(
-            "interrupted-valid-verify",
-            "Interrupted Valid Verify",
-            "# Interrupted Valid Verify\n",
+            "waiting-human",
+            "Waiting Human",
+            "# Waiting Human
+",
         )
         .await
         .unwrap();
+    let ir: PlaybookIr = serde_json::from_value(json!({
+        "id": playbook.id,
+        "version": "1",
+        "inputs": [],
+        "nodes": {
+            "gate": {
+                "id": "gate",
+                "kind": { "type": "human_gate", "config": { "card": "diff_review" } }
+            }
+        },
+        "edges": []
+    }))
+    .unwrap();
     let now = chrono::Utc::now();
-    let ir: PlaybookIr = serde_json::from_value(verify_ir(&playbook.id, json!(["true"]))).unwrap();
-    let (interrupted_run, initial_steps) = PlaybookRun::start(ir, Default::default(), now).unwrap();
+    let (mut waiting_run, initial_steps) = PlaybookRun::start(ir, Default::default(), now).unwrap();
     assert_eq!(initial_steps.len(), 1);
     assert_eq!(
-        interrupted_run.node_states["verify"].status,
-        PlaybookNodeStatus::Ready
+        waiting_run.node_states["gate"].status,
+        PlaybookNodeStatus::WaitingHuman
     );
-    assert!(interrupted_run
-        .emitted_step_keys
-        .contains(&initial_steps[0].step_key));
-    let checkpoint = interrupted_run.checkpoint(now).unwrap();
-    sqlx::query(
-        "INSERT INTO playbook_runs (
-            id, mission_id, thread_id, playbook_id, playbook_version, ir_json, inputs_json,
-            status, checkpoint_json, outputs_json, error, started_at, finished_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)",
+    waiting_run.status = opensui_missions::PlaybookRunStatus::WaitingHuman;
+    waiting_run.node_states.get_mut("gate").unwrap().attempts = 1;
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: "Waiting Human Test".into(),
+            role_title: "Operator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: tmp.path().to_string_lossy().to_string(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
+            primary_model: "mock-mock-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    db.create_attention_item(
+        &agent.id,
+        None,
+        None,
+        AttentionKind::DiffApproval,
+        "Playbook gate: gate",
+        "existing unresolved gate",
+        &["Approve".into(), "Reject".into()],
     )
-    .bind(&interrupted_run.id)
-    .bind(None::<&str>)
-    .bind(None::<&str>)
-    .bind(&interrupted_run.ir.id)
-    .bind(&interrupted_run.ir.version)
-    .bind(serde_json::to_string(&interrupted_run.ir).unwrap())
-    .bind(serde_json::to_string(&interrupted_run.inputs).unwrap())
-    .bind(interrupted_run.status.as_str())
-    .bind(serde_json::to_string(&checkpoint).unwrap())
-    .bind(serde_json::to_string(&interrupted_run.outputs).unwrap())
-    .bind(now.to_rfc3339())
-    .bind(now.to_rfc3339())
-    .bind(now.to_rfc3339())
-    .execute(db.pool())
     .await
     .unwrap();
+    persist_playbook_run(&db, &waiting_run, now).await;
+
+    let resumed = engine
+        .run_playbook(&playbook.id, &json!({ "run_id": waiting_run.id }))
+        .await
+        .unwrap();
+    assert_eq!(resumed["status"], "WAITING_HUMAN");
+    assert_eq!(resumed["waiting_human_nodes"], json!(["gate"]));
+    assert_eq!(resumed["executed_nodes"], json!([]));
+    let attention_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attention_items")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        attention_count, 1,
+        "resume must not duplicate the existing attention item"
+    );
+    let checkpoint: Value = serde_json::from_str(
+        &sqlx::query_scalar::<_, String>("SELECT checkpoint_json FROM playbook_runs WHERE id = ?")
+            .bind(&waiting_run.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(checkpoint["node_states"]["gate"]["attempts"], 1);
+    assert_eq!(checkpoint["node_states"]["gate"]["status"], "WAITING_HUMAN");
+}
+
+#[tokio::test]
+async fn pending_nodes_run_normally_on_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
+    let playbook = engine
+        .create_playbook(
+            "pending-resume",
+            "Pending Resume",
+            "# Pending Resume
+",
+        )
+        .await
+        .unwrap();
+    let ir: PlaybookIr = serde_json::from_value(json!({
+        "id": playbook.id,
+        "version": "1",
+        "inputs": [],
+        "nodes": {
+            "upstream": {
+                "id": "upstream",
+                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "output_ports": [{ "name": "evidence", "port_type": "report" }]
+            },
+            "downstream": {
+                "id": "downstream",
+                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                "input_ports": [{ "name": "evidence_in", "port_type": "report" }],
+                "output_ports": [{ "name": "evidence", "port_type": "report" }]
+            }
+        },
+        "edges": [{
+            "from_node": "upstream",
+            "from_port": "evidence",
+            "to_node": "downstream",
+            "to_port": "evidence_in"
+        }]
+    }))
+    .unwrap();
+    let now = chrono::Utc::now();
+    let (mut interrupted_run, _) = PlaybookRun::start(ir, Default::default(), now).unwrap();
+    {
+        let upstream = interrupted_run.node_states.get_mut("upstream").unwrap();
+        upstream.status = PlaybookNodeStatus::Completed;
+        upstream.completed_at = Some(now);
+    }
+    interrupted_run
+        .node_states
+        .get_mut("downstream")
+        .unwrap()
+        .status = PlaybookNodeStatus::Pending;
+    persist_playbook_run(&db, &interrupted_run, now).await;
 
     let resumed = engine
         .run_playbook(
@@ -409,13 +615,7 @@ async fn interrupted_valid_verify_run_replays_ready_step_and_completes() {
         .await
         .unwrap();
     assert_eq!(resumed["status"], "COMPLETED");
-    assert_eq!(resumed["executed_nodes"], json!(["verify"]));
-    let status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id = ?")
-        .bind(&interrupted_run.id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    assert_eq!(status, "COMPLETED");
+    assert_eq!(resumed["executed_nodes"], json!(["downstream"]));
 }
 
 #[tokio::test]

@@ -1188,6 +1188,88 @@ async fn playbook_run_rejects_secret_shaped_inline_ir_over_http_without_echo() {
 }
 
 #[tokio::test]
+async fn terminal_playbook_run_resume_is_a_non_mutating_409() {
+    let fixture = fixture().await;
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "terminal-resume-conflict",
+            "title": "Terminal Resume Conflict",
+            "markdown": "# Terminal Resume Conflict
+        "
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create playbook failed: {pb_text}"
+    );
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+    let (status, run_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({
+            "repo_path": fixture.repo_path,
+            "ir": {
+                "id": pb_id,
+                "version": "1",
+                "inputs": [],
+                "nodes": {
+                    "verify": {
+                        "id": "verify",
+                        "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                        "output_ports": [{ "name": "evidence", "port_type": "report" }]
+                    }
+                },
+                "edges": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "initial run failed: {run_text}");
+    let run: Value = serde_json::from_str(&run_text).unwrap();
+    assert_eq!(run["status"], "COMPLETED");
+    let run_id = run["run_id"].as_str().unwrap();
+    let before: (String, String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, checkpoint_json, outputs_json, error, finished_at FROM playbook_runs WHERE id = ?",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+
+    let (status, resume_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({ "run_id": run_id })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "terminal resume must conflict: {resume_text}"
+    );
+    assert!(resume_text.contains("terminal or non-resumable"));
+    let after: (String, String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, checkpoint_json, outputs_json, error, finished_at FROM playbook_runs WHERE id = ?",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(after, before, "terminal resume must change nothing");
+}
+
+#[tokio::test]
 async fn invalid_stored_playbook_run_is_a_validation_400_with_actionable_detail() {
     let fixture = fixture().await;
     let ir = json!({

@@ -196,6 +196,31 @@ fn unclosed_pem_begin_index(input: &str) -> Option<usize> {
     None
 }
 
+/// Whether a fragment starting at `-----BEGIN ` can still lexically complete into a
+/// valid `-----BEGIN ... PRIVATE KEY-----` header. Non-private-key blocks such as
+/// certificates become impossible as soon as their closing hyphens start and must not
+/// stall streaming redaction.
+fn private_key_header_can_still_complete(fragment: &str) -> bool {
+    let Some(rest) = fragment.strip_prefix("-----BEGIN ") else {
+        return false;
+    };
+    if rest.contains('\n') || rest.contains('\r') {
+        return false;
+    }
+    if let Some(dash) = rest.find('-') {
+        let label = &rest[..dash];
+        let closing = &rest[dash..];
+        return !label.is_empty()
+            && label
+                .chars()
+                .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == ' ')
+            && label.ends_with("PRIVATE KEY")
+            && "-----".starts_with(closing);
+    }
+    rest.chars()
+        .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == ' ')
+}
+
 fn auth_credential_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -278,18 +303,6 @@ fn machine_generated_auth_token(token: &str) -> bool {
         || has_inner_credential_punctuation(token)
 }
 
-fn vowel_light_token(token: &str) -> bool {
-    let letters = token.chars().filter(|ch| ch.is_ascii_alphabetic()).count();
-    letters > 0
-        && token.chars().filter(|ch| ch.is_ascii_alphabetic()).count() == token.chars().count()
-        && token
-            .chars()
-            .filter(|ch| matches!(ch.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u'))
-            .count()
-            * 10
-            < letters * 3
-}
-
 fn line_bounds(input: &str, start: usize, end: usize) -> (usize, usize) {
     let line_start = input[..start].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
     let line_end = input[end..]
@@ -299,14 +312,27 @@ fn line_bounds(input: &str, start: usize, end: usize) -> (usize, usize) {
     (line_start, line_end)
 }
 
+fn authorization_assignment_context_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:\[\s*)?["']?authorization["']?(?:\s*\])?\s*(?:=>|:|=)\s*["']?$"#)
+            .expect("authorization assignment context regex")
+    })
+}
+
+fn authorization_method_context_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:setheader|header)\s*\(\s*["']authorization["']\s*,\s*["']?$"#)
+            .expect("authorization method context regex")
+    })
+}
+
 fn authorization_header_context(input: &str, start: usize) -> bool {
     let (line_start, _) = line_bounds(input, start, start);
     let prefix = &input[line_start..start];
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)authorization"?\s*[:=]\s*["']?$"#).expect("authorization context regex")
-    });
-    re.is_match(prefix)
+    authorization_assignment_context_regex().is_match(prefix)
+        || authorization_method_context_regex().is_match(prefix)
 }
 
 fn whole_line_credential_context(input: &str, start: usize, end: usize) -> bool {
@@ -323,14 +349,13 @@ fn transcript_auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
             let whole = captures.get(0)?;
             let in_header = authorization_header_context(input, whole.start());
             // A trailing punctuation character means the line is prose, not an exact
-            // standalone credential line. For genuinely standalone lines, consonant-heavy
-            // lowercase/uppercase tokens such as qzwfjrlpxvmc are still treated as
-            // machine material while vowel-rich English words remain prose.
+            // standalone credential line. Exact standalone lines and header/assignment
+            // contexts need only the non-placeholder length test; the machine-generated
+            // heuristic applies only when the credential shape is embedded in prose.
             let exact_whole_line = raw_token.as_str() == token
                 && whole_line_credential_context(input, whole.start(), whole.end());
             let redact = in_header
-                || (exact_whole_line
-                    && (machine_generated_auth_token(token) || vowel_light_token(token)))
+                || exact_whole_line
                 || (!in_header && !exact_whole_line && machine_generated_auth_token(token));
             redact.then_some((whole.start(), whole.end()))
         })
@@ -524,6 +549,9 @@ pub struct StreamingRedactor {
     /// `-----END ` marker split across the cap/chunk boundary is still detected. Never
     /// emitted, never logged.
     pem_end_tail: String,
+    /// Exact END marker matching the BEGIN label of the capped block. A mismatched
+    /// `END ... PRIVATE KEY` marker is key material, never a release boundary.
+    swallowing_pem_end_marker: String,
 }
 
 impl StreamingRedactor {
@@ -534,6 +562,7 @@ impl StreamingRedactor {
             swallowing_secret_token: false,
             swallowing_pem: false,
             pem_end_tail: String::new(),
+            swallowing_pem_end_marker: String::new(),
         }
     }
 
@@ -559,9 +588,11 @@ impl StreamingRedactor {
         let mut pem_remainder: Option<String> = None;
         if self.swallowing_pem {
             let combined = format!("{}{chunk}", self.pem_end_tail);
-            match pem_end_marker_end(&combined) {
+            let marker = self.swallowing_pem_end_marker.clone();
+            match combined.find(&marker).map(|idx| idx + marker.len()) {
                 Some(marker_end) => {
                     self.swallowing_pem = false;
+                    self.swallowing_pem_end_marker.clear();
                     self.pem_end_tail.clear();
                     let rest = &combined[marker_end..];
                     if rest.is_empty() {
@@ -570,7 +601,8 @@ impl StreamingRedactor {
                     pem_remainder = Some(rest.to_string());
                 }
                 None => {
-                    self.pem_end_tail = utf8_safe_tail(&combined, MAX_PEM_END_TAIL_BYTES);
+                    let tail_bytes = MAX_PEM_END_TAIL_BYTES.max(marker.len() + 1);
+                    self.pem_end_tail = utf8_safe_tail(&combined, tail_bytes);
                     return String::new();
                 }
             }
@@ -804,6 +836,7 @@ impl StreamingRedactor {
         self.swallowing_pem = false;
         self.swallowing_secret_token = false;
         self.pem_end_tail.clear();
+        self.swallowing_pem_end_marker.clear();
         let rest = std::mem::take(&mut self.pending);
         if let Some(begin) = unclosed_pem_begin_index(&rest) {
             let mut emission = self.registry.redact_text(&rest[..begin]);
@@ -823,9 +856,19 @@ impl StreamingRedactor {
         if self.pending.len() - begin <= PEM_CAP {
             return None;
         }
+        let label = pem_begin_regex()
+            .captures_iter(&self.pending)
+            .find_map(|captures| {
+                let whole = captures.get(0)?;
+                (whole.start() == begin)
+                    .then(|| captures.get(1).expect("pem label").as_str().to_string())
+            })
+            .expect("unclosed pem clamp must have a begin label");
+        self.swallowing_pem_end_marker = format!("-----END {label}-----");
         let before: String = self.pending.drain(..begin).collect();
         let discarded = std::mem::take(&mut self.pending);
-        self.pem_end_tail = utf8_safe_tail(&discarded, MAX_PEM_END_TAIL_BYTES);
+        let tail_bytes = MAX_PEM_END_TAIL_BYTES.max(self.swallowing_pem_end_marker.len() + 1);
+        self.pem_end_tail = utf8_safe_tail(&discarded, tail_bytes);
         self.swallowing_pem = true;
         let mut emission = self.registry.redact_text(&before);
         emission.push_str("[REDACTED_SECRET]");
@@ -863,7 +906,9 @@ impl StreamingRedactor {
         hold = hold.max(prefix_suffix_suffix_len_ci(buf, b"-----BEGIN "));
         if let Some(begin) = self.pending.rfind("-----BEGIN ") {
             let fragment = &self.pending[begin..];
-            if !pem_begin_regex().is_match(fragment) {
+            if !pem_begin_regex().is_match(fragment)
+                && private_key_header_can_still_complete(fragment)
+            {
                 hold = hold.max(self.pending.len() - begin);
             }
         }
@@ -953,18 +998,9 @@ fn ends_with_ci(buf: &[u8], pat: &[u8]) -> bool {
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
-/// End byte index of the first COMPLETE PEM private-key end marker
-/// (`-----END [A-Z0-9 ]*PRIVATE KEY-----`) in `haystack` — matching the exact
-/// closing shape of the canonical PEM block regex. Mismatched labels such as
-/// `-----END BOGUS-----` do not release the PEM swallow state.
+/// Maximum tail retained for detecting a split exact END marker. Longer markers
+/// dynamically extend this bound by their own length plus one byte.
 const MAX_PEM_END_TAIL_BYTES: usize = 512;
-
-fn pem_end_marker_end(haystack: &str) -> Option<usize> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE
-        .get_or_init(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("pem end regex"));
-    re.find(haystack).map(|m| m.end())
-}
 
 /// The last at-most-`max` bytes of `s`, floored UP to a UTF-8 char boundary so the
 /// result is always valid UTF-8. Used exclusively for the bounded PEM end-detection
@@ -1935,7 +1971,9 @@ SECRETKEYMATERIAL123456
     fn capped_pem_ignores_bogus_end_marker_and_handles_long_private_key_label() {
         let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
         let mut out = String::new();
-        out.push_str(&redactor.push("-----BEGIN PRIVATE KEY-----\n"));
+        let long_prefix = "A".repeat(140);
+        let long_label = format!("{long_prefix} PRIVATE KEY");
+        out.push_str(&redactor.push(&format!("-----BEGIN {long_label}-----\n")));
         let line = "MIIBvQIBADANBgkqhkiG9w0BAQEFAASC+Ab0MIIBvQIBADANBgkqhkiG9w0BAQEF\n";
         for _ in 0..1200 {
             out.push_str(&redactor.push(line));
@@ -1943,8 +1981,7 @@ SECRETKEYMATERIAL123456
         // Bogus non-PRIVATE-KEY END marker must NOT release swallowing_pem.
         out.push_str(&redactor.push("-----END BOGUS-----\n"));
         out.push_str(&redactor.push("REMAINING_SECRET_CANARY_987654321\n"));
-        // Real long PRIVATE KEY closing marker split across chunks (>128 bytes) MUST release cleanly.
-        let long_prefix = "A".repeat(140);
+        // The matching long PRIVATE KEY closing marker split across chunks MUST release cleanly.
         out.push_str(&redactor.push(&format!("-----END {long_prefix}")));
         out.push_str(&redactor.push(" PRIVATE KEY-----\nafter_long_pem_ok\n"));
         out.push_str(&redactor.finish());
@@ -1957,6 +1994,48 @@ SECRETKEYMATERIAL123456
             out.contains("after_long_pem_ok\n"),
             "long valid PRIVATE KEY END marker failed to resume cleanly: {out:?}"
         );
+    }
+
+    #[test]
+    fn capped_pem_mismatched_private_key_end_does_not_release_swallowing() {
+        let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+        let mut out = String::new();
+        out.push_str(&redactor.push("-----BEGIN PRIVATE KEY-----\n"));
+        let line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODkwYWJjZGVm\n";
+        for _ in 0..1200 {
+            out.push_str(&redactor.push(line));
+        }
+        out.push_str(&redactor.push("-----END RSA PRIVATE KEY-----\n"));
+        out.push_str(&redactor.push("POST_MISMATCH_SECRET_CANARY1234567890\n"));
+        out.push_str(&redactor.push("-----END PRIVATE KEY-----\nafter_exact_match\n"));
+        out.push_str(&redactor.finish());
+        assert!(
+            !out.contains("POST_MISMATCH_SECRET_CANARY1234567890"),
+            "mismatched END released the capped PEM block: {out:?}"
+        );
+        assert!(
+            out.contains("after_exact_match\n"),
+            "exact matching END must release subsequent text: {out:?}"
+        );
+    }
+
+    #[test]
+    fn non_private_key_pem_blocks_are_not_held_open() {
+        for pem in [
+            "-----BEGIN CERTIFICATE-----\ncertificate-text\n-----END CERTIFICATE-----\n",
+            "-----BEGIN PUBLIC KEY-----\npublic-key-text\n-----END PUBLIC KEY-----\n",
+        ] {
+            let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+            let mut streamed = String::new();
+            for chunk in pem.as_bytes().chunks(7) {
+                streamed.push_str(&redactor.push(std::str::from_utf8(chunk).unwrap()));
+            }
+            assert_eq!(
+                streamed, pem,
+                "non-private-key block must stream without waiting for finish"
+            );
+            assert_eq!(redactor.finish(), "");
+        }
     }
 
     #[test]
