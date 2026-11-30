@@ -1036,39 +1036,41 @@ async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
     let pb: Value = serde_json::from_str(&pb_text).unwrap();
     let pb_id = pb["id"].as_str().unwrap();
 
-    let (status, run_text, _) = request(
-        &fixture.router,
-        Method::POST,
-        &format!("/api/playbooks/{pb_id}/run"),
-        &bearer(),
-        Some(json!({
-            "repo_path": fixture.repo_path,
-            "inputs": { "deploy_token": format!("opensui-secret://{secret_id}") },
-            "ir": {
-                "id": pb_id,
-                "version": "1",
-                "inputs": [],
-                "nodes": {
-                    "verify": {
-                        "id": "verify",
-                        "kind": {
-                            "type": "closed_loop_verify",
-                            "config": {
-                                "commands": ["test -n \"$OPENSUI_SECRET_DEPLOY_TOKEN\" && test \"${#OPENSUI_SECRET_DEPLOY_TOKEN}\" -eq 33 && echo \"seen=$OPENSUI_SECRET_DEPLOY_TOKEN\""]
+    for reference in [format!("opensui-secret://{secret_id}"), secret_id.to_string()] {
+        let (status, run_text, _) = request(
+            &fixture.router,
+            Method::POST,
+            &format!("/api/playbooks/{pb_id}/run"),
+            &bearer(),
+            Some(json!({
+                "repo_path": fixture.repo_path,
+                "inputs": { "deploy_token": reference },
+                "ir": {
+                    "id": pb_id,
+                    "version": "1",
+                    "inputs": [],
+                    "nodes": {
+                        "verify": {
+                            "id": "verify",
+                            "kind": {
+                                "type": "closed_loop_verify",
+                                "config": {
+                                    "commands": ["test -n \"$OPENSUI_SECRET_DEPLOY_TOKEN\" && test \"${#OPENSUI_SECRET_DEPLOY_TOKEN}\" -eq 33 && echo \"seen=$OPENSUI_SECRET_DEPLOY_TOKEN\""]
+                                }
                             }
                         }
-                    }
-                },
-                "edges": []
-            }
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "playbook run failed: {run_text}");
-    assert!(
-        !run_text.contains(secret_val),
-        "raw secret leaked in playbook response: {run_text}"
-    );
+                    },
+                    "edges": []
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "playbook run failed: {run_text}");
+        assert!(
+            !run_text.contains(secret_val),
+            "raw secret leaked in playbook response: {run_text}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1118,6 +1120,56 @@ async fn playbook_run_rejects_raw_secret_inputs_over_http_without_echo() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "raw input must fail: {run_text}");
     assert!(run_text.contains("vault secret references"));
     assert!(!run_text.contains(raw), "error echoed raw input: {run_text}");
+}
+
+#[tokio::test]
+async fn playbook_run_rejects_secret_shaped_inline_ir_over_http_without_echo() {
+    let fixture = fixture().await;
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "inline-ir-secret-rejection",
+            "title": "Inline IR Secret Rejection",
+            "markdown": "# Inline IR Secret Rejection\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+    let raw = "sk-1234567890abcdef";
+
+    let (status, run_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({
+            "repo_path": fixture.repo_path,
+            "ir": {
+                "id": pb_id,
+                "version": "1",
+                "inputs": [],
+                "nodes": {
+                    "verify": {
+                        "id": "verify",
+                        "kind": {
+                            "type": "closed_loop_verify",
+                            "config": { "commands": [format!("true # {raw}")] }
+                        }
+                    }
+                },
+                "edges": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "inline secret must fail: {run_text}");
+    assert!(run_text.contains("vault secret references"));
+    assert!(!run_text.contains(raw), "error echoed inline secret: {run_text}");
 }
 
 #[tokio::test]

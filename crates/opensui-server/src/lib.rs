@@ -2145,10 +2145,13 @@ async fn run_playbook(
     if body
         .get("inputs")
         .is_some_and(|inputs| contains_raw_secret_field(inputs, state.engine.redaction()))
+        || body
+            .get("ir")
+            .is_some_and(|ir| contains_raw_secret_field(ir, state.engine.redaction()))
     {
         return Err((
             StatusCode::BAD_REQUEST,
-            "playbook inputs must use vault secret references (opensui-secret://...), never raw secrets"
+            "playbook run payload must use vault secret references (opensui-secret://... or sec_...), never raw secrets"
                 .into(),
         ));
     }

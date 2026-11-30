@@ -397,12 +397,12 @@ describe('interactive playbook runner', () => {
     await renderLive(<PlaybooksView />);
     fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
     const inputs = screen.getByLabelText(/JSON inputs/);
-    fireEvent.change(inputs, { target: { value: '{"api_key":"opensui-secret://sec_123"}' } });
+    fireEvent.change(inputs, { target: { value: '{"deploy_token":"opensui-secret://sec_123","token_budget":5000,"max_tokens":8000,"secretary_name":"Ada","password_hint":"trail","note":"Bearer authentication is disabled"}' } });
     fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
     expect(await screen.findByText('run run_first')).toBeTruthy();
 
     // Now supply a raw secret -> blocked client-side AND stale prior run report is cleared.
-    fireEvent.change(inputs, { target: { value: '{"api_key":"raw-secret-token-value"}' } });
+    fireEvent.change(inputs, { target: { value: '{"deploy_token":"raw-secret-token-value"}' } });
     fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.queryByText('run run_first')).toBeNull();

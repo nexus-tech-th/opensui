@@ -351,6 +351,14 @@ impl PlaybookIr {
                 )));
             }
             validate_unique_ports(node)?;
+            if let PlaybookNodeKind::ClosedLoopVerify(config) = &node.kind {
+                if !config.commands.iter().any(|command| !command.trim().is_empty()) {
+                    return Err(MissionError::Playbook(format!(
+                        "closed-loop verify node '{}': verification not configured",
+                        node.id
+                    )));
+                }
+            }
             if let PlaybookNodeKind::Loop(config) = &node.kind {
                 if config.max_iterations == 0 || config.max_iterations > 100 {
                     return Err(MissionError::Playbook(format!(
@@ -916,6 +924,21 @@ impl PlaybookRun {
         Ok(())
     }
 
+    pub fn fail_node_terminal(
+        &mut self,
+        node_id: &str,
+        error: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> MissionResult<()> {
+        self.fail_node(node_id, error, now)?;
+        if let Some(state) = self.node_states.get_mut(node_id) {
+            state.status = PlaybookNodeStatus::Failed;
+        }
+        self.status = PlaybookRunStatus::Failed;
+        self.updated_at = now;
+        Ok(())
+    }
+
     pub fn checkpoint(&self, now: DateTime<Utc>) -> MissionResult<PlaybookCheckpoint> {
         Ok(PlaybookCheckpoint {
             run_id: self.id.clone(),
@@ -1209,6 +1232,22 @@ mod tests {
             restored.node_states["discover"].status,
             PlaybookNodeStatus::Completed
         );
+    }
+
+    #[test]
+    fn validator_rejects_closed_loop_verify_without_commands() {
+        let mut ir = PlaybookIr::new("empty-verification");
+        ir.add_node(PlaybookNode::new(
+            "verify",
+            PlaybookNodeKind::ClosedLoopVerify(ClosedLoopVerifyConfig {
+                commands: vec!["  ".to_string()],
+                devices: Vec::new(),
+                max_rounds: 3,
+            }),
+        ))
+        .unwrap();
+        let error = ir.validate().unwrap_err().to_string();
+        assert!(error.contains("verification not configured"));
     }
 
     #[test]

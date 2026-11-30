@@ -1156,6 +1156,18 @@ impl OrchestratorEngine {
             .await?
             .ok_or_else(|| EngineError::InvalidState("playbook not found".into()))?;
         let markdown: String = row.get("markdown");
+        let redaction = self.redaction();
+        if body
+            .get("inputs")
+            .is_some_and(|inputs| opensui_vault::contains_raw_secret_field(inputs, redaction))
+            || body
+                .get("ir")
+                .is_some_and(|ir| opensui_vault::contains_raw_secret_field(ir, redaction))
+        {
+            return Err(EngineError::InvalidState(
+                "invalid playbook run payload: sensitive values must use vault secret references (opensui-secret://... or sec_...), never raw secrets".into(),
+            ));
+        }
         let ir = if let Some(ir_value) = body.get("ir") {
             serde_json::from_value::<PlaybookIr>(ir_value.clone())?
         } else {
@@ -1180,21 +1192,12 @@ impl OrchestratorEngine {
                 ));
             }
         };
-        let redaction = self.redaction();
-        if body
-            .get("inputs")
-            .is_some_and(|inputs| opensui_vault::contains_raw_secret_field(inputs, redaction))
-        {
-            return Err(EngineError::InvalidState(
-                "invalid playbook inputs: sensitive values must use vault secret references (opensui-secret://...), never raw secrets".into(),
-            ));
-        }
         let inputs = body
             .get("inputs")
             .and_then(Value::as_object)
             .map(|obj| {
                 obj.iter()
-                    .map(|(k, v)| (k.clone(), redact_json_value(redaction, v)))
+                    .map(|(k, v)| (redaction.redact_text(k), redact_json_value(redaction, v)))
                     .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
@@ -1278,10 +1281,8 @@ impl OrchestratorEngine {
                         .iter()
                         .chain(step.inputs.iter().map(|(k, pv)| (k, &pv.value)))
                     {
-                        if let Some(raw_ref) =
-                            v.as_str().and_then(|s| s.strip_prefix("opensui-secret://"))
+                        if let Some(secret_id) = v.as_str().and_then(opensui_vault::vault_secret_ref_id)
                         {
-                            let secret_id = raw_ref.trim();
                             if !secret_id.is_empty() {
                                 let resolved = self
                                     .vault()
@@ -1303,53 +1304,59 @@ impl OrchestratorEngine {
                         .iter()
                         .filter(|command| !command.trim().is_empty())
                         .collect();
-                    let output_value = if commands.is_empty() {
-                        json!({
-                            "passed": false,
-                            "summary": "no verification commands were configured",
-                            "verification_configured": false,
-                        })
-                    } else {
-                        let mut all = true;
-                        let mut summaries = Vec::new();
-                        for command in commands {
-                            let outcome = crate::verifier::ClosedLoopVerifier::run_with_env(
-                                &workdir,
-                                command,
-                                opensui_protocol::SandboxTier::Tier0LocalTrusted,
-                                self.redaction(),
-                                4000,
-                                &secret_env,
-                            )
+                    if commands.is_empty() {
+                        run.fail_node_terminal(
+                            &step.node_id,
+                            "verification not configured",
+                            Utc::now(),
+                        )
+                        .map_err(EngineError::Mission)?;
+                        self.mission_repo
+                            .update_playbook_run(&run, Some("verification not configured"))
                             .await?;
-                            if let Some(evidence) = &outcome.evidence {
-                                let _ = crate::verifier::ClosedLoopVerifier::persist_evidence(
-                                    self.db().pool(),
-                                    evidence,
-                                    validated_thread.as_ref().map(|t| t.id.as_str()),
-                                )
-                                .await;
-                            }
-                            all &= outcome.passed;
-                            summaries.push(format!("{}:{}", outcome.command, outcome.exit_code));
+                        return Err(EngineError::InvalidState(
+                            "verification not configured".into(),
+                        ));
+                    }
+                    let mut all = true;
+                    let mut summaries = Vec::new();
+                    for command in commands {
+                        let outcome = crate::verifier::ClosedLoopVerifier::run_with_env(
+                            &workdir,
+                            command,
+                            opensui_protocol::SandboxTier::Tier0LocalTrusted,
+                            self.redaction(),
+                            4000,
+                            &secret_env,
+                        )
+                        .await?;
+                        if let Some(evidence) = &outcome.evidence {
+                            let _ = crate::verifier::ClosedLoopVerifier::persist_evidence(
+                                self.db().pool(),
+                                evidence,
+                                validated_thread.as_ref().map(|t| t.id.as_str()),
+                            )
+                            .await;
                         }
-                        if !all {
-                            run.fail_node(&step.node_id, summaries.join("; "), Utc::now())
-                                .map_err(EngineError::Mission)?;
-                            self.mission_repo
-                                .update_playbook_run(&run, Some("verification failed"))
-                                .await?;
-                            return Err(EngineError::InvalidState(format!(
-                                "playbook verification failed: {}",
-                                summaries.join("; ")
-                            )));
-                        }
-                        json!({
-                            "passed": true,
-                            "summary": summaries.join("; "),
-                            "verification_configured": true,
-                        })
-                    };
+                        all &= outcome.passed;
+                        summaries.push(format!("{}:{}", outcome.command, outcome.exit_code));
+                    }
+                    if !all {
+                        run.fail_node(&step.node_id, summaries.join("; "), Utc::now())
+                            .map_err(EngineError::Mission)?;
+                        self.mission_repo
+                            .update_playbook_run(&run, Some("verification failed"))
+                            .await?;
+                        return Err(EngineError::InvalidState(format!(
+                            "playbook verification failed: {}",
+                            summaries.join("; ")
+                        )));
+                    }
+                    let output_value = json!({
+                        "passed": true,
+                        "summary": summaries.join("; "),
+                        "verification_configured": true,
+                    });
                     let outputs = port_outputs(&node, output_value);
                     steps.extend(
                         run.complete_node(&step.node_id, outputs, Utc::now())
@@ -1456,7 +1463,7 @@ fn redact_json_value(redaction: &opensui_vault::RedactionRegistry, value: &Value
         ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), redact_json_value(redaction, v)))
+                .map(|(k, v)| (redaction.redact_text(k), redact_json_value(redaction, v)))
                 .collect(),
         ),
         other => other.clone(),
@@ -1473,6 +1480,16 @@ mod tests {
         RelationshipToParent, RuntimeInstructionsProfile, SuiDropletConfig,
     };
     use opensui_vault::RedactionRegistry;
+
+    #[test]
+    fn redact_json_value_redacts_secret_shaped_object_keys() {
+        let redaction = RedactionRegistry::new();
+        let key = "\x78oxb-123456789012-123456789012-abcdefghijklmn";
+        let redacted = redact_json_value(&redaction, &json!({ key: { "nested": "ok" } }));
+        let object = redacted.as_object().unwrap();
+        assert!(!object.contains_key(key));
+        assert!(object.contains_key("[REDACTED_SECRET]"));
+    }
 
     /// P1 R3d regression: duplicate FAILED reconciliation after the retry increment must
     /// NEVER overwrite the READY item back to FAILED. First racer at retry_count = 2

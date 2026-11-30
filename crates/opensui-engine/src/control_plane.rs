@@ -945,7 +945,9 @@ impl OrchestratorEngine {
             .and_then(|q| q.worst_window())
             .map(|w| w.used_percent)
             .unwrap_or(0.0);
-        let reserve = policy.interactive_reserve_percent;
+        let reserve = chosen
+            .map(|c| effective_interactive_reserve_percent(&policy, &c.account))
+            .unwrap_or(policy.interactive_reserve_percent);
         let reserve_headroom = (100.0 - used).min(reserve).max(0.0);
         Ok(json!({
             "provider_id": decision.chosen_provider,

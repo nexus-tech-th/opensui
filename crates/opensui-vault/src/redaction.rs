@@ -85,6 +85,7 @@ impl RedactionRegistry {
                 }
             }
         }
+        spans.extend(auth_credential_spans(input));
         {
             let guard = self.patterns.read().expect("redaction lock");
             for pat in guard.iter() {
@@ -153,10 +154,48 @@ fn strict_input_secret_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposr]-[A-Za-z0-9-]{8,})",
+            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})",
         )
         .expect("strict input secret regex")
     })
+}
+
+fn auth_credential_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]+)")
+            .expect("authorization credential regex")
+    })
+}
+
+fn looks_like_credential_material(token: &str) -> bool {
+    if token.len() < 12 {
+        return false;
+    }
+    let mut lower = false;
+    let mut upper = false;
+    let mut digit = false;
+    let mut distinct = HashSet::new();
+    for ch in token.chars() {
+        lower |= ch.is_ascii_lowercase();
+        upper |= ch.is_ascii_uppercase();
+        digit |= ch.is_ascii_digit();
+        distinct.insert(ch);
+    }
+    let mixed_case = lower && upper;
+    let letter_and_digit = (lower || upper) && digit;
+    distinct.len() >= 6 && (mixed_case || letter_and_digit)
+}
+
+fn auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
+    auth_credential_regex()
+        .captures_iter(input)
+        .filter_map(|captures| {
+            let token = captures.get(1)?;
+            looks_like_credential_material(token.as_str())
+                .then(|| captures.get(0).map(|m| (m.start(), m.end())))?
+        })
+        .collect()
 }
 
 fn normalize_secret_key(key: &str) -> String {
@@ -188,45 +227,80 @@ fn normalize_secret_key(key: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-fn sensitive_term_matches(normalized: &str, compact: &str, term: &str, compact_term: &str) -> bool {
-    normalized.contains(term) || compact.contains(compact_term)
-}
-
 pub fn is_sensitive_secret_key(key: &str) -> bool {
     let normalized = normalize_secret_key(key);
+    let words: Vec<&str> = normalized.split('_').filter(|word| !word.is_empty()).collect();
     let compact: String = key
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    sensitive_term_matches(&normalized, &compact, "secret", "secret")
-        || sensitive_term_matches(&normalized, &compact, "token", "token")
-        || sensitive_term_matches(&normalized, &compact, "password", "password")
-        || sensitive_term_matches(&normalized, &compact, "passwd", "passwd")
-        || sensitive_term_matches(&normalized, &compact, "pwd", "pwd")
-        || sensitive_term_matches(&normalized, &compact, "cookie", "cookie")
-        || sensitive_term_matches(&normalized, &compact, "bearer", "bearer")
-        || sensitive_term_matches(&normalized, &compact, "api_key", "apikey")
-        || sensitive_term_matches(&normalized, &compact, "private_key", "privatekey")
-        || sensitive_term_matches(&normalized, &compact, "authorization", "authorization")
-        || sensitive_term_matches(&normalized, &compact, "credential", "credential")
-        || sensitive_term_matches(&normalized, &compact, "access_key", "accesskey")
-        || sensitive_term_matches(&normalized, &compact, "session_key", "sessionkey")
+    if matches!(
+        words.last().copied(),
+        Some(
+            "secret"
+                | "secrets"
+                | "token"
+                | "password"
+                | "passwd"
+                | "pwd"
+                | "credential"
+                | "credentials"
+                | "authorization"
+                | "cookie"
+                | "bearer"
+                | "apikey"
+        )
+    ) {
+        return true;
+    }
+    if words.len() >= 2 {
+        let pair = (words[words.len() - 2], words[words.len() - 1]);
+        if matches!(
+            pair,
+            ("api", "key")
+                | ("access", "key")
+                | ("private", "key")
+                | ("secret", "key")
+                | ("session", "key")
+                | ("client", "secret")
+                | ("refresh", "token")
+                | ("access", "token")
+        ) {
+            return true;
+        }
+    }
+    matches!(
+        compact.as_str(),
+        "apikey"
+            | "accesskey"
+            | "privatekey"
+            | "sessionkey"
+            | "clientsecret"
+            | "accesstoken"
+            | "refreshtoken"
+    )
 }
 
-pub fn is_vault_secret_ref(s: &str) -> bool {
+pub fn vault_secret_ref_id(s: &str) -> Option<&str> {
     let trimmed = s.trim();
-    let id = trimmed
-        .strip_prefix("opensui-secret://")
-        .or_else(|| trimmed.strip_prefix("sec_"));
-    let Some(id) = id else {
-        return false;
+    let id = if let Some(id) = trimmed.strip_prefix("opensui-secret://") {
+        id
+    } else if trimmed.starts_with("sec_") {
+        trimmed
+    } else {
+        return None;
     };
-    !id.is_empty()
+    (!id.is_empty()
         && id.len() <= 128
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    .then_some(id)
+}
+
+pub fn is_vault_secret_ref(s: &str) -> bool {
+    vault_secret_ref_id(s).is_some()
 }
 
 pub fn contains_raw_secret_field(
@@ -236,12 +310,13 @@ pub fn contains_raw_secret_field(
     match value {
         serde_json::Value::String(s) => redaction.contains_secret_shape(s),
         serde_json::Value::Object(map) => map.iter().any(|(key, val)| {
+            let key_shaped = redaction.contains_secret_shape(key);
             let sensitive = is_sensitive_secret_key(key);
             let exempt = val
                 .as_str()
                 .map(|s| is_vault_secret_ref(s) && !redaction.contains_secret_shape(s))
                 .unwrap_or(false);
-            (sensitive && !exempt) || contains_raw_secret_field(val, redaction)
+            key_shaped || (sensitive && !exempt) || contains_raw_secret_field(val, redaction)
         }),
         serde_json::Value::Array(items) => items
             .iter()
@@ -260,7 +335,7 @@ pub(crate) const MAX_PENDING_BYTES: usize = 64 * 1024;
 /// as suspect even before the full regex shape completes.
 const KEY_PREFIXES: &[&str] = &[
     "sk-ant-", "sk-", "eyJ", "AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-    "xoxa-", "xoxb-", "xoxp-", "xoxo-", "xoxs-", "xoxr-",
+    "xoxa-", "xoxb-", "xoxp-", "xoxo-", "xoxs-", "xoxr-", "xoxc-", "xoxd-", "xoxe-", "xoxe.",
 ];
 
 /// Incremental redactor for streamed text. Token deltas can split a secret across
@@ -844,9 +919,8 @@ fn builtin_regexes() -> &'static [Regex] {
             r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
             // AWS access key ids.
             r"\bAKIA[0-9A-Z]{16}\b",
-            r"\bxox[abposr]-[A-Za-z0-9-]{8,}\b",
+            r"\bxox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,}\b",
             // Explicit bearer credentials, OpenSUI per-turn MCP tokens, and pairing psk parameters.
-            r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}",
             r"\bmcp_tok_[0-9a-f]{32}\b",
             r"(?i)\bpsk=[^\s&]+",
         ]
@@ -1612,6 +1686,11 @@ mod tests {
             serde_json::json!({"outer": [{"passwd": "plain"}]}),
             serde_json::json!({"pem": "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"}),
             serde_json::json!({"note": "\x78oxb-123456789012-123456789012-abcdefghijklmn"}),
+            serde_json::json!({"note": "xoxc-123456789012-abcdefghijklmn"}),
+            serde_json::json!({"note": "xoxd-123456789012-abcdefghijklmn"}),
+            serde_json::json!({"note": "xoxe-123456789012-abcdefghijklmn"}),
+            serde_json::json!({"note": "xoxe.xoxp-123456789012-abcdefghijklmn"}),
+            serde_json::json!({"\x78oxb-123456789012-123456789012-abcdefghijklmn": "ordinary"}),
         ] {
             assert!(
                 contains_raw_secret_field(&bad, &redaction),
@@ -1623,6 +1702,12 @@ mod tests {
             serde_json::json!({"accessToken": "opensui-secret://sec_deploy_1"}),
             serde_json::json!({"privateKey": "sec_ssh_key_01"}),
             serde_json::json!({"nested": {"branch": "main", "retries": 2}}),
+            serde_json::json!({"token_budget": 5000, "max_tokens": 8000}),
+            serde_json::json!({"secretary_name": "Ada", "keyboard_layout": "us"}),
+            serde_json::json!({"password_hint": "favorite trail"}),
+            serde_json::json!({"note": "Bearer authentication is disabled"}),
+            serde_json::json!({"note": "Basic authentication is disabled"}),
+            serde_json::json!({"note": "Bearer authentication-is-disabled"}),
         ] {
             assert!(
                 !contains_raw_secret_field(&ok, &redaction),

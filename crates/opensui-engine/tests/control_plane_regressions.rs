@@ -3,6 +3,7 @@ use std::sync::Arc;
 use opensui_acp::{MockProviderAdapter, ProviderRegistry};
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
+use opensui_missions::{PlaybookIr, PlaybookNodeKind, PlaybookNodeStatus, PlaybookRun};
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 
@@ -35,7 +36,7 @@ fn delegated_ir(id: &str) -> Value {
     })
 }
 
-fn empty_verify_ir(id: &str) -> Value {
+fn verify_ir(id: &str, commands: Value) -> Value {
     json!({
         "id": id,
         "version": "1",
@@ -45,7 +46,7 @@ fn empty_verify_ir(id: &str) -> Value {
                 "id": "verify",
                 "kind": {
                     "type": "closed_loop_verify",
-                    "config": { "commands": [], "max_rounds": 3 }
+                    "config": { "commands": commands, "max_rounds": 3 }
                 },
                 "output_ports": [{ "name": "evidence", "port_type": "report" }]
             }
@@ -156,6 +157,24 @@ async fn playbook_run_accepts_vault_secret_references() {
             .unwrap();
         assert_eq!(run["status"], "COMPLETED");
     }
+
+    let benign = engine
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "ir": delegated_ir(&playbook.id),
+                "inputs": {
+                    "token_budget": 5000,
+                    "max_tokens": 8000,
+                    "secretary_name": "Ada",
+                    "password_hint": "favorite trail",
+                    "note": "Bearer authentication is disabled"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(benign["status"], "COMPLETED");
 }
 
 #[tokio::test]
@@ -196,26 +215,123 @@ async fn quota_limits_expose_effective_reserve_without_replacing_existing_field(
 }
 
 #[tokio::test]
-async fn empty_verify_commands_do_not_count_as_passed_evidence() {
+async fn inline_playbook_ir_rejects_secret_shapes_before_persistence() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, _db) = engine_fixture(&tmp).await;
+    let (engine, db) = engine_fixture(&tmp).await;
+    let playbook = engine
+        .create_playbook("secret-inline-ir", "Secret Inline IR", "# Secret Inline IR\n")
+        .await
+        .unwrap();
+    let raw = "sk-1234567890abcdef";
+
+    let err = engine
+        .run_playbook(
+            &playbook.id,
+            &json!({ "ir": verify_ir(&playbook.id, json!([format!("true # {raw}")])) }),
+        )
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("vault secret references"), "unexpected error: {message}");
+    assert!(!message.contains(raw), "error echoed inline secret: {message}");
+    let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(run_count, 0);
+}
+
+#[tokio::test]
+async fn empty_verify_ir_is_invalid_and_cannot_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
     let playbook = engine
         .create_playbook("empty-verify", "Empty Verify", "# Empty Verify\n")
         .await
         .unwrap();
 
-    let run = engine
+    let err = engine
         .run_playbook(
             &playbook.id,
-            &json!({ "ir": empty_verify_ir(&playbook.id) }),
+            &json!({ "ir": verify_ir(&playbook.id, json!([])) }),
         )
         .await
+        .unwrap_err();
+    assert!(err.to_string().contains("verification not configured"));
+    let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
+        .fetch_one(db.pool())
+        .await
         .unwrap();
+    assert_eq!(run_count, 0);
+}
 
-    let evidence = &run["outputs"]["verify"]["evidence"]["value"];
-    assert_eq!(evidence["passed"], false);
-    assert!(evidence["summary"]
-        .as_str()
+#[tokio::test]
+async fn legacy_empty_verify_run_fails_closed_and_stops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
+    let playbook = engine
+        .create_playbook("legacy-empty-verify", "Legacy Empty Verify", "# Legacy Empty Verify\n")
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let valid_ir: PlaybookIr = serde_json::from_value(verify_ir(&playbook.id, json!(["true"]))).unwrap();
+    let (mut legacy_run, _) = PlaybookRun::start(valid_ir, Default::default(), now).unwrap();
+    if let Some(node) = legacy_run.ir.nodes.get_mut("verify") {
+        if let PlaybookNodeKind::ClosedLoopVerify(config) = &mut node.kind {
+            config.commands.clear();
+        }
+    }
+    legacy_run.emitted_step_keys.clear();
+    legacy_run
+        .node_states
+        .get_mut("verify")
         .unwrap()
-        .contains("no verification commands were configured"));
+        .status = PlaybookNodeStatus::Pending;
+    let checkpoint = legacy_run.checkpoint(now).unwrap();
+    sqlx::query(
+        "INSERT INTO playbook_runs (
+            id, mission_id, thread_id, playbook_id, playbook_version, ir_json, inputs_json,
+            status, checkpoint_json, outputs_json, error, started_at, finished_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)",
+    )
+    .bind(&legacy_run.id)
+    .bind(None::<&str>)
+    .bind(None::<&str>)
+    .bind(&legacy_run.ir.id)
+    .bind(&legacy_run.ir.version)
+    .bind(serde_json::to_string(&legacy_run.ir).unwrap())
+    .bind(serde_json::to_string(&legacy_run.inputs).unwrap())
+    .bind(legacy_run.status.as_str())
+    .bind(serde_json::to_string(&checkpoint).unwrap())
+    .bind(serde_json::to_string(&legacy_run.outputs).unwrap())
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let err = engine
+        .run_playbook(
+            &playbook.id,
+            &json!({
+                "run_id": legacy_run.id,
+                "ir": verify_ir(&playbook.id, json!(["true"]))
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("verification not configured"));
+    let status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id = ?")
+        .bind(&legacy_run.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let error: Option<String> = sqlx::query_scalar("SELECT error FROM playbook_runs WHERE id = ?")
+        .bind(&legacy_run.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "FAILED");
+    assert_eq!(error.as_deref(), Some("verification not configured"));
 }

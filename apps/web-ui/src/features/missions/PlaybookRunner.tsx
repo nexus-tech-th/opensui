@@ -72,8 +72,45 @@ function RunReport({ result }: { result: PlaybookRunResponseDto }) {
   );
 }
 
-const SENSITIVE_INPUT_KEY = /^(?:secret|api[_-]?key|password|passwd|pwd|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|authorization|cookie|bearer)$/i;
-const SENSITIVE_INPUT_VALUE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,})/i;
+const SECRET_VALUE_SHAPE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})/i;
+const AUTH_CREDENTIAL = /\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]+)/gi;
+const SENSITIVE_LAST_WORDS = new Set(['secret', 'secrets', 'token', 'password', 'passwd', 'pwd', 'credential', 'credentials', 'authorization', 'cookie', 'bearer', 'apikey']);
+const SENSITIVE_LAST_PAIRS = new Set(['api key', 'access key', 'private key', 'secret key', 'session key', 'client secret', 'refresh token', 'access token']);
+const SENSITIVE_COMPACT_KEYS = new Set(['apikey', 'accesskey', 'privatekey', 'sessionkey', 'clientsecret', 'accesstoken', 'refreshtoken']);
+
+function keyWords(key: string): string[] {
+  return key
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function isSensitiveInputKey(key: string): boolean {
+  const words = keyWords(key);
+  const last = words.at(-1) ?? '';
+  const pair = words.slice(-2).join(' ');
+  const compact = key.replace(/[^a-z0-9]/gi, '').toLowerCase();
+  return SENSITIVE_LAST_WORDS.has(last) || SENSITIVE_LAST_PAIRS.has(pair) || SENSITIVE_COMPACT_KEYS.has(compact);
+}
+
+function looksLikeCredentialMaterial(token: string): boolean {
+  if (token.length < 12 || new Set(token).size < 6) return false;
+  const lower = /[a-z]/.test(token);
+  const upper = /[A-Z]/.test(token);
+  const digit = /[0-9]/.test(token);
+  return (lower && upper) || ((lower || upper) && digit);
+}
+
+function hasSecretShape(value: string): boolean {
+  if (SECRET_VALUE_SHAPE.test(value)) return true;
+  AUTH_CREDENTIAL.lastIndex = 0;
+  for (let auth = AUTH_CREDENTIAL.exec(value); auth; auth = AUTH_CREDENTIAL.exec(value)) {
+    if (looksLikeCredentialMaterial(auth[1])) return true;
+  }
+  return false;
+}
 
 function isVaultRef(value: unknown): boolean {
   return typeof value === 'string' && /^(?:opensui-secret:\/\/|sec_)/.test(value.trim());
@@ -81,7 +118,7 @@ function isVaultRef(value: unknown): boolean {
 
 function findRawSecretInInputs(value: unknown): string | null {
   if (typeof value === 'string') {
-    if (!isVaultRef(value) && SENSITIVE_INPUT_VALUE.test(value)) return 'raw credential value';
+    if (!isVaultRef(value) && hasSecretShape(value)) return 'raw credential value';
     return null;
   }
   if (Array.isArray(value)) {
@@ -93,7 +130,7 @@ function findRawSecretInInputs(value: unknown): string | null {
   }
   if (isRecord(value)) {
     for (const [key, entry] of Object.entries(value)) {
-      if (SENSITIVE_INPUT_KEY.test(key) && !isVaultRef(entry)) {
+      if (hasSecretShape(key) || (isSensitiveInputKey(key) && !isVaultRef(entry))) {
         return `field "${key}"`;
       }
       const hit = findRawSecretInInputs(entry);
