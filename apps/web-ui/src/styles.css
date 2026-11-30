@@ -855,7 +855,7 @@ button:disabled {
 
 .css-droplet-shine {
   fill: #ffffff;
-  opacity: 0.5;
+  opacity: 0.72;
 }
 
 .css-droplet[data-status="PAUSED"] {

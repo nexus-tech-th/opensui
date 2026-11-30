@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { DropletShape } from '../../types/protocol';
-import { arcPoint, type EyeStyle } from './eyes';
+import { arcPoint, type EyeSideSign, type EyeStyle } from './eyes';
 import { SHAPE_SPECS, dropletProfile } from './profiles';
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
@@ -207,11 +207,17 @@ export function createOvalEyeGeometry(patch: SurfacePatch, width: number, height
   return geometry;
 }
 
-/** A clean round-capped arc (a happy ^ or a sleeping ◡) laid along the body. */
-export function createArcEyeGeometry(patch: SurfacePatch, style: EyeStyle, width: number, height: number): THREE.BufferGeometry {
+/** A clean round-capped line (a happy ^, a sleeping ◡ or a squeezed > <) laid along the body. */
+export function createArcEyeGeometry(
+  patch: SurfacePatch,
+  style: EyeStyle,
+  width: number,
+  height: number,
+  side: EyeSideSign = -1,
+): THREE.BufferGeometry {
   const stroke = style.stroke;
   const points = Array.from({ length: 17 }, (_, index) => {
-    const { x, y } = arcPoint({ kind: style.kind, width, height }, (index / 16) * 2 - 1);
+    const { x, y } = arcPoint({ kind: style.kind, width, height }, (index / 16) * 2 - 1, side);
     return new THREE.Vector3(x, y, patch.sag(x, y) + stroke * 0.55);
   });
   const tube = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 40, stroke, 14, false);
@@ -249,7 +255,7 @@ export function getEyePlacement(shape: DropletShape, style: EyeStyle, side: -1 |
       style.kind === 'oval'
         ? // The top of each eye leans away from the middle for a positive lean.
           createOvalEyeGeometry(patch, width, height, style.squircle, -side * style.lean)
-        : createArcEyeGeometry(patch, style, width, height);
+        : createArcEyeGeometry(patch, style, width, height, side);
     placement = { patch, geometry };
     eyeCache.set(key, placement);
   }
@@ -286,6 +292,29 @@ export function getSoftGlowTexture(): THREE.DataTexture {
     softGlow.needsUpdate = true;
   }
   return softGlow;
+}
+
+let bubbleRing: THREE.DataTexture | null = null;
+
+/** A soap-bubble outline with a faint fill, tinted by whichever material samples it. */
+export function getBubbleTexture(): THREE.DataTexture {
+  if (!bubbleRing) {
+    const size = 64;
+    const data = new Uint8Array(size * size * 4);
+    for (let row = 0; row < size; row += 1) {
+      for (let column = 0; column < size; column += 1) {
+        const distance = Math.hypot((column + 0.5) / size - 0.5, (row + 0.5) / size - 0.5) * 2;
+        const ring = Math.max(0, 1 - Math.abs(distance - 0.8) / 0.15);
+        const fill = distance < 0.8 ? 0.16 + 0.2 * distance ** 3 : 0;
+        data.set([255, 255, 255, Math.round(Math.min(1, Math.max(ring, fill)) * 255)], (row * size + column) * 4);
+      }
+    }
+    bubbleRing = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+    bubbleRing.magFilter = THREE.LinearFilter;
+    bubbleRing.minFilter = THREE.LinearFilter;
+    bubbleRing.needsUpdate = true;
+  }
+  return bubbleRing;
 }
 
 let feltGrain: THREE.DataTexture | null = null;

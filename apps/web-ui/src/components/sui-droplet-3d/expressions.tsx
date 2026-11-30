@@ -3,9 +3,9 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { AgentStatus, DropletShape, RestingExpression } from '../../types/protocol';
 import { mixHex } from '../../lib/utils';
-import { EYE_COLOR, eyeStyle, isWorkingStatus, type EyeStyle } from './eyes';
+import { EYE_COLOR, eyeStyle, type EyeStyle } from './eyes';
 import { getEyePlacement, getSoftGlowTexture, surfacePatch } from './geometry';
-import { useDropletMotion } from './motion';
+import { STILL_TIME, useDropletMotion } from './motion';
 import type { Gaze } from './pointer';
 import { SHAPE_SPECS } from './profiles';
 import { SharedGeometry } from './SharedGeometry';
@@ -18,11 +18,78 @@ interface DropletFaceProps {
   /** Mutable gaze shared with the DOM side; read every frame. */
   gaze: { gaze: Gaze };
   celebrating?: boolean;
+  compact?: boolean;
 }
 
 /** Gaze travel across the body's surface, in droplet units. */
 const GAZE_X = 0.048;
 const GAZE_Y = 0.032;
+const BLINK_EVERY = 4.3;
+const BLINK_SECONDS = 0.16;
+
+interface Attention {
+  x: number;
+  y: number;
+  /** How much the eyes still follow the cursor, 0 to 1. */
+  cursor: number;
+}
+
+/** Where a live state sends the eyes: at its prop, across its work, or back to you. */
+function attend(out: Attention, status: AgentStatus, time: number): Attention {
+  out.x = 0;
+  out.y = 0;
+  out.cursor = 1;
+  switch (status) {
+    case 'CODING':
+    case 'VERIFYING':
+      // Heads-down: the eyes drift softly across the work, like reading.
+      out.x = Math.sin(time * 1.25) * 0.042;
+      out.y = -0.014 + Math.sin(time * 2.5) * 0.008;
+      out.cursor = 0.35;
+      break;
+    case 'PLANNING':
+      out.x = 0.036 + Math.sin(time * 0.8) * 0.012;
+      out.y = 0.032;
+      out.cursor = 0.2;
+      break;
+    case 'ROUTINE_CHECKING':
+      out.x = Math.sin(time * 0.9) * 0.05;
+      out.cursor = 0.2;
+      break;
+    case 'WAITING_FOR_CHILDREN':
+      // Keeping an eye on the nearest little worker as it circles by.
+      out.x = Math.cos(time * 0.95) * 0.044;
+      out.y = -0.014;
+      out.cursor = 0.35;
+      break;
+    case 'HUMAN_TAKEOVER':
+      out.x = 0.05;
+      out.y = -0.012;
+      out.cursor = 0.2;
+      break;
+    case 'WAITING_TEAMMATE':
+    case 'RATE_LIMIT_WAITING':
+      out.x = 0.04;
+      out.y = 0.022;
+      out.cursor = 0.25;
+      break;
+    case 'NEEDS_REVIEW': {
+      // Mostly looking at you, with a proud little glance at the finished sheet.
+      const glancing = Math.sin(time * 1.1) > 0.55;
+      out.x = glancing ? 0.042 : 0;
+      out.y = glancing ? 0.024 : 0;
+      out.cursor = glancing ? 0.2 : 1;
+      break;
+    }
+    case 'SELF_HEALING':
+      out.y = -0.016;
+      out.cursor = 0.4;
+      break;
+    default:
+      break;
+  }
+  return out;
+}
 
 /**
  * Glossy jet black. `transparent` is deliberate even though the eyes are opaque: it keeps them out
@@ -66,41 +133,39 @@ function CheekGlow({ shape, style, color }: { shape: DropletShape; style: EyeSty
   );
 }
 
-export function DropletFace({ shape, expression, status, accentColor, gaze, celebrating = false }: DropletFaceProps) {
+export function DropletFace({ shape, expression, status, accentColor, gaze, celebrating = false, compact = false }: DropletFaceProps) {
   const { reduced } = useDropletMotion();
-  const style = eyeStyle(expression, status, celebrating);
+  const style = eyeStyle(expression, status, celebrating, compact);
   const eyes = [getEyePlacement(shape, style, -1), getEyePlacement(shape, style, 1)];
   const leftEye = useRef<THREE.Group>(null);
   const rightEye = useRef<THREE.Group>(null);
-  const openness = useRef(1);
   const look = useRef({ x: 0, y: 0 });
-  const offset = useMemo(() => Math.random() * 4, []);
-  const working = isWorkingStatus(status);
+  const attention = useRef<Attention>({ x: 0, y: 0, cursor: 1 });
+  const offset = useMemo(() => Math.random() * BLINK_EVERY, []);
 
   useFrame((state, delta) => {
     const time = state.clock.elapsedTime + offset;
-    // Only open eyes blink; arcs are already closed.
-    const blinking = style.kind === 'oval' && !reduced && time % 4.3 < 0.12;
-    openness.current += ((blinking ? 0.12 : 1) - openness.current) * (reduced ? 1 : Math.min(1, delta * 22));
+    // Only open eyes blink; arcs are already closed. The lid is a pure function of the clock, so
+    // a slow frame can never leave the eyes stuck shut as two flat dashes.
+    const phase = time % BLINK_EVERY;
+    const closed = style.kind === 'oval' && !reduced && phase < BLINK_SECONDS ? Math.sin((phase / BLINK_SECONDS) * Math.PI) : 0;
 
-    const awake = !reduced && style.kind !== 'sleep';
-    let targetX = awake ? gaze.gaze.x * GAZE_X : 0;
-    let targetY = awake ? gaze.gaze.y * GAZE_Y : 0;
-    if (working && !reduced) {
-      // Heads-down: the eyes drift softly across the work, like reading.
-      targetX = targetX * 0.35 + Math.sin(time * 1.25) * 0.042;
-      targetY = targetY * 0.35 - 0.014 + Math.sin(time * 2.5) * 0.008;
-    }
+    const script = attend(attention.current, status, reduced ? STILL_TIME : time);
+    const following = !reduced && style.kind !== 'sleep' ? script.cursor : 0;
+    const asleep = style.kind === 'sleep';
+    const targetX = asleep ? 0 : gaze.gaze.x * GAZE_X * following + script.x;
+    const targetY = asleep ? 0 : gaze.gaze.y * GAZE_Y * following + script.y;
     const ease = reduced ? 1 : Math.min(1, delta * 10);
     look.current.x += (targetX - look.current.x) * ease;
     look.current.y += (targetY - look.current.y) * ease;
 
-    [leftEye.current, rightEye.current].forEach((eye, index) => {
-      if (!eye) return;
+    for (let index = 0; index < 2; index += 1) {
+      const eye = (index === 0 ? leftEye : rightEye).current;
+      if (!eye) continue;
       const { center, tangent, bitangent } = eyes[index].patch;
       eye.position.copy(center).addScaledVector(tangent, look.current.x).addScaledVector(bitangent, look.current.y);
-      eye.scale.y = openness.current;
-    });
+      eye.scale.y = 1 - closed * 0.86;
+    }
   });
 
   return (
