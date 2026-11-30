@@ -2023,6 +2023,19 @@ impl Database {
         Self::enqueue_idempotent_on(&mut conn, kind, payload, run_after, idempotency_key).await
     }
 
+    /// Transactional variant for state transitions whose durable outbox intent must become
+    /// visible in exactly the same immediate SQLite commit as the state that caused it.
+    pub async fn enqueue_outbox_idempotent_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        kind: OutboxKind,
+        payload: serde_json::Value,
+        run_after: Option<DateTime<Utc>>,
+        idempotency_key: &str,
+    ) -> DbResult<OutboxEffect> {
+        Self::enqueue_idempotent_on(&mut **tx, kind, payload, run_after, idempotency_key).await
+    }
+
     async fn enqueue_idempotent_on(
         conn: &mut sqlx::SqliteConnection,
         kind: OutboxKind,
