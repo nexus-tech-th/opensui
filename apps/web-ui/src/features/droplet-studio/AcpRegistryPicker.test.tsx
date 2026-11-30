@@ -93,7 +93,8 @@ async function openRegistry() {
   const harness = renderWithWorkspace(<DropletStudio />);
   await harness.ready('live');
   await act(async () => harness.value().openStudio(null));
-  fireEvent.click(screen.getByRole('button', { name: /Browse Official Zed ACP Registry/ }));
+  fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
+  fireEvent.click(screen.getByRole('button', { name: /Browse the official Zed ACP registry/ }));
   await waitFor(() => expect(document.querySelector('[data-acp-agent="claude-code"]')).not.toBeNull());
   return harness;
 }
@@ -109,8 +110,8 @@ describe('AcpRegistryPicker catalog browsing', () => {
     await openRegistry();
     expect(daemon.callsTo('GET', '/api/acp/registry')).toHaveLength(1);
     expect(document.querySelectorAll('[data-acp-agent]')).toHaveLength(4);
-    expect(row('claude-code').getByText('unverified / npx-uvx')).toBeTruthy();
-    expect(row('gemini').getByText('unverified / npx-uvx')).toBeTruthy();
+    expect(row('claude-code').getByText('Launcher unverified')).toBeTruthy();
+    expect(row('gemini').getByText('Launcher unverified')).toBeTruthy();
     expect(row('devin-bin').getByText('SHA-256 verified')).toBeTruthy();
     expect(row('claude-code').getByText('update available')).toBeTruthy();
 
@@ -131,7 +132,7 @@ describe('AcpRegistryPicker catalog browsing', () => {
   it('syncs the upstream registry through the typed control-plane route', async () => {
     await openRegistry();
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Sync Upstream Registry' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Sync upstream registry' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/acp/registry/sync')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/acp/registry/sync')[0].body).toEqual({});
@@ -140,7 +141,7 @@ describe('AcpRegistryPicker catalog browsing', () => {
   it('auto-updates installed agents and renders the returned report', async () => {
     await openRegistry();
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Auto-Update Installed' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Auto-update installed' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/acp/registry/auto-update')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/acp/registry/auto-update')[0].body).toEqual({});
@@ -196,7 +197,7 @@ describe('AcpRegistryPicker install, rollback, and provider selection', () => {
 
     expect((screen.getByLabelText('Provider') as HTMLSelectElement).value).toBe('acp:claude-code');
     expect((screen.getByLabelText('Model') as HTMLInputElement).value).toBe('default');
-    expect(row('claude-code').getByRole('button', { name: 'Selected' })).toBeTruthy();
+    expect(row('claude-code').getByText('Selected')).toBeTruthy();
   });
 
   it('never silently bypasses hashless binary verification and sends the explicit opt-in only after confirmation', async () => {
@@ -232,9 +233,10 @@ describe('AcpRegistryPicker demo mode', () => {
     const harness = renderWithWorkspace(<DropletStudio />);
     await harness.ready('demo');
     await act(async () => harness.value().openStudio(null));
-    fireEvent.click(screen.getByRole('button', { name: /Browse Official Zed ACP Registry/ }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
+    fireEvent.click(screen.getByRole('button', { name: /Browse the official Zed ACP registry/ }));
 
-    expect(screen.getByText(/Demo mode: the official registry is not downloaded/)).toBeTruthy();
+    expect(screen.getByText(/Demo mode does not download the official registry/)).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/acp/registry')).toHaveLength(0);
   });
 });

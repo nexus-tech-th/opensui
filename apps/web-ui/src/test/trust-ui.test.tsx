@@ -327,9 +327,10 @@ describe('droplet studio', () => {
     expect((screen.getByRole('radio', { name: /Orchestrator/ }) as HTMLInputElement).checked).toBe(false);
     expect(field(/Workspace path/).value).toBe('');
 
-    const summon = screen.getByRole('button', { name: 'Summon Droplet' }) as HTMLButtonElement;
+    const summon = screen.getByRole('button', { name: 'Summon droplet' }) as HTMLButtonElement;
     fireEvent.change(field('Name'), { target: { value: 'Nami' } });
     fireEvent.change(field('Role title'), { target: { value: 'QA' } });
+    fireEvent.click(screen.getByRole('tab', { name: /^Policy & instructions/ }));
     fireEvent.change(field('Standing instructions'), { target: { value: 'Verify everything.' } });
     expect(summon.disabled).toBe(true);
     fireEvent.change(field(/Workspace path/), { target: { value: 'my-project' } });
@@ -362,12 +363,13 @@ describe('droplet studio', () => {
   it('saves only changed fields with PATCH, and previewing a pose changes nothing', async () => {
     daemon.on('PATCH /api/agents/live_agent', (call) => json(agent(call.body as object)));
     const harness = await openStudio('live_agent');
-    fireEvent.click(screen.getByRole('button', { name: 'Needs You' }));
+    fireEvent.change(screen.getByLabelText('Preview pose'), { target: { value: 'NEEDS_YOU' } });
     expect(harness.value().state.agents[0].status).toBe('IDLE');
     expect(field(/Workspace path/).disabled).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: /Cyber Mercury/ }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Look' }));
+    fireEvent.click(screen.getByRole('button', { name: /Cyber mercury/ }));
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     });
     const [patch] = daemon.callsTo('PATCH', '/api/agents/live_agent');
     expect(Object.keys(patch.body as object)).toEqual(['droplet_config']);

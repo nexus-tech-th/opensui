@@ -218,12 +218,13 @@ describe('droplet studio footer', () => {
     const harness = await renderLive(<DropletStudio />);
     await act(async () => harness.value().openStudio(null));
     const footer = screen.getByRole('button', { name: 'Cancel' }).closest('footer')!;
-    expect(within(footer).getByRole('button', { name: 'Summon Droplet' })).toBeTruthy();
+    expect(within(footer).getByRole('button', { name: 'Summon droplet' })).toBeTruthy();
     for (let node = footer.parentElement; node && node.getAttribute('role') !== 'dialog'; node = node.parentElement) {
       expect(node.className).not.toMatch(/overflow-(y-)?(auto|scroll)/);
     }
     expect(screen.getByRole('dialog').className).toContain('md:max-h-[86vh]');
-    expect(screen.getByRole('heading', { name: /Eye Expression & Props/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: 'Look' }));
+    expect(screen.getByRole('heading', { name: /Friendly face and props/ })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(harness.value().state.studioOpen).toBe(false));
   });
