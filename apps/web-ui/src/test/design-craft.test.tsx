@@ -120,7 +120,7 @@ describe('sidebar', () => {
     await act(async () => harness.value().togglePin('second'));
     expect(rows()).toEqual(['live_agent', 'second', 'third']);
     expect(screen.getAllByRole('img', { name: 'Mei droplet' })).toHaveLength(1);
-    expect(screen.getByText(/Pinned droplets that are working appear above/)).toBeTruthy();
+    expect(screen.getByText(/Pinned working droplets are marked above/)).toBeTruthy();
   });
 });
 

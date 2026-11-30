@@ -382,9 +382,9 @@ describe('clean live mode', () => {
 
   it('derives folders from real workspace paths, with no demo tree or pins', async () => {
     await renderLive(<Sidebar />);
-    expect(screen.getByRole('button', { name: /^code$/ })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /service-api/ })).toBeTruthy();
-    expect(screen.getByText(/tap the pin to keep it close/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Collapse folder code/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Collapse folder service-api/ })).toBeTruthy();
+    expect(screen.getByText(/Pin a teammate from any row to keep it close/)).toBeTruthy();
     expect(document.body.textContent).not.toMatch(DEMO_BLEED);
   });
 

@@ -2102,6 +2102,22 @@ html.desk-pet-mode #root {
   100% { opacity: 0; transform: translateY(-12px) scale(1.15) rotate(45deg); }
 }
 
+/* Nested-sidebar local control: make the compact side-thread action visually explain itself. */
+.sidebar-thread-control > div > button:first-child {
+  width: 4.5rem;
+  justify-content: center;
+  padding-inline: 0.45rem;
+}
+
+.sidebar-thread-control > div > button:first-child::after {
+  content: "Thread";
+  margin-left: 2px;
+  color: var(--ink-2);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
 /* Honour the viewer's motion preference everywhere. The 3D side is handled in useReducedMotion. */
 @media (prefers-reduced-motion: reduce) {
   *,
