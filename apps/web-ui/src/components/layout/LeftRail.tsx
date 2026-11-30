@@ -181,7 +181,9 @@ export function LeftRail() {
       <a
         href="#main-content"
         onClick={skipToContent}
-        className="fixed top-3 left-3 z-[90] -translate-y-24 rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-on-primary opacity-0 shadow-pop transition-[opacity,transform] duration-150 focus:translate-y-0 focus:opacity-100"
+        // One skip link for the whole app, styled by the shared .skip-link class. preventDefault in
+        // skipToContent keeps the router's hash untouched.
+        className="skip-link"
       >
         Skip to content
       </a>

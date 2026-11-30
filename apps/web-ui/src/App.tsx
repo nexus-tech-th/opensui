@@ -151,18 +151,9 @@ function Shell() {
     document.title = documentTitle(state.activeView, agentName, waiting, state.connectionMode);
   }, [state.activeView, agentName, waiting, state.connectionMode]);
 
-  const skipToMain = () => {
-    const main = rootRef.current?.querySelector('main');
-    if (!main) return;
-    main.setAttribute('tabindex', '-1');
-    main.focus();
-  };
-
   return (
     <DropletSuspendContext.Provider value={state.studioOpen}>
       <div ref={rootRef} className="app-shell" data-theme={state.theme}>
-        {/* A button, not an anchor: the URL hash belongs to the router. */}
-        <button type="button" className="skip-link" onClick={skipToMain}>Skip to main content</button>
         <WaterBackdrop />
         <HashRouteSync />
         <div className="app-frame relative z-10 flex h-full min-h-0 flex-col">
