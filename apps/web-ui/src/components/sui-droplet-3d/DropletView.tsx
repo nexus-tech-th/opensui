@@ -24,10 +24,18 @@ export interface DropletViewProps {
   hideAlert?: boolean;
 }
 
-function FlatDroplet({ config, status, className, style, label, celebrating }: DropletViewProps) {
+function FlatDroplet({ config, status, className, style, label, celebrating, size = 'sm', scale, orbitColors, hideAlert }: DropletViewProps) {
   return (
     <div className={cx('sui-droplet-view', className)} style={style} role="img" aria-label={label ?? 'Sui Droplet'}>
-      <CssDroplet config={config} status={status} celebrating={celebrating} />
+      <CssDroplet
+        config={config}
+        status={status}
+        celebrating={celebrating}
+        compact={size !== 'hero'}
+        scale={scale}
+        orbitColors={orbitColors}
+        hideAlert={hideAlert}
+      />
     </div>
   );
 }

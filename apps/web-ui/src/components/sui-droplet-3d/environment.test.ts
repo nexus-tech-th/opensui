@@ -51,6 +51,20 @@ describe('studio environment lifecycle', () => {
     expect(pmrem.targets[1].dispose).toHaveBeenCalledTimes(1);
   });
 
+  it('bakes the chrome room once, apart from the studio, and releases both together', () => {
+    const renderer = {} as THREE.WebGLRenderer;
+    const before = pmrem.targets.length;
+    const studio = getStudioEnvironment(renderer);
+    const chrome = getStudioEnvironment(renderer, 'chrome');
+    expect(chrome).not.toBe(studio);
+    expect(getStudioEnvironment(renderer, 'chrome')).toBe(chrome);
+    expect(pmrem.targets).toHaveLength(before + 2);
+
+    disposeStudioEnvironment(renderer);
+    expect(pmrem.targets[before].dispose).toHaveBeenCalledTimes(1);
+    expect(pmrem.targets[before + 1].dispose).toHaveBeenCalledTimes(1);
+  });
+
   it('notifies mounted scenes on context loss and rebakes/reattaches on restore without remounting', () => {
     const renderer = {} as THREE.WebGLRenderer;
     const events: string[] = [];

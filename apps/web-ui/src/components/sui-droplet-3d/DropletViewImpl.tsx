@@ -37,6 +37,8 @@ export default function DropletViewImpl({
   const visible = (modal || !suspended) && onScreen;
   const drawing = visible && !occluded;
   const active = celebrating || isActiveStatus(status);
+  // Only hero slots are large; every `sm` and `md` slot is an avatar of about 28 to 44px.
+  const compact = size !== 'hero';
 
   useLayoutEffect(() => {
     record.element = container.current;
@@ -92,7 +94,17 @@ export default function DropletViewImpl({
       aria-label={label ?? 'Living 3D Sui Droplet'}
       role="img"
     >
-      {!(painted && drawing) && <CssDroplet config={config} status={status} celebrating={celebrating} />}
+      {!(painted && drawing) && (
+        <CssDroplet
+          config={config}
+          status={status}
+          celebrating={celebrating}
+          compact={compact}
+          scale={scale}
+          orbitColors={orbitColors}
+          hideAlert={hideAlert}
+        />
+      )}
       <View className="absolute inset-0" frames={Infinity} visible={drawing}>
         <DropletScene
           config={config}
@@ -107,6 +119,7 @@ export default function DropletViewImpl({
           orbitColors={orbitColors}
           nudge={nudge}
           hideAlert={hideAlert}
+          compact={compact}
         />
       </View>
     </div>
