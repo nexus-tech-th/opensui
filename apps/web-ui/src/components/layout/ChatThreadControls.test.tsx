@@ -188,6 +188,36 @@ describe('Chat thread daily-driver controls', () => {
     await waitFor(() => expect(screen.queryByRole('tab', { name: 'Alpha branch' })).toBeNull());
     await waitFor(() => expect(screen.getByRole('tab', { name: 'Beta branch' }).getAttribute('aria-selected')).toBe('true'));
     expect(screen.getByRole('tab', { name: 'Main chat' })).toBeTruthy();
+    // Keyboard users land on the replacement tab instead of <body>.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Beta branch' })));
+  });
+
+  it('does not override a tab chosen while an archive request is still in flight', async () => {
+    daemon.data.threads.push(
+      makeThread({ id: 'thread_gamma', parent_thread_id: 'live_thread', relationship_to_parent: 'fork', title: 'Gamma branch', created_at: '2026-11-28T10:01:00.000Z' }),
+      makeThread({ id: 'thread_delta', parent_thread_id: 'live_thread', relationship_to_parent: 'fork', title: 'Delta branch', created_at: '2026-11-28T10:02:00.000Z' }),
+    );
+    let release: () => void = () => undefined;
+    daemon.on('PATCH /api/threads/thread_gamma/organize', () => new Promise<Response>((resolve) => {
+      release = () => {
+        const target = daemon.data.threads.find((item) => item.id === 'thread_gamma');
+        if (target) Object.assign(target, { archived: true, updated_at: '2026-11-28T10:06:00.000Z' });
+        resolve(json(target));
+      };
+    }));
+    await renderHeader();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Gamma branch' }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Gamma branch' }).getAttribute('aria-selected')).toBe('true'));
+    fireEvent.click(screen.getByRole('button', { name: 'Close Gamma branch' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/thread_gamma/organize')).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Main chat' }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Main chat' }).getAttribute('aria-selected')).toBe('true'));
+    release();
+    await waitFor(() => expect(screen.queryByRole('tab', { name: 'Gamma branch' })).toBeNull());
+    expect(screen.getByRole('tab', { name: 'Main chat' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Delta branch' }).getAttribute('aria-selected')).toBe('false');
   });
 
   it('keeps sandbox and access trust details explicit in the compact trust popover', async () => {

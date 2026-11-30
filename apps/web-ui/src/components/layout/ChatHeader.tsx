@@ -256,7 +256,7 @@ function ThreadTabs({
                 title={title}
                 className={cx(
                   'relative flex min-h-10 shrink-0 items-center gap-1.5 rounded-t-lg px-2.5 text-[12.5px] whitespace-nowrap transition-colors max-md:min-h-11',
-                  closeable && 'pr-8 max-md:pr-10',
+                  closeable && 'pr-8 max-md:pr-10 pointer-coarse:pr-10',
                   selected ? 'bg-surface font-semibold text-ink' : 'font-medium text-ink-3 hover:bg-hover hover:text-ink',
                 )}
               >
@@ -276,7 +276,7 @@ function ThreadTabs({
                   disabled={closingThreadId !== null}
                   aria-label={`Close ${tab.label}`}
                   title="Archive this side thread; reopen it from thread actions"
-                  className="absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-center max-md:w-11 text-ink-3 opacity-0 pointer-events-none transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 max-md:pointer-events-auto max-md:opacity-100"
+                  className="absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-center max-md:w-11 pointer-coarse:w-11 text-ink-3 opacity-0 pointer-events-none transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 max-md:pointer-events-auto max-md:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100"
                 >
                   <span className="grid size-5 place-items-center rounded-full border border-line bg-raised shadow-sm transition-colors hover:text-ink">
                     {closing ? <Loader2 className="size-3 animate-spin" /> : <X className="size-3" />}
@@ -289,6 +289,17 @@ function ThreadTabs({
       </div>
     </div>
   );
+}
+
+/** Put focus back on a tab after the focused control disappeared (an archived tab takes its close
+ * button with it). Never steals focus from somewhere the user has already moved it. */
+function rescueTabFocus(threadId: string | null | undefined) {
+  if (!threadId) return;
+  window.setTimeout(() => {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const owner = Array.from(document.querySelectorAll<HTMLElement>('[data-tab-owner]')).find((node) => node.dataset.tabOwner === threadId);
+    owner?.querySelector<HTMLElement>('[role="tab"]')?.focus();
+  }, 0);
 }
 
 export function ChatHeader() {
@@ -306,6 +317,10 @@ export function ChatHeader() {
   } = useWorkspace();
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [closingThreadId, setClosingThreadId] = useState<string | null>(null);
+  // An archive request is async: read the selection after it settles, so a tab the user picked in
+  // the meantime is never overridden by a fallback computed from the render that started it.
+  const selectedThreadRef = useRef(state.selectedThreadId);
+  selectedThreadRef.current = state.selectedThreadId;
   const organizedThreads = useOrganizedThreads(state.threads);
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
   const activeTabs = agent ? threadTabs(organizedThreads, agent.id) : [];
@@ -361,7 +376,13 @@ export function ChatHeader() {
     setClosingThreadId(tab.thread.id);
     try {
       const updated = await organize(tab.thread, { action: 'archive' }, `Closed “${tab.label}”. Reopen it from thread actions.`);
-      if (updated && tab.thread.id === thread?.id && fallback && fallback.thread.id !== tab.thread.id) selectThread(fallback.thread.id);
+      if (!updated) return;
+      if (selectedThreadRef.current === tab.thread.id && fallback && fallback.thread.id !== tab.thread.id) {
+        selectThread(fallback.thread.id);
+        rescueTabFocus(fallback.thread.id);
+      } else {
+        rescueTabFocus(selectedThreadRef.current);
+      }
     } finally {
       setClosingThreadId(null);
     }

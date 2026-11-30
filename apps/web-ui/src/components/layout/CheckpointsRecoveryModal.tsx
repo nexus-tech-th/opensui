@@ -168,7 +168,11 @@ export function CheckpointsRecoveryModal({ thread, open, onClose }: { thread: Th
             <button type="button" onClick={() => void load()} disabled={!live || loading || busy !== null} className="ghost-button h-8 px-2 text-xs max-md:min-h-11"><RefreshCw className={cx('size-3', loading && 'animate-spin')} /> Reload</button>
           </div>
           {loading && checkpoints.length === 0 && <div className="inset mt-2 p-4 text-center text-sm text-ink-3">Loading checkpoints…</div>}
-          {!loading && checkpoints.length === 0 && <div className="inset mt-2 p-4 text-center text-sm text-ink-3">No checkpoints have been captured for this thread yet.</div>}
+          {!loading && checkpoints.length === 0 && (
+            <div className="inset mt-2 p-4 text-center text-sm text-ink-3">
+              {live ? 'No checkpoints have been captured for this thread yet.' : 'The offline demo cannot inspect this thread’s checkpoints. Connect a daemon to list and restore them.'}
+            </div>
+          )}
           <ul className="mt-2 grid gap-2">
             {checkpoints.map((checkpoint) => {
               const key = `restore:${checkpoint.id}`;

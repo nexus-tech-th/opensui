@@ -139,12 +139,16 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
     if (fallback) selectThread(fallback.id);
   };
 
+  // Read the selection after the request settles; the user may have picked another thread meanwhile.
+  const selectedThreadRef = useRef(state.selectedThreadId);
+  selectedThreadRef.current = state.selectedThreadId;
+
   const run = async (key: string, request: ThreadOrganizeRequest, message: string) => {
     setBusyAction(key);
     try {
       const updated = await organize(organized, request, message);
       if (updated) {
-        if (request.action === 'archive' && state.selectedThreadId === organized.id) selectActiveFallback();
+        if (request.action === 'archive' && selectedThreadRef.current === organized.id) selectActiveFallback();
         setOpen(false);
       }
     } finally {
