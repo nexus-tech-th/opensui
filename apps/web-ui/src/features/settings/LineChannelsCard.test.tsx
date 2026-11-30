@@ -131,7 +131,11 @@ describe('LINE OA multi-agent channels settings', () => {
     fireEvent.click(editor.getByRole('button', { name: 'Create channel' }));
     expect(editor.getByText('Paste both write-only secrets before creating the channel.')).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/channels/line')).toHaveLength(0);
+    // A failed validation still clears what was pasted: secrets never linger in the page.
+    expect(secret.value).toBe('');
+    expect(token.value).toBe('');
 
+    fireEvent.change(secret, { target: { value: 'validated-secret' } });
     fireEvent.change(token, { target: { value: 'validated-token' } });
     expect(editor.queryByText('Paste both write-only secrets before creating the channel.')).toBeNull();
     fireEvent.click(editor.getByRole('button', { name: 'Create channel' }));

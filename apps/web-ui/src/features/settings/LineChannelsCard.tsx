@@ -140,6 +140,10 @@ function ChannelEditor({
     const tokenInput = tokenRef.current;
     const channelSecret = secretInput?.value ?? '';
     const channelAccessToken = tokenInput?.value ?? '';
+    // Write-only: the values leave the inputs the moment they are read, valid form or not, so a
+    // failed validation never leaves a pasted secret sitting in the page.
+    if (secretInput) secretInput.value = '';
+    if (tokenInput) tokenInput.value = '';
     const name = form.name.trim();
     const nextErrors: ChannelFormErrors = {};
     if (!name) nextErrors.name = 'Name this LINE OA channel.';
@@ -149,8 +153,6 @@ function ChannelEditor({
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
-    if (secretInput) secretInput.value = '';
-    if (tokenInput) tokenInput.value = '';
     const botUserId = form.botUserId.trim();
     const botDisplayName = form.botDisplayName.trim();
     const shared = {
