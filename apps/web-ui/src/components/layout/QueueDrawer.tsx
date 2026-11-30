@@ -44,6 +44,24 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
   const [editText, setEditText] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const demoTouchedRef = useRef(false);
+  const sectionRef = useRef<HTMLElement>(null);
+  // The edit form replaces the row's buttons, so closing it would drop keyboard focus to <body>.
+  // Remember which row was being edited and hand focus back to that row's Edit button.
+  const restoreEditFocusRef = useRef<string | null>(null);
+
+  const closeEditor = (id: string | null) => {
+    restoreEditFocusRef.current = id;
+    setEditingId(null);
+  };
+
+  useEffect(() => {
+    if (editingId !== null) return;
+    const id = restoreEditFocusRef.current;
+    if (!id) return;
+    restoreEditFocusRef.current = null;
+    const buttons = sectionRef.current?.querySelectorAll<HTMLButtonElement>('[data-queue-edit]') ?? [];
+    Array.from(buttons).find((button) => button.dataset.queueEdit === id)?.focus();
+  }, [editingId]);
 
   const loadQueue = useCallback(
     async (silent = true) => {
@@ -126,7 +144,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
     setItems((current) => current.map((item) => (item.id === id ? { ...item, payload_text: text } : item)));
     try {
       if (live) replaceItem(await api.editQueueMessage(threadId, id, text));
-      setEditingId(null);
+      closeEditor(id);
       setEditText('');
       notify(live ? 'Queued message updated.' : 'Demo queued message updated locally.', 'success');
     } catch (error) {
@@ -206,13 +224,13 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
   const drawerId = `queue-drawer-${threadId}`;
 
   return (
-    <section className="mx-auto mb-1 w-full max-w-[780px]" aria-label="Queued message controls">
+    <section ref={sectionRef} className="mx-auto mb-1 w-full max-w-[780px]" aria-label="Queued message controls">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
         aria-controls={open ? drawerId : undefined}
-        className="chip min-h-7 cursor-pointer whitespace-nowrap px-2.5 text-ink max-md:min-h-11"
+        className="chip min-h-7 cursor-pointer whitespace-nowrap px-2.5 text-ink max-md:min-h-11 pointer-coarse:min-h-11"
         data-tone={loadError && count === 0 ? 'warn' : 'accent'}
       >
         <ListOrdered className="size-3.5" />
@@ -252,7 +270,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
                             onKeyDown={(event) => {
                               if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
                                 event.preventDefault();
-                                setEditingId(null);
+                                closeEditor(item.id);
                               }
                             }}
                             rows={2}
@@ -264,7 +282,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
                             <button type="submit" disabled={busy || !editText.trim()} className="cute-button h-8 px-2.5 text-xs max-md:min-h-11">
                               <Save className="size-3.5" /> Save edit
                             </button>
-                            <button type="button" onClick={() => setEditingId(null)} className="outline-button h-8 px-2.5 text-xs max-md:min-h-11">
+                            <button type="button" onClick={() => closeEditor(item.id)} className="outline-button h-8 px-2.5 text-xs max-md:min-h-11">
                               Cancel edit
                             </button>
                           </div>
@@ -276,7 +294,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
                   </div>
                   {!editing && (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5 sm:pl-9">
-                      <button type="button" onClick={() => startEdit(item)} disabled={busy} aria-label={`Edit queued message ${index + 1}`} className="icon-button h-7 px-2 text-[11.5px] max-md:min-h-11">
+                      <button type="button" onClick={() => startEdit(item)} disabled={busy} data-queue-edit={item.id} aria-label={`Edit queued message ${index + 1}`} className="icon-button h-7 px-2 text-[11.5px] max-md:min-h-11">
                         Edit
                       </button>
                       <button type="button" onClick={() => void reorder(item, 'up')} disabled={busy || index === 0} aria-label={`Move queued message ${index + 1} up`} className="icon-button size-7 max-md:size-11">

@@ -78,6 +78,31 @@ describe('composer craft states', () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it('closes the mode menu on Tab and keeps its items out of the tab order', async () => {
+    await renderLive();
+    fireEvent.click(screen.getByRole('button', { name: 'Message mode: Queue' }));
+    const menu = screen.getByRole('menu', { name: 'Message mode' });
+    for (const item of screen.getAllByRole('menuitemradio')) expect(item.tabIndex).toBe(-1);
+
+    fireEvent.keyDown(menu, { key: 'Tab' });
+    expect(screen.queryByRole('menu', { name: 'Message mode' })).toBeNull();
+  });
+
+  it('hands focus back to the row Edit button when a queued edit is closed', async () => {
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<Composer />);
+    await harness.ready('demo');
+    fireEvent.click(await screen.findByRole('button', { name: /Queued \(1\)/ }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit queued message 1' }));
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Edit queued message 1' }), { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Edit queued message 1' })));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit queued message 1' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel edit' }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Edit queued message 1' })));
+  });
+
   it('keeps demo queue edits local instead of resurrecting the sample on refresh', async () => {
     daemon.setOffline(true);
     const harness = renderWithWorkspace(<Composer />);

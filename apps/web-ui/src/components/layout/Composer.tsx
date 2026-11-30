@@ -60,6 +60,12 @@ function ModeMenu({ mode, onSelect }: { mode: MessageMode; onSelect: (mode: Mess
   }, [open, mode]);
 
   const menuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    // Menu pattern: Tab leaves the menu and closes it. The items are not tab stops, so the
+    // browser's own focus move lands on the control after the trigger, never behind the panel.
+    if (event.key === 'Tab') {
+      setOpen(false);
+      return;
+    }
     const keys = ['ArrowDown', 'ArrowUp', 'Home', 'End'];
     if (!keys.includes(event.key)) return;
     const options = Array.from(panelRef.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? []);
@@ -113,6 +119,7 @@ function ModeMenu({ mode, onSelect }: { mode: MessageMode; onSelect: (mode: Mess
                 type="button"
                 role="menuitemradio"
                 aria-checked={selected}
+                tabIndex={-1}
                 data-mode={item.key}
                 onClick={() => choose(item.key)}
                 className={cx(
