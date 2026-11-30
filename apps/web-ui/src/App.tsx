@@ -12,7 +12,7 @@ import { DeskPetView } from './features/desk-pet/DeskPetView';
 import { DropletStudio } from './features/droplet-studio/DropletStudio';
 import { hashForRoute, parseHashRoute, routeFromWorkspace } from './lib/router';
 import { applyDocumentTheme } from './lib/theme';
-import { useWorkspace, WorkspaceProvider } from './state/workspace';
+import { useWorkspace, WorkspaceProvider, type ConnectionMode, type ViewKey } from './state/workspace';
 
 export function isDeskPetMode(search: string = window.location.search, hash = ''): boolean {
   return new URLSearchParams(search).get('mode') === 'desk-pet' || parseHashRoute(hash).deskPet === true;
@@ -118,19 +118,54 @@ export function HashRouteSync() {
   return null;
 }
 
+const VIEW_TITLES: Record<ViewKey, string> = {
+  home: 'Chat',
+  attention: 'Needs You',
+  projects: 'Projects',
+  missions: 'Missions',
+  playbooks: 'Playbooks',
+  apps: 'Applications',
+  quota: 'Quota & Cost',
+  connect: 'Connect & Security',
+  settings: 'Settings',
+};
+
+/** Names the browser tab (and history entry) after where the viewer is, with the waiting count first. */
+export function documentTitle(view: ViewKey, agentName: string | undefined, waiting: number, connection: ConnectionMode = 'live'): string {
+  if (connection === 'locked') return 'Locked · OpenSUI 水';
+  if (connection === 'connecting') return 'OpenSUI 水';
+  const place = view === 'home' ? agentName ?? VIEW_TITLES.home : VIEW_TITLES[view];
+  return `${waiting > 0 ? `(${waiting}) ` : ''}${place} · OpenSUI 水`;
+}
+
 function Shell() {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const { state } = useWorkspace();
+  const { state, closeStudio } = useWorkspace();
 
   // The page itself follows the theme too: body colour, native controls, and the browser chrome.
   useEffect(() => applyDocumentTheme(state.theme), [state.theme]);
 
+  const agentName = state.agents.find((agent) => agent.id === state.selectedAgentId)?.name;
+  const waiting = state.attention.filter((item) => !item.resolved_at).length;
+  useEffect(() => {
+    document.title = documentTitle(state.activeView, agentName, waiting, state.connectionMode);
+  }, [state.activeView, agentName, waiting, state.connectionMode]);
+
+  const skipToMain = () => {
+    const main = rootRef.current?.querySelector('main');
+    if (!main) return;
+    main.setAttribute('tabindex', '-1');
+    main.focus();
+  };
+
   return (
     <DropletSuspendContext.Provider value={state.studioOpen}>
       <div ref={rootRef} className="app-shell" data-theme={state.theme}>
+        {/* A button, not an anchor: the URL hash belongs to the router. */}
+        <button type="button" className="skip-link" onClick={skipToMain}>Skip to main content</button>
         <WaterBackdrop />
         <HashRouteSync />
-        <div className="relative z-10 flex h-full min-h-0 flex-col">
+        <div className="app-frame relative z-10 flex h-full min-h-0 flex-col">
           <div className="flex min-h-0 flex-1">
             <LeftRail />
             <Sidebar />
@@ -139,7 +174,7 @@ function Shell() {
           <MobileNav />
         </div>
         {/* At the shell level so the backdrop covers the rail and sidebar too. */}
-        <ErrorBoundary label="Droplet Studio"><DropletStudio /></ErrorBoundary>
+        <ErrorBoundary label="Droplet Studio" overlay onDismiss={closeStudio}><DropletStudio /></ErrorBoundary>
         <ToastStack />
         <CommandPalette />
         <SharedDropletCanvas eventSource={rootRef as unknown as RefObject<HTMLElement>} />

@@ -16,13 +16,14 @@ export function InlineError({ title, detail, busy = false, onRetry, className }:
     <div role="alert" className={cx('panel-error flex flex-wrap items-center gap-3 p-3', className)}>
       <CloudOff className="size-[18px] shrink-0 text-warn" aria-hidden />
       <div className="min-w-40 flex-1">
-        <div className="text-[13px] font-semibold text-ink">{title}</div>
-        {detail && <div className="text-xs break-words text-ink-2">{detail}</div>}
+        <div className="text-[13px] font-semibold break-words text-ink">{title}</div>
+        {/* Daemon errors carry long paths and URLs: wrap them, and scroll rather than push the page. */}
+        {detail && <div className="max-h-24 overflow-y-auto text-xs [overflow-wrap:anywhere] text-ink-2">{detail}</div>}
       </div>
       {onRetry && (
-        <button type="button" onClick={onRetry} disabled={busy} className="icon-button h-8 px-3">
+        <button type="button" onClick={onRetry} disabled={busy} aria-busy={busy} className="icon-button h-8 px-3">
           <RefreshCw className={cx('size-3.5', busy && 'animate-spin')} aria-hidden />
-          Retry
+          {busy ? 'Retrying…' : 'Retry'}
         </button>
       )}
     </div>

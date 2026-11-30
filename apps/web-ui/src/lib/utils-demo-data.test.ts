@@ -14,7 +14,7 @@ describe('utils', () => {
   it('converts colors and labels for warm agent UI', () => {
     expect(hexToRgba('#38bdf8', 0.5)).toBe('rgba(56, 189, 248, 0.5)');
     expect(hexToRgba('not-a-color', 0.25)).toBe('rgba(92, 200, 255, 0.25)');
-    expect(statusLabel('WAITING_FOR_CHILDREN')).toBe('Waiting For Children');
+    expect(statusLabel('WAITING_FOR_CHILDREN')).toBe('Waiting for children');
     expect(isActiveStatus('VERIFYING')).toBe(true);
     expect(isActiveStatus('PAUSED')).toBe(false);
   });
