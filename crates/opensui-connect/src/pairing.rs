@@ -26,35 +26,39 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Unicode format characters can reorder, hide, or visually splice remote-controlled display
 /// text even when a client technically renders it as a plain string.
+const VISUAL_FORMAT_CONTROL_RANGES: &[(char, char)] = &[
+    ('\u{00ad}', '\u{00ad}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061c}', '\u{061c}'),
+    ('\u{06dd}', '\u{06dd}'),
+    ('\u{070f}', '\u{070f}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08e2}', '\u{08e2}'),
+    ('\u{180e}', '\u{180e}'),
+    ('\u{200b}', '\u{200b}'),
+    ('\u{200e}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{fff9}', '\u{fffb}'),
+    ('\u{110bd}', '\u{110bd}'),
+    ('\u{110cd}', '\u{110cd}'),
+    ('\u{13430}', '\u{1343f}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0001}', '\u{e0001}'),
+    ('\u{e0020}', '\u{e007f}'),
+];
+
 fn is_visual_format_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00ad}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061c}'
-            | '\u{06dd}'
-            | '\u{070f}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08e2}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{110bd}'
-            | '\u{110cd}'
-            | '\u{13430}'..='\u{13438}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}'
-    )
+    VISUAL_FORMAT_CONTROL_RANGES
+        .iter()
+        .any(|(start, end)| ch >= *start && ch <= *end)
 }
 
 /// Human-readable device labels are remote-controlled input. Strip delimiters, Cc/Cf visual
 /// controls, bidi controls, and zero-width characters before approval display or durable
-/// enrollment; collapse whitespace and cap the result at `max_chars` Unicode scalar values.
+/// enrollment; collapse whitespace and cap the result at `max_chars` Unicode scalar values. ZWJ/ZWNJ are preserved because they carry meaning in emoji and Thai/Indic text; callers enforce byte caps separately.
 pub fn sanitize_pairing_display_label(label: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut pending_space = false;
@@ -374,6 +378,21 @@ impl PairingEngine {
         })
     }
 
+    pub fn session_expires_at(&self, session_id: &str) -> ConnectResult<DateTime<Utc>> {
+        let guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get(session_id).ok_or(ConnectError::PairingNotFound)?;
+        Ok(session.expires_at)
+    }
+
+    /// Invalidate a one-time pairing session when its approval is rejected, expires, or its
+    /// handshake waiter disappears. A copied PSK is therefore worthless after the first outcome.
+    pub fn invalidate_session(&self, session_id: &str) {
+        if let Some(session) = self.sessions.lock().expect("pairing sessions lock").get_mut(session_id) {
+            session.consumed_at.get_or_insert_with(Utc::now);
+            session.remaining_uses = 0;
+        }
+    }
+
     pub fn status(&self, session_id: &str) -> ConnectResult<PairingSessionStatus> {
         let guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard.get(session_id).ok_or(ConnectError::PairingNotFound)?;
@@ -452,7 +471,8 @@ impl PairingEngine {
             || input.device.device_id.len() > 128
             || input.device.device_id.chars().any(char::is_control)
             || input.device.label.trim().is_empty()
-            || input.device.label.len() > 120
+            || input.device.label.len() > 480
+            || input.device.label.chars().count() > 120
             || input.device.app_version.trim().is_empty()
             || input.device.app_version.len() > 64
         {
@@ -526,7 +546,8 @@ impl PairingEngine {
             || input.device.device_id.len() > 128
             || input.device.device_id.chars().any(char::is_control)
             || input.device.label.trim().is_empty()
-            || input.device.label.len() > 120
+            || input.device.label.len() > 480
+            || input.device.label.chars().count() > 120
             || input.device.app_version.trim().is_empty()
             || input.device.app_version.len() > 64
         {
@@ -876,6 +897,18 @@ mod tests {
             PairingSessionStatus::Consumed
         );
         assert!(engine.consume(&session_id).is_err());
+    }
+
+    #[test]
+    fn unicode16_format_controls_and_joiners_are_handled() {
+        for (start, end) in VISUAL_FORMAT_CONTROL_RANGES {
+            for ch in [*start, *end] {
+                assert_eq!(sanitize_pairing_display_label(&format!("a{ch}b"), 60), "ab", "format control U+{:04X} survived", ch as u32);
+            }
+        }
+        let family = sanitize_pairing_display_label("family phone 👨\u{200d}👩\u{200d}👧\u{200d}👦", 60);
+        assert!(family.contains('\u{200d}'));
+        assert_eq!(sanitize_pairing_display_label("a\u{200c}b", 60), "a\u{200c}b");
     }
 
     #[test]

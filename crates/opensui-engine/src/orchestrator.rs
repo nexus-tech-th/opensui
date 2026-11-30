@@ -70,9 +70,35 @@ struct SafePairingMetadata {
     requested_scopes: Vec<String>,
 }
 
-fn contains_pairing_secret_material(value: &str, encoded_psk: &str) -> bool {
-    let lowered = value.to_ascii_lowercase();
-    value.contains(encoded_psk) || lowered.contains("opensui://pair") || lowered.contains("psk=")
+/// Threat model: pairing still requires explicit human SAS approval. The PSK is single-use,
+/// short-lived, and invalidated when approval is rejected/expired or its waiter disappears.
+/// This separator-insensitive check stops trivial copying of the live pairing secret into
+/// remote-controlled metadata, including space/zero-width/punctuation grouping and splits
+/// across fields. Arbitrary reversible covert encodings by a peer that already knows the PSK
+/// cannot be prevented in free text and are explicitly out of scope.
+fn canonical_pairing_metadata(value: &str) -> String {
+    value.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect()
+}
+
+fn pairing_psk_variants(encoded_psk: &str) -> Vec<String> {
+    let mut variants = vec![encoded_psk.to_string()];
+    if let Ok(raw) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded_psk) {
+        variants.push(base64::engine::general_purpose::STANDARD.encode(raw));
+    }
+    variants
+}
+
+fn contains_pairing_secret_material(fields: &[&str], encoded_psk: &str) -> bool {
+    let concatenated = fields.concat();
+    let lowered = concatenated.to_ascii_lowercase();
+    if lowered.contains("opensui://pair") || lowered.contains("psk=") {
+        return true;
+    }
+    let canonical = canonical_pairing_metadata(&concatenated);
+    pairing_psk_variants(encoded_psk)
+        .iter()
+        .map(|secret| canonical_pairing_metadata(secret))
+        .any(|secret| !secret.is_empty() && canonical.contains(&secret))
 }
 
 fn validate_pairing_request_metadata(
@@ -84,32 +110,33 @@ fn validate_pairing_request_metadata(
     if device_id.is_empty()
         || device_id.len() > 128
         || !device_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
-        || contains_pairing_secret_material(device_id, encoded_psk)
     {
         return Err(invalid());
     }
-    if request.device.label.len() > 120 {
+    if request.device.label.len() > 480 || request.device.label.chars().count() > 120 {
         return Err(invalid());
     }
     let device_label = opensui_connect::sanitize_pairing_display_label(&request.device.label, 60);
-    if device_label.is_empty() || contains_pairing_secret_material(&request.device.label, encoded_psk) {
+    if device_label.is_empty() {
         return Err(invalid());
     }
     let platform = connect_platform_context_label(&request.device.platform);
-    if platform.is_empty()
-        || platform.len() > 32
-        || !platform.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
-        || contains_pairing_secret_material(&platform, encoded_psk)
+    let platform = if platform.is_empty()
+        || platform.len() > 480
+        || platform.chars().count() > 32
+        || !platform.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b' '))
     {
-        return Err(invalid());
-    }
+        "unknown".to_string()
+    } else {
+        platform
+    };
     if request.requested_scopes.len() > 16 {
         return Err(invalid());
     }
     let mut scopes = Vec::new();
     for scope in &request.requested_scopes {
         let scope = scope.trim();
-        if !CONNECT_PARENT_SCOPES.contains(&scope) || contains_pairing_secret_material(scope, encoded_psk) {
+        if !CONNECT_PARENT_SCOPES.contains(&scope) {
             return Err(invalid());
         }
         if !scopes.iter().any(|existing| existing == scope) {
@@ -120,6 +147,12 @@ fn validate_pairing_request_metadata(
         return Err(invalid());
     }
     scopes.sort();
+    let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    let mut secret_fields: Vec<&str> = vec![device_id, &request.device.label, &platform];
+    secret_fields.extend(scope_refs);
+    if contains_pairing_secret_material(&secret_fields, encoded_psk) {
+        return Err(invalid());
+    }
     Ok(SafePairingMetadata {
         device_id: device_id.to_string(),
         device_label,
@@ -144,6 +177,7 @@ fn pairing_attention_summary(
 fn pairing_attention_context(
     request: &opensui_connect::RemotePairingApprovalRequest,
     metadata: &SafePairingMetadata,
+    expires_at: DateTime<Utc>,
 ) -> serde_json::Value {
     json!({
         "type": "device_pairing",
@@ -153,6 +187,7 @@ fn pairing_attention_context(
         "platform": metadata.platform,
         "requested_scopes": metadata.requested_scopes,
         "sas": request.sas,
+        "expires_at": expires_at.to_rfc3339(),
     })
 }
 
@@ -177,10 +212,12 @@ async fn raise_pairing_attention(
     };
     let encoded_psk = encoded_pairing_psk(engine, &request.pairing_session_id)?;
     let metadata = validate_pairing_request_metadata(request, &encoded_psk)?;
+    let session_expiry = engine.pairing_engine.session_expires_at(&request.pairing_session_id)?;
+    let attention_deadline = std::cmp::min(Utc::now() + Duration::seconds(90), session_expiry);
     let pairing_redaction = engine.redaction().fork_ephemeral();
     pairing_redaction.register_secret(&encoded_psk);
     let summary = pairing_attention_summary(request, &metadata);
-    let context = pairing_redaction.redact_json(&engine.redaction().redact_json(&pairing_attention_context(request, &metadata)));
+    let context = pairing_redaction.redact_json(&engine.redaction().redact_json(&pairing_attention_context(request, &metadata, attention_deadline)));
     let item = engine
         .db
         .create_attention_item_with_context(
@@ -210,14 +247,17 @@ fn pairing_resolution_is_approved(item: &AttentionItem) -> bool {
         .unwrap_or(false)
 }
 
-fn pairing_attention_deadline_passed(item: &AttentionItem, now: DateTime<Utc>) -> bool {
+fn pairing_attention_deadline(item: &AttentionItem) -> Option<DateTime<Utc>> {
     item.context
         .as_ref()
         .and_then(|context| context.get("expires_at"))
         .and_then(|value| value.as_str())
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|deadline| deadline.with_timezone(&Utc) <= now)
-        .unwrap_or(true)
+        .map(|deadline| deadline.with_timezone(&Utc))
+}
+
+fn pairing_attention_deadline_passed(item: &AttentionItem, now: DateTime<Utc>) -> bool {
+    pairing_attention_deadline(item).map(|deadline| deadline <= now).unwrap_or(true)
 }
 
 /// Fail-closed cleanup for an approval waiter owned by a relay stream. Aborting the stream
@@ -227,6 +267,7 @@ struct PairingWaiterDropGuard {
     db: Database,
     ws_tx: broadcast::Sender<WsServerEvent>,
     live_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
+    pairing_engine: Arc<opensui_connect::PairingEngine>,
     attention_id: String,
     armed: bool,
 }
@@ -236,10 +277,11 @@ impl PairingWaiterDropGuard {
         db: Database,
         ws_tx: broadcast::Sender<WsServerEvent>,
         live_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
+        pairing_engine: Arc<opensui_connect::PairingEngine>,
         attention_id: String,
     ) -> Self {
         live_waiters.lock().expect("pairing waiters lock").insert(attention_id.clone());
-        Self { db, ws_tx, live_waiters, attention_id, armed: true }
+        Self { db, ws_tx, live_waiters, pairing_engine, attention_id, armed: true }
     }
 
     fn disarm(&mut self) {
@@ -256,20 +298,31 @@ impl Drop for PairingWaiterDropGuard {
         self.live_waiters.lock().expect("pairing waiters lock").remove(&self.attention_id);
         let db = self.db.clone();
         let ws_tx = self.ws_tx.clone();
+        let pairing_engine = Arc::clone(&self.pairing_engine);
         let attention_id = self.attention_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if db
-                    .resolve_attention_item(&attention_id, json!({"expired": true, "approved": false}))
-                    .await
-                    .is_ok()
-                {
-                    let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id });
+                let Ok(current) = db.get_attention_item(&attention_id).await else { return; };
+                if let Some(session_id) = current.context.as_ref().and_then(|c| c.get("pairing_session_id")).and_then(|v| v.as_str()) {
+                    pairing_engine.invalidate_session(session_id);
+                }
+                if current.resolved_at.is_none() {
+                    if let Ok(item) = db
+                        .resolve_attention_item(&attention_id, json!({"expired": true, "approved": false}))
+                        .await
+                    {
+                        let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id, item: Some(item) });
+                    }
+                } else if pairing_resolution_is_approved(&current) {
+                    if let Ok(Some(item)) = db.mark_device_pairing_enrollment_disconnected(&attention_id).await {
+                        let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id, item: Some(item) });
+                    }
                 }
             });
         }
     }
 }
+
 use crate::verifier::ClosedLoopVerifier;
 
 /// Pure-core + Outbox Orchestrator Engine implementing:
@@ -1418,9 +1471,13 @@ impl OrchestratorEngine {
             .resolve_attention_item(attention_id, json!({"expired": true, "approved": false}))
             .await
         {
-            Ok(_) => {
+            Ok(item) => {
+                if let Some(session_id) = item.context.as_ref().and_then(|c| c.get("pairing_session_id")).and_then(|v| v.as_str()) {
+                    self.pairing_engine.invalidate_session(session_id);
+                }
                 self.emit_ws(WsServerEvent::AttentionResolved {
                     attention_id: attention_id.to_string(),
+                    item: Some(item),
                 });
                 Ok(true)
             }
@@ -1470,6 +1527,22 @@ impl OrchestratorEngine {
             .await
             .map_err(EngineError::Connect)?;
         Ok(true)
+    }
+
+    /// Invalidate the one-time pairing session as soon as a non-approval human resolution is
+    /// accepted. Approval itself must remain usable until the in-flight Noise enrollment consumes it.
+    pub fn invalidate_pairing_session_if_rejected(&self, item: &AttentionItem) {
+        if item.kind != AttentionKind::DevicePairing || pairing_resolution_is_approved(item) {
+            return;
+        }
+        if let Some(session_id) = item
+            .context
+            .as_ref()
+            .and_then(|context| context.get("pairing_session_id"))
+            .and_then(|value| value.as_str())
+        {
+            self.pairing_engine.invalidate_session(session_id);
+        }
     }
 
     /// Broadcast a first-party HTTP control-plane mutation using the same locked event
@@ -1689,9 +1762,10 @@ impl OrchestratorEngine {
                                     engine.db.clone(),
                                     engine.ws_tx.clone(),
                                     Arc::clone(&engine.live_pairing_waiters),
+                                    Arc::clone(&engine.pairing_engine),
                                     item.id.clone(),
                                 );
-                                let deadline = item.created_at + Duration::seconds(90);
+                                let deadline = pairing_attention_deadline(&item).unwrap_or_else(|| item.created_at + Duration::seconds(90));
                                 while Utc::now() < deadline {
                                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                                     let current =
@@ -1704,7 +1778,9 @@ impl OrchestratorEngine {
                                         )?;
                                     if current.resolved_at.is_some() {
                                         waiter_guard.disarm();
-                                        return Ok(pairing_resolution_is_approved(&current));
+                                        let approved = pairing_resolution_is_approved(&current);
+                                        if !approved { engine.pairing_engine.invalidate_session(&request.pairing_session_id); }
+                                        return Ok(approved);
                                     }
                                 }
                                 let expired_here = engine.expire_pairing_attention(&item.id).await?;
@@ -1716,7 +1792,9 @@ impl OrchestratorEngine {
                                     |e| opensui_connect::ConnectError::InvalidInput(e.to_string()),
                                 )?;
                                 waiter_guard.disarm();
-                                Ok(pairing_resolution_is_approved(&current))
+                                let approved = pairing_resolution_is_approved(&current);
+                                if !approved { engine.pairing_engine.invalidate_session(&request.pairing_session_id); }
+                                Ok(approved)
                             })
                         },
                     );
@@ -4838,7 +4916,8 @@ impl OrchestratorEngine {
                 .await
             {
                 self.emit_ws(WsServerEvent::AttentionResolved {
-                    attention_id: item.id,
+                    attention_id: item.id.clone(),
+                    item: Some(item),
                 });
             }
         }
@@ -4919,7 +4998,8 @@ impl OrchestratorEngine {
                 .await
             {
                 self.emit_ws(WsServerEvent::AttentionResolved {
-                    attention_id: item.id,
+                    attention_id: item.id.clone(),
+                    item: Some(item),
                 });
             }
         }
@@ -6951,7 +7031,7 @@ mod turn_guard_tests {
         assert!(summary.starts_with("Remote device `Phone (dev_fake) requests scopes admin. Compare SAS"));
         assert!(!summary.contains('\n'));
         assert!(summary.ends_with("Compare SAS `REAL-SAS` on both devices before approving."));
-        let context = pairing_attention_context(&request, &metadata);
+        let context = pairing_attention_context(&request, &metadata, Utc::now() + Duration::seconds(90));
         assert_eq!(context["type"], "device_pairing");
         assert_eq!(context["pairing_session_id"], "sess");
         assert_eq!(context["device_id"], "dev_real");
@@ -6981,6 +7061,15 @@ mod turn_guard_tests {
         assert!(!metadata.device_label.contains('\u{202e}'));
         assert!(!metadata.device_label.contains('\u{200b}'));
         assert!(metadata.device_label.chars().count() <= 60);
+        request.device.label = "โทรศัพท์ของครอบครัวและเพื่อนที่บ้านฉันเอง".to_string();
+        let thai = validate_pairing_request_metadata(&request, &"B".repeat(43)).unwrap();
+        assert!(!thai.device_label.is_empty());
+        request.device.label = "family phone 👨\u{200d}👩\u{200d}👧\u{200d}👦".into();
+        let family = validate_pairing_request_metadata(&request, &"B".repeat(43)).unwrap();
+        assert!(family.device_label.contains('\u{200d}'));
+        request.device.platform = opensui_connect::DevicePlatform::Unknown("Wear OS".into());
+        assert_eq!(validate_pairing_request_metadata(&request, &"B".repeat(43)).unwrap().platform, "wear os");
+        request.device.platform = opensui_connect::DevicePlatform::Android;
         request.requested_scopes = vec!["admin:all".into()];
         assert!(validate_pairing_request_metadata(&request, &"B".repeat(43)).is_err());
         request.requested_scopes = vec!["task-delegate".into()];
@@ -7003,6 +7092,9 @@ mod turn_guard_tests {
             format!("phone {encoded_psk}"),
             "phone psk=not-the-live-value".to_string(),
             format!("phone opensui://pair?sid={}&psk={}", offer.session_id, encoded_psk),
+            encoded_psk.chars().collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" "),
+            encoded_psk.chars().map(|c| c.to_string()).collect::<Vec<_>>().join("\u{200b}"),
+            encoded_psk.chars().map(|c| c.to_string()).collect::<Vec<_>>().join("-"),
         ] {
             let request = opensui_connect::RemotePairingApprovalRequest {
                 pairing_session_id: offer.session_id.clone(),
@@ -7022,6 +7114,27 @@ mod turn_guard_tests {
             };
             assert!(raise_pairing_attention(&engine, &request).await.is_err());
         }
+        let split_at = encoded_psk.len() / 2;
+        let mut cross = opensui_connect::RemotePairingApprovalRequest {
+            pairing_session_id: offer.session_id.clone(),
+            environment_id: engine.environment_id.clone(),
+            client_instance_id: "client".into(),
+            device: opensui_connect::DeviceIdentityV1 {
+                device_id: encoded_psk[..split_at].to_string(),
+                label: encoded_psk[split_at..].to_string(),
+                platform: opensui_connect::DevicePlatform::Android,
+                app_version: "1".into(),
+                noise_public_key: "noise".into(),
+                signing_public_key: "sign".into(),
+            },
+            requested_scopes: vec!["task-delegate".into()],
+            sas: "SAS".into(),
+            transcript_hash: [2; 32],
+        };
+        assert!(raise_pairing_attention(&engine, &cross).await.is_err());
+        cross.device.device_id = "dev_hostile".into();
+        cross.device.label = format!("phone {}", base64::engine::general_purpose::STANDARD.encode(offer.psk.as_bytes()));
+        assert!(raise_pairing_attention(&engine, &cross).await.is_err());
         assert!(db.list_open_device_pairing_attention_items().await.unwrap().is_empty());
         assert!(receiver.try_recv().is_err());
     }
@@ -7059,7 +7172,7 @@ mod turn_guard_tests {
         assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
         assert!(matches!(
             receiver.try_recv(),
-            Ok(WsServerEvent::AttentionResolved { attention_id }) if attention_id == item.id
+            Ok(WsServerEvent::AttentionResolved { attention_id, .. }) if attention_id == item.id
         ));
     }
 
@@ -7146,7 +7259,7 @@ mod turn_guard_tests {
             )
             .await
             .unwrap();
-        drop(PairingWaiterDropGuard::new(engine.db.clone(), engine.ws_tx.clone(), Arc::clone(&engine.live_pairing_waiters), item.id.clone()));
+        drop(PairingWaiterDropGuard::new(engine.db.clone(), engine.ws_tx.clone(), Arc::clone(&engine.live_pairing_waiters), Arc::clone(&engine.pairing_engine), item.id.clone()));
         let mut resolved = false;
         for _ in 0..30 {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -7161,6 +7274,96 @@ mod turn_guard_tests {
             .resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
             .await;
         assert!(late.unwrap_err().to_string().contains("already resolved"));
+    }
+
+    #[tokio::test]
+    async fn pairing_expiry_invalidates_session_and_dropped_approved_waiter_reports_disconnected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp")).unwrap();
+        async fn make_item(db: &Database, agent_id: &str, session_id: &str, device_id: &str) -> AttentionItem {
+            db.create_attention_item_with_context(
+                agent_id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(json!({"type":"device_pairing","pairing_session_id":session_id,"device_id":device_id,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+            ).await.unwrap()
+        }
+        let expired = make_item(&db, &_thread.agent_id, &offer.session_id, "dev_expired").await;
+        assert!(engine.expire_pairing_attention(&expired.id).await.unwrap());
+        assert_eq!(engine.pairing_engine.status(&offer.session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
+
+        let approved_offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp2")).unwrap();
+        let approved = make_item(&db, &_thread.agent_id, &approved_offer.session_id, "dev_approved").await;
+        db.resolve_attention_item(&approved.id, json!({"choice":"Approve pairing"})).await.unwrap();
+        drop(PairingWaiterDropGuard::new(engine.db.clone(), engine.ws_tx.clone(), Arc::clone(&engine.live_pairing_waiters), Arc::clone(&engine.pairing_engine), approved.id.clone()));
+        let mut honest = false;
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let row = db.get_attention_item(&approved.id).await.unwrap();
+            if row.resolution_payload.as_ref().and_then(|p| p.get("enrolled")).and_then(|v| v.as_bool()) == Some(false) {
+                honest = true;
+                break;
+            }
+        }
+        assert!(honest, "dropped approved waiter did not record disconnected enrollment");
+        assert_eq!(engine.pairing_engine.status(&approved_offer.session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
+    }
+
+    #[tokio::test]
+    async fn rejected_pairing_resolution_invalidates_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp")).unwrap();
+        let item = db.create_attention_item_with_context(
+            &_thread.agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_rejected","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+        let resolved = db.resolve_attention_item(&item.id, json!({"choice":"Reject pairing"})).await.unwrap();
+        engine.invalidate_pairing_session_if_rejected(&resolved);
+        assert_eq!(engine.pairing_engine.status(&offer.session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
+    }
+
+    #[tokio::test]
+    async fn pairing_attention_deadline_is_clamped_to_session_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (_db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let mut config = opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp");
+        config.ttl = std::time::Duration::from_secs(20);
+        let offer = engine.pairing_engine.create_session(config).unwrap();
+        let request = opensui_connect::RemotePairingApprovalRequest {
+            pairing_session_id: offer.session_id.clone(),
+            environment_id: engine.environment_id.clone(),
+            client_instance_id: "client".into(),
+            device: opensui_connect::DeviceIdentityV1 {
+                device_id: "dev_near_expiry".into(),
+                label: "Phone".into(),
+                platform: opensui_connect::DevicePlatform::Android,
+                app_version: "1".into(),
+                noise_public_key: "noise".into(),
+                signing_public_key: "sign".into(),
+            },
+            requested_scopes: vec!["task-delegate".into()],
+            sas: "SAS".into(),
+            transcript_hash: [3; 32],
+        };
+        let item = raise_pairing_attention(&engine, &request).await.unwrap().unwrap();
+        let deadline = pairing_attention_deadline(&item).unwrap();
+        let delta = (offer.expires_at - deadline).num_milliseconds().abs();
+        assert!(delta < 1000, "attention deadline {deadline} was not clamped to session expiry {}", offer.expires_at);
     }
 
     #[tokio::test]
@@ -7188,7 +7391,7 @@ mod turn_guard_tests {
         assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
         assert!(matches!(
             receiver.try_recv(),
-            Ok(WsServerEvent::AttentionResolved { attention_id }) if attention_id == item.id
+            Ok(WsServerEvent::AttentionResolved { attention_id, .. }) if attention_id == item.id
         ));
         assert!(!engine.expire_pairing_attention(&item.id).await.unwrap());
         let late = db

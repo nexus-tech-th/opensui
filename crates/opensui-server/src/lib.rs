@@ -1781,7 +1781,9 @@ async fn resolve_attention(
         ));
     }
     let redacted = state.engine.redaction().redact_json(&payload);
+    let mut existing_kind: Option<AttentionKind> = None;
     if let Ok(existing) = state.engine.db().get_attention_item(&attention_id).await {
+        existing_kind = Some(existing.kind);
         if existing.kind == AttentionKind::DevicePairing
             && existing.resolved_at.is_none()
             && state
@@ -1865,13 +1867,23 @@ async fn resolve_attention(
             .await
             .map_err(|e| api_err(&state, e))?
     } else {
-        state
-            .engine
-            .db()
-            .resolve_attention_item(&attention_id, redacted.clone())
-            .await
-            .map_err(|e| api_err(&state, e))?
+        if existing_kind == Some(AttentionKind::DevicePairing) {
+            state
+                .engine
+                .db()
+                .resolve_device_pairing_attention_item(&attention_id, redacted.clone())
+                .await
+                .map_err(|e| api_err(&state, e))?
+        } else {
+            state
+                .engine
+                .db()
+                .resolve_attention_item(&attention_id, redacted.clone())
+                .await
+                .map_err(|e| api_err(&state, e))?
+        }
     };
+    state.engine.invalidate_pairing_session_if_rejected(&item);
     let audit_thread_id = item.thread_id.clone().or(resolution_thread_id.clone());
     let _ = state
         .engine
@@ -1889,6 +1901,7 @@ async fn resolve_attention(
         .await;
     state.engine.broadcast_ws(WsServerEvent::AttentionResolved {
         attention_id: attention_id.clone(),
+        item: Some(item.clone()),
     });
     state
         .engine
