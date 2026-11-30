@@ -2209,7 +2209,10 @@ mod tests {
                 broker.resolve_secret(&neighbor, &scope).unwrap(),
                 "fixture-neighbor"
             );
-            assert_eq!(memory_entry_keys(&broker), [neighbor.id.clone()]);
+            assert_eq!(
+                memory_entry_keys(&broker),
+                std::slice::from_ref(&neighbor.id)
+            );
             assert_memory_matches_snapshot(&broker, &path);
             assert_eq!(
                 broker.read_mutation_journal().unwrap().unwrap().state,
