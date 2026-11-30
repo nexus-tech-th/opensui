@@ -81,8 +81,8 @@ export function ProjectCard({
   const visibleRouting = routingItems.slice(0, routingItems.length > 4 ? 3 : 4);
   const routingOverflow = routingItems.length - visibleRouting.length;
   const routingTitle = routingItems.map((item) => item.value).join(' · ');
-  const groupCount = projectBoundGroupCount(project, detail.bound_groups.length);
-  const threadCount = projectActiveThreadCount(project, detail.threads.length);
+  const groupCount = projectBoundGroupCount(project, detail.error ? undefined : detail.bound_groups.length);
+  const threadCount = projectActiveThreadCount(project, detail.error ? undefined : detail.threads.length);
 
   return (
     <button

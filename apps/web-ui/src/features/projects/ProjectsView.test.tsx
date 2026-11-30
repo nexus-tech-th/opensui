@@ -229,6 +229,19 @@ describe('Team Projects workspace', () => {
     });
     await waitFor(() => expect(screen.queryByText(/@kori start the Login parity follow-up./)).toBeNull());
   });
+  it('keeps honest summary counts and an inline alert when one project detail fails', async () => {
+    const daemon = installFakeDaemon();
+    seedProjects(daemon);
+    daemon.on('GET /api/projects/proj_parity', () => json({ error: 'detail unavailable' }, 500));
+    await renderProjects(daemon);
+
+    const parity = screen.getByRole('button', { name: 'Select project Mobile Parity' });
+    expect(within(parity).getByText(/1 LINE group$/)).toBeTruthy();
+    expect(within(parity).getByText(/3 active threads$/)).toBeTruthy();
+    await openProjectDetail();
+    expect(await screen.findByText(/Project details could not be fully loaded/)).toBeTruthy();
+  });
+
   it('shows a warm empty state whose action opens the project form', async () => {
     const daemon = installFakeDaemon();
     const harness = renderWithWorkspace(<ProjectsView />);
