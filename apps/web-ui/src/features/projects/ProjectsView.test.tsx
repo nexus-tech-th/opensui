@@ -29,9 +29,14 @@ function seedProjects(daemon: FakeDaemon) {
 async function renderProjects(daemon: FakeDaemon) {
   const harness = renderWithWorkspace(<ProjectsView />);
   await harness.ready('live');
-  await screen.findByRole('heading', { name: 'Team Projects' });
+  await screen.findByRole('heading', { name: 'Team projects' });
   await screen.findByRole('button', { name: 'Select project Mobile Parity' });
   return harness;
+}
+
+async function openProjectDetail(name = 'Mobile Parity') {
+  fireEvent.click(screen.getByRole('button', { name: `Select project ${name}` }));
+  return screen.findByRole('dialog', { name });
 }
 
 describe('Team Projects workspace', () => {
@@ -48,11 +53,10 @@ describe('Team Projects workspace', () => {
     expect(within(parity).getByText('@parity')).toBeTruthy();
     expect(within(parity).getByText('checkout')).toBeTruthy();
     expect(within(parity).getByText('#mobile')).toBeTruthy();
-    expect(within(parity).getByText('Kori')).toBeTruthy();
-    expect(within(parity).getByText('· Lead')).toBeTruthy();
+    expect(within(parity).getByText(/Kori · Lead/)).toBeTruthy();
     expect(within(parity).getByLabelText('Primary lead')).toBeTruthy();
-    expect(within(parity).getByText(/1 LINE groups/)).toBeTruthy();
-    expect(within(parity).getByText(/1 active threads/)).toBeTruthy();
+    expect(within(parity).getByText(/1 LINE group$/)).toBeTruthy();
+    expect(within(parity).getByText(/1 active thread$/)).toBeTruthy();
 
     const ops = screen.getByRole('button', { name: 'Select project LINE Ops Hub' });
     expect(within(ops).getByText('Always confirm')).toBeTruthy();
@@ -66,15 +70,15 @@ describe('Team Projects workspace', () => {
     seedProjects(daemon);
     await renderProjects(daemon);
 
-    fireEvent.click(screen.getByRole('button', { name: /New Project/ }));
-    const dialog = within(screen.getByRole('dialog', { name: 'New Team Project' }));
+    fireEvent.click(screen.getByRole('button', { name: /New project/ }));
+    const dialog = within(screen.getByRole('dialog', { name: 'New team project' }));
     fireEvent.change(dialog.getByLabelText(/Project name/), { target: { value: 'ERP Modernization' } });
     fireEvent.change(dialog.getByLabelText(/Description/), { target: { value: 'Modernize checkout ERP flows.' } });
     fireEvent.change(dialog.getByLabelText(/Repository path/), { target: { value: '/workspace/erp-modernization' } });
     fireEvent.change(dialog.getByLabelText(/Routing aliases/), { target: { value: '@erp, checkout' } });
     fireEvent.change(dialog.getByLabelText(/^Tags/), { target: { value: 'erp, finance' } });
     fireEvent.change(dialog.getByLabelText(/Start confirmation policy/), { target: { value: 'confirm_when_unsure' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Create Project' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Create project' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/projects')).toHaveLength(1));
     const body = daemon.callsTo('POST', '/api/projects')[0].body as Record<string, unknown>;
@@ -89,10 +93,54 @@ describe('Team Projects workspace', () => {
     expect(await screen.findByRole('button', { name: 'Select project ERP Modernization' })).toBeTruthy();
   });
 
+  it('keeps dialog focus contained, closes with Escape, and returns focus to the opener', async () => {
+    const daemon = installFakeDaemon();
+    seedProjects(daemon);
+    await renderProjects(daemon);
+
+    const card = screen.getByRole('button', { name: 'Select project Mobile Parity' });
+    card.focus();
+    fireEvent.click(card);
+    const detail = await screen.findByRole('dialog', { name: 'Mobile Parity' });
+    expect(document.activeElement).toBe(within(detail).getByRole('button', { name: 'Close project details' }));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Mobile Parity' })).toBeNull());
+    expect(document.activeElement).toBe(card);
+
+    const createButton = screen.getByRole('button', { name: /New project/ });
+    createButton.focus();
+    fireEvent.click(createButton);
+    const form = await screen.findByRole('dialog', { name: 'New team project' });
+    expect(document.activeElement).toBe(within(form).getByLabelText(/Project name/));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New team project' })).toBeNull());
+    expect(document.activeElement).toBe(createButton);
+  });
+
+  it('shows per-field validation and focuses the first invalid project field', async () => {
+    const daemon = installFakeDaemon();
+    seedProjects(daemon);
+    await renderProjects(daemon);
+
+    fireEvent.click(screen.getByRole('button', { name: /New project/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'New team project' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Create project' }));
+    expect(await dialog.findByText('Give the project a warm, recognizable name.')).toBeTruthy();
+    expect(dialog.getByText(/Use an absolute repository path/)).toBeTruthy();
+    expect(document.activeElement).toBe(dialog.getByLabelText(/Project name/));
+
+    fireEvent.change(dialog.getByLabelText(/Project name/), { target: { value: 'ERP checkout' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Create project' }));
+    await waitFor(() => expect(document.activeElement).toBe(dialog.getByLabelText(/Repository path/)));
+    expect(dialog.queryByText('Give the project a warm, recognizable name.')).toBeNull();
+    expect(dialog.getByText(/Use an absolute repository path/)).toBeTruthy();
+  });
+
   it('assigns agents to the roster with roles and exactly one primary lead', async () => {
     const daemon = installFakeDaemon();
     seedProjects(daemon);
     await renderProjects(daemon);
+    await openProjectDetail();
 
     await waitFor(() => expect(screen.getByRole<HTMLInputElement>('radio', { name: 'Make Kori primary lead' }).checked).toBe(true));
     const initialSaveRoster = screen.getByRole('button', { name: /Save agent roster/ }) as HTMLButtonElement;
@@ -120,6 +168,7 @@ describe('Team Projects workspace', () => {
     const daemon = installFakeDaemon();
     seedProjects(daemon);
     await renderProjects(daemon);
+    await openProjectDetail();
 
     const saveRouting = await screen.findByRole<HTMLButtonElement>('button', { name: /Save LINE routing/ });
     expect(saveRouting.className).toContain('outline-button');
@@ -148,10 +197,11 @@ describe('Team Projects workspace', () => {
     expect(within(parity).getByText('@parity')).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/projects')).toHaveLength(0);
 
+    await openProjectDetail();
     fireEvent.click(await screen.findByLabelText('Assign Aqua to project'));
     fireEvent.change(screen.getByLabelText('Project role for Aqua'), { target: { value: 'Mobile QA' } });
     fireEvent.click(screen.getByRole('button', { name: /Save agent roster/ }));
-    await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByText('Aqua')).toBeTruthy());
+    await waitFor(() => expect(within(screen.getByRole('button', { name: 'Select project Mobile Parity' })).getByTitle(/Aqua · Mobile QA/)).toBeTruthy());
     expect(daemon.callsTo('PUT', '/api/projects/proj_parity/agents')).toHaveLength(0);
 
     fireEvent.change(screen.getByLabelText('LINE start confirmation'), { target: { value: 'auto_start' } });
@@ -170,7 +220,7 @@ describe('Team Projects workspace', () => {
 
     expect(await screen.findByText(/@kori start the Login parity follow-up./)).toBeTruthy();
     expect((screen.getByLabelText('Project for LINE action line_action_confirm') as HTMLSelectElement).value).toBe('proj_parity');
-    fireEvent.click(screen.getByRole('button', { name: /Approve & Start/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Approve and start/ }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_confirm/resolve')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/channels/actions/line_action_confirm/resolve')[0].body).toEqual({
@@ -179,12 +229,35 @@ describe('Team Projects workspace', () => {
     });
     await waitFor(() => expect(screen.queryByText(/@kori start the Login parity follow-up./)).toBeNull());
   });
+  it('shows a warm empty state whose action opens the project form', async () => {
+    const daemon = installFakeDaemon();
+    const harness = renderWithWorkspace(<ProjectsView />);
+    await harness.ready('live');
+
+    expect(await screen.findByText('No team projects yet')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Create your first project' }));
+    expect(await screen.findByRole('dialog', { name: 'New team project' })).toBeTruthy();
+  });
+
+  it('surfaces project loading errors with a working retry action', async () => {
+    const daemon = installFakeDaemon();
+    daemon.on('GET /api/projects', () => json({ error: 'database unavailable' }, 500));
+    const harness = renderWithWorkspace(<ProjectsView />);
+    await harness.ready('live');
+
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByText(/Projects could not be loaded/)).toBeTruthy();
+    const before = daemon.callsTo('GET', '/api/projects').length;
+    fireEvent.click(screen.getByRole('button', { name: /Retry/ }));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/projects').length).toBeGreaterThan(before));
+  });
+
   it('uses clean upgrade copy without internal workstream codes when projects are unsupported', async () => {
     const daemon = installFakeDaemon();
     daemon.on('GET /api/projects', () => json({ error: 'not_found' }, 404));
     const harness = renderWithWorkspace(<ProjectsView />);
     await harness.ready('live');
-    expect(await screen.findByText('This daemon does not expose the Team Projects API yet. Upgrade the daemon to manage team projects here.')).toBeTruthy();
+    expect(await screen.findByText('This daemon does not expose the team projects API yet. Upgrade the daemon to manage team projects here.')).toBeTruthy();
     expect(document.body.textContent).not.toContain('LP-W4');
   });
 
