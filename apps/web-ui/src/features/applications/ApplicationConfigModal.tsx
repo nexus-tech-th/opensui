@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { ExternalLink, FlaskConical, KeyRound, Loader2, LockKeyhole, ShieldCheck, X } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
+import { useDropletOccluder } from '../../components/sui-droplet-3d';
 import { isExplicitlyLocked } from '../../lib/runtime-config';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
@@ -106,6 +108,13 @@ function accessCountLabel(mode: ApplicationAgentAccessMode, ids: string[]): stri
   return mode === 'all_agents' ? 'All droplets' : `${ids.length} droplets`;
 }
 
+function discoveredToolSummary(tools: ApplicationToolSummary[]): string {
+  const names = tools.map((tool) => tool.name);
+  if (!names.length) return '';
+  const shown = names.slice(0, 5).join(', ');
+  return names.length > 5 ? `${shown}, +${names.length - 5} more` : shown;
+}
+
 export function ApplicationConfigModal({
   target,
   catalog,
@@ -143,12 +152,14 @@ export function ApplicationConfigModal({
   const clientRequestIdRef = useRef<string | null>(null);
   if (!clientRequestIdRef.current) clientRequestIdRef.current = createClientRequestId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
   const editorIsCurrent = () => dialogRef.current && (state.connectionMode !== 'live' || !isExplicitlyLocked());
   const closeRef = useRef<HTMLButtonElement>(null);
   const accessSectionRef = useRef<HTMLElement>(null);
   const accessScrollDoneRef = useRef(false);
   const showAccessFirst = target.mode === 'edit' && target.initialSection === 'access';
   useDialogFocus(true, onClose, dialogRef, closeRef);
+  useDropletOccluder(overlayRef, true);
 
   useEffect(() => {
     if (!showAccessFirst || accessScrollDoneRef.current) return;
@@ -200,6 +211,14 @@ export function ApplicationConfigModal({
   const chooseAccessMode = (mode: ApplicationAgentAccessMode) => {
     if (mode === 'selected_agents' && accessMode === 'all_agents') setSelectedAgentIds([]);
     setAccessMode(mode);
+  };
+
+  const accessModeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+    event.preventDefault();
+    const next = accessMode === 'all_agents' ? 'selected_agents' : 'all_agents';
+    chooseAccessMode(next);
+    event.currentTarget.querySelector<HTMLElement>(`[data-access-mode="${next}"]`)?.focus();
   };
 
   const validate = (): string | null => {
@@ -291,7 +310,8 @@ export function ApplicationConfigModal({
           if (!editorIsCurrent()) return;
           showSavedSettings(probe.application);
           tested = true;
-          setProbeSummary(`${probe.summary} Discovered tools: ${probe.tools.map((tool) => tool.name).join(', ')}`);
+          const toolSummary = discoveredToolSummary(probe.tools);
+          setProbeSummary(`${probe.summary}${toolSummary ? ` Discovered tools: ${toolSummary}` : ''}`);
         } catch (probeError) {
           if (!editorIsCurrent()) return;
           setProbeSummary(`Saved, but the connection test failed: ${applicationError(probeError, 'probe failed')}`);
@@ -321,26 +341,27 @@ export function ApplicationConfigModal({
     }
   };
 
-  const title = editing ? `Configure ${editing.name}` : installEntry ? `Install ${installEntry.name}` : 'Add Custom App';
+  const title = editing ? `Configure ${editing.name}` : installEntry ? `Install ${installEntry.name}` : 'Add custom app';
   const storedCredential = editing?.has_credentials;
 
-  return (
-    <div className="fixed inset-0 z-[74] flex items-center justify-center bg-slate-950/45 p-3 backdrop-blur-[3px]" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="application-editor-title" tabIndex={-1} className="card flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden p-0 shadow-pop">
+  const modal = (
+    <div ref={overlayRef} data-theme={state.theme} className="fixed inset-0 z-[56] flex items-end justify-center bg-slate-950/45 p-3 backdrop-blur-[3px] sm:items-center" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="application-editor-title" tabIndex={-1} className="card studio-dialog flex max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden p-0 shadow-pop sm:max-h-[92vh]">
         <div className="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
           <div className="min-w-0">
-            <h2 id="application-editor-title" className="section-title flex items-center gap-2"><ShieldCheck className="size-4 text-accent" /> {title}</h2>
+            <h2 id="application-editor-title" className="section-title flex items-start gap-2"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-accent" /> <span className="min-w-0 break-words tracking-normal [word-spacing:0.12em]">{title}</span></h2>
             <p className="hint mt-0.5">Connection metadata is editable; secret values are write-only and brokered by the Vault.</p>
           </div>
           <button ref={closeRef} type="button" onClick={onClose} className="ghost-button size-11 md:size-9" aria-label="Close application editor"><X className="size-4" /></button>
         </div>
-        <form onSubmit={(event) => void save(event, false)} className="grid min-h-0 flex-1 gap-4 overflow-y-auto p-4">
+        <form onSubmit={(event) => void save(event, false)} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="grid min-h-0 flex-1 gap-4 overflow-y-auto p-4">
           {entry && (
             <div className="inset flex items-center gap-3 p-3">
               <span className="grid size-11 shrink-0 place-items-center rounded-2xl text-2xl shadow-inner" style={{ background: `${entry.icon_color}22` }} aria-hidden>{entry.icon_emoji}</span>
               <div className="min-w-0">
-                <div className="text-[13px] font-semibold text-ink">{entry.name} <span className="font-normal text-ink-3">by {entry.creator_name}</span></div>
-                <div className="mt-0.5 text-xs leading-relaxed text-ink-2">{entry.description}</div>
+                <div className="text-[13px] font-semibold break-words text-ink">{entry.name} <span className="font-normal text-ink-3">by {entry.creator_name}</span></div>
+                <div className="mt-0.5 text-xs leading-relaxed break-words text-ink-2">{entry.description}</div>
               </div>
             </div>
           )}
@@ -378,20 +399,21 @@ export function ApplicationConfigModal({
                 </select>
               </label>
             </div>
+            {installEntry && <p className="hint -mt-1">Catalog apps keep their reviewed transport and authentication method fixed.</p>}
             {transport === 'http' ? (
               <label className="field-label">MCP server URL
                 <input value={url} onChange={(event) => setUrl(event.target.value)} className="field font-mono" inputMode="url" placeholder="https://mcp.example.com/mcp" required />
               </label>
             ) : (
               <div className="grid gap-3 sm:grid-cols-2">
-                <label className="field-label">Command
-                  <input value={command} onChange={(event) => { setCommand(event.target.value); setAllowStdioNetwork(false); }} className="field font-mono" placeholder="/usr/local/bin/mcp-server" required />
+                <label className="field-label sm:col-span-2">Command
+                  <textarea value={command} onChange={(event) => { setCommand(event.target.value); setAllowStdioNetwork(false); }} className="field min-h-20 resize-none font-mono break-all" placeholder="/usr/local/bin/mcp-server" required rows={command.length > 60 ? 5 : 2} />
                 </label>
                 <label className="field-label">Arguments · one per line
                   <textarea value={argsText} onChange={(event) => { setArgsText(event.target.value); setAllowStdioNetwork(false); }} className="field min-h-20 font-mono" />
                 </label>
-                <label className="flex items-start gap-2 sm:col-span-2">
-                  <input type="checkbox" checked={allowStdioNetwork} onChange={(event) => setAllowStdioNetwork(event.target.checked)} aria-describedby="stdio-network-help" />
+                <label className="flex min-h-11 items-start gap-2">
+                  <input type="checkbox" checked={allowStdioNetwork} onChange={(event) => setAllowStdioNetwork(event.target.checked)} aria-describedby="stdio-network-help" className="mt-1 size-4 shrink-0 accent-[var(--accent)]" />
                   <span>Allow this command to use the daemon host's network
                     <span id="stdio-network-help" className="hint block">The process can reach local services and send its Vault credentials to any destination. Leave this off for offline tools.</span>
                   </span>
@@ -412,9 +434,9 @@ export function ApplicationConfigModal({
               </p>
               {entry.stdio_availability?.detail && <p className="rounded-xl bg-warn-soft px-3 py-2 text-[12.5px] text-warn">{entry.stdio_availability.detail}</p>}
               <div className="grid gap-1 rounded-xl bg-sunken px-3 py-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-3">Run once on the daemon host</span>
+                <span className="text-[11px] font-semibold text-ink-3">Run once on the daemon host</span>
                 <div className="flex flex-wrap items-center gap-2">
-                  <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[12px] text-ink">{entry.stdio_provisioning.provision_command}</code>
+                  <code className="min-w-0 flex-1 font-mono text-[12px] break-all text-ink">{entry.stdio_provisioning.provision_command}</code>
                   <button type="button" onClick={() => void copyProvisioningCommand(entry.stdio_provisioning!.provision_command)} className="ghost-button min-h-11 px-2 text-xs md:min-h-8">Copy</button>
                 </div>
                 <span className="break-all font-mono text-[11px] text-ink-3">{entry.stdio_provisioning.executable_path}</span>
@@ -489,19 +511,19 @@ export function ApplicationConfigModal({
               <h3 className="text-[13px] font-semibold text-ink">Droplet access</h3>
               <p className="hint mt-0.5">Children can never widen this scope. Selected droplets receive brokered tools without seeing credentials.</p>
             </div>
-            <div role="radiogroup" aria-label="Droplet access mode" className="segmented w-fit max-w-full">
+            <div role="radiogroup" aria-label="Droplet access mode" className="segmented w-fit max-w-full" onKeyDown={accessModeKeyDown}>
               {(['all_agents', 'selected_agents'] as const).map((mode) => (
-                <button key={mode} type="button" role="radio" aria-checked={accessMode === mode} onClick={() => chooseAccessMode(mode)} className="min-h-11 md:min-h-8">
+                <button key={mode} type="button" role="radio" data-access-mode={mode} aria-checked={accessMode === mode} tabIndex={accessMode === mode ? 0 : -1} onClick={() => chooseAccessMode(mode)} className={cx('min-h-11 md:min-h-8', accessMode === mode && 'bg-surface text-ink shadow-sm')}>
                   {mode === 'all_agents' ? 'All droplets' : 'Selected droplets'}
                 </button>
               ))}
             </div>
             {accessMode === 'selected_agents' && (
-              <div className="grid gap-1 rounded-xl border border-line p-2 sm:grid-cols-2">
+              <div className="grid max-h-64 gap-1 overflow-y-auto rounded-xl border border-line p-2 sm:grid-cols-2">
                 {agents.map((agent) => (
                   <label key={agent.id} className="flex min-h-11 items-center gap-2 rounded-lg px-2 text-[13px] text-ink-2 hover:bg-hover">
                     <input type="checkbox" checked={selectedAgentIds.includes(agent.id)} onChange={() => toggleAgent(agent.id)} className="size-4 accent-[var(--accent)]" />
-                    <span className="min-w-0 flex-1 truncate">{agent.name} <span className="text-ink-3">· {agent.role_title}</span></span>
+                    <span className="min-w-0 flex-1 leading-snug break-words">{agent.name} <span className="text-ink-3">· {agent.role_title}</span></span>
                   </label>
                 ))}
                 {agents.length === 0 && <div className="p-2 text-[13px] text-ink-3">No droplets are loaded yet.</div>}
@@ -514,11 +536,12 @@ export function ApplicationConfigModal({
             <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} className="size-4 accent-[var(--accent)]" />
             Enabled for brokered droplet use
           </label>
-          {error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{error}</div>}
-          {probeSummary && <div role="status" className="rounded-xl bg-accent-soft px-3 py-2 text-[13px] text-accent">{probeSummary}</div>}
-          <footer className="sticky bottom-0 -mx-4 mt-1 flex flex-wrap justify-end gap-2 border-t border-line bg-surface px-4 py-3">
-            <button type="button" onClick={onClose} className="ghost-button min-h-11 px-3">Cancel</button>
-            {conflict && <button type="button" disabled={busy !== null} className="cute-button min-h-11 px-4" onClick={async () => {
+          {error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] break-words text-bad">{error}</div>}
+          {probeSummary && <div role="status" className="rounded-xl bg-accent-soft px-3 py-2 text-[13px] break-words text-accent">{probeSummary}</div>}
+          </div>
+          <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line bg-surface px-4 py-3">
+            <button type="button" onClick={onClose} className="ghost-button min-h-11 px-3 max-sm:hidden">Cancel</button>
+            {conflict && <button type="button" disabled={busy !== null} className="cute-button min-h-11 px-4 max-sm:w-full" onClick={async () => {
               setBusy('reload');
               const refreshed = await reload();
               if (!editorIsCurrent()) return;
@@ -526,15 +549,18 @@ export function ApplicationConfigModal({
               if (refreshed) onClose();
               else setError('The directory could not be refreshed. Retry when the daemon is available.');
             }}>Reload directory</button>}
-            <button type="button" disabled={busy !== null || conflict} onClick={() => void save(null, true)} className="outline-button min-h-11 px-3">
-              {busy === 'test' ? <Loader2 className="size-3.5 animate-spin" /> : <FlaskConical className="size-3.5" />} Save &amp; Test Connection
+            <button type="button" disabled={busy !== null || conflict} onClick={() => void save(null, true)} className="outline-button min-h-11 px-3 max-sm:flex-1">
+              {busy === 'test' ? <Loader2 className="size-3.5 animate-spin" /> : <FlaskConical className="size-3.5" />} Save and test
             </button>
-            <button type="submit" disabled={busy !== null || conflict} className={cx('cute-button min-h-11 px-4', busy === 'save' && 'opacity-80')}>
-              {busy === 'save' ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />} {editing ? 'Save Changes' : installEntry ? 'Install App' : 'Add App'}
+            <button type="submit" disabled={busy !== null || conflict} className={cx('cute-button min-h-11 px-4 max-sm:flex-1', busy === 'save' && 'opacity-80')}>
+              {busy === 'save' ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />} {editing ? 'Save changes' : installEntry ? 'Install app' : 'Add app'}
             </button>
           </footer>
         </form>
       </div>
     </div>
   );
+
+  if (typeof document === 'undefined') return null;
+  return createPortal(modal, document.body);
 }
