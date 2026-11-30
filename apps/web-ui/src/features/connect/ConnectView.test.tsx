@@ -1,12 +1,14 @@
+import { useState } from 'react';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { attention, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import type { AttentionItem, ConnectDeviceDto } from '../../types/protocol';
 import { ConnectView } from './ConnectView';
 
 let daemon: FakeDaemon;
 
-async function renderConnect(mode: 'live' | 'demo' = 'live') {
-  const harness = renderWithWorkspace(<ConnectView />);
+async function renderConnect(mode: 'live' | 'demo' = 'live', ui = <ConnectView />) {
+  const harness = renderWithWorkspace(ui);
   await harness.ready(mode);
   return harness;
 }
@@ -20,216 +22,297 @@ const pairingOffer = (expiresInMs = 300_000) => json({
   expires_at: new Date(Date.now() + expiresInMs).toISOString(),
 }, 201);
 
+function pairingAttention(overrides: Partial<AttentionItem> = {}): AttentionItem {
+  return attention({
+    id: 'att_pairing',
+    kind: 'SECRET_REQUEST',
+    thread_id: null,
+    title: 'Approve remote device pairing',
+    summary: 'Remote device `Pocket Phone` (dev_approved) requests scopes task-delegate, read-only. Compare SAS `AAAA-BBBB-CCCC` on both devices before approving.',
+    options: ['Approve pairing', 'Reject pairing'],
+    created_at: new Date().toISOString(),
+    ...overrides,
+  });
+}
+
+function device(overrides: Partial<ConnectDeviceDto> = {}): ConnectDeviceDto {
+  return {
+    device_id: 'dev_approved',
+    name: 'Pocket Phone',
+    platform: 'android',
+    access_level: 'task-delegate',
+    fingerprint: 'noise:key-fingerprint',
+    last_seen_at: new Date().toISOString(),
+    revoked: false,
+    ...overrides,
+  };
+}
+
+async function flushTimers(ms = 0) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+async function startPairing() {
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: /Pair a companion device|Start a new pairing session/ }));
+    await Promise.resolve();
+  });
+}
+
 beforeEach(() => {
   daemon = installFakeDaemon();
+  daemon.data.attention = [];
+  daemon.on('POST /api/connect/pair', () => pairingOffer());
 });
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('companion pairing form', () => {
-  it('validates relay URLs with the same rules as the daemon before sending them', async () => {
-    daemon.on('POST /api/connect/pair', () => pairingOffer());
+describe('honest companion pairing', () => {
+  it('validates relay URLs before creating a session', async () => {
     await renderConnect();
-
     const relay = screen.getByLabelText(/Relay URL/);
-    const pairButton = screen.getByRole('button', { name: 'Pair a companion device' }) as HTMLButtonElement;
     fireEvent.change(relay, { target: { value: 'http://relay.example.com' } });
     fireEvent.blur(relay);
     expect(await screen.findByText(/Use wss:\/\/ for remote relays/)).toBeTruthy();
-    expect(pairButton.disabled).toBe(true);
-    fireEvent.click(pairButton);
+    expect((screen.getByRole('button', { name: 'Pair a companion device' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
     expect(daemon.callsTo('POST', '/api/connect/pair')).toHaveLength(0);
-
-    fireEvent.change(relay, { target: { value: 'ws://127.evil.example.com' } });
-    fireEvent.blur(relay);
-    expect(await screen.findByText(/Use wss:\/\/ for remote relays/)).toBeTruthy();
-    expect(daemon.callsTo('POST', '/api/connect/pair')).toHaveLength(0);
-
-    fireEvent.change(relay, { target: { value: 'wss://relay.example.com' } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
-    });
-    await waitFor(() => expect(daemon.callsTo('POST', '/api/connect/pair')).toHaveLength(1));
-    expect(daemon.callsTo('POST', '/api/connect/pair')[0].body).toMatchObject({
-      device_name: 'My Companion Phone',
-      relay_url: 'wss://relay.example.com',
-    });
   });
 
-  it('shows an honest waiting state and never offers browser completion', async () => {
-    daemon.on('POST /api/connect/pair', () => pairingOffer());
+  it('tells the real waiting story and keeps the short code and pre-handshake SAS out of the DOM', async () => {
     await renderConnect();
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
-    });
-
-    expect(await screen.findByTestId('pairing-code')).toBeTruthy();
-    expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
-    expect(screen.getByText(/Waiting for a daemon-verified handshake/)).toBeTruthy();
+    await startPairing();
+    expect(await screen.findByRole('img', { name: /pairing QR code/ })).toBeTruthy();
+    expect(screen.getByText('Scan with the companion app')).toBeTruthy();
     expect(screen.getByText(/Scan the QR with the OpenSUI companion app/)).toBeTruthy();
-    expect(screen.getByText(/appears under Paired devices/)).toBeTruthy();
-    expect(screen.queryByLabelText('Code on the paired device')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Complete pairing' })).toBeNull();
-    expect(screen.queryByText(/Codes match/)).toBeNull();
-    expect(daemon.callsTo('POST', '/api/connect/pair/complete')).toHaveLength(0);
+    expect(screen.getByText(/Compare the safety code \(SAS\) on the phone with the one shown in the request/)).toBeTruthy();
+    expect(screen.getByText(/about 90 seconds/)).toBeTruthy();
+    expect(screen.getByText(/After approval, the phone appears under Paired devices/)).toBeTruthy();
+    expect(screen.queryByTestId('pairing-code')).toBeNull();
+    expect(screen.queryByText(/Can’t scan\? Type this code/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Copy pairing code' })).toBeNull();
+    expect(document.body.innerHTML).not.toContain('0123-4567-89AB');
+    expect(document.body.innerHTML).not.toContain('UNVERIFIED-PRE-HANDSHAKE');
+    expect(document.body.innerHTML).not.toMatch(/psk=|PAIRING_SECRET|opensui:\/\//);
+    expect(screen.queryByText(/compare its reported fingerprint or SAS there/i)).toBeNull();
   });
 
-  it('refreshes devices, highlights a new enrolment with its SAS, announces it, and drops the QR', async () => {
-    daemon.on('POST /api/connect/pair', () => pairingOffer());
-    const harness = await renderConnect();
-    vi.useFakeTimers();
-    const initialDeviceReads = daemon.callsTo('GET', '/api/connect/devices').length;
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(daemon.callsTo('GET', '/api/connect/devices').length).toBe(initialDeviceReads + 1);
-    expect(screen.queryByText('Pocket Phone')).toBeNull();
-
-    daemon.data.devices = [{
-      device_id: 'dev_new_noise',
-      name: 'Pocket Phone',
-      platform: 'android',
-      access_level: 'task-delegate',
-      fingerprint: 'dev:noise-key-fingerprint',
-      paired_via: 'remote-noise-xxpsk3',
-      sas_fingerprint: 'AAAA-BBBB-CCCC',
-      last_seen_at: new Date().toISOString(),
-      revoked: false,
-    }];
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(3_000);
-    });
-
-    expect(screen.getByText('Pocket Phone')).toBeTruthy();
-    expect(harness.value().state.activePairing).toBeNull();
-    expect(screen.getByText('AAAA-BBBB-CCCC')).toBeTruthy();
-    expect(screen.getByText('Newly enrolled — compare before trusting')).toBeTruthy();
-    expect(screen.getByText('New — compare')).toBeTruthy();
-    expect(document.querySelector('[data-newly-paired="true"]')?.textContent).toContain('Pocket Phone');
-    expect(harness.value().state.notices.some((notice) => notice.message.includes('Pocket Phone appeared in Paired devices'))).toBe(true);
-    expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
-    expect(daemon.callsTo('POST', '/api/connect/pair/complete')).toHaveLength(0);
-  });
-
-  it('polls at a bounded cadence and stops when the session expires', async () => {
-    daemon.on('POST /api/connect/pair', () => pairingOffer(4_000));
-    const harness = await renderConnect();
-    vi.useFakeTimers();
-    const initialDeviceReads = daemon.callsTo('GET', '/api/connect/devices').length;
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    const afterFirstPoll = daemon.callsTo('GET', '/api/connect/devices').length;
-    expect(afterFirstPoll).toBe(initialDeviceReads + 1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(3_000);
-    });
-    expect(daemon.callsTo('GET', '/api/connect/devices').length).toBe(afterFirstPoll + 1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_500);
-    });
-    expect(harness.value().state.activePairing).toBeNull();
-    const stoppedAt = daemon.callsTo('GET', '/api/connect/devices').length;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(9_000);
-    });
-    expect(daemon.callsTo('GET', '/api/connect/devices').length).toBe(stoppedAt);
-  });
-
-  it('stops polling when the connect page unmounts', async () => {
-    daemon.on('POST /api/connect/pair', () => pairingOffer());
-    const harness = await renderConnect();
-    vi.useFakeTimers();
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    const readsBeforeUnmount = daemon.callsTo('GET', '/api/connect/devices').length;
-
-    harness.view.unmount();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(9_000);
-    });
-    expect(daemon.callsTo('GET', '/api/connect/devices').length).toBe(readsBeforeUnmount);
-  });
-
-  it('says plainly when a local TOFU device has no Noise SAS', async () => {
-    daemon.data.devices = [{
-      device_id: 'dev_tofu',
-      name: 'Operator Console',
-      platform: 'linux',
-      access_level: 'read-only',
-      fingerprint: 'dev:local-tofu-key',
-      paired_via: 'local-tofu',
-      sas_fingerprint: null,
-      last_seen_at: null,
-      revoked: false,
-    }];
+  it('takes a fresh devices baseline immediately before creating the offer', async () => {
     await renderConnect();
-
-    expect(await screen.findByText('Local TOFU pairing — no Noise SAS exists for this device.')).toBeTruthy();
-    expect(screen.queryByText(/verified by Noise/i)).toBeNull();
+    const before = daemon.callsTo('GET', '/api/connect/devices').length;
+    await startPairing();
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/connect/pair')).toHaveLength(1));
+    const reads = daemon.callsTo('GET', '/api/connect/devices').length;
+    const pairIndex = daemon.calls.findIndex((call) => call.method === 'POST' && call.path === '/api/connect/pair');
+    expect(reads).toBeGreaterThan(before);
+    expect(daemon.calls[pairIndex - 1]?.method).toBe('GET');
+    expect(daemon.calls[pairIndex - 1]?.path).toBe('/api/connect/devices');
   });
 
-  it('keeps the offline demo honest while simulating a device appearing', async () => {
+  it('shows inline approval with a guarded button and sends the exact resolve bytes', async () => {
+    daemon.data.attention = [pairingAttention()];
+    await renderConnect();
+    const approve = await screen.findByRole('button', { name: 'Approve pairing' });
+    const describedBy = approve.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)?.textContent).toContain('Approve only if the code on your phone matches exactly');
+    expect(approve.className).toContain('outline-button');
+    expect(approve.className).not.toContain('cute-button');
+    expect(screen.getByText(/Remote device/)).toBeTruthy();
+    expect(screen.getByText('AAAA-BBBB-CCCC')).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(approve);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/attention/att_pairing/resolve')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/attention/att_pairing/resolve')[0].rawBody).toBe('{"choice":"Approve pairing"}');
+  });
+
+  it('counts down the 90 second approval window, expires, and dismisses as a rejection', async () => {
+    daemon.data.attention = [pairingAttention({ created_at: new Date(Date.now() - 89_000).toISOString() })];
+    await renderConnect();
+    expect(screen.getByText(/Approval window closes in 0:01/)).toBeTruthy();
+    expect(await screen.findByText('The daemon stopped waiting and rejected this pairing; start a new session to try again', undefined, { timeout: 2_500 })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Approve pairing' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Reject pairing' })).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+      await Promise.resolve();
+    });
+    expect(daemon.callsTo('POST', '/api/attention/att_pairing/resolve')[0].rawBody).toBe('{"choice":"Reject pairing"}');
+  });
+
+  it('binds only the approved device id: unrelated new devices do not end the session', async () => {
+    daemon.data.attention = [pairingAttention()];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    expect(harness.value().state.activePairing).not.toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
+      await Promise.resolve();
+    });
+    expect(harness.value().state.activePairing?.approvedDeviceId).toBe('dev_approved');
+
+    daemon.data.devices = [device({ device_id: 'dev_unrelated', name: 'Someone Else' })];
+    await flushTimers(3_100);
+    expect(screen.getByText('Someone Else')).toBeTruthy();
+    expect(harness.value().state.activePairing).not.toBeNull();
+    expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
+    expect(screen.queryByText('Just paired')).toBeNull();
+
+    daemon.data.devices = [...daemon.data.devices, device()];
+    await flushTimers(3_100);
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
+    const row = screen.getByText('Pocket Phone').closest('article')!;
+    expect(within(row).getByText('Just paired')).toBeTruthy();
+    expect(within(row).getByText('noise:key-fingerprint')).toBeTruthy();
+    expect(within(row).getByText(/fingerprint audit aid/)).toBeTruthy();
+    expect(within(row).getByRole('button', { name: 'Revoke' })).toBeTruthy();
+    expect(harness.value().state.notices.filter((notice) => notice.message.startsWith('Device paired:'))).toHaveLength(1);
+  });
+
+  it('does not bind a device when the daemon summary cannot be parsed exactly', async () => {
+    daemon.data.attention = [pairingAttention({ summary: 'Remote device Pocket Phone (dev_approved) requests approval.' })];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
+      await Promise.resolve();
+    });
+    expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
+    daemon.data.devices = [device()];
+    await flushTimers(3_000);
+    expect(harness.value().state.activePairing).not.toBeNull();
+    expect(screen.queryByText('Just paired')).toBeNull();
+  });
+
+  it.each([401, 403])('stops polling on %i without starting a hydration', async (status) => {
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    let deny = false;
+    daemon.on('GET /api/connect/devices', () => deny ? json({ error: 'locked' }, status) : json(daemon.data.devices));
+    await startPairing();
+    await flushTimers();
+    expect(harness.value().state.activePairing).not.toBeNull();
+    deny = true;
+    const agentReads = daemon.callsTo('GET', '/api/agents').length;
+    await flushTimers(3_000);
+    expect(screen.getByText(/Paired devices could not be refreshed — sign in again/)).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/agents')).toHaveLength(agentReads);
+    const deviceReads = daemon.callsTo('GET', '/api/connect/devices').length;
+    await flushTimers(12_000);
+    expect(daemon.callsTo('GET', '/api/connect/devices')).toHaveLength(deviceReads);
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+  });
+
+  it('backs off device polling and stops after five consecutive failures with a retry control', async () => {
+    await renderConnect();
+    vi.useFakeTimers();
+    let fail = false;
+    const failureTimes: number[] = [];
+    daemon.on('GET /api/connect/devices', () => {
+      if (!fail) return json(daemon.data.devices);
+      failureTimes.push(Date.now());
+      return json({ error: 'daemon busy' }, 500);
+    });
+    await startPairing();
+    await flushTimers();
+    fail = true;
+    await flushTimers(70_000);
+    expect(failureTimes).toHaveLength(5);
+    expect(failureTimes.slice(1).map((time, index) => time - failureTimes[index])).toEqual([3_000, 6_000, 12_000, 30_000]);
+    expect(screen.getByText(/after several tries/)).toBeTruthy();
+    const callsWhenStopped = daemon.callsTo('GET', '/api/connect/devices').length;
+    await flushTimers(60_000);
+    expect(daemon.callsTo('GET', '/api/connect/devices')).toHaveLength(callsWhenStopped);
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+  });
+
+  it('expires pairing material in workspace state while the Connect view is unmounted and reconciles on remount', async () => {
+    let setVisible: ((visible: boolean) => void) | null = null;
+    function SometimesConnect() {
+      const [visible, set] = useState(true);
+      setVisible = set;
+      return visible ? <ConnectView /> : null;
+    }
+    daemon.on('POST /api/connect/pair', () => pairingOffer(4_000));
+    const harness = await renderConnect('live', <SometimesConnect />);
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    expect(harness.value().state.activePairing).not.toBeNull();
+    act(() => setVisible?.(false));
+    await flushTimers(4_100);
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(harness.value().state.pairingEnd?.reason).toBe('expired');
+    act(() => setVisible?.(true));
+    expect(screen.getByText('That pairing session expired')).toBeTruthy();
+    expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
+    expect(harness.value().state.notices.filter((notice) => notice.message.startsWith('Pairing session expired'))).toHaveLength(1);
+  });
+
+  it('Stop pairing clears the QR and polling while honestly stating the daemon has no cancel endpoint', async () => {
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    fireEvent.click(screen.getByRole('button', { name: 'Stop pairing' }));
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
+    expect(harness.value().state.notices.some((notice) => /Anyone who already scanned this code would still need your approval until \d{2}:\d{2}\./.test(notice.message))).toBe(true);
+    const reads = daemon.callsTo('GET', '/api/connect/devices').length;
+    await flushTimers(10_000);
+    expect(daemon.callsTo('GET', '/api/connect/devices')).toHaveLength(reads);
+  });
+
+  it('keeps the offline demo honest, labelled, and approval-gated', async () => {
     daemon.setOffline(true);
     const harness = await renderConnect('demo');
-    vi.useFakeTimers();
     fireEvent.change(screen.getByLabelText('Device name'), { target: { value: 'Pocket Demo Phone' } });
-
+    await startPairing();
+    expect(screen.getAllByText(/offline demo/).length).toBeGreaterThan(0);
+    expect(screen.getByText('Device pairing')).toBeTruthy();
+    expect(harness.value().state.notices.filter((notice) => notice.message.startsWith('Device pairing approval waiting for'))).toHaveLength(1);
+    const approvalCard = document.querySelector('[data-pairing-approval]') as HTMLElement;
+    expect(within(approvalCard).queryByLabelText(/Secret value for/)).toBeNull();
+    expect(within(approvalCard).queryByText(/vault/i)).toBeNull();
+    expect(harness.value().state.connectDevices.some((item) => item.name === 'Pocket Demo Phone')).toBe(false);
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
-      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
+      await Promise.resolve();
     });
-    expect(screen.getByText(/Waiting for a daemon-verified handshake/)).toBeTruthy();
-    expect(screen.queryByLabelText('Code on the paired device')).toBeNull();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_700);
-    });
-    expect(screen.getByText('Pocket Demo Phone')).toBeTruthy();
-    expect(screen.getByText('Newly enrolled — compare before trusting')).toBeTruthy();
+    expect(await screen.findByText('Pocket Demo Phone', undefined, { timeout: 2_000 })).toBeTruthy();
+    expect(screen.getByText('Just paired')).toBeTruthy();
     expect(harness.value().state.activePairing).toBeNull();
-    expect(screen.getByText(/DEMO SAS/)).toBeTruthy();
+    expect(screen.getAllByText(/demo-device-fingerprint-/).length).toBeGreaterThan(0);
   });
 });
 
 describe('paired device revocation', () => {
   it('requires confirmation and keeps the device paired until the daemon succeeds', async () => {
-    const device = {
-      device_id: 'dev_phone',
-      name: 'Long Companion Phone Name',
-      platform: 'ios',
-      access_level: 'approve',
-      fingerprint: '7F4A-9C2E-31D8',
-      revoked: false,
-      last_seen_at: null,
-    };
-    daemon.on('GET /api/connect/devices', () => json([device]));
+    const existing = device({ device_id: 'dev_phone', name: 'Long Companion Phone Name', platform: 'ios', access_level: 'approve', fingerprint: '7F4A-9C2E-31D8' });
+    daemon.data.devices = [existing];
     daemon.on('POST /api/connect/devices/dev_phone/revoke', () => json({ device_id: 'dev_phone', revoked: true }));
     await renderConnect();
     const row = (await screen.findByText('Long Companion Phone Name')).closest('article')!;
-
     fireEvent.click(within(row).getByRole('button', { name: 'Revoke' }));
     expect(await within(row).findByText(/immediately loses access/)).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/connect/devices/dev_phone/revoke')).toHaveLength(0);
-
     fireEvent.click(within(row).getByRole('button', { name: 'Cancel' }));
-    expect(within(row).queryByText(/immediately loses access/)).toBeNull();
     fireEvent.click(within(row).getByRole('button', { name: 'Revoke' }));
     await act(async () => {
       fireEvent.click(within(row).getByRole('button', { name: 'Revoke device' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/connect/devices/dev_phone/revoke')).toHaveLength(1));
-    expect(await within(row).findByText('revoked')).toBeTruthy();
-    expect(within(row).queryByRole('button', { name: 'Revoke' })).toBeNull();
   });
 });

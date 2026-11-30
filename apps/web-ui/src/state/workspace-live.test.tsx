@@ -431,7 +431,7 @@ describe('live mutations', () => {
   });
 
   it('accepts raw device records in the devices panel without inventing verification data', async () => {
-    daemon.data.devices = [{ id: 'dev_raw', environment_id: 'env', label: 'My Companion Phone', platform: 'ios', noise_public_key: 'noise:abc', key_fingerprint: 'noise:1234', scopes: ['task-delegate', 'read-only'], trust_state: 'trusted', paired_via: 'remote-noise-xxpsk3', last_seen_at: null, revoked_at: null } as never];
+    daemon.data.devices = [{ id: 'dev_raw', environment_id: 'env', label: 'My Companion Phone', platform: 'ios', noise_public_key: 'noise:abc', key_fingerprint: 'noise:1234', scopes: ['task-delegate', 'read-only'], trust_state: 'trusted', last_seen_at: null, revoked_at: null } as never];
     const harness = await liveWorkspace();
     expect(harness.value().state.connectDevices).toEqual([
       {
@@ -440,8 +440,6 @@ describe('live mutations', () => {
         platform: 'ios',
         access_level: 'task-delegate',
         fingerprint: 'noise:1234',
-        paired_via: 'remote-noise-xxpsk3',
-        sas_fingerprint: null,
         last_seen_at: null,
         revoked: false,
       },

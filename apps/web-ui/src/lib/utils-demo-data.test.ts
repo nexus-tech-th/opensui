@@ -88,12 +88,12 @@ describe('rich offline demo workspace integrity', () => {
     expect(pairing.sas_verified).toBe(false);
     expect(new Date(pairing.expires_at).getTime()).toBeGreaterThan(Date.now());
 
-    const enrolled = createDemoEnrolledConnectDevice(pairing.session_id, 'Test Phone');
+    const enrolled = createDemoEnrolledConnectDevice(`device_${pairing.session_id}`, 'Test Phone');
     expect(enrolled.device_id).toBe(`device_${pairing.session_id}`);
     expect(enrolled.name).toBe('Test Phone');
-    expect(enrolled.paired_via).toBe('remote-noise-xxpsk3');
-    expect(enrolled.sas_fingerprint).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
-    expect(enrolled.fingerprint).toContain(enrolled.sas_fingerprint ?? 'missing');
+    expect(enrolled.paired_via).toBeUndefined();
+    expect(enrolled.sas_fingerprint).toBeUndefined();
+    expect(enrolled.fingerprint).toContain('demo-device-fingerprint-');
 
     const guide = createDemoForgePrGuide('pr_login_parity');
     expect(guide.pr_id).toBe('pr_login_parity');

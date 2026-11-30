@@ -263,6 +263,8 @@ interface SendOptions {
   suppressErrorBody?: boolean;
   /** Scrub exact secrets from raw response error text before any truncation. */
   redactSecrets?: string[];
+  /** Background pollers can observe auth failure without triggering a workspace-wide hydration. */
+  suppressAuthFailure?: boolean;
 }
 
 async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, options: SendOptions = {}): Promise<Response> {
@@ -322,7 +324,7 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
       authMemory = null;
       preferCookieSession = false;
       setSessionToken(null);
-      emitUnauthorized();
+      if (!options.suppressAuthFailure) emitUnauthorized();
     }
     throw error;
   }
@@ -1055,7 +1057,8 @@ export const api = {
   getSandboxCapabilities: () => request<SandboxCapabilitiesDto>('/api/sandbox/capabilities'),
 
   pairConnectDevice: (body: ConnectPairRequest) => post<ConnectPairingSessionDto>('/api/connect/pair', body),
-  listConnectDevices: () => request<ConnectDeviceDto[]>('/api/connect/devices'),
+  listConnectDevices: (options: { background?: boolean } = {}) =>
+    request<ConnectDeviceDto[]>('/api/connect/devices', undefined, { suppressAuthFailure: options.background === true }),
   revokeConnectDevice: (deviceId: string) =>
     post<ConnectRevokeDeviceResponse>(`/api/connect/devices/${encodeId(deviceId)}/revoke`),
 

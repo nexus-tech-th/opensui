@@ -63,6 +63,23 @@ export interface PendingSend {
   error?: string;
 }
 
+export interface ActivePairingSession {
+  offer: ConnectPairingSessionDto;
+  /** Device ids from the successful devices read taken immediately before the offer was created. */
+  baselineDeviceIds: string[];
+  /** Filled only after the exact daemon approval summary is approved and parses successfully. */
+  approvedDeviceId: string | null;
+}
+
+export type PairingEndReason = 'expired' | 'stopped' | 'paired';
+
+export interface PairingSessionEnd {
+  reason: PairingEndReason;
+  endedAt: string;
+  expiresAt: string;
+  deviceId: string | null;
+}
+
 export interface WorkspaceState {
   connectionMode: ConnectionMode;
   connectionNote: string | null;
@@ -97,7 +114,9 @@ export interface WorkspaceState {
   retryingPanels: Partial<Record<PanelKey, boolean>>;
   threadStatus: Record<string, ThreadLoadState>;
   threadErrors: Record<string, string>;
-  activePairing: ConnectPairingSessionDto | null;
+  activePairing: ActivePairingSession | null;
+  /** The last local pairing outcome. It contains no QR URI, short code, PSK, or pre-handshake SAS. */
+  pairingEnd: PairingSessionEnd | null;
   pendingSends: PendingSend[];
   /** In-flight mutation keys, used to disable controls and prevent double submits. */
   busy: Record<string, true>;
@@ -179,7 +198,10 @@ export type Action =
   | { type: 'set-acp-registry'; registry: AcpRegistryCatalogDto | null }
   | { type: 'set-notification-webhooks'; webhooks: NotificationWebhookDto[] }
   | { type: 'set-ics-tokens'; tokens: IcsFeedTokenDto[] }
-  | { type: 'set-active-pairing'; pairing: ConnectPairingSessionDto | null }
+  | { type: 'start-pairing'; pairing: ConnectPairingSessionDto; baselineDeviceIds: string[] }
+  | { type: 'pairing-device-approved'; deviceId: string }
+  | { type: 'end-pairing'; reason: PairingEndReason; deviceId?: string | null }
+  | { type: 'set-connect-devices'; devices: ConnectDeviceDto[] }
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
   | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
@@ -221,6 +243,7 @@ export function createInitialWorkspaceState(): WorkspaceState {
     threadStatus: {},
     threadErrors: {},
     activePairing: null,
+    pairingEnd: null,
     pendingSends: [],
     busy: {},
     vaultReceipts: {},
@@ -369,6 +392,7 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     // Demo artefacts must not survive a switch to the live daemon, and vice versa.
     prGuidesById: sameWorld ? state.prGuidesById : {},
     activePairing: sameWorld ? state.activePairing : null,
+    pairingEnd: sameWorld ? state.pairingEnd : null,
     pendingSends,
     vaultReceipts: sameWorld ? state.vaultReceipts : {},
     connectionMode: mode,
@@ -612,8 +636,37 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       return { ...state, notificationWebhooks: action.webhooks };
     case 'set-ics-tokens':
       return { ...state, icsTokens: action.tokens };
-    case 'set-active-pairing':
-      return { ...state, activePairing: action.pairing };
+    case 'start-pairing':
+      return {
+        ...state,
+        activePairing: {
+          offer: action.pairing,
+          baselineDeviceIds: [...new Set(action.baselineDeviceIds)],
+          approvedDeviceId: null,
+        },
+        pairingEnd: null,
+      };
+    case 'pairing-device-approved':
+      if (!state.activePairing) return state;
+      return {
+        ...state,
+        activePairing: { ...state.activePairing, approvedDeviceId: action.deviceId },
+      };
+    case 'end-pairing': {
+      if (!state.activePairing) return state;
+      return {
+        ...state,
+        activePairing: null,
+        pairingEnd: {
+          reason: action.reason,
+          endedAt: isoNow(),
+          expiresAt: state.activePairing.offer.expires_at,
+          deviceId: action.deviceId ?? state.activePairing.approvedDeviceId,
+        },
+      };
+    }
+    case 'set-connect-devices':
+      return { ...state, connectDevices: action.devices };
     case 'upsert-connect-device':
       return {
         ...state,

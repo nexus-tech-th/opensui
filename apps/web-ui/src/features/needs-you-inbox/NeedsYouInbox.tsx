@@ -14,6 +14,7 @@ import {
   MessageCircleQuestion,
   Plus,
   ShieldCheck,
+  Smartphone,
   Terminal,
   Wrench,
 } from 'lucide-react';
@@ -29,8 +30,10 @@ import { checksTone, riskTone, sortAttention, type Tone } from '../../lib/status
 import { cx, timeAgo } from '../../lib/utils';
 import { api, ApiError } from '../../lib/api';
 import { isExternalUrlAllowed, openExternalUrl } from '../../lib/tauri';
+import { isPairingApprovalItem } from '../../lib/pairing';
 import { useWorkspace } from '../../state/workspace';
 import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, SecretRequestDto } from '../../types/protocol';
+import { PairingApprovalDetails } from '../connect/PairingApprovalDetails';
 import { SecretRequestCard } from './SecretRequestCard';
 import { InboxLineActionCard } from './InboxLineActionCard';
 import { usePendingLineActions } from '../projects/line-actions';
@@ -247,10 +250,11 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
 function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) {
   const { state, resolveAttention, selectThread } = useWorkspace();
   const [guideOpen, setGuideOpen] = useState(false);
-  const meta = attentionMeta(item.kind);
+  const pairing = isPairingApprovalItem(item);
+  const meta = pairing ? { icon: Smartphone, label: 'Device pairing', tone: 'warn' as Tone } : attentionMeta(item.kind);
   const Icon = meta.icon;
   const busy = Boolean(state.busy[`attention:${item.id}`]);
-  const isSecret = item.kind === 'SECRET_REQUEST';
+  const isSecret = item.kind === 'SECRET_REQUEST' && !pairing;
   const isCommand = item.kind === 'COMMAND_APPROVAL';
   const guidePanelId = `attention-guide-${item.id}`;
   const commandWarningId = `command-warning-${item.id}`;
@@ -285,7 +289,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
             </span>
           </div>
           <h3 className="mt-1.5 text-[14.5px] leading-snug font-semibold tracking-[-0.005em] break-words text-ink">{item.title}</h3>
-          {!isCommand && <Markdown variant="chat" source={item.summary} className="mt-1 text-[13.5px] text-ink-2" />}
+          {!isCommand && !pairing && <Markdown variant="chat" source={item.summary} className="mt-1 text-[13.5px] text-ink-2" />}
         </div>
       </div>
 
@@ -332,41 +336,47 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
 
         {isSecret && <SecretInput item={item} />}
 
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          {options.map((option, index) => {
-            // Running a held command should never be the effortless default.
-            const rejection = isRejectionChoice(option);
-            const primary = !isCommand && !isSecret && !rejection && index === 0;
-            const guarded = isCommand && /^\s*(approve|allow|run)\b/i.test(option);
-            const tone = guarded ? 'warn' : rejection ? 'bad' : undefined;
-            return (
-              <button
-                key={`${option}-${index}`}
-                type="button"
-                disabled={busy}
-                aria-describedby={guarded ? commandWarningId : undefined}
-                onClick={() => void resolveAttention(item, option)}
-                className={cx(primary ? 'cute-button' : 'outline-button', 'min-h-11 max-w-full max-sm:w-full max-sm:justify-center whitespace-normal')}
-                data-tone={tone}
-              >
-                {attentionOptionLabel(option)}
-              </button>
-            );
-          })}
-          {item.thread_id && (
-            <button type="button" onClick={() => selectThread(item.thread_id ?? '')} className="ghost-button min-h-11 px-2 font-normal text-ink-3 max-sm:w-full max-sm:justify-start">
-              Open thread
-              <ArrowUpRight className="size-3.5" />
-            </button>
-          )}
-        </div>
-        {options.length === 0 && !isSecret && (
-          <p className="hint mt-2">The daemon attached no choices to this request. Open the thread to respond.</p>
-        )}
-        {isSecret && (
-          <p className="hint mt-2 flex items-start gap-1.5">
-            <Lock className="mt-0.5 size-3 shrink-0" /> Write-only to the daemon’s vault endpoint. This page never stores or echoes the value; the agent receives a reference.
-          </p>
+        {pairing ? (
+          <PairingApprovalDetails item={item} />
+        ) : (
+          <>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {options.map((option, index) => {
+                // Running a held command should never be the effortless default.
+                const rejection = isRejectionChoice(option);
+                const primary = !isCommand && !isSecret && !rejection && index === 0;
+                const guarded = isCommand && /^\s*(approve|allow|run)\b/i.test(option);
+                const tone = guarded ? 'warn' : rejection ? 'bad' : undefined;
+                return (
+                  <button
+                    key={`${option}-${index}`}
+                    type="button"
+                    disabled={busy}
+                    aria-describedby={guarded ? commandWarningId : undefined}
+                    onClick={() => void resolveAttention(item, option)}
+                    className={cx(primary ? 'cute-button' : 'outline-button', 'min-h-11 max-w-full max-sm:w-full max-sm:justify-center whitespace-normal')}
+                    data-tone={tone}
+                  >
+                    {attentionOptionLabel(option)}
+                  </button>
+                );
+              })}
+              {item.thread_id && (
+                <button type="button" onClick={() => selectThread(item.thread_id ?? '')} className="ghost-button min-h-11 px-2 font-normal text-ink-3 max-sm:w-full max-sm:justify-start">
+                  Open thread
+                  <ArrowUpRight className="size-3.5" />
+                </button>
+              )}
+            </div>
+            {options.length === 0 && !isSecret && (
+              <p className="hint mt-2">The daemon attached no choices to this request. Open the thread to respond.</p>
+            )}
+            {isSecret && (
+              <p className="hint mt-2 flex items-start gap-1.5">
+                <Lock className="mt-0.5 size-3 shrink-0" /> Write-only to the daemon’s vault endpoint. This page never stores or echoes the value; the agent receives a reference.
+              </p>
+            )}
+          </>
         )}
       </div>
     </article>
@@ -502,6 +512,7 @@ const filterOrder: Array<{ id: InboxFilter; label: string }> = [
 ];
 
 function attentionFilterKind(item: AttentionItem): Exclude<InboxFilter, 'all'> {
+  if (isPairingApprovalItem(item)) return 'approvals';
   if (item.kind === 'SECRET_REQUEST') return 'secrets';
   if (item.kind === 'DIFF_APPROVAL') return 'prs';
   return 'approvals';
@@ -680,7 +691,7 @@ export function NeedsYouInbox() {
   );
   const dedupedOpenItems = openItems.filter((item) => {
     if (lineAttentionItemIds.has(item.id)) return false;
-    if (item.kind !== 'SECRET_REQUEST') return true;
+    if (item.kind !== 'SECRET_REQUEST' || isPairingApprovalItem(item)) return true;
     return !visibleSecretCards.some((request) =>
       request.attention_item_id === item.id
       && Boolean(item.thread_id)
