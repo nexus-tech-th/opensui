@@ -7,8 +7,8 @@ use opensui_connect::identity::{
 };
 use opensui_connect::pairing::{parse_pairing_qr_uri, PairingEngine, PairingSessionConfig};
 use opensui_connect::relay_client::{
-    BoxedConnectFuture, PairingApprovalHandler, RelayClient, RelayClientConfig, RelayPeerClient,
-    RelayRpcHandler,
+    BoxedConnectFuture, PairingApprovalDecision, PairingApprovalHandler, RelayClient,
+    RelayClientConfig, RelayPeerClient, RelayRpcHandler,
 };
 use opensui_connect::repo::ConnectRepository;
 use opensui_connect::ConnectError;
@@ -89,8 +89,11 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
             assert_eq!(request.requested_scopes, vec!["rpc:read".to_string()]);
             assert_eq!(request.sas.replace('-', "").len(), 8);
             *approval_sas.lock().unwrap() = Some(request.sas.clone());
-            Ok(true)
-        }) as BoxedConnectFuture<bool>
+            Ok(PairingApprovalDecision {
+                approved: true,
+                attempt_id: Some("live-test-approval".into()),
+            })
+        }) as BoxedConnectFuture<PairingApprovalDecision>
     });
     let rpc_devices = Arc::clone(&observed_device_ids);
     let rpc_handler: RelayRpcHandler = Arc::new(move |device_id, plaintext| {

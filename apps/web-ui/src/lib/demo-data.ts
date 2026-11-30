@@ -1748,6 +1748,7 @@ export function createDemoEnrolledConnectDevice(deviceId: string, deviceName = '
     access_level: 'task-delegate',
     fingerprint: `demo-device-fingerprint-${crockfordBase32Code(12)}`,
     last_seen_at: isoNow(),
+    trust_state: 'trusted',
     revoked: false,
   };
 }

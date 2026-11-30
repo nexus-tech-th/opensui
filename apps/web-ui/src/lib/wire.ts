@@ -271,6 +271,7 @@ export function normalizeConnectDevice(raw: unknown): ConnectDeviceDto | null {
     ...(pairedVia ? { paired_via: pairedVia } : {}),
     ...(sasFingerprint ? { sas_fingerprint: sasFingerprint } : {}),
     last_seen_at: text(raw.last_seen_at),
+    trust_state: text(raw.trust_state) ?? 'pending',
     revoked: raw.revoked === true || Boolean(raw.revoked_at) || raw.trust_state === 'revoked',
   };
 }

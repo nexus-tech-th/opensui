@@ -30,9 +30,9 @@ pub use noise::{
 };
 pub use oauth_tunnel::{OAuthTunnelManager, OAuthTunnelSessionPublic, OAuthTunnelStatus};
 pub use pairing::{
-    sanitize_pairing_display_label, PairingEngine, PairingOffer, PairingSessionConfig,
-    PairingSessionStatus, RemoteNoiseEnrollment,
-    LocalTofuEnrollmentInput, RemoteNoiseEnrollmentInput, ScannedPairingOffer,
+    sanitize_pairing_display_label, LocalTofuEnrollmentInput, PairingEngine, PairingOffer,
+    PairingSessionConfig, PairingSessionStatus, RemoteNoiseEnrollment, RemoteNoiseEnrollmentInput,
+    ScannedPairingOffer,
 };
 pub use presence::{ClientSurface, ExplicitPresenceTracker, PresenceSignal};
 pub use push::{
@@ -42,11 +42,11 @@ pub use push::{
 };
 pub use relay_client::{
     derive_relay_mailbox_id, device_pairing_proof_message, jittered_reconnect_delay,
-    paired_device_resume_psk, BoxedConnectFuture, PairingApprovalHandler,
-    PairingEnrollmentOutcomeHandler,
-    ProvenPairingClientHelloV1, ReconnectClientHelloV1, RelayClient, RelayClientConfig,
-    RelayHostConnection, RelayPairingExchange, RelayPeerClient, RelayPeerSession, RelayRpcExchange,
-    RelayRpcHandler, RemotePairingApprovalRequest, SecureClientHelloV1, SecureHostHelloV1,
+    paired_device_resume_psk, BoxedConnectFuture, PairingApprovalDecision, PairingApprovalHandler,
+    PairingEnrollmentOutcome, PairingEnrollmentOutcomeHandler, ProvenPairingClientHelloV1,
+    ReconnectClientHelloV1, RelayClient, RelayClientConfig, RelayHostConnection,
+    RelayPairingExchange, RelayPeerClient, RelayPeerSession, RelayRpcExchange, RelayRpcHandler,
+    RemotePairingApprovalRequest, SecureClientHelloV1, SecureHostHelloV1,
 };
 pub use relay_frames::{RelayCloseReason, RelayErrorCode, RelayFrame};
 pub use repo::{ConnectRepository, NewConnectDevice, NewPairingSessionMetadata, NewPushDevice};

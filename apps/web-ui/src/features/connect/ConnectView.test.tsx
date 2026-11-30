@@ -54,6 +54,7 @@ function device(overrides: Partial<ConnectDeviceDto> = {}): ConnectDeviceDto {
     access_level: 'task-delegate',
     fingerprint: 'noise:key-fingerprint',
     last_seen_at: new Date().toISOString(),
+    trust_state: 'trusted',
     revoked: false,
     ...overrides,
   };
@@ -171,6 +172,19 @@ describe('honest companion pairing', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
       await Promise.resolve();
     });
+    expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
+    const approvedItem = daemon.data.attention.find((item) => item.id === 'att_pairing')!;
+    await act(async () => {
+      FakeSocket.latest().emit({
+        type: 'attention_resolved',
+        attention_id: approvedItem.id,
+        item: {
+          ...approvedItem,
+          resolved_at: new Date().toISOString(),
+          resolution_payload: { choice: 'Approve pairing', approved: true, enrolled: true, reason: 'device enrollment committed' },
+        },
+      });
+    });
     expect(harness.value().state.activePairing?.approvedDeviceId).toBe('dev_approved');
 
     daemon.data.devices = [device({ device_id: 'dev_unrelated', name: 'Someone Else' })];
@@ -253,7 +267,7 @@ describe('honest companion pairing', () => {
     const resolved = {
       ...item,
       resolved_at: new Date().toISOString(),
-      resolution_payload: { choice: 'Approve pairing' },
+      resolution_payload: { choice: 'Approve pairing', approved: true, enrolled: true, reason: 'device enrollment committed' },
     };
     await act(async () => {
       FakeSocket.latest().emit({ type: 'attention_resolved', attention_id: item.id, item: resolved });
@@ -263,6 +277,34 @@ describe('honest companion pairing', () => {
     await flushTimers(3_100);
     expect(harness.value().state.activePairing).toBeNull();
     expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
+    expect(screen.getByText('Just paired')).toBeTruthy();
+  });
+
+  it('does not show pairing success for a pending or incomplete device row', async () => {
+    const item = pairingAttention();
+    daemon.data.attention = [item];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    await act(async () => {
+      FakeSocket.latest().emit({
+        type: 'attention_resolved',
+        attention_id: item.id,
+        item: {
+          ...item,
+          resolved_at: new Date().toISOString(),
+          resolution_payload: { choice: 'Approve pairing', approved: true, enrolled: true, reason: 'device enrollment committed' },
+        },
+      });
+    });
+    daemon.data.devices = [device({ trust_state: 'pending' })];
+    await flushTimers(3_100);
+    expect(harness.value().state.activePairing).not.toBeNull();
+    expect(screen.queryByText('Just paired')).toBeNull();
+    daemon.data.devices = [device({ trust_state: 'trusted' })];
+    await flushTimers(3_100);
+    expect(harness.value().state.activePairing).toBeNull();
     expect(screen.getByText('Just paired')).toBeTruthy();
   });
 
@@ -321,6 +363,19 @@ describe('honest companion pairing', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
       await Promise.resolve();
+    });
+    expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
+    const approvedItem = daemon.data.attention.find((item) => item.id === 'att_pairing')!;
+    await act(async () => {
+      FakeSocket.latest().emit({
+        type: 'attention_resolved',
+        attention_id: approvedItem.id,
+        item: {
+          ...approvedItem,
+          resolved_at: new Date().toISOString(),
+          resolution_payload: { choice: 'Approve pairing', approved: true, enrolled: true, reason: 'device enrollment committed' },
+        },
+      });
     });
     expect(harness.value().state.activePairing?.approvedDeviceId).toBe('dev_approved');
     act(() => setConnectMounted(false));

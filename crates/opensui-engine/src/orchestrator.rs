@@ -48,7 +48,12 @@ fn generate_daemon_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-const CONNECT_PARENT_SCOPES: [&str; 4] = ["full-access", "task-delegate", "read-only", "approval-required"];
+const CONNECT_PARENT_SCOPES: [&str; 4] = [
+    "full-access",
+    "task-delegate",
+    "read-only",
+    "approval-required",
+];
 
 fn connect_platform_context_label(platform: &opensui_connect::DevicePlatform) -> String {
     match platform {
@@ -128,8 +133,9 @@ fn validate_pairing_request_metadata(
     let platform = if platform.is_empty()
         || platform.len() > 480
         || platform.chars().count() > 32
-        || !platform.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b' '))
-    {
+        || !platform.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b' ')
+        }) {
         "unknown".to_string()
     } else {
         platform
@@ -152,7 +158,12 @@ fn validate_pairing_request_metadata(
     }
     scopes.sort();
     let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
-    let mut secret_fields: Vec<&str> = vec![device_id, &request.device.label, &platform, &request.device.app_version];
+    let mut secret_fields: Vec<&str> = vec![
+        device_id,
+        &request.device.label,
+        &platform,
+        &request.device.app_version,
+    ];
     secret_fields.extend(scope_refs);
     if contains_pairing_secret_material(&secret_fields, encoded_psk) {
         return Err(invalid());
@@ -195,7 +206,10 @@ fn pairing_attention_context(
     })
 }
 
-fn encoded_pairing_psk(engine: &OrchestratorEngine, session_id: &str) -> opensui_connect::ConnectResult<String> {
+fn encoded_pairing_psk(
+    engine: &OrchestratorEngine,
+    session_id: &str,
+) -> opensui_connect::ConnectResult<String> {
     let psk = engine.pairing_engine.noise_psk_for_session(session_id)?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psk.as_bytes()))
 }
@@ -214,14 +228,26 @@ async fn raise_pairing_attention(
     let Some(agent_id) = agent_id else {
         return Ok(None);
     };
+    if !matches!(
+        engine.pairing_engine.status(&request.pairing_session_id),
+        Ok(opensui_connect::PairingSessionStatus::Pending)
+    ) {
+        return Err(opensui_connect::ConnectError::InvalidInput(
+            "pairing session is no longer usable".into(),
+        ));
+    }
     let encoded_psk = encoded_pairing_psk(engine, &request.pairing_session_id)?;
     let metadata = validate_pairing_request_metadata(request, &encoded_psk)?;
-    let session_expiry = engine.pairing_engine.session_expires_at(&request.pairing_session_id)?;
+    let session_expiry = engine
+        .pairing_engine
+        .session_expires_at(&request.pairing_session_id)?;
     let attention_deadline = std::cmp::min(Utc::now() + Duration::seconds(90), session_expiry);
     let pairing_redaction = engine.redaction().fork_ephemeral();
     pairing_redaction.register_secret(&encoded_psk);
     let summary = pairing_attention_summary(request, &metadata);
-    let context = pairing_redaction.redact_json(&engine.redaction().redact_json(&pairing_attention_context(request, &metadata, attention_deadline)));
+    let context = pairing_redaction.redact_json(&engine.redaction().redact_json(
+        &pairing_attention_context(request, &metadata, attention_deadline),
+    ));
     let item = engine
         .db
         .create_attention_item_with_context(
@@ -241,14 +267,7 @@ async fn raise_pairing_attention(
 }
 
 fn pairing_resolution_is_approved(item: &AttentionItem) -> bool {
-    item.resolution_payload
-        .as_ref()
-        .map(|payload| {
-            payload.get("approved").and_then(|v| v.as_bool()) == Some(true)
-                || payload.get("choice").and_then(|v| v.as_str()) == Some("Approve pairing")
-                || payload.get("option").and_then(|v| v.as_str()) == Some("Approve pairing")
-        })
-        .unwrap_or(false)
+    opensui_protocol::device_pairing_resolution_is_approved(item)
 }
 
 fn pairing_attention_deadline(item: &AttentionItem) -> Option<DateTime<Utc>> {
@@ -275,21 +294,74 @@ async fn reconcile_pairing_waiter_drop(
         .await;
     match expired {
         Ok(item) => {
+            let _ = ws_tx.send(WsServerEvent::AttentionResolved {
+                attention_id: attention_id.clone(),
+                item: Some(item),
+            });
             if let Ok(siblings) = db.resolve_open_device_pairing_siblings(
                 &pairing_session_id,
                 Some(&attention_id),
-                json!({"approved": false, "reason": "this pairing session already ended"}),
+                json!({"approved": false, "reason": "expired", "cause": "expired", "sibling": true}),
             ).await {
                 for sibling in siblings {
                     let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id: sibling.id.clone(), item: Some(sibling) });
                 }
             }
-            let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id, item: Some(item) });
         }
         Err(_) => {
-            if let Ok(Some(item)) = db.mark_device_pairing_enrollment_disconnected(&attention_id).await {
-                let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id, item: Some(item) });
+            if let Ok(Some(item)) = db
+                .mark_device_pairing_enrollment_disconnected(&attention_id)
+                .await
+            {
+                let _ = ws_tx.send(WsServerEvent::AttentionResolved {
+                    attention_id: attention_id.clone(),
+                    item: Some(item),
+                });
+                if let Ok(siblings) = db.resolve_open_device_pairing_siblings(
+                    &pairing_session_id,
+                    Some(&attention_id),
+                    json!({"approved": false, "reason": "disconnected", "cause": "disconnected", "sibling": true}),
+                ).await {
+                    for sibling in siblings {
+                        let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id: sibling.id.clone(), item: Some(sibling) });
+                    }
+                }
             }
+        }
+    }
+}
+
+/// Compensation state for the post-approval enrollment boundary. It is owned by the engine,
+/// not by the relay stream, so aborting the stream cannot erase the need to record a terminal
+/// outcome. Durable reconciliation remains the authority after restart; this guard covers the
+/// live-process drop path.
+struct PairingEnrollmentCompensationGuard {
+    engine: std::sync::Weak<OrchestratorEngine>,
+    attention_id: String,
+    armed: bool,
+}
+
+impl PairingEnrollmentCompensationGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PairingEnrollmentCompensationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let attention_id = self.attention_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                engine
+                    .reconcile_pairing_enrollment_attention(&attention_id)
+                    .await;
+            });
         }
     }
 }
@@ -316,12 +388,26 @@ impl PairingWaiterDropGuard {
         attention_id: String,
         pairing_session_id: String,
     ) -> Self {
-        live_waiters.lock().expect("pairing waiters lock").insert(attention_id.clone());
-        Self { db, ws_tx, live_waiters, pairing_engine, attention_id, pairing_session_id, armed: true }
+        live_waiters
+            .lock()
+            .expect("pairing waiters lock")
+            .insert(attention_id.clone());
+        Self {
+            db,
+            ws_tx,
+            live_waiters,
+            pairing_engine,
+            attention_id,
+            pairing_session_id,
+            armed: true,
+        }
     }
 
     fn disarm(&mut self) {
-        self.live_waiters.lock().expect("pairing waiters lock").remove(&self.attention_id);
+        self.live_waiters
+            .lock()
+            .expect("pairing waiters lock")
+            .remove(&self.attention_id);
         self.armed = false;
     }
 }
@@ -331,16 +417,25 @@ impl Drop for PairingWaiterDropGuard {
         if !self.armed {
             return;
         }
-        self.live_waiters.lock().expect("pairing waiters lock").remove(&self.attention_id);
+        self.live_waiters
+            .lock()
+            .expect("pairing waiters lock")
+            .remove(&self.attention_id);
         // Session invalidation is synchronous: a copied PSK becomes worthless before the
         // asynchronous database reconciliation below can race a human resolution.
-        self.pairing_engine.invalidate_session(&self.pairing_session_id);
+        self.pairing_engine
+            .invalidate_session(&self.pairing_session_id);
         let db = self.db.clone();
         let ws_tx = self.ws_tx.clone();
         let attention_id = self.attention_id.clone();
         let pairing_session_id = self.pairing_session_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(reconcile_pairing_waiter_drop(db, ws_tx, attention_id, pairing_session_id));
+            handle.spawn(reconcile_pairing_waiter_drop(
+                db,
+                ws_tx,
+                attention_id,
+                pairing_session_id,
+            ));
         }
     }
 }
@@ -419,6 +514,8 @@ pub struct OrchestratorEngine {
     pub(crate) connect_repo: ConnectRepository,
     pub(crate) pairing_engine: Arc<PairingEngine>,
     pub(crate) live_pairing_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
+    pending_pairing_enrollments:
+        std::sync::Mutex<HashMap<String, PairingEnrollmentCompensationGuard>>,
     pub(crate) push_notifications:
         Arc<tokio::sync::Mutex<opensui_connect::PushNotificationCoordinator>>,
     pub(crate) oauth_tunnels: OAuthTunnelManager,
@@ -836,6 +933,7 @@ impl OrchestratorEngine {
             connect_repo,
             pairing_engine: Arc::new(PairingEngine::new()),
             live_pairing_waiters: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            pending_pairing_enrollments: std::sync::Mutex::new(HashMap::new()),
             push_notifications,
             oauth_tunnels: OAuthTunnelManager::new(),
             connect_identity,
@@ -1487,21 +1585,33 @@ impl OrchestratorEngine {
 
     /// Resolve an unanswered pairing approval exactly once at the daemon deadline. Returns true
     /// when this call performed the expiry; false means a human resolution won the race.
-    async fn expire_pairing_attention(&self, attention_id: &str) -> Result<bool, opensui_connect::ConnectError> {
+    async fn expire_pairing_attention(
+        &self,
+        attention_id: &str,
+    ) -> Result<bool, opensui_connect::ConnectError> {
         match self
             .db
             .resolve_attention_item(attention_id, json!({"expired": true, "approved": false}))
             .await
         {
             Ok(item) => {
-                if let Some(session_id) = item.context.as_ref().and_then(|c| c.get("pairing_session_id")).and_then(|v| v.as_str()) {
+                let session_id = item
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.get("pairing_session_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if let Some(session_id) = &session_id {
                     self.pairing_engine.invalidate_session(session_id);
-                    self.end_open_pairing_siblings(session_id, Some(attention_id)).await;
                 }
                 self.emit_ws(WsServerEvent::AttentionResolved {
                     attention_id: attention_id.to_string(),
                     item: Some(item),
                 });
+                if let Some(session_id) = &session_id {
+                    self.end_open_pairing_siblings(session_id, Some(attention_id), "expired")
+                        .await;
+                }
                 Ok(true)
             }
             Err(err) if err.to_string().contains("already resolved") => Ok(false),
@@ -1552,6 +1662,10 @@ impl OrchestratorEngine {
         Ok(true)
     }
 
+    /// Session usability checks and resolution are deliberately not serialized through a
+    /// per-session actor. The conditional update, canonical payload, and durable post-approval
+    /// failure recording keep the remaining race window fail-closed; actor serialization is a
+    /// documented follow-up rather than part of this compatibility-safe hardening round.
     pub fn pairing_session_is_usable_for_approval(&self, session_id: &str) -> bool {
         matches!(
             self.pairing_engine.status(session_id),
@@ -1560,32 +1674,285 @@ impl OrchestratorEngine {
     }
 
     /// Resolve all still-open sibling approvals for an ended pairing session and emit their
-    /// final events. The database performs the sibling writes in one transaction.
-    pub async fn end_open_pairing_siblings(&self, session_id: &str, except_id: Option<&str>) -> usize {
-        let Ok(items) = self.db.resolve_open_device_pairing_siblings(
-            session_id,
-            except_id,
-            json!({"approved": false, "reason": "this pairing session already ended"}),
-        ).await else { return 0; };
+    /// final events. The database performs the sibling writes in one transaction. The causal
+    /// payload is deliberately machine-readable because several sibling rows can belong to one
+    /// originating browser pairing session.
+    pub async fn end_open_pairing_siblings(
+        &self,
+        session_id: &str,
+        except_id: Option<&str>,
+        cause: &str,
+    ) -> usize {
+        let items = match self
+            .db
+            .resolve_open_device_pairing_siblings(
+                session_id,
+                except_id,
+                json!({"approved": false, "reason": cause, "cause": cause, "sibling": true}),
+            )
+            .await
+        {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!(error = %self.redaction().redact_text(&err.to_string()), "failed to close sibling pairing approvals");
+                return 0;
+            }
+        };
         let count = items.len();
         for item in items {
-            self.emit_ws(WsServerEvent::AttentionResolved { attention_id: item.id.clone(), item: Some(item) });
+            self.emit_ws(WsServerEvent::AttentionResolved {
+                attention_id: item.id.clone(),
+                item: Some(item),
+            });
+        }
+        count
+    }
+
+    fn begin_pairing_enrollment_compensation(self: &Arc<Self>, attention_id: &str) {
+        self.pending_pairing_enrollments
+            .lock()
+            .expect("pairing enrollment compensation lock")
+            .insert(
+                attention_id.to_string(),
+                PairingEnrollmentCompensationGuard {
+                    engine: Arc::downgrade(self),
+                    attention_id: attention_id.to_string(),
+                    armed: true,
+                },
+            );
+    }
+
+    fn finish_pairing_enrollment_compensation(&self, attention_id: &str) {
+        if let Some(mut guard) = self
+            .pending_pairing_enrollments
+            .lock()
+            .expect("pairing enrollment compensation lock")
+            .remove(attention_id)
+        {
+            guard.disarm();
+        }
+    }
+
+    /// Commit the terminal enrollment outcome for the exact attention item that approved this
+    /// attempt. Database errors are logged and deliberately leave compensation armed for the
+    /// periodic durable reaper instead of being swallowed.
+    async fn commit_pairing_enrollment_outcome(
+        &self,
+        attention_id: &str,
+        session_id: &str,
+        enrolled: bool,
+        reason: &str,
+        sibling_cause: &str,
+    ) {
+        // A persistence error after an ambiguous commit boundary must not convert an actually
+        // committed trusted device into a permanent failure. Re-read the durable device state
+        // before claiming the terminal false transition; this is also the reaper's authority.
+        let mut enrolled = enrolled;
+        let mut reason = reason.to_string();
+        let mut sibling_cause = sibling_cause.to_string();
+        if !enrolled {
+            if let Ok(item) = self.db.get_attention_item(attention_id).await {
+                let device_id = item
+                    .context
+                    .as_ref()
+                    .and_then(|c| c.get("device_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let committed = self
+                    .connect_repo
+                    .device_by_id(device_id)
+                    .await
+                    .ok()
+                    .is_some_and(|device| {
+                        device.trust_state == "trusted"
+                            && device.revoked_at.is_none()
+                            && device
+                                .expires_at
+                                .map(|expires| expires > Utc::now())
+                                .unwrap_or(true)
+                    });
+                if committed {
+                    enrolled = true;
+                    reason = "device enrollment committed".to_string();
+                    sibling_cause = "paired_elsewhere".to_string();
+                }
+            }
+        }
+        match self
+            .db
+            .commit_device_pairing_enrollment_outcome(attention_id, enrolled, &reason)
+            .await
+        {
+            Ok(Some(item)) => {
+                self.finish_pairing_enrollment_compensation(attention_id);
+                self.emit_ws(WsServerEvent::AttentionResolved {
+                    attention_id: item.id.clone(),
+                    item: Some(item),
+                });
+                self.end_open_pairing_siblings(session_id, Some(attention_id), &sibling_cause)
+                    .await;
+            }
+            Ok(None) => {
+                self.finish_pairing_enrollment_compensation(attention_id);
+            }
+            Err(err) => {
+                tracing::warn!(attention_id, error = %self.redaction().redact_text(&err.to_string()), "failed to commit pairing enrollment outcome");
+            }
+        }
+    }
+
+    /// Durable reconciliation for an approved item whose enrollment outcome was never committed.
+    /// `enrolled` means the host committed a trusted device row and its first connect session;
+    /// it does not mean the phone acknowledged the host hello or later reconnected.
+    pub(crate) async fn reconcile_pairing_enrollment_attention(&self, attention_id: &str) {
+        let item = match self.db.get_attention_item(attention_id).await {
+            Ok(item) => item,
+            Err(err) => {
+                tracing::warn!(attention_id, error = %self.redaction().redact_text(&err.to_string()), "failed to read pairing enrollment compensation item");
+                return;
+            }
+        };
+        if item.kind != AttentionKind::DevicePairing || !pairing_resolution_is_approved(&item) {
+            self.finish_pairing_enrollment_compensation(attention_id);
+            return;
+        }
+        if item
+            .resolution_payload
+            .as_ref()
+            .and_then(|p| p.get("enrolled"))
+            .is_some()
+        {
+            self.finish_pairing_enrollment_compensation(attention_id);
+            return;
+        }
+        let Some(session_id) = item
+            .context
+            .as_ref()
+            .and_then(|c| c.get("pairing_session_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            self.finish_pairing_enrollment_compensation(attention_id);
+            return;
+        };
+        let device_id = item
+            .context
+            .as_ref()
+            .and_then(|c| c.get("device_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let device_committed = self
+            .connect_repo
+            .device_by_id(device_id)
+            .await
+            .ok()
+            .is_some_and(|device| {
+                device.trust_state == "trusted"
+                    && device.revoked_at.is_none()
+                    && device
+                        .expires_at
+                        .map(|expires| expires > Utc::now())
+                        .unwrap_or(true)
+            });
+        if device_committed {
+            self.commit_pairing_enrollment_outcome(
+                attention_id,
+                &session_id,
+                true,
+                "device enrollment committed",
+                "paired_elsewhere",
+            )
+            .await;
+        } else {
+            self.commit_pairing_enrollment_outcome(
+                attention_id,
+                &session_id,
+                false,
+                "pairing could not be completed",
+                "enrollment_failed",
+            )
+            .await;
+        }
+    }
+
+    /// Startup/periodic reconciliation for post-approval outcomes older than the bounded
+    /// enrollment window. This is intentionally independent of relay tasks and in-memory guards.
+    pub(crate) async fn reap_unterminal_device_pairing_enrollments(&self) -> usize {
+        let cutoff = Utc::now() - Duration::minutes(2);
+        let items = match self
+            .db
+            .list_unterminal_approved_device_pairing_attention_items(cutoff)
+            .await
+        {
+            Ok(items) => items,
+            Err(err) => {
+                tracing::warn!(error = %self.redaction().redact_text(&err.to_string()), "failed to scan unterminated pairing enrollments");
+                return 0;
+            }
+        };
+        let count = items.len();
+        for item in items {
+            // If a live compensation guard exists, dropping it is the reconciliation trigger.
+            // Restarted daemons have no guard and reconcile directly.
+            let live_guard = {
+                self.pending_pairing_enrollments
+                    .lock()
+                    .expect("pairing enrollment compensation lock")
+                    .remove(&item.id)
+            };
+            if let Some(guard) = live_guard {
+                drop(guard);
+            } else {
+                self.reconcile_pairing_enrollment_attention(&item.id).await;
+            }
         }
         count
     }
 
     /// Record a failed post-approval enrollment and end the single-use session honestly.
-    pub async fn record_pairing_enrollment_failed(&self, session_id: &str, reason: &str) {
+    pub async fn record_pairing_enrollment_failed(
+        &self,
+        session_id: &str,
+        attempt_id: Option<&str>,
+        reason: &str,
+    ) {
         self.pairing_engine.invalidate_session(session_id);
-        if let Ok(Some(item)) = self.db.mark_device_pairing_enrollment_failed_for_session(session_id, reason).await {
-            self.emit_ws(WsServerEvent::AttentionResolved { attention_id: item.id.clone(), item: Some(item) });
+        if let Some(attention_id) = attempt_id {
+            self.commit_pairing_enrollment_outcome(
+                attention_id,
+                session_id,
+                false,
+                reason,
+                "enrollment_failed",
+            )
+            .await;
+        } else {
+            tracing::warn!("pairing enrollment failure lacked its attention correlation id");
         }
-        self.end_open_pairing_siblings(session_id, None).await;
+        self.end_open_pairing_siblings(session_id, attempt_id, "enrollment_failed")
+            .await;
     }
 
-    /// End all remaining open sibling approvals after successful single-use consumption.
-    pub async fn record_pairing_enrollment_consumed(&self, session_id: &str) {
-        self.end_open_pairing_siblings(session_id, None).await;
+    /// Commit successful host-side enrollment for the exact approval and close sibling approvals.
+    pub async fn record_pairing_enrollment_consumed(
+        &self,
+        session_id: &str,
+        attempt_id: Option<&str>,
+    ) {
+        if let Some(attention_id) = attempt_id {
+            self.commit_pairing_enrollment_outcome(
+                attention_id,
+                session_id,
+                true,
+                "device enrollment committed",
+                "paired_elsewhere",
+            )
+            .await;
+        } else {
+            tracing::warn!("pairing enrollment success lacked its attention correlation id");
+        }
+        self.end_open_pairing_siblings(session_id, attempt_id, "paired_elsewhere")
+            .await;
     }
 
     /// Invalidate the one-time pairing session as soon as a non-approval human resolution is
@@ -1618,10 +1985,16 @@ impl OrchestratorEngine {
         let pairing_reaper = Arc::clone(self);
         tokio::spawn(async move {
             let _ = pairing_reaper.reap_expired_device_pairing_attention().await;
+            let _ = pairing_reaper
+                .reap_unterminal_device_pairing_enrollments()
+                .await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
             loop {
                 interval.tick().await;
                 let _ = pairing_reaper.reap_expired_device_pairing_attention().await;
+                let _ = pairing_reaper
+                    .reap_unterminal_device_pairing_enrollments()
+                    .await;
             }
         });
 
@@ -1810,12 +2183,16 @@ impl OrchestratorEngine {
                 let relay_engine = Arc::clone(self);
                 tokio::spawn(async move {
                     let approval_engine = Arc::clone(&relay_engine);
-                    let pairing_approver: opensui_connect::PairingApprovalHandler = Arc::new(
-                        move |request| {
+                    let pairing_approver: opensui_connect::PairingApprovalHandler =
+                        Arc::new(move |request| {
                             let engine = Arc::clone(&approval_engine);
                             Box::pin(async move {
-                                let Some(item) = raise_pairing_attention(&engine, &request).await? else {
-                                    return Ok(false);
+                                let Some(item) = raise_pairing_attention(&engine, &request).await?
+                                else {
+                                    return Ok(opensui_connect::PairingApprovalDecision {
+                                        approved: false,
+                                        attempt_id: None,
+                                    });
                                 };
                                 let mut waiter_guard = PairingWaiterDropGuard::new(
                                     engine.db.clone(),
@@ -1839,40 +2216,70 @@ impl OrchestratorEngine {
                                     if current.resolved_at.is_some() {
                                         waiter_guard.disarm();
                                         let approved = pairing_resolution_is_approved(&current);
-                                        if !approved {
-                                            engine.pairing_engine.invalidate_session(&request.pairing_session_id);
-                                            engine.end_open_pairing_siblings(&request.pairing_session_id, Some(&item.id)).await;
+                                        if approved {
+                                            engine.begin_pairing_enrollment_compensation(&item.id);
+                                        } else {
+                                            engine
+                                                .pairing_engine
+                                                .invalidate_session(&request.pairing_session_id);
+                                            engine
+                                                .end_open_pairing_siblings(
+                                                    &request.pairing_session_id,
+                                                    Some(&item.id),
+                                                    "rejected",
+                                                )
+                                                .await;
                                         }
-                                        return Ok(approved);
+                                        return Ok(opensui_connect::PairingApprovalDecision {
+                                            approved,
+                                            attempt_id: Some(item.id.clone()),
+                                        });
                                     }
                                 }
-                                let expired_here = engine.expire_pairing_attention(&item.id).await?;
+                                let expired_here =
+                                    engine.expire_pairing_attention(&item.id).await?;
                                 if expired_here {
                                     waiter_guard.disarm();
-                                    return Ok(false);
+                                    return Ok(opensui_connect::PairingApprovalDecision {
+                                        approved: false,
+                                        attempt_id: Some(item.id.clone()),
+                                    });
                                 }
-                                let current = engine.db.get_attention_item(&item.id).await.map_err(
-                                    |e| opensui_connect::ConnectError::InvalidInput(e.to_string()),
-                                )?;
+                                let current =
+                                    engine.db.get_attention_item(&item.id).await.map_err(|e| {
+                                        opensui_connect::ConnectError::InvalidInput(e.to_string())
+                                    })?;
                                 waiter_guard.disarm();
                                 let approved = pairing_resolution_is_approved(&current);
-                                if !approved {
-                                            engine.pairing_engine.invalidate_session(&request.pairing_session_id);
-                                            engine.end_open_pairing_siblings(&request.pairing_session_id, Some(&item.id)).await;
-                                        }
-                                Ok(approved)
+                                if approved {
+                                    engine.begin_pairing_enrollment_compensation(&item.id);
+                                } else {
+                                    engine
+                                        .pairing_engine
+                                        .invalidate_session(&request.pairing_session_id);
+                                    engine
+                                        .end_open_pairing_siblings(
+                                            &request.pairing_session_id,
+                                            Some(&item.id),
+                                            "rejected",
+                                        )
+                                        .await;
+                                }
+                                Ok(opensui_connect::PairingApprovalDecision {
+                                    approved,
+                                    attempt_id: Some(item.id.clone()),
+                                })
                             })
-                        },
-                    );
+                        });
                     let outcome_engine = Arc::clone(&relay_engine);
                     let pairing_enrollment_outcome: opensui_connect::PairingEnrollmentOutcomeHandler = Arc::new(
-                        move |session_id, enrolled| {
+                        move |outcome| {
                             let engine = Arc::clone(&outcome_engine);
                             Box::pin(async move {
-                                if enrolled {
-                                    engine.record_pairing_enrollment_consumed(&session_id).await;
+                                if outcome.enrolled {
+                                    engine.record_pairing_enrollment_consumed(&outcome.session_id, outcome.attempt_id.as_deref()).await;
                                 } else {
-                                    engine.record_pairing_enrollment_failed(&session_id, "pairing could not be completed").await;
+                                    engine.record_pairing_enrollment_failed(&outcome.session_id, outcome.attempt_id.as_deref(), "pairing could not be completed").await;
                                 }
                                 Ok(())
                             })
@@ -7165,17 +7572,38 @@ mod turn_guard_tests {
         let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
         let offer = engine
             .pairing_engine
-            .create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp"))
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp",
+            ))
             .unwrap();
-        let encoded_psk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(offer.psk.as_bytes());
+        let encoded_psk =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(offer.psk.as_bytes());
         let mut receiver = engine.subscribe_ws();
         for label in [
             format!("phone {encoded_psk}"),
             "phone psk=not-the-live-value".to_string(),
-            format!("phone opensui://pair?sid={}&psk={}", offer.session_id, encoded_psk),
-            encoded_psk.chars().collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" "),
-            encoded_psk.chars().map(|c| c.to_string()).collect::<Vec<_>>().join("\u{200b}"),
-            encoded_psk.chars().map(|c| c.to_string()).collect::<Vec<_>>().join("-"),
+            format!(
+                "phone opensui://pair?sid={}&psk={}",
+                offer.session_id, encoded_psk
+            ),
+            encoded_psk
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(4)
+                .map(|c| c.iter().collect::<String>())
+                .collect::<Vec<_>>()
+                .join(" "),
+            encoded_psk
+                .chars()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join("\u{200b}"),
+            encoded_psk
+                .chars()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join("-"),
         ] {
             let request = opensui_connect::RemotePairingApprovalRequest {
                 pairing_session_id: offer.session_id.clone(),
@@ -7340,17 +7768,33 @@ mod turn_guard_tests {
             )
             .await
             .unwrap();
-        drop(PairingWaiterDropGuard::new(engine.db.clone(), engine.ws_tx.clone(), Arc::clone(&engine.live_pairing_waiters), Arc::clone(&engine.pairing_engine), item.id.clone(), "sess_abort".into()));
+        drop(PairingWaiterDropGuard::new(
+            engine.db.clone(),
+            engine.ws_tx.clone(),
+            Arc::clone(&engine.live_pairing_waiters),
+            Arc::clone(&engine.pairing_engine),
+            item.id.clone(),
+            "sess_abort".into(),
+        ));
         let mut resolved = false;
         for _ in 0..30 {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            if db.get_attention_item(&item.id).await.unwrap().resolved_at.is_some() {
+            if db
+                .get_attention_item(&item.id)
+                .await
+                .unwrap()
+                .resolved_at
+                .is_some()
+            {
                 resolved = true;
                 break;
             }
         }
         assert!(resolved, "dropped waiter did not expire the pairing row");
-        assert!(!engine.device_pairing_waiter_gone(&item.id).await.unwrap(), "already expired rows stay resolved exactly once");
+        assert!(
+            !engine.device_pairing_waiter_gone(&item.id).await.unwrap(),
+            "already expired rows stay resolved exactly once"
+        );
         let late = db
             .resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
             .await;
@@ -7362,8 +7806,19 @@ mod turn_guard_tests {
         let tmp = tempfile::tempdir().unwrap();
         let providers = ProviderRegistry::new();
         let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
-        let offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp")).unwrap();
-        async fn make_item(db: &Database, agent_id: &str, session_id: &str, device_id: &str) -> AttentionItem {
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp",
+            ))
+            .unwrap();
+        async fn make_item(
+            db: &Database,
+            agent_id: &str,
+            session_id: &str,
+            device_id: &str,
+        ) -> AttentionItem {
             db.create_attention_item_with_context(
                 agent_id,
                 None,
@@ -7377,23 +7832,62 @@ mod turn_guard_tests {
         }
         let expired = make_item(&db, &_thread.agent_id, &offer.session_id, "dev_expired").await;
         assert!(engine.expire_pairing_attention(&expired.id).await.unwrap());
-        assert_eq!(engine.pairing_engine.status(&offer.session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed
+        );
 
-        let approved_offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp2")).unwrap();
-        let approved = make_item(&db, &_thread.agent_id, &approved_offer.session_id, "dev_approved").await;
-        db.resolve_attention_item(&approved.id, json!({"choice":"Approve pairing"})).await.unwrap();
-        drop(PairingWaiterDropGuard::new(engine.db.clone(), engine.ws_tx.clone(), Arc::clone(&engine.live_pairing_waiters), Arc::clone(&engine.pairing_engine), approved.id.clone(), approved_offer.session_id.clone()));
+        let approved_offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp2",
+            ))
+            .unwrap();
+        let approved = make_item(
+            &db,
+            &_thread.agent_id,
+            &approved_offer.session_id,
+            "dev_approved",
+        )
+        .await;
+        db.resolve_attention_item(&approved.id, json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap();
+        drop(PairingWaiterDropGuard::new(
+            engine.db.clone(),
+            engine.ws_tx.clone(),
+            Arc::clone(&engine.live_pairing_waiters),
+            Arc::clone(&engine.pairing_engine),
+            approved.id.clone(),
+            approved_offer.session_id.clone(),
+        ));
         let mut honest = false;
         for _ in 0..30 {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             let row = db.get_attention_item(&approved.id).await.unwrap();
-            if row.resolution_payload.as_ref().and_then(|p| p.get("enrolled")).and_then(|v| v.as_bool()) == Some(false) {
+            if row
+                .resolution_payload
+                .as_ref()
+                .and_then(|p| p.get("enrolled"))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
                 honest = true;
                 break;
             }
         }
-        assert!(honest, "dropped approved waiter did not record disconnected enrollment");
-        assert_eq!(engine.pairing_engine.status(&approved_offer.session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
+        assert!(
+            honest,
+            "dropped approved waiter did not record disconnected enrollment"
+        );
+        assert_eq!(
+            engine
+                .pairing_engine
+                .status(&approved_offer.session_id)
+                .unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed
+        );
     }
 
     #[tokio::test]
@@ -7401,7 +7895,13 @@ mod turn_guard_tests {
         let tmp = tempfile::tempdir().unwrap();
         let providers = ProviderRegistry::new();
         let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
-        let offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp")).unwrap();
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp",
+            ))
+            .unwrap();
         let item = db.create_attention_item_with_context(
             &_thread.agent_id,
             None,
@@ -7415,6 +7915,23 @@ mod turn_guard_tests {
         let resolved = db.resolve_attention_item(&item.id, json!({"choice":"Reject pairing"})).await.unwrap();
         engine.invalidate_pairing_session_if_rejected(&resolved);
         assert_eq!(engine.pairing_engine.status(&offer.session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
+        let request = opensui_connect::RemotePairingApprovalRequest {
+            pairing_session_id: offer.session_id.clone(),
+            environment_id: engine.environment_id.clone(),
+            client_instance_id: "client".into(),
+            device: opensui_connect::DeviceIdentityV1 {
+                device_id: "dev_late".into(),
+                label: "Phone".into(),
+                platform: opensui_connect::DevicePlatform::Android,
+                app_version: "1".into(),
+                noise_public_key: "noise".into(),
+                signing_public_key: "sign".into(),
+            },
+            requested_scopes: vec!["task-delegate".into()],
+            sas: "SAS".into(),
+            transcript_hash: [9; 32],
+        };
+        assert!(raise_pairing_attention(&engine, &request).await.is_err());
     }
 
     #[tokio::test]
@@ -7422,33 +7939,184 @@ mod turn_guard_tests {
         let tmp = tempfile::tempdir().unwrap();
         let providers = ProviderRegistry::new();
         let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
-        let offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp")).unwrap();
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp",
+            ))
+            .unwrap();
         async fn item(db: &Database, agent: &str, session: &str, device: &str) -> AttentionItem {
             db.create_attention_item_with_context(agent,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(),"Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":session,"device_id":device,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap()
         }
-        let a = item(&db,&_thread.agent_id,&offer.session_id,"dev_a").await;
-        let b = item(&db,&_thread.agent_id,&offer.session_id,"dev_b").await;
-        let rejected = db.resolve_attention_item(&a.id,json!({"choice":"Reject pairing"})).await.unwrap();
+        let a = item(&db, &_thread.agent_id, &offer.session_id, "dev_a").await;
+        let b = item(&db, &_thread.agent_id, &offer.session_id, "dev_b").await;
+        let rejected = db
+            .resolve_attention_item(&a.id, json!({"choice":"Reject pairing"}))
+            .await
+            .unwrap();
         engine.invalidate_pairing_session_if_rejected(&rejected);
-        assert_eq!(engine.end_open_pairing_siblings(&offer.session_id,Some(&a.id)).await,1);
-        let b_row=db.get_attention_item(&b.id).await.unwrap();
-        assert_eq!(b_row.resolution_payload.unwrap()["reason"],"this pairing session already ended");
+        assert_eq!(
+            engine
+                .end_open_pairing_siblings(&offer.session_id, Some(&a.id), "rejected")
+                .await,
+            1
+        );
+        let b_row = db.get_attention_item(&b.id).await.unwrap();
+        assert_eq!(b_row.resolution_payload.unwrap()["cause"], "rejected");
         assert!(!engine.pairing_session_is_usable_for_approval(&offer.session_id));
 
         // Controlled droprace ordering: approval wins, expiry loses, reconciliation rewrites it.
-        let offer2=engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id,"fp2")).unwrap();
-        let c=item(&db,&_thread.agent_id,&offer2.session_id,"dev_c").await;
-        db.resolve_attention_item(&c.id,json!({"choice":"Approve pairing"})).await.unwrap();
-        reconcile_pairing_waiter_drop(db.clone(),engine.ws_tx.clone(),c.id.clone(),offer2.session_id.clone()).await;
-        let corrected=db.get_attention_item(&c.id).await.unwrap();
-        assert_eq!(corrected.resolution_payload.unwrap()["enrolled"],false);
+        let offer2 = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp2",
+            ))
+            .unwrap();
+        let c = item(&db, &_thread.agent_id, &offer2.session_id, "dev_c").await;
+        db.resolve_attention_item(&c.id, json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap();
+        reconcile_pairing_waiter_drop(
+            db.clone(),
+            engine.ws_tx.clone(),
+            c.id.clone(),
+            offer2.session_id.clone(),
+        )
+        .await;
+        let corrected = db.get_attention_item(&c.id).await.unwrap();
+        assert_eq!(corrected.resolution_payload.unwrap()["enrolled"], false);
 
-        let offer3=engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id,"fp3")).unwrap();
-        let d=item(&db,&_thread.agent_id,&offer3.session_id,"dev_d").await;
-        db.resolve_attention_item(&d.id,json!({"choice":"Approve pairing"})).await.unwrap();
-        engine.record_pairing_enrollment_failed(&offer3.session_id,"pairing could not be completed").await;
-        let d_row=db.get_attention_item(&d.id).await.unwrap();
-        assert_eq!(d_row.resolution_payload.unwrap()["reason"],"pairing could not be completed");
+        let offer3 = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp3",
+            ))
+            .unwrap();
+        let d = item(&db, &_thread.agent_id, &offer3.session_id, "dev_d").await;
+        db.resolve_attention_item(&d.id, json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap();
+        engine
+            .record_pairing_enrollment_failed(
+                &offer3.session_id,
+                Some(&d.id),
+                "pairing could not be completed",
+            )
+            .await;
+        let d_row = db.get_attention_item(&d.id).await.unwrap();
+        assert_eq!(
+            d_row.resolution_payload.unwrap()["reason"],
+            "pairing could not be completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn enrollment_outcomes_commit_to_the_exact_attention_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-exact",
+            ))
+            .unwrap();
+        async fn approved_item(
+            db: &Database,
+            agent: &str,
+            session: &str,
+            device: &str,
+        ) -> AttentionItem {
+            let item = db.create_attention_item_with_context(agent,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(),"Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":session,"device_id":device,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap();
+            db.resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
+                .await
+                .unwrap()
+        }
+        let first = approved_item(&db, &thread.agent_id, &offer.session_id, "dev_first").await;
+        let second = approved_item(&db, &thread.agent_id, &offer.session_id, "dev_second").await;
+        // Deliberately reverse enrollment order relative to approval order. Neither outcome may
+        // select the newest/oldest approved sibling by session; each attempt owns its exact row.
+        engine
+            .record_pairing_enrollment_consumed(&offer.session_id, Some(&second.id))
+            .await;
+        engine
+            .record_pairing_enrollment_failed(
+                &offer.session_id,
+                Some(&first.id),
+                "pairing could not be completed",
+            )
+            .await;
+        let first_row = db.get_attention_item(&first.id).await.unwrap();
+        let second_row = db.get_attention_item(&second.id).await.unwrap();
+        assert_eq!(first_row.resolution_payload.unwrap()["enrolled"], false);
+        assert_eq!(second_row.resolution_payload.unwrap()["enrolled"], true);
+    }
+
+    #[tokio::test]
+    async fn unterminal_approved_pairings_are_reaped_to_durable_honest_outcomes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        async fn old_approved_item(
+            db: &Database,
+            agent: &str,
+            session: &str,
+            device: &str,
+        ) -> AttentionItem {
+            let item = db.create_attention_item_with_context(agent,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(),"Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":session,"device_id":device,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap();
+            let resolved = db
+                .resolve_attention_item(&item.id, json!({"choice":"Approve pairing"}))
+                .await
+                .unwrap();
+            sqlx::query("UPDATE attention_items SET resolved_at=? WHERE id=?")
+                .bind((Utc::now() - Duration::minutes(3)).to_rfc3339())
+                .bind(&item.id)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            resolved
+        }
+        let missing = old_approved_item(&db, &thread.agent_id, "sess_missing", "dev_missing").await;
+        assert_eq!(engine.reap_unterminal_device_pairing_enrollments().await, 1);
+        let missing_row = db.get_attention_item(&missing.id).await.unwrap();
+        let missing_payload = missing_row.resolution_payload.unwrap();
+        assert_eq!(missing_payload["enrolled"], false);
+        assert_eq!(missing_payload["reason"], "pairing could not be completed");
+
+        engine
+            .connect_repo
+            .insert_device_with_id(
+                "dev_committed",
+                opensui_connect::NewConnectDevice {
+                    environment_id: engine.environment_id.clone(),
+                    label: "Phone".into(),
+                    platform: "android".into(),
+                    app_version: Some("1".into()),
+                    noise_public_key: "noise".into(),
+                    signing_public_key: "sign".into(),
+                    key_fingerprint: "fp-committed".into(),
+                    signing_key_fingerprint: "sig-committed".into(),
+                    scopes: vec!["task-delegate".into()],
+                    paired_via: "remote-noise-xxpsk3".into(),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .connect_repo
+            .mark_device_trusted("dev_committed")
+            .await
+            .unwrap();
+        let committed =
+            old_approved_item(&db, &thread.agent_id, "sess_committed", "dev_committed").await;
+        assert_eq!(engine.reap_unterminal_device_pairing_enrollments().await, 1);
+        let committed_row = db.get_attention_item(&committed.id).await.unwrap();
+        assert_eq!(committed_row.resolution_payload.unwrap()["enrolled"], true);
     }
 
     #[tokio::test]

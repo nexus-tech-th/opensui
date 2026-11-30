@@ -357,7 +357,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     const active = state.activePairing;
     const approvedDeviceId = active?.approvedDeviceId;
     if (!active || !approvedDeviceId || active.baselineDeviceIds.includes(approvedDeviceId)) return;
-    const device = state.connectDevices.find((candidate) => candidate.device_id === approvedDeviceId && !candidate.revoked);
+    const device = state.connectDevices.find((candidate) => candidate.device_id === approvedDeviceId && candidate.trust_state === 'trusted' && !candidate.revoked);
     if (!device) return;
     dispatch({ type: 'end-pairing', reason: 'paired', deviceId: approvedDeviceId });
     const announcementKey = `${active.offer.session_id}:${approvedDeviceId}`;
@@ -1073,14 +1073,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           fail(`Could not resolve “${item.title}” — the card is still open`, error);
         }
         return false;
-      }
-      if (isPairingApprovalItem(item) && payload.choice === PAIRING_APPROVE_CHOICE) {
-        const deviceId = pairingDeviceId(item);
-        const structured = pairingContext(item);
-        const active = stateRef.current.activePairing;
-        const sessionMatches = !structured
-          || (active !== null && structured.pairing_session_id === active.offer.session_id);
-        if (deviceId && sessionMatches) dispatch({ type: 'pairing-device-approved', deviceId });
       }
       vaultRefsRef.current.delete(item.id);
       dispatch({ type: 'remove-attention', attentionId: item.id });

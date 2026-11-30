@@ -251,6 +251,86 @@ impl ConnectRepository {
         Ok(())
     }
 
+    /// Persist a newly enrolled device, its trusted state, and the first connect session in
+    /// one SQLite transaction. The repository always owns all three writes, so there is no
+    /// partially trusted device when any insertion fails.
+    pub async fn persist_trusted_device_enrollment(
+        &self,
+        device_id: &str,
+        req: NewConnectDevice,
+        session: NewConnectSession,
+    ) -> ConnectResult<ConnectDeviceRecord> {
+        if device_id.trim().is_empty()
+            || device_id.len() > 128
+            || device_id.chars().any(char::is_control)
+        {
+            return Err(ConnectError::InvalidInput(
+                "device id must be 1..128 non-control characters".to_string(),
+            ));
+        }
+        if session.device_id != device_id || session.environment_id != req.environment_id {
+            return Err(ConnectError::InvalidInput(
+                "enrollment session must belong to the enrolled device and environment".to_string(),
+            ));
+        }
+        let id = device_id.to_string();
+        let now = sqlite_now();
+        let scopes_json = serde_json::to_string(&req.scopes)?;
+        let session_id = format!("csess_{}", Uuid::new_v4().simple());
+        let mut tx = self.db.pool().begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO connect_devices (
+              id, environment_id, label, platform, app_version, noise_public_key,
+              signing_public_key, key_fingerprint, signing_key_fingerprint, scopes_json,
+              trust_state, paired_via, expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(&req.environment_id)
+        .bind(&req.label)
+        .bind(&req.platform)
+        .bind(&req.app_version)
+        .bind(&req.noise_public_key)
+        .bind(&req.signing_public_key)
+        .bind(&req.key_fingerprint)
+        .bind(&req.signing_key_fingerprint)
+        .bind(scopes_json)
+        .bind(&req.paired_via)
+        .bind(req.expires_at.map(sqlite_timestamp))
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO connect_sessions (
+              id, device_id, environment_id, noise_session_id, transcript_hash,
+              route_kind, remote_addr_hash, protocol_version, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&session_id)
+        .bind(&id)
+        .bind(&req.environment_id)
+        .bind(&session.noise_session_id)
+        .bind(&session.transcript_hash)
+        .bind(&session.route_kind)
+        .bind(&session.remote_addr_hash)
+        .bind(session.protocol_version as i64)
+        .bind(session.expires_at.map(sqlite_timestamp))
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query("SELECT * FROM connect_devices WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let device = row_to_device(row)?;
+        tx.commit().await?;
+        Ok(device)
+    }
+
     // ---------------- sessions/routes/linked environments ----------------
 
     pub async fn insert_connect_session(&self, req: NewConnectSession) -> ConnectResult<String> {
@@ -1360,5 +1440,49 @@ mod tests {
                 .await
                 .unwrap();
         assert!(closed.is_some());
+    }
+
+    #[tokio::test]
+    async fn trusted_enrollment_rolls_back_device_when_session_insert_fails() {
+        let repo = repo().await;
+        sqlx::query(
+            "CREATE TRIGGER fail_connect_session_enrollment BEFORE INSERT ON connect_sessions BEGIN SELECT RAISE(ABORT,'forced session failure'); END",
+        )
+        .execute(repo.database().pool())
+        .await
+        .unwrap();
+        let result = repo
+            .persist_trusted_device_enrollment(
+                "dev_atomic",
+                new_device("dev:atomic-fp"),
+                NewConnectSession {
+                    device_id: "dev_atomic".to_string(),
+                    environment_id: "env-1".to_string(),
+                    noise_session_id: "noise-atomic".to_string(),
+                    transcript_hash: "transcript".to_string(),
+                    route_kind: "relay-ws".to_string(),
+                    remote_addr_hash: None,
+                    protocol_version: 1,
+                    expires_at: None,
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        let devices: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM connect_devices WHERE id = 'dev_atomic'")
+                .fetch_one(repo.database().pool())
+                .await
+                .unwrap();
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM connect_sessions WHERE device_id = 'dev_atomic'",
+        )
+        .fetch_one(repo.database().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            devices, 0,
+            "a failed session insert must roll back the trusted device row"
+        );
+        assert_eq!(sessions, 0);
     }
 }
