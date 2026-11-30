@@ -1,14 +1,15 @@
-import { useEffect, useState } from 'react';
-import { GitBranch, HeartHandshake, ListChecks, Menu, ShieldCheck, ShieldQuestion, Shrink, Sparkles, Sunrise } from 'lucide-react';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { CheckCircle2, Clock3, GitBranch, HeartHandshake, ListChecks, Loader2, Menu, Pin, ShieldCheck, ShieldQuestion, Shrink, Sparkles, Sunrise, X } from 'lucide-react';
+import { useDismissable } from '../../hooks/useDismissable';
 import { cx, percent, statusLabel } from '../../lib/utils';
 import { accessPolicyLabel, ACCESS_POLICY_LABELS, activeSandboxTierLabel, providerColor, sandboxTierShortName } from '../../lib/wire';
 import { useWorkspace, type WorkspaceState } from '../../state/workspace';
-import type { AccessPolicy, DelegatedTask, Thread } from '../../types/protocol';
+import type { AccessPolicy, Thread } from '../../types/protocol';
 import { DropletView } from '../sui-droplet-3d';
 import { StatusDot } from '../ui/primitives';
-import { useOrganizedThread } from './threadOrganization';
+import { threadUnread, useOrganizedThread, useOrganizedThreads, useThreadOrganizeActions } from './threadOrganization';
 import { ThreadOrganizeMenu } from './ThreadOrganizeMenu';
-import { isActiveWorkState, NewThreadControl, ProjectBadge, ThreadExecutionSwitcher } from './ChatThreadControls';
+import { isActiveWorkState, NewThreadControl, ProjectBadge, ThreadExecutionSwitcher, type ThreadMetaDensity } from './ChatThreadControls';
 
 const ACTIVE_TAKEOVER_STATES = new Set(['HANDOFF_PENDING', 'HUMAN_CONTROL', 'RESUME_RECONCILIATION']);
 const ACCESS_POLICY_RANK: Record<AccessPolicy, number> = {
@@ -17,6 +18,8 @@ const ACCESS_POLICY_RANK: Record<AccessPolicy, number> = {
   AUTONOMOUS_PR: 2,
   FULL_AUTO_MERGE: 3,
 };
+
+type HeaderTab = { thread: Thread; label: string };
 
 /** Mirrors Rust `effective_thread_access_policy`: narrower of agent policy and thread ceiling, or WorkspaceOnly in Plan mode. */
 export function effectiveAccessPolicy(agentPolicy: AccessPolicy, thread?: Thread | null): AccessPolicy {
@@ -48,16 +51,244 @@ export function sandboxBadge(
 
 export function threadTabs(threads: Thread[], agentId: string): Array<{ thread: Thread; label: string }> {
   const mine = threads
-    .filter((thread) => thread.agent_id === agentId && thread.relationship_to_parent !== 'subagent')
+    .filter((thread) => thread.agent_id === agentId && thread.relationship_to_parent !== 'subagent' && !thread.archived)
     .sort((a, b) => a.created_at.localeCompare(b.created_at));
   // Only the first root thread is the main chat; every other tab keeps its own title.
   const main = mine.find((thread) => thread.relationship_to_parent === 'root');
   return [
-    ...(main ? [{ thread: main, label: 'Main Chat' }] : []),
+    ...(main ? [{ thread: main, label: 'Main chat' }] : []),
     ...mine
       .filter((thread) => thread.id !== main?.id)
+      .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || a.created_at.localeCompare(b.created_at))
       .map((thread) => ({ thread, label: thread.title.trim() || 'Side thread' })),
   ];
+}
+
+function initialStageWidth(): number {
+  if (typeof window === 'undefined') return 1024;
+  // At md and up the rail and sidebar take about 320px before the tab row even starts.
+  return window.innerWidth >= 768 ? Math.max(320, window.innerWidth - 320) : window.innerWidth;
+}
+
+function densityForWidth(width: number): ThreadMetaDensity {
+  if (width < 430) return 'compact';
+  if (width < 900) return 'reduced';
+  return 'full';
+}
+
+function useElementWidth<T extends HTMLElement>(fallback: number) {
+  const ref = useRef<T>(null);
+  const [width, setWidth] = useState(fallback);
+
+  useEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const measure = () => {
+      const next = node.getBoundingClientRect().width;
+      if (next > 0) setWidth(next);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  return [ref, width] as const;
+}
+
+function ThreadTrustBadge({
+  sandbox,
+  effectivePolicy,
+  policyHint,
+  widest,
+  projectId,
+  density,
+}: {
+  sandbox: ReturnType<typeof sandboxBadge>;
+  effectivePolicy: AccessPolicy;
+  policyHint?: string;
+  widest: boolean;
+  projectId?: string | null;
+  density: ThreadMetaDensity;
+}) {
+  const [open, setOpen] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  useDismissable(open, () => setOpen(false), panelRef, triggerRef);
+
+  const SandboxIcon = sandbox.known ? ShieldCheck : ShieldQuestion;
+  const accessLabel = accessPolicyLabel(effectivePolicy);
+  const tone = !sandbox.known || widest ? 'warn' : 'accent';
+  const summary = `Thread trust: ${sandbox.text}; access ${accessLabel}`;
+
+  return (
+    <div className="relative shrink-0">
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        className={cx(
+          'chip-button h-9 whitespace-nowrap px-2 max-md:min-h-11',
+          density === 'compact' ? 'size-9 px-0 max-md:size-11' : density === 'reduced' ? 'max-w-36' : 'max-w-72',
+        )}
+        data-tone={tone}
+        aria-expanded={open}
+        aria-label={summary}
+        title={`${summary}. ${sandbox.title}`}
+      >
+        <SandboxIcon className="size-3.5 shrink-0" />
+        {density !== 'compact' && <span className="min-w-0 truncate">{sandbox.short}</span>}
+        {density === 'full' && <span className={cx('hidden truncate text-[10px] text-ink-3 xl:inline', widest && 'text-warn')}>· {accessLabel}</span>}
+        {density !== 'full' && <span className="sr-only">Access: {accessLabel}</span>}
+      </button>
+      {open && (
+        <div ref={panelRef} role="group" aria-label="Thread trust details" className="popover-panel absolute top-[calc(100%+6px)] right-0 z-50 w-[min(19rem,calc(100vw-1.5rem))] p-3 max-md:fixed max-md:top-24 max-md:right-3 max-md:left-3 max-md:w-auto">
+          <div className="text-[13px] font-semibold text-ink">Thread trust</div>
+          <div className="mt-2 flex items-start gap-2.5">
+            <SandboxIcon className={cx('mt-0.5 size-4 shrink-0', sandbox.known ? 'text-accent' : 'text-warn')} />
+            <div className="min-w-0">
+              <div className="text-[12.5px] font-medium text-ink">{sandbox.text}</div>
+              <p className="mt-0.5 text-xs leading-relaxed text-ink-3">{sandbox.title}</p>
+            </div>
+          </div>
+          <div className="mt-3 flex items-start gap-2.5 border-t border-line pt-3">
+            <ShieldCheck className={cx('mt-0.5 size-4 shrink-0', widest ? 'text-warn' : 'text-accent')} />
+            <div className="min-w-0">
+              <div className="text-[12.5px] font-medium text-ink">Access: {accessLabel}</div>
+              {policyHint && <p className="mt-0.5 text-xs leading-relaxed text-ink-3">{policyHint}</p>}
+            </div>
+          </div>
+          {projectId && (
+            <div className="mt-3 border-t border-line pt-3">
+              <div className="mb-1.5 text-[11px] font-medium text-ink-3">Project</div>
+              <ProjectBadge projectId={projectId} />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ThreadTabs({
+  agentName,
+  tabs,
+  selectedThreadId,
+  closingThreadId,
+  onSelect,
+  onClose,
+}: {
+  agentName: string;
+  tabs: HeaderTab[];
+  selectedThreadId?: string;
+  closingThreadId: string | null;
+  onSelect: (threadId: string) => void;
+  onClose: (tab: HeaderTab) => void;
+}) {
+  const tabRefs = useRef(new Map<string, HTMLButtonElement>());
+
+  useEffect(() => {
+    if (!selectedThreadId) return;
+    tabRefs.current.get(selectedThreadId)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [selectedThreadId]);
+
+  const activate = (index: number) => {
+    const tab = tabs[index];
+    if (!tab) return;
+    onSelect(tab.thread.id);
+    const button = tabRefs.current.get(tab.thread.id);
+    button?.focus();
+    button?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  };
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    let current = tabs.findIndex((tab) => tabRefs.current.get(tab.thread.id) === activeElement);
+    if (current < 0) {
+      const ownerId = activeElement?.closest<HTMLElement>('[data-tab-owner]')?.dataset.tabOwner;
+      current = tabs.findIndex((tab) => tab.thread.id === ownerId);
+    }
+    if (current < 0) return;
+    event.preventDefault();
+    const next = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? tabs.length - 1
+        : (current + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    activate(next);
+  };
+
+  return (
+    <div className="tab-strip flex min-w-0 flex-1 items-stretch overflow-x-auto">
+      <div role="tablist" aria-label={`${agentName} threads`} onKeyDown={onKeyDown} className="flex min-w-max items-stretch gap-1 pr-2">
+        {tabs.map((tab) => {
+          const selected = tab.thread.id === selectedThreadId;
+          const closeable = tab.thread.relationship_to_parent !== 'root';
+          const unread = threadUnread(tab.thread);
+          const states = [
+            tab.thread.pinned ? 'pinned' : null,
+            tab.thread.snoozed_until ? 'snoozed' : null,
+            tab.thread.settled_at ? 'settled' : null,
+            unread ? 'unread' : null,
+            tab.thread.archived ? 'archived' : null,
+          ].filter(Boolean).join(', ');
+          const title = `${tab.label}${tab.thread.worktree_branch ? ` — ${tab.thread.worktree_branch}` : ''}${states ? ` — ${states}` : ''}`;
+          const closing = closingThreadId === tab.thread.id;
+          return (
+            <div key={tab.thread.id} data-tab-owner={tab.thread.id} className="group relative flex shrink-0 items-stretch" role="presentation">
+              <button
+                ref={(node) => {
+                  if (node) tabRefs.current.set(tab.thread.id, node);
+                  else tabRefs.current.delete(tab.thread.id);
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-label={`${tab.label}${states ? `, ${states}` : ''}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => onSelect(tab.thread.id)}
+                title={title}
+                className={cx(
+                  'relative flex min-h-10 shrink-0 items-center gap-1.5 rounded-t-lg px-2.5 text-[12.5px] whitespace-nowrap transition-colors max-md:min-h-11',
+                  closeable && 'pr-8 max-md:pr-10',
+                  selected ? 'bg-surface font-semibold text-ink' : 'font-medium text-ink-3 hover:bg-hover hover:text-ink',
+                )}
+              >
+                {tab.thread.relationship_to_parent === 'fork' && <GitBranch className="size-3 shrink-0 text-ink-3" aria-hidden />}
+                <span>{tab.label}</span>
+                {tab.thread.pinned && <Pin className="size-3 shrink-0 text-accent" aria-hidden />}
+                {tab.thread.snoozed_until && <Clock3 className="size-3 shrink-0 text-ink-3" aria-hidden />}
+                {tab.thread.settled_at && <CheckCircle2 className="size-3 shrink-0 text-good" aria-hidden />}
+                {unread && <span className="size-1.5 shrink-0 rounded-full bg-accent-bright" aria-hidden />}
+                {tab.thread.archived && <span className="chip ml-0.5" data-tone="warn">Archived</span>}
+                {selected && <span className="absolute inset-x-1 bottom-0 h-0.5 rounded-full bg-accent-bright" aria-hidden />}
+              </button>
+              {closeable && (
+                <button
+                  type="button"
+                  onClick={() => onClose(tab)}
+                  disabled={closingThreadId !== null}
+                  aria-label={`Close ${tab.label}`}
+                  title="Archive this side thread; reopen it from thread actions"
+                  className="absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-center max-md:w-11 text-ink-3 opacity-0 pointer-events-none transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 max-md:pointer-events-auto max-md:opacity-100"
+                >
+                  <span className="grid size-5 place-items-center rounded-full border border-line bg-raised shadow-sm transition-colors hover:text-ink">
+                    {closing ? <Loader2 className="size-3 animate-spin" /> : <X className="size-3" />}
+                  </span>
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export function ChatHeader() {
@@ -74,10 +305,19 @@ export function ChatHeader() {
     notify,
   } = useWorkspace();
   const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const [closingThreadId, setClosingThreadId] = useState<string | null>(null);
+  const organizedThreads = useOrganizedThreads(state.threads);
   const agent = state.agents.find((item) => item.id === state.selectedAgentId);
-  const tabs = agent ? threadTabs(state.threads, agent.id) : [];
-  const canonicalThread = agent ? state.threads.find((item) => item.id === state.selectedThreadId) ?? tabs[0]?.thread : undefined;
+  const activeTabs = agent ? threadTabs(organizedThreads, agent.id) : [];
+  const selectedForAgent = agent ? organizedThreads.find((item) => item.id === state.selectedThreadId && item.agent_id === agent.id) : undefined;
+  const tabs = selectedForAgent && !activeTabs.some((tab) => tab.thread.id === selectedForAgent.id)
+    ? [...activeTabs, { thread: selectedForAgent, label: selectedForAgent.title.trim() || 'Archived thread' }]
+    : activeTabs;
+  const canonicalThread = selectedForAgent ?? activeTabs[0]?.thread;
   const thread = useOrganizedThread(canonicalThread);
+  const [tabRowRef, tabRowWidth] = useElementWidth<HTMLDivElement>(initialStageWidth());
+  const density = densityForWidth(tabRowWidth);
+  const { organize } = useThreadOrganizeActions();
 
   useEffect(() => {
     if (state.connectionMode === 'live' && thread) void loadTakeovers(thread.id);
@@ -113,6 +353,20 @@ export function ChatHeader() {
     }
   };
 
+  const closeSideThread = async (tab: HeaderTab) => {
+    if (closingThreadId || tab.thread.relationship_to_parent === 'root') return;
+    const visible = tabs.filter((candidate) => !candidate.thread.archived);
+    const index = visible.findIndex((candidate) => candidate.thread.id === tab.thread.id);
+    const fallback = visible[index + 1] ?? visible[index - 1] ?? visible.find((candidate) => candidate.thread.relationship_to_parent === 'root');
+    setClosingThreadId(tab.thread.id);
+    try {
+      const updated = await organize(tab.thread, { action: 'archive' }, `Closed “${tab.label}”. Reopen it from thread actions.`);
+      if (updated && tab.thread.id === thread?.id && fallback && fallback.thread.id !== tab.thread.id) selectThread(fallback.thread.id);
+    } finally {
+      setClosingThreadId(null);
+    }
+  };
+
   const menu = (
     <button type="button" className="ghost-button -ml-1.5 size-11 shrink-0 md:hidden" onClick={() => setSidebarOpen(true)} aria-label="Open sidebar">
       <Menu className="size-5" />
@@ -138,15 +392,16 @@ export function ChatHeader() {
     : thread && thread.permission_ceiling !== agent.access_policy
       ? `${ACCESS_POLICY_LABELS[effectivePolicy]?.hint ?? ''} Effective ceiling combines agent policy (${accessPolicyLabel(agent.access_policy)}) and thread ceiling (${accessPolicyLabel(thread.permission_ceiling)}).`.trim()
       : ACCESS_POLICY_LABELS[effectivePolicy]?.hint;
+  const currentThreadLabel = thread ? (tabs.find((tab) => tab.thread.id === thread.id)?.label ?? (thread.title.trim() || 'thread')) : 'thread';
 
   return (
-    <header className="z-20 shrink-0 border-b border-line">
+    <header className="z-30 shrink-0 border-b border-line">
       <div className="flex h-[52px] items-center gap-2.5 px-3 md:h-14 md:px-4">
         {menu}
         <button
           type="button"
           onClick={() => openStudio(agent.id)}
-          className="group relative size-10 shrink-0 rounded-xl transition-colors hover:bg-accent-soft"
+          className="group relative size-11 shrink-0 rounded-2xl transition-colors hover:bg-accent-soft md:size-12"
           aria-label={`Customize ${agent.name} in the 3D Droplet Studio`}
           title={`Open 3D Droplet Studio — customize ${agent.name}`}
         >
@@ -169,16 +424,13 @@ export function ChatHeader() {
           </div>
           <div className="mt-0.5 flex min-w-0 items-center gap-1.5 overflow-hidden text-[11.5px] leading-tight whitespace-nowrap text-ink-3">
             <StatusDot status={agent.status} />
-            <span className="text-ink-2">{statusLabel(agent.status)}</span>
+            <span className="min-w-0 truncate text-ink-2" title={statusLabel(agent.status)}>{statusLabel(agent.status)}</span>
             {thread?.interaction_mode === 'plan' && (
               <span className="chip shrink-0" data-tone="iris" title="Plan mode is on: read-only planning and architecture; write and shell tools are held back in Rust">
                 <ListChecks className="size-3" /> Plan
               </span>
             )}
-            <span aria-hidden>·</span>
-            <span className="truncate font-mono text-[11px] max-md:hidden" title={agent.primary_model}>{agent.primary_model}</span>
-            {/* On a phone the access ceiling matters more than the model name. */}
-            <span className={cx('truncate md:hidden', widest && 'font-semibold text-warn')} title={policyHint ?? accessPolicyLabel(effectivePolicy)}>{accessPolicyLabel(effectivePolicy)}</span>
+            <span className="truncate font-mono text-[11px] max-md:hidden" title={agent.primary_model}>· {agent.primary_model}</span>
             {agent.status === 'PAUSED' && (
               <button
                 type="button"
@@ -199,31 +451,35 @@ export function ChatHeader() {
             onClick={() => void startTakeover()}
             disabled={takeoverBusy}
             className="ghost-button size-9 shrink-0 max-md:size-11"
-            aria-label={`Take control of ${thread.title || 'thread'}`}
+            aria-label={`Take control of ${thread.title.trim() || currentThreadLabel}`}
             title="Take human control; Rust holds agent writes while you edit"
           >
             <HeartHandshake className="size-4" />
           </button>
         )}
-        <div className="hidden shrink-0 items-center gap-2 md:flex" title="How full the model’s context window is">
-          <span className="eyebrow hidden lg:inline">Context</span>
-          <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-sunken ring-1 ring-line ring-inset lg:block" role="progressbar" aria-label="Context window used" aria-valuenow={utilization} aria-valuemin={0} aria-valuemax={100}>
-            <div className={cx('h-full rounded-full transition-all', utilization > 75 ? 'bg-[var(--warn-dot)]' : 'bg-accent-bright')} style={{ width: `${utilization}%` }} />
+        {thread && density !== 'compact' && (
+          <div className="flex shrink-0 items-center gap-2" title="How full the model’s context window is">
+            {density === 'full' && <span className="text-[11px] font-medium text-ink-3">Context</span>}
+            {density === 'full' && (
+              <div className="h-1.5 w-16 overflow-hidden rounded-full bg-sunken ring-1 ring-line ring-inset" role="progressbar" aria-label="Context window used" aria-valuenow={utilization} aria-valuemin={0} aria-valuemax={100}>
+                <div className={cx('h-full rounded-full transition-all', utilization > 75 ? 'bg-[var(--warn-dot)]' : 'bg-accent-bright')} style={{ width: `${utilization}%` }} />
+              </div>
+            )}
+            <span className="font-mono text-[11.5px] text-ink-2 tabular-nums">
+              {utilization}%<span className="sr-only"> of context used</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void compactThread()}
+              disabled={!thread || Boolean(state.busy.compact)}
+              className="icon-button h-9 min-w-9 px-2"
+              title="Compact provider context while preserving human-visible history"
+            >
+              <Shrink className="size-3.5" />
+              {density === 'full' && <span>{state.busy.compact ? 'Compacting…' : 'Compact'}</span>}
+            </button>
           </div>
-          <span className="font-mono text-[11.5px] text-ink-2 tabular-nums lg:w-8">
-            {utilization}%<span className="sr-only"> of context used</span>
-          </span>
-          <button
-            type="button"
-            onClick={() => void compactThread()}
-            disabled={!thread || Boolean(state.busy.compact)}
-            className="icon-button h-9 min-w-9 px-2 lg:px-2.5"
-            title="Compact provider context while preserving human-visible history"
-          >
-            <Shrink className="size-3.5" />
-            <span className="max-lg:sr-only">{state.busy.compact ? 'Compacting…' : 'Compact'}</span>
-          </button>
-        </div>
+        )}
         {thread && <ThreadOrganizeMenu thread={thread} />}
       </div>
 
@@ -239,44 +495,22 @@ export function ChatHeader() {
         </div>
       )}
 
-      <div className="flex min-h-11 items-stretch gap-2 px-3 md:min-h-9 md:px-4">
-        <div className="tab-strip flex min-w-0 flex-1 items-stretch gap-1 overflow-x-auto">
-          <nav className="flex shrink-0 items-stretch gap-1" aria-label={`${agent.name} threads`}>
-            {tabs.map((tab) => {
-              const selected = tab.thread.id === thread?.id;
-              return (
-                <button
-                  key={tab.thread.id}
-                  type="button"
-                  onClick={() => selectThread(tab.thread.id)}
-                  aria-current={selected ? 'page' : undefined}
-                  title={tab.thread.worktree_branch ? `${tab.label} — ${tab.thread.worktree_branch}` : tab.label}
-                  className={cx(
-                    'relative flex max-w-48 shrink-0 items-center gap-1.5 px-2 text-[12.5px] transition-colors',
-                    selected ? 'font-semibold text-ink' : 'font-medium text-ink-3 hover:text-ink',
-                  )}
-                >
-                  {tab.thread.relationship_to_parent === 'fork' && <GitBranch className="size-3 shrink-0 text-ink-3" aria-hidden />}
-                  <span className="truncate">{tab.label}</span>
-                  {selected && <span className="absolute inset-x-1 bottom-0 h-0.5 rounded-full bg-accent-bright" aria-hidden />}
-                </button>
-              );
-            })}
-          </nav>
+      <div ref={tabRowRef} className="flex min-h-11 items-stretch gap-1.5 px-2 md:min-h-10 md:px-4">
+        <div className="flex min-w-0 flex-1 items-stretch gap-1">
+          <ThreadTabs
+            agentName={agent.name}
+            tabs={tabs}
+            selectedThreadId={thread?.id}
+            closingThreadId={closingThreadId}
+            onSelect={selectThread}
+            onClose={(tab) => void closeSideThread(tab)}
+          />
           <div className="my-auto flex shrink-0 items-center"><NewThreadControl agent={agent} /></div>
         </div>
-        {/* Outside the scrolling strip, so the trust badge can never be swiped or clipped away. */}
-        <div className="my-auto flex shrink-0 items-center gap-1.5">
-          {thread && <ProjectBadge projectId={thread.project_id} />}
-          {thread && <ThreadExecutionSwitcher thread={thread} agent={agent} />}
-          <span className="chip whitespace-nowrap" data-tone={sandbox.known ? 'accent' : undefined} title={sandbox.title}>
-            {sandbox.known ? <ShieldCheck className="size-3" /> : <ShieldQuestion className="size-3" />}
-            <span className="max-lg:sr-only">{sandbox.text}</span>
-            <span className="lg:hidden" aria-hidden>{sandbox.short}</span>
-          </span>
-          <span className="chip whitespace-nowrap max-md:hidden" data-tone={widest ? 'warn' : undefined} title={policyHint}>
-            Access: {accessPolicyLabel(effectivePolicy)}
-          </span>
+        <div className="my-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
+          {thread && tabRowWidth >= 1000 && <ProjectBadge projectId={thread.project_id} />}
+          {thread && <ThreadExecutionSwitcher thread={thread} density={density} />}
+          {thread && <ThreadTrustBadge sandbox={sandbox} effectivePolicy={effectivePolicy} policyHint={policyHint} widest={widest} projectId={thread.project_id} density={density} />}
         </div>
       </div>
     </header>

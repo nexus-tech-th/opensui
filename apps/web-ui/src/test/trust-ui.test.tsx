@@ -142,15 +142,15 @@ describe('chat honesty', () => {
     expect(daemon.callsTo('POST', '/api/threads/child_1/messages')[0].body).toEqual({ content: 'tests first', mode: 'steer', fresh_context: false });
   });
 
-  it('labels only the first root thread “Main Chat”', async () => {
+  it('labels only the first root thread “Main chat”', async () => {
     daemon.data.threads = [
       thread(),
       thread({ id: 'second_root', title: 'Release notes', created_at: '2026-11-28T10:01:00.000Z' }),
       thread({ id: 'fork_1', title: 'Side quest', relationship_to_parent: 'fork', parent_thread_id: 'live_thread', created_at: '2026-11-28T10:02:00.000Z' }),
     ];
     await renderLive(<ChatHeader />);
-    const tabs = within(screen.getByRole('navigation', { name: 'Rin threads' })).getAllByRole('button').map((tab) => tab.textContent);
-    expect(tabs).toEqual(['Main Chat', 'Release notes', 'Side quest']);
+    const tabs = within(screen.getByRole('tablist', { name: 'Rin threads' })).getAllByRole('tab').map((tab) => tab.textContent);
+    expect(tabs).toEqual(['Main chat', 'Release notes', 'Side quest']);
   });
 });
 
