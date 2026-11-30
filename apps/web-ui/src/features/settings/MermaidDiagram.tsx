@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Check, Code2, Copy, Workflow } from 'lucide-react';
 import { cx } from '../../lib/utils';
 
@@ -45,6 +45,40 @@ interface MermaidLayout {
   height: number;
   horizontal: boolean;
   nodes: PositionedNode[];
+}
+
+const LABEL_LINE_HEIGHT = 14;
+
+function wrapLabelLines(label: string, width: number): string[] {
+  const maxChars = Math.max(10, Math.floor((width - 22) / 7));
+  const lines: string[] = [];
+  let remaining = label.trim().replace(/\s+/g, ' ');
+  while (remaining && lines.length < 3) {
+    if (remaining.length <= maxChars) {
+      lines.push(remaining);
+      remaining = '';
+      break;
+    }
+    const windowText = remaining.slice(0, maxChars + 1);
+    const spaced = windowText.lastIndexOf(' ');
+    const cut = spaced >= Math.floor(maxChars * 0.45) ? spaced : maxChars;
+    lines.push(remaining.slice(0, cut).trimEnd());
+    remaining = remaining.slice(cut).trimStart();
+  }
+  if (remaining && lines.length > 0) {
+    const last = lines[lines.length - 1];
+    lines[lines.length - 1] = `${last.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  }
+  return lines.length ? lines : [''];
+}
+
+function nodeWidthFor(node: MermaidNode): number {
+  return Math.max(88, Math.min(188, node.label.length * 7.4 + 34));
+}
+
+function nodeHeightFor(node: MermaidNode): number {
+  const lines = wrapLabelLines(node.label, nodeWidthFor(node)).length;
+  return Math.max(44, lines * LABEL_LINE_HEIGHT + 18);
 }
 
 const IGNORED_STATEMENT = /^(?:subgraph\b|end\s*$|style\b|classdef\b|class\b|click\b|linkstyle\b|direction\b|acctitle\b|accdescr\b)/i;
@@ -484,23 +518,22 @@ function layoutGraph(graph: MermaidGraph): MermaidLayout {
     layers.set(depth, [...(layers.get(depth) ?? []), node]);
   }
 
-  const nodeHeight = 44;
-  const widthFor = (node: MermaidNode) => Math.max(88, Math.min(188, node.label.length * 7.4 + 34));
-  const maxNodeWidth = Math.max(...graph.nodes.map(widthFor), 88);
+  const maxNodeWidth = Math.max(...graph.nodes.map(nodeWidthFor), 88);
+  const maxNodeHeight = Math.max(...graph.nodes.map(nodeHeightFor), 44);
   const maxLayerSize = Math.max(...Array.from(layers.values()).map((layer) => layer.length), 1);
   const margin = 34;
 
   if (horizontal) {
     const layerPitch = maxNodeWidth + 92;
-    const rowPitch = nodeHeight + 26;
+    const rowPitch = maxNodeHeight + 26;
     const positions: PositionedNode[] = [];
     for (const [depth, layer] of layers) {
       const visualDepth = graph.direction === 'RL' ? maxDepth - depth : depth;
       layer.forEach((node, index) => {
         positions.push({
           ...node,
-          width: widthFor(node),
-          height: nodeHeight,
+          width: nodeWidthFor(node),
+          height: nodeHeightFor(node),
           x: margin + visualDepth * layerPitch,
           y: margin + index * rowPitch + ((maxLayerSize - layer.length) * rowPitch) / 2,
         });
@@ -515,15 +548,15 @@ function layoutGraph(graph: MermaidGraph): MermaidLayout {
   }
 
   const columnPitch = maxNodeWidth + 30;
-  const layerPitch = nodeHeight + 78;
+  const layerPitch = maxNodeHeight + 78;
   const positions: PositionedNode[] = [];
   for (const [depth, layer] of layers) {
     const visualDepth = graph.direction === 'BT' ? maxDepth - depth : depth;
     layer.forEach((node, index) => {
       positions.push({
         ...node,
-        width: widthFor(node),
-        height: nodeHeight,
+        width: nodeWidthFor(node),
+        height: nodeHeightFor(node),
         x: margin + index * columnPitch + ((maxLayerSize - layer.length) * columnPitch) / 2,
         y: margin + visualDepth * layerPitch,
       });
@@ -581,15 +614,24 @@ function NodeShapeView({ node }: { node: PositionedNode }) {
 function MermaidSvg({ graph }: { graph: MermaidGraph }) {
   const layout = layoutGraph(graph);
   const positions = new Map(layout.nodes.map((node) => [node.id, node]));
+  const idSuffix = useId().replace(/[^A-Za-z0-9_-]/g, '');
+  const markerId = `mermaid-arrow-${idSuffix}`;
+  const descriptionId = `mermaid-desc-${idSuffix}`;
+  const description = `Flowchart with ${graph.nodes.length} nodes: ${graph.nodes.map((node) => node.label).join(', ')}.`;
   return (
     <svg
+      width={layout.width}
+      height={layout.height}
       viewBox={`0 0 ${layout.width} ${layout.height}`}
       role="img"
       aria-label="Mermaid architecture diagram"
+      aria-describedby={descriptionId}
       className="mx-auto block h-auto min-w-full max-w-none"
     >
+      <title>Mermaid architecture diagram</title>
+      <desc id={descriptionId}>{description}</desc>
       <defs>
-        <marker id="mermaid-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <marker id={markerId} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
           <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink-3)" />
         </marker>
       </defs>
@@ -608,32 +650,51 @@ function MermaidSvg({ graph }: { graph: MermaidGraph }) {
               stroke="var(--ink-3)"
               strokeWidth={edge.thick ? 2.4 : 1.35}
               strokeDasharray={edge.dashed ? '5 5' : undefined}
-              markerEnd={edge.open ? undefined : 'url(#mermaid-arrow)'}
+              markerEnd={edge.open ? undefined : `url(#${markerId})`}
             />
             {edge.label && (
-              <text x={midX} y={midY - 5} textAnchor="middle" fill="var(--ink-2)" fontSize="11" fontFamily="var(--font-sans)">
+              <text
+                x={midX}
+                y={midY - 5}
+                textAnchor="middle"
+                fill="var(--ink-2)"
+                stroke="var(--surface)"
+                strokeWidth={4}
+                paintOrder="stroke"
+                fontSize="11"
+                fontFamily="var(--font-sans)"
+              >
                 {edge.label}
               </text>
             )}
           </g>
         );
       })}
-      {layout.nodes.map((node) => (
-        <g key={node.id}>
-          <NodeShapeView node={node} />
-          <text
-            x={node.x + node.width / 2}
-            y={node.y + node.height / 2 + 4}
-            textAnchor="middle"
-            fill="var(--ink)"
-            fontSize="12.5"
-            fontWeight="600"
-            fontFamily="var(--font-sans)"
-          >
-            {node.label}
-          </text>
-        </g>
-      ))}
+      {layout.nodes.map((node) => {
+        const lines = wrapLabelLines(node.label, node.width);
+        const firstBaseline = node.y + node.height / 2 + 4 - ((lines.length - 1) * LABEL_LINE_HEIGHT) / 2;
+        return (
+          <g key={node.id}>
+            <title>{node.label}</title>
+            <NodeShapeView node={node} />
+            <text
+              x={node.x + node.width / 2}
+              y={firstBaseline}
+              textAnchor="middle"
+              fill="var(--ink)"
+              fontSize="12.5"
+              fontWeight="600"
+              fontFamily="var(--font-sans)"
+            >
+              {lines.map((line, index) => (
+                <tspan key={`${node.id}-line-${index}`} x={node.x + node.width / 2} y={firstBaseline + index * LABEL_LINE_HEIGHT}>
+                  {line}
+                </tspan>
+              ))}
+            </text>
+          </g>
+        );
+      })}
     </svg>
   );
 }
@@ -654,7 +715,7 @@ export function MermaidDiagram({ source, className }: { source: string; classNam
   };
 
   return (
-    <figure className={cx('overflow-hidden rounded-xl border border-line bg-sunken', className)} data-testid="mermaid-diagram">
+    <figure className={cx('min-w-0 overflow-hidden rounded-xl border border-line bg-sunken', className)} data-testid="mermaid-diagram">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-2.5 py-1.5">
         <span className="chip" data-tone="accent"><Workflow className="size-3" /> architecture flow</span>
         <span className="flex items-center gap-1">
@@ -669,7 +730,7 @@ export function MermaidDiagram({ source, className }: { source: string; classNam
         </span>
       </div>
       {graph && !showSource ? (
-        <div className="overflow-x-auto bg-surface px-3 py-3">
+        <div className="overflow-x-auto overscroll-x-contain bg-surface px-3 py-3">
           <MermaidSvg graph={graph} />
         </div>
       ) : (
@@ -678,6 +739,7 @@ export function MermaidDiagram({ source, className }: { source: string; classNam
           <pre className="overflow-x-auto font-mono text-[11.5px] leading-relaxed text-ink-2"><code>{source}</code></pre>
         </div>
       )}
+      <p className="border-t border-line px-3 py-1.5 text-[11px] text-ink-3 md:hidden">Wide diagrams scroll sideways.</p>
     </figure>
   );
 }
