@@ -341,7 +341,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 24);
+        assert_eq!(migration_count, 25);
 
         let provider_columns = sqlx::query("PRAGMA table_info(provider_instances)")
             .fetch_all(db.pool())

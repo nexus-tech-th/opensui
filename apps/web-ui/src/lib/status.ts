@@ -27,6 +27,7 @@ export function statusTone(status: AgentStatus): { tone: Tone; pulse: boolean } 
 
 /** Lower is more urgent: a held command or a finished diff blocks real work right now. */
 const ATTENTION_PRIORITY: Record<AttentionKind, number> = {
+  DEVICE_PAIRING: 0,
   COMMAND_APPROVAL: 0,
   DIFF_APPROVAL: 1,
   SECRET_REQUEST: 2,

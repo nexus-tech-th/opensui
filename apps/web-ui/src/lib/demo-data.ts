@@ -1709,18 +1709,29 @@ export function createDemoPairingAttention(sessionId: string, deviceName = 'My C
   const label = deviceName.trim() || 'My Companion Phone';
   const deviceId = demoDeviceIdForPairingSession(sessionId);
   const sas = groupPairingCode(crockfordBase32Code(PAIRING_CODE_LENGTH));
+  const createdAt = isoNow();
+  const expiresAt = new Date(Date.parse(createdAt) + 90_000).toISOString();
   return {
     id: `att_pair_${sessionId}`,
     agent_id: 'agent_kori',
     thread_id: null,
     delegated_task_id: null,
-    kind: 'SECRET_REQUEST',
+    kind: 'DEVICE_PAIRING',
     title: 'Approve remote device pairing',
     summary: `Remote device \`${label}\` (${deviceId}) requests scopes task-delegate, read-only. Compare SAS \`${sas}\` on both devices before approving.`,
     options: ['Approve pairing', 'Reject pairing'],
+    context: {
+      type: 'device_pairing',
+      device_id: deviceId,
+      device_label: label,
+      platform: 'ios',
+      requested_scopes: ['read-only', 'task-delegate'],
+      sas,
+      expires_at: expiresAt,
+    },
     resolved_at: null,
     resolution_payload: null,
-    created_at: isoNow(),
+    created_at: createdAt,
   };
 }
 

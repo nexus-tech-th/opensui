@@ -2855,15 +2855,55 @@ impl Database {
         summary: &str,
         options: &[String],
     ) -> DbResult<AttentionItem> {
+        self.create_attention_item_with_context(
+            agent_id,
+            thread_id,
+            delegated_task_id,
+            kind,
+            title,
+            summary,
+            options,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_attention_item_with_context(
+        &self,
+        agent_id: &str,
+        thread_id: Option<&str>,
+        delegated_task_id: Option<&str>,
+        kind: AttentionKind,
+        title: &str,
+        summary: &str,
+        options: &[String],
+        context: Option<serde_json::Value>,
+    ) -> DbResult<AttentionItem> {
         let now = Utc::now();
         let id = format!("att_{}", Uuid::new_v4().simple());
         let opts_json = serde_json::to_string(options)?;
+        let mut context = context;
+        if context
+            .as_ref()
+            .and_then(|value| value.get("type"))
+            .and_then(|value| value.as_str())
+            == Some("device_pairing")
+        {
+            if let Some(object) = context.as_mut().and_then(|value| value.as_object_mut()) {
+                object.insert(
+                    "expires_at".into(),
+                    serde_json::json!((now + chrono::Duration::seconds(90)).to_rfc3339()),
+                );
+            }
+        }
+        let context_json = context.as_ref().map(serde_json::to_string).transpose()?;
 
         sqlx::query(
             r#"
             INSERT INTO attention_items (
-                id, agent_id, thread_id, delegated_task_id, kind, title, summary, options_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, agent_id, thread_id, delegated_task_id, kind, title, summary, options_json, context_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -2874,6 +2914,7 @@ impl Database {
         .bind(title)
         .bind(summary)
         .bind(&opts_json)
+        .bind(&context_json)
         .bind(now.to_rfc3339())
         .execute(self.pool())
         .await?;
@@ -2887,6 +2928,7 @@ impl Database {
             title: title.to_string(),
             summary: summary.to_string(),
             options: options.to_vec(),
+            context,
             resolved_at: None,
             resolution_payload: None,
             created_at: now,
@@ -2926,7 +2968,7 @@ impl Database {
         }
         let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE attention_items SET resolved_at = ?, resolution_payload = ? WHERE id = ? AND resolved_at IS NULL",
         )
         .bind(&now)
@@ -2934,6 +2976,11 @@ impl Database {
         .bind(attention_id)
         .execute(self.pool())
         .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::InvalidTimestamp(format!(
+                "attention item {attention_id} is already resolved"
+            )));
+        }
         self.get_attention_item(attention_id).await
     }
 
@@ -3593,6 +3640,7 @@ fn row_to_outbox(row: sqlx::sqlite::SqliteRow) -> DbResult<OutboxEffect> {
 fn row_to_attention(row: sqlx::sqlite::SqliteRow) -> DbResult<AttentionItem> {
     let opts_s: String = row.try_get("options_json")?;
     let res_s: Option<String> = row.try_get("resolution_payload")?;
+    let context_s: Option<String> = row.try_get("context_json")?;
     Ok(AttentionItem {
         id: row.try_get("id")?,
         agent_id: row.try_get("agent_id")?,
@@ -3602,6 +3650,7 @@ fn row_to_attention(row: sqlx::sqlite::SqliteRow) -> DbResult<AttentionItem> {
         title: row.try_get("title")?,
         summary: row.try_get("summary")?,
         options: serde_json::from_str(&opts_s)?,
+        context: context_s.as_deref().map(serde_json::from_str).transpose()?,
         resolved_at: parse_opt_dt(row.try_get("resolved_at")?)?,
         resolution_payload: res_s.as_deref().map(serde_json::from_str).transpose()?,
         created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
@@ -4254,4 +4303,48 @@ mod tests {
             Err(DbError::InvalidInput(_))
         ));
     }
+    #[tokio::test]
+    async fn attention_context_round_trips_and_double_resolve_cannot_succeed_twice() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        let context = serde_json::json!({
+            "type":"device_pairing",
+            "device_id":"dev_context",
+            "device_label":"Pocket Phone",
+            "platform":"android",
+            "requested_scopes":["task-delegate"],
+            "sas":"AAAA-BBBB-CCCC"
+        });
+        let item = db
+            .create_attention_item_with_context(
+                &agent.id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "Remote device `Pocket Phone` (dev_context) requests scopes task-delegate. Compare SAS `AAAA-BBBB-CCCC` on both devices before approving.",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(context.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(item.kind, AttentionKind::DevicePairing);
+        let persisted = db.get_attention_item(&item.id).await.unwrap();
+        let persisted_context = persisted.context.clone().unwrap();
+        assert_eq!(persisted_context["device_id"], "dev_context");
+        assert_eq!(persisted_context["sas"], "AAAA-BBBB-CCCC");
+        let expires = DateTime::parse_from_rfc3339(persisted_context["expires_at"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(expires, persisted.created_at + chrono::Duration::seconds(90));
+
+        let (first, second) = tokio::join!(
+            db.resolve_attention_item(&item.id, serde_json::json!({"choice":"Approve pairing"})),
+            db.resolve_attention_item(&item.id, serde_json::json!({"choice":"Approve pairing"})),
+        );
+        assert_ne!(first.is_ok(), second.is_ok(), "exactly one concurrent resolve may succeed");
+        let err = if first.is_err() { first.unwrap_err() } else { second.unwrap_err() };
+        assert!(err.to_string().contains("already resolved"));
+    }
+
 }

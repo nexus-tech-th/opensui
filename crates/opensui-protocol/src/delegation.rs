@@ -146,6 +146,7 @@ pub enum AttentionKind {
     SecretRequest,
     BuildBlocker,
     CommandApproval,
+    DevicePairing,
 }
 
 impl AttentionKind {
@@ -156,6 +157,7 @@ impl AttentionKind {
             Self::SecretRequest => "SECRET_REQUEST",
             Self::BuildBlocker => "BUILD_BLOCKER",
             Self::CommandApproval => "COMMAND_APPROVAL",
+            Self::DevicePairing => "DEVICE_PAIRING",
         }
     }
 
@@ -165,6 +167,7 @@ impl AttentionKind {
             "ARCHITECTURE_QUESTION" => Self::ArchitectureQuestion,
             "SECRET_REQUEST" => Self::SecretRequest,
             "COMMAND_APPROVAL" => Self::CommandApproval,
+            "DEVICE_PAIRING" => Self::DevicePairing,
             _ => Self::BuildBlocker,
         }
     }
@@ -181,6 +184,8 @@ pub struct AttentionItem {
     pub title: String,
     pub summary: String,
     pub options: Vec<String>,
+    #[serde(default)]
+    pub context: Option<serde_json::Value>,
     pub resolved_at: Option<DateTime<Utc>>,
     pub resolution_payload: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,

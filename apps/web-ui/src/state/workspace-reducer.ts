@@ -115,6 +115,8 @@ export interface WorkspaceState {
   threadStatus: Record<string, ThreadLoadState>;
   threadErrors: Record<string, string>;
   activePairing: ActivePairingSession | null;
+  pairingPollError: 'auth' | 'failed' | null;
+  pairingPollRetryNonce: number;
   /** The last local pairing outcome. It contains no QR URI, short code, PSK, or pre-handshake SAS. */
   pairingEnd: PairingSessionEnd | null;
   pendingSends: PendingSend[];
@@ -201,6 +203,8 @@ export type Action =
   | { type: 'start-pairing'; pairing: ConnectPairingSessionDto; baselineDeviceIds: string[] }
   | { type: 'pairing-device-approved'; deviceId: string }
   | { type: 'end-pairing'; reason: PairingEndReason; deviceId?: string | null }
+  | { type: 'set-pairing-poll-error'; error: 'auth' | 'failed' | null }
+  | { type: 'retry-pairing-poll' }
   | { type: 'set-connect-devices'; devices: ConnectDeviceDto[] }
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
@@ -243,6 +247,8 @@ export function createInitialWorkspaceState(): WorkspaceState {
     threadStatus: {},
     threadErrors: {},
     activePairing: null,
+    pairingPollError: null,
+    pairingPollRetryNonce: 0,
     pairingEnd: null,
     pendingSends: [],
     busy: {},
@@ -385,14 +391,17 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
   }
   for (const id of Object.keys(result.threadErrors)) threadStatus[id] = 'error';
   const studioOpen = state.studioOpen && (sameWorld || state.connectionMode === 'connecting');
+  const samePairingWorld = sameWorld || (state.connectionMode === 'live' && mode === 'locked');
   return {
     ...state,
     ...snapshot,
     messagesByThread,
     // Demo artefacts must not survive a switch to the live daemon, and vice versa.
     prGuidesById: sameWorld ? state.prGuidesById : {},
-    activePairing: sameWorld ? state.activePairing : null,
-    pairingEnd: sameWorld ? state.pairingEnd : null,
+    activePairing: samePairingWorld ? state.activePairing : null,
+    pairingPollError: samePairingWorld ? state.pairingPollError : null,
+    pairingPollRetryNonce: samePairingWorld ? state.pairingPollRetryNonce : 0,
+    pairingEnd: samePairingWorld ? state.pairingEnd : null,
     pendingSends,
     vaultReceipts: sameWorld ? state.vaultReceipts : {},
     connectionMode: mode,
@@ -645,6 +654,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           approvedDeviceId: null,
         },
         pairingEnd: null,
+        pairingPollError: null,
       };
     case 'pairing-device-approved':
       if (!state.activePairing) return state;
@@ -665,6 +675,10 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
         },
       };
     }
+    case 'set-pairing-poll-error':
+      return { ...state, pairingPollError: action.error };
+    case 'retry-pairing-poll':
+      return { ...state, pairingPollError: null, pairingPollRetryNonce: state.pairingPollRetryNonce + 1 };
     case 'set-connect-devices':
       return { ...state, connectDevices: action.devices };
     case 'upsert-connect-device':

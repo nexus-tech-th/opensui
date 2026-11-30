@@ -617,10 +617,11 @@ describe('LINE project confirmations', () => {
   it('renders daemon pairing approvals as guarded approval cards, never as secret requests', async () => {
     daemon.data.attention = [attention({
       id: 'att_pairing_inbox',
-      kind: 'SECRET_REQUEST',
+      kind: 'DEVICE_PAIRING',
       thread_id: null,
       title: 'Approve remote device pairing',
       summary: 'Remote device `Pocket Phone` (dev_pair) requests scopes task-delegate. Compare SAS `AAAA-BBBB-CCCC` on both devices before approving.',
+      context: { type: 'device_pairing', device_id: 'dev_pair', device_label: 'Pocket Phone', platform: 'android', requested_scopes: ['task-delegate'], sas: 'AAAA-BBBB-CCCC', expires_at: new Date(Date.now() + 90_000).toISOString() },
       options: ['Approve pairing', 'Reject pairing'],
       created_at: new Date().toISOString(),
     })];
@@ -630,7 +631,7 @@ describe('LINE project confirmations', () => {
     const card = (await screen.findByText('Approve remote device pairing')).closest('article')!;
     expect(within(card).getByText('Device pairing')).toBeTruthy();
     expect(within(card).getByText('AAAA-BBBB-CCCC')).toBeTruthy();
-    expect(within(card).getByText(/Approval window closes in 1:30/)).toBeTruthy();
+    expect(within(card).getByText(/About 1:30 left/)).toBeTruthy();
     expect(within(card).queryByLabelText(/Secret value for/)).toBeNull();
     expect(within(card).queryByText(/vault/i)).toBeNull();
     expect(within(card).queryByText(/Never type or paste passwords, tokens, or keys here/)).toBeNull();
