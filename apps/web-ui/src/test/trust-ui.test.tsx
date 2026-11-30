@@ -270,23 +270,25 @@ describe('connect & pairing', () => {
     expect((screen.getByLabelText('Device name') as HTMLInputElement).value).toBe(DEFAULT_DEVICE_NAME);
     expect(DEFAULT_DEVICE_NAME).toBe('My Companion Phone');
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Pair Mobile / Companion Device' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
     });
     expect(screen.getByTestId('pairing-code').textContent).toBe('0123-4567-89AB');
     expect(screen.getByText('12-character pairing code')).toBeTruthy();
     expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
     // Text, attributes, titles: the whole serialised DOM.
     expect(document.body.innerHTML).not.toMatch(/psk=|TOPSECRETPSK|opensui:\/\//);
-    expect(screen.getByText(/Compare SAS once paired device completes handshake/)).toBeTruthy();
+    expect(screen.getByText(/compare the safety code after it completes/i)).toBeTruthy();
     expect(document.body.textContent).not.toContain('PRE-HANDSHAKE-VALUE');
 
-    const complete = screen.getByRole('button', { name: 'Complete / Verify Pairing' }) as HTMLButtonElement;
+    const complete = screen.getByRole('button', { name: 'Complete pairing' }) as HTMLButtonElement;
     expect(complete.disabled).toBe(true);
     fireEvent.change(screen.getByLabelText('Code on the paired device'), { target: { value: '0123456789ab' } });
     await act(async () => {
       fireEvent.click(complete);
     });
-    await screen.findByText('AAAA-BBBB-CCCC');
+    await screen.findByText('AAAA');
+    expect(screen.getByText('BBBB')).toBeTruthy();
+    expect(screen.getByText('CCCC')).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/connect/pair/complete')).toHaveLength(1);
     expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
   });

@@ -126,7 +126,7 @@ describe('RemoteSshServersCard browser fallback', () => {
   it('shows the copyable headless-server one-liner and never calls desktop SSH IPC', async () => {
     render(<RemoteSshServersCard />);
 
-    expect(screen.getByText('Remote Servers (SSH)')).toBeTruthy();
+    expect(screen.getByText('Remote SSH servers')).toBeTruthy();
     expect(screen.getByText(/macOS \(\.dmg\) and Linux/)).toBeTruthy();
     expect(screen.getByTestId('browser-install-command').textContent).toBe(SSH_SERVER_INSTALL_COMMAND);
     expect(screen.getByTestId('browser-install-command').textContent).toBe(
@@ -156,12 +156,12 @@ describe('RemoteSshServersCard desktop mode', () => {
     expect(within(card).getByText('deploy@build.example.com:2222')).toBeTruthy();
     expect(within(card).getByText(/ProxyJump bastion/)).toBeTruthy();
     expect(within(card).getByText('key id_ed25519')).toBeTruthy();
-    expect(document.body.textContent).not.toContain('/home/alice/.ssh/id_ed25519');
+    expect(document.body.innerHTML).not.toContain('/home/alice/.ssh/id_ed25519');
 
-    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Check server' }));
     await waitFor(() => expect(vi.mocked(probeSshHost)).toHaveBeenCalledWith('builder'));
     expect(await within(card).findByText('Linux x86_64 • systemd')).toBeTruthy();
-    expect(within(card).getByText('Installed v0.1.0 (Running)')).toBeTruthy();
+    expect(within(card).getByText('installed v0.1.0 (running)')).toBeTruthy();
     expect(within(card).getByText('mode: server')).toBeTruthy();
   });
 
@@ -182,7 +182,7 @@ describe('RemoteSshServersCard desktop mode', () => {
     renderDesktop();
     const card = await hostCard();
 
-    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Check server' }));
     expect(await within(card).findByText('needs SSH access')).toBeTruthy();
     expect(within(card).getByText(/Add the key to ssh-agent/)).toBeTruthy();
   });
@@ -195,8 +195,8 @@ describe('RemoteSshServersCard desktop mode', () => {
     const card = await hostCard();
 
     expect(within(card).queryByRole('button', { name: 'Install OpenSUI' })).toBeNull();
-    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
-    await within(card).findByText('Not installed yet');
+    fireEvent.click(within(card).getByRole('button', { name: 'Check server' }));
+    await within(card).findByText('not installed yet');
     fireEvent.click(within(card).getByText('Advanced install options'));
     const systemdToggle = within(card).getByLabelText('Install systemd service');
     expect((systemdToggle as HTMLInputElement).checked).toBe(true);
@@ -246,8 +246,8 @@ describe('RemoteSshServersCard desktop mode', () => {
     renderDesktop();
     const card = await hostCard();
 
-    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
-    await within(card).findByText('Not installed yet');
+    fireEvent.click(within(card).getByRole('button', { name: 'Check server' }));
+    await within(card).findByText('not installed yet');
     fireEvent.click(within(card).getByRole('button', { name: 'Install OpenSUI' }));
     await waitFor(() => expect(vi.mocked(installOpensuiOverSsh)).toHaveBeenCalled());
     act(() => {
@@ -275,9 +275,9 @@ describe('RemoteSshServersCard desktop mode', () => {
     renderDesktop();
     const card = await hostCard();
 
-    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
-    await within(card).findByText('Installed v0.1.0 (Running)');
-    fireEvent.click(within(card).getByRole('button', { name: 'Connect Tunnel' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Check server' }));
+    await within(card).findByText('installed v0.1.0 (running)');
+    fireEvent.click(within(card).getByRole('button', { name: 'Connect tunnel' }));
     await waitFor(() => expect(vi.mocked(startSshTunnel)).toHaveBeenCalledWith({ target: 'builder' }));
     expect(await within(card).findByText('http://127.0.0.1:4510')).toBeTruthy();
     expect(within(card).getByText('local port 4510 forwards to remote port 4310')).toBeTruthy();
@@ -309,9 +309,9 @@ describe('RemoteSshServersCard desktop mode', () => {
     const card = await hostCard();
     await waitFor(() => expect(vi.mocked(listSshTunnels)).toHaveBeenCalledTimes(1));
 
-    fireEvent.click(within(card).getByRole('button', { name: 'Check Server' }));
-    await within(card).findByText('Installed v0.1.0 (Running)');
-    fireEvent.click(within(card).getByRole('button', { name: 'Connect Tunnel' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Check server' }));
+    await within(card).findByText('installed v0.1.0 (running)');
+    fireEvent.click(within(card).getByRole('button', { name: 'Connect tunnel' }));
     await waitFor(() => expect(vi.mocked(startSshTunnel)).toHaveBeenCalledWith({ target: 'builder' }));
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(vi.mocked(listSshTunnels)).toHaveBeenCalledTimes(2));
@@ -348,7 +348,7 @@ describe('RemoteSshServersCard desktop mode', () => {
     renderDesktop([]);
     await screen.findByText('No SSH hosts yet');
     const input = screen.getByLabelText('Custom host');
-    const addButton = screen.getByRole('button', { name: 'Add Custom Host' });
+    const addButton = screen.getByRole('button', { name: 'Add custom host' });
 
     fireEvent.click(addButton);
     expect(await screen.findByText('Enter a host like user@example.com.')).toBeTruthy();
@@ -362,9 +362,48 @@ describe('RemoteSshServersCard desktop mode', () => {
     expect(await screen.findByText(/Targets cannot start with '-'/)).toBeTruthy();
     expect(screen.queryByLabelText('SSH host -unsafe-option')).toBeNull();
 
+    fireEvent.change(input, { target: { value: 'host;rm-rf' } });
+    fireEvent.click(addButton);
+    expect(await screen.findByText(/letters, digits/)).toBeTruthy();
+    expect(screen.queryByLabelText('SSH host host;rm-rf')).toBeNull();
+
     fireEvent.change(input, { target: { value: 'ops@example.net' } });
     fireEvent.click(addButton);
     expect(await screen.findByRole('heading', { name: 'ops@example.net' })).toBeTruthy();
     expect(screen.queryByText(/Targets cannot start/)).toBeNull();
+  });
+
+  it('edits a custom host target and discards stale host state', async () => {
+    renderDesktop([]);
+    await screen.findByText('No SSH hosts yet');
+    fireEvent.change(screen.getByLabelText('Custom host'), { target: { value: 'ops@example.net' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add custom host' }));
+    const card = await hostCard('ops@example.net');
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Edit host' }));
+    fireEvent.change(screen.getByLabelText('Edit custom host'), { target: { value: 'deploy@example.net' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save host' }));
+    expect(await screen.findByRole('heading', { name: 'deploy@example.net' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'ops@example.net' })).toBeNull();
+  });
+
+  it('turns host-key failures into explicit verification guidance without weakening strict checking', async () => {
+    renderDesktop();
+    vi.mocked(probeSshHost).mockResolvedValue({
+      ...reachableProbe,
+      reachable: false,
+      opensui_installed: false,
+      daemon_running: false,
+      error: 'Host key verification failed',
+      hint: 'The host key is absent from known_hosts. Verify the fingerprint in a terminal before connecting.',
+    });
+    const card = await hostCard();
+    fireEvent.click(within(card).getByRole('button', { name: 'Check server' }));
+
+    expect(await within(card).findByText('Verify the host key before connecting')).toBeTruthy();
+    expect(within(card).getByText(/never trusts a new or changed key silently/)).toBeTruthy();
+    expect(within(card).getByText('ssh builder')).toBeTruthy();
+    expect(within(card).getByRole('button', { name: 'Copy ssh command' })).toBeTruthy();
+    expect(document.body.textContent).not.toContain('accept-new');
   });
 });
