@@ -42,6 +42,8 @@ After the daemon is running, open the Web UI or desktop app and go to **Settings
 2. Use **Open in Browser** when the current device can open the provider authorization page, or **Copy Link** to move that link to another trusted device. If the provider uses a device-code flow, copy the code shown in the **Device Code** chip into the provider page.
 3. For a headless or remote VPS, the final browser redirect may point at a loopback port that exists only on the daemon host. Copy the full callback URL and paste it into **Paste Callback URL**. OpenSUI's loopback OAuth Tunnel validates the callback transaction and replays it only to the registered `http://127.0.0.1:<port>/callback` on the daemon host — no SSH port forwarding or manual terminal login is required.
 
+Each managed CLI turn gets a private copy of the selected account’s credential files. Signing in to a different account affects subsequent turns. If the provider expires the managed login, sign in again under **Providers & Accounts**. Tokens refreshed inside a running turn stay with that turn.
+
 ### 2. Vault API Keys
 
 Choose API-key authentication and paste the key once. Keys such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and `DEVIN_API_KEY` are stored write-only through `opensui-vault`; raw values are never persisted in SQLite, transcripts, or logs, and the UI does not read them back after saving.

@@ -520,6 +520,7 @@ fn looks_like_high_entropy_token(val: &str) -> bool {
 fn register_json_auth_secrets(
     value: &serde_json::Value,
     parent_key: Option<&str>,
+    credential_container: bool,
     redaction: &RedactionRegistry,
 ) {
     match value {
@@ -534,18 +535,23 @@ fn register_json_auth_secrets(
             let key_non_secret = parent_key
                 .map(|k| is_non_secret_auth_metadata_key(&k.to_ascii_lowercase()))
                 .unwrap_or(false);
-            if key_sensitive || (!key_non_secret && looks_like_high_entropy_token(trimmed)) {
+            if key_sensitive
+                || (!key_non_secret
+                    && (credential_container || looks_like_high_entropy_token(trimmed)))
+            {
                 redaction.register_secret(trimmed);
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                register_json_auth_secrets(item, parent_key, redaction);
+                register_json_auth_secrets(item, parent_key, credential_container, redaction);
             }
         }
         serde_json::Value::Object(map) => {
+            let credential_container = credential_container
+                || parent_key.is_some_and(|key| is_sensitive_auth_key(&key.to_ascii_lowercase()));
             for (k, v) in map {
-                register_json_auth_secrets(v, Some(k.as_str()), redaction);
+                register_json_auth_secrets(v, Some(k.as_str()), credential_container, redaction);
             }
         }
         _ => {}
@@ -555,12 +561,12 @@ fn register_json_auth_secrets(
 /// Extract credential/token values from copied provider auth files and register them into
 /// the turn-local `fork_ephemeral()` redaction registry so echoed OAuth/refresh tokens can
 /// never persist into transcripts, deltas, or error logs.
-fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
+pub fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return;
     };
     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
-        register_json_auth_secrets(&parsed, None, redaction);
+        register_json_auth_secrets(&parsed, None, false, redaction);
         return;
     }
     for line in text.lines() {
@@ -576,6 +582,28 @@ fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
         } else if looks_like_high_entropy_token(trimmed) {
             redaction.register_secret(trimmed);
         }
+    }
+}
+
+/// Credential paths relative to the CLI home for managed and host-auth execution.
+pub fn provider_cli_auth_files(provider_id: &str) -> &'static [&'static str] {
+    match provider_id.strip_prefix("acp:").unwrap_or(provider_id) {
+        "claude-code" => &[".claude/.credentials.json", ".claude.json"],
+        "codex" => &[".codex/auth.json"],
+        "opencode" => &[".local/share/opencode/auth.json"],
+        "gemini" => &[".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
+        "devin" => &[
+            ".local/share/devin/credentials.toml",
+            ".devin/auth.json",
+            ".devin/credentials.json",
+            ".devin/cli/auth.json",
+            ".devin/cli/credentials.json",
+            ".config/devin/auth.json",
+            ".config/devin/credentials.json",
+            ".config/devin/cli/auth.json",
+            ".config/devin/cli/credentials.json",
+        ],
+        _ => &[],
     }
 }
 
@@ -779,73 +807,14 @@ impl EphemeralSandboxHome {
         }
         if allow_host_auth_files {
             if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
-                match provider {
-                    "claude-code" => {
-                        copy_regular_auth_file(
-                            &host_home.join(".claude/.credentials.json"),
-                            &root.join(".claude/.credentials.json"),
-                            redaction,
-                        );
-                        copy_sanitized_claude_json(
-                            &host_home.join(".claude.json"),
-                            &root.join(".claude.json"),
-                            redaction,
-                        );
+                for rel in provider_cli_auth_files(provider) {
+                    let source = host_home.join(rel);
+                    let destination = root.join(rel);
+                    if *rel == ".claude.json" {
+                        copy_sanitized_claude_json(&source, &destination, redaction);
+                    } else {
+                        copy_regular_auth_file(&source, &destination, redaction);
                     }
-                    "codex" => {
-                        copy_regular_auth_file(
-                            &host_home.join(".codex/auth.json"),
-                            &root.join(".codex/auth.json"),
-                            redaction,
-                        );
-                    }
-                    "opencode" => {
-                        copy_regular_auth_file(
-                            &host_home.join(".local/share/opencode/auth.json"),
-                            &root.join(".local/share/opencode/auth.json"),
-                            redaction,
-                        );
-                    }
-                    "gemini" => {
-                        copy_regular_auth_file(
-                            &host_home.join(".gemini/oauth_creds.json"),
-                            &root.join(".gemini/oauth_creds.json"),
-                            redaction,
-                        );
-                        copy_regular_auth_file(
-                            &host_home.join(".gemini/google_accounts.json"),
-                            &root.join(".gemini/google_accounts.json"),
-                            redaction,
-                        );
-                    }
-                    "devin" => {
-                        // Devin CLI versions have used both the legacy `~/.devin` root and
-                        // XDG `~/.config/devin`. Copy only small regular auth/credential
-                        // files, never config/hooks/MCP files that can execute or exfiltrate.
-                        for (host_rel, sandbox_rel) in [
-                            (".devin/auth.json", ".devin/auth.json"),
-                            (".devin/credentials.json", ".devin/credentials.json"),
-                            (".devin/cli/auth.json", ".devin/cli/auth.json"),
-                            (".devin/cli/credentials.json", ".devin/cli/credentials.json"),
-                            (".config/devin/auth.json", ".config/devin/auth.json"),
-                            (
-                                ".config/devin/credentials.json",
-                                ".config/devin/credentials.json",
-                            ),
-                            (".config/devin/cli/auth.json", ".config/devin/cli/auth.json"),
-                            (
-                                ".config/devin/cli/credentials.json",
-                                ".config/devin/cli/credentials.json",
-                            ),
-                        ] {
-                            copy_regular_auth_file(
-                                &host_home.join(host_rel),
-                                &root.join(sandbox_rel),
-                                redaction,
-                            );
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -3388,12 +3357,18 @@ mod tests {
         }"#;
         register_auth_file_secrets(gemini_oauth, &reg);
         register_auth_file_secrets(opencode_auth, &reg);
+        register_auth_file_secrets(
+            br#"{"credentials":{"value":"fixture-letters"},"key":"fixture-apikey"}"#,
+            &reg,
+        );
 
         for secret in [
             "ya29.a0AfH6SM_test_gemini_access_token_998877",
             "1//0g_test_gemini_refresh_token_112233",
             "oc-access-secret-token-778899",
             "oc-refresh-secret-token-445566",
+            "fixture-letters",
+            "fixture-apikey",
         ] {
             let scrubbed = reg.redact_text(&format!("leaked={secret}"));
             assert!(!scrubbed.contains(secret), "secret leaked: {scrubbed}");

@@ -383,90 +383,7 @@ fn provider_key_scope(instance_id: &str) -> SecretScope {
 }
 
 const MAX_SNAPSHOT_AUTH_BYTES: u64 = 256 * 1024;
-
-fn managed_auth_file_allowlist(provider_id: &str) -> &'static [&'static str] {
-    match provider_id.strip_prefix("acp:").unwrap_or(provider_id) {
-        "claude-code" => &[".claude/.credentials.json", ".claude.json"],
-        "codex" => &[".codex/auth.json"],
-        "opencode" => &[".local/share/opencode/auth.json"],
-        "gemini" => &[".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
-        "devin" => &[
-            ".devin/auth.json",
-            ".devin/credentials.json",
-            ".devin/cli/auth.json",
-            ".devin/cli/credentials.json",
-            ".config/devin/auth.json",
-            ".config/devin/credentials.json",
-            ".config/devin/cli/auth.json",
-            ".config/devin/cli/credentials.json",
-        ],
-        _ => &[],
-    }
-}
-
-fn high_entropy_auth_literal(value: &str) -> bool {
-    value.len() >= 20
-        && !value.chars().any(char::is_whitespace)
-        && value.chars().any(|ch| ch.is_ascii_alphabetic())
-        && value.chars().any(|ch| ch.is_ascii_digit())
-}
-
-fn register_snapshot_json_secrets(
-    value: &serde_json::Value,
-    sensitive: bool,
-    redaction: &RedactionRegistry,
-) {
-    match value {
-        serde_json::Value::String(text) => {
-            let text = text.trim();
-            if has_minimum_secret_entropy(text) && (sensitive || high_entropy_auth_literal(text)) {
-                redaction.register_secret(text);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                register_snapshot_json_secrets(item, sensitive, redaction);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for (key, value) in map {
-                let key = key.to_ascii_lowercase();
-                let sensitive_key = [
-                    "token",
-                    "secret",
-                    "password",
-                    "credential",
-                    "api_key",
-                    "apikey",
-                    "session",
-                ]
-                .iter()
-                .any(|needle| key.contains(needle));
-                register_snapshot_json_secrets(value, sensitive || sensitive_key, redaction);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn register_snapshot_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
-        register_snapshot_json_secrets(&parsed, false, redaction);
-        return;
-    }
-    for line in text.lines() {
-        let token = line
-            .split_once('=')
-            .map(|(_, value)| value.trim().trim_matches(['"', '\'']))
-            .unwrap_or_else(|| line.trim());
-        if has_minimum_secret_entropy(token) && high_entropy_auth_literal(token) {
-            redaction.register_secret(token);
-        }
-    }
-}
+const DISPATCH_HOME_PREFIX: &str = ".opensui-dispatch-";
 
 fn sanitized_claude_json_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     let parsed = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
@@ -489,29 +406,66 @@ fn sanitized_claude_json_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn path_uses_symlink_component(root: &Path, rel: &str) -> bool {
-    let mut current = root.to_path_buf();
-    for component in Path::new(rel).components() {
-        current.push(component.as_os_str());
-        let Ok(meta) = std::fs::symlink_metadata(&current) else {
-            return false;
+#[cfg(unix)]
+fn open_managed_auth_file(root: &Path, rel: &str) -> std::io::Result<Option<std::fs::File>> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut fd = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+    let mut parts = Path::new(rel).iter().peekable();
+    while let Some(part) = parts.next() {
+        let flags = if parts.peek().is_some() {
+            flags | OFlags::DIRECTORY
+        } else {
+            flags
         };
-        if meta.file_type().is_symlink() {
-            return true;
-        }
+        fd = match openat(&fd, part, flags, Mode::empty()) {
+            Ok(next) => next,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
     }
-    false
+    Ok(Some(std::fs::File::from(fd)))
 }
 
-fn copy_snapshot_auth_file(
-    source: &Path,
-    destination: &Path,
+#[cfg(not(unix))]
+fn open_managed_auth_file(root: &Path, rel: &str) -> std::io::Result<Option<std::fs::File>> {
+    let mut path = root.to_path_buf();
+    for part in Path::new(rel).iter() {
+        path.push(part);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if metadata.file_type().is_symlink() {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                // FILE_ATTRIBUTE_REPARSE_POINT
+                return Ok(None);
+            }
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    options.open(path).map(Some)
+}
+
+fn read_snapshot_auth_file(
+    file: std::fs::File,
     sanitize_claude_json: bool,
-    redaction: &RedactionRegistry,
-) -> EngineResult<Option<(u64, String)>> {
-    let Ok(meta) = std::fs::symlink_metadata(source) else {
-        return Ok(None);
-    };
+) -> EngineResult<Option<Vec<u8>>> {
+    let meta = file.metadata()?;
     if !meta.file_type().is_file() || meta.len() > MAX_SNAPSHOT_AUTH_BYTES {
         return Ok(None);
     }
@@ -522,32 +476,40 @@ fn copy_snapshot_auth_file(
             return Ok(None);
         }
     }
-    let raw = std::fs::read(source)?;
-    let bytes = if sanitize_claude_json {
-        let Some(sanitized) = sanitized_claude_json_bytes(&raw) else {
-            return Ok(None);
-        };
-        sanitized
+    use std::io::Read;
+    let mut raw = Vec::new();
+    file.take(MAX_SNAPSHOT_AUTH_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_SNAPSHOT_AUTH_BYTES {
+        return Ok(None);
+    }
+    Ok(if sanitize_claude_json {
+        sanitized_claude_json_bytes(&raw)
     } else {
-        raw
-    };
-    register_snapshot_file_secrets(&bytes, redaction);
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
+        Some(raw)
+    })
+}
+
+/// Snapshot creation and retry validation fingerprint the same selected, sanitized bytes.
+/// The visitor receives only the bounded contents of one accepted file at a time.
+fn managed_auth_material(
+    live_root: &Path,
+    provider: &str,
+    mut visit: impl FnMut(&str, &[u8]) -> EngineResult<()>,
+) -> EngineResult<String> {
+    let mut generation = blake3::Hasher::new();
+    for rel in opensui_acp::providers::provider_cli_auth_files(provider) {
+        let Some(file) = open_managed_auth_file(live_root, rel)? else {
+            continue;
+        };
+        if let Some(bytes) = read_snapshot_auth_file(file, *rel == ".claude.json")? {
+            generation.update(rel.as_bytes());
+            generation.update(&[0]);
+            generation.update(blake3::hash(&bytes).as_bytes());
+            visit(rel, &bytes)?;
+        }
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    use std::io::Write;
-    file.write_all(&bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600))?;
-    }
-    let hash = blake3::hash(&bytes).to_hex().to_string();
-    Ok(Some((bytes.len() as u64, hash)))
+    Ok(generation.finalize().to_hex().to_string())
 }
 
 fn invalid(message: impl Into<String>) -> EngineError {
@@ -882,6 +844,39 @@ impl OrchestratorEngine {
         base.canonicalize().map_err(EngineError::Io)
     }
 
+    /// Called by the daemon after acquiring its exclusive data-directory lock and
+    /// before accepting any turns. Only dispatch copies can have this reserved name.
+    pub fn remove_abandoned_provider_dispatch_homes(&self) -> EngineResult<()> {
+        let base = &self.provider_credential_root;
+        match std::fs::symlink_metadata(base) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(invalid("invalid provider credential directory"))
+            }
+            Ok(_) => {}
+        }
+        for entry in std::fs::read_dir(base)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((instance_id, suffix)) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(DISPATCH_HOME_PREFIX))
+                .and_then(|rest| rest.rsplit_once('-'))
+            else {
+                continue;
+            };
+            if Self::validate_instance_id_for_credential_root(instance_id).is_ok()
+                && suffix.len() == 32
+                && uuid::Uuid::parse_str(suffix).is_ok()
+                && entry.file_type()?.is_dir()
+            {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove the exact per-instance child after first moving it to a unique sibling
     /// quarantine name. The rename makes cleanup robust against concurrent path replacement:
     /// even if a new root appears immediately, deletion continues to target the original
@@ -947,8 +942,8 @@ impl OrchestratorEngine {
         }
         let live_root = self.ensure_managed_credential_home(&instance.id)?;
         let base = self.ensure_provider_credential_base()?;
-        let raw_root = base.join(format!(
-            ".opensui-dispatch-{}-{}",
+        let root = base.join(format!(
+            "{DISPATCH_HOME_PREFIX}{}-{}",
             instance.id,
             uuid::Uuid::new_v4().simple()
         ));
@@ -958,55 +953,37 @@ impl OrchestratorEngine {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.create(&raw_root)?;
-        let root = raw_root.canonicalize().map_err(EngineError::Io)?;
-        let base_canonical = base.canonicalize().map_err(EngineError::Io)?;
-        if !root.starts_with(&base_canonical) {
-            let _ = std::fs::remove_dir_all(&root);
-            return Err(invalid(
-                "managed credential snapshot escaped its private base",
-            ));
-        }
-
-        let result = (|| {
-            for sub in [".config", ".local/share", ".local/state", ".cache", ".tmp"] {
-                std::fs::create_dir_all(root.join(sub))?;
-            }
-            let mut material = Vec::new();
-            for rel in managed_auth_file_allowlist(&instance.provider_id) {
-                // The allowlist is compile-time fixed and contains no parent traversal;
-                // source metadata is inspected without following symlinks, and unknown
-                // files in the managed home are never copied.
-                let source = live_root.join(rel);
-                let destination = root.join(rel);
-                if path_uses_symlink_component(&live_root, rel) {
-                    continue;
-                }
-                if let Some((len, hash)) = copy_snapshot_auth_file(
-                    &source,
-                    &destination,
-                    *rel == ".claude.json",
-                    redaction,
-                )? {
-                    material.push(format!("{rel}:{len}:{hash}"));
-                }
-            }
-            let material_generation = blake3::hash(material.join("\n").as_bytes())
-                .to_hex()
-                .to_string();
-            Ok((root.clone(), material_generation))
-        })();
-        let (root, material_generation) = match result {
-            Ok(value) => value,
-            Err(err) => {
-                let _ = std::fs::remove_dir_all(&root);
-                return Err(err);
-            }
-        };
-        Ok(Some(Arc::new(ManagedCredentialSnapshot {
+        builder.create(&root)?;
+        let mut snapshot = ManagedCredentialSnapshot {
             root,
-            material_generation,
-        })))
+            material_generation: String::new(),
+        };
+        let root = snapshot.root();
+        if root.canonicalize()? != root {
+            return Err(invalid("managed credential snapshot path changed"));
+        }
+        for sub in [".config", ".local/share", ".local/state", ".cache", ".tmp"] {
+            std::fs::create_dir_all(root.join(sub))?;
+        }
+        snapshot.material_generation =
+            managed_auth_material(&live_root, &instance.provider_id, |rel, bytes| {
+                use std::io::Write;
+                let destination = root.join(rel);
+                if let Some(parent) = destination.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                opensui_acp::providers::register_auth_file_secrets(bytes, redaction);
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options.open(destination)?.write_all(bytes)?;
+                Ok(())
+            })?;
+        Ok(Some(Arc::new(snapshot)))
     }
 
     fn persist_provider_api_key_ids(&self) -> EngineResult<()> {
@@ -1082,7 +1059,11 @@ impl OrchestratorEngine {
     /// metadata are deliberately excluded; rotating a key, changing the account label,
     /// endpoint, auth method/state, enablement, or default binding must produce a
     /// different generation even if wall-clock row timestamps collide.
-    pub(crate) fn provider_instance_auth_generation(&self, instance: &ProviderInstance) -> String {
+    fn provider_instance_auth_generation(
+        &self,
+        instance: &ProviderInstance,
+        files: Option<&str>,
+    ) -> String {
         let key_handle = instance
             .has_api_key
             .then(|| self.provider_api_key_id(&instance.id))
@@ -1101,6 +1082,7 @@ impl OrchestratorEngine {
             instance.api_key_env_var.as_deref(),
             instance.created_at.to_rfc3339(),
             key_handle.as_deref(),
+            files,
         ]);
         blake3::hash(material.to_string().as_bytes())
             .to_hex()
@@ -1109,7 +1091,7 @@ impl OrchestratorEngine {
 
     /// Re-check an exact credential generation immediately before reusing injected
     /// material for a native session-expiry retry. The per-instance lock is held only
-    /// for the SQLite/index read, never across provider subprocess or network execution.
+    /// while reading instance metadata and its bounded allowlisted credential files.
     pub(crate) async fn provider_instance_auth_generation_matches(
         &self,
         instance_id: &str,
@@ -1121,11 +1103,30 @@ impl OrchestratorEngine {
             Err(DbError::NotFound(_)) => return Ok(false),
             Err(err) => return Err(EngineError::Db(err)),
         };
-        let expected_row_generation = expected_generation
-            .split_once(":file-bytes:")
-            .map(|(row, _)| row)
-            .unwrap_or(expected_generation);
-        Ok(self.provider_instance_auth_generation(&instance) == expected_row_generation)
+        let files = if Self::managed_hosted_auth_method(instance.auth_method) {
+            if self.instance_has_active_auth_session(instance_id).await {
+                return Ok(false);
+            }
+            Self::validate_instance_id_for_credential_root(instance_id)?;
+            let root = self.provider_credential_root.join(instance_id);
+            match std::fs::symlink_metadata(&root) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err.into()),
+            }
+            Some(managed_auth_material(
+                &root,
+                &instance.provider_id,
+                |_, _| Ok(()),
+            )?)
+        } else {
+            None
+        };
+        Ok(
+            self.provider_instance_auth_generation(&instance, files.as_deref())
+                == expected_generation,
+        )
     }
 
     async fn store_provider_api_key(
@@ -2115,7 +2116,6 @@ impl OrchestratorEngine {
             // cannot mutate the row, key handle, or live credential root. Snapshot only
             // exact allowlisted files so the provider never reads a live HOME that an
             // async login can keep rewriting after row validation.
-            let row_generation = self.provider_instance_auth_generation(&instance);
             let credential_snapshot = self
                 .stage_managed_credential_snapshot_locked(&instance, &req.redaction)
                 .await?;
@@ -2177,18 +2177,12 @@ impl OrchestratorEngine {
                     "provider default instance changed while preparing credentials".into(),
                 ));
             }
-            let auth_generation = match &credential_snapshot {
-                Some(snapshot) => blake3::hash(
-                    format!(
-                        "{}:file-bytes:{}",
-                        row_generation, snapshot.material_generation
-                    )
-                    .as_bytes(),
-                )
-                .to_hex()
-                .to_string(),
-                None => row_generation,
-            };
+            let auth_generation = self.provider_instance_auth_generation(
+                &instance,
+                credential_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.material_generation.as_str()),
+            );
             return Ok(Some(ProviderInstanceInjection {
                 instance,
                 verified_account_id,
@@ -3122,5 +3116,64 @@ fn provider_control_execution_error(provider: &str, err: EngineError) -> Provide
     ProviderError::ExecutionFailed {
         provider: provider.to_string(),
         message: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn managed_devin_snapshot_includes_native_toml_and_redacts_its_token() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".local/share/devin");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("credentials.toml"),
+            "access_token = \"fixture-native-access\"\n",
+        )
+        .unwrap();
+        let registry = RedactionRegistry::new();
+        let mut copied = Vec::new();
+        managed_auth_material(home.path(), "devin", |rel, bytes| {
+            copied.push(rel.to_string());
+            opensui_acp::providers::register_auth_file_secrets(bytes, &registry);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(copied, [".local/share/devin/credentials.toml"]);
+        assert!(!registry
+            .redact_text("fixture-native-access")
+            .contains("fixture-native-access"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_snapshot_ignores_links_at_allowlisted_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("instance");
+        let sibling = temp.path().join("sibling");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let marker = sibling.join("auth.json");
+        std::fs::write(&marker, "fixture").unwrap();
+        let directory = home.join(".codex");
+        let check_empty = || {
+            managed_auth_material(&home, "codex", |_, _| panic!("linked file was included"))
+                .unwrap()
+        };
+        let empty = check_empty();
+        symlink(&sibling, &directory).unwrap();
+        assert_eq!(check_empty(), empty);
+        std::fs::remove_file(&directory).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        let leaf = directory.join("auth.json");
+        symlink(&marker, &leaf).unwrap();
+        assert_eq!(check_empty(), empty);
+        std::fs::remove_file(&leaf).unwrap();
+        std::fs::hard_link(&marker, &leaf).unwrap();
+        assert_eq!(check_empty(), empty);
     }
 }

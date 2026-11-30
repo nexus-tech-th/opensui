@@ -28,6 +28,13 @@ async fn two_daemons_on_different_ports_cannot_write_the_same_vault() {
 
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
+    let homes = data.join("provider-credentials");
+    let persistent = homes.join("pinst-fixture");
+    let abandoned = homes.join(".opensui-dispatch-pinst-fixture-00000000000040008000000000000001");
+    for home in [&persistent, &abandoned] {
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(home.join("marker"), "offline fixture").unwrap();
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
@@ -72,6 +79,10 @@ async fn two_daemons_on_different_ports_cannot_write_the_same_vault() {
     })
     .await
     .expect("first daemon did not become ready");
+    assert!(persistent.join("marker").exists());
+    assert!(!abandoned.exists());
+    let active = homes.join(".opensui-dispatch-pinst-fixture-00000000000040008000000000000002");
+    std::fs::create_dir(&active).unwrap();
 
     let second = tokio::time::timeout(Duration::from_secs(5), daemon("127.0.0.1:0").output())
         .await
@@ -79,6 +90,10 @@ async fn two_daemons_on_different_ports_cannot_write_the_same_vault() {
         .unwrap();
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stderr).contains("another OpenSUI daemon already uses"));
+    assert!(
+        active.is_dir(),
+        "a competing startup must leave active turns alone"
+    );
     assert!(client
         .get(&health)
         .send()

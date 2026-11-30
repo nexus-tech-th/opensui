@@ -1439,6 +1439,7 @@ async fn cmd_serve(
     let mcp_url = format!("http://{bind}/mcp");
     let _data_dir_lock = opensui_cli::bootstrap::lock_daemon_data_dir(data_dir)?;
     let engine = build_engine(data_dir, Some(mcp_url)).await?;
+    engine.remove_abandoned_provider_dispatch_homes()?;
     engine.start_background_workers();
     println!(
         "Daemon authentication enabled; token file: {}",

@@ -2337,6 +2337,8 @@ async fn managed_dispatch_reads_ephemeral_allowlisted_credential_snapshot() {
                 .recv_timeout(std::time::Duration::from_secs(5));
             let marker = std::fs::read_to_string(root.join(".codex/auth.json"))
                 .expect("snapshot must contain the exact allowlisted codex auth file");
+            assert!(!root.join("arbitrary-host-notes.txt").exists());
+            assert!(!root.join(".codex/auth-link.json").exists());
             Ok(response(&req, format!("provider-read:{marker}")))
         }),
     )));
@@ -2427,12 +2429,90 @@ async fn managed_dispatch_reads_ephemeral_allowlisted_credential_snapshot() {
         used_root, live_root,
         "provider must not receive the live shared HOME"
     );
-    assert!(!used_root.join("arbitrary-host-notes.txt").exists());
-    assert!(!used_root.join(".codex/auth-link.json").exists());
     assert!(
         !used_root.exists(),
         "per-attempt credential snapshot must be ephemeral"
     );
+}
+
+#[tokio::test]
+async fn expired_session_retries_only_with_unchanged_managed_credentials() {
+    for rotate in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let repo_path = repo.to_str().unwrap();
+        let db = Database::connect_in_memory().await.unwrap();
+        let instance = signed_in_hosted_instance("pinst-codex", "codex", "a@example.test", true);
+        db.create_provider_instance(&instance).await.unwrap();
+        let auth_dir = tmp.path().join("provider-credentials/pinst-codex/.codex");
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        let auth_file = auth_dir.join("auth.json");
+        std::fs::write(&auth_file, "account=A").unwrap();
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(MockProviderAdapter::new(
+            "codex",
+            "Offline retry fixture",
+            vec!["fixture-model".into()],
+            Arc::new(move |req| {
+                let snapshot_file = req
+                    .managed_credential_root
+                    .as_ref()
+                    .unwrap()
+                    .join(".codex/auth.json");
+                assert_eq!(std::fs::read_to_string(snapshot_file).unwrap(), "account=A");
+                if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    if rotate {
+                        std::fs::write(&auth_file, "account=B").unwrap();
+                    }
+                    return Err(opensui_acp::ProviderError::SessionExpired {
+                        provider: "codex".into(),
+                        session_id: "old-session".into(),
+                    });
+                }
+                assert!(req.resume_session_id.is_none());
+                Ok(response(&req, "resumed with portable context"))
+            }),
+        )));
+        let engine = OrchestratorEngine::new(
+            db,
+            registry,
+            tmp.path().join("worktrees"),
+            RedactionRegistry::new(),
+            None,
+        );
+        let (agent, _) = agent_and_thread(&engine, repo_path).await;
+        let thread = engine
+            .create_thread_with_options(
+                &agent.id,
+                "native session retry",
+                Some(repo_path),
+                opensui_engine::provider_control::CreateThreadExecutionOptions {
+                    provider: Some("codex".into()),
+                    provider_instance_id: Some(Some(instance.id)),
+                    model: Some("fixture-model".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let result = engine
+            .execute_turn(&thread.id, "continue", CreatedBy::User, false)
+            .await;
+        if rotate {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("credentials changed"));
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(result.unwrap().content, "resumed with portable context");
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+    }
 }
 
 #[tokio::test]

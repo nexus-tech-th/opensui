@@ -806,13 +806,7 @@ impl ProviderAuthManager {
             has_vault_api_key,
             move |stdout, stderr| {
                 let text = format!("{stdout}\n{stderr}");
-                let lower = text.to_ascii_lowercase();
-                let logged = (lower.contains("logged in")
-                    || lower.contains("authenticated")
-                    || lower.contains("active"))
-                    && !lower.contains("not logged in")
-                    && !lower.contains("no credentials")
-                    || auth_file_present;
+                let logged = cli_text_reports_login(&text, auth_file_present);
                 (logged, extract_account_label(&text))
             },
             credential_home,
@@ -1379,16 +1373,32 @@ fn home_file_exists_in(credential_home: Option<&Path>, rel: &str) -> bool {
 }
 
 fn devin_auth_file_exists_in(credential_home: Option<&Path>) -> bool {
-    [
-        ".devin/auth.json",
-        ".devin/credentials.json",
-        ".devin/cli/auth.json",
-        ".config/devin/auth.json",
-        ".config/devin/credentials.json",
-        ".config/devin/cli/auth.json",
+    crate::providers::provider_cli_auth_files("devin")
+        .iter()
+        .any(|rel| home_file_exists_in(credential_home, rel))
+}
+
+fn cli_text_reports_login(text: &str, auth_file_present: bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let signed_out = [
+        "not logged in",
+        "not signed in",
+        "not authenticated",
+        "signed out",
+        "unauthenticated",
+        "no credentials",
+        "no active",
+        "not active",
     ]
     .iter()
-    .any(|rel| home_file_exists_in(credential_home, rel))
+    .any(|phrase| lower.contains(phrase));
+    !signed_out
+        && (auth_file_present
+            || lower.contains("logged in")
+            || lower.contains("signed in")
+            || lower
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .any(|word| matches!(word, "active" | "authenticated")))
 }
 
 fn parse_claude_probe(stdout: &str, _stderr: &str) -> (bool, Option<String>) {
@@ -1517,6 +1527,21 @@ impl IntoOption for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_out_probe_overrides_a_stale_credential_file() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".local/share/devin");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("credentials.toml"), "# offline fixture").unwrap();
+        let file_present = devin_auth_file_exists_in(Some(home.path()));
+        assert!(file_present);
+        for status in ["Not logged in.", "Not authenticated", "No active session"] {
+            assert!(!cli_text_reports_login(status, file_present));
+        }
+        assert!(cli_text_reports_login("Signed in", false));
+        assert!(!cli_text_reports_login("inactive", false));
+    }
 
     #[test]
     fn extracts_url_device_code_and_callback_port_without_uuid_false_positive() {
