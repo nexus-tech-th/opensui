@@ -4450,12 +4450,18 @@ async fn terminal_handoff_survives_post_result_error_and_approval_cancellation_w
 
     let db = Database::connect_file(&state).await.unwrap();
     let engine = boot(db.clone());
-    let wakes = db.claim_due_outbox(10).await.unwrap();
-    assert_eq!(wakes.len(), 2);
-    for wake in wakes {
-        assert_eq!(wake.kind, OutboxKind::WakeParent);
-        engine.run_claimed_outbox_effect(&wake).await.unwrap();
-    }
+    // Batch claiming is causally guarded: the later cancellation wake stays PENDING
+    // behind the earlier completion wake and becomes claimable only once it finishes.
+    let first = db.claim_due_outbox(10).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].kind, OutboxKind::WakeParent);
+    assert_eq!(first[0].id, completed_wake);
+    engine.run_claimed_outbox_effect(&first[0]).await.unwrap();
+    let second = db.claim_due_outbox(10).await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].kind, OutboxKind::WakeParent);
+    assert_eq!(second[0].id, cancelled_wake);
+    engine.run_claimed_outbox_effect(&second[0]).await.unwrap();
     for task in [&completed, &cancelled] {
         assert!(db
             .get_delegated_task(&task.id)

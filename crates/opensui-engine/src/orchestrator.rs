@@ -99,9 +99,18 @@ pub(crate) struct TurnSlot {
     pub commit_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[cfg(test)]
+struct GuardCleanupTestHook {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    finished: tokio::sync::Notify,
+}
+
 pub struct OrchestratorEngine {
     #[cfg(test)]
     lose_next_turn_commit_ack: AtomicBool,
+    #[cfg(test)]
+    guard_cleanup_test_hooks: std::sync::Mutex<HashMap<String, Arc<GuardCleanupTestHook>>>,
     db: Database,
     providers: ProviderRegistry,
     worktrees: WorktreeManager,
@@ -217,10 +226,12 @@ impl Drop for McpTokenGuard {
 /// the thread if no replacement turn has started (`slot.active_turn_id == turn_id`) and
 /// restores `WaitingForChildren` when active subagents remain (otherwise `Idle`).
 struct TurnStateGuard {
-    db: Database,
+    engine: Arc<OrchestratorEngine>,
     slot: Arc<TurnSlot>,
     turn_id: u64,
     thread_id: String,
+    agent_id: String,
+    delegation_baseline: TurnDelegationBaseline,
     armed: bool,
 }
 
@@ -235,10 +246,12 @@ impl Drop for TurnStateGuard {
         if !self.armed {
             return;
         }
-        let db = self.db.clone();
+        let engine = Arc::clone(&self.engine);
         let slot = Arc::clone(&self.slot);
         let turn_id = self.turn_id;
         let thread_id = self.thread_id.clone();
+        let agent_id = self.agent_id.clone();
+        let delegation_baseline = self.delegation_baseline.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 use std::sync::atomic::Ordering;
@@ -249,29 +262,16 @@ impl Drop for TurnStateGuard {
                 if slot.active_turn_id.load(Ordering::SeqCst) != turn_id {
                     return;
                 }
-                if let Ok(thread) = db.get_thread(&thread_id).await {
-                    if thread.work_state == WorkState::Working {
-                        let active_children = db
-                            .count_active_child_delegations(&thread_id)
-                            .await
-                            .unwrap_or(0);
-                        let recovered = if active_children > 0 {
-                            WorkState::WaitingForChildren
-                        } else {
-                            WorkState::Idle
-                        };
-                        let _ = db.update_thread_state(&thread_id, recovered).await;
-                        let _ = db
-                            .append_event(
-                                Some(&thread_id),
-                                "turn.aborted",
-                                json!({
-                                    "reason": "turn_future_dropped_or_aborted",
-                                    "recovered_state": recovered.as_str(),
-                                }),
-                            )
-                            .await;
-                    }
+                let _ = engine
+                    .recover_aborted_turn_unless_terminal_transition(
+                        &agent_id,
+                        &thread_id,
+                        &delegation_baseline,
+                    )
+                    .await;
+                #[cfg(test)]
+                if let Some(hook) = engine.guard_cleanup_test_hook(&thread_id) {
+                    hook.finished.notify_one();
                 }
             });
         }
@@ -656,6 +656,8 @@ impl OrchestratorEngine {
         Arc::new(Self {
             #[cfg(test)]
             lose_next_turn_commit_ack: AtomicBool::new(false),
+            #[cfg(test)]
+            guard_cleanup_test_hooks: std::sync::Mutex::new(HashMap::new()),
             mission_repo: MissionRepository::from_database(&db),
             quota_repo: QuotaRepository::new(db.clone()),
             router_repo: RouterRepository::new(db.clone()),
@@ -993,6 +995,96 @@ impl OrchestratorEngine {
         }
         tx.commit().await?;
         Ok(terminal)
+    }
+
+    #[cfg(test)]
+    fn install_guard_cleanup_test_hook(&self, thread_id: &str) -> Arc<GuardCleanupTestHook> {
+        let hook = Arc::new(GuardCleanupTestHook {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            finished: tokio::sync::Notify::new(),
+        });
+        self.guard_cleanup_test_hooks
+            .lock()
+            .expect("guard cleanup test hooks")
+            .insert(thread_id.to_string(), Arc::clone(&hook));
+        hook
+    }
+
+    #[cfg(test)]
+    fn guard_cleanup_test_hook(&self, thread_id: &str) -> Option<Arc<GuardCleanupTestHook>> {
+        self.guard_cleanup_test_hooks
+            .lock()
+            .expect("guard cleanup test hooks")
+            .get(thread_id)
+            .cloned()
+    }
+
+    /// Recover a turn future that disappeared after admission. The cheap prefilter may be
+    /// stale, but the write itself is conditional and occurs in one immediate transaction
+    /// with the terminal-delegation re-check, so a cancellation that commits in between
+    /// either wins before the write or is repaired rather than overwritten.
+    async fn recover_aborted_turn_unless_terminal_transition(
+        &self,
+        agent_id: &str,
+        thread_id: &str,
+        baseline: &TurnDelegationBaseline,
+    ) -> EngineResult<()> {
+        if self.db.get_thread(thread_id).await?.work_state != WorkState::Working {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.guard_cleanup_test_hook(thread_id) {
+            hook.entered.notify_one();
+            hook.release.notified().await;
+        }
+
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if self
+            .settle_terminal_transition_in_transaction(&mut tx, agent_id, thread_id, baseline)
+            .await?
+            .is_some()
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
+        let active_children = self
+            .db
+            .count_active_child_delegations_in_transaction(&mut tx, thread_id)
+            .await?;
+        let recovered = if active_children > 0 {
+            WorkState::WaitingForChildren
+        } else {
+            WorkState::Idle
+        };
+        let updated = sqlx::query(
+            "UPDATE threads SET work_state = ?, updated_at = ? WHERE id = ? AND work_state = 'working'",
+        )
+        .bind(recovered.as_str())
+        .bind(Utc::now().to_rfc3339())
+        .bind(thread_id)
+        .execute(&mut *tx)
+        .await?;
+        let recovered_row = updated.rows_affected() == 1;
+        if recovered_row {
+            self.reconcile_agent_status_after_thread_in_transaction(&mut tx, agent_id, thread_id)
+                .await?;
+        }
+        tx.commit().await?;
+        if recovered_row {
+            let _ = self
+                .db
+                .append_event(
+                    Some(thread_id),
+                    "turn.aborted",
+                    json!({
+                        "reason": "turn_future_dropped_or_aborted",
+                        "recovered_state": recovered.as_str(),
+                    }),
+                )
+                .await;
+        }
+        Ok(())
     }
 
     /// Capture the delegation baseline and visibly claim the thread in one immediate
@@ -2577,16 +2669,18 @@ impl OrchestratorEngine {
         effect: &OutboxEffect,
     ) -> EngineResult<()> {
         if effect.kind == OutboxKind::WakeParent
-            && (effect.payload["prompt"].is_string() || effect.payload["input_message_id"].is_string())
+            && (effect.payload["prompt"].is_string()
+                || effect.payload["input_message_id"].is_string())
         {
-            // Batch claiming may legitimately return several wakes for one parent (and
-            // tests exercise that recovery shape). Execution, not claiming, is where
-            // causality is enforced: a later wake waits until every earlier executable
-            // wake for the same parent has left PENDING/RUNNING.
-            while self.db.has_earlier_executable_parent_wake(effect).await? {
+            // Claims are causally guarded before they become RUNNING. This remains as
+            // defense-in-depth for rows already claimed by an older daemon: execution
+            // must still respect rowid order for every wake of the same parent, including
+            // bare recovery markers whose payload has not yet been materialized.
+            while self.db.has_earlier_blocking_parent_wake(effect).await? {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }
+        let mut settlement_effect = effect.clone();
         let result = match effect.kind {
             OutboxKind::RetryRateLimit | OutboxKind::StartTurn => {
                 match effect.payload["delegated_task_id"].as_str() {
@@ -2605,7 +2699,40 @@ impl OrchestratorEngine {
                     .as_str()
                     .or_else(|| effect.payload["thread_id"].as_str())
                 {
-                    Some(parent) => self.maybe_wake_parent(parent).await,
+                    Some(parent) => {
+                        let slot = self.turn_slot(parent);
+                        let lease = slot.lease.clone().try_lock_owned().ok();
+                        let materialized = self
+                            .db
+                            .materialize_completed_child_wake(
+                                effect,
+                                parent,
+                                lease.is_some(),
+                                |children| render_child_wake(parent, children),
+                            )
+                            .await?;
+                        match (materialized, lease) {
+                            (Some(materialized), Some(guard)) => {
+                                settlement_effect = materialized.clone();
+                                self.execute_queued_turn_with_lease(
+                                    parent,
+                                    &materialized,
+                                    None,
+                                    slot,
+                                    guard,
+                                )
+                                .await
+                                .map(|_| ())
+                            }
+                            // If the parent is leased, materialization deliberately left
+                            // this same row PENDING at its original rowid. The generic
+                            // settlement below cannot acknowledge the stale RUNNING claim.
+                            (Some(_), None) => Ok(()),
+                            // No closed child batch is ready; the bare marker has no
+                            // delivery payload and can settle normally.
+                            (None, _) => Ok(()),
+                        }
+                    }
                     None => Err(EngineError::InvalidState(
                         "parent wake missing target thread".into(),
                     )),
@@ -2614,7 +2741,7 @@ impl OrchestratorEngine {
             _ => Ok(()),
         };
 
-        self.settle_outbox_result(effect, result).await
+        self.settle_outbox_result(&settlement_effect, result).await
     }
 
     async fn settle_outbox_result(
@@ -2821,10 +2948,12 @@ impl OrchestratorEngine {
             )
             .await?;
         let mut turn_state_guard = TurnStateGuard {
-            db: self.db.clone(),
+            engine: Arc::clone(self),
             slot: Arc::clone(&slot),
             turn_id,
             thread_id: thread.id.clone(),
+            agent_id: agent.id.clone(),
+            delegation_baseline: delegation_baseline.clone(),
             armed: true,
         };
         if thread.rate_limit_reset_at.is_some() {
@@ -5026,13 +5155,6 @@ Reasons: {}",
         self.try_deliver_parent_wake(&updated.parent_thread_id, wake)
             .await?;
         Ok(())
-    }
-
-    /// Zero-polling reactive parent wakeup: once all active children of a parent thread have reached
-    /// terminal states, deliver a single concise batch summary back to the parent orchestrator.
-    async fn maybe_wake_parent(self: &Arc<Self>, parent_thread_id: &str) -> EngineResult<()> {
-        let effect = self.queue_completed_children(parent_thread_id).await?;
-        self.try_deliver_parent_wake(parent_thread_id, effect).await
     }
 
     async fn try_deliver_parent_wake(
@@ -7809,10 +7931,12 @@ mod turn_guard_tests {
         let held_lease = slot.lease.clone().lock_owned().await;
         {
             let _guard = TurnStateGuard {
-                db: db.clone(),
+                engine: Arc::clone(&engine),
                 slot: Arc::clone(&slot),
                 turn_id: 1,
                 thread_id: thread.id.clone(),
+                agent_id: thread.agent_id.clone(),
+                delegation_baseline: TurnDelegationBaseline::capture(WorkState::Idle, None, None),
                 armed: true,
             };
         }
@@ -7842,10 +7966,12 @@ mod turn_guard_tests {
         let held_lease = slot.lease.clone().lock_owned().await;
         {
             let _stale_guard = TurnStateGuard {
-                db: db.clone(),
+                engine: Arc::clone(&engine),
                 slot: Arc::clone(&slot),
                 turn_id: 1,
                 thread_id: thread.id.clone(),
+                agent_id: thread.agent_id.clone(),
+                delegation_baseline: TurnDelegationBaseline::capture(WorkState::Idle, None, None),
                 armed: true,
             };
         }
@@ -7857,6 +7983,99 @@ mod turn_guard_tests {
             db.get_thread(&thread.id).await.unwrap().work_state,
             WorkState::Working,
             "stale guard must not clobber replacement turn's Working state"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guard_cleanup_preserves_cancellation_committed_between_read_and_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, _controlled, _started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let (_child, task) = manual_delegated_task_fixture(&db, &parent, "guard-cancel-race").await;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO provider_instances (id, provider_id, display_name, auth_method, auth_state, enabled, is_default, created_at, updated_at)
+             VALUES ('pinst_disabled_guard_test', 'mock-child', 'disabled child instance', 'cli_hosted', 'signed_out', 0, 0, ?, ?)",
+        )
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let hook = engine.install_guard_cleanup_test_hook(&task.child_thread_id);
+        let turn_engine = Arc::clone(&engine);
+        let child_id = task.child_thread_id.clone();
+        let turn = tokio::spawn(async move {
+            turn_engine
+                .execute_turn(
+                    &child_id,
+                    "turn that fails during provider-instance resolution",
+                    CreatedBy::User,
+                    false,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), hook.entered.notified())
+            .await
+            .expect("turn cleanup did not reach its controlled post-read point");
+        assert_eq!(
+            db.get_thread(&task.child_thread_id)
+                .await
+                .unwrap()
+                .work_state,
+            WorkState::Working,
+            "the early post-admission failure must leave cleanup responsible for Working"
+        );
+
+        engine
+            .cancel_delegated_task_cascade(&task.id, Some("guard cleanup race regression"))
+            .await
+            .unwrap();
+        hook.release.notify_one();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), turn)
+            .await
+            .expect("early-failing turn timed out")
+            .expect("early-failing turn task panicked");
+        assert!(matches!(outcome, Err(EngineError::InvalidState(_))));
+        tokio::time::timeout(std::time::Duration::from_secs(2), hook.finished.notified())
+            .await
+            .expect("turn cleanup did not finish after the interleaved cancellation");
+
+        assert_eq!(
+            db.get_thread(&task.child_thread_id)
+                .await
+                .unwrap()
+                .work_state,
+            WorkState::Cancelled,
+            "conditional cleanup must not overwrite the committed terminal cancellation"
+        );
+        assert_eq!(
+            db.get_delegated_task(&task.id).await.unwrap().work_state,
+            WorkState::Cancelled
+        );
+        let wake_members: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM delegated_wake_members WHERE task_id = ?")
+                .bind(&task.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            wake_members, 1,
+            "cancellation must reserve exactly one wake"
+        );
+        let executable_wakes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'WAKE_PARENT'
+             AND json_extract(payload_json, '$.parent_thread_id') = ?
+             AND json_extract(payload_json, '$.prompt') IS NOT NULL",
+        )
+        .bind(&parent.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            executable_wakes, 1,
+            "cancellation must not duplicate parent wakes"
         );
     }
 
@@ -8041,6 +8260,60 @@ mod turn_guard_tests {
             output_schema: None,
             mode: DelegationMode::Async,
         }
+    }
+
+    async fn manual_delegated_task_fixture(
+        db: &Database,
+        parent: &Thread,
+        key: &str,
+    ) -> (Thread, DelegatedTask) {
+        let child = db
+            .create_thread(
+                &parent.agent_id,
+                Some(&parent.id),
+                RelationshipToParent::Subagent,
+                key,
+                RuntimeInstructionsProfile::Worker,
+                AccessPolicy::WorkspaceOnly,
+                "mock-child",
+                "child-model",
+                "medium",
+                parent.repo_path.as_deref(),
+                parent.worktree_path.as_deref(),
+                parent.worktree_branch.as_deref(),
+            )
+            .await
+            .unwrap();
+        let target_paths: Vec<String> = vec![];
+        let task = db
+            .create_delegated_task(
+                Some(key),
+                &parent.id,
+                &child.id,
+                DelegationRole::Implementation,
+                key,
+                "manual delegated fixture work",
+                IsolationMode::Shared,
+                &target_paths,
+                None,
+                0,
+                None,
+                "mock-child",
+                "child-model",
+            )
+            .await
+            .unwrap();
+        // These tests drive the child manually; retire the durable initial driver so it
+        // cannot consume a controlled-provider release or alter the interleaving.
+        sqlx::query(
+            "UPDATE outbox_effects SET status = 'DONE', updated_at = ? WHERE json_extract(payload_json, '$.delegated_task_id') = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&task.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        (child, task)
     }
 
     async fn wait_for_thread_event(db: &Database, thread_id: &str, event_type: &str) {
@@ -9114,6 +9387,147 @@ mod turn_guard_tests {
             .find("ordered post-terminal follow-up")
             .unwrap();
         assert!(original < followup);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_marker_materializes_in_place_before_followup_wake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, controlled, mut started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let (_child, task) =
+            manual_delegated_task_fixture(&db, &parent, "legacy-marker-order").await;
+
+        // Model the v23 crash window: the terminal child result is durable, but no
+        // completion wake or member row was ever reserved. The marker below is the
+        // only recovery evidence and therefore owns the original causal position.
+        sqlx::query(
+            "UPDATE delegated_tasks SET work_state = 'result_available', summary = 'legacy completion result', delivered_at = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&task.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        db.update_thread_state(&task.child_thread_id, WorkState::ResultAvailable)
+            .await
+            .unwrap();
+        let marker = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                json!({"parent_thread_id": parent.id}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let parent_slot = engine.turn_slot(&parent.id);
+        let parent_lease = parent_slot.lease.clone().lock_owned().await;
+        let follow_engine = Arc::clone(&engine);
+        let child_id = task.child_thread_id.clone();
+        let follow = tokio::spawn(async move {
+            follow_engine
+                .execute_turn(
+                    &child_id,
+                    "follow-up committed before marker execution",
+                    CreatedBy::User,
+                    false,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("marker-order follow-up provider did not start")
+            .expect("marker-order follow-up provider start channel closed");
+        controlled.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), follow)
+            .await
+            .expect("marker-order follow-up timed out")
+            .expect("marker-order follow-up task panicked")
+            .unwrap();
+
+        let wake_rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT rowid, id, payload_json FROM outbox_effects WHERE kind = 'WAKE_PARENT' ORDER BY rowid ASC",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(wake_rows.len(), 2);
+        assert_eq!(wake_rows[0].1, marker.id);
+        assert!(
+            wake_rows[1]
+                .2
+                .contains("follow-up committed before marker execution")
+        );
+        let followup_wake_id = wake_rows[1].1.clone();
+        assert!(
+            db.claim_due_outbox_by_id(&followup_wake_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the later follow-up wake must remain blocked behind the bare marker"
+        );
+
+        let marker_claim = db
+            .claim_due_outbox_by_id(&marker.id)
+            .await
+            .unwrap()
+            .expect("bare recovery marker must be claimable");
+        engine
+            .run_claimed_outbox_effect(&marker_claim)
+            .await
+            .unwrap();
+        let materialized: (i64, String, String) =
+            sqlx::query_as("SELECT rowid, status, payload_json FROM outbox_effects WHERE id = ?")
+                .bind(&marker.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            materialized.0, wake_rows[0].0,
+            "materialization must preserve rowid order"
+        );
+        assert_eq!(materialized.1, "PENDING");
+        assert!(materialized.2.contains("legacy completion result"));
+        let member_effect: String =
+            sqlx::query_scalar("SELECT effect_id FROM delegated_wake_members WHERE task_id = ?")
+                .bind(&task.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(member_effect, marker.id);
+
+        drop(parent_lease);
+        let completion_claim = db
+            .claim_due_outbox_by_id(&marker.id)
+            .await
+            .unwrap()
+            .expect("materialized completion wake must be claimable");
+        engine
+            .run_claimed_outbox_effect(&completion_claim)
+            .await
+            .unwrap();
+        let followup_claim = db
+            .claim_due_outbox_by_id(&followup_wake_id)
+            .await
+            .unwrap()
+            .expect("follow-up wake must become claimable after the completion finishes");
+        engine
+            .run_claimed_outbox_effect(&followup_claim)
+            .await
+            .unwrap();
+
+        let wake_messages: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM thread_messages WHERE thread_id = ? AND created_by = 'subagent_wakeup' ORDER BY seq ASC",
+        )
+        .bind(&parent.id)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(wake_messages.len(), 2);
+        assert!(wake_messages[0].contains("Delegated Subagent Completion Wakeup"));
+        assert!(wake_messages[0].contains("legacy completion result"));
+        assert!(wake_messages[1].contains("Delegated Subagent Follow-up Wakeup"));
+        assert!(wake_messages[1].contains("follow-up committed before marker execution"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2292,8 +2292,6 @@ impl Database {
                   SELECT 1 FROM outbox_effects AS earlier
                   WHERE earlier.kind = 'WAKE_PARENT'
                     AND earlier.status IN ('PENDING','RUNNING')
-                    AND (json_extract(earlier.payload_json,'$.prompt') IS NOT NULL
-                         OR json_extract(earlier.payload_json,'$.input_message_id') IS NOT NULL)
                     AND COALESCE(json_extract(earlier.payload_json,'$.parent_thread_id'), json_extract(earlier.payload_json,'$.thread_id'))
                       = COALESCE(json_extract(outbox_effects.payload_json,'$.parent_thread_id'), json_extract(outbox_effects.payload_json,'$.thread_id'))
                     AND earlier.rowid < outbox_effects.rowid
@@ -2322,12 +2320,11 @@ impl Database {
         Ok(effect)
     }
 
-    async fn reserve_completed_child_wake(
+    async fn completed_children_ready_for_wake(
         conn: &mut sqlx::SqliteConnection,
         parent: &str,
-        render: impl FnOnce(&[DelegatedTask]) -> (String, String),
-    ) -> DbResult<Option<OutboxEffect>> {
-        let children = sqlx::query(
+    ) -> DbResult<Vec<DelegatedTask>> {
+        sqlx::query(
             "SELECT * FROM delegated_tasks AS task WHERE parent_thread_id=? AND delivered_at IS NULL
              AND work_state IN ('result_available','failed','cancelled')
              AND NOT EXISTS (SELECT 1 FROM delegated_wake_members WHERE task_id=task.id)
@@ -2341,26 +2338,15 @@ impl Database {
         .await?
         .into_iter()
         .map(row_to_delegated_task)
-        .collect::<DbResult<Vec<_>>>()?;
-        if children.is_empty() {
-            return Ok(None);
-        }
-        let (prompt, key) = render(&children);
-        let ids: Vec<_> = children.iter().map(|c| &c.id).collect();
-        let effect = Self::enqueue_idempotent_on(
-            conn,
-            OutboxKind::WakeParent,
-            serde_json::json!({
-                "thread_id": parent,
-                "parent_thread_id": parent,
-                "created_by": "subagent_wakeup",
-                "prompt": prompt,
-                "delivered_tasks": ids,
-            }),
-            None,
-            &key,
-        )
-        .await?;
+        .collect()
+    }
+
+    async fn record_completed_wake_members(
+        conn: &mut sqlx::SqliteConnection,
+        parent: &str,
+        effect_id: &str,
+        children: &[DelegatedTask],
+    ) -> DbResult<()> {
         for child in children {
             let first_line = child
                 .summary
@@ -2382,28 +2368,108 @@ impl Database {
             .await?;
             sqlx::query("INSERT INTO delegated_wake_members(task_id, effect_id) VALUES (?,?)")
                 .bind(&child.id)
-                .bind(&effect.id)
+                .bind(effect_id)
                 .execute(&mut *conn)
                 .await?;
         }
+        Ok(())
+    }
+
+    async fn reserve_completed_child_wake(
+        conn: &mut sqlx::SqliteConnection,
+        parent: &str,
+        render: impl FnOnce(&[DelegatedTask]) -> (String, String),
+    ) -> DbResult<Option<OutboxEffect>> {
+        let children = Self::completed_children_ready_for_wake(conn, parent).await?;
+        if children.is_empty() {
+            return Ok(None);
+        }
+        let (prompt, key) = render(&children);
+        let ids: Vec<_> = children.iter().map(|c| &c.id).collect();
+        let effect = Self::enqueue_idempotent_on(
+            conn,
+            OutboxKind::WakeParent,
+            serde_json::json!({
+                "thread_id": parent,
+                "parent_thread_id": parent,
+                "created_by": "subagent_wakeup",
+                "prompt": prompt,
+                "delivered_tasks": ids,
+            }),
+            None,
+            &key,
+        )
+        .await?;
+        Self::record_completed_wake_members(conn, parent, &effect.id, &children).await?;
         Ok(Some(effect))
     }
 
-    /// Does an executable parent wake created before `effect` still await or run?
-    /// Recovery marker wakes are excluded: their materialized prompt wake is the causal
-    /// wake itself, not a newer independent result.
-    pub async fn has_earlier_executable_parent_wake(
+    /// Materialize a legacy recovery marker into the completion wake it represents.
+    /// Updating the same row preserves its rowid — and therefore its causal position —
+    /// while the member rows and payload become visible in one immediate transaction.
+    /// When the parent cannot execute immediately, the materialized row is intentionally
+    /// left `PENDING`; the abandoned marker claim then cannot acknowledge it as done.
+    pub async fn materialize_completed_child_wake(
         &self,
-        effect: &OutboxEffect,
-    ) -> DbResult<bool> {
+        marker: &OutboxEffect,
+        parent: &str,
+        execute_now: bool,
+        render: impl FnOnce(&[DelegatedTask]) -> (String, String),
+    ) -> DbResult<Option<OutboxEffect>> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let children = Self::completed_children_ready_for_wake(&mut tx, parent).await?;
+        if children.is_empty() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let (prompt, _key) = render(&children);
+        let ids: Vec<_> = children.iter().map(|c| &c.id).collect();
+        let mut payload = marker.payload.clone();
+        payload["thread_id"] = serde_json::json!(parent);
+        payload["parent_thread_id"] = serde_json::json!(parent);
+        payload["created_by"] = serde_json::json!("subagent_wakeup");
+        payload["prompt"] = serde_json::json!(prompt);
+        payload["delivered_tasks"] = serde_json::json!(ids);
+        if let Some(object) = payload.as_object_mut() {
+            object.remove("input_message_id");
+        }
+        let now = Utc::now();
+        let status = if execute_now { "RUNNING" } else { "PENDING" };
+        let updated = sqlx::query(
+            "UPDATE outbox_effects SET payload_json = ?, status = ?, updated_at = ?
+             WHERE id = ? AND attempts = ? AND status = 'RUNNING' AND kind = 'WAKE_PARENT'
+               AND json_extract(payload_json, '$.prompt') IS NULL
+               AND json_extract(payload_json, '$.input_message_id') IS NULL
+             RETURNING *",
+        )
+        .bind(serde_json::to_string(&payload)?)
+        .bind(status)
+        .bind(now.to_rfc3339())
+        .bind(&marker.id)
+        .bind(marker.attempts)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(row_to_outbox)
+        .transpose()?;
+        let Some(effect) = updated else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        Self::record_completed_wake_members(&mut tx, parent, &effect.id, &children).await?;
+        tx.commit().await?;
+        Ok(Some(effect))
+    }
+
+    /// Does any parent wake created before `effect` still await or run? Bare recovery
+    /// markers count as blockers because their completion payload is materialized into
+    /// the same row rather than into a newer independent wake.
+    pub async fn has_earlier_blocking_parent_wake(&self, effect: &OutboxEffect) -> DbResult<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS(
                 SELECT 1 FROM outbox_effects AS earlier
                 JOIN outbox_effects AS current ON current.id = ?
                 WHERE earlier.kind = 'WAKE_PARENT'
                   AND earlier.status IN ('PENDING','RUNNING')
-                  AND (json_extract(earlier.payload_json,'$.prompt') IS NOT NULL
-                       OR json_extract(earlier.payload_json,'$.input_message_id') IS NOT NULL)
                   AND COALESCE(json_extract(earlier.payload_json,'$.parent_thread_id'), json_extract(earlier.payload_json,'$.thread_id'))
                     = COALESCE(json_extract(current.payload_json,'$.parent_thread_id'), json_extract(current.payload_json,'$.thread_id'))
                   AND earlier.rowid < current.rowid
@@ -2519,18 +2585,13 @@ impl Database {
 
         let mut effects = Vec::with_capacity(rows.len());
         for row in rows {
-            let mut eff = row_to_outbox(row)?;
-            sqlx::query(
-                "UPDATE outbox_effects SET status = 'RUNNING', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'PENDING'",
-            )
-            .bind(&now)
-            .bind(&eff.id)
-            .execute(&mut *tx)
-            .await?;
-            eff.status = "RUNNING".into();
-            eff.attempts += 1;
-            eff.updated_at = parse_dt(&now)?;
-            effects.push(eff);
+            let eff = row_to_outbox(row)?;
+            // Use the same causally guarded transition as single-row claiming. A later
+            // parent wake whose predecessor is still pending/running remains PENDING
+            // instead of accumulating a live worker that only polls the ordering rule.
+            if let Some(claimed) = Self::claim_due_on(&mut tx, &eff.id).await? {
+                effects.push(claimed);
+            }
         }
         tx.commit().await?;
         Ok(effects)
@@ -4338,6 +4399,56 @@ mod tests {
             .await,
             Err(DbError::InvalidInput(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn causally_blocked_wake_stays_pending_until_earlier_wake_finishes() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let parent = "thr_causal_parent";
+        let earlier = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                serde_json::json!({
+                    "thread_id": parent,
+                    "parent_thread_id": parent,
+                    "created_by": "subagent_wakeup",
+                    "prompt": "original completion",
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let later = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                serde_json::json!({
+                    "thread_id": parent,
+                    "parent_thread_id": parent,
+                    "created_by": "subagent_wakeup",
+                    "prompt": "later follow-up",
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let claimed = db.claim_due_outbox(16).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, earlier.id);
+        let (status, attempts): (String, i64) =
+            sqlx::query_as("SELECT status, attempts FROM outbox_effects WHERE id = ?")
+                .bind(&later.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "PENDING");
+        assert_eq!(attempts, 0);
+
+        db.finish_outbox_claim(&claimed[0], None, None).await.unwrap();
+        let claimed = db.claim_due_outbox(16).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, later.id);
+        assert_eq!(claimed[0].status, "RUNNING");
     }
 
     #[tokio::test]
