@@ -2339,6 +2339,22 @@ async fn enqueue_system_retry_turn(
 
 #[tokio::test]
 async fn rolled_back_turn_completion_leaves_no_visible_reply_and_preserves_measured_usage() {
+    check_rolled_back_turn(
+        "CREATE TRIGGER fail_assistant_insert BEFORE INSERT ON thread_messages
+         WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'injected assistant insert failure'); END;",
+    ).await;
+}
+
+#[tokio::test]
+async fn commit_time_constraint_failure_rolls_back_reply_and_compensates_measured_usage() {
+    check_rolled_back_turn(
+        "CREATE TABLE commit_constraint (absent_thread TEXT REFERENCES threads(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail_assistant_insert AFTER INSERT ON thread_messages WHEN NEW.role='assistant'
+         BEGIN INSERT INTO commit_constraint VALUES('missing-fixture-thread'); END;",
+    ).await;
+}
+
+async fn check_rolled_back_turn(fault: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_repo(&repo);
@@ -2370,15 +2386,7 @@ async fn rolled_back_turn_completion_leaves_no_visible_reply_and_preserves_measu
     let (agent, thread) = agent_and_thread(&engine, &repo_path).await;
     let (input, effect) = enqueue_system_retry_turn(&db, &thread, "atomic input").await;
 
-    sqlx::query(&format!(
-        "CREATE TRIGGER fail_assistant_insert BEFORE INSERT ON thread_messages \
-         WHEN NEW.thread_id = '{}' AND NEW.role = 'assistant' \
-         BEGIN SELECT RAISE(ABORT, 'injected assistant insert failure'); END",
-        thread.id
-    ))
-    .execute(db.pool())
-    .await
-    .unwrap();
+    sqlx::raw_sql(fault).execute(db.pool()).await.unwrap();
     deliver_quota_retry(&engine, &db, &effect.id).await;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
@@ -2529,6 +2537,13 @@ async fn restart_replay_of_legacy_visible_reply_marks_usage_unavailable_once_wit
         )
         .await
         .unwrap();
+    let historical_time = "2024-03-01T12:00:00+00:00";
+    sqlx::query("UPDATE thread_messages SET created_at=? WHERE id=?")
+        .bind(historical_time)
+        .bind(&legacy_reply.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
     db.update_thread_state(&thread.id, WorkState::Working)
         .await
         .unwrap();
@@ -2595,6 +2610,14 @@ async fn restart_replay_of_legacy_visible_reply_marks_usage_unavailable_once_wit
     let metadata: serde_json::Value = serde_json::from_str(&recovered[0].5).unwrap();
     assert_eq!(metadata["recovered_persisted_reply"], true);
     assert_eq!(metadata["actual_usage_unknown"], true);
+    let occurred_at: String =
+        sqlx::query_scalar("SELECT occurred_at FROM usage_ledger WHERE thread_id=?")
+            .bind(&thread.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(occurred_at, historical_time);
+    assert_eq!(metadata["occurred_at_source"], "persisted_reply_created_at");
     assert_eq!(metadata["no_redispatch"], true);
 
     let final_thread = db.get_thread(&thread.id).await.unwrap();
@@ -2666,7 +2689,21 @@ async fn restart_replay_of_legacy_visible_reply_marks_usage_unavailable_once_wit
 #[tokio::test]
 async fn legacy_reply_accounting_preserves_human_control_and_a_sibling_turn() {
     let tmp = tempfile::tempdir().unwrap();
-    let (engine, db, repo) = mission_engine(&tmp).await;
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo = repo.to_string_lossy().to_string();
+    let state = tmp.path().join("state.sqlite");
+    let boot = |db| {
+        OrchestratorEngine::new(
+            db,
+            ProviderRegistry::new(),
+            tmp.path().join("worktrees"),
+            RedactionRegistry::new(),
+            None,
+        )
+    };
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
     let (agent, thread) = agent_and_thread(&engine, &repo).await;
     let sibling = engine
         .create_root_thread(&agent.id, "another task", Some(&repo))
@@ -2696,6 +2733,11 @@ async fn legacy_reply_accounting_preserves_human_control_and_a_sibling_turn() {
         .await
         .unwrap();
 
+    // The restarted engine has no in-memory takeover intent.
+    drop(engine);
+    drop(db);
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
     deliver_quota_retry(&engine, &db, &effect.id).await;
     let attribution: (String, Option<String>) = sqlx::query_as(
         "SELECT provider, executed_model FROM usage_ledger WHERE thread_id = ? AND usage_status = 'UNAVAILABLE'",

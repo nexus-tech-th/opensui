@@ -100,6 +100,8 @@ pub(crate) struct TurnSlot {
 }
 
 pub struct OrchestratorEngine {
+    #[cfg(test)]
+    lose_next_turn_commit_ack: AtomicBool,
     db: Database,
     providers: ProviderRegistry,
     worktrees: WorktreeManager,
@@ -524,6 +526,8 @@ impl OrchestratorEngine {
             format!("env-{}", &body[..body.len().min(16)])
         });
         Arc::new(Self {
+            #[cfg(test)]
+            lose_next_turn_commit_ack: AtomicBool::new(false),
             mission_repo: MissionRepository::from_database(&db),
             quota_repo: QuotaRepository::new(db.clone()),
             router_repo: RouterRepository::new(db.clone()),
@@ -919,6 +923,12 @@ impl OrchestratorEngine {
             .update_agent_status_in_transaction(&mut tx, agent_id, next_agent_status)
             .await?;
         tx.commit().await?;
+        #[cfg(test)]
+        if self.lose_next_turn_commit_ack.swap(false, Ordering::SeqCst) {
+            return Err(
+                sqlx::Error::Io(std::io::Error::other("lost turn commit acknowledgement")).into(),
+            );
+        }
         Ok(CommittedTurnSuccess {
             assistant_msg,
             updated_thread,
@@ -1000,6 +1010,7 @@ impl OrchestratorEngine {
                 recorded("provider").unwrap_or("unknown"),
                 recorded("model").unwrap_or("unknown"),
             );
+            entry.occurred_at = reply.created_at;
             entry.turn_seq = Some(reply.seq);
             entry.delegated_task_id = child_task.as_ref().map(|task| task.id.clone());
             entry.executed_model = recorded("model").map(str::to_owned);
@@ -1014,6 +1025,7 @@ impl OrchestratorEngine {
             entry.metadata = self.vault.redaction().redact_json(&json!({
                 "recovered_persisted_reply": true,
                 "recovery_reason": "pre_atomic_reply_missing_usage_receipt",
+                "occurred_at_source": "persisted_reply_created_at",
                 "actual_usage_unknown": true,
                 "no_redispatch": true,
                 "input_message_id": input.id,
@@ -6605,13 +6617,14 @@ fn minimize_quota_for_worker(value: &serde_json::Value) -> serde_json::Value {
 mod turn_guard_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn turn_state_guard_recovers_after_transient_lease_contention_and_respects_fencing() {
+    async fn turn_fixture(
+        tmp: &tempfile::TempDir,
+        providers: ProviderRegistry,
+    ) -> (Database, Arc<OrchestratorEngine>, Thread) {
         let db = Database::connect_in_memory().await.unwrap();
-        let tmp = tempfile::tempdir().unwrap();
         let engine = OrchestratorEngine::new(
             db.clone(),
-            ProviderRegistry::new(),
+            providers,
             tmp.path().join("worktrees"),
             RedactionRegistry::new(),
             None,
@@ -6645,6 +6658,97 @@ mod turn_guard_tests {
             )
             .await
             .unwrap();
+        (db, engine, thread)
+    }
+
+    #[tokio::test]
+    async fn lost_commit_ack_retains_only_the_linked_receipt_and_replay_skips_dispatch() {
+        use opensui_acp::MockProviderAdapter;
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let job = db
+            .enqueue_outbox_idempotent(
+                OutboxKind::StartTurn,
+                json!({"thread_id":thread.id,"created_by":"system","prompt":"check completion"}),
+                None,
+                "test-commit-ack",
+            )
+            .await
+            .unwrap();
+        engine
+            .lose_next_turn_commit_ack
+            .store(true, Ordering::SeqCst);
+        let claim = db.claim_due_outbox_by_id(&job.id).await.unwrap().unwrap();
+        engine.run_claimed_outbox_effect(&claim).await.unwrap();
+        let (state, error): (String, Option<String>) =
+            sqlx::query_as("SELECT status,last_error FROM outbox_effects WHERE id=?")
+                .bind(&job.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(state, "PENDING");
+        assert!(error.unwrap().contains("lost turn commit acknowledgement"));
+        let messages = db.list_messages(&thread.id, 0, 10).await.unwrap();
+        assert_eq!(messages.len(), 2);
+        let reply = &messages[1];
+        assert_eq!(reply.metadata["in_reply_to"], messages[0].id);
+        let receipt_query =
+            "SELECT id,turn_seq,output_tokens,metadata_json FROM usage_ledger WHERE thread_id=?";
+        let initial: Vec<(String, Option<i64>, i64, String)> = sqlx::query_as(receipt_query)
+            .bind(&thread.id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].1, Some(reply.seq));
+        assert_eq!(initial[0].2, 64);
+        assert!(!initial[0].3.contains("durable_commit_failure"));
+
+        let redispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&redispatches);
+        engine.providers.register(Arc::new(MockProviderAdapter::new(
+            "mock",
+            "Replay sentinel",
+            vec!["mock-model".into()],
+            Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err(ProviderError::ExecutionFailed {
+                    provider: "mock".into(),
+                    message: "unexpected redispatch".into(),
+                })
+            }),
+        )));
+        sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+            .bind(&job.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let retry = db.claim_due_outbox_by_id(&job.id).await.unwrap().unwrap();
+        engine.run_claimed_outbox_effect(&retry).await.unwrap();
+        assert_eq!(redispatches.load(Ordering::SeqCst), 0);
+        assert_eq!(db.list_messages(&thread.id, 0, 10).await.unwrap().len(), 2);
+        let final_receipts: Vec<(String, Option<i64>, i64, String)> = sqlx::query_as(receipt_query)
+            .bind(&thread.id)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(final_receipts, initial);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM outbox_effects WHERE id=?")
+                .bind(&job.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            "DONE"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_state_guard_recovers_after_transient_lease_contention_and_respects_fencing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, thread) = turn_fixture(&tmp, ProviderRegistry::new()).await;
         db.update_thread_state(&thread.id, WorkState::Working)
             .await
             .unwrap();
