@@ -829,26 +829,16 @@ export interface ConnectPairingSessionDto {
   expires_at: string;
 }
 
-export interface ConnectPairCompleteRequest {
-  session_id: string;
-  short_code: string;
-  device_name?: string;
-  platform?: string;
-}
-
-export interface ConnectPairCompleteResponse {
-  device: ConnectDeviceDto;
-  /** SAS derived from the completed Noise transcript. */
-  sas_fingerprint: string;
-  verified: boolean;
-}
-
 export interface ConnectDeviceDto {
   device_id: string;
   name: string;
   platform: string;
   access_level: string;
   fingerprint: string;
+  /** How the daemon says the device was enrolled, when it reports it (for example `remote-noise-xxpsk3` or `local-tofu`). */
+  paired_via?: string | null;
+  /** Noise-transcript safety code, only when the daemon actually reports one. */
+  sas_fingerprint?: string | null;
   last_seen_at?: string | null;
   revoked: boolean;
 }

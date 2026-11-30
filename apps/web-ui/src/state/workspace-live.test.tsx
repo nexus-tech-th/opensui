@@ -430,28 +430,22 @@ describe('live mutations', () => {
     expect(harness.value().state.pendingSends).toHaveLength(1);
   });
 
-  it('accepts the raw device record that pairing completion replies with', async () => {
-    daemon.on('POST /api/connect/pair', () =>
-      json({ session_id: 's', qr_uri: 'opensui://pair?psk=x', short_code: '0123-4567-89AB', sas_fingerprint: 'pre', sas_verified: false, expires_at: new Date(Date.now() + 300_000).toISOString() }, 201),
-    );
-    daemon.on('POST /api/connect/pair/complete', () =>
-      json({
-        device: { id: 'dev_raw', environment_id: 'env', label: 'My Companion Phone', platform: 'ios', noise_public_key: 'noise:abc', key_fingerprint: 'noise:1234', scopes: ['task-delegate', 'read-only'], trust_state: 'trusted', paired_via: 'qr', last_seen_at: null, revoked_at: null },
-        sas_fingerprint: 'AAAA-BBBB-CCCC',
-        verified: true,
-      }),
-    );
+  it('accepts raw device records in the devices panel without inventing verification data', async () => {
+    daemon.data.devices = [{ id: 'dev_raw', environment_id: 'env', label: 'My Companion Phone', platform: 'ios', noise_public_key: 'noise:abc', key_fingerprint: 'noise:1234', scopes: ['task-delegate', 'read-only'], trust_state: 'trusted', paired_via: 'remote-noise-xxpsk3', last_seen_at: null, revoked_at: null } as never];
     const harness = await liveWorkspace();
-    await act(async () => {
-      await harness.value().pairDevice();
-    });
-    await act(async () => {
-      await harness.value().completePairing({ shortCode: '0123456789AB', deviceName: 'My Companion Phone', platform: 'ios' });
-    });
     expect(harness.value().state.connectDevices).toEqual([
-      { device_id: 'dev_raw', name: 'My Companion Phone', platform: 'ios', access_level: 'task-delegate', fingerprint: 'noise:1234', last_seen_at: null, revoked: false },
+      {
+        device_id: 'dev_raw',
+        name: 'My Companion Phone',
+        platform: 'ios',
+        access_level: 'task-delegate',
+        fingerprint: 'noise:1234',
+        paired_via: 'remote-noise-xxpsk3',
+        sas_fingerprint: null,
+        last_seen_at: null,
+        revoked: false,
+      },
     ]);
-    expect(harness.value().state.pairingResult?.device.device_id).toBe('dev_raw');
   });
 
   it('creates side threads with POST /api/threads/{id}/fork', async () => {
@@ -550,26 +544,6 @@ describe('live mutations', () => {
     expect(daemon.callsTo('POST', '/api/agents')).toHaveLength(0);
   });
 
-  it('completes pairing with POST /api/connect/pair/complete and drops the QR key material', async () => {
-    daemon.on('POST /api/connect/pair', () =>
-      json({ session_id: 'sess_1', qr_uri: 'opensui://pair?psk=TOPSECRETPSK', short_code: '0123-4567-89AB', sas_fingerprint: 'pre', sas_verified: false, expires_at: new Date(Date.now() + 300_000).toISOString() }, 201),
-    );
-    daemon.on('POST /api/connect/pair/complete', () =>
-      json({ device: { device_id: 'dev_1', name: 'My Companion Phone', platform: 'ios', access_level: 'task-delegate', fingerprint: 'FP', revoked: false }, sas_fingerprint: 'AAAA-BBBB-CCCC', verified: true }),
-    );
-    const harness = await liveWorkspace();
-    await act(async () => {
-      await harness.value().pairDevice({ device_name: 'My Companion Phone' });
-    });
-    await act(async () => {
-      await harness.value().completePairing({ shortCode: '0123456789ab', deviceName: 'My Companion Phone', platform: 'ios' });
-    });
-    expect(daemon.callsTo('POST', '/api/connect/pair/complete')[0].body).toEqual({ session_id: 'sess_1', short_code: '0123-4567-89AB', device_name: 'My Companion Phone', platform: 'ios' });
-    expect(harness.value().state.activePairing).toBeNull();
-    expect(JSON.stringify(harness.value().state)).not.toContain('TOPSECRETPSK');
-    expect(harness.value().state.pairingResult?.sas_fingerprint).toBe('AAAA-BBBB-CCCC');
-    expect(harness.value().state.connectDevices.map((device) => device.device_id)).toEqual(['dev_1']);
-  });
 });
 
 describe('preferences', () => {

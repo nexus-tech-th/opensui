@@ -86,7 +86,6 @@ describe('Wave 3 API wire contract', () => {
     { name: 'requests changes with a comment', invoke: () => api.reviewForgePr('pr_1', { decision: 'request_changes', comment: 'add a test' }), path: '/api/forge/prs/pr_1/review', method: 'POST', body: { decision: 'request_changes', comment: 'add a test' } },
     { name: 'loads sandbox capabilities', invoke: () => api.getSandboxCapabilities(), path: '/api/sandbox/capabilities', method: 'GET' },
     { name: 'creates a connect pairing session', invoke: () => api.pairConnectDevice({ device_name: 'iPhone', relay_url: 'wss://relay' }), path: '/api/connect/pair', method: 'POST', body: { device_name: 'iPhone', relay_url: 'wss://relay' } },
-    { name: 'completes a pairing', invoke: () => api.completePairing({ session_id: 's1', short_code: '0123-4567-89AB', device_name: 'Phone', platform: 'ios' }), path: '/api/connect/pair/complete', method: 'POST', body: { session_id: 's1', short_code: '0123-4567-89AB', device_name: 'Phone', platform: 'ios' } },
     { name: 'lists connect devices', invoke: () => api.listConnectDevices(), path: '/api/connect/devices', method: 'GET' },
     { name: 'revokes a connect device', invoke: () => api.revokeConnectDevice('device 9'), path: '/api/connect/devices/device%209/revoke', method: 'POST', body: {} },
     { name: 'patches an agent', invoke: () => api.updateAgent('agent 1', droplet), path: '/api/agents/agent%201', method: 'PATCH', body: droplet },
