@@ -226,7 +226,7 @@ describe('honest 60-second PR guide', () => {
   it('renders ready evidence and syntax-tinted diff lines in a horizontally contained viewer', () => {
     const { container } = render(<PrGuide guide={readyGuide} />);
 
-    expect(screen.getByText('ready · real git diff + citations')).toBeTruthy();
+    expect(screen.getByText('ready · real git diff')).toBeTruthy();
     expect(screen.getByText('@@ -10,3 +10,4 @@')).toBeTruthy();
     expect(container.querySelector('[data-diff-line="add"]')?.textContent).toContain('+return stableSort(items);');
     expect(container.querySelector('[data-diff-line="remove"]')?.textContent).toContain('-return items;');
@@ -284,13 +284,13 @@ describe('honest 60-second PR guide', () => {
     const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', diff_hunks: [] };
     const { rerender } = render(<PrGuide guide={degradedGuide} />);
 
-    expect(screen.getByText('degraded — real diff unavailable; inspect source before approving')).toBeTruthy();
+    expect(screen.getByText('degraded evidence')).toBeTruthy();
     expect(screen.queryByText('ready · real git diff + citations')).toBeNull();
 
     // A daemon claiming status=ready with neither diff hunks nor line citations must degrade honestly.
     const emptyReady = { ...readyGuide, diff_hunks: [], stops: [] };
     rerender(<PrGuide guide={emptyReady} />);
-    expect(screen.getByText('degraded — real diff unavailable; inspect source before approving')).toBeTruthy();
+    expect(screen.getByText('degraded evidence')).toBeTruthy();
 
     // A daemon with citations only (no inline diff hunks) must label itself honestly without claiming inline hunks.
     const citationsOnly = {
@@ -330,7 +330,7 @@ describe('honest 60-second PR guide', () => {
     fireEvent.click(await screen.findByRole('button', { name: /ดู 60s Review Guide/ }));
     expect(await screen.findByText('Initial stale summary')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
     expect(await screen.findByText('Persisted regenerated summary')).toBeTruthy();
 
     // Collapsing and re-opening (remounting PrGuide) must read the persisted regenerated guide from workspace state.
@@ -353,7 +353,7 @@ describe('honest 60-second PR guide', () => {
     }));
 
     render(<PrGuide guide={degradedGuide} />);
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
 
     expect(await screen.findByText('Embedded regenerated summary')).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(0);
@@ -372,7 +372,7 @@ describe('honest 60-second PR guide', () => {
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(regeneratedGuide));
 
     render(<PrGuide guide={degradedGuide} />);
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
 
     expect(await screen.findByText('Regenerated guide summary')).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/guide/regenerate')).toHaveLength(1);

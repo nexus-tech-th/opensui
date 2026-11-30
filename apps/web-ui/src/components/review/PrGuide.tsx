@@ -75,18 +75,22 @@ function embeddedGuide(receipt: unknown, prId: string): ForgePrGuideDto | null {
 
 /** Shared honest evidence badge. `ready` is never inferred from wishful UI defaults. */
 export function GuideStatusBadge({ guide }: { guide: ForgePrGuideDto }) {
-  const { status, hasInlineHunks } = normalizePrGuide(guide).evidence;
+  const { status, hasInlineHunks, hasCitations } = normalizePrGuide(guide).evidence;
   if (status === 'ready') {
+    const label = hasInlineHunks
+      ? hasCitations
+        ? 'ready · real git diff + citations'
+        : 'ready · real git diff'
+      : 'ready · diff citations (no inline hunks)';
     return (
       <span className="chip whitespace-normal text-left" data-tone="good">
-        <ShieldCheck className="size-3 shrink-0" />{' '}
-        {hasInlineHunks ? 'ready · real git diff + citations' : 'ready · diff citations (no inline hunks)'}
+        <ShieldCheck className="size-3 shrink-0" /> {label}
       </span>
     );
   }
   return (
     <span className="chip whitespace-normal text-left" data-tone="warn">
-      <CircleAlert className="size-3 shrink-0" /> degraded — real diff unavailable; inspect source before approving
+      <CircleAlert className="size-3 shrink-0" /> degraded evidence
     </span>
   );
 }
@@ -113,19 +117,25 @@ function linePrefix(line: GuideDiffLineView): string {
 }
 
 function lineClass(kind: GuideDiffLineView['kind']): string {
-  if (kind === 'add') return 'bg-emerald-500/10 text-emerald-700';
-  if (kind === 'remove') return 'bg-rose-500/10 text-rose-700';
+  if (kind === 'add') return 'bg-good-soft text-good';
+  if (kind === 'remove') return 'bg-bad-soft text-bad';
   if (kind === 'meta') return 'text-ink-3 italic';
   return 'text-ink-2';
 }
 
+const HUNK_PREVIEW_LINES = 60;
+
 function DiffHunk({ hunk }: { hunk: GuideDiffHunkView }) {
+  const [showAll, setShowAll] = useState(false);
+  const hiddenCount = Math.max(0, hunk.lines.length - HUNK_PREVIEW_LINES);
+  const visibleLines = showAll ? hunk.lines : hunk.lines.slice(0, HUNK_PREVIEW_LINES);
+
   return (
     <div className="overflow-hidden rounded-lg border border-line bg-surface">
-      <div className="max-w-full overflow-x-auto" data-testid="diff-hunk-scroll">
+      <div className="max-h-72 max-w-full overflow-x-auto overflow-y-auto" data-testid="diff-hunk-scroll">
         <pre className="min-w-max py-1.5 font-mono text-[11px] leading-5 whitespace-pre">
           <span className="block px-2 text-iris">{hunk.header}</span>
-          {hunk.lines.map((line, index) => (
+          {visibleLines.map((line, index) => (
             <span key={`${index}:${line.text}`} data-diff-line={line.kind} className={cx('block px-2 whitespace-pre', lineClass(line.kind))}>
               {linePrefix(line)}{line.text}
             </span>
@@ -136,6 +146,13 @@ function DiffHunk({ hunk }: { hunk: GuideDiffHunkView }) {
         <p className="border-t border-line px-2.5 py-2 text-[11.5px] text-ink-3">
           Hunk range is cited, but line text was not included in this guide payload.
         </p>
+      )}
+      {hiddenCount > 0 && (
+        <div className="border-t border-line bg-sunken/50 px-2 py-1.5">
+          <button type="button" onClick={() => setShowAll((current) => !current)} className="outline-button min-h-11 w-full text-xs">
+            {showAll ? 'Show fewer lines' : `Show ${hiddenCount} more lines`}
+          </button>
+        </div>
       )}
     </div>
   );
@@ -160,12 +177,12 @@ function FileSection({ file, defaultOpen }: { file: GuideFileView; defaultOpen: 
         </span>
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-1.5">
-            <span className="chip capitalize" data-tone={riskTone(risk)}>{risk === 'unknown' ? 'risk unknown' : `${risk} risk`}</span>
+            <span className="chip capitalize" data-tone={riskTone(risk)}>{risk === 'unknown' ? 'file risk unknown' : `${risk} risk`}</span>
             {file.mechanical && <span className="chip">mechanical</span>}
             {file.status && <span className="chip">{file.status}</span>}
             {hasMeasurements && (
               <span className="chip font-mono text-[10.5px] tabular-nums">
-                                +{file.additions ?? 0}/−{file.deletions ?? 0}
+                <span className="font-semibold text-good">+{file.additions ?? 0}</span>/<span className="font-semibold text-bad">−{file.deletions ?? 0}</span>
               </span>
             )}
           </span>
@@ -200,7 +217,7 @@ function FileSection({ file, defaultOpen }: { file: GuideFileView; defaultOpen: 
             {file.hunks.map((hunk) => <DiffHunk key={hunk.id} hunk={hunk} />)}
             {file.hunks.length === 0 && (
               <div className="rounded-lg bg-warn-soft px-2.5 py-2 text-xs text-warn">
-                No diff hunk lines were included in this guide payload for this file. Inspect the real source diff before approving.
+                No inline diff lines were included for this file. Inspect the source diff before approving.
               </div>
             )}
           </div>
@@ -267,6 +284,16 @@ function VerificationChecklist({ view }: { view: NormalizedPrGuide }) {
   const proof = view.verification;
   const hasCi = proof.ciPassing !== null || proof.ciPending !== null || proof.ciFailed !== null;
   const hasAny = proof.commands.length > 0 || hasCi || proof.coverageNotes || proof.visualEvidence.length > 0;
+  const ciEntries = [
+    { label: 'passing', value: proof.ciPassing, tone: 'good' as Tone },
+    { label: 'pending', value: proof.ciPending, tone: 'warn' as Tone },
+    { label: 'failed', value: proof.ciFailed, tone: (proof.ciFailed ?? 0) > 0 ? 'bad' as Tone : 'good' as Tone },
+  ];
+  const reportedCi = ciEntries.filter((entry) => entry.value !== null);
+  const unreportedCi = ciEntries.filter((entry) => entry.value === null).map((entry) => entry.label);
+  const ciTotal = reportedCi.reduce((sum, entry) => sum + (entry.value ?? 0), 0);
+  const CiIcon = (proof.ciFailed ?? 0) > 0 || ciTotal === 0 ? CircleAlert : (proof.ciPending ?? 0) > 0 ? Clock3 : Check;
+  const ciIconClass = (proof.ciFailed ?? 0) > 0 || ciTotal === 0 ? 'text-bad' : (proof.ciPending ?? 0) > 0 ? 'text-warn' : 'text-good';
 
   return (
     <section className="inset mt-4 p-3" aria-label="Verification evidence checklist">
@@ -288,10 +315,15 @@ function VerificationChecklist({ view }: { view: NormalizedPrGuide }) {
           ))}
           {hasCi && (
             <li className="flex flex-wrap items-center gap-1.5 rounded-lg bg-surface px-2.5 py-2 text-xs text-ink-2">
-              <Check className="size-3.5 text-good" /> required checks:
-              <span className="chip" data-tone="good">{proof.ciPassing ?? 0} passing</span>
-              <span className="chip" data-tone="warn">{proof.ciPending ?? 0} pending</span>
-              <span className="chip" data-tone={(proof.ciFailed ?? 0) > 0 ? 'bad' : 'good'}>{proof.ciFailed ?? 0} failed</span>
+              <CiIcon className={cx('size-3.5', ciIconClass)} /> required checks:
+              {ciTotal > 0 ? (
+                reportedCi.map((entry) => (
+                  <span key={entry.label} className="chip tabular-nums" data-tone={entry.tone}>{entry.value} {entry.label}</span>
+                ))
+              ) : (
+                <span className="chip" data-tone="warn">no required check results reported</span>
+              )}
+              {unreportedCi.length > 0 && <span className="chip">{unreportedCi.join(' and ')} not reported</span>}
             </li>
           )}
           {proof.coverageNotes && <li className="rounded-lg bg-surface px-2.5 py-2 text-xs text-ink-2">{proof.coverageNotes}</li>}
@@ -308,6 +340,35 @@ function VerificationChecklist({ view }: { view: NormalizedPrGuide }) {
           No verification commands, CI summary, coverage notes, or visual evidence were included in this guide payload.
         </p>
       )}
+    </section>
+  );
+}
+
+function formatReviewTime(seconds: number): string {
+  if (seconds < 90) return `${Math.round(seconds)}s`;
+  const minutes = seconds / 60;
+  return `${minutes >= 10 ? Math.round(minutes) : minutes.toFixed(1).replace(/\.0$/, '')}m`;
+}
+
+const PACE_LABELS = ['Scan files and risk', 'Check tests and CI', 'Inspect risky hunks', 'Decide'];
+
+/** A visible time budget keeps the guide honest about the one-minute job it is asking the human to do. */
+function SuggestedPace({ seconds }: { seconds: number }) {
+  const safeSeconds = Math.max(1, Math.round(seconds));
+  const boundaries = [0, 0.25, 0.5, 0.75, 1].map((fraction) => Math.round(safeSeconds * fraction));
+  return (
+    <section className="mt-3" aria-label={`Suggested review pace, about ${formatReviewTime(safeSeconds)}`}>
+      <h3 className="text-xs font-semibold text-ink">Suggested pace · ~{formatReviewTime(safeSeconds)}</h3>
+      <ol className="mt-1.5 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+        {PACE_LABELS.map((label, index) => (
+          <li key={label} className="rounded-lg bg-sunken px-2 py-1.5 text-[11.5px] leading-snug text-ink-2">
+            <span className="block font-mono text-[10.5px] font-semibold text-accent tabular-nums">
+              {boundaries[index]}–{boundaries[index + 1]}s
+            </span>
+            {label}
+          </li>
+        ))}
+      </ol>
     </section>
   );
 }
@@ -385,9 +446,13 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
           <span className="chip font-mono tabular-nums" title={view.evidence.headSha ?? undefined}>
             head {shortSha(view.evidence.headSha)}
           </span>
-          <span className="chip tabular-nums">
-            <Clock3 className="size-3" /> ~{view.evidence.estimatedReviewSeconds}s
-          </span>
+          {view.evidence.estimatedReviewSeconds === null ? (
+            <span className="chip" data-tone="warn"><Clock3 className="size-3" /> review time unknown</span>
+          ) : (
+            <span className="chip tabular-nums">
+              <Clock3 className="size-3" /> ~{formatReviewTime(view.evidence.estimatedReviewSeconds)}
+            </span>
+          )}
           <RiskBadge risk={risk} />
           <CoverageChip view={view} />
           {view.evidence.stale && <span className="chip" data-tone="bad">stale head</span>}
@@ -395,7 +460,19 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
       </div>
 
       {note && <p className="mt-2 rounded-lg bg-warn-soft px-2.5 py-1.5 text-xs text-warn">{note}</p>}
-      <Markdown source={view.evidence.summary} className="mt-2 text-[13px] text-ink-2" />
+      {view.evidence.status === 'degraded' && (
+        <p className="mt-2 flex items-start gap-1.5 rounded-lg bg-warn-soft px-2.5 py-1.5 text-xs text-warn">
+          <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+          <span>Real diff or coverage evidence is incomplete. Inspect the source diff before approving.</span>
+        </p>
+      )}
+      {view.evidence.summary ? (
+        <Markdown source={view.evidence.summary} className="mt-2 text-[13px] text-ink-2" />
+      ) : (
+        <p className="mt-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs text-warn">
+          No decision summary was included in this guide payload. Review the pull request directly before deciding.
+        </p>
+      )}
 
       {(view.evidence.mergeRecommendation || view.evidence.confidence || view.evidence.guideVersion) && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-3">
@@ -403,6 +480,23 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
           {view.evidence.confidence && <span className="chip">confidence: {view.evidence.confidence}</span>}
           {view.evidence.guideVersion && <span className="chip font-mono">guide v{view.evidence.guideVersion}</span>}
         </div>
+      )}
+
+      {view.unresolvedQuestions.length > 0 && (
+        <section className="mt-3 rounded-lg bg-warn-soft px-2.5 py-2">
+          <h3 className="text-xs font-semibold text-warn">Unresolved questions</h3>
+          <ul className="mt-1 list-disc pl-5 text-xs text-ink-2">
+            {view.unresolvedQuestions.map((question) => <li key={question}>{question}</li>)}
+          </ul>
+        </section>
+      )}
+
+      {view.evidence.estimatedReviewSeconds === null ? (
+        <p className="mt-3 rounded-lg bg-warn-soft px-2.5 py-2 text-xs text-warn">
+          No review-time estimate was included in this guide payload. Do not assume this is a 60-second review.
+        </p>
+      ) : (
+        <SuggestedPace seconds={view.evidence.estimatedReviewSeconds} />
       )}
 
       {view.riskHeatmap.length > 0 && (
@@ -421,6 +515,9 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
         </section>
       )}
 
+      <VerificationChecklist view={view} />
+      <FileTour files={view.files} />
+
       {view.architectureFlow.length > 0 && (
         <section className="mt-3">
           <h3 className="text-xs font-semibold text-ink">Architecture flow</h3>
@@ -435,23 +532,11 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
         </section>
       )}
 
-      <FileTour files={view.files} />
-      <VerificationChecklist view={view} />
-
-      {view.unresolvedQuestions.length > 0 && (
-        <section className="mt-3 rounded-lg bg-warn-soft px-2.5 py-2">
-          <h3 className="text-xs font-semibold text-warn">Unresolved questions</h3>
-          <ul className="mt-1 list-disc pl-5 text-xs text-ink-2">
-            {view.unresolvedQuestions.map((question) => <li key={question}>{question}</li>)}
-          </ul>
-        </section>
-      )}
-
       <div className="mt-4 border-t border-line pt-3">
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" disabled={regenerating} onClick={() => void regenerate()} className="outline-button min-h-11">
             {regenerating ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
-            {regenerating ? 'Regenerating…' : 'Regenerate Guide'}
+            {regenerating ? 'Regenerating…' : 'Regenerate guide'}
           </button>
           <span className="hint min-w-0 flex-1">Rebuilds the guide for the current head, then reloads the displayed evidence.</span>
         </div>

@@ -49,7 +49,7 @@ describe('in-chat review card binding', () => {
     await screen.findByText('Retry diff');
     expect(screen.queryByRole('button', { name: /approve/i })).toBeNull();
     expect(screen.getByText(/Not linked to a specific approval/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: /60s Review Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
     expect(screen.getByText(/No verification evidence is attached/)).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/42\/42|biometric|hidden checkpoint/);
   });
