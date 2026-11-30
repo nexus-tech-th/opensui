@@ -223,7 +223,7 @@ describe('Needs You', () => {
       attention({ id: 'future', kind: 'SOMETHING_NEW' as never, title: 'A brand new card', options: ['OK'] }),
     ];
     await renderLive(<NeedsYouInbox />);
-    expect(screen.getByText('Command Approval')).toBeTruthy();
+    expect(screen.getByText('Command approval')).toBeTruthy();
     expect(screen.getByText('something new')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Approve' }).className).not.toContain('cute-button');
   });
