@@ -19,7 +19,6 @@ import { EmptyState } from '../../components/ui/EmptyState';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { cx, hexToRgba, timeAgo } from '../../lib/utils';
-import { ApiError } from '../../lib/api';
 import {
   formatHourMinute,
   isPairingApprovalItem,
@@ -268,15 +267,13 @@ function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto;
 }
 
 export function ConnectView() {
-  const { state, pairDevice, refreshConnectDevices, stopPairing, retryPanel, notify } = useWorkspace();
+  const { state, pairDevice, stopPairing, retryPanel, retryPairingPolling, notify } = useWorkspace();
   const [deviceName, setDeviceName] = useState(DEFAULT_DEVICE_NAME);
   const [relayUrl, setRelayUrl] = useState('');
   const [relayTouched, setRelayTouched] = useState(false);
   const [pairingBusy, setPairingBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [connectTab, setConnectTab] = useState<ConnectTab>('companion');
-  const [pollIssue, setPollIssue] = useState<{ kind: 'auth' | 'failed' } | null>(null);
-  const [pollRetryNonce, setPollRetryNonce] = useState(0);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pairingSession = state.activePairing;
   const pairing = pairingSession?.offer ?? null;
@@ -301,53 +298,6 @@ export function ConnectView() {
     return () => window.clearInterval(timer);
   }, [pairing]);
 
-  // The pairing poller reads only the small devices collection. It never calls retryPanel: a
-  // background poll must never fan out into a full workspace hydration or an auth failure storm.
-  useEffect(() => {
-    if (!pairing || state.connectionMode !== 'live' || !Number.isFinite(pairingExpiresAt)) return;
-    let stopped = false;
-    let inFlight = false;
-    let failures = 0;
-    let timer: number | undefined;
-    const expiresAt = pairingExpiresAt;
-    const delays = [3_000, 6_000, 12_000, 30_000];
-
-    const schedule = (delay: number) => {
-      timer = window.setTimeout(() => void poll(), delay);
-    };
-    const poll = async () => {
-      if (stopped || inFlight || Date.now() >= expiresAt) return;
-      inFlight = true;
-      try {
-        await refreshConnectDevices({ background: true });
-        if (stopped) return;
-        failures = 0;
-        setPollIssue(null);
-        if (Date.now() < expiresAt) schedule(PAIRING_DEVICE_POLL_MS);
-      } catch (error) {
-        if (stopped) return;
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-          setPollIssue({ kind: 'auth' });
-          return;
-        }
-        failures += 1;
-        if (failures >= 5) {
-          setPollIssue({ kind: 'failed' });
-          return;
-        }
-        if (Date.now() < expiresAt) schedule(delays[failures - 1] ?? 30_000);
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    void poll();
-    return () => {
-      stopped = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [pairing, pairingExpiresAt, state.connectionMode, refreshConnectDevices, pollRetryNonce]);
-
   const startPairing = async () => {
     if (relayUrlError(relayUrl)) {
       setRelayTouched(true);
@@ -366,11 +316,6 @@ export function ConnectView() {
     const until = formatHourMinute(pairing.expires_at);
     stopPairing();
     notify(`Anyone who already scanned this code would still need your approval until ${until}.`, 'info');
-  };
-
-  const retryDevicePolling = () => {
-    setPollIssue(null);
-    setPollRetryNonce((nonce) => nonce + 1);
   };
 
   const activeDevices = state.connectDevices.filter((device) => !device.revoked);
@@ -555,15 +500,15 @@ export function ConnectView() {
                 <button type="button" onClick={() => void retryPanel('devices')} className="ghost-button h-8 min-h-11 px-2.5 md:min-h-8">Refresh</button>
               </div>
               <PanelError panel="devices" className="mx-3.5 mb-3" />
-              {pollIssue && pairing && (
+              {state.pairingPollError && pairing && (
                 <div className="mx-3.5 mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-bad/35 bg-bad-soft px-3 py-2.5 text-xs text-ink" data-testid="pairing-poll-error">
                   <ShieldAlert className="size-4 shrink-0 text-bad" />
                   <span className="min-w-0 flex-1">
-                    {pollIssue.kind === 'auth'
+                    {state.pairingPollError === 'auth'
                       ? 'Paired devices could not be refreshed — sign in again.'
                       : 'Paired devices could not be refreshed after several tries.'}
                   </span>
-                  <button type="button" onClick={retryDevicePolling} className="outline-button min-h-11 px-3">Retry</button>
+                  <button type="button" onClick={retryPairingPolling} className="outline-button min-h-11 px-3">Retry</button>
                 </div>
               )}
               <div className="divide-y divide-line border-t border-line">

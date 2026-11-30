@@ -23,14 +23,24 @@ const pairingOffer = (expiresInMs = 300_000) => json({
 }, 201);
 
 function pairingAttention(overrides: Partial<AttentionItem> = {}): AttentionItem {
+  const createdAt = overrides.created_at ?? new Date().toISOString();
   return attention({
     id: 'att_pairing',
-    kind: 'SECRET_REQUEST',
+    kind: 'DEVICE_PAIRING',
     thread_id: null,
     title: 'Approve remote device pairing',
     summary: 'Remote device `Pocket Phone` (dev_approved) requests scopes task-delegate, read-only. Compare SAS `AAAA-BBBB-CCCC` on both devices before approving.',
     options: ['Approve pairing', 'Reject pairing'],
-    created_at: new Date().toISOString(),
+    context: {
+      type: 'device_pairing',
+      device_id: 'dev_approved',
+      device_label: 'Pocket Phone',
+      platform: 'android',
+      requested_scopes: ['read-only', 'task-delegate'],
+      sas: 'AAAA-BBBB-CCCC',
+      expires_at: new Date(Date.parse(createdAt) + 90_000).toISOString(),
+    },
+    created_at: createdAt,
     ...overrides,
   });
 }
@@ -135,7 +145,7 @@ describe('honest companion pairing', () => {
   it('counts down the 90 second approval window, expires, and dismisses as a rejection', async () => {
     daemon.data.attention = [pairingAttention({ created_at: new Date(Date.now() - 89_000).toISOString() })];
     await renderConnect();
-    expect(screen.getByText(/Approval window closes in 0:01/)).toBeTruthy();
+    expect(screen.getByText(/About 0:01 left/)).toBeTruthy();
     expect(await screen.findByText('The daemon stopped waiting and rejected this pairing; start a new session to try again', undefined, { timeout: 2_500 })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Approve pairing' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Reject pairing' })).toBeNull();
@@ -180,11 +190,12 @@ describe('honest companion pairing', () => {
   });
 
   it('does not bind a device when the daemon summary cannot be parsed exactly', async () => {
-    daemon.data.attention = [pairingAttention({ summary: 'Remote device Pocket Phone (dev_approved) requests approval.' })];
+    daemon.data.attention = [pairingAttention({ kind: 'SECRET_REQUEST', context: null, summary: 'Remote device Pocket Phone (dev_approved) requests approval.' })];
     const harness = await renderConnect();
     vi.useFakeTimers();
     await startPairing();
     await flushTimers();
+    expect(screen.getByText('The details of this request look malformed. Reject it unless you started this pairing.')).toBeTruthy();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
       await Promise.resolve();
@@ -196,7 +207,47 @@ describe('honest companion pairing', () => {
     expect(screen.queryByText('Just paired')).toBeNull();
   });
 
-  it.each([401, 403])('stops polling on %i without starting a hydration', async (status) => {
+  it('settles an inbox-approved pairing while Connect is unmounted', async () => {
+    daemon.data.attention = [pairingAttention()];
+    let setConnectMounted: (mounted: boolean) => void = () => undefined;
+    function ToggleableConnect() {
+      const [mounted, setMounted] = useState(true);
+      setConnectMounted = setMounted;
+      return mounted ? <ConnectView /> : null;
+    }
+    const harness = await renderConnect('live', <ToggleableConnect />);
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
+      await Promise.resolve();
+    });
+    expect(harness.value().state.activePairing?.approvedDeviceId).toBe('dev_approved');
+    act(() => setConnectMounted(false));
+    daemon.data.devices = [device()];
+    await flushTimers(3_100);
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(harness.value().state.pairingEnd?.reason).toBe('paired');
+    expect(harness.value().state.pairingEnd?.deviceId).toBe('dev_approved');
+  });
+
+  it('uses the exact too-late copy when the daemon already expired the approval', async () => {
+    daemon.data.attention = [pairingAttention()];
+    daemon.on('POST /api/attention/att_pairing/resolve', () => json({ error: 'already resolved' }, 409));
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Approve pairing' }));
+      await Promise.resolve();
+    });
+    expect(harness.value().state.activePairing?.approvedDeviceId).toBeNull();
+    expect(harness.value().state.notices.some((notice) => notice.message === 'Too late: OpenSUI already stopped waiting for this pairing')).toBe(true);
+  });
+
+  it.each([401, 403])('stops polling on %i and reports auth failure centrally at most once', async (status) => {
     const harness = await renderConnect();
     vi.useFakeTimers();
     let deny = false;
@@ -208,7 +259,8 @@ describe('honest companion pairing', () => {
     const agentReads = daemon.callsTo('GET', '/api/agents').length;
     await flushTimers(3_000);
     expect(screen.getByText(/Paired devices could not be refreshed — sign in again/)).toBeTruthy();
-    expect(daemon.callsTo('GET', '/api/agents')).toHaveLength(agentReads);
+    const expectedAgentReads = agentReads + (status === 401 ? 1 : 0);
+    expect(daemon.callsTo('GET', '/api/agents')).toHaveLength(expectedAgentReads);
     const deviceReads = daemon.callsTo('GET', '/api/connect/devices').length;
     await flushTimers(12_000);
     expect(daemon.callsTo('GET', '/api/connect/devices')).toHaveLength(deviceReads);

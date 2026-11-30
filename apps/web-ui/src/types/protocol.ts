@@ -270,7 +270,8 @@ export type AttentionKind =
   | 'SECRET_REQUEST'
   | 'BUILD_BLOCKER'
   /** Raised when a verify command needs explicit human approval before it may run. */
-  | 'COMMAND_APPROVAL';
+  | 'COMMAND_APPROVAL'
+  | 'DEVICE_PAIRING';
 
 export interface AttentionItem {
   id: string;
@@ -281,6 +282,7 @@ export interface AttentionItem {
   title: string;
   summary: string;
   options: string[];
+  context?: unknown | null;
   resolved_at: string | null;
   resolution_payload: unknown | null;
   created_at: string;

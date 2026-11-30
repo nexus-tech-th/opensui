@@ -1058,7 +1058,7 @@ export const api = {
 
   pairConnectDevice: (body: ConnectPairRequest) => post<ConnectPairingSessionDto>('/api/connect/pair', body),
   listConnectDevices: (options: { background?: boolean } = {}) =>
-    request<ConnectDeviceDto[]>('/api/connect/devices', undefined, { suppressAuthFailure: options.background === true }),
+    request<ConnectDeviceDto[]>('/api/connect/devices', undefined),
   revokeConnectDevice: (deviceId: string) =>
     post<ConnectRevokeDeviceResponse>(`/api/connect/devices/${encodeId(deviceId)}/revoke`),
 

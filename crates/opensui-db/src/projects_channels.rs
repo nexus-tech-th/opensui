@@ -1561,6 +1561,7 @@ async fn insert_attention_item_in_conn(
         title: input.title.clone(),
         summary: input.summary.clone(),
         options: input.options.clone(),
+        context: None,
         resolved_at: None,
         resolution_payload: None,
         created_at,
@@ -2145,7 +2146,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 24);
+        assert_eq!(migration_count, 25);
 
         let columns = sqlx::query("PRAGMA table_info(line_channels)")
             .fetch_all(db.pool())

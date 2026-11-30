@@ -766,7 +766,14 @@ export function createFakeDaemon() {
     const attentionResolveRoute = /^\/api\/attention\/([^/]+)\/resolve$/.exec(path);
     if (attentionResolveRoute && call.method === 'POST') {
       const item = data.attention.find((candidate) => candidate.id === decodeURIComponent(attentionResolveRoute[1]));
-      if (!item || item.resolved_at) return json({ error: 'not_found' }, 404);
+      if (!item) return json({ error: 'not_found' }, 404);
+      const pairingContext = typeof item.context === 'object' && item.context !== null ? item.context as Record<string, unknown> : null;
+      const expiresAt = typeof pairingContext?.expires_at === 'string' ? Date.parse(pairingContext.expires_at) : Number.NaN;
+      if (!item.resolved_at && pairingContext?.type === 'device_pairing' && Number.isFinite(expiresAt) && Date.now() > expiresAt) {
+        item.resolved_at = now();
+        item.resolution_payload = { expired: true, approved: false };
+      }
+      if (item.resolved_at) return json({ error: 'already resolved' }, 409);
       item.resolved_at = now();
       item.resolution_payload = call.body ?? {};
       return json({ resolved: true, attention_id: item.id });
