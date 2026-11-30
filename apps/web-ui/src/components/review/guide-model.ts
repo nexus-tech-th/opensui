@@ -40,6 +40,11 @@ function firstNumber(record: RecordValue, keys: string[]): number | null {
   return null;
 }
 
+function firstNonNegativeNumber(record: RecordValue, keys: string[]): number | null {
+  const value = firstNumber(record, keys);
+  return value !== null && value >= 0 ? value : null;
+}
+
 export interface GuideCoverageView {
   complete: boolean | null;
   changedFiles: number | null;
@@ -61,7 +66,7 @@ export interface GuideEvidenceView {
   summary: string;
   mergeRecommendation: string | null;
   confidence: string | null;
-  estimatedReviewSeconds: number;
+  estimatedReviewSeconds: number | null;
   riskLevel: string;
 }
 
@@ -357,6 +362,29 @@ function riskFromText(text: string | null): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
+/**
+ * Rust guide stops compress per-file facts into notes such as
+ * "high risk parser core; status modified; +2/-1". Recover those measured facts instead of
+ * leaving the mobile file tour looking unmeasured even though the daemon supplied them.
+ */
+function fileFactsFromText(text: string | null): { status: string | null; additions: number | null; deletions: number | null } {
+  if (!text) return { status: null, additions: null, deletions: null };
+  const match = /\bstatus\s+([a-z0-9_ -]+?)\s*;\s*\+(\d+)\s*\/\s*[−-](\d+)\b/i.exec(text);
+  if (!match) return { status: null, additions: null, deletions: null };
+  return {
+    status: match[1].trim() || null,
+    additions: Number(match[2]),
+    deletions: Number(match[3]),
+  };
+}
+
+function applyFileFacts(file: GuideFileView, text: string | null) {
+  const facts = fileFactsFromText(text);
+  file.status ??= facts.status;
+  file.additions ??= facts.additions;
+  file.deletions ??= facts.deletions;
+}
+
 function normalizeCitation(value: unknown): GuideCitationView | null {
   if (!isRecord(value)) return null;
   return {
@@ -427,9 +455,9 @@ function normalizeVerification(value: unknown): VerificationView {
         evidence: firstString(entry, ['evidence', 'output', 'summary']) ?? '',
       }];
     }),
-    ciPassing: firstNumber(ci, ['required_passing', 'requiredPassing', 'passing']),
-    ciPending: firstNumber(ci, ['required_pending', 'requiredPending', 'pending']),
-    ciFailed: firstNumber(ci, ['required_failed', 'requiredFailed', 'failed']),
+    ciPassing: firstNonNegativeNumber(ci, ['required_passing', 'requiredPassing', 'passing']),
+    ciPending: firstNonNegativeNumber(ci, ['required_pending', 'requiredPending', 'pending']),
+    ciFailed: firstNonNegativeNumber(ci, ['required_failed', 'requiredFailed', 'failed']),
     coverageNotes: firstString(proof, ['coverage_notes', 'coverageNotes']),
     visualEvidence: asArray(proof.visual_evidence ?? proof.visualEvidence).flatMap((entry) => {
       if (!isRecord(entry)) return [];
@@ -496,8 +524,9 @@ function normalizeFiles(container: RecordValue, heatmap: RiskHeatmapView[]): Gui
     file.risk ??= firstString(record, ['risk', 'risk_level']);
     file.riskWhy ??= firstString(record, ['risk_note', 'riskNote', 'why']);
     file.rationale ??= firstString(record, ['rationale', 'summary', 'explanation', 'note']);
-    file.additions ??= firstNumber(record, ['additions', 'added', 'added_lines']);
-    file.deletions ??= firstNumber(record, ['deletions', 'removed', 'removed_lines']);
+    file.additions ??= firstNonNegativeNumber(record, ['additions', 'added', 'added_lines']);
+    file.deletions ??= firstNonNegativeNumber(record, ['deletions', 'removed', 'removed_lines']);
+    applyFileFacts(file, firstString(record, ['rationale', 'summary', 'explanation', 'note']) ?? file.rationale);
     file.risk ??= riskFromText(file.rationale) ?? riskFromText(file.riskWhy);
     appendHunks(file, hunksFromContainer(record));
     fillRisk(file);
@@ -642,8 +671,8 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
   const riskHeatmap = normalizeRiskHeatmap(container.risk_heatmap ?? container.riskHeatmap);
   const decision = isRecord(container.decision_summary) ? container.decision_summary : isRecord(container.decisionSummary) ? container.decisionSummary : {};
   const coverageRecord = isRecord(container.coverage) ? container.coverage : {};
-  const changedFiles = firstNumber(coverageRecord, ['changed_files', 'changedFiles']);
-  const coveredFiles = firstNumber(coverageRecord, ['covered_files', 'coveredFiles']);
+  const changedFiles = firstNonNegativeNumber(coverageRecord, ['changed_files', 'changedFiles']);
+  const coveredFiles = firstNonNegativeNumber(coverageRecord, ['covered_files', 'coveredFiles']);
   const explicitCoverageComplete = asBoolean(container.coverage_complete ?? container.coverageComplete);
   const coverageComplete = explicitCoverageComplete ?? (
     changedFiles !== null && coveredFiles !== null ? coveredFiles === changedFiles : null
@@ -668,7 +697,7 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
         complete: coverageComplete,
         changedFiles,
         coveredFiles,
-        generatedExcluded: firstNumber(coverageRecord, ['generated_excluded', 'generatedExcluded']),
+        generatedExcluded: firstNonNegativeNumber(coverageRecord, ['generated_excluded', 'generatedExcluded']),
         generatedExcludedFiles: asArray(coverageRecord.generated_excluded_files ?? coverageRecord.generatedExcludedFiles)
           .filter((file): file is string => typeof file === 'string'),
       },
@@ -680,7 +709,9 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
       summary: firstString(decision, ['one_liner', 'oneLiner']) ?? firstString(container, ['summary']) ?? guide.summary ?? '',
       mergeRecommendation: firstString(decision, ['merge_recommendation', 'mergeRecommendation']),
       confidence: firstString(decision, ['confidence']),
-      estimatedReviewSeconds: firstNumber(decision, ['estimated_review_seconds', 'estimatedReviewSeconds']) ?? firstNumber(container, ['estimated_review_seconds', 'estimatedReviewSeconds']) ?? guide.estimated_review_seconds ?? 60,
+      estimatedReviewSeconds: firstNonNegativeNumber(decision, ['estimated_review_seconds', 'estimatedReviewSeconds'])
+        ?? firstNonNegativeNumber(container, ['estimated_review_seconds', 'estimatedReviewSeconds'])
+        ?? (Number.isFinite(guide.estimated_review_seconds) && guide.estimated_review_seconds >= 0 ? guide.estimated_review_seconds : null),
       riskLevel: firstString(container, ['risk_level', 'riskLevel']) ?? firstHeatRisk ?? 'unknown',
     },
     files,

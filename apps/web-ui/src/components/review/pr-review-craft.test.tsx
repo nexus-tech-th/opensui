@@ -1,0 +1,215 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import type { ForgePrGuideDto } from '../../types/protocol';
+import { ReviewGuideCard } from '../chat/ReviewGuideCard';
+import { PrDecision } from './PrDecision';
+import { PrGuide } from './PrGuide';
+import { normalizePrGuide } from './guide-model';
+
+let daemon: FakeDaemon;
+
+beforeEach(() => {
+  daemon = installFakeDaemon();
+});
+
+async function renderLive(ui: React.ReactNode) {
+  const harness = renderWithWorkspace(ui);
+  await harness.ready('live');
+  return harness;
+}
+
+function guideFixture(overrides: Record<string, unknown> = {}): ForgePrGuideDto & Record<string, unknown> {
+  return {
+    pr_id: 'pr_live_7',
+    summary: 'A focused parser change.',
+    risk_level: 'low',
+    estimated_review_seconds: 45,
+    walkthrough_steps: [],
+    ...overrides,
+  } as ForgePrGuideDto & Record<string, unknown>;
+}
+
+function inlineDiffGuide(overrides: Record<string, unknown> = {}) {
+  return guideFixture({
+    status: 'ready',
+    coverage_complete: true,
+    evidence_state: 'diff_grounded',
+    diff_hunks: [
+      {
+        path: 'src/parser.ts',
+        header: '@@ -10,2 +10,2 @@',
+        lines: [' const items = readItems();', '-return items;', '+return stableSort(items);'],
+      },
+    ],
+    ...overrides,
+  });
+}
+
+describe('in-chat review card craft', () => {
+  it('uses exact English guide chrome and labelled diff stats instead of colour-only numbers', async () => {
+    daemon.data.forgePrs = [pullRequest({ id: 'pr_live_7', number: 42 })];
+    await renderLive(
+      <ReviewGuideCard
+        metadata={{
+          pr_id: 'pr_live_7',
+          title: 'พอร์ตหน้า LoginScreen.kt เสร็จแล้ว',
+          additions: 1200,
+          deletions: 34,
+          files: 4,
+          verdict: 'Verified by Mizu + fresh Sora review',
+        }}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: '60s review guide' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /ดู/ })).toBeNull();
+    const added = screen.getByText('+1,200 added');
+    const removed = screen.getByText('−34 removed');
+    expect(added.className).toContain('text-good');
+    expect(removed.className).toContain('text-bad');
+    expect(screen.getByText('4 files')).toBeTruthy();
+    expect(screen.getByText('Verified by Mizu + fresh Sora review')).toBeTruthy();
+  });
+
+  it('reports a missing guide inline and offers a retry instead of silently showing an empty panel', async () => {
+    daemon.data.forgePrs = [pullRequest({ id: 'pr_live_7' })];
+    let available = false;
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => available
+      ? json(inlineDiffGuide())
+      : json({ error: 'guide missing' }, 404));
+
+    await renderLive(<ReviewGuideCard metadata={{ pr_id: 'pr_live_7', title: 'Retry diff' }} />);
+    fireEvent.click(screen.getByRole('button', { name: '60s review guide' }));
+
+    expect((await screen.findByRole('alert')).textContent).toContain('review guide could not be loaded');
+    available = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('A focused parser change.')).toBeTruthy();
+  });
+});
+
+describe('pull request decision craft', () => {
+  it('warns honestly before approval when risk is high and checks are failing', async () => {
+    await renderLive(<PrDecision pr={pullRequest({ risk_level: 'high', checks_state: 'failing' })} />);
+
+    expect(screen.getByText(/High risk and checks are failing/)).toBeTruthy();
+    const approve = screen.getByRole('button', { name: 'Approve PR #7' });
+    const request = screen.getByRole('button', { name: 'Request changes' });
+    expect(approve.className).toContain('min-h-11');
+    expect(request.className).toContain('min-h-11');
+    expect(approve.compareDocumentPosition(request) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('does not cry wolf for a low-risk PR with passing checks', async () => {
+    await renderLive(<PrDecision pr={pullRequest({ risk_level: 'low', checks_state: 'passing' })} />);
+    expect(screen.queryByText(/before approving|safe to merge|not confirmed passing/)).toBeNull();
+  });
+
+  it('shows a submitting state and inline failure feedback when approval cannot be recorded', async () => {
+    let finish!: (response: Response) => void;
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => new Promise<Response>((resolve) => {
+      finish = resolve;
+    }));
+    await renderLive(<PrDecision pr={pullRequest({ risk_level: 'low', checks_state: 'passing' })} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+    expect(await screen.findByText('Sending review…')).toBeTruthy();
+    finish(json({ error: 'forge unavailable' }, 503));
+
+    expect((await screen.findByRole('alert')).textContent).toContain('review was not recorded');
+    expect(screen.getByRole('button', { name: 'Approve PR #7' })).toBeTruthy();
+  });
+
+  it('returns focus to Request changes when the comment form is cancelled with Escape', async () => {
+    await renderLive(<PrDecision pr={pullRequest()} />);
+    const request = screen.getByRole('button', { name: 'Request changes' });
+    fireEvent.click(request);
+
+    const textarea = screen.getByLabelText(/What should change on #7/);
+    expect(document.activeElement).toBe(textarea);
+    fireEvent.keyDown(textarea, { key: 'Escape' });
+
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Request changes' })));
+  });
+});
+
+describe('60-second guide craft', () => {
+  it('does not claim citations when a ready guide only has inline diff hunks', () => {
+    render(<PrGuide guide={inlineDiffGuide()} />);
+    expect(screen.getByText('ready · real git diff')).toBeTruthy();
+    expect(screen.queryByText('ready · real git diff + citations')).toBeNull();
+  });
+
+  it('shows a paced four-part review path sized to the guide estimate', () => {
+    render(<PrGuide guide={inlineDiffGuide()} />);
+    expect(screen.getByText('Suggested pace · ~45s')).toBeTruthy();
+    expect(screen.getByText('Scan files and risk')).toBeTruthy();
+    expect(screen.getByText('Check tests and CI')).toBeTruthy();
+    expect(screen.getByText('Inspect risky hunks')).toBeTruthy();
+    expect(screen.getByText('Decide')).toBeTruthy();
+  });
+
+  it('states missing summary and zero-file coverage honestly instead of rendering blank space', () => {
+    render(<PrGuide guide={guideFixture({ summary: '', risk_level: 'unknown', walkthrough_steps: [] })} />);
+    expect(screen.getByText(/No decision summary was included/)).toBeTruthy();
+    expect(screen.getByText(/names no changed files/)).toBeTruthy();
+  });
+
+  it('caps huge diff hunks with an explicit expansion control', () => {
+    const lines = Array.from({ length: 120 }, (_, index) => `+line ${index}`);
+    render(<PrGuide guide={inlineDiffGuide({
+      diff_hunks: [{ path: 'src/huge.ts', header: '@@ -1,1 +1,120 @@', lines }],
+    })} />);
+
+    expect(screen.queryByText(/line 119/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Show 60 more lines/ }));
+    expect(screen.getByText(/line 119/)).toBeTruthy();
+  });
+
+  it('never turns unreported CI counts into zeroes', () => {
+    render(<PrGuide guide={inlineDiffGuide({
+      verification_proof: {
+        commands: [],
+        ci_summary: { required_passing: 2 },
+        coverage_notes: '',
+        visual_evidence: [],
+      },
+    })} />);
+
+    expect(screen.getByText('2 passing')).toBeTruthy();
+    expect(screen.getByText('pending and failed not reported')).toBeTruthy();
+    expect(screen.queryByText('0 pending')).toBeNull();
+    expect(screen.queryByText('0 failed')).toBeNull();
+  });
+
+  it('does not invent a 60-second pace when the estimate is absent or invalid', () => {
+    render(<PrGuide guide={guideFixture({ estimated_review_seconds: -4 })} />);
+
+    expect(screen.getByText('review time unknown')).toBeTruthy();
+    expect(screen.getByText(/No review-time estimate was included/)).toBeTruthy();
+    expect(screen.queryByText(/Suggested pace/)).toBeNull();
+  });
+
+  it('parses production guide file notes into status, risk, and measured diff facts', () => {
+    const normalized = normalizePrGuide(guideFixture({
+      stops: [{
+        id: 'stop-1',
+        title: 'Inspect parser fallback',
+        summary: 'Inspect the parser fallback.',
+        files: [{ path: 'src/parser.ts', note: 'high risk parser core; status modified; +2/-1' }],
+        excerpts: [],
+        notes: [],
+        questions: [],
+      }],
+    }));
+
+    expect(normalized.files[0]).toMatchObject({
+      path: 'src/parser.ts',
+      risk: 'high',
+      status: 'modified',
+      additions: 2,
+      deletions: 1,
+    });
+  });
+});
