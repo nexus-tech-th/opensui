@@ -65,7 +65,8 @@
   --line-strong: rgba(15, 23, 42, 0.14);
   --ink: #0f172a;
   --ink-2: #475569;
-  --ink-3: #64748b;
+  /* 4.5:1 or better on every surface, including the sunken wells and a hovered shell row. */
+  --ink-3: #5a6980;
   --accent: #0369a1;
   --accent-bright: #0ea5e9;
   --accent-soft: rgba(14, 165, 233, 0.1);
@@ -77,12 +78,14 @@
   --danger-bg-hover: #7f1d34;
   --danger-border: #7f1d34;
   --danger-fg: #ffffff;
-  --good: #047857;
+  --good: #046c4e;
   --good-soft: rgba(16, 185, 129, 0.11);
-  --good-dot: #10b981;
+  /* Dots and rings carry state, so they keep 3:1 against white. */
+  --good-dot: #059669;
+  --accent-dot: #0284c7;
   --warn: #a14b08;
   --warn-soft: rgba(245, 158, 11, 0.13);
-  --warn-dot: #f59e0b;
+  --warn-dot: #d97706;
   --bad: #be123c;
   --bad-soft: rgba(244, 63, 94, 0.09);
   --bad-dot: #f43f5e;
@@ -97,6 +100,14 @@
   --agent-edge: 26%;
   --stage-studio: radial-gradient(ellipse 80% 64% at 50% 42%, #ffffff 0%, #f1f5f9 62%, #e8edf3 100%);
   --floor-shadow: rgba(15, 40, 70, 0.17);
+  /* Controls: a 3:1 focus ring and input edge, and one "not available" ink, fill and line. */
+  --focus: #0284c7;
+  --field-line: #8494ad;
+  --disabled-ink: #79869a;
+  --disabled-fill: #f1f3f6;
+  --disabled-line: rgba(15, 23, 42, 0.09);
+  --scroll-thumb: rgba(15, 23, 42, 0.2);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%235a6980' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
 }
 
 /* Paper: a flatter, tint-free light theme. */
@@ -104,6 +115,7 @@
   --shell: #fafafa;
   --stage: #ffffff;
   --sunken: #f4f4f5;
+  --disabled-fill: #f4f4f5;
   --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
 }
 
@@ -116,7 +128,7 @@
   --raised: #161c2a;
   --sunken: #0d1119;
   --hover: rgba(255, 255, 255, 0.05);
-  --selected: #1a2232;
+  --selected: #232e43;
   --line: rgba(255, 255, 255, 0.08);
   --line-strong: rgba(255, 255, 255, 0.15);
   --ink: #f1f5f9;
@@ -136,6 +148,7 @@
   --good: #4ade9f;
   --good-soft: rgba(52, 211, 153, 0.13);
   --good-dot: #34d399;
+  --accent-dot: #38bdf8;
   --warn: #fbc34a;
   --warn-soft: rgba(251, 191, 36, 0.13);
   --warn-dot: #fbbf24;
@@ -153,6 +166,13 @@
   --agent-edge: 28%;
   --stage-studio: radial-gradient(ellipse 80% 64% at 50% 42%, #232d42 0%, #131a29 60%, #0e121c 100%);
   --floor-shadow: rgba(0, 0, 0, 0.5);
+  --focus: #38bdf8;
+  --field-line: #5d6a81;
+  --disabled-ink: #6c7890;
+  --disabled-fill: rgba(255, 255, 255, 0.035);
+  --disabled-line: rgba(255, 255, 255, 0.08);
+  --scroll-thumb: rgba(255, 255, 255, 0.18);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23a3b0c3' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
 }
 
 * {
@@ -168,6 +188,7 @@ body,
 
 body {
   overflow: hidden;
+  overscroll-behavior: none;
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
@@ -183,8 +204,38 @@ body {
  * every Tailwind utility. (Preflight already makes form controls inherit their font.)
  */
 @layer base {
+  /* Thin, quiet scrollbars everywhere; native checkboxes, radios and ranges wear the theme. */
+  :root {
+    accent-color: var(--primary);
+    scrollbar-color: var(--scroll-thumb) transparent;
+    -webkit-tap-highlight-color: color-mix(in srgb, var(--accent-bright) 14%, transparent);
+  }
+
+  * {
+    scrollbar-width: thin;
+  }
+
   button {
     cursor: pointer;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  summary {
+    touch-action: manipulation;
+  }
+
+  /* Unskinned buttons only. Every shared skin below has its own disabled look. */
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  button:disabled[aria-busy="true"] {
+    cursor: progress;
+    opacity: 0.85;
   }
 
   code,
@@ -198,11 +249,6 @@ body {
   }
 }
 
-button:disabled {
-  cursor: not-allowed;
-  opacity: 0.48;
-}
-
 .app-shell {
   position: relative;
   height: 100vh;
@@ -210,6 +256,39 @@ button:disabled {
   overflow: hidden;
   color: var(--ink);
   background: var(--stage);
+}
+
+/* Notches and rounded corners (viewport-fit=cover). The phone tab bar pads its own bottom edge. */
+.app-frame {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+
+@media (min-width: 768px) {
+  .app-frame {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+/* The first Tab stop: jumps past the rail and the roster. Off screen until focused. */
+.skip-link {
+  position: fixed;
+  top: calc(8px + env(safe-area-inset-top));
+  left: 50%;
+  z-index: 90;
+  translate: -50% -200%;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--raised);
+  box-shadow: var(--pop-shadow);
+  padding: 8px 16px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.skip-link:focus-visible {
+  translate: -50% 0;
 }
 
 /* A whisper of moving water behind the stage. Never a wash: 12% at most. */
@@ -257,6 +336,20 @@ button:disabled {
   opacity: 0;
 }
 
+/* Paper is the tint-free theme, so any water on it stays barely there. */
+[data-theme="clean"] .water-backdrop::before {
+  opacity: 0.05;
+}
+
+[data-theme="clean"] .water-backdrop::after {
+  opacity: 0.02;
+}
+
+[data-theme="clean"] .water-backdrop[data-backdrop="clean"]::before,
+[data-theme="clean"] .water-backdrop[data-backdrop="clean"]::after {
+  opacity: 0;
+}
+
 /*
  * Component skins live in the components layer so utilities such as `md:hidden`, `h-9`,
  * or an active-state background actually apply to them.
@@ -277,7 +370,8 @@ button:disabled {
     font-size: 13px;
     font-weight: 600;
     white-space: nowrap;
-    transition: background-color 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease,
+      opacity 120ms ease, transform 120ms ease;
   }
 
   .cute-button:hover:not(:disabled) {
@@ -286,6 +380,16 @@ button:disabled {
 
   .cute-button:active:not(:disabled) {
     box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.25);
+  }
+
+  /* One icon size contract for every skin: an icon never squashes beside a long label. */
+  :is(.cute-button, .outline-button, .icon-button, .ghost-button, .danger-solid, .chip-button, .chip) > svg {
+    flex: none;
+  }
+
+  /* A soft, tactile press shared by every button skin. */
+  :is(.cute-button, .outline-button, .icon-button, .ghost-button, .danger-solid, .chip-button):active:not(:disabled, [aria-disabled="true"]) {
+    transform: translateY(1px);
   }
 
   .icon-button {
@@ -341,10 +445,11 @@ button:disabled {
     background: var(--surface);
     font-size: 13px;
     font-weight: 500;
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease;
   }
 
   .outline-button:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--ink) 24%, transparent);
     background: color-mix(in srgb, var(--ink) 4%, var(--surface));
   }
 
@@ -354,6 +459,7 @@ button:disabled {
   }
 
   .outline-button[data-tone="bad"]:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--bad) 48%, transparent);
     background: var(--bad-soft);
   }
 
@@ -362,6 +468,11 @@ button:disabled {
     color: var(--warn);
     background: var(--warn-soft);
     font-weight: 600;
+  }
+
+  .outline-button[data-tone="warn"]:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--warn) 62%, transparent);
+    background: color-mix(in srgb, var(--warn-dot) 20%, var(--surface));
   }
 
   .danger-solid {
@@ -403,11 +514,73 @@ button:disabled {
     padding-inline: 14px;
   }
 
+  /*
+   * Disabled is a designed state, one per variant: a flat frosted fill, muted ink and no lift, so it
+   * reads as "not available right now" instead of a washed-out copy of the live button. A busy button
+   * is disabled too, but keeps its colours so it reads as working. `aria-disabled` looks the same, for
+   * controls that must stay focusable to explain themselves.
+   */
+  :is(.cute-button, .outline-button, .icon-button, .ghost-button, .danger-solid, .chip-button):is(:disabled, [aria-disabled="true"]) {
+    cursor: not-allowed;
+    opacity: 1;
+  }
+
+  :is(.cute-button, .outline-button, .icon-button, .ghost-button, .danger-solid, .chip-button):disabled[aria-busy="true"] {
+    cursor: progress;
+    opacity: 0.85;
+  }
+
+  .cute-button:is(:disabled, [aria-disabled="true"]):not([aria-busy="true"]) {
+    border-color: color-mix(in srgb, var(--primary) 16%, transparent);
+    color: color-mix(in srgb, var(--primary) 34%, var(--disabled-ink));
+    background: color-mix(in srgb, var(--primary) 9%, var(--disabled-fill));
+    box-shadow: none;
+  }
+
+  :is(.outline-button, .icon-button, .chip-button):is(:disabled, [aria-disabled="true"]):not([aria-busy="true"]) {
+    border-color: var(--disabled-line);
+    color: var(--disabled-ink);
+    background: var(--disabled-fill);
+    box-shadow: none;
+  }
+
+  .ghost-button:is(:disabled, [aria-disabled="true"]):not([aria-busy="true"]) {
+    color: var(--disabled-ink);
+    background: transparent;
+  }
+
+  .danger-solid:is(:disabled, [aria-disabled="true"]):not([aria-busy="true"]) {
+    border-color: color-mix(in srgb, var(--bad) 18%, transparent);
+    color: color-mix(in srgb, var(--bad) 36%, var(--disabled-ink));
+    background: color-mix(in srgb, var(--bad) 7%, var(--disabled-fill));
+    box-shadow: none;
+  }
+
   .card {
+    /* As a grid or flex item a card follows its track; wide children scroll inside it instead of
+       pushing the whole page sideways. */
+    min-width: 0;
     border: 1px solid var(--line);
     border-radius: var(--radius-card);
     background: var(--surface);
     box-shadow: var(--card-shadow);
+  }
+
+  /* A card that is itself a control: it says so on hover, and stays readable when unavailable. */
+  :is(button, a).card {
+    transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease, translate 120ms ease;
+  }
+
+  :is(button, a).card:hover:not(:disabled) {
+    border-color: var(--accent-line);
+  }
+
+  button.card:disabled {
+    border-style: dashed;
+    border-color: var(--line-strong);
+    background: color-mix(in srgb, var(--disabled-fill) 55%, var(--surface));
+    box-shadow: none;
+    opacity: 0.8;
   }
 
   .inset {
@@ -416,23 +589,46 @@ button:disabled {
     background: var(--sunken);
   }
 
+  /* Text inputs, textareas and selects share one set of metrics: 36px, 8px radius, 11px inset. */
   .field {
     display: block;
     width: 100%;
+    min-width: 0;
     height: 36px;
-    border: 1px solid var(--line-strong);
+    border: 1px solid var(--field-line);
     border-radius: var(--radius-control);
     padding: 0 11px;
     color: var(--ink);
-    background: var(--surface);
+    /* Longhand, so no state or theme rule below can wipe the select chevron. */
+    background-color: var(--surface);
     font-size: 13.5px;
     font-weight: 400;
     line-height: 1.5;
+    text-overflow: ellipsis;
     transition: border-color 120ms ease, box-shadow 120ms ease;
   }
 
   [data-theme="onsen"] .field {
-    background: var(--sunken);
+    background-color: var(--sunken);
+  }
+
+  select.field:not([multiple]) {
+    appearance: none;
+    overflow: hidden;
+    padding-right: 32px;
+    background-image: var(--select-chevron);
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 15px 15px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  /* The open list is drawn by the platform; keep it legible on the dark theme too. */
+  .field option,
+  .field optgroup {
+    color: var(--ink);
+    background-color: var(--raised);
   }
 
   textarea.field {
@@ -442,18 +638,35 @@ button:disabled {
 
   .field::placeholder {
     color: var(--ink-3);
-    opacity: 0.8;
+    opacity: 1;
+  }
+
+  .field:hover:not(:disabled, :focus, [aria-invalid="true"]) {
+    border-color: var(--ink-3);
   }
 
   .field:focus {
-    border-color: var(--accent-bright);
+    border-color: var(--focus);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
 
+  .field[aria-invalid="true"] {
+    border-color: var(--bad);
+  }
+
+  .field[aria-invalid="true"]:focus {
+    box-shadow: 0 0 0 3px var(--bad-soft);
+  }
+
   .field:disabled {
-    color: var(--ink-3);
-    background: var(--sunken);
+    border-color: var(--disabled-line);
+    color: var(--disabled-ink);
+    background-color: var(--disabled-fill);
     cursor: not-allowed;
+  }
+
+  .field:disabled::placeholder {
+    color: var(--disabled-ink);
   }
 
   .field-label {
@@ -468,10 +681,11 @@ button:disabled {
   /* Editorial hierarchy: titles 600, labels 500, prose 400. */
   .page-title {
     color: var(--ink);
-    font-size: 19px;
-    font-weight: 600;
+    font-size: 20px;
+    font-weight: 650;
     line-height: 1.3;
     letter-spacing: -0.02em;
+    overflow-wrap: break-word;
   }
 
   .section-title {
@@ -481,11 +695,19 @@ button:disabled {
     letter-spacing: -0.01em;
   }
 
+  /*
+   * The one section label: compact, friendly sentence case. No tracked capitals. Write the copy in
+   * sentence case; the first-letter rule only rescues block labels fed by lowercase data.
+   */
   .eyebrow {
-    color: var(--ink-3);
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.06em;
+    color: var(--ink-2);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+    letter-spacing: 0;
+  }
+
+  .eyebrow::first-letter {
     text-transform: uppercase;
   }
 
@@ -499,6 +721,7 @@ button:disabled {
     display: inline-flex;
     max-width: 100%;
     min-height: 20px;
+    overflow-wrap: break-word;
     align-items: center;
     gap: 4px;
     border: 1px solid var(--line);
@@ -605,33 +828,35 @@ button:disabled {
     background: var(--iris-soft);
   }
 
+  /* `color` carries the tone, so the pulse ring always matches its own dot. */
   .status-dot {
     display: inline-block;
     width: 7px;
     height: 7px;
     flex: none;
     border-radius: 999px;
-    background: var(--ink-3);
+    color: var(--ink-3);
+    background: currentColor;
   }
 
   .status-dot[data-tone="good"] {
-    background: var(--good-dot);
+    color: var(--good-dot);
   }
 
   .status-dot[data-tone="accent"] {
-    background: var(--accent-bright);
+    color: var(--accent-dot);
   }
 
   .status-dot[data-tone="warn"] {
-    background: var(--warn-dot);
+    color: var(--warn-dot);
   }
 
   .status-dot[data-tone="bad"] {
-    background: var(--bad-dot);
+    color: var(--bad-dot);
   }
 
   .status-dot[data-tone="iris"] {
-    background: var(--iris-dot);
+    color: var(--iris-dot);
   }
 
   .status-dot[data-tone="sleep"] {
@@ -641,22 +866,31 @@ button:disabled {
 
   .status-dot[data-pulse="true"] {
     animation: dot-pulse 2.2s ease-out infinite;
-    color: var(--accent-bright);
   }
 
-  /* Segmented control. */
+  /*
+   * Segmented control: a small, mutually exclusive choice (2-4 short labels) inside a form or
+   * toolbar. It scrolls instead of clipping when its labels outgrow a narrow screen.
+   */
   .segmented {
     display: inline-flex;
+    max-width: 100%;
     gap: 2px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
     border: 1px solid var(--line);
     border-radius: 10px;
     padding: 2px;
     background: var(--sunken);
+    scroll-snap-type: x proximity;
+    scroll-padding-inline: 24px;
+    scrollbar-width: none;
   }
 
   .segmented > button {
     display: inline-flex;
     height: 28px;
+    flex-shrink: 0;
     align-items: center;
     justify-content: center;
     gap: 5px;
@@ -666,17 +900,72 @@ button:disabled {
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
+    scroll-snap-align: start;
     transition: background-color 120ms ease, color 120ms ease;
   }
 
-  .segmented > button:hover {
+  .segmented > button:hover:not(:disabled) {
     color: var(--ink);
+    background: var(--hover);
   }
 
-  .segmented > button:is([aria-pressed="true"], [aria-current="page"]) {
+  .segmented > button:is([aria-pressed="true"], [aria-current="page"], [aria-selected="true"], [aria-checked="true"]) {
     color: var(--ink);
     background: var(--selected);
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12), 0 0 0 1px var(--line);
+  }
+
+  /*
+   * Tab bar: the page-level pill tabs (Settings, Connect, Studio, Providers, Apps). Children are
+   * buttons marked with aria-selected, aria-pressed, aria-checked or aria-current. They grow to fill
+   * the bar only when the caller adds `flex-1`.
+   */
+  .tab-bar {
+    display: flex;
+    max-width: 100%;
+    flex-shrink: 0;
+    gap: 4px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    border-radius: var(--radius-card);
+    padding: 4px;
+    background: var(--sunken);
+    scroll-snap-type: x proximity;
+    scroll-padding-inline: 28px;
+    scrollbar-width: none;
+  }
+
+  .tab-bar button {
+    display: inline-flex;
+    min-height: 36px;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 10px;
+    padding: 0 14px;
+    color: var(--ink-3);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    scroll-snap-align: start;
+    transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  }
+
+  .tab-bar button:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--hover);
+  }
+
+  .tab-bar button:is([aria-pressed="true"], [aria-current="page"], [aria-selected="true"], [aria-checked="true"]) {
+    color: var(--ink);
+    background: var(--selected);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12), 0 0 0 1px var(--line);
+  }
+
+  .tab-bar::-webkit-scrollbar,
+  .segmented::-webkit-scrollbar {
+    display: none;
   }
 
   /* Popovers sit over busy content, so they are opaque. */
@@ -686,10 +975,12 @@ button:disabled {
     color: var(--ink);
     background: var(--raised);
     box-shadow: var(--pop-shadow);
+    animation: popover-in 140ms ease-out;
   }
 
   /* Always a dark terminal, in both themes: light mono text on slate for full contrast. */
   .terminal {
+    scrollbar-color: rgba(148, 163, 184, 0.4) transparent;
     overflow: hidden;
     border: 1px solid rgba(148, 163, 184, 0.2);
     border-radius: 10px;
@@ -768,32 +1059,107 @@ button:disabled {
 
 /* Coarse pointers need one consistent 44px target even on tablets wider than the phone breakpoints. */
 @media (pointer: coarse) {
-  :is(.cute-button, .outline-button, .icon-button, .ghost-button, .chip-button) {
+  :is(.cute-button, .outline-button, .icon-button, .ghost-button, .danger-solid, .chip-button) {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .field,
+  .segmented > button,
+  .tab-bar button {
+    min-height: 44px;
+  }
+
+  input:is([type="checkbox"], [type="radio"]) {
+    width: 20px;
+    height: 20px;
   }
 }
 
 .chat-scroll,
 .sidebar-scroll {
   scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+
+/* Every Page reserves its scrollbar gutter, so short and long views line up to the pixel. */
+.page-scroll {
+  scrollbar-gutter: stable;
 }
 
 .tab-strip {
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: 24px;
   scrollbar-width: none;
 }
 
-.tab-strip::-webkit-scrollbar {
+.tab-strip::-webkit-scrollbar,
+[role="tablist"]::-webkit-scrollbar,
+.scroll-fade::-webkit-scrollbar {
   display: none;
 }
 
-/* On narrow screens the tabs fade at their right edge to say there is more to swipe to. */
-@media (max-width: 1099px) {
-  .tab-strip {
-    mask-image: linear-gradient(90deg, #000 calc(100% - 20px), transparent);
-    padding-right: 20px;
+[role="tablist"]:not([aria-orientation="vertical"]),
+.scroll-fade {
+  scroll-padding-inline: 28px;
+  scrollbar-width: none;
+}
+
+.tab-strip > *,
+[role="tab"] {
+  scroll-snap-align: start;
+}
+
+/*
+ * Edge fades say "swipe for more", and only when there really is more: the fade lengths are driven by
+ * the element's own scroll position. A row that fits has no scroll timeline, so nothing fades. Add
+ * `.scroll-fade` to any other horizontal scroller.
+ */
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@supports (animation-timeline: scroll()) {
+  :is(.tab-strip, .tab-bar, .segmented, .scroll-fade, [role="tablist"]:not([aria-orientation="vertical"])) {
+    mask-image: linear-gradient(90deg, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+    animation: fade-start linear both, fade-end linear both;
+    animation-timeline: scroll(self x), scroll(self x);
+    animation-range: 0 32px, calc(100% - 32px) 100%;
   }
+}
+
+/* Without scroll timelines, narrow tab strips keep a fixed right-hand fade. */
+@supports not (animation-timeline: scroll()) {
+  @media (max-width: 1099px) {
+    .tab-strip {
+      mask-image: linear-gradient(90deg, #000 calc(100% - 20px), transparent);
+      padding-right: 20px;
+    }
+  }
+}
+
+@keyframes fade-start {
+  from { --fade-start: 0px; }
+  to { --fade-start: 32px; }
+}
+
+@keyframes fade-end {
+  from { --fade-end: 32px; }
+  to { --fade-end: 0px; }
+}
+
+@keyframes popover-in {
+  from { opacity: 0; transform: translateY(-3px) scale(0.985); }
+  to { opacity: 1; transform: none; }
 }
 
 @keyframes caustics-drift {
@@ -877,10 +1243,41 @@ button:disabled {
 
 .toast {
   border: 1px solid var(--line-strong);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
   background: var(--raised);
   box-shadow: var(--pop-shadow);
-  animation: toast-in 220ms ease-out;
+  animation: toast-in 260ms cubic-bezier(0.2, 0.9, 0.3, 1.25);
+}
+
+[data-placement="top"] > .toast {
+  animation-name: toast-drop;
+}
+
+/* A boundary around the whole app has no flex parent, so it fills the window itself. */
+#root > .error-fallback {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.theme-toggle-icon {
+  display: grid;
+  animation: theme-icon-in 320ms cubic-bezier(0.2, 0.9, 0.3, 1.4);
+}
+
+/* The empty-state droplet rests in a soft pool of its own colour. */
+.empty-state-stage {
+  position: relative;
+  width: 96px;
+  height: 96px;
+}
+
+.empty-state-stage::before {
+  content: "";
+  position: absolute;
+  inset: -16px -28px;
+  border-radius: 999px;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--mascot) 20%, transparent), transparent);
+  pointer-events: none;
 }
 
 .toast[data-tone="success"] {
@@ -1057,8 +1454,19 @@ button:disabled {
 
 /* Aqua focus ring. Unlayered, so it wins over utility classes that remove outlines. */
 :is(button, a, input, textarea, select, summary, [tabindex]):focus-visible {
-  outline: 2px solid var(--accent-bright);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+
+/* Surface and sunken sit too close in the dark for a selected tab to show, so it lifts further. */
+[data-theme="onsen"] [role="tab"][aria-selected="true"] {
+  background-color: var(--selected);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+/* Scrolling rows clip anything outside their box, so the ring is drawn just inside their children. */
+:is(.tab-strip, .segmented) button:focus-visible {
+  outline-offset: -2px;
 }
 
 :is(input, textarea, select).field:focus-visible {
@@ -1068,7 +1476,7 @@ button:disabled {
 
 /* The composer draws one focus ring around the whole card instead of around its textarea. */
 .composer-shell:focus-within {
-  border-color: var(--accent-line);
+  border-color: var(--focus);
   box-shadow: var(--pop-shadow), 0 0 0 3px var(--accent-soft);
 }
 
@@ -1265,6 +1673,16 @@ html.desk-pet-mode #root {
   to { opacity: 1; transform: none; }
 }
 
+@keyframes theme-icon-in {
+  from { opacity: 0; transform: rotate(-60deg) scale(0.6); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes toast-drop {
+  from { opacity: 0; transform: translateY(-10px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+
 @keyframes dialog-in {
   from { opacity: 0; transform: translateY(10px) scale(0.99); }
   to { opacity: 1; transform: none; }
@@ -1301,6 +1719,11 @@ html.desk-pet-mode #root {
   .water-backdrop::before,
   .water-backdrop::after {
     animation: none !important;
+  }
+
+  /* The edge fade follows the viewer's own finger; it is not animation, so it keeps working. */
+  :is(.tab-strip, .tab-bar, .segmented, .scroll-fade, [role="tablist"]) {
+    animation-duration: auto !important;
   }
 }
 

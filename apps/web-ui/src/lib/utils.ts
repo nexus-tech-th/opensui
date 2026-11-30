@@ -7,6 +7,7 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
 export function timeAgo(iso: string | null | undefined): string {
   if (!iso) return 'just now';
   const then = new Date(iso).getTime();
+  if (!Number.isFinite(then)) return 'just now';
   const delta = Math.max(0, Date.now() - then);
   const seconds = Math.floor(delta / 1000);
   if (seconds < 5) return 'just now';
@@ -19,7 +20,7 @@ export function timeAgo(iso: string | null | undefined): string {
 }
 
 export function formatDurationSince(iso: string): string {
-  const total = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  const total = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000)) || 0;
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = total % 60;
@@ -28,12 +29,30 @@ export function formatDurationSince(iso: string): string {
   return `${seconds}s`;
 }
 
-export function statusLabel(status: AgentStatus): string {
-  return status
+const ACRONYMS: Record<string, string> = {
+  acp: 'ACP', api: 'API', ci: 'CI', cli: 'CLI', mcp: 'MCP', pr: 'PR', prs: 'PRs', sas: 'SAS', ssh: 'SSH', url: 'URL',
+};
+
+/**
+ * Turns a wire value such as `WAITING_FOR_CHILDREN` or `result_available` into chrome copy:
+ * "Waiting for children", "Result available". Acronyms keep their capitals.
+ */
+export function sentenceCase(value: string): string {
+  const words = value
+    .trim()
     .toLowerCase()
-    .split('_')
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(' ');
+    .split(/[_\s]+/)
+    .filter(Boolean)
+    .map((word, index) => {
+      if (Object.hasOwn(ACRONYMS, word)) return ACRONYMS[word];
+      return index === 0 ? word.charAt(0).toUpperCase() + word.slice(1) : word;
+    });
+  return words.join(' ');
+}
+
+export function statusLabel(status: AgentStatus): string {
+  // "Needs You" is the name of a surface, so it keeps its capitals wherever it appears.
+  return status === 'NEEDS_YOU' ? 'Needs You' : sentenceCase(status);
 }
 
 export function isActiveStatus(status: AgentStatus): boolean {
