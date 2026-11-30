@@ -29,8 +29,12 @@ function catalogCard(slug: string): HTMLElement {
   return card as HTMLElement;
 }
 
+function openDiscoveredTools(card: HTMLElement) {
+  fireEvent.click(within(card).getByText(/Discovered tools/));
+}
+
 function openDirectory() {
-  fireEvent.click(screen.getByRole('tab', { name: /App Directory/ }));
+  fireEvent.click(screen.getByRole('tab', { name: /App directory/ }));
 }
 
 describe('Applications Hub', () => {
@@ -49,7 +53,7 @@ describe('Applications Hub', () => {
     expect(categoryBar.className).toContain('overflow-x-auto');
     expect(categoryBar.className).toContain('max-w-full');
 
-    fireEvent.click(within(categoryBar).getByRole('button', { name: 'Data & Analytics' }));
+    fireEvent.click(within(categoryBar).getByRole('button', { name: 'Data and analytics' }));
     expect(Array.from(document.querySelectorAll('[data-catalog-slug]'), (card) => card.getAttribute('data-catalog-slug')).sort()).toEqual(['bigquery', 'postgresql', 'posthog']);
     fireEvent.click(within(categoryBar).getByRole('button', { name: 'Automation' }));
     expect(Array.from(document.querySelectorAll('[data-catalog-slug]'), (card) => card.getAttribute('data-catalog-slug')).sort()).toEqual(['apify', 'playwright', 'stripe']);
@@ -86,7 +90,7 @@ describe('Applications Hub', () => {
     expect(dialog.getByText(/Linux user namespaces, Bubblewrap, and/)).toBeTruthy();
     const secretInput = dialog.getByLabelText(/Brave Search API key/) as HTMLInputElement;
     fireEvent.change(secretInput, { target: { value: 'brave-live-secret' } });
-    fireEvent.click(dialog.getByRole('button', { name: /Save & Test Connection/ }));
+    fireEvent.click(dialog.getByRole('button', { name: /Save and test/ }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1));
     expect(secretInput.value).toBe('');
@@ -103,7 +107,7 @@ describe('Applications Hub', () => {
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications/app_6/probe')).toHaveLength(1));
     expect(await dialog.findByText(/3 tools discovered/)).toBeTruthy();
     expect(dialog.getByText(/brave_search_search/)).toBeTruthy();
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_6')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1);
   });
@@ -115,14 +119,14 @@ describe('Applications Hub', () => {
     ];
     await renderApplications();
 
-    fireEvent.click(screen.getByRole('button', { name: /Custom App/ }));
-    let dialog = within(await screen.findByRole('dialog', { name: 'Add Custom App' }));
+    fireEvent.click(screen.getByRole('button', { name: /Custom app/ }));
+    let dialog = within(await screen.findByRole('dialog', { name: 'Add custom app' }));
     fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Research HTTP' } });
     fireEvent.change(dialog.getByLabelText(/MCP server URL/), { target: { value: 'https://mcp.example.com/mcp' } });
     fireEvent.change(dialog.getByLabelText(/^Authentication/), { target: { value: 'api_key' } });
     const httpSecret = dialog.getByLabelText(/Secret value/) as HTMLInputElement;
     fireEvent.change(httpSecret, { target: { value: 'custom-http-secret' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Add App' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Add app' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1));
     expect(httpSecret.value).toBe('');
     expect(daemon.callsTo('POST', '/api/applications')[0].body).toMatchObject({
@@ -134,8 +138,8 @@ describe('Applications Hub', () => {
       header_prefixes: { Authorization: 'Bearer ' },
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Custom App/ }));
-    dialog = within(await screen.findByRole('dialog', { name: 'Add Custom App' }));
+    fireEvent.click(screen.getByRole('button', { name: /Custom app/ }));
+    dialog = within(await screen.findByRole('dialog', { name: 'Add custom app' }));
     fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Local Tools' } });
     fireEvent.change(dialog.getByLabelText(/^Transport/), { target: { value: 'stdio' } });
     fireEvent.change(dialog.getByLabelText(/^Command/), { target: { value: 'npx' } });
@@ -147,7 +151,7 @@ describe('Applications Hub', () => {
     fireEvent.click(network);
     fireEvent.click(dialog.getByRole('radio', { name: 'Selected droplets' }));
     fireEvent.click(dialog.getByRole('checkbox', { name: /Kori/ }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Add App' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Add app' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(2));
     expect(daemon.callsTo('POST', '/api/applications')[1].body).toMatchObject({
       name: 'Local Tools',
@@ -166,13 +170,13 @@ describe('Applications Hub', () => {
     fireEvent.click(within(catalogCard('exa')).getByRole('button', { name: /Install/ }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Install Exa' }));
     fireEvent.change(dialog.getByLabelText(/^Exa API key/), { target: { value: 'exa-fixture' } });
-    fireEvent.click(dialog.getByRole('button', { name: /Save & Test Connection/ }));
+    fireEvent.click(dialog.getByRole('button', { name: /Save and test/ }));
     await dialog.findByText(/3 tools discovered/);
     expect(daemon.callsTo('POST', '/api/applications')[0].body).toMatchObject({
       credentials: { 'x-api-key': 'exa-fixture' },
       header_prefixes: { 'x-api-key': '' },
     });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_6')).toHaveLength(1));
     expect(daemon.callsTo('PATCH', '/api/applications/app_6')[0].body).not.toHaveProperty('credentials');
   });
@@ -186,11 +190,11 @@ describe('Applications Hub', () => {
     fireEvent.click(within(catalogCard('linear')).getByRole('button', { name: /Install/ }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Install Linear' }));
     fireEvent.change(dialog.getByLabelText(/^Access token/), { target: { value: 'demo-token' } });
-    fireEvent.click(dialog.getByRole('button', { name: /Save & Test Connection/ }));
+    fireEvent.click(dialog.getByRole('button', { name: /Save and test/ }));
     expect(await dialog.findByText(/Linear connected/)).toBeTruthy();
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     fireEvent.click(screen.getByRole('tab', { name: /Installed/ }));
-    const installed = within(await screen.findByRole('tabpanel', { name: /Installed Apps/ }));
+    const installed = within(await screen.findByRole('tabpanel', { name: /Installed apps/ }));
     expect(installed.getAllByText('Linear')).toHaveLength(1);
     expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(0);
   });
@@ -198,11 +202,12 @@ describe('Applications Hub', () => {
   it('tests a connection and lists each discovered MCP tool in the installed card disclosure', async () => {
     await renderApplications();
     const card = installedCard('app_context7');
-    fireEvent.click(within(card).getByRole('button', { name: 'Test & Discover' }));
+    fireEvent.click(within(card).getByRole('button', { name: 'Test and discover' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications/app_context7/probe')).toHaveLength(1));
     expect(await within(card).findByText('Connected')).toBeTruthy();
     expect(within(card).getByText('Discovered tools (3)')).toBeTruthy();
-    expect(within(card).getByText('context7_search')).toBeTruthy();
+    openDiscoveredTools(card);
+    expect(await within(card).findByText('context7_search')).toBeTruthy();
     expect(within(card).getByText('context7_get')).toBeTruthy();
     expect(within(card).getByText('context7_update')).toBeTruthy();
   });
@@ -210,17 +215,19 @@ describe('Applications Hub', () => {
   it('uses status-driven primary CTAs, one overflow menu, and two-step delete', async () => {
     await renderApplications();
     expect(within(installedCard('app_github')).getByRole('button', { name: 'Configure' })).toBeTruthy();
-    expect(within(installedCard('app_posthog')).getByRole('button', { name: 'Add Credentials' })).toBeTruthy();
-    expect(within(installedCard('app_figma')).getByRole('button', { name: 'Test & Discover' })).toBeTruthy();
-    expect(within(installedCard('app_context7')).getByRole('button', { name: 'Test & Discover' })).toBeTruthy();
+    expect(within(installedCard('app_posthog')).getByRole('button', { name: 'Add credentials' })).toBeTruthy();
+    expect(within(installedCard('app_figma')).getByRole('button', { name: 'Test and discover' })).toBeTruthy();
+    expect(within(installedCard('app_context7')).getByRole('button', { name: 'Test and discover' })).toBeTruthy();
     expect(within(installedCard('app_obsidian')).getByRole('button', { name: 'Enable' })).toBeTruthy();
 
     const card = installedCard('app_obsidian');
     fireEvent.click(within(card).getByRole('button', { name: 'More actions for Obsidian' }));
     const menu = within(card).getByRole('menu', { name: 'Actions for Obsidian' });
-    expect(within(menu).getByRole('menuitem', { name: /Test & Discover Tools/ })).toBeTruthy();
-    expect(within(menu).getByRole('menuitem', { name: /Configure & Vault Keys/ })).toBeTruthy();
-    expect(within(menu).getByRole('menuitem', { name: /Droplet Access/ })).toBeTruthy();
+    expect(menu.className).toContain('max-md:fixed');
+    expect(menu.className).toContain('max-h-[calc(100dvh-6rem)]');
+    expect(within(menu).getByRole('menuitem', { name: /Test and discover/ })).toBeTruthy();
+    expect(within(menu).getByRole('menuitem', { name: /Configure/ })).toBeTruthy();
+    expect(within(menu).getByRole('menuitem', { name: /Droplet access/ })).toBeTruthy();
     fireEvent.click(within(menu).getByRole('menuitem', { name: /Remove…/ }));
     expect(daemon.callsTo('DELETE', '/api/applications/app_obsidian')).toHaveLength(0);
     fireEvent.click(within(menu).getByRole('menuitem', { name: /Confirm remove/ }));
@@ -236,11 +243,12 @@ describe('Applications Hub', () => {
     await renderApplications();
     const card = installedCard('app_posthog');
     fireEvent.click(within(card).getByRole('button', { name: 'More actions for PostHog' }));
-    fireEvent.click(within(card).getByRole('menuitem', { name: /Droplet Access/ }));
+    fireEvent.click(within(card).getByRole('menuitem', { name: /Droplet access/ }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure PostHog' }));
     expect((dialog.getByRole('radio', { name: 'Selected droplets' }) as HTMLElement).getAttribute('aria-checked')).toBe('true');
+    expect(dialog.getByRole('radio', { name: 'Selected droplets' }).className).toContain('bg-surface');
     fireEvent.click(dialog.getByRole('checkbox', { name: /Mizu/ }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_posthog')).toHaveLength(1));
     expect(daemon.callsTo('PATCH', '/api/applications/app_posthog')[0].body).toMatchObject({
       agent_access_mode: 'selected_agents',
@@ -256,7 +264,7 @@ describe('Applications Hub', () => {
     const rotateInput = dialog.getByLabelText(/GitHub personal access token/) as HTMLInputElement;
     expect(rotateInput.value).toBe('');
     fireEvent.click(dialog.getByLabelText(/Clear stored keys/));
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
     const body = daemon.callsTo('PATCH', '/api/applications/app_github')[0].body as Record<string, unknown>;
     expect(body.clear_credentials).toBe(true);
@@ -278,7 +286,7 @@ describe('Applications Hub', () => {
     fireEvent.click(within(catalogCard('brave-search')).getByRole('button', { name: /Install/ }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Install Brave Search' }));
     fireEvent.change(dialog.getByLabelText(/Brave Search API key/), { target: { value: 'lost-receipt-secret' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Install App' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Install app' }));
 
     expect(await dialog.findByText(/Cannot reach the OpenSUI daemon/)).toBeTruthy();
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1));
@@ -286,7 +294,7 @@ describe('Applications Hub', () => {
     const firstBody = daemon.callsTo('POST', '/api/applications')[0].body as Record<string, unknown>;
     expect(firstBody.client_request_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
-    fireEvent.click(dialog.getByRole('button', { name: 'Install App' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Install app' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(2));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Install Brave Search' })).toBeNull());
     const secondBody = daemon.callsTo('POST', '/api/applications')[1].body as Record<string, unknown>;
@@ -303,11 +311,11 @@ describe('Applications Hub', () => {
 
     fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await dialog.findByRole('alert');
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(0);
     fireEvent.change(dialog.getByLabelText(/GitHub personal access token/), { target: { value: 'replacement-test-only' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')[0].body).toMatchObject({
       header_prefixes: { Authorization: 'Bearer ' },
@@ -320,11 +328,11 @@ describe('Applications Hub', () => {
     fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
     fireEvent.change(dialog.getByLabelText('Authentication'), { target: { value: 'oauth_link' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     expect((await dialog.findByRole('alert')).textContent).toMatch(/Clear the stored keys/);
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(0);
     fireEvent.click(dialog.getByLabelText('Clear stored keys'));
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')[0].body).toMatchObject({ auth_kind: 'oauth_link', clear_credentials: true });
   });
@@ -337,12 +345,12 @@ describe('Applications Hub', () => {
     const previous = app.updated_at;
     Object.assign(app, { enabled: false, agent_access_mode: 'selected_agents', allowed_agent_ids: [], updated_at: '2070-01-01T12:00:00Z' });
     fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Stale edit' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     expect(await dialog.findByText(/Another change was saved first/)).toBeTruthy();
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')[0].body).toMatchObject({ base_revision: previous });
     expect(app.enabled).toBe(false);
     expect(app.allowed_agent_ids).toEqual([]);
-    expect((dialog.getByRole('button', { name: 'Save Changes' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((dialog.getByRole('button', { name: 'Save changes' }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(dialog.getByRole('button', { name: 'Reload directory' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1);
@@ -357,10 +365,10 @@ describe('Applications Hub', () => {
     });
     fireEvent.click(within(installedCard('app_github')).getByRole('button', { name: 'Configure' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
-    fireEvent.click(dialog.getByRole('button', { name: /Save & Test Connection/ }));
+    fireEvent.click(dialog.getByRole('button', { name: /Save and test/ }));
     await dialog.findByText(/application changed during discovery/);
     expect(dialog.getByRole('radio', { name: 'Selected droplets' }).getAttribute('aria-checked')).toBe('true');
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(2));
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')[1].body).toMatchObject({
       base_revision: '2070-01-01T12:00:00Z', enabled: false, agent_access_mode: 'selected_agents', allowed_agent_ids: [],
@@ -382,7 +390,7 @@ describe('Applications Hub', () => {
 
     fireEvent.click(within(installedCard('app_legacy_raw')).getByRole('button', { name: 'Configure' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure Legacy Raw' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_legacy_raw')).toHaveLength(1));
     expect(daemon.callsTo('PATCH', '/api/applications/app_legacy_raw')[0].body).toMatchObject({
       header_prefixes: { Authorization: '', 'x-api-key': '' },
@@ -415,10 +423,10 @@ describe('Applications Hub', () => {
     });
     await renderApplications();
 
-    fireEvent.click(within(installedCard('app_legacy_linear')).getByRole('button', { name: 'Add Credentials' }));
+    fireEvent.click(within(installedCard('app_legacy_linear')).getByRole('button', { name: 'Add credentials' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure Linear' }));
     fireEvent.change(dialog.getByLabelText(/^Access token/), { target: { value: 'linear-repair-token' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_legacy_linear')).toHaveLength(1));
     expect(daemon.callsTo('PATCH', '/api/applications/app_legacy_linear')[0].body).toMatchObject({
       auth_kind: 'oauth_link',
@@ -436,12 +444,12 @@ describe('Applications Hub', () => {
     fireEvent.change(dialog.getByLabelText(/^Transport/), { target: { value: 'stdio' } });
     expect(dialog.getByText(/stdio environment/)).toBeTruthy();
     fireEvent.change(dialog.getByLabelText(/^Command/), { target: { value: 'npx' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     expect((await dialog.findByRole('alert')).textContent).toMatch(/Clear the stored keys or enter replacement values/);
     expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(0);
 
     fireEvent.change(dialog.getByLabelText(/GitHub personal access token/), { target: { value: 'stdio-replacement-secret' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
     const body = daemon.callsTo('PATCH', '/api/applications/app_github')[0].body as Record<string, unknown>;
     expect(body).toMatchObject({
@@ -463,7 +471,7 @@ describe('Applications Hub', () => {
     await renderApplications();
     const card = installedCard('app_posthog');
     fireEvent.click(within(card).getByRole('button', { name: 'More actions for PostHog' }));
-    fireEvent.click(within(card).getByRole('menuitem', { name: /Droplet Access/ }));
+    fireEvent.click(within(card).getByRole('menuitem', { name: /Droplet access/ }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure PostHog' }));
 
     fireEvent.click(dialog.getByRole('radio', { name: 'All droplets' }));
@@ -471,7 +479,7 @@ describe('Applications Hub', () => {
     expect((dialog.getByRole('checkbox', { name: /Kori/ }) as HTMLInputElement).checked).toBe(false);
     expect((dialog.getByRole('checkbox', { name: /Mizu/ }) as HTMLInputElement).checked).toBe(false);
     expect(dialog.getByText(/0 droplets — all droplets denied/)).toBeTruthy();
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_posthog')).toHaveLength(1));
     expect(daemon.callsTo('PATCH', '/api/applications/app_posthog')[0].body).toMatchObject({
       agent_access_mode: 'selected_agents',
@@ -487,7 +495,7 @@ describe('Applications Hub', () => {
       await renderApplications();
       const card = installedCard('app_posthog');
       fireEvent.click(within(card).getByRole('button', { name: 'More actions for PostHog' }));
-      fireEvent.click(within(card).getByRole('menuitem', { name: /Droplet Access/ }));
+      fireEvent.click(within(card).getByRole('menuitem', { name: /Droplet access/ }));
       const dialog = within(await screen.findByRole('dialog', { name: 'Configure PostHog' }));
       await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
       fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'PostHog Analytics' } });
@@ -524,7 +532,7 @@ describe('Applications Hub', () => {
     });
 
     expect(within(installedCard('app_obsidian')).queryByRole('button', { name: 'Enable' })).toBeNull();
-    expect(within(installedCard('app_obsidian')).getByRole('button', { name: 'Test & Discover' })).toBeTruthy();
+    expect(within(installedCard('app_obsidian')).getByRole('button', { name: 'Test and discover' })).toBeTruthy();
   });
 
   it('clears stale applications when locked and never falls back to demo mutations', async () => {
@@ -536,11 +544,11 @@ describe('Applications Hub', () => {
     await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
     await waitFor(() => expect(screen.queryByText('GitHub')).toBeNull());
 
-    fireEvent.click(screen.getByRole('button', { name: /Custom App/ }));
-    const dialog = within(await screen.findByRole('dialog', { name: 'Add Custom App' }));
+    fireEvent.click(screen.getByRole('button', { name: /Custom app/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Add custom app' }));
     fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Locked App' } });
     fireEvent.change(dialog.getByLabelText(/MCP server URL/), { target: { value: 'https://locked.example.com/mcp' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Add App' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Add app' }));
     expect(await dialog.findByText(/only while the daemon is live or demo mode is active/)).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(0);
   });
@@ -563,11 +571,11 @@ describe('Applications Hub', () => {
       return json({ error: 'unauthorized' }, 401);
     });
     const harness = await renderApplications();
-    fireEvent.click(screen.getByRole('button', { name: /Custom App/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Custom app/ }));
     const dialog = within(await screen.findByRole('dialog'));
     fireEvent.change(dialog.getByLabelText(/^Name/), { target: { value: 'Private workspace app' } });
     fireEvent.change(dialog.getByLabelText(/MCP server URL/), { target: { value: 'https://example.test/mcp' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save & Test Connection' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save and test' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/applications')).toHaveLength(1));
     const saved = daemon.data.applications.find((app) => app.name === 'Private workspace app')!;
     let signedOut!: Promise<boolean>;
@@ -606,6 +614,8 @@ describe('Applications Hub', () => {
   it('loads deny-all tool permissions and saves sorted exact names for allow and revoke', async () => {
     await renderApplications();
     const card = installedCard('app_github');
+    expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(0);
+    openDiscoveredTools(card);
     await waitFor(() => expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(1));
     expect(await within(card).findByText(/No tools currently allowed/)).toBeTruthy();
     expect(within(card).getByText(/0 of 3 discovered tools allowed/)).toBeTruthy();
@@ -640,6 +650,7 @@ describe('Applications Hub', () => {
     daemon.on('GET /api/applications/app_github/agent-tools', () => json({ error: 'permission load exploded' }, 500));
     await renderApplications();
     const card = installedCard('app_github');
+    openDiscoveredTools(card);
     expect(await within(card).findByText(/permission load exploded/)).toBeTruthy();
 
     daemon.restore('GET /api/applications/app_github/agent-tools');
@@ -653,6 +664,7 @@ describe('Applications Hub', () => {
     daemon.on('PUT /api/applications/app_github/agent-tools', (call) => failSave ? json({ error: 'grant write exploded' }, 500) : daemon.builtIn(call));
     await renderApplications();
     const card = installedCard('app_github');
+    openDiscoveredTools(card);
     await waitFor(() => expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(1));
     const search = within(card).getByRole('checkbox', { name: 'Allow github_search' }) as HTMLInputElement;
     fireEvent.click(search);
@@ -673,6 +685,7 @@ describe('Applications Hub', () => {
     daemon.data.applicationToolGrants.app_github = ['github_update'];
     await renderApplications();
     const card = within(installedCard('app_github'));
+    openDiscoveredTools(installedCard('app_github'));
     await card.findByText(/1 of 3 discovered tools allowed/);
     fireEvent.click(card.getByRole('checkbox', { name: 'Allow github_search' }));
     daemon.data.applicationToolGrants.app_github = [];
@@ -695,6 +708,7 @@ describe('Applications Hub', () => {
     await harness.ready('demo');
     await screen.findByText('GitHub');
     const card = installedCard('app_github');
+    openDiscoveredTools(card);
     expect(await within(card).findByText(/No tools currently allowed/)).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(0);
 
@@ -703,8 +717,9 @@ describe('Applications Hub', () => {
     expect(await within(card).findByText(/1 of 3 discovered tools allowed/)).toBeTruthy();
     expect(daemon.callsTo('PUT', '/api/applications/app_github/agent-tools')).toHaveLength(0);
 
-    fireEvent.click(screen.getByRole('tab', { name: /App Directory/ }));
-    fireEvent.click(screen.getByRole('tab', { name: /Installed Apps/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /App directory/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /Installed apps/ }));
+    openDiscoveredTools(installedCard('app_github'));
     expect(await within(installedCard('app_github')).findByText(/1 of 3 discovered tools allowed/)).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(0);
   });
@@ -712,6 +727,7 @@ describe('Applications Hub', () => {
   it('drops discovered tools and explicit grants when the application destination changes', async () => {
     await renderApplications();
     const card = installedCard('app_github');
+    openDiscoveredTools(card);
     await waitFor(() => expect(daemon.callsTo('GET', '/api/applications/app_github/agent-tools')).toHaveLength(1));
     fireEvent.click(within(card).getByRole('checkbox', { name: 'Allow github_search' }));
     fireEvent.click(within(card).getByRole('button', { name: 'Save tool permissions' }));
@@ -721,14 +737,14 @@ describe('Applications Hub', () => {
     const dialog = within(await screen.findByRole('dialog', { name: 'Configure GitHub' }));
     fireEvent.change(dialog.getByLabelText(/MCP server URL/), { target: { value: 'https://mcp.example.com/new' } });
     fireEvent.change(dialog.getByLabelText(/GitHub personal access token/), { target: { value: 'new-endpoint-secret' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/applications/app_github')).toHaveLength(1));
 
     const updated = daemon.data.applications.find((application) => application.id === 'app_github');
     expect(updated?.discovered_tools).toEqual([]);
     expect(daemon.data.applicationToolGrants.app_github).toBeUndefined();
     await waitFor(() => expect(within(card).queryByRole('checkbox', { name: 'Allow github_search' })).toBeNull());
-    expect(within(card).getByText('Not Tested')).toBeTruthy();
+    expect(within(card).getByText('Not tested')).toBeTruthy();
   });
 
   it.each(['demo', 'live'] as const)('requires new tool grants after rotating credentials in %s', async (mode) => {
@@ -737,6 +753,7 @@ describe('Applications Hub', () => {
     await harness.ready(mode);
     await screen.findByText('GitHub');
     const card = within(installedCard('app_github'));
+    openDiscoveredTools(installedCard('app_github'));
     fireEvent.click(await card.findByRole('checkbox', { name: 'Allow github_search' }));
     fireEvent.click(card.getByRole('button', { name: 'Save tool permissions' }));
     await card.findByText('1 of 3 discovered tools allowed.');
@@ -744,9 +761,9 @@ describe('Applications Hub', () => {
     fireEvent.click(card.getByRole('button', { name: 'Configure' }));
     const dialog = within(await screen.findByRole('dialog'));
     fireEvent.change(dialog.getByLabelText(/GitHub personal access token/), { target: { value: 'replacement-test-only' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes' }));
-    await card.findByText('Not Tested');
-    fireEvent.click(card.getByRole('button', { name: 'Test & Discover' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save changes' }));
+    await card.findByText('Not tested');
+    fireEvent.click(card.getByRole('button', { name: 'Test and discover' }));
     await card.findByText('0 of 3 discovered tools allowed.');
     expect((card.getByRole('checkbox', { name: 'Allow github_search' }) as HTMLInputElement).checked).toBe(false);
   });

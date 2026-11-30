@@ -146,7 +146,7 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
             </div>
           )}
           {rowNames.length > 0 ? (
-            <ul className="grid gap-1.5">
+            <ul className="grid max-h-96 gap-1.5 overflow-y-auto pr-0.5">
               {rowNames.map((toolName) => {
                 const discovered = discoveredByName.get(toolName);
                 const externalImpact = impactLabel(toolName) !== 'Read-like action';
@@ -164,11 +164,11 @@ export function ApplicationToolPermissions({ application, loadAgentTools, saveAg
                       />
                       <span className="min-w-0 flex-1">
                         <span className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono text-[12px] font-semibold text-ink">{toolName}</span>
+                          <span className="min-w-0 font-mono text-[12px] font-semibold break-all text-ink">{toolName}</span>
                           <span className="chip" data-tone={externalImpact ? 'warn' : undefined}>{impactLabel(toolName)}</span>
                           {!discovered && <span className="chip" data-tone="bad">Not in current discovery</span>}
                         </span>
-                        <span className="mt-0.5 block text-[11.5px] text-ink-3">
+                        <span className="mt-0.5 block text-[11.5px] break-words text-ink-3">
                           {discovered?.description ?? 'This grant is not present in the latest discovery result. Revoke it or test the connection again.'}
                         </span>
                       </span>
