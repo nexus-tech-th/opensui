@@ -16,7 +16,7 @@ import {
   createDemoContextPack,
   createDemoForgePrGuide,
   createDemoKnowledgeScanResult,
-  createDemoPairingCompletion,
+  createDemoEnrolledConnectDevice,
   createDemoPairingSession,
   createDemoRouteDecision,
   createOfflineAgent,
@@ -28,11 +28,9 @@ import { writePref } from '../lib/prefs';
 import { isoNow, slugify, uid } from '../lib/utils';
 import {
   firstAvailableProvider,
-  groupPairingCode,
   isAbsoluteWorkspacePath,
   isQueuedReply,
   isThreadMessage,
-  normalizeConnectDevice,
   normalizeMissionSummary,
 } from '../lib/wire';
 import type {
@@ -121,12 +119,6 @@ export interface SummonInput {
   primaryProviderInstanceId?: string | null;
 }
 
-export interface PairingCompletionInput {
-  shortCode: string;
-  deviceName: string;
-  platform: string;
-}
-
 export interface CreateSideThreadOptions {
   projectId?: string | null;
   repoPath?: string | null;
@@ -193,9 +185,7 @@ interface WorkspaceContextValue {
   createIcsToken: (input: CreateIcsTokenRequest) => Promise<boolean>;
   revokeIcsToken: (token: string) => Promise<boolean>;
   pairDevice: (input?: ConnectPairRequest) => Promise<ConnectPairingSessionDto | null>;
-  completePairing: (input: PairingCompletionInput) => Promise<boolean>;
   clearPairing: () => void;
-  clearPairingResult: () => void;
   revokeDevice: (deviceId: string) => Promise<boolean>;
   loadPrGuide: (prId: string, force?: boolean) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto) => void;
@@ -1431,10 +1421,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const pairDevice = useCallback(
     async (input: ConnectPairRequest = {}): Promise<ConnectPairingSessionDto | null> => {
       try {
-        const pairing = isLive()
-          ? await api.pairConnectDevice(input)
-          : createDemoPairingSession(input.device_name ?? 'Companion device');
+        const demo = stateRef.current.connectionMode === 'demo';
+        const pairing = demo
+          ? createDemoPairingSession(input.device_name ?? 'Companion device')
+          : await api.pairConnectDevice(input);
         dispatch({ type: 'set-active-pairing', pairing });
+        if (demo) {
+          // The offline demo cannot run Noise, so it simulates the companion appearing after the
+          // same waiting state. The session id must still match, which makes expiry and cancellation safe.
+          const sessionId = pairing.session_id;
+          const label = input.device_name ?? 'My Companion Phone';
+          const timer = window.setTimeout(() => {
+            demoTimersRef.current.delete(timer);
+            const current = stateRef.current;
+            if (current.connectionMode !== 'demo' || current.activePairing?.session_id !== sessionId) return;
+            dispatch({ type: 'upsert-connect-device', device: createDemoEnrolledConnectDevice(sessionId, label) });
+          }, 1600);
+          demoTimersRef.current.add(timer);
+        }
         return pairing;
       } catch (error) {
         fail('Unable to create a pairing session', error);
@@ -1444,39 +1448,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [fail],
   );
 
-  const completePairing = useCallback(
-    async (input: PairingCompletionInput) => {
-      const pairing = stateRef.current.activePairing;
-      if (!pairing) return false;
-      return runExclusive('pairing', async () => {
-        const request = {
-          session_id: pairing.session_id,
-          short_code: groupPairingCode(input.shortCode),
-          device_name: input.deviceName.trim() || undefined,
-          platform: input.platform,
-        };
-        try {
-          if (!isLive() && request.short_code !== groupPairingCode(pairing.short_code)) {
-            throw new Error('That code does not match this pairing session');
-          }
-          const reply = isLive() ? await api.completePairing(request) : createDemoPairingCompletion(request);
-          const device = normalizeConnectDevice(reply?.device);
-          if (reply?.verified !== true || !device) throw new Error('The daemon did not verify the handshake');
-          dispatch({ type: 'pairing-completed', result: { ...reply, device } });
-          dispatch({ type: 'upsert-connect-device', device });
-          notify('Handshake complete. Now compare the SAS on both screens.', 'info');
-          return true;
-        } catch (error) {
-          fail('Pairing was not completed', error);
-          return false;
-        }
-      });
-    },
-    [fail, notify, runExclusive],
-  );
-
   const clearPairing = useCallback(() => dispatch({ type: 'set-active-pairing', pairing: null }), []);
-  const clearPairingResult = useCallback(() => dispatch({ type: 'clear-pairing-result' }), []);
 
   const revokeDevice = useCallback(
     async (deviceId: string) =>
@@ -1645,9 +1617,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       createIcsToken,
       revokeIcsToken,
       pairDevice,
-      completePairing,
       clearPairing,
-      clearPairingResult,
       revokeDevice,
       loadPrGuide,
       setPrGuide,
@@ -1713,9 +1683,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       createIcsToken,
       revokeIcsToken,
       pairDevice,
-      completePairing,
       clearPairing,
-      clearPairingResult,
       revokeDevice,
       loadPrGuide,
       setPrGuide,

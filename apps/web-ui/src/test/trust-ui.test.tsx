@@ -265,9 +265,6 @@ describe('connect & pairing', () => {
 
   it('uses a neutral default name, shows a 12-character code, and never renders the pairing URI', async () => {
     daemon.on('POST /api/connect/pair', offer);
-    daemon.on('POST /api/connect/pair/complete', () =>
-      json({ device: { device_id: 'dev_1', name: 'My Companion Phone', platform: 'ios', access_level: 'task-delegate', fingerprint: 'FP', revoked: false }, sas_fingerprint: 'AAAA-BBBB-CCCC', verified: true }),
-    );
     await renderLive(<ConnectView />);
     expect((screen.getByLabelText('Device name') as HTMLInputElement).value).toBe(DEFAULT_DEVICE_NAME);
     expect(DEFAULT_DEVICE_NAME).toBe('My Companion Phone');
@@ -279,20 +276,12 @@ describe('connect & pairing', () => {
     expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
     // Text, attributes, titles: the whole serialised DOM.
     expect(document.body.innerHTML).not.toMatch(/psk=|TOPSECRETPSK|opensui:\/\//);
-    expect(screen.getByText(/compare the safety code after it completes/i)).toBeTruthy();
+    expect(screen.getByText(/Waiting for a daemon-verified handshake/i)).toBeTruthy();
     expect(document.body.textContent).not.toContain('PRE-HANDSHAKE-VALUE');
-
-    const complete = screen.getByRole('button', { name: 'Complete pairing' }) as HTMLButtonElement;
-    expect(complete.disabled).toBe(true);
-    fireEvent.change(screen.getByLabelText('Code on the paired device'), { target: { value: '0123456789ab' } });
-    await act(async () => {
-      fireEvent.click(complete);
-    });
-    await screen.findByText('AAAA');
-    expect(screen.getByText('BBBB')).toBeTruthy();
-    expect(screen.getByText('CCCC')).toBeTruthy();
-    expect(daemon.callsTo('POST', '/api/connect/pair/complete')).toHaveLength(1);
-    expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
+    expect(screen.queryByLabelText('Code on the paired device')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Complete pairing' })).toBeNull();
+    expect(screen.queryByText(/Codes match/)).toBeNull();
+    expect(daemon.callsTo('POST', '/api/connect/pair/complete')).toHaveLength(0);
   });
 
   it('renders a paired device even when the daemon sends its raw record', async () => {

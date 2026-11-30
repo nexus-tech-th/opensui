@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { AGENT_STATUSES, DROPLET_MATERIALS, DROPLET_SHAPES, RESTING_EXPRESSIONS } from '../types/protocol';
-import { createDemoForgePrGuide, createDemoPairingSession, createDemoWorkspace } from './demo-data';
+import { createDemoEnrolledConnectDevice, createDemoForgePrGuide, createDemoPairingSession, createDemoWorkspace } from './demo-data';
 import { crockfordBase32Code, cx, formatCompactNumber, formatUsd, hexToRgba, isActiveStatus, percent, statusLabel } from './utils';
 
 describe('utils', () => {
@@ -87,6 +87,13 @@ describe('rich offline demo workspace integrity', () => {
     expect(pairing.sas_fingerprint).toBe('');
     expect(pairing.sas_verified).toBe(false);
     expect(new Date(pairing.expires_at).getTime()).toBeGreaterThan(Date.now());
+
+    const enrolled = createDemoEnrolledConnectDevice(pairing.session_id, 'Test Phone');
+    expect(enrolled.device_id).toBe(`device_${pairing.session_id}`);
+    expect(enrolled.name).toBe('Test Phone');
+    expect(enrolled.paired_via).toBe('remote-noise-xxpsk3');
+    expect(enrolled.sas_fingerprint).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
+    expect(enrolled.fingerprint).toContain(enrolled.sas_fingerprint ?? 'missing');
 
     const guide = createDemoForgePrGuide('pr_login_parity');
     expect(guide.pr_id).toBe('pr_login_parity');

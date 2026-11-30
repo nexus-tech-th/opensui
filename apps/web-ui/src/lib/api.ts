@@ -20,8 +20,6 @@ import type {
   ChannelSummaryDto,
   CleanupWorktreeRequest,
   ConnectDeviceDto,
-  ConnectPairCompleteRequest,
-  ConnectPairCompleteResponse,
   ConnectPairingSessionDto,
   ConnectPairRequest,
   ConnectRevokeDeviceResponse,
@@ -1057,8 +1055,6 @@ export const api = {
   getSandboxCapabilities: () => request<SandboxCapabilitiesDto>('/api/sandbox/capabilities'),
 
   pairConnectDevice: (body: ConnectPairRequest) => post<ConnectPairingSessionDto>('/api/connect/pair', body),
-  completePairing: (body: ConnectPairCompleteRequest) =>
-    post<ConnectPairCompleteResponse>('/api/connect/pair/complete', body),
   listConnectDevices: () => request<ConnectDeviceDto[]>('/api/connect/devices'),
   revokeConnectDevice: (deviceId: string) =>
     post<ConnectRevokeDeviceResponse>(`/api/connect/devices/${encodeId(deviceId)}/revoke`),

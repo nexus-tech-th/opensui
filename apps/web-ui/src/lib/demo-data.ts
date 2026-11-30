@@ -8,8 +8,6 @@ import type {
   InstalledApplication,
   ConnectDeviceDto,
   CreateAgentRequest,
-  ConnectPairCompleteRequest,
-  ConnectPairCompleteResponse,
   ConnectPairingSessionDto,
   ContextPackRequest,
   ContextPackResultDto,
@@ -1702,20 +1700,22 @@ export function createDemoPairingSession(deviceName = 'Companion device'): Conne
   };
 }
 
-export function createDemoPairingCompletion(request: ConnectPairCompleteRequest): ConnectPairCompleteResponse {
+/**
+ * Simulates the companion completing its daemon-verified handshake while the web UI is offline.
+ * The id is stable for one pairing session so polling remains idempotent.
+ */
+export function createDemoEnrolledConnectDevice(sessionId: string, deviceName = 'My Companion Phone'): ConnectDeviceDto {
   const sas = groupPairingCode(crockfordBase32Code(PAIRING_CODE_LENGTH));
   return {
-    device: {
-      device_id: uid('device'),
-      name: request.device_name?.trim() || 'My Companion Phone',
-      platform: request.platform ?? 'ios',
-      access_level: 'task-delegate',
-      fingerprint: `DEMO ${sas}`,
-      last_seen_at: isoNow(),
-      revoked: false,
-    },
+    device_id: `device_${sessionId.replace(/[^a-zA-Z0-9]+/g, '_')}`,
+    name: deviceName.trim() || 'My Companion Phone',
+    platform: 'ios',
+    access_level: 'task-delegate',
+    fingerprint: `DEMO SAS ${sas}`,
+    paired_via: 'remote-noise-xxpsk3',
     sas_fingerprint: sas,
-    verified: true,
+    last_seen_at: isoNow(),
+    revoked: false,
   };
 }
 

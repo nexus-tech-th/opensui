@@ -250,8 +250,9 @@ export function groupPairingCode(value: string): string {
 }
 
 /**
- * `GET /api/connect/devices` sends a `ConnectDeviceDto`, but pairing completion can reply with the
- * daemon's raw device record (`id`, `label`, `scopes`, `key_fingerprint`). Accept both.
+ * `GET /api/connect/devices` usually sends a `ConnectDeviceDto`, but some daemon paths expose the
+ * raw device record (`id`, `label`, `scopes`, `key_fingerprint`). Accept both without inventing
+ * verification data the daemon did not report.
  */
 export function normalizeConnectDevice(raw: unknown): ConnectDeviceDto | null {
   if (!isRecord(raw)) return null;
@@ -265,6 +266,8 @@ export function normalizeConnectDevice(raw: unknown): ConnectDeviceDto | null {
     platform: text(raw.platform) ?? 'unknown',
     access_level: text(raw.access_level) ?? scoped,
     fingerprint: text(raw.fingerprint) ?? text(raw.key_fingerprint) ?? 'not reported',
+    paired_via: text(raw.paired_via),
+    sas_fingerprint: text(raw.sas_fingerprint) ?? text(raw.sas),
     last_seen_at: text(raw.last_seen_at),
     revoked: raw.revoked === true || Boolean(raw.revoked_at) || raw.trust_state === 'revoked',
   };

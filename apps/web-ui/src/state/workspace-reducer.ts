@@ -7,7 +7,6 @@ import type {
   AgentStatus,
   AttentionItem,
   ConnectDeviceDto,
-  ConnectPairCompleteResponse,
   ConnectPairingSessionDto,
   DelegatedTask,
   ForgePrGuideDto,
@@ -99,7 +98,6 @@ export interface WorkspaceState {
   threadStatus: Record<string, ThreadLoadState>;
   threadErrors: Record<string, string>;
   activePairing: ConnectPairingSessionDto | null;
-  pairingResult: ConnectPairCompleteResponse | null;
   pendingSends: PendingSend[];
   /** In-flight mutation keys, used to disable controls and prevent double submits. */
   busy: Record<string, true>;
@@ -175,8 +173,6 @@ export type Action =
   | { type: 'set-notification-webhooks'; webhooks: NotificationWebhookDto[] }
   | { type: 'set-ics-tokens'; tokens: IcsFeedTokenDto[] }
   | { type: 'set-active-pairing'; pairing: ConnectPairingSessionDto | null }
-  | { type: 'pairing-completed'; result: ConnectPairCompleteResponse }
-  | { type: 'clear-pairing-result' }
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
   | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
@@ -218,7 +214,6 @@ export function createInitialWorkspaceState(): WorkspaceState {
     threadStatus: {},
     threadErrors: {},
     activePairing: null,
-    pairingResult: null,
     pendingSends: [],
     busy: {},
     vaultReceipts: {},
@@ -363,7 +358,6 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     // Demo artefacts must not survive a switch to the live daemon, and vice versa.
     prGuidesById: sameWorld ? state.prGuidesById : {},
     activePairing: sameWorld ? state.activePairing : null,
-    pairingResult: sameWorld ? state.pairingResult : null,
     pendingSends,
     vaultReceipts: sameWorld ? state.vaultReceipts : {},
     connectionMode: mode,
@@ -581,12 +575,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'set-ics-tokens':
       return { ...state, icsTokens: action.tokens };
     case 'set-active-pairing':
-      return { ...state, activePairing: action.pairing, pairingResult: null };
-    case 'pairing-completed':
-      // The offer is single-use: dropping it also drops the QR payload and its pre-shared key.
-      return { ...state, activePairing: null, pairingResult: action.result };
-    case 'clear-pairing-result':
-      return { ...state, pairingResult: null };
+      return { ...state, activePairing: action.pairing };
     case 'upsert-connect-device':
       return {
         ...state,
@@ -597,7 +586,6 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'mark-device-revoked':
       return {
         ...state,
-        pairingResult: state.pairingResult?.device.device_id === action.deviceId ? null : state.pairingResult,
         connectDevices: state.connectDevices.map((device) =>
           device.device_id === action.deviceId ? { ...device, revoked: true } : device,
         ),
