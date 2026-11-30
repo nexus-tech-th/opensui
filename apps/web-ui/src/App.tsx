@@ -125,8 +125,8 @@ const VIEW_TITLES: Record<ViewKey, string> = {
   missions: 'Missions',
   playbooks: 'Playbooks',
   apps: 'Applications',
-  quota: 'Quota & Cost',
-  connect: 'Connect & Security',
+  quota: 'Quota & cost',
+  connect: 'Connect & security',
   settings: 'Settings',
 };
 

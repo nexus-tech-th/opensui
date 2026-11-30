@@ -665,7 +665,9 @@ async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
       },
     },
     // Explicit bootstrap headers above replace, rather than duplicate, the ambient memory-only token.
-    { skipAuthorization: true },
+    // The error body is never surfaced here: a misbehaving daemon or proxy could echo the bearer
+    // token back, and the message ends up in a toast.
+    { skipAuthorization: true, suppressErrorBody: true, redactSecrets: [cleanToken] },
   );
   applySessionDto(reply);
 

@@ -238,6 +238,22 @@ describe('CommandPalette', () => {
     expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Inside lower dialog' }));
   });
 
+  it('closes only the palette on Escape when it opens over a modal dialog', async () => {
+    const onLowerClose = vi.fn();
+    function LowerDialog() {
+      const ref = useRef<HTMLDivElement>(null);
+      useDialogFocus(true, onLowerClose, ref);
+      return <div ref={ref} role="dialog" aria-label="Lower dialog"><button type="button">Inside lower dialog</button></div>;
+    }
+    const harness = renderWithWorkspace(<><LowerDialog /><CommandPalette /></>);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.keyDown(screen.getByLabelText('Search commands'), { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    expect(onLowerClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: 'Lower dialog' })).toBeTruthy();
+  });
+
   it('consumes Escape before lower dialogs or window handlers see it', async () => {
     const harness = renderWithWorkspace(<CommandPalette />);
     await harness.ready('live');

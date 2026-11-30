@@ -21,6 +21,9 @@ export function useDismissable(
       trigger?.current?.focus();
     };
     const onPointerDown = (event: PointerEvent) => {
+      // Only the top layer dismisses on outside presses: a click inside a dialog opened above this
+      // popover (Droplet Studio over the teammate drawer) is not "outside" in any useful sense.
+      if (!layer.isTop()) return;
       const target = event.target as Node;
       if (container.current?.contains(target) || trigger?.current?.contains(target)) return;
       dismiss.current();

@@ -156,7 +156,7 @@ describe('ErrorBoundary recovery', () => {
   it('forgets a crash when the same boundary starts hosting a different view', () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const view = render(<ErrorBoundary label="quota"><Explodes /></ErrorBoundary>);
-    expect(screen.getByRole('heading', { name: 'Quota & Cost needs a reload' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Quota & cost needs a reload' })).toBeTruthy();
     view.rerender(<ErrorBoundary label="settings"><p>settings view</p></ErrorBoundary>);
     expect(screen.getByText('settings view')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
@@ -171,10 +171,13 @@ describe('ErrorBoundary recovery', () => {
       return null;
     }
     render(<ErrorBoundary label="Droplet Studio" overlay onDismiss={onDismiss}><Studio /></ErrorBoundary>);
-    expect(screen.getByRole('alert').className).toContain('fixed inset-0');
+    const overlay = screen.getByRole('alertdialog', { name: 'Droplet Studio needs a reload' });
+    expect(overlay.className).toContain('fixed inset-0');
+    expect(overlay.getAttribute('aria-modal')).toBe('true');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: /Reload panel/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onDismiss).toHaveBeenCalledOnce();
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 });
 

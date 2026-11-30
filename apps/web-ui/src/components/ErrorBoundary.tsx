@@ -1,6 +1,7 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Component, useLayoutEffect, useRef, type ErrorInfo, type ReactNode } from 'react';
 import { Copy, RefreshCw, X } from 'lucide-react';
 import { defaultDroplet } from '../lib/demo-data';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import { CssDroplet } from './sui-droplet-3d/CssDroplet';
 
 interface Props {
@@ -27,8 +28,8 @@ const VIEW_NAMES: Record<string, string> = {
   missions: 'Missions',
   playbooks: 'Playbooks',
   apps: 'Applications',
-  quota: 'Quota & Cost',
-  connect: 'Connect & Security',
+  quota: 'Quota & cost',
+  connect: 'Connect & security',
   settings: 'Settings',
 };
 
@@ -89,15 +90,7 @@ export class ErrorBoundary extends Component<Props, State> {
     if (this.props.fallback) return this.props.fallback;
     const { label, overlay, onDismiss } = this.props;
     const name = label ? VIEW_NAMES[label] ?? label : 'This panel';
-    return (
-      <div
-        role="alert"
-        className={
-          overlay
-            ? 'fixed inset-0 z-[75] grid place-items-center overflow-y-auto bg-slate-950/45 p-4 backdrop-blur-[3px]'
-            : 'error-fallback grid min-h-40 flex-1 place-items-center overflow-y-auto p-4'
-        }
-      >
+    const body = (
         <section className="card w-full max-w-md p-5 text-center">
           <span className="relative mx-auto block size-14" aria-hidden>
             <CssDroplet config={SLEEPY_DROPLET} status="PAUSED" />
@@ -113,7 +106,7 @@ export class ErrorBoundary extends Component<Props, State> {
             {sanitize(error.message || error.name)}
           </p>
           <div className="mt-4 flex flex-wrap justify-center gap-2">
-            <button type="button" onClick={this.reload} className="cute-button h-9 px-4" autoFocus={overlay}>
+            <button type="button" onClick={this.reload} className="cute-button h-9 px-4" data-crash-primary>
               <RefreshCw className="size-4" aria-hidden /> Reload panel
             </button>
             <button type="button" onClick={this.copy} className="outline-button h-9">
@@ -133,7 +126,32 @@ export class ErrorBoundary extends Component<Props, State> {
             )}
           </div>
         </section>
-      </div>
     );
+    if (overlay) {
+      return <CrashOverlay label={`${name} needs a reload`} onClose={onDismiss ? this.dismiss : undefined}>{body}</CrashOverlay>;
+    }
+    return <div role="alert" className="error-fallback grid min-h-40 flex-1 place-items-center overflow-y-auto p-4">{body}</div>;
   }
+}
+
+/** The crash fallback for overlay hosts (Droplet Studio) is a real modal: focus starts on Reload,
+ * Tab stays inside, Escape closes when the host allows it, and focus returns afterwards. */
+function CrashOverlay({ label, onClose, children }: { label: string; onClose?: () => void; children: ReactNode }) {
+  const frame = useRef<HTMLDivElement>(null);
+  const primary = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    primary.current = frame.current?.querySelector<HTMLElement>('[data-crash-primary]') ?? null;
+  }, []);
+  useDialogFocus(true, onClose ?? (() => undefined), frame, primary);
+  return (
+    <div
+      ref={frame}
+      role="alertdialog"
+      aria-modal="true"
+      aria-label={label}
+      className="fixed inset-0 z-[75] grid place-items-center overflow-y-auto bg-slate-950/45 p-4 backdrop-blur-[3px]"
+    >
+      {children}
+    </div>
+  );
 }
