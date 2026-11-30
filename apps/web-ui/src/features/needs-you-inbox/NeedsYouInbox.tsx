@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Bell,
@@ -8,8 +8,6 @@ import {
   CircleAlert,
   Clock3,
   ExternalLink,
-  Eye,
-  EyeOff,
   FileDiff,
   KeyRound,
   Lock,
@@ -26,23 +24,49 @@ import { isOpenPrStatus } from '../../components/chat/review-binding';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { Markdown } from '../../components/ui/Markdown';
 import { PanelError } from '../../components/ui/PanelError';
-import { Page, PageHeader, RiskBadge, Stat } from '../../components/ui/primitives';
-import { checksTone, sortAttention, type Tone } from '../../lib/status';
+import { Page, PageHeader, Stat } from '../../components/ui/primitives';
+import { checksTone, riskTone, sortAttention, type Tone } from '../../lib/status';
 import { cx, timeAgo } from '../../lib/utils';
 import { api, ApiError } from '../../lib/api';
-import { openExternalUrl } from '../../lib/tauri';
+import { isExternalUrlAllowed, openExternalUrl } from '../../lib/tauri';
 import { useWorkspace } from '../../state/workspace';
 import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, SecretRequestDto } from '../../types/protocol';
 import { SecretRequestCard } from './SecretRequestCard';
-import { PendingLineActionCard, usePendingLineActions } from '../projects/line-actions';
+import { InboxLineActionCard } from './InboxLineActionCard';
+import { usePendingLineActions } from '../projects/line-actions';
+import './needs-you-inbox.css';
 
 const kindMeta: Record<AttentionKind, { icon: typeof Bell; label: string; tone: Tone }> = {
-  DIFF_APPROVAL: { icon: FileDiff, label: 'PR / Diff Approval', tone: 'good' },
-  ARCHITECTURE_QUESTION: { icon: MessageCircleQuestion, label: 'Architecture Question', tone: 'iris' },
-  SECRET_REQUEST: { icon: KeyRound, label: 'Secret Request', tone: 'warn' },
-  BUILD_BLOCKER: { icon: Wrench, label: 'Build Blocker', tone: 'bad' },
-  COMMAND_APPROVAL: { icon: Terminal, label: 'Command Approval', tone: 'warn' },
+  DIFF_APPROVAL: { icon: FileDiff, label: 'PR / diff approval', tone: 'good' },
+  ARCHITECTURE_QUESTION: { icon: MessageCircleQuestion, label: 'Architecture question', tone: 'iris' },
+  SECRET_REQUEST: { icon: KeyRound, label: 'Secret request', tone: 'warn' },
+  BUILD_BLOCKER: { icon: Wrench, label: 'Build blocker', tone: 'bad' },
+  COMMAND_APPROVAL: { icon: Terminal, label: 'Command approval', tone: 'warn' },
 };
+
+const REVIEW_GUIDE_LABEL = '60s review guide';
+
+// Older daemons modelled this client-side guide as a resolvable choice. Those exact wire values
+// are compatibility data; rendering never compares against the current English display label.
+const REVIEW_GUIDE_WIRE_CHOICES = new Set(['ดู 60s Review Guide', '60s Review Guide']);
+
+function isReviewGuideWireChoice(option: string): boolean {
+  return REVIEW_GUIDE_WIRE_CHOICES.has(option.trim());
+}
+
+function attentionOptionLabel(option: string): string {
+  const normalized = option.trim().replace(/\s+/g, ' ');
+  if (/^deny$/i.test(normalized)) return 'Reject';
+  if (/^request changes$/i.test(normalized)) return 'Request changes';
+  if (/^approve\s*(?:&|and)\s*open\s*pr$/i.test(normalized)) return 'Approve and open PR';
+  if (/^approve\s*(?:&|and)\s*start$/i.test(normalized)) return 'Approve and start';
+  if (/^approve\s*(?:&|and)\s*run$/i.test(normalized)) return 'Approve and run';
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
+function isRejectionChoice(option: string): boolean {
+  return /^\s*(deny|reject|request changes)\b/i.test(option);
+}
 
 /** A newer daemon may raise kinds this build has never heard of; they still need a card. */
 export function attentionMeta(kind: string): { icon: typeof Bell; label: string; tone: Tone } {
@@ -56,14 +80,10 @@ export function attentionMeta(kind: string): { icon: typeof Bell; label: string;
 function SecretInput({ item }: { item: AttentionItem }) {
   const { state, provideSecret, retrySecretResolve } = useWorkspace();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [visible, setVisible] = useState(false);
   const [tooShort, setTooShort] = useState(false);
-  useLayoutEffect(() => {
-    const input = inputRef.current;
-    if (input) input.type = visible ? 'text' : 'password';
-  }, [visible]);
   const busy = Boolean(state.busy[`attention:${item.id}`]);
   const storedAs = state.vaultReceipts[item.id];
+  const helpId = `legacy-secret-help-${item.id}`;
 
   if (storedAs) {
     return (
@@ -98,7 +118,7 @@ function SecretInput({ item }: { item: AttentionItem }) {
           void provideSecret(item, value);
         }}
       >
-        <div className="relative flex-1">
+        <div className="relative min-w-0 flex-1">
           <label htmlFor={`legacy-secret-value-${item.id}`} className="sr-only">Secret value for {item.title}</label>
           <Lock className="absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ink-3" aria-hidden />
           <input
@@ -106,25 +126,20 @@ function SecretInput({ item }: { item: AttentionItem }) {
             ref={inputRef}
             type="password"
             autoComplete="off"
+            autoCapitalize="off"
+            autoCorrect="off"
             spellCheck={false}
-            placeholder="Paste once — sent to the daemon vault, never to chat"
-            className="field min-h-11 pr-12 pl-9!"
+            data-1p-ignore="true"
+            data-lpignore="true"
+            placeholder="Write-only secret — paste once"
+            aria-describedby={helpId}
+            className="field min-h-11 pl-9!"
           />
-          <button
-            type="button"
-            aria-label={visible ? 'Hide secret' : 'Show secret'}
-            onClick={() => {
-              const input = inputRef.current;
-              if (!input) return;
-              input.type = input.type === 'password' ? 'text' : 'password';
-              setVisible(input.type === 'text');
-            }}
-            className="ghost-button absolute top-1/2 right-0.5 size-11 -translate-y-1/2"
-          >
-            {visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-          </button>
+          <span id={helpId} className="sr-only">
+            Write-only input. This page cannot show the value back; it is sent once to the daemon vault and never to chat.
+          </span>
         </div>
-        <button type="submit" disabled={busy} className="cute-button min-h-11">
+        <button type="submit" disabled={busy} className="cute-button min-h-11 justify-center">
           {busy ? 'Storing…' : 'Provide once'}
         </button>
       </form>
@@ -137,11 +152,28 @@ function SecretInput({ item }: { item: AttentionItem }) {
   );
 }
 
+function prRiskLabel(risk: string): string {
+  const normalized = risk.trim().replaceAll('_', ' ').toLowerCase() || 'unknown';
+  return normalized.includes('risk') ? normalized : `${normalized} risk`;
+}
+
+function prChecksLabel(checks: string): string {
+  return checks.trim().replaceAll('_', ' ').toLowerCase() || 'unknown';
+}
+
+function hasFailingChecks(checks: string): boolean {
+  const normalized = checks.toLowerCase();
+  return normalized.includes('fail') || normalized.includes('error');
+}
+
 function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
   const { state, loadPrGuide, setPrGuide, notify } = useWorkspace();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const guide = state.prGuidesById[pr.id];
+  const guidePanelId = `pr-guide-panel-${pr.id}`;
+  const canOpenExternally = Boolean(pr.url && isExternalUrlAllowed(pr.url));
+  const failingChecks = hasFailingChecks(pr.checks_state);
 
   const toggleGuide = async () => {
     const opening = !open;
@@ -157,23 +189,23 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
   };
 
   return (
-    <article className="card overflow-hidden" aria-label={`Pull request #${pr.number}`}>
+    <article className="card inbox-card overflow-hidden" aria-label={`Pull request #${pr.number}`} data-inbox-card={`pr:${pr.id}`} tabIndex={-1}>
       <div className="p-3.5">
         <div className="flex items-start gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            <RiskBadge risk={pr.risk_level} />
+            <span className="chip" data-tone={riskTone(pr.risk_level)}>{prRiskLabel(pr.risk_level)}</span>
             <span className="chip" data-tone={checksTone(pr.checks_state)}>
-              checks {pr.checks_state}
+              checks {prChecksLabel(pr.checks_state)}
             </span>
             <span className="chip tabular-nums">
               <Clock3 className="size-3" /> ~{pr.estimated_review_seconds}s review
             </span>
-            {pr.status !== 'open' && <span className="chip">{pr.status.replaceAll('_', ' ')}</span>}
+            {pr.status !== 'open' && <span className="chip">{pr.status.replaceAll('_', ' ').toLowerCase()}</span>}
           </div>
-          {pr.url && /^https?:\/\//i.test(pr.url) && (
+          {canOpenExternally && (
             <button
               type="button"
-              onClick={() => void openExternalUrl(pr.url ?? '').catch(() => notify('OpenSUI only opens HTTPS pull request links externally.', 'error'))}
+              onClick={() => void openExternalUrl(pr.url ?? '').catch(() => notify('OpenSUI could not open that pull request link externally.', 'error'))}
               className="ghost-button -mt-1 -mr-1 size-11 shrink-0"
               aria-label={`Open pull request #${pr.number}`}
             >
@@ -181,7 +213,7 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
             </button>
           )}
         </div>
-        <h3 className="mt-2 text-sm leading-snug font-semibold text-ink">
+        <h3 className="mt-2 text-sm leading-snug font-semibold break-words text-ink">
           <span className="font-mono text-[13px] font-medium text-ink-3">#{pr.number}</span> {pr.title}
         </h3>
         <p className="mt-1 font-mono text-xs leading-relaxed break-all text-ink-3">
@@ -189,22 +221,30 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
         </p>
 
         {open && (
-          <div className="inset mt-3 p-3">
+          <div id={guidePanelId} className="inset mt-3 p-3">
             {loading && <div className="hint">Summoning the 60-second guide…</div>}
             {!loading && guide && <PrGuide guide={guide} prRisk={pr.risk_level} onNotice={notify} onRegenerated={setPrGuide} />}
             {!loading && !guide && (
-              <div className="hint">
-                No guide available. <button type="button" className="underline underline-offset-2" onClick={() => void loadPrGuide(pr.id)}>Retry</button>
+              <div className="hint flex flex-wrap items-center gap-1">
+                No guide available.
+                <button type="button" className="ghost-button min-h-11 px-2 text-accent" onClick={() => void loadPrGuide(pr.id)}>Retry</button>
               </div>
             )}
           </div>
         )}
 
+        {failingChecks && (
+          <p className="mt-3 flex items-start gap-1.5 rounded-xl bg-warn-soft px-3 py-2 text-xs font-medium text-warn">
+            <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+            Checks are failing. Approving records your review only; it does not bypass or rerun CI.
+          </p>
+        )}
+
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <PrDecision pr={pr} />
-          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
+          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} aria-controls={guidePanelId} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
             {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-            ดู 60s Review Guide
+            {REVIEW_GUIDE_LABEL}
           </button>
         </div>
       </div>
@@ -220,11 +260,18 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
   const busy = Boolean(state.busy[`attention:${item.id}`]);
   const isSecret = item.kind === 'SECRET_REQUEST';
   const isCommand = item.kind === 'COMMAND_APPROVAL';
+  const guidePanelId = `attention-guide-${item.id}`;
+  const commandWarningId = `command-warning-${item.id}`;
   // The password field is the "Provide once" action, and a stored secret only needs resolving.
-  const options = item.options.filter((option) => !(isSecret && (option === 'Provide once' || state.vaultReceipts[item.id])));
+  // Guide-shaped wire choices are compatibility data for older daemons; the guide itself is a
+  // client-side disclosure and must never resolve the attention item.
+  const options = item.options.filter((option) => {
+    if (isReviewGuideWireChoice(option)) return false;
+    return !(isSecret && (option === 'Provide once' || state.vaultReceipts[item.id]));
+  });
 
   return (
-    <article className="card p-3.5 md:p-4" aria-label={item.title} data-attention-id={item.id}>
+    <article className="card inbox-card p-3.5 md:p-4" aria-label={item.title} data-attention-id={item.id} data-inbox-card={`attention:${item.id}`} tabIndex={-1}>
       <div className="flex items-start gap-3">
         {agent ? (
           <div className="relative size-10 shrink-0">
@@ -237,7 +284,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
         )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="chip capitalize" data-tone={meta.tone}>
+            <span className="chip" data-tone={meta.tone}>
               <Icon className="size-3" /> {meta.label}
             </span>
             <span className="text-xs text-ink-3">
@@ -245,7 +292,7 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
               {timeAgo(item.created_at)}
             </span>
           </div>
-          <h3 className="mt-1.5 text-[14.5px] leading-snug font-semibold tracking-[-0.005em] text-ink">{item.title}</h3>
+          <h3 className="mt-1.5 text-[14.5px] leading-snug font-semibold tracking-[-0.005em] break-words text-ink">{item.title}</h3>
           {!isCommand && <Markdown variant="chat" source={item.summary} className="mt-1 text-[13.5px] text-ink-2" />}
         </div>
       </div>
@@ -261,20 +308,20 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
               </div>
               <pre className="terminal-body">{item.summary}</pre>
             </div>
-            <p className="mt-2 flex items-start gap-1.5 text-xs font-medium text-warn">
-              <CircleAlert className="mt-px size-3.5 shrink-0" /> The daemon held this command back. Read all of it before you allow it.
+            <p id={commandWarningId} className="mt-2 flex items-start gap-1.5 rounded-xl bg-warn-soft px-3 py-2 text-xs font-medium text-warn">
+              <CircleAlert className="mt-0.5 size-3.5 shrink-0" /> The daemon held this command back. Read all of it before you approve it.
             </p>
           </>
         )}
 
         {item.kind === 'DIFF_APPROVAL' && (
           <div className="mt-2">
-            <button type="button" onClick={() => setGuideOpen((open) => !open)} aria-expanded={guideOpen} className="ghost-button -ml-2 min-h-11 px-2 text-accent!">
+            <button type="button" onClick={() => setGuideOpen((open) => !open)} aria-expanded={guideOpen} aria-controls={guidePanelId} className="ghost-button -ml-2 min-h-11 px-2 text-accent!">
               {guideOpen ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-              How to review this in 60 seconds
+              {REVIEW_GUIDE_LABEL}
             </button>
             {guideOpen && (
-              <ol className="mt-1 grid gap-1.5 text-xs text-ink-2 sm:grid-cols-2">
+              <ol id={guidePanelId} className="mt-1 grid gap-1.5 text-xs text-ink-2 sm:grid-cols-2">
                 {[
                   ['0–15s', 'scan the diffstat and files touched'],
                   ['15–30s', 'find real test or screen evidence'],
@@ -282,7 +329,8 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
                   ['45–60s', 'approve or request changes'],
                 ].map(([when, what]) => (
                   <li key={when} className="inset px-2.5 py-2">
-                    <span className="font-mono text-xs font-medium text-ink tabular-nums">{when}</span> {what}
+                    <span className="block font-mono text-xs font-medium text-ink tabular-nums">{when}</span>
+                    <span className="mt-0.5 block">{what}</span>
                   </li>
                 ))}
               </ol>
@@ -295,40 +343,37 @@ function AttentionCard({ item, agent }: { item: AttentionItem; agent?: Agent }) 
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {options.map((option, index) => {
             // Running a held command should never be the effortless default.
-            const primary = !isCommand && !isSecret && index === 0;
+            const rejection = isRejectionChoice(option);
+            const primary = !isCommand && !isSecret && !rejection && index === 0;
             const guarded = isCommand && /^\s*(approve|allow|run)\b/i.test(option);
+            const tone = guarded ? 'warn' : rejection ? 'bad' : undefined;
             return (
               <button
-                key={option}
+                key={`${option}-${index}`}
                 type="button"
                 disabled={busy}
-                onClick={() => {
-                  if (option === 'ดู 60s Review Guide') {
-                    setGuideOpen(true);
-                    return;
-                  }
-                  void resolveAttention(item, option);
-                }}
-                className={cx(primary ? 'cute-button' : 'outline-button', 'max-md:min-h-11')}
-                data-tone={guarded ? 'warn' : undefined}
+                aria-describedby={guarded ? commandWarningId : undefined}
+                onClick={() => void resolveAttention(item, option)}
+                className={cx(primary ? 'cute-button' : 'outline-button', 'min-h-11 max-w-full max-sm:w-full max-sm:justify-center whitespace-normal')}
+                data-tone={tone}
               >
-                {option}
+                {attentionOptionLabel(option)}
               </button>
             );
           })}
           {item.thread_id && (
-            <button type="button" onClick={() => selectThread(item.thread_id ?? '')} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
+            <button type="button" onClick={() => selectThread(item.thread_id ?? '')} className="ghost-button min-h-11 px-2 font-normal text-ink-3 max-sm:w-full max-sm:justify-start">
               Open thread
               <ArrowUpRight className="size-3.5" />
             </button>
           )}
         </div>
-        {item.options.length === 0 && !isSecret && (
+        {options.length === 0 && !isSecret && (
           <p className="hint mt-2">The daemon attached no choices to this request. Open the thread to respond.</p>
         )}
         {isSecret && (
           <p className="hint mt-2 flex items-start gap-1.5">
-            <Lock className="mt-0.5 size-3 shrink-0" /> Sent only to the daemon’s vault endpoint. This page never stores or echoes the value; the agent receives a reference.
+            <Lock className="mt-0.5 size-3 shrink-0" /> Write-only to the daemon’s vault endpoint. This page never stores or echoes the value; the agent receives a reference.
           </p>
         )}
       </div>
@@ -344,7 +389,9 @@ function parsePrReference(input: string): { repo: string; number: number; url?: 
     const url = new URL(value);
     const match = url.pathname.match(/^\/([^/]+\/[^/]+)\/pull\/(\d+)\/?/);
     if (!match || url.protocol !== 'https:') return null;
-    return { repo: match[1], number: Number(match[2]), url: url.toString() };
+    // Persist only the canonical PR address: pasted credentials, tracking query strings and
+    // fragments are not part of the pull request identity and must never reach the daemon.
+    return { repo: match[1], number: Number(match[2]), url: `${url.origin}/${match[1]}/pull/${match[2]}` };
   } catch {
     return null;
   }
@@ -356,16 +403,33 @@ function TrackPrForm() {
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const live = state.connectionMode === 'live';
+  const availabilityHint = live
+    ? null
+    : state.connectionMode === 'demo'
+      ? 'Demo mode shows tracked PRs, but adding another one needs a live daemon.'
+      : 'Connect and unlock the daemon before adding a PR to track.';
+
+  useEffect(() => {
+    if (open && live) inputRef.current?.focus();
+  }, [open, live]);
+
+  const close = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (!live) {
+      setError('Manual PR tracking needs a live daemon connection.');
+      return;
+    }
     const parsed = parsePrReference(value);
     if (!parsed) {
       setError('Use a GitHub pull request URL or owner/repo#123.');
-      return;
-    }
-    if (state.connectionMode !== 'live') {
-      setError('Manual PR tracking needs a live daemon connection.');
       return;
     }
     setBusy(true);
@@ -374,7 +438,7 @@ function TrackPrForm() {
       const pr = await api.trackForgePr(parsed);
       notify(`Tracking PR #${pr.number}: ${pr.title}`, 'success');
       setValue('');
-      setOpen(false);
+      close();
       await refreshWorkspace();
     } catch (trackError) {
       setError(trackError instanceof Error && trackError.message ? trackError.message : 'Unable to track that pull request.');
@@ -384,20 +448,52 @@ function TrackPrForm() {
   };
 
   return (
-    <section className="card p-2.5" aria-labelledby="track-pr-title">
-      <button type="button" onClick={() => setOpen((current) => !current)} aria-expanded={open} className="flex min-h-11 w-full items-center justify-between gap-2 px-1 text-left">
-        <span>
-          <span id="track-pr-title" className="block text-[13px] font-semibold text-ink"><Plus className="mr-1 inline size-3.5 text-accent" /> Track PR</span>
-          <span className="block text-xs text-ink-3">Paste a PR URL or owner/repo#123 to pull it into this inbox.</span>
+    <section className="card w-full max-w-xl self-start p-2.5" aria-labelledby="track-pr-title">
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={() => setOpen((current) => !current)}
+        aria-expanded={open}
+        aria-controls="track-pr-panel"
+        aria-labelledby="track-pr-title"
+        aria-describedby="track-pr-description"
+        className="flex min-h-11 w-full items-center justify-between gap-2 px-1 text-left"
+      >
+        <span className="min-w-0">
+          <span id="track-pr-title" className="block text-[13px] font-semibold text-ink"><Plus className="mr-1 inline size-3.5 text-accent" aria-hidden /> Track PR</span>
+          <span id="track-pr-description" className="block text-xs text-ink-3">Paste a PR URL or owner/repo#123 to pull it into this inbox.</span>
         </span>
-        {open ? <ChevronUp className="size-4 text-ink-3" /> : <ChevronDown className="size-4 text-ink-3" />}
+        {open ? <ChevronUp className="size-4 shrink-0 text-ink-3" aria-hidden /> : <ChevronDown className="size-4 shrink-0 text-ink-3" aria-hidden />}
       </button>
       {open && (
-        <form onSubmit={(event) => void submit(event)} className="grid gap-2 border-t border-line pt-2.5 sm:grid-cols-[minmax(0,1fr)_auto]">
+        <form
+          id="track-pr-panel"
+          onSubmit={(event) => void submit(event)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              close();
+            }
+          }}
+          className="grid gap-2 border-t border-line pt-2.5 sm:grid-cols-[minmax(0,1fr)_auto]"
+        >
           <label className="sr-only" htmlFor="track-pr-reference">Pull request URL or owner/repository#number</label>
-          <input id="track-pr-reference" value={value} onChange={(event) => setValue(event.target.value)} spellCheck={false} placeholder="https://github.com/owner/repo/pull/123 or owner/repo#123" className="field min-h-11 font-mono text-[12.5px]" />
-          <button type="submit" disabled={busy || !value.trim()} className="cute-button min-h-11 px-4">{busy ? 'Tracking…' : 'Track PR'}</button>
-          {error && <p role="alert" className="text-xs text-bad sm:col-span-2">{error}</p>}
+          <input
+            id="track-pr-reference"
+            ref={inputRef}
+            value={value}
+            onChange={(event) => setValue(event.target.value)}
+            inputMode="url"
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            disabled={!live || busy}
+            placeholder="https://github.com/owner/repo/pull/123 or owner/repo#123"
+            className="field min-h-11 font-mono text-[12.5px] disabled:cursor-not-allowed disabled:opacity-60"
+          />
+          <button type="submit" disabled={!live || busy || !value.trim()} className="cute-button min-h-11 px-4">{busy ? 'Tracking…' : 'Start tracking'}</button>
+          {availabilityHint && <p className="hint sm:col-span-2">{availabilityHint}</p>}
+          {error && <p role="alert" className="text-xs break-words text-bad sm:col-span-2">{error}</p>}
         </form>
       )}
     </section>
@@ -433,12 +529,73 @@ function prUrgencyRank(pr: ForgePrSummaryDto): number {
   return riskRank * 10 + checksRank;
 }
 
+const filterEmptyCopy: Record<Exclude<InboxFilter, 'all'>, { title: string; body: string }> = {
+  secrets: {
+    title: 'No secrets waiting',
+    body: 'No vault requests or secret approvals need you right now.',
+  },
+  prs: {
+    title: 'No pull requests waiting',
+    body: 'No diffs or tracked pull requests need your review.',
+  },
+  approvals: {
+    title: 'No approvals waiting',
+    body: 'No commands, questions, blockers, or LINE confirmations need a decision.',
+  },
+};
+
+/**
+ * Resolution removes the focused button together with its card. Remember the last card that had
+ * focus, then move keyboard users to the nearest remaining card instead of dropping them on body.
+ */
+function useInboxFocusRestoration(cardIds: string[]) {
+  const cardKey = cardIds.join('|');
+  const previousCardIdsRef = useRef<string[]>([]);
+  const lastFocusedCardRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const card = target?.closest<HTMLElement>('[data-inbox-card]');
+      lastFocusedCardRef.current = card?.dataset.inboxCard ?? null;
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return () => document.removeEventListener('focusin', onFocusIn);
+  }, []);
+
+  useEffect(() => {
+    const previous = previousCardIdsRef.current;
+    const focusedCardId = lastFocusedCardRef.current;
+    const activeElement = document.activeElement;
+    const focusWasDiscarded = (!activeElement || activeElement === document.body)
+      && focusedCardId
+      && previous.includes(focusedCardId)
+      && !cardIds.includes(focusedCardId);
+
+    if (focusWasDiscarded) {
+      const removedIndex = previous.indexOf(focusedCardId);
+      const nextId = cardIds.find((id) => previous.indexOf(id) > removedIndex)
+        ?? [...cardIds].reverse().find((id) => previous.indexOf(id) >= 0 && previous.indexOf(id) < removedIndex)
+        ?? cardIds[0];
+      const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-inbox-card]'));
+      const nextCard = nextId ? cards.find((card) => card.dataset.inboxCard === nextId) : undefined;
+      const fallback = document.querySelector<HTMLElement>('[data-inbox-empty]')
+        ?? document.querySelector<HTMLElement>('[data-inbox-filter][aria-pressed="true"]');
+      (nextCard ?? fallback)?.focus();
+      lastFocusedCardRef.current = nextId ?? null;
+    }
+
+    previousCardIdsRef.current = cardIds;
+  }, [cardKey]);
+}
+
 export function NeedsYouInbox() {
   const { state } = useWorkspace();
   const lineActions = usePendingLineActions();
   const [filter, setFilter] = useState<InboxFilter>('all');
   const [secretRequests, setSecretRequests] = useState<SecretRequestDto[]>([]);
   const [secretLoadError, setSecretLoadError] = useState<string | null>(null);
+  const [secretRequestsLoading, setSecretRequestsLoading] = useState(false);
   const [secretReloadNonce, setSecretReloadNonce] = useState(0);
   const [fulfilledReceipts, setFulfilledReceipts] = useState<Record<string, SecretRequestDto>>({});
 
@@ -449,10 +606,12 @@ export function NeedsYouInbox() {
     if (state.connectionMode !== 'live') {
       setSecretRequests([]);
       setSecretLoadError(null);
+      setSecretRequestsLoading(false);
       setFulfilledReceipts({});
       return undefined;
     }
     let cancelled = false;
+    setSecretRequestsLoading(true);
     api.listSecretRequests()
       .then((requests) => {
         if (cancelled) return;
@@ -468,6 +627,9 @@ export function NeedsYouInbox() {
           return;
         }
         setSecretLoadError(error instanceof Error ? error.message : 'Secret requests could not be loaded');
+      })
+      .finally(() => {
+        if (!cancelled) setSecretRequestsLoading(false);
       });
     return () => {
       cancelled = true;
@@ -555,10 +717,21 @@ export function NeedsYouInbox() {
   };
 
   const waitingCount = counts.all;
-  const visibleCount = filteredAttention.length + filteredSecrets.length + filteredPrs.length + filteredLineActions.length;
+  const waitingVisibleCount = filteredAttention.length + filteredSecrets.length + filteredLineActions.length;
+  const visibleCount = waitingVisibleCount + filteredPrs.length;
   const anyCardsIncludingReceipts = waitingCount + receiptSecrets.length;
   const unknown = Boolean(state.panelErrors.attention || state.panelErrors.forge || secretLoadError || lineActions.error);
-  const split = filteredPrs.length > 0 && (filteredAttention.length + filteredSecrets.length) > 0;
+  const split = filteredPrs.length > 0 && waitingVisibleCount > 0;
+  const visibleCardIds = [
+    ...filteredLineActions.map((action) => `line:${action.id}`),
+    ...filteredSecrets.map((request) => `secret:${request.id}`),
+    ...filteredAttention.map((item) => `attention:${item.id}`),
+    ...filteredPrs.map((pr) => `pr:${pr.id}`),
+  ];
+  useInboxFocusRestoration(visibleCardIds);
+  const emptyCopy = filter === 'all'
+    ? { title: 'Nothing is visible', body: 'The inbox has cards, but none are visible in this view.' }
+    : filterEmptyCopy[filter];
 
   return (
     <Page width={split ? 'max-w-[1180px]' : 'max-w-[760px]'}>
@@ -567,7 +740,7 @@ export function NeedsYouInbox() {
         subtitle="Approvals, decisions, secrets and blockers, most urgent first. Each button acts on its own card only."
         actions={
           <>
-            <Stat value={(state.panelErrors.attention || secretLoadError) && waitingCount === 0 ? '?' : waitingCount} label="waiting" tone={waitingCount > 0 ? 'bad' : undefined} />
+            <Stat value={(state.panelErrors.attention || secretLoadError) && waitingCount === 0 ? '?' : waitingCount} label="waiting" tone={waitingCount > 0 ? 'warn' : undefined} />
             <Stat value={state.panelErrors.forge && openPrs.length === 0 ? '?' : openPrs.length} label="open PRs" />
           </>
         }
@@ -589,7 +762,14 @@ export function NeedsYouInbox() {
         </div>
       )}
 
-      <div className="card flex max-w-full gap-1 overflow-x-auto p-1" aria-label="Needs You filters">
+      {(secretRequestsLoading || (lineActions.loading && lineActions.actions.length === 0)) && (
+        <p role="status" className="hint -my-2 flex items-center gap-2">
+          <span className="size-1.5 animate-pulse rounded-full bg-accent" aria-hidden />
+          {secretRequestsLoading ? 'Checking for private secret requests…' : 'Listening for LINE confirmations…'}
+        </p>
+      )}
+
+      <div className="card flex w-fit max-w-full self-start gap-1 overflow-x-auto p-1 max-sm:w-full max-sm:self-stretch" role="group" aria-label="Needs You filters">
         {filterOrder.map((tab) => {
           const selected = filter === tab.id;
           return (
@@ -598,8 +778,9 @@ export function NeedsYouInbox() {
               type="button"
               aria-pressed={selected}
               onClick={() => setFilter(tab.id)}
+              data-inbox-filter={tab.id}
               className={cx(
-                'min-h-11 shrink-0 rounded-[10px] px-3 text-[13px] font-semibold transition-colors',
+                'min-h-11 shrink-0 whitespace-nowrap rounded-[10px] px-2.5 text-[13px] font-semibold transition-colors max-sm:px-2',
                 selected ? 'bg-accent-soft text-accent shadow-[inset_0_0_0_1px_var(--accent-soft)]' : 'text-ink-2 hover:bg-hover hover:text-ink',
               )}
             >
@@ -616,7 +797,14 @@ export function NeedsYouInbox() {
           <section className="flex min-w-0 flex-col gap-3">
             <h2 className="eyebrow">Waiting on you</h2>
             {filteredLineActions.map((action) => (
-              <PendingLineActionCard key={action.id} action={action} projects={lineActions.projects} busy={lineActions.resolvingId === action.id} compact onResolve={lineActions.resolve} />
+              <InboxLineActionCard
+                key={action.id}
+                action={action}
+                projects={lineActions.projects}
+                busy={lineActions.resolvingId === action.id}
+                agent={state.agents.find((agent) => agent.id === action.agent_id)}
+                onResolve={lineActions.resolve}
+              />
             ))}
             {filteredSecrets.map((request) => (
               <SecretRequestCard
@@ -642,15 +830,19 @@ export function NeedsYouInbox() {
       </div>
 
       {anyCardsIncludingReceipts > 0 && visibleCount === 0 && (
-        <div className="inset p-4 text-center text-[13px] text-ink-2">
-          No cards in this filter. <button type="button" className="font-semibold text-accent underline underline-offset-2" onClick={() => setFilter('all')}>Show all</button>
+        <div data-inbox-empty tabIndex={-1} className="inset p-4 text-center">
+          <h2 className="text-sm font-semibold text-ink">{emptyCopy.title}</h2>
+          <p className="mt-1 text-[13px] text-ink-2">{emptyCopy.body}</p>
+          <button type="button" className="outline-button mt-3 min-h-11 px-3" onClick={() => setFilter('all')}>Show all</button>
         </div>
       )}
 
       {anyCardsIncludingReceipts === 0 && !unknown && (
-        <EmptyState title="Inbox zero — beautifully quiet" mascot="calm" mood="PAUSED">
-          Nothing needs a decision. Your droplet is taking a little nap.
-        </EmptyState>
+        <div data-inbox-empty tabIndex={-1}>
+          <EmptyState title="Inbox zero — beautifully quiet" mascot="calm" mood="PAUSED">
+            Nothing needs a decision. Your droplet is taking a little nap.
+          </EmptyState>
+        </div>
       )}
       <p className="hint flex items-start gap-1.5">
         <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />

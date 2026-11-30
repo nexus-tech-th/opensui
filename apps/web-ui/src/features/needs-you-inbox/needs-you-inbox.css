@@ -1,0 +1,14 @@
+/* Keyboard recovery after a card resolves: the next card is programmatically focused, so keep a
+   visible aqua ring even though it is outside the normal tab order. */
+article.inbox-card[data-inbox-card]:focus {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 3px;
+  box-shadow: var(--card-shadow), 0 0 0 4px var(--accent-soft);
+}
+
+/* Terminal chrome inside inbox cards follows the product sentence-case copy rule while the
+   shared terminal treatment remains untouched for other surfaces. */
+.inbox-card .terminal-bar {
+  letter-spacing: 0.01em;
+  text-transform: none;
+}

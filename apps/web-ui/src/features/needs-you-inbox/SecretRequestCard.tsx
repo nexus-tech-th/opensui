@@ -1,9 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Clock3,
-  Eye,
-  EyeOff,
   KeyRound,
   Loader2,
   Lock,
@@ -88,7 +86,6 @@ interface SecretRequestCardProps {
 export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: SecretRequestCardProps) {
   const { notify, selectThread } = useWorkspace();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [visible, setVisible] = useState(false);
   const [tooShort, setTooShort] = useState(false);
   const [busy, setBusy] = useState<'fulfill' | 'cancel' | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
@@ -96,25 +93,11 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
 
   useEffect(() => setOverride(null), [request]);
 
-  // React owns the initial password attribute; after every visibility render we restore the
-  // operator's DOM-only choice. The input value itself remains uncontrolled and outside state.
-  useLayoutEffect(() => {
-    const input = inputRef.current;
-    if (input) input.type = visible ? 'text' : 'password';
-  }, [visible]);
-
   const effective = override ?? request;
   const now = useNow(effective.status === 'PENDING' && Boolean(effective.expires_at));
   const countdown = expiryCountdown(effective.expires_at, now);
   const expired = countdown === 'expired';
   const receipt = secretReceiptId(effective.secret_ref);
-
-  const toggleVisibility = () => {
-    const input = inputRef.current;
-    if (!input) return;
-    input.type = input.type === 'password' ? 'text' : 'password';
-    setVisible(input.type === 'text');
-  };
 
   const fulfill = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -152,10 +135,22 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
     try {
       const updated = await api.cancelSecretRequest(request.id);
       setBusy(null);
+      setOverride(updated);
       onUpdated?.(updated);
       notify(`Cancelled secret request “${request.label}”.`, 'info');
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'The daemon rejected the cancellation';
+      const status = error instanceof ApiError ? error.status : 0;
+      const message = status === 401 || status === 403
+        ? 'Daemon session is locked or unauthorized. Unlock and retry.'
+        : status === 404
+          ? 'This secret request no longer exists on the daemon.'
+          : status === 409
+            ? 'This secret request was already fulfilled or cancelled.'
+            : status === 410
+              ? 'This secret request has expired.'
+              : status === 0
+                ? 'Unable to reach the daemon vault. Check the connection and retry.'
+                : `The daemon could not cancel the secret request (HTTP ${status}).`;
       setBusy(null);
       setInlineError(message);
       notify(`Could not cancel the secret request: ${message}`, 'error');
@@ -163,7 +158,7 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
   };
 
   return (
-    <article className="card overflow-hidden p-3.5 md:p-4" aria-label={`Private secret request ${effective.label}`} data-secret-request-id={effective.id}>
+    <article className="card inbox-card overflow-hidden p-3.5 md:p-4" aria-label={`Private secret request ${effective.label}`} data-secret-request-id={effective.id} data-inbox-card={`secret:${effective.id}`} tabIndex={-1}>
       <div className="flex items-start gap-3">
         {agent ? (
           <div className="relative size-11 shrink-0">
@@ -177,28 +172,28 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="chip" data-tone="warn"><Lock className="size-3" /> private secret</span>
-            {countdown && (
+            {countdown && effective.status === 'PENDING' && (
               <span className="chip tabular-nums" data-tone={expired ? 'bad' : 'accent'}>
                 <Clock3 className="size-3" /> {countdown}
               </span>
             )}
             <span className="text-xs text-ink-3">{agent ? `${agent.name} · ` : ''}{timeAgo(effective.created_at)}</span>
           </div>
-          <h3 className="mt-1.5 text-[15px] leading-snug font-semibold tracking-[-0.005em] text-ink">{effective.label}</h3>
+          <h3 className="mt-1.5 text-[15px] leading-snug font-semibold tracking-[-0.005em] break-words text-ink">{effective.label}</h3>
           <Markdown variant="chat" source={effective.reason} className="mt-1 text-[13.5px] text-ink-2" />
         </div>
       </div>
 
       <p className="mt-3 flex items-start gap-1.5 rounded-xl bg-good-soft px-3 py-2 text-xs font-medium text-good">
         <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
-        Delivered straight to the encrypted daemon vault — never stored in SQLite, transcripts, or browser storage.
+        Write-only delivery to the encrypted daemon vault — never shown back, stored in SQLite, transcripts, or browser storage.
       </p>
 
       {effective.status === 'FULFILLED' ? (
         <div className="mt-3 rounded-xl border border-line bg-sunken p-3" role="status">
-          <div className="flex items-start gap-2">
+          <div className="flex flex-wrap items-start gap-2">
             <ShieldCheck className="mt-0.5 size-4 shrink-0 text-good" />
-            <div className="min-w-0 flex-1 text-[13px] text-ink-2">
+            <div className="min-w-0 flex-1 text-[13px] break-words text-ink-2">
               <b className="font-semibold text-ink">Delivered to the vault.</b>{' '}
               {receipt ? (
                 <>Receipt <code className="font-mono text-[12px] break-all text-ink">{receipt}</code>. Plaintext is not shown or stored here.</>
@@ -208,9 +203,15 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
             </div>
             {onDismiss && (
               <button type="button" onClick={() => onDismiss(effective.id)} className="outline-button min-h-11 px-3">
-                Done
+                Dismiss receipt
               </button>
             )}
+          </div>
+        </div>
+      ) : effective.status !== 'PENDING' ? (
+        <div className="mt-3 rounded-xl border border-line bg-sunken p-3" role="status">
+          <div className="text-[13px] text-ink-2">
+            <b className="font-semibold text-ink">Request {effective.status.toLowerCase()}.</b> Nothing is waiting on you for this secret.
           </div>
         </div>
       ) : (
@@ -224,34 +225,30 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
                 ref={inputRef}
                 type="password"
                 autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
                 spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
                 disabled={busy !== null || expired}
-                placeholder="Paste once — straight to the daemon vault"
+                placeholder="Write-only secret — paste once"
                 aria-describedby={`secret-help-${effective.id}`}
-                className="field min-h-11 pr-12 pl-9!"
+                className="field min-h-11 pl-9!"
               />
-              <button
-                type="button"
-                onClick={toggleVisibility}
-                aria-label={visible ? 'Hide secret' : 'Show secret'}
-                className="ghost-button absolute top-1/2 right-0.5 size-11 -translate-y-1/2"
-              >
-                {visible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-              </button>
             </div>
             <div className="flex gap-2 max-sm:flex-col sm:items-center">
               <button type="submit" disabled={busy !== null || expired} className="cute-button min-h-11 justify-center">
                 {busy === 'fulfill' ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />}
-                {busy === 'fulfill' ? 'Delivering…' : 'Deliver to Vault'}
+                {busy === 'fulfill' ? 'Delivering…' : 'Deliver to vault'}
               </button>
               <button type="button" disabled={busy !== null} onClick={() => void cancel()} className="outline-button min-h-11 justify-center" data-tone="bad">
                 {busy === 'cancel' ? <Loader2 className="size-4 animate-spin" /> : null}
-                {busy === 'cancel' ? 'Cancelling…' : 'Decline / Cancel'}
+                {busy === 'cancel' ? 'Declining…' : 'Decline request'}
               </button>
             </div>
           </form>
           <div id={`secret-help-${effective.id}`} className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3">
-            <span>Minimum 6 non-whitespace bytes. The value is cleared before the network call finishes.</span>
+            <span>Minimum 6 non-whitespace bytes. Write-only input: this page cannot show the value back, and clears it before the network call finishes.</span>
             {expired && <span className="font-medium text-bad">This request expired; ask the agent to request it again.</span>}
           </div>
           {tooShort && (
@@ -263,19 +260,19 @@ export function SecretRequestCard({ request, agent, onUpdated, onDismiss }: Secr
       )}
 
       {inlineError && (
-        <p role="alert" className="mt-2 rounded-lg bg-bad-soft px-2.5 py-2 text-xs font-medium text-bad">
+        <p role="alert" className="mt-2 rounded-lg bg-bad-soft px-2.5 py-2 text-xs font-medium break-words text-bad">
           {inlineError}
         </p>
       )}
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {effective.thread_id && (
-          <button type="button" onClick={() => selectThread(effective.thread_id)} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
+          <button type="button" onClick={() => selectThread(effective.thread_id)} className="ghost-button min-h-11 px-2 font-normal text-ink-3 max-sm:w-full max-sm:justify-start">
             Open thread
             <ArrowUpRight className="size-3.5" />
           </button>
         )}
-        <span className={cx('hint min-w-0 flex-1', busy && 'opacity-70')}>Never paste this secret into chat; the agent receives only an opaque vault reference.</span>
+        <span className={cx('hint min-w-0 flex-1 break-words', busy && 'opacity-70')}>Never paste this secret into chat; the agent receives only an opaque vault reference.</span>
       </div>
     </article>
   );
