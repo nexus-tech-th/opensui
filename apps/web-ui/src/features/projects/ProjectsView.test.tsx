@@ -120,7 +120,7 @@ describe('Team Projects workspace', () => {
     seedProjects(daemon);
     await renderProjects(daemon);
 
-    const saveRouting = screen.getByRole('button', { name: /Save LINE routing/ }) as HTMLButtonElement;
+    const saveRouting = await screen.findByRole<HTMLButtonElement>('button', { name: /Save LINE routing/ });
     expect(saveRouting.className).toContain('outline-button');
     expect(saveRouting.disabled).toBe(true);
     fireEvent.change(screen.getByLabelText(/^Aliases/), { target: { value: '@parity, android' } });
