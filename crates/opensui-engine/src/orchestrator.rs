@@ -385,6 +385,16 @@ enum RetryInput<'a> {
     Stored(&'a ThreadMessage),
 }
 
+fn corrective_prompt(
+    task: &DelegatedTask,
+    attempt: u32,
+    command: &str,
+    exit_code: i64,
+    tail: &str,
+) -> String {
+    format!("Verification command `{command}` failed (exit {exit_code}, retry {attempt}/{}). Fix the root cause and verify:\n\n{tail}", task.max_retries)
+}
+
 impl OrchestratorEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1489,15 +1499,15 @@ impl OrchestratorEngine {
                     None => self.execute_queued_turn(effect, None).await.map(|_| ()),
                 }
             }
+            OutboxKind::WakeParent
+                if effect.payload["prompt"].is_string()
+                    || effect.payload["input_message_id"].is_string() =>
+            {
+                self.execute_queued_turn(effect, None).await.map(|_| ())
+            }
             OutboxKind::WakeParent => {
-                if let Some(thread_id) = effect.payload.get("thread_id").and_then(|v| v.as_str()) {
-                    if let Some(prompt) = effect.payload.get("prompt").and_then(|v| v.as_str()) {
-                        self.execute_turn(thread_id, prompt, CreatedBy::SubagentWakeup, false)
-                            .await
-                            .map(|_| ())
-                    } else {
-                        self.maybe_wake_parent(thread_id).await
-                    }
+                if let Some(parent) = effect.payload["thread_id"].as_str() {
+                    self.maybe_wake_parent(parent).await
                 } else {
                     Ok(())
                 }
@@ -1505,6 +1515,14 @@ impl OrchestratorEngine {
             _ => Ok(()),
         };
 
+        self.settle_outbox_result(effect, result).await
+    }
+
+    async fn settle_outbox_result(
+        &self,
+        effect: &OutboxEffect,
+        result: EngineResult<()>,
+    ) -> EngineResult<()> {
         match result {
             Ok(())
             | Err(EngineError::QuotaDeferred(_))
@@ -1551,7 +1569,11 @@ impl OrchestratorEngine {
             .or_else(|| claim.payload["prompt"].as_str())
             .unwrap_or("Continue where you left off.");
         let actor = input.as_ref().map(|msg| msg.created_by).unwrap_or_else(|| {
-            CreatedBy::from_db(claim.payload["created_by"].as_str().unwrap_or("system"))
+            if claim.kind == OutboxKind::WakeParent {
+                CreatedBy::SubagentWakeup
+            } else {
+                CreatedBy::from_db(claim.payload["created_by"].as_str().unwrap_or("system"))
+            }
         });
         let actor = match (actor, &input) {
             (CreatedBy::User, Some(_)) => {
@@ -3057,16 +3079,54 @@ impl OrchestratorEngine {
         // A reclaimed job waits for any live verification of this same child.
         let slot = self.turn_slot(&task.child_thread_id);
         let _driver_guard = slot.delegated_driver.lock().await;
+        let mut active_claim = claim.cloned();
         if let Some(claim) = claim {
             if self.db.current_outbox_claim(claim).await?.is_none() {
                 return Ok(());
             }
             let current = self.db.get_delegated_task(task_id).await?;
-            if current.work_state != WorkState::Working
-                || claim.payload["verification_attempt"].as_u64()
-                    != Some(u64::from(current.retry_count))
-            {
+            if current.work_state != WorkState::Working {
                 return Ok(());
+            }
+            let expected = claim.payload["verification_attempt"].as_u64();
+            if expected != Some(u64::from(current.retry_count)) {
+                // Older daemons could persist an increased retry count without a
+                // successor job. Recover its corrective prompt from the verifier record.
+                if !expected.is_some_and(|n| n < u64::from(current.retry_count)) {
+                    return Err(EngineError::Conflict(
+                        "queued verification attempt is ahead of the delegated task".into(),
+                    ));
+                }
+                let failed_step = self
+                    .db
+                    .latest_verification_step(&current.child_thread_id)
+                    .await?
+                    .filter(|step| step.details["passed"] == false);
+                let feedback = match failed_step {
+                    Some(step) => corrective_prompt(
+                        &current,
+                        current.retry_count,
+                        step.details["command"].as_str().unwrap_or_default(),
+                        step.details["exit_code"].as_i64().unwrap_or(1),
+                        step.details["tail"].as_str().unwrap_or_default(),
+                    ),
+                    None => format!(
+                        "Resume verification retry {}/{}. Run the configured verifier and address its findings.",
+                        current.retry_count, current.max_retries
+                    ),
+                };
+                active_claim = self
+                    .db
+                    .claim_delegated_verification_retry(
+                        &current,
+                        current.retry_count,
+                        &self.redaction().redact_text(&feedback),
+                        Some(claim),
+                    )
+                    .await?;
+                if active_claim.is_none() {
+                    return Ok(());
+                }
             }
             // The daemon may have restarted since the child was deferred.
             let paths =
@@ -3078,7 +3138,10 @@ impl OrchestratorEngine {
                     .await;
             }
         }
-        match self.run_closed_loop_inner(task_id, repo_key, claim).await {
+        let result = match self
+            .run_closed_loop_inner(task_id, repo_key, &mut active_claim)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(err) => {
                 let safe = self.redaction().redact_text(&err.to_string());
@@ -3086,7 +3149,11 @@ impl OrchestratorEngine {
                 self.fail_delegated_task_terminally(task_id, repo_key, &safe)
                     .await
             }
+        };
+        if let Some(claim) = active_claim {
+            return self.settle_outbox_result(&claim, result).await;
         }
+        result
     }
 
     /// Guaranteed terminal failure finalizer: marks the delegated task Failed, reconciles
@@ -3163,7 +3230,7 @@ impl OrchestratorEngine {
         self: &Arc<Self>,
         task_id: &str,
         repo_key: &str,
-        mut queued: Option<&OutboxEffect>,
+        queued: &mut Option<OutboxEffect>,
     ) -> EngineResult<()> {
         let mut task = self.db.get_delegated_task(task_id).await?;
         let child_thread = self.db.get_thread(&task.child_thread_id).await?;
@@ -3176,7 +3243,6 @@ impl OrchestratorEngine {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&agent.workspace_path));
 
-        let mut prompt = task.task_prompt.clone();
         let mut attempt = task.retry_count;
 
         loop {
@@ -3202,14 +3268,14 @@ impl OrchestratorEngine {
                 task_id,
                 index: attempt,
             });
-            let result = if let Some(claim) = queued.take() {
+            let result = if let Some(claim) = queued.as_ref() {
                 self.execute_queued_turn(claim, driver).await
             } else {
                 let slot = self.turn_slot(&child_thread.id);
                 let guard = slot.lease.clone().lock_owned().await;
                 self.execute_turn_with_lease(
                     &child_thread.id,
-                    &prompt,
+                    &task.task_prompt,
                     CreatedBy::System,
                     attempt == 0,
                     slot,
@@ -3442,23 +3508,25 @@ Reasons: {}",
 
                 self.set_agent_status(&agent.id, AgentStatus::SelfHealing, &child_thread.id)
                     .await?;
-                self.db
-                    .update_delegated_task_result(
-                        task_id,
-                        WorkState::Working,
-                        None,
-                        None,
-                        Some(attempt),
+                let feedback = corrective_prompt(
+                    &task,
+                    attempt,
+                    &outcome.command,
+                    i64::from(outcome.exit_code),
+                    &outcome.output_tail,
+                );
+                *queued = self
+                    .db
+                    .claim_delegated_verification_retry(
+                        &task,
+                        attempt,
+                        &self.redaction().redact_text(&feedback),
+                        queued.as_ref(),
                     )
                     .await?;
-                prompt = format!(
-                    "Verification command `{}` failed (exit {}, retry {}/{}). Fix the root cause and verify:\n\n{}",
-                    outcome.command,
-                    outcome.exit_code,
-                    attempt,
-                    task.max_retries,
-                    outcome.output_tail
-                );
+                if queued.is_none() {
+                    return Ok(());
+                }
             } else {
                 // No verify_command configured -> finalize directly.
                 self.finalize_subagent_task(task_id, repo_key, &reply.content, attempt)
@@ -3549,192 +3617,47 @@ Reasons: {}",
     /// Zero-polling reactive parent wakeup: once all active children of a parent thread have reached
     /// terminal states, deliver a single concise batch summary back to the parent orchestrator.
     async fn maybe_wake_parent(self: &Arc<Self>, parent_thread_id: &str) -> EngineResult<()> {
-        let remaining = self
-            .db
-            .count_active_child_delegations(parent_thread_id)
-            .await?;
-        if remaining > 0 {
-            return Ok(());
-        }
-
-        let children = self.db.list_child_delegations(parent_thread_id).await?;
-        let undelivered: Vec<DelegatedTask> = children
-            .into_iter()
-            .filter(|t| {
-                t.delivered_at.is_none()
-                    && matches!(
-                        t.work_state,
-                        WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
-                    )
-            })
-            .collect();
-        if undelivered.is_empty() {
-            return Ok(());
-        }
-
-        let mut wakeup_body = String::from("## Delegated Subagent Completion Wakeup\n");
-        for t in &undelivered {
-            wakeup_body.push_str(&format!(
-                "\n### [{}] {} ({})\n- Task ID: `{}` | Child Thread: `{}`\n- Summary: {}\n",
-                t.work_state.as_str(),
-                t.title,
-                t.role.as_str(),
-                t.id,
-                t.child_thread_id,
-                t.summary.as_deref().unwrap_or("(no summary)")
-            ));
-            if let Some(out) = &t.output_json {
-                wakeup_body.push_str(&format!("- Structured Output: `{}`\n", out));
+        if let Some(effect) = self.queue_completed_children(parent_thread_id).await? {
+            if let Some(claim) = self.db.claim_due_outbox_by_id(&effect.id).await? {
+                let result = self.execute_queued_turn(&claim, None).await.map(|_| ());
+                self.settle_outbox_result(&claim, result).await?;
             }
         }
-        // P1-2 R3c: children are marked delivered ONLY AFTER the durable wakeup effect is
-        // enqueued. The previous order (delivered first, enqueue second) could strand
-        // children as delivered-with-no-wakeup if the enqueue failed, because the
-        // undelivered-scan filter keys off delivered_at and would never pick them again.
-        for t in &undelivered {
-            self.db
-                .record_work_step(
-                    parent_thread_id,
-                    WorkStepKind::SubagentSummary,
-                    &format!(
-                        "{} [{}]: {}",
-                        t.title,
-                        t.work_state.as_str(),
-                        t.summary
-                            .as_deref()
-                            .unwrap_or("")
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                    ),
-                    json!({"task_id": t.id, "child_thread_id": t.child_thread_id}),
-                )
-                .await?;
-        }
-
-        let delivered_ids: Vec<String> = undelivered.iter().map(|t| t.id.clone()).collect();
-        let idempotency_key = format!(
-            "wake-parent:{}:{}",
-            parent_thread_id,
-            blake3::hash(delivered_ids.join(",").as_bytes()).to_hex()
-        );
-        let effect = self
-            .db
-            .enqueue_outbox_idempotent(
-                OutboxKind::WakeParent,
-                json!({
-                    "thread_id": parent_thread_id,
-                    "parent_thread_id": parent_thread_id,
-                    "prompt": wakeup_body,
-                    "delivered_tasks": delivered_ids,
-                }),
-                None,
-                &idempotency_key,
-            )
-            .await?;
-        // The durable effect exists now: even a crash before these marks land is safe —
-        // the redriven scan will simply re-enqueue the same idempotency key.
-        for t in &undelivered {
-            self.db.mark_delegated_task_delivered(&t.id).await?;
-        }
-
-        // Wake the parent orchestrator with CreatedBy::SubagentWakeup (NEVER touching
-        // last_user_activity_at). The durable effect is written first; if this process crashes
-        // before completion, the outbox worker redelivers it using the same idempotency key.
-        let wake_result = self
-            .execute_turn(
-                parent_thread_id,
-                &wakeup_body,
-                CreatedBy::SubagentWakeup,
-                false,
-            )
-            .await;
-        if matches!(
-            &wake_result,
-            Ok(_)
-                | Err(EngineError::QuotaDeferred(_))
-                | Err(EngineError::Provider(
-                    ProviderError::UsageLimitExceeded { .. }
-                ))
-        ) {
-            self.db.complete_outbox(&effect.id).await?;
-        }
-        wake_result?;
         Ok(())
     }
 
-    /// Durable-only parent wakeup for contexts without Arc access (cascade cancellation).
-    /// Runs the same undelivered-completion scan, marks tasks delivered, and enqueues the
-    /// idempotent WakeParent outbox effect — the outbox worker then executes the actual
-    /// parent turn, so the parent is ALWAYS woken even when no immediate execution is
-    /// possible from this call site.
     async fn enqueue_parent_wakeup_durable(&self, parent_thread_id: &str) -> EngineResult<()> {
-        let remaining = self
-            .db
-            .count_active_child_delegations(parent_thread_id)
-            .await?;
-        if remaining > 0 {
-            return Ok(());
-        }
-        let children = self.db.list_child_delegations(parent_thread_id).await?;
-        let undelivered: Vec<DelegatedTask> = children
-            .into_iter()
-            .filter(|t| {
-                t.delivered_at.is_none()
-                    && matches!(
-                        t.work_state,
-                        WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
-                    )
-            })
-            .collect();
-        if undelivered.is_empty() {
-            return Ok(());
-        }
-        let mut wakeup_body = String::from(
-            "## Delegated Subagent Completion Wakeup
-",
-        );
-        for t in &undelivered {
-            wakeup_body.push_str(&format!(
-                "
-### [{}] {} ({})
-- Task ID: `{}` | Child Thread: `{}`
-- Summary: {}
-",
-                t.work_state.as_str(),
-                t.title,
-                t.role.as_str(),
-                t.id,
-                t.child_thread_id,
-                t.summary.as_deref().unwrap_or("(no summary)")
-            ));
-        }
-        let delivered_ids: Vec<String> = undelivered.iter().map(|t| t.id.clone()).collect();
-        let idempotency_key = format!(
-            "wake-parent:{}:{}",
-            parent_thread_id,
-            blake3::hash(delivered_ids.join(",").as_bytes()).to_hex()
-        );
-        self.db
-            .enqueue_outbox_idempotent(
-                OutboxKind::WakeParent,
-                json!({
-                    "thread_id": parent_thread_id,
-                    "parent_thread_id": parent_thread_id,
-                    "prompt": wakeup_body,
-                    "delivered_tasks": delivered_ids,
-                }),
-                None,
-                &idempotency_key,
-            )
-            .await?;
-        // P1-2 R3c: delivered marks land only after the durable effect exists — an
-        // enqueue failure can never strand children as delivered with no wakeup pending.
-        for t in &undelivered {
-            self.db.mark_delegated_task_delivered(&t.id).await?;
-        }
-
+        self.queue_completed_children(parent_thread_id).await?;
         Ok(())
+    }
+
+    async fn queue_completed_children(&self, parent: &str) -> EngineResult<Option<OutboxEffect>> {
+        Ok(self
+            .db
+            .enqueue_completed_child_wake(parent, |children| {
+                let mut body = String::from("## Delegated Subagent Completion Wakeup\n");
+                for child in children {
+                    body.push_str(&format!(
+                        "\n### [{}] {} ({})\n- Task ID: `{}` | Child Thread: `{}`\n- Summary: {}\n",
+                        child.work_state.as_str(),
+                        child.title,
+                        child.role.as_str(),
+                        child.id,
+                        child.child_thread_id,
+                        child.summary.as_deref().unwrap_or("(no summary)")
+                    ));
+                    if let Some(output) = &child.output_json {
+                        body.push_str(&format!("- Structured Output: `{output}`\n"));
+                    }
+                }
+                let ids: Vec<_> = children.iter().map(|child| child.id.as_str()).collect();
+                let key = format!(
+                    "wake-parent:{parent}:{}",
+                    blake3::hash(ids.join(",").as_bytes())
+                );
+                (body, key)
+            })
+            .await?)
     }
 
     /// Recursively cancel a delegated task and all of its descendants.

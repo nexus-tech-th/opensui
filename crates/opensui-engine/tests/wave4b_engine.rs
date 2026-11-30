@@ -2306,20 +2306,56 @@ async fn deliver_quota_retry(engine: &Arc<OrchestratorEngine>, db: &Database, id
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quota_deferred_delegation_resumes_verification_and_parent_delivery_after_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_repo(&repo);
     let repo_path = repo.to_str().unwrap();
     let state = tmp.path().join("state.sqlite");
+    let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Arc::new(Mutex::new(wait));
+    let repairs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let boot = |db| {
+        let (arrived, wait, repairs, wakes) = (
+            arrived.clone(),
+            wait.clone(),
+            repairs.clone(),
+            wakes.clone(),
+        );
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(MockProviderAdapter::new(
             "mock",
             "Mock",
             vec!["mock-model".into()],
-            Arc::new(|req| Ok(structured_response(&req, true))),
+            Arc::new(move |req| {
+                use std::sync::atomic::Ordering::SeqCst;
+                if req.prompt.starts_with("Verification command") {
+                    if repairs.fetch_add(1, SeqCst) == 0 {
+                        arrived.send("repair").unwrap();
+                        wait.lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap();
+                    } else {
+                        std::fs::write(req.working_dir.join("verification.txt"), "approved")
+                            .unwrap();
+                    }
+                } else if req
+                    .prompt
+                    .starts_with("## Delegated Subagent Completion Wakeup")
+                    && wakes.fetch_add(1, SeqCst) == 0
+                {
+                    arrived.send("wake").unwrap();
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                }
+                Ok(structured_response(&req, true))
+            }),
         )));
         OrchestratorEngine::new(
             db,
@@ -2346,8 +2382,8 @@ async fn quota_deferred_delegation_resumes_verification_and_parent_delivery_afte
                 isolation: IsolationMode::Shared,
                 base_ref: None,
                 target_paths: vec!["src/core".into()],
-                verify_command: None,
-                max_retries: 0,
+                verify_command: Some("grep -q approved verification.txt".into()),
+                max_retries: 1,
                 requested_access_policy: None,
                 output_schema: Some(opensui_missions::default_worker_output_schema()),
                 mode: DelegationMode::Wait,
@@ -2376,10 +2412,67 @@ async fn quota_deferred_delegation_resumes_verification_and_parent_delivery_afte
         WorkState::Working
     );
     engine.ingest_quota_snapshot(quota(10.0)).await.unwrap();
-    deliver_quota_retry(&engine, &db, &job).await;
+    let drive = {
+        let (engine, db, job) = (engine.clone(), db.clone(), job.clone());
+        tokio::spawn(async move { deliver_quota_retry(&engine, &db, &job).await })
+    };
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap(),
+        Some("repair")
+    );
+    let retry: String = sqlx::query_scalar("SELECT id FROM outbox_effects WHERE status='RUNNING' AND json_extract(payload_json,'$.delegated_task_id')=? AND json_extract(payload_json,'$.verification_attempt')=1")
+        .bind(&task.id).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(
+        db.get_delegated_task(&task.id).await.unwrap().retry_count,
+        1
+    );
+    // Stop the live driver during the corrective turn and recover the persisted claim.
+    drive.abort();
+    assert!(drive.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    drop(engine);
+    drop(db);
+
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    db.requeue_stale_running_outbox(0).await.unwrap();
+    let resumed = {
+        let (engine, db) = (engine.clone(), db.clone());
+        tokio::spawn(async move { deliver_quota_retry(&engine, &db, &retry).await })
+    };
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(6), arrivals.recv())
+            .await
+            .unwrap(),
+        Some("wake")
+    );
+    let wake: String = sqlx::query_scalar("SELECT id FROM outbox_effects WHERE kind='WAKE_PARENT' AND status='RUNNING' AND json_extract(payload_json,'$.thread_id')=?")
+        .bind(&parent.id).fetch_one(db.pool()).await.unwrap();
+    assert!(db.claim_due_outbox_by_id(&wake).await.unwrap().is_none());
+    // Even if the visibility timeout expires while the immediate delivery is active,
+    // the next owner cannot execute a second paid parent turn.
+    db.requeue_stale_running_outbox(0).await.unwrap();
+    let claim = db.claim_due_outbox_by_id(&wake).await.unwrap().unwrap();
+    let competing = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.run_claimed_outbox_effect(&claim).await.unwrap() })
+    };
+    release.send(()).unwrap();
+    resumed.await.unwrap();
+    competing.await.unwrap();
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(repairs.load(std::sync::atomic::Ordering::SeqCst), 2);
     let task = db.get_delegated_task(&task.id).await.unwrap();
     assert_eq!(task.work_state, WorkState::ResultAvailable);
     assert!(task.output_json.is_some());
+    assert!(task
+        .summary
+        .as_deref()
+        .unwrap()
+        .contains("[Verification Passed]"));
+    assert_eq!(task.retry_count, 1);
     assert!(task.delivered_at.is_some());
     let child_messages = db
         .list_messages(&task.child_thread_id, 0, 20)
@@ -2392,12 +2485,34 @@ async fn quota_deferred_delegation_resumes_verification_and_parent_delivery_afte
             .count(),
         1
     );
-    assert!(db
-        .list_messages(&parent.id, 0, 20)
+    assert_eq!(
+        child_messages
+            .iter()
+            .filter(|msg| msg.content.starts_with("Verification command"))
+            .count(),
+        1
+    );
+    let parent_messages = db.list_messages(&parent.id, 0, 20).await.unwrap();
+    assert_eq!(
+        parent_messages
+            .iter()
+            .filter(|msg| msg.created_by == CreatedBy::SubagentWakeup)
+            .count(),
+        1
+    );
+    assert_eq!(
+        parent_messages
+            .iter()
+            .filter(|msg| msg.role == MessageRole::Assistant)
+            .count(),
+        1
+    );
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE thread_id=?")
+        .bind(&parent.id)
+        .fetch_one(db.pool())
         .await
-        .unwrap()
-        .iter()
-        .any(|msg| msg.created_by == CreatedBy::SubagentWakeup));
+        .unwrap();
+    assert_eq!(receipts, 1);
 }
 
 async fn captured_identity_survives_completion_mutation(delete_instance: bool) {
