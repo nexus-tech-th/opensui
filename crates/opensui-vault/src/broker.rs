@@ -473,6 +473,20 @@ impl SecretBroker {
         key
     }
 
+    /// Seal a deletion-only capability for an existing binding, including expired
+    /// references. Authenticating its original scope does not read the secret.
+    pub fn recovery_handle_for_reference(
+        &self,
+        reference: &SecretRef,
+        scope: &SecretScope,
+    ) -> Result<VaultRecoveryHandle, VaultError> {
+        let expected = self.compute_mac(&reference.id, scope, reference.expires_at);
+        if !constant_time_hex_eq(&expected, &reference.mac) {
+            return Err(VaultError::ScopeMismatch);
+        }
+        Ok(self.recovery_handle_for(&reference.id))
+    }
+
     fn recovery_handle_for(&self, secret_id: &str) -> VaultRecoveryHandle {
         let key = self.recovery_handle_key();
         let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
@@ -2272,6 +2286,43 @@ mod tests {
             reopened.reconcile_uncertain_store(&VaultRecoveryHandle::from_token("not-a-handle")),
             Err(VaultError::InvalidRecoveryHandle)
         ));
+    }
+
+    #[test]
+    fn retiring_a_reference_authenticates_its_scope_even_after_expiry() {
+        let vault = SecretBroker::new(RedactionRegistry::new());
+        let scope = SecretScope {
+            thread_id: "system".into(),
+            agent_id: "system".into(),
+            label: "original".into(),
+        };
+        let reference = vault
+            .store_secret(scope.clone(), "fixture value", Duration::zero(), false)
+            .unwrap();
+        let wrong_scope = SecretScope {
+            label: "other".into(),
+            ..scope.clone()
+        };
+        assert!(matches!(
+            vault.recovery_handle_for_reference(&reference, &wrong_scope),
+            Err(VaultError::ScopeMismatch)
+        ));
+        let foreign = SecretBroker::new(RedactionRegistry::new());
+        assert!(matches!(
+            foreign.recovery_handle_for_reference(&reference, &scope),
+            Err(VaultError::ScopeMismatch)
+        ));
+        let mut altered = reference.clone();
+        altered.id.push('x');
+        assert!(matches!(
+            vault.recovery_handle_for_reference(&altered, &scope),
+            Err(VaultError::ScopeMismatch)
+        ));
+        let retired = vault
+            .recovery_handle_for_reference(&reference, &scope)
+            .unwrap();
+        assert!(vault.reconcile_uncertain_store(&retired).unwrap());
+        assert!(!vault.reconcile_uncertain_store(&retired).unwrap());
     }
 
     #[test]

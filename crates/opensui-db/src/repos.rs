@@ -6,6 +6,15 @@ use uuid::Uuid;
 use crate::error::{DbError, DbResult};
 use crate::pool::Database;
 
+/// A newly stored webhook URL whose private cleanup ticket is still armed.
+pub struct WebhookReplacement<'a> {
+    pub kind: &'a str,
+    pub label: &'a str,
+    pub url_secret_ref: &'a str,
+    pub enabled: bool,
+    pub store_ticket_id: &'a str,
+}
+
 pub(crate) fn parse_dt(s: &str) -> DbResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
@@ -2271,6 +2280,19 @@ impl Database {
         url_secret_ref: &str,
         enabled: bool,
     ) -> DbResult<NotificationWebhook> {
+        let mut conn = self.pool().acquire().await?;
+        Self::upsert_notification_webhook_on(&mut conn, id, kind, label, url_secret_ref, enabled)
+            .await
+    }
+
+    async fn upsert_notification_webhook_on(
+        conn: &mut sqlx::SqliteConnection,
+        id: &str,
+        kind: &str,
+        label: &str,
+        url_secret_ref: &str,
+        enabled: bool,
+    ) -> DbResult<NotificationWebhook> {
         for (name, value) in [
             ("id", id),
             ("kind", kind),
@@ -2284,7 +2306,7 @@ impl Database {
             }
         }
 
-        sqlx::query(
+        let row = sqlx::query(
             r#"
             INSERT INTO notification_webhooks (id, kind, label, url_secret_ref, enabled, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -2293,6 +2315,7 @@ impl Database {
                 label = excluded.label,
                 url_secret_ref = excluded.url_secret_ref,
                 enabled = excluded.enabled
+            RETURNING *
             "#,
         )
         .bind(id)
@@ -2301,14 +2324,75 @@ impl Database {
         .bind(url_secret_ref)
         .bind(if enabled { 1i64 } else { 0i64 })
         .bind(Utc::now().to_rfc3339())
-        .execute(self.pool())
+        .fetch_one(conn)
         .await?;
-
-        let row = sqlx::query("SELECT * FROM notification_webhooks WHERE id = ?")
-            .bind(id)
-            .fetch_one(self.pool())
-            .await?;
         row_to_notification_webhook(row)
+    }
+
+    /// Publish the webhook binding and transfer cleanup responsibility in a single
+    /// FULL-sync transaction. The callback only authenticates and seals the old
+    /// reference. No Vault file access is required while holding the write lock.
+    pub async fn publish_notification_webhook(
+        &self,
+        id: &str,
+        replacement: Option<WebhookReplacement<'_>>,
+        retirement_ticket_id: &str,
+        max_tickets: i64,
+        seal_retired: impl FnOnce(&NotificationWebhook) -> DbResult<String>,
+    ) -> DbResult<Option<NotificationWebhook>> {
+        let mut tx = self
+            .vault_ticket_writes
+            .begin_with("BEGIN IMMEDIATE")
+            .await?;
+        let previous = sqlx::query("SELECT * FROM notification_webhooks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(row_to_notification_webhook)
+            .transpose()?;
+        let row = if let Some(new) = replacement {
+            let disarmed = sqlx::query("DELETE FROM vault_recovery_tickets WHERE id = ?")
+                .bind(new.store_ticket_id)
+                .execute(&mut *tx)
+                .await?;
+            if disarmed.rows_affected() != 1 {
+                return Err(DbError::Conflict(
+                    "webhook credential reservation missing".into(),
+                ));
+            }
+            Some(
+                Self::upsert_notification_webhook_on(
+                    &mut tx,
+                    id,
+                    new.kind,
+                    new.label,
+                    new.url_secret_ref,
+                    new.enabled,
+                )
+                .await?,
+            )
+        } else {
+            sqlx::query("DELETE FROM notification_webhooks WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            None
+        };
+        if let Some(old) = previous.as_ref() {
+            let sealed_handle = seal_retired(old)?;
+            if !Self::reserve_vault_recovery_ticket_on(
+                &mut tx,
+                retirement_ticket_id,
+                &sealed_handle,
+                max_tickets,
+            )
+            .await?
+            {
+                return Err(DbError::Conflict("vault cleanup capacity exhausted".into()));
+            }
+        }
+        tx.commit().await?;
+        Ok(row.or(previous))
     }
 
     pub async fn list_enabled_notification_webhooks(&self) -> DbResult<Vec<NotificationWebhook>> {

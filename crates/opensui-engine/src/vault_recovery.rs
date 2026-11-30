@@ -8,6 +8,16 @@ use crate::orchestrator::OrchestratorEngine;
 pub(crate) const MAX_VAULT_RECOVERY_TICKETS: i64 = 256;
 const RECONCILE_BATCH_LIMIT: i64 = 32;
 
+pub(crate) struct ReservedVaultStore {
+    pub(crate) ticket_id: String,
+    pub(crate) reference: SecretRef,
+    handle: VaultRecoveryHandle,
+}
+
+pub(crate) fn new_recovery_ticket_id() -> String {
+    format!("vrt_{}", Uuid::new_v4().simple())
+}
+
 fn operator_failure() -> EngineError {
     EngineError::VaultRecoveryRequired
 }
@@ -36,10 +46,38 @@ impl OrchestratorEngine {
         ttl: chrono::Duration,
         one_use: bool,
     ) -> EngineResult<SecretRef> {
-        let _recovery_guard = self.vault_recovery_lock.lock().await;
+        let guard = self.vault_recovery_lock.lock().await;
+        let stored = self
+            .stage_secret_for_publication(&guard, scope, plaintext, ttl, one_use)
+            .await?;
+        if matches!(
+            self.db()
+                .delete_vault_recovery_ticket(&stored.ticket_id)
+                .await,
+            Ok(true)
+        ) {
+            return Ok(stored.reference);
+        }
+        // Direct stores return the bearer to the caller. If disarming is uncertain,
+        // that bearer has not escaped yet and its ciphertext can still be destroyed.
+        self.reconcile_unreturned_store(&stored.ticket_id, &stored.handle)
+            .await;
+        Err(operator_failure())
+    }
+
+    /// Keep the recovery worker excluded until the caller disarms the ticket
+    /// or commits the binding and its ticket changes in one transaction.
+    pub(crate) async fn stage_secret_for_publication(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        scope: SecretScope,
+        plaintext: &str,
+        ttl: chrono::Duration,
+        one_use: bool,
+    ) -> EngineResult<ReservedVaultStore> {
         let ticket = self.vault().prepare_store_recovery_ticket();
         let reserved_handle = ticket.recovery_handle().clone();
-        let ticket_id = format!("vrt_{}", Uuid::new_v4().simple());
+        let ticket_id = new_recovery_ticket_id();
         let reserved = self
             .db()
             .reserve_vault_recovery_ticket(
@@ -57,47 +95,13 @@ impl OrchestratorEngine {
             .vault()
             .store_secret_with_recovery_ticket(ticket, scope, plaintext, ttl, one_use);
         match store_result {
-            Ok(secret_ref) => {
-                if matches!(
-                    self.db().delete_vault_recovery_ticket(&ticket_id).await,
-                    Ok(true)
-                ) {
-                    return Ok(secret_ref);
-                }
-
-                // The reference cannot be exposed while a cleanup ticket may still exist:
-                // a later reconciler would correctly interpret that ticket as proof that
-                // the ciphertext was never safely returned. Destroy it instead and keep or
-                // restore the opaque ticket if even that cleanup cannot finish.
-                match self.vault().reconcile_uncertain_store(&reserved_handle) {
-                    Ok(_) => {
-                        let _ = self.db().delete_vault_recovery_ticket(&ticket_id).await;
-                    }
-                    Err(_) => {
-                        let _ = self
-                            .db()
-                            .upsert_vault_recovery_ticket(&ticket_id, reserved_handle.as_str())
-                            .await;
-                    }
-                }
-                Err(operator_failure())
-            }
+            Ok(reference) => Ok(ReservedVaultStore {
+                ticket_id,
+                reference,
+                handle: reserved_handle,
+            }),
             Err(VaultError::PersistenceRecoveryRequired(handle)) => {
-                match self.vault().reconcile_uncertain_store(&handle) {
-                    Ok(_) => {
-                        let _ = self.db().delete_vault_recovery_ticket(&ticket_id).await;
-                    }
-                    Err(_) => {
-                        // The row was reserved before publication, so even a scheduling
-                        // failure normally leaves it due immediately (`next_retry_at = 0`).
-                        // Refreshing it is best-effort; returning operator detail would
-                        // risk leaking storage internals without making cleanup safer.
-                        let _ = self
-                            .db()
-                            .upsert_vault_recovery_ticket(&ticket_id, handle.as_str())
-                            .await;
-                    }
-                }
+                self.reconcile_unreturned_store(&ticket_id, &handle).await;
                 Err(operator_failure())
             }
             Err(error) => {
@@ -109,6 +113,35 @@ impl OrchestratorEngine {
                 Err(EngineError::Vault(error))
             }
         }
+    }
+
+    async fn reconcile_unreturned_store(&self, id: &str, handle: &VaultRecoveryHandle) {
+        match self.vault().reconcile_uncertain_store(handle) {
+            Ok(_) => {
+                let _ = self.db().delete_vault_recovery_ticket(id).await;
+            }
+            Err(_) => {
+                let _ = self
+                    .db()
+                    .upsert_vault_recovery_ticket(id, handle.as_str())
+                    .await;
+            }
+        }
+    }
+
+    /// A publication error can arrive after SQLite committed. Only an armed
+    /// ticket authorizes immediate cleanup of a possibly published reference.
+    pub(crate) async fn reconcile_armed_vault_ticket(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        id: &str,
+    ) -> EngineResult<()> {
+        if let Some(token) = self.db().vault_recovery_handle_if_armed(id).await? {
+            self.vault()
+                .reconcile_uncertain_store(&VaultRecoveryHandle::from_token(token))?;
+            self.db().delete_vault_recovery_ticket(id).await?;
+        }
+        Ok(())
     }
 
     /// Reconcile a bounded batch of due private cleanup tickets. This method is safe to

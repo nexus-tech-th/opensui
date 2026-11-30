@@ -59,13 +59,25 @@ impl Database {
         sealed_handle: &str,
         max_tickets: i64,
     ) -> DbResult<bool> {
-        let now = Utc::now().to_rfc3339();
         let mut tx = self
             .vault_ticket_writes
             .begin_with("BEGIN IMMEDIATE")
             .await?;
+        let reserved =
+            Self::reserve_vault_recovery_ticket_on(&mut tx, id, sealed_handle, max_tickets).await?;
+        tx.commit().await?;
+        Ok(reserved)
+    }
+
+    pub(crate) async fn reserve_vault_recovery_ticket_on(
+        conn: &mut sqlx::SqliteConnection,
+        id: &str,
+        sealed_handle: &str,
+        max_tickets: i64,
+    ) -> DbResult<bool> {
+        let now = Utc::now().to_rfc3339();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vault_recovery_tickets")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?;
         if count >= max_tickets {
             return Ok(false);
@@ -81,10 +93,20 @@ impl Database {
         .bind(sealed_handle)
         .bind(&now)
         .bind(&now)
-        .execute(&mut *tx)
+        .execute(conn)
         .await?;
-        tx.commit().await?;
         Ok(true)
+    }
+
+    /// Use the same serialized writer as publication so an interrupted commit is
+    /// resolved before a caller decides whether an individual ticket is armed.
+    pub async fn vault_recovery_handle_if_armed(&self, id: &str) -> DbResult<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT sealed_handle FROM vault_recovery_tickets WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.vault_ticket_writes)
+                .await?,
+        )
     }
 
     /// Re-create or refresh a safety-critical cleanup ticket when the outcome of an

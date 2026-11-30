@@ -237,3 +237,187 @@ async fn provider_rotation_recovery_ticket_survives_restart_and_preserves_old_ke
         .unwrap();
     assert_eq!(preserved, OLD_PROVIDER_SECRET);
 }
+
+fn webhook_input(id: &str, label: &str, url: &str) -> serde_json::Value {
+    json!({"id": id, "label": label, "url": url, "kind": "generic"})
+}
+
+fn webhook_ref(receipt: &serde_json::Value) -> SecretRef {
+    serde_json::from_str(receipt["url_secret_ref"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn webhook_publication_failure_replacement_and_delete_reconcile_only_retired_urls() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = engine(root.path()).await;
+    let original = webhook_input("alerts", "First", "https://fixture.invalid/old-token");
+    let other = webhook_input(
+        "neighbor",
+        "Neighbor",
+        "https://fixture.invalid/neighbor-token",
+    );
+    let next = webhook_input("alerts", "Renamed", "https://fixture.invalid/new-token");
+    let first = engine.upsert_notification_webhook(&original).await.unwrap();
+    let old_id = webhook_ref(&first).id;
+    let neighbor_id = webhook_ref(&engine.upsert_notification_webhook(&other).await.unwrap()).id;
+    let initial = BTreeSet::from([old_id, neighbor_id.clone()]);
+    assert_eq!(vault_entry_ids(root.path()), initial);
+
+    let missing_id = webhook_input("", "Invalid", "https://fixture.invalid/unused-token");
+    assert!(engine
+        .upsert_notification_webhook(&missing_id)
+        .await
+        .is_err());
+    assert_eq!(vault_entry_ids(root.path()), initial);
+    assert_eq!(recovery_ticket_count(&engine).await, 0);
+
+    sqlx::query(
+        "CREATE TRIGGER refuse_webhook_update BEFORE UPDATE ON notification_webhooks
+        BEGIN SELECT RAISE(ABORT, 'fixture publication failure'); END",
+    )
+    .execute(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(engine.upsert_notification_webhook(&next).await.is_err());
+    assert_eq!(vault_entry_ids(root.path()), initial);
+    assert_eq!(recovery_ticket_count(&engine).await, 0);
+    let stored = engine
+        .db()
+        .list_enabled_notification_webhooks()
+        .await
+        .unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .find(|row| row.id == "alerts")
+            .unwrap()
+            .url_secret_ref,
+        first["url_secret_ref"].as_str().unwrap()
+    );
+    sqlx::query("DROP TRIGGER refuse_webhook_update")
+        .execute(engine.db().pool())
+        .await
+        .unwrap();
+    // Fail the final retirement reservation after the replacement SQL already ran.
+    sqlx::query(
+        "CREATE TRIGGER refuse_retirement BEFORE INSERT ON vault_recovery_tickets
+        WHEN (SELECT label FROM notification_webhooks WHERE id='alerts') = 'Renamed'
+        BEGIN SELECT RAISE(ABORT, 'fixture retirement failure'); END",
+    )
+    .execute(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(engine.upsert_notification_webhook(&next).await.is_err());
+    assert_eq!(vault_entry_ids(root.path()), initial);
+    assert_eq!(recovery_ticket_count(&engine).await, 0);
+    let stored = engine
+        .db()
+        .list_enabled_notification_webhooks()
+        .await
+        .unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .find(|row| row.id == "alerts")
+            .unwrap()
+            .url_secret_ref,
+        first["url_secret_ref"].as_str().unwrap()
+    );
+    sqlx::query("DROP TRIGGER refuse_retirement")
+        .execute(engine.db().pool())
+        .await
+        .unwrap();
+
+    // Two operator saves may succeed. Only the final committed URL and the unrelated
+    // webhook may remain in the Vault. Changing the label also changes the URL's scope.
+    let concurrent = webhook_input(
+        "alerts",
+        "Another label",
+        "https://fixture.invalid/third-token",
+    );
+    let (left, right) = tokio::join!(
+        engine.upsert_notification_webhook(&next),
+        engine.upsert_notification_webhook(&concurrent)
+    );
+    let left = webhook_ref(&left.unwrap());
+    let right = webhook_ref(&right.unwrap());
+    assert_ne!(left.id, right.id);
+    let stored = engine
+        .db()
+        .list_enabled_notification_webhooks()
+        .await
+        .unwrap();
+    let current = stored.iter().find(|row| row.id == "alerts").unwrap();
+    let current_ref: SecretRef = serde_json::from_str(&current.url_secret_ref).unwrap();
+    assert!(current_ref == left || current_ref == right);
+    assert_eq!(
+        vault_entry_ids(root.path()),
+        BTreeSet::from([current_ref.id, neighbor_id.clone()])
+    );
+    assert_eq!(
+        engine.delete_notification_webhook("alerts").await.unwrap(),
+        json!({"deleted": true})
+    );
+    assert!(engine.delete_notification_webhook("alerts").await.is_err());
+    assert_eq!(vault_entry_ids(root.path()), BTreeSet::from([neighbor_id]));
+    assert_eq!(recovery_ticket_count(&engine).await, 0);
+}
+
+#[tokio::test]
+async fn deleted_webhook_with_a_failed_vault_revoke_is_reconciled_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let first = engine(root.path()).await;
+    let mut target = webhook_input("remove", "Remove", "https://fixture.invalid/remove-token");
+    target["enabled"] = json!(false);
+    let neighbor = webhook_input("keep", "Keep", "https://fixture.invalid/keep-token");
+    let retired = webhook_ref(&first.upsert_notification_webhook(&target).await.unwrap());
+    let kept = webhook_ref(&first.upsert_notification_webhook(&neighbor).await.unwrap());
+
+    // Keep the actual snapshot in the private test directory, while making replacement
+    // of its pathname fail before publication. SQLite remains writable.
+    let entries = root.path().join("vault-secrets.json");
+    let saved = root.path().join("saved-snapshot");
+    std::fs::rename(&entries, &saved).unwrap();
+    std::fs::create_dir(&entries).unwrap();
+    let receipt = first.delete_notification_webhook("remove").await.unwrap();
+    assert_eq!(
+        receipt,
+        json!({"deleted": true, "credential_cleanup_pending": true})
+    );
+    assert_eq!(recovery_ticket_count(&first).await, 1);
+    let token = recovery_ticket_tokens(&first).await.pop().unwrap();
+    for private in [retired.id.as_str(), retired.mac.as_str(), "remove-token"] {
+        assert!(!token.contains(private));
+    }
+    drop(first);
+    std::fs::remove_dir(&entries).unwrap();
+    std::fs::rename(saved, &entries).unwrap();
+    assert_eq!(
+        vault_entry_ids(root.path()),
+        BTreeSet::from([retired.id, kept.id.clone()])
+    );
+
+    let restarted = engine(root.path()).await;
+    assert_eq!(
+        restarted.reconcile_vault_recovery_tickets().await.unwrap(),
+        1
+    );
+    assert_eq!(
+        vault_entry_ids(root.path()),
+        BTreeSet::from([kept.id.clone()])
+    );
+    assert_eq!(recovery_ticket_count(&restarted).await, 0);
+    let scope = SecretScope {
+        thread_id: "system".into(),
+        agent_id: "system".into(),
+        label: "notification-webhook:Keep".into(),
+    };
+    assert_eq!(
+        restarted.vault().resolve_secret(&kept, &scope).unwrap(),
+        neighbor["url"]
+    );
+    assert!(restarted
+        .delete_notification_webhook("remove")
+        .await
+        .is_err());
+}

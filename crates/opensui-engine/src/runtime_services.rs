@@ -2,9 +2,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
+use opensui_db::repos::WebhookReplacement;
 use opensui_index::{RepoIndexer, WikiGenerator};
 use opensui_notify::{AlertEvent, AlertKind, WebhookDispatcher};
-use opensui_protocol::{AttentionItem, AttentionKind};
+use opensui_protocol::{AttentionItem, AttentionKind, NotificationWebhook};
 use opensui_quota::{
     ClaudeQuotaProbe, CodexQuotaProbe, LocalGpuProbe, OpenCodeQuotaProbe, ProbeReason,
     ProbeRegistry, QuotaCollector,
@@ -14,6 +15,7 @@ use sqlx::Row;
 
 use crate::error::{EngineError, EngineResult};
 use crate::orchestrator::OrchestratorEngine;
+use crate::vault_recovery::{new_recovery_ticket_id, MAX_VAULT_RECOVERY_TICKETS};
 
 pub fn default_probe_registry() -> ProbeRegistry {
     let mut registry = ProbeRegistry::new();
@@ -446,34 +448,39 @@ impl OrchestratorEngine {
                 "webhook url must be HTTPS or loopback test HTTP".into(),
             ));
         }
-        let scope = notification_webhook_scope(label);
-        let secret_ref = self
-            .store_secret_recoverable(scope, url, chrono::Duration::days(365), false)
-            .await?;
-        let secret_ref_json = serde_json::to_string(&secret_ref)?;
         let id = body
             .get("id")
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("nwh_{}", uuid::Uuid::new_v4().simple()));
-        let row = self
-            .db()
-            .upsert_notification_webhook(
-                &id,
-                kind,
-                label,
-                &secret_ref_json,
-                body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        let guard = self.vault_recovery_lock.lock().await;
+        let store = self
+            .stage_secret_for_publication(
+                &guard,
+                notification_webhook_scope(label),
+                url,
+                chrono::Duration::days(365),
+                false,
             )
             .await?;
-        Ok(json!({
-            "id": row.id,
-            "kind": row.kind,
-            "label": row.label,
-            "enabled": row.enabled,
-            "url_secret_ref": row.url_secret_ref,
-            "created_at": row.created_at,
-        }))
+        let reference = serde_json::to_string(&store.reference)?;
+        let replacement = WebhookReplacement {
+            kind,
+            label,
+            url_secret_ref: &reference,
+            enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            store_ticket_id: &store.ticket_id,
+        };
+        let (row, cleanup_pending) = self
+            .publish_webhook_binding(&guard, &id, Some(replacement))
+            .await?;
+        let mut receipt = serde_json::to_value(row.ok_or_else(|| {
+            EngineError::InvalidState("missing published notification webhook".into())
+        })?)?;
+        if cleanup_pending {
+            receipt["credential_cleanup_pending"] = json!(true);
+        }
+        Ok(receipt)
     }
 
     pub async fn list_notification_webhooks(&self) -> EngineResult<Value> {
@@ -482,13 +489,62 @@ impl OrchestratorEngine {
     }
 
     pub async fn delete_notification_webhook(&self, id: &str) -> EngineResult<Value> {
-        let deleted = self.db().delete_notification_webhook(id).await?;
-        if !deleted {
+        let guard = self.vault_recovery_lock.lock().await;
+        let (deleted, cleanup_pending) = self.publish_webhook_binding(&guard, id, None).await?;
+        if deleted.is_none() {
             return Err(EngineError::InvalidState(
                 "notification webhook not found".into(),
             ));
         }
-        Ok(json!({"deleted": true}))
+        let mut receipt = json!({"deleted": true});
+        if cleanup_pending {
+            receipt["credential_cleanup_pending"] = json!(true);
+        }
+        Ok(receipt)
+    }
+
+    async fn publish_webhook_binding(
+        &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+        id: &str,
+        replacement: Option<WebhookReplacement<'_>>,
+    ) -> EngineResult<(Option<NotificationWebhook>, bool)> {
+        let new_ticket_id = replacement.as_ref().map(|binding| binding.store_ticket_id);
+        let retired_id = new_recovery_ticket_id();
+        let result = self
+            .db()
+            .publish_notification_webhook(
+                id,
+                replacement,
+                &retired_id,
+                MAX_VAULT_RECOVERY_TICKETS,
+                |previous| {
+                    let invalid_binding = || {
+                        opensui_db::DbError::InvalidInput("invalid webhook credential binding".into())
+                    };
+                    let reference = serde_json::from_str(&previous.url_secret_ref)
+                        .map_err(|_| invalid_binding())?;
+                    let handle = self
+                        .vault()
+                        .recovery_handle_for_reference(
+                            &reference,
+                            &notification_webhook_scope(&previous.label),
+                        )
+                        .map_err(|_| invalid_binding())?;
+                    Ok(handle.as_str().to_owned())
+                },
+            )
+            .await;
+        if result.is_err() {
+            if let Some(ticket_id) = new_ticket_id {
+                let _ = self.reconcile_armed_vault_ticket(guard, ticket_id).await;
+            }
+        }
+        let cleanup_pending = self
+            .reconcile_armed_vault_ticket(guard, &retired_id)
+            .await
+            .is_err();
+        Ok((result?, cleanup_pending))
     }
 
     /// Dispatch one redacted attention alert through configured generic webhooks. Provider-specific
