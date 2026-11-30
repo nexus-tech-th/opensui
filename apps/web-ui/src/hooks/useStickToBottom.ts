@@ -69,6 +69,22 @@ export function useStickToBottom({ conversationKey, messageIds, revision, outgoi
     // `idsKey` stands in for the message id array, which is often rebuilt by the caller.
   }, [conversationKey, idsKey, revision, outgoing, scrollToBottom]);
 
+  // Layout can move the bottom without any new message: the composer grows (a queued-message
+  // pill appears, a draft wraps), a card expands, fonts or images settle. While the reader is
+  // pinned, keep them pinned; a reader who scrolled up is never moved.
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const repin = () => {
+      if (!pinned.current) return;
+      element.scrollTop = element.scrollHeight;
+    };
+    const observer = new ResizeObserver(repin);
+    observer.observe(element);
+    for (const child of Array.from(element.children)) observer.observe(child);
+    return () => observer.disconnect();
+  }, [conversationKey]);
+
   const onScroll = useCallback(() => {
     const element = ref.current;
     if (!element) return;

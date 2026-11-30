@@ -272,7 +272,7 @@ function NeedsYouPill() {
 function CollapsedTeamRail({ openerRef, onOpen, agents, attentionCount }: { openerRef: RefObject<HTMLButtonElement | null>; onOpen: () => void; agents: Agent[]; attentionCount: number }) {
   const previewAgents = agents.filter((agent) => !agent.hidden_at).slice(0, 3);
   return (
-    <nav className="relative z-20 hidden h-full w-12 shrink-0 border-r border-line bg-shell md:block min-[1100px]:hidden" aria-label="Collapsed teammate sidebar">
+    <nav className="relative z-20 hidden h-full w-12 shrink-0 border-r border-line bg-shell md:max-[1099px]:block" aria-label="Collapsed teammate sidebar">
       <button
         ref={openerRef}
         type="button"
