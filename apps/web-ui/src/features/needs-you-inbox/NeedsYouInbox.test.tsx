@@ -569,6 +569,32 @@ describe('LINE project confirmations', () => {
     });
     await waitFor(() => expect(screen.queryByText(/@mizu please start the checkout investigation./)).toBeNull());
   });
+  it('disables every LINE approval while one is resolving, like the Projects banner', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.data.projects = structuredClone(createDemoProjects());
+    daemon.data.pendingChannelActions = structuredClone(createDemoPendingChannelActions());
+    let release: () => void = () => undefined;
+    daemon.on('POST /api/channels/actions/line_action_pick/resolve', () => new Promise<Response>((resolve) => {
+      release = () => resolve(json({ ok: true }));
+    }));
+
+    await renderInbox();
+    await screen.findByText(/@mizu please start the checkout investigation./);
+    const approves = screen.getAllByRole('button', { name: /Approve and start/ });
+    expect(approves.length).toBeGreaterThan(1);
+    fireEvent.click(approves[0]);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_pick/resolve')).toHaveLength(1));
+
+    // Only the resolving card says "Approving…", but no other LINE approval looks clickable meanwhile.
+    expect(screen.getAllByRole('button', { name: /Approving…/ })).toHaveLength(1);
+    for (const button of screen.getAllByRole('button', { name: /Approve and start|Approving…/ })) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+    }
+    release();
+  });
+
   it('tracks a pull request manually from either URL syntax through the forge API', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [];

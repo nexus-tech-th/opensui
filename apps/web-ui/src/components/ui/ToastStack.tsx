@@ -60,7 +60,7 @@ export function ToastStack() {
       aria-label="Notifications"
       data-placement={fromTop ? 'top' : 'bottom'}
       className={cx(
-        'pointer-events-none fixed right-3 z-[58] flex w-[min(23rem,calc(100vw-1.5rem))] flex-col gap-2 md:right-5',
+        'pointer-events-none fixed right-3 z-[95] flex w-[min(23rem,calc(100vw-1.5rem))] flex-col gap-2 md:right-5',
         fromTop
           ? 'top-[calc(6.5rem+env(safe-area-inset-top))]'
           : 'bottom-[calc(4.5rem+env(safe-area-inset-bottom))] md:bottom-[calc(1.25rem+env(safe-area-inset-bottom))]',

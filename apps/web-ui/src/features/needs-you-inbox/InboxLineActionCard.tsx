@@ -3,24 +3,21 @@ import { BellRing, Check, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
 import { timeAgo } from '../../lib/utils';
 import type { Agent, PendingChannelActionRecord, ProjectSummary } from '../../types/protocol';
-import { pendingActionCandidates, pendingActionText, projectNameById } from '../projects/project-line';
-
-function lineActionLabel(action: PendingChannelActionRecord): string {
-  if (action.kind === 'pick_project') return 'project picker';
-  if (action.kind === 'confirm_project_start') return 'start confirmation';
-  return action.kind.replaceAll('_', ' ');
-}
+import { actionExpiryLabel, lineActionKindLabel, pendingActionCandidates, pendingActionText, projectNameById } from '../projects/project-line';
 
 interface InboxLineActionCardProps {
   action: PendingChannelActionRecord;
   projects: ProjectSummary[];
+  /** Any LINE action is resolving: the shared hook refuses a second one, so every card waits. */
   busy: boolean;
+  /** This card's own action is the one resolving. */
+  resolving?: boolean;
   agent?: Agent;
   onResolve: (action: PendingChannelActionRecord, decision: 'approve' | 'reject', projectId?: string) => Promise<boolean>;
 }
 
 /** LINE approvals arrive as opaque external user ids; the initial is an avatar, not part of the name. */
-export function InboxLineActionCard({ action, projects, busy, agent, onResolve }: InboxLineActionCardProps) {
+export function InboxLineActionCard({ action, projects, busy, resolving = false, agent, onResolve }: InboxLineActionCardProps) {
   const candidates = pendingActionCandidates(action);
   const candidatesKey = candidates.join('|');
   const [projectId, setProjectId] = useState(action.selected_project_id ?? candidates[0] ?? '');
@@ -32,7 +29,9 @@ export function InboxLineActionCard({ action, projects, busy, agent, onResolve }
   const canApprove = !busy && (!requiresProject || Boolean(projectId));
   const requester = action.requester_external_id?.trim() || 'LINE user';
   const requesterInitial = Array.from(requester)[0]?.toUpperCase() ?? 'L';
-  const label = lineActionLabel(action);
+  const label = lineActionKindLabel(action.kind);
+  const expiry = actionExpiryLabel(action.expires_at);
+  const prompt = pendingActionText(action).trim() || 'No task text was included.';
 
   return (
     <article className="card inbox-card p-3.5 md:p-4" aria-label={`LINE ${label}`} data-inbox-card={`line:${action.id}`} tabIndex={-1}>
@@ -57,9 +56,10 @@ export function InboxLineActionCard({ action, projects, busy, agent, onResolve }
               <span aria-hidden>·</span>
               <span className="shrink-0 whitespace-nowrap">{timeAgo(action.created_at)}</span>
             </span>
+            {expiry && <span className="chip" data-tone={expiry === 'expired' ? 'bad' : 'warn'}>{expiry.charAt(0).toUpperCase() + expiry.slice(1)}</span>}
           </div>
           <h3 className="mt-1.5 text-[14.5px] leading-snug font-semibold tracking-[-0.005em] break-words text-ink">
-            {pendingActionText(action)}
+            {prompt}
           </h3>
         </div>
       </div>
@@ -80,7 +80,7 @@ export function InboxLineActionCard({ action, projects, busy, agent, onResolve }
           )}
           <div className="grid w-full grid-cols-[minmax(0,1fr)_auto] gap-2 sm:ml-auto sm:flex sm:w-auto sm:flex-wrap sm:justify-end">
             <button type="button" disabled={!canApprove} onClick={() => void onResolve(action, 'approve', projectId || undefined)} className="cute-button min-h-11 justify-center whitespace-normal">
-              <Check className="size-4 shrink-0" /> {busy ? 'Approving…' : 'Approve and start'}
+              <Check className="size-4 shrink-0" /> {resolving ? 'Approving…' : 'Approve and start'}
             </button>
             <button type="button" disabled={busy} onClick={() => void onResolve(action, 'reject')} className="outline-button min-h-11 justify-center" data-tone="bad">
               <X className="size-4 shrink-0" /> Reject

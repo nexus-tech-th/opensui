@@ -793,7 +793,8 @@ export function NeedsYouInbox() {
                 key={action.id}
                 action={action}
                 projects={lineActions.projects}
-                busy={lineActions.resolvingId === action.id}
+                busy={lineActions.resolvingId !== null}
+                resolving={lineActions.resolvingId === action.id}
                 agent={state.agents.find((agent) => agent.id === action.agent_id)}
                 onResolve={lineActions.resolve}
               />
