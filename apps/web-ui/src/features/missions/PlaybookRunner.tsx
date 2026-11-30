@@ -80,7 +80,6 @@ const AUTH_CREDENTIAL = /\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})/gi;
 const SENSITIVE_LAST_WORDS = new Set(['secret', 'secrets', 'token', 'password', 'passwd', 'pwd', 'credential', 'credentials', 'authorization', 'cookie', 'bearer', 'apikey']);
 const SENSITIVE_LAST_PAIRS = new Set(['api key', 'access key', 'private key', 'secret key', 'session key', 'client secret', 'refresh token', 'access token']);
 const SENSITIVE_COMPACT_KEYS = new Set(['apikey', 'accesskey', 'privatekey', 'sessionkey', 'clientsecret', 'accesstoken', 'refreshtoken']);
-const AUTHORIZATION_PROSE_WORDS = new Set(['authentication', 'auth', 'token', 'tokens', 'header', 'headers', 'scheme', 'schemes', 'credential', 'credentials', 'authorization']);
 
 function keyWords(key: string): string[] {
   return key
@@ -99,17 +98,39 @@ export function isSensitiveInputKey(key: string): boolean {
   return SENSITIVE_LAST_WORDS.has(last) || SENSITIVE_LAST_PAIRS.has(pair) || SENSITIVE_COMPACT_KEYS.has(compact);
 }
 
-function looksLikeCredentialMaterial(token: string): boolean {
-  return token.length >= 8 && !AUTHORIZATION_PROSE_WORDS.has(token.toLowerCase());
+function stripTrailingSentencePunctuation(token: string): string {
+  return token.replace(/[.,;:!?)\]}'"]+$/u, '');
 }
 
-export function hasSecretShape(value: string): boolean {
-  if (SECRET_VALUE_SHAPE.test(value) || JWT_SHAPE.test(value) || MCP_TOKEN_SHAPE.test(value) || PSK_SHAPE.test(value)) return true;
+function isPlaceholderCredentialToken(token: string): boolean {
+  if (token.toLowerCase() === 'token') return true;
+  if (token.length >= 8 && new Set(token).size === 1) return true;
+  return (
+    (token.startsWith('${') && token.endsWith('}')) ||
+    (token.startsWith('<') && token.endsWith('>')) ||
+    (token.startsWith('{{') && token.endsWith('}}')) ||
+    (token.startsWith('%') && token.endsWith('%') && token.length > 2) ||
+    (token.startsWith('$') && token.length > 1 && /^[A-Za-z0-9_]+$/.test(token.slice(1)))
+  );
+}
+
+function usableAuthorizationToken(rawToken: string): boolean {
+  const token = stripTrailingSentencePunctuation(rawToken);
+  return token.length >= 8 && !isPlaceholderCredentialToken(token);
+}
+
+function hasAuthorizationCredentialShape(value: string): boolean {
   AUTH_CREDENTIAL.lastIndex = 0;
   for (let auth = AUTH_CREDENTIAL.exec(value); auth; auth = AUTH_CREDENTIAL.exec(value)) {
-    if (looksLikeCredentialMaterial(auth[1])) return true;
+    if (usableAuthorizationToken(auth[1])) return true;
   }
   return false;
+}
+
+// Intake is intentionally strict and has no prose exceptions: any Bearer/Basic token
+// of at least eight credential characters is rejected unless it is a placeholder.
+export function hasSecretShape(value: string): boolean {
+  return SECRET_VALUE_SHAPE.test(value) || JWT_SHAPE.test(value) || MCP_TOKEN_SHAPE.test(value) || PSK_SHAPE.test(value) || hasAuthorizationCredentialShape(value);
 }
 
 function vaultSecretRefId(value: string): string | null {
@@ -125,7 +146,8 @@ export function isVaultRef(value: unknown): boolean {
 
 function findRawSecretInInputs(value: unknown): string | null {
   if (typeof value === 'string') {
-    if (!isVaultRef(value) && hasSecretShape(value)) return 'raw credential value';
+    if (!isVaultRef(value) && hasAuthorizationCredentialShape(value)) return 'looks like an Authorization credential; use a vault reference or rephrase';
+    if (!isVaultRef(value) && hasSecretShape(value)) return 'raw credential value; use a vault reference';
     return null;
   }
   if (Array.isArray(value)) {

@@ -4,6 +4,7 @@ import { hasSecretShape, isSensitiveInputKey, isVaultRef } from './PlaybookRunne
 interface GuardVectors {
   sensitive_keys: { positive: string[]; negative: string[] };
   secret_values: { positive: string[]; negative: string[] };
+  authorization_intake: { positive: string[]; negative: string[] };
   vault_references: { valid: string[]; invalid: string[] };
 }
 
@@ -23,6 +24,12 @@ describe('shared playbook secret guard vectors', () => {
     const vectors = await loadVectors();
     for (const value of vectors.secret_values.positive) expect(hasSecretShape(value), value).toBe(true);
     for (const value of vectors.secret_values.negative) expect(hasSecretShape(value), value).toBe(false);
+  });
+
+  it('matches the strict documented authorization intake vectors', async () => {
+    const vectors = await loadVectors();
+    for (const value of vectors.authorization_intake.positive) expect(hasSecretShape(value), value).toBe(true);
+    for (const value of vectors.authorization_intake.negative) expect(hasSecretShape(value), value).toBe(false);
   });
 
   it('matches the documented vault-reference grammar vectors', async () => {

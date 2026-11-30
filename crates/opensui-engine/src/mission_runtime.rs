@@ -1221,9 +1221,12 @@ impl OrchestratorEngine {
         let now = Utc::now();
         let (mut run, initial_steps) = if let Some(run_id) = resume_run_id {
             let mut restored = self.mission_repo.get_playbook_run(run_id).await?;
-            let steps = restored
-                .emit_ready_steps(true, now)
-                .map_err(EngineError::Mission)?;
+            let mut steps = restored.replay_incomplete_steps();
+            steps.extend(
+                restored
+                    .emit_ready_steps(true, now)
+                    .map_err(EngineError::Mission)?,
+            );
             (restored, steps)
         } else {
             let mission_id = body

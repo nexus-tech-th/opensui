@@ -104,6 +104,14 @@ async fn playbook_run_rejects_raw_secret_inputs_without_echoing_values() {
             "plain-input-value-003",
         ),
         (
+            json!({"note": "Bearer authentication"}),
+            "Bearer authentication",
+        ),
+        (
+            json!({"ordinary": "Basic configuration"}),
+            "Basic configuration",
+        ),
+        (
             json!({"pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIBOcacarated\n-----END RSA PRIVATE KEY-----"}),
             "MIIBOcacarated",
         ),
@@ -172,7 +180,7 @@ async fn playbook_run_accepts_vault_secret_references() {
                     "max_tokens": 8000,
                     "secretary_name": "Ada",
                     "password_hint": "favorite trail",
-                    "note": "Bearer authentication is disabled"
+                    "note": "deployment notes"
                 }
             }),
         )
@@ -299,12 +307,6 @@ async fn legacy_empty_verify_run_fails_closed_and_stops() {
             config.commands.clear();
         }
     }
-    legacy_run.emitted_step_keys.clear();
-    legacy_run
-        .node_states
-        .get_mut("verify")
-        .unwrap()
-        .status = PlaybookNodeStatus::Pending;
     let checkpoint = legacy_run.checkpoint(now).unwrap();
     sqlx::query(
         "INSERT INTO playbook_runs (
@@ -351,6 +353,70 @@ async fn legacy_empty_verify_run_fails_closed_and_stops() {
     assert_eq!(error.as_deref(), Some("verification not configured"));
 }
 
+
+#[tokio::test]
+async fn interrupted_valid_verify_run_replays_ready_step_and_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
+    let playbook = engine
+        .create_playbook(
+            "interrupted-valid-verify",
+            "Interrupted Valid Verify",
+            "# Interrupted Valid Verify\n",
+        )
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    let ir: PlaybookIr = serde_json::from_value(verify_ir(&playbook.id, json!(["true"]))).unwrap();
+    let (interrupted_run, initial_steps) = PlaybookRun::start(ir, Default::default(), now).unwrap();
+    assert_eq!(initial_steps.len(), 1);
+    assert_eq!(
+        interrupted_run.node_states["verify"].status,
+        PlaybookNodeStatus::Ready
+    );
+    assert!(interrupted_run
+        .emitted_step_keys
+        .contains(&initial_steps[0].step_key));
+    let checkpoint = interrupted_run.checkpoint(now).unwrap();
+    sqlx::query(
+        "INSERT INTO playbook_runs (
+            id, mission_id, thread_id, playbook_id, playbook_version, ir_json, inputs_json,
+            status, checkpoint_json, outputs_json, error, started_at, finished_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)",
+    )
+    .bind(&interrupted_run.id)
+    .bind(None::<&str>)
+    .bind(None::<&str>)
+    .bind(&interrupted_run.ir.id)
+    .bind(&interrupted_run.ir.version)
+    .bind(serde_json::to_string(&interrupted_run.ir).unwrap())
+    .bind(serde_json::to_string(&interrupted_run.inputs).unwrap())
+    .bind(interrupted_run.status.as_str())
+    .bind(serde_json::to_string(&checkpoint).unwrap())
+    .bind(serde_json::to_string(&interrupted_run.outputs).unwrap())
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let resumed = engine
+        .run_playbook(
+            &playbook.id,
+            &json!({ "run_id": interrupted_run.id, "repo_path": tmp.path() }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed["status"], "COMPLETED");
+    assert_eq!(resumed["executed_nodes"], json!(["verify"]));
+    let status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id = ?")
+        .bind(&interrupted_run.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "COMPLETED");
+}
 
 #[tokio::test]
 async fn malformed_inline_ir_error_is_pathed_and_does_not_echo_values() {

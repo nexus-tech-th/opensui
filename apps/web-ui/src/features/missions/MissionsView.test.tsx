@@ -415,7 +415,7 @@ describe('interactive playbook runner', () => {
     await renderLive(<PlaybooksView />);
     fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
     const inputs = screen.getByLabelText(/JSON inputs/);
-    fireEvent.change(inputs, { target: { value: '{"deploy_token":"opensui-secret://sec_123","token_budget":5000,"max_tokens":8000,"secretary_name":"Ada","password_hint":"trail","note":"Bearer authentication is disabled"}' } });
+    fireEvent.change(inputs, { target: { value: '{"deploy_token":"opensui-secret://sec_123","token_budget":5000,"max_tokens":8000,"secretary_name":"Ada","password_hint":"trail","note":"deployment notes"}' } });
     fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
     expect(await screen.findByText('run run_first')).toBeTruthy();
 
@@ -424,6 +424,14 @@ describe('interactive playbook runner', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.queryByText('run run_first')).toBeNull();
+    expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
+
+    // Strict intake has no prose exceptions for authorization-shaped values.
+    fireEvent.change(inputs, { target: { value: '{"note":"Bearer authentication"}' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
+    const authAlert = await screen.findByRole('alert');
+    expect(authAlert.textContent).toContain('Authorization credential');
+    expect(authAlert.textContent).not.toContain('Bearer authentication');
     expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
 
     // A secret-shaped key is reported without echoing that key back into the DOM.

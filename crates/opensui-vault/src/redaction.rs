@@ -17,11 +17,7 @@ pub fn has_minimum_secret_entropy(secret: &str) -> bool {
     let trimmed = secret.trim();
     trimmed.len() >= MIN_SECRET_NON_WS_CHARS
         && secret.len() <= MAX_SECRET_BYTES
-        && trimmed
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .count()
-            >= MIN_SECRET_NON_WS_CHARS
+        && trimmed.chars().filter(|ch| !ch.is_whitespace()).count() >= MIN_SECRET_NON_WS_CHARS
 }
 
 /// Centralized redaction registry. Registered secret literals (plus common encodings)
@@ -77,7 +73,7 @@ impl RedactionRegistry {
         // Instead, ALL match byte-ranges from registered literals AND built-in regexes
         // are collected against the ORIGINAL input, sorted, merged (overlapping AND
         // adjacent spans unify into one), and each merged span is replaced exactly once.
-        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = pem_private_key_spans(input);
         for regex in builtin_regexes() {
             for m in regex.find_iter(input) {
                 if m.start() < m.end() {
@@ -85,7 +81,7 @@ impl RedactionRegistry {
                 }
             }
         }
-        spans.extend(auth_credential_spans(input));
+        spans.extend(transcript_auth_credential_spans(input));
         {
             let guard = self.patterns.read().expect("redaction lock");
             for pat in guard.iter() {
@@ -147,6 +143,7 @@ impl RedactionRegistry {
             return true;
         }
         strict_input_secret_regex().is_match(input)
+            || !strict_intake_auth_credential_spans(input).is_empty()
     }
 }
 
@@ -160,6 +157,45 @@ fn strict_input_secret_regex() -> &'static Regex {
     })
 }
 
+fn pem_begin_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----").expect("pem begin regex")
+    })
+}
+
+/// Byte spans of PEM private-key material. A block is complete only when the END label
+/// exactly matches its BEGIN label. An unterminated or mismatched block is secret through
+/// the end of the input: malformed key material must fail closed rather than leak.
+fn pem_private_key_spans(input: &str) -> Vec<(usize, usize)> {
+    pem_begin_regex()
+        .captures_iter(input)
+        .map(|captures| {
+            let whole = captures.get(0).expect("pem begin match");
+            let label = captures.get(1).expect("pem label").as_str();
+            let end_marker = format!("-----END {label}-----");
+            let search_from = whole.end();
+            let end = input[search_from..]
+                .find(&end_marker)
+                .map(|idx| search_from + idx + end_marker.len())
+                .unwrap_or(input.len());
+            (whole.start(), end)
+        })
+        .collect()
+}
+
+fn unclosed_pem_begin_index(input: &str) -> Option<usize> {
+    for captures in pem_begin_regex().captures_iter(input) {
+        let whole = captures.get(0).expect("pem begin match");
+        let label = captures.get(1).expect("pem label").as_str();
+        let end_marker = format!("-----END {label}-----");
+        if !input[whole.end()..].contains(&end_marker) {
+            return Some(whole.start());
+        }
+    }
+    None
+}
+
 fn auth_credential_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -168,31 +204,135 @@ fn auth_credential_regex() -> &'static Regex {
     })
 }
 
-fn looks_like_credential_material(token: &str) -> bool {
-    token.len() >= 8
-        && !matches!(
-            token.to_ascii_lowercase().as_str(),
-            "authentication"
-                | "auth"
-                | "token"
-                | "tokens"
-                | "header"
-                | "headers"
-                | "scheme"
-                | "schemes"
-                | "credential"
-                | "credentials"
-                | "authorization"
+// Authorization credentials intentionally have two policies. INTAKE (playbook run
+// inputs, inline IR, and every structured value that would be persisted) is strict:
+// `Bearer|Basic` plus a non-placeholder token of at least eight credential-alphabet
+// characters is rejected in either letter case, after stripping trailing sentence
+// punctuation, with no prose exceptions. TRANSCRIPT/LOG redaction is narrower: header
+// or assignment context and whole-line `<scheme> <token>` uses the same non-placeholder
+// threshold; elsewhere a token must look machine-generated (digit, mixed case, inner
+// `-_.~+/=`, or length >= 24). Known limitation: a purely alphabetic token under 24
+// characters embedded in free prose is not redacted in transcripts, but it is still
+// rejected at intake.
+fn strip_trailing_sentence_punctuation(token: &str) -> &str {
+    token.trim_end_matches(|ch| {
+        matches!(
+            ch,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\'' | '"'
         )
+    })
 }
 
-fn auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
+fn is_placeholder_credential_token(token: &str) -> bool {
+    if token.eq_ignore_ascii_case("token") {
+        return true;
+    }
+    let mut chars = token.chars();
+    if let Some(first) = chars.next() {
+        if token.len() >= 8 && chars.all(|ch| ch == first) {
+            return true;
+        }
+    }
+    let placeholder_bounds = (token.starts_with("${") && token.ends_with('}'))
+        || (token.starts_with('<') && token.ends_with('>'))
+        || (token.starts_with("{{") && token.ends_with("}}"))
+        || (token.starts_with('%') && token.ends_with('%') && token.len() > 2);
+    let env_var = token.starts_with('$')
+        && token.len() > 1
+        && token[1..]
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    placeholder_bounds || env_var
+}
+
+fn usable_auth_token(raw_token: &str) -> Option<&str> {
+    let token = strip_trailing_sentence_punctuation(raw_token);
+    (token.len() >= 8 && !is_placeholder_credential_token(token)).then_some(token)
+}
+
+fn strict_intake_auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
     auth_credential_regex()
         .captures_iter(input)
         .filter_map(|captures| {
             let token = captures.get(1)?;
-            looks_like_credential_material(token.as_str())
-                .then(|| captures.get(0).map(|m| (m.start(), m.end())))?
+            usable_auth_token(token.as_str())
+                .and_then(|_| captures.get(0))
+                .map(|m| (m.start(), m.end()))
+        })
+        .collect()
+}
+
+fn has_inner_credential_punctuation(token: &str) -> bool {
+    token.char_indices().any(|(idx, ch)| {
+        idx > 0
+            && idx + ch.len_utf8() < token.len()
+            && matches!(ch, '-' | '_' | '.' | '~' | '+' | '/' | '=')
+    })
+}
+
+fn machine_generated_auth_token(token: &str) -> bool {
+    token.len() >= 24
+        || token.chars().any(|ch| ch.is_ascii_digit())
+        || (token.chars().any(|ch| ch.is_ascii_lowercase())
+            && token.chars().any(|ch| ch.is_ascii_uppercase()))
+        || has_inner_credential_punctuation(token)
+}
+
+fn vowel_light_token(token: &str) -> bool {
+    let letters = token.chars().filter(|ch| ch.is_ascii_alphabetic()).count();
+    letters > 0
+        && token.chars().filter(|ch| ch.is_ascii_alphabetic()).count() == token.chars().count()
+        && token
+            .chars()
+            .filter(|ch| matches!(ch.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u'))
+            .count()
+            * 10
+            < letters * 3
+}
+
+fn line_bounds(input: &str, start: usize, end: usize) -> (usize, usize) {
+    let line_start = input[..start].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+    let line_end = input[end..]
+        .find('\n')
+        .map(|idx| end + idx)
+        .unwrap_or(input.len());
+    (line_start, line_end)
+}
+
+fn authorization_header_context(input: &str, start: usize) -> bool {
+    let (line_start, _) = line_bounds(input, start, start);
+    let prefix = &input[line_start..start];
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?i)authorization"?\s*[:=]\s*["']?$"#).expect("authorization context regex")
+    });
+    re.is_match(prefix)
+}
+
+fn whole_line_credential_context(input: &str, start: usize, end: usize) -> bool {
+    let (line_start, line_end) = line_bounds(input, start, end);
+    input[line_start..start].trim().is_empty() && input[end..line_end].trim().is_empty()
+}
+
+fn transcript_auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
+    auth_credential_regex()
+        .captures_iter(input)
+        .filter_map(|captures| {
+            let raw_token = captures.get(1)?;
+            let token = usable_auth_token(raw_token.as_str())?;
+            let whole = captures.get(0)?;
+            let in_header = authorization_header_context(input, whole.start());
+            // A trailing punctuation character means the line is prose, not an exact
+            // standalone credential line. For genuinely standalone lines, consonant-heavy
+            // lowercase/uppercase tokens such as qzwfjrlpxvmc are still treated as
+            // machine material while vowel-rich English words remain prose.
+            let exact_whole_line = raw_token.as_str() == token
+                && whole_line_credential_context(input, whole.start(), whole.end());
+            let redact = in_header
+                || (exact_whole_line
+                    && (machine_generated_auth_token(token) || vowel_light_token(token)))
+                || (!in_header && !exact_whole_line && machine_generated_auth_token(token));
+            redact.then_some((whole.start(), whole.end()))
         })
         .collect()
 }
@@ -228,7 +368,10 @@ fn normalize_secret_key(key: &str) -> String {
 
 pub fn is_sensitive_secret_key(key: &str) -> bool {
     let normalized = normalize_secret_key(key);
-    let words: Vec<&str> = normalized.split('_').filter(|word| !word.is_empty()).collect();
+    let words: Vec<&str> = normalized
+        .split('_')
+        .filter(|word| !word.is_empty())
+        .collect();
     let compact: String = key
         .chars()
         .filter(char::is_ascii_alphanumeric)
@@ -303,10 +446,7 @@ pub fn is_vault_secret_ref(s: &str) -> bool {
     vault_secret_ref_id(s).is_some()
 }
 
-pub fn contains_raw_secret_field(
-    value: &serde_json::Value,
-    redaction: &RedactionRegistry,
-) -> bool {
+pub fn contains_raw_secret_field(value: &serde_json::Value, redaction: &RedactionRegistry) -> bool {
     match value {
         serde_json::Value::String(s) => redaction.contains_secret_shape(s),
         serde_json::Value::Object(map) => map.iter().any(|(key, val)| {
@@ -334,8 +474,26 @@ pub(crate) const MAX_PENDING_BYTES: usize = 64 * 1024;
 /// Builtin key-shape prefixes whose presence in an overlarge buffer marks the content
 /// as suspect even before the full regex shape completes.
 const KEY_PREFIXES: &[&str] = &[
-    "sk-ant-", "sk-", "eyJ", "AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-    "xoxa-", "xoxb-", "xoxp-", "xoxo-", "xoxs-", "xoxr-", "xoxc-", "xoxd-", "xoxe-", "xoxe.",
+    "sk-ant-",
+    "sk-",
+    "eyJ",
+    "AKIA",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxa-",
+    "xoxb-",
+    "xoxp-",
+    "xoxo-",
+    "xoxs-",
+    "xoxr-",
+    "xoxc-",
+    "xoxd-",
+    "xoxe-",
+    "xoxe.",
 ];
 
 /// Incremental redactor for streamed text. Token deltas can split a secret across
@@ -536,11 +694,17 @@ impl StreamingRedactor {
         let suspect = self.unclosed_pem_clamp().is_some()
             || introducer_span > 0
             || introducer_before_run
-            || builtin_regexes().iter().any(|re| re.is_match(&self.pending))
-            || KEY_PREFIXES.iter().any(|prefix| self.pending.contains(prefix))
+            || builtin_regexes()
+                .iter()
+                .any(|re| re.is_match(&self.pending))
+            || KEY_PREFIXES
+                .iter()
+                .any(|prefix| self.pending.contains(prefix))
             || {
                 let guard = self.registry.patterns.read().expect("redaction lock");
-                guard.iter().any(|pat| !pat.is_empty() && self.pending.contains(pat.as_str()))
+                guard
+                    .iter()
+                    .any(|pat| !pat.is_empty() && self.pending.contains(pat.as_str()))
             };
 
         if suspect {
@@ -612,6 +776,11 @@ impl StreamingRedactor {
                     }
                 }
             }
+            for (start, secret_end) in pem_private_key_spans(&self.pending) {
+                if start < end && secret_end > end {
+                    end = end.min(start);
+                }
+            }
             for regex in builtin_regexes() {
                 for m in regex.find_iter(&self.pending) {
                     if m.start() < end && m.end() > end {
@@ -636,6 +805,11 @@ impl StreamingRedactor {
         self.swallowing_secret_token = false;
         self.pem_end_tail.clear();
         let rest = std::mem::take(&mut self.pending);
+        if let Some(begin) = unclosed_pem_begin_index(&rest) {
+            let mut emission = self.registry.redact_text(&rest[..begin]);
+            emission.push_str("[REDACTED_SECRET]");
+            return emission;
+        }
         self.registry.redact_text(&rest)
     }
 
@@ -663,20 +837,7 @@ impl StreamingRedactor {
     /// until the END marker arrives (at which point the built-in PEM regex has already
     /// redacted the complete block).
     fn unclosed_pem_clamp(&self) -> Option<usize> {
-        let begin = self.pending.rfind("-----BEGIN ")?;
-        let after = &self.pending[begin..];
-        // The block is closed only by a COMPLETE END marker line (`-----END ...-----`).
-        // A partially arrived `-----END ` prefix must NOT release the clamp: the redaction
-        // regex can only match once the whole marker is present, and push() redacts the
-        // whole buffer before this clamp is consulted, so a completed block is already
-        // `[REDACTED_SECRET]` and no BEGIN remains at all.
-        if let Some(end_start) = after.find("-----END ") {
-            let tail = &after[end_start + "-----END ".len()..];
-            if tail.contains("-----") {
-                return None;
-            }
-        }
-        Some(begin)
+        unclosed_pem_begin_index(&self.pending)
     }
 
     /// Bytes currently held back for potential secret completion. Exposed for tests.
@@ -695,9 +856,17 @@ impl StreamingRedactor {
         // is only ever emitted once a whitespace boundary proves it complete.
         let mut hold = trailing_non_whitespace_run(&self.pending);
 
-        // A trailing fragment of a PEM BEGIN marker ("---", "-----BEGIN PRIVA...") can
-        // still grow into a key block header, so hold back any proper-prefix suffix of it.
-        hold = hold.max(proper_prefix_suffix_len(buf, b"-----BEGIN "));
+        // A trailing fragment of a PEM BEGIN marker or header can still grow into a key
+        // block. Hold the whole fragment, including the exact whitespace-terminated
+        // `-----BEGIN ` prefix; emitting that prefix would strip the context needed by
+        // the unclosed-block clamp when the label arrives in a later chunk.
+        hold = hold.max(prefix_suffix_suffix_len_ci(buf, b"-----BEGIN "));
+        if let Some(begin) = self.pending.rfind("-----BEGIN ") {
+            let fragment = &self.pending[begin..];
+            if !pem_begin_regex().is_match(fragment) {
+                hold = hold.max(self.pending.len() - begin);
+            }
+        }
         // Trailing credential introducers can precede a built-in bearer/psk match. The
         // introducer is held back even at FULL length (`1..=len`, not just proper
         // prefixes): emitting `"Bearer "` before the token chunk arrives would strip the
@@ -792,9 +961,8 @@ const MAX_PEM_END_TAIL_BYTES: usize = 512;
 
 fn pem_end_marker_end(haystack: &str) -> Option<usize> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("pem end regex")
-    });
+    let re = RE
+        .get_or_init(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("pem end regex"));
     re.find(haystack).map(|m| m.end())
 }
 
@@ -909,8 +1077,6 @@ fn builtin_regexes() -> &'static [Regex] {
     static RE: OnceLock<Vec<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         [
-            // PEM private key blocks, including multiline bodies.
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
             // JWTs (header payloads conventionally begin eyJ).
             r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
             // Anthropic/OpenAI keys.
@@ -997,7 +1163,10 @@ mod tests {
                 !out.contains(secret),
                 "chunk size {chunk_size} leaked secret: {out}"
             );
-            assert!(out.contains("[REDACTED_SECRET]"), "chunk size {chunk_size}: {out}");
+            assert!(
+                out.contains("[REDACTED_SECRET]"),
+                "chunk size {chunk_size}: {out}"
+            );
             assert!(out.contains("prefix text"), "{out}");
             assert!(out.contains("suffix text"), "{out}");
         }
@@ -1010,7 +1179,10 @@ mod tests {
         let input = format!("the key is {key} done ");
         let out = streamed_output(&reg, &input, 1);
         assert!(!out.contains(key), "leaked builtin key: {out}");
-        assert!(!out.contains("abcdef1234567890"), "partial key material leaked: {out}");
+        assert!(
+            !out.contains("abcdef1234567890"),
+            "partial key material leaked: {out}"
+        );
         assert!(out.contains("[REDACTED_SECRET]"), "{out}");
     }
 
@@ -1022,7 +1194,10 @@ mod tests {
         // "mys" is a proper prefix of the registered secret: nothing may be emitted
         // because the next chunk could complete the secret.
         let emitted = redactor.push("tell mys");
-        assert!(!emitted.contains("mys"), "partial secret prefix emitted: {emitted}");
+        assert!(
+            !emitted.contains("mys"),
+            "partial secret prefix emitted: {emitted}"
+        );
         assert!(redactor.pending_len() >= 3);
         let mut out = emitted;
         out.push_str(&redactor.push("ecretvalue and more "));
@@ -1134,10 +1309,7 @@ mod tests {
             !all.contains("moretailwithoutendmarker"),
             "unclosed tail leaked at finish: {all:?}"
         );
-        assert!(
-            !all.contains("QUJDREVGR0h"),
-            "base64 body leaked: {all:?}"
-        );
+        assert!(!all.contains("QUJDREVGR0h"), "base64 body leaked: {all:?}");
         assert_eq!(
             all, "[REDACTED_SECRET]",
             "unterminated PEM stream must be exactly one marker: {all:?}"
@@ -1161,10 +1333,7 @@ mod tests {
         );
         all.push_str(&redactor.push(" "));
         all.push_str(&redactor.finish());
-        assert!(
-            !all.contains(token),
-            "raw token chars leaked: {all:?}"
-        );
+        assert!(!all.contains(token), "raw token chars leaked: {all:?}");
         // No tail fragment of the token may survive either.
         for frag in ["abcdef", "1234567890", "cdef1234"] {
             assert!(!all.contains(frag), "token fragment {frag} leaked: {all:?}");
@@ -1197,7 +1366,10 @@ mod tests {
             "suspect overflow must emit a redaction marker"
         );
         // Stream shape: exactly one marker followed by the terminating whitespace.
-        assert_eq!(all, "[REDACTED_SECRET] ", "unexpected stream shape: {all:?}");
+        assert_eq!(
+            all, "[REDACTED_SECRET] ",
+            "unexpected stream shape: {all:?}"
+        );
     }
 
     /// P1 R3g: the post-drain memory bound is unconditional — even when a small benign
@@ -1385,13 +1557,20 @@ mod tests {
         for chunk in ["Bearer  ", "abcdef123456", "7890", " "] {
             let out = redactor.push(chunk);
             assert!(
-                !out.contains(token) && !(chunk != " " && !out.is_empty() && token.contains(chunk) && out.contains(chunk)),
+                !out.contains(token)
+                    && !(chunk != " "
+                        && !out.is_empty()
+                        && token.contains(chunk)
+                        && out.contains(chunk)),
                 "raw token material emitted for chunk {chunk:?}: {out:?}"
             );
             all.push_str(&out);
         }
         all.push_str(&redactor.finish());
-        assert!(!all.contains(token), "reassembled stream leaks token: {all:?}");
+        assert!(
+            !all.contains(token),
+            "reassembled stream leaks token: {all:?}"
+        );
         assert!(
             !all.contains("7890"),
             "premature redaction leaked the token remainder: {all:?}"
@@ -1414,10 +1593,7 @@ mod tests {
         let spaces = " ".repeat(65);
         for chunk in ["Bearer", spaces.as_str(), token, " "] {
             let out = redactor.push(chunk);
-            assert!(
-                !out.contains(token),
-                "raw token emitted for chunk: {out:?}"
-            );
+            assert!(!out.contains(token), "raw token emitted for chunk: {out:?}");
             all.push_str(&out);
             if !all.contains("[REDACTED_SECRET]") {
                 assert!(
@@ -1427,7 +1603,10 @@ mod tests {
             }
         }
         all.push_str(&redactor.finish());
-        assert!(!all.contains(token), "reassembled stream leaks token: {all:?}");
+        assert!(
+            !all.contains(token),
+            "reassembled stream leaks token: {all:?}"
+        );
         assert!(
             all.contains("[REDACTED_SECRET]"),
             "65-space bearer token was not redacted: {all:?}"
@@ -1541,7 +1720,10 @@ mod tests {
             );
             all.push_str(&chunk);
         }
-        assert!(!all.contains(token), "reassembled stream leaks token: {all:?}");
+        assert!(
+            !all.contains(token),
+            "reassembled stream leaks token: {all:?}"
+        );
         assert!(
             all.contains("[REDACTED_SECRET]"),
             "split basic credential was not redacted: {all:?}"
@@ -1616,14 +1798,85 @@ mod tests {
             for piece in chars.chunks(size) {
                 let chunk: String = piece.iter().collect();
                 let emitted = redactor.push(&chunk);
-                assert!(!emitted.contains(secret), "mid-stream unicode leak: {emitted}");
+                assert!(
+                    !emitted.contains(secret),
+                    "mid-stream unicode leak: {emitted}"
+                );
                 out.push_str(&emitted);
             }
             out.push_str(&redactor.finish());
-            assert!(!out.contains(secret), "unicode secret leaked at chunk {size}: {out}");
+            assert!(
+                !out.contains(secret),
+                "unicode secret leaked at chunk {size}: {out}"
+            );
             assert!(
                 out.contains("[REDACTED_SECRET]"),
                 "redaction marker missing at chunk {size}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn pem_below_cap_unterminated_and_mismatched_end_fail_closed_one_shot() {
+        let reg = RedactionRegistry::new();
+        for pem in [
+            "-----BEGIN PRIVATE KEY-----
+SECRETKEYMATERIAL123456
+",
+            "-----BEGIN PRIVATE KEY-----
+SECRETKEYMATERIAL123456
+-----END BOGUS-----
+",
+            "-----BEGIN PRIVATE KEY-----
+SECRETKEYMATERIAL123456
+-----END RSA PRIVATE KEY-----
+",
+        ] {
+            let redacted = reg.redact_text(pem);
+            assert!(
+                !redacted.contains("SECRETKEYMATERIAL123456"),
+                "malformed PEM body survived one-shot redaction: {redacted:?}"
+            );
+            assert!(
+                redacted.contains("[REDACTED_SECRET]"),
+                "malformed PEM was not redacted one-shot: {redacted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pem_below_cap_unterminated_and_mismatched_end_fail_closed_streaming() {
+        for pem in [
+            "-----BEGIN PRIVATE KEY-----
+SECRETKEYMATERIAL123456
+",
+            "-----BEGIN PRIVATE KEY-----
+SECRETKEYMATERIAL123456
+-----END BOGUS-----
+",
+            "-----BEGIN PRIVATE KEY-----
+SECRETKEYMATERIAL123456
+-----END RSA PRIVATE KEY-----
+",
+        ] {
+            let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+            let mut all = String::new();
+            for line in pem.split_inclusive('\n') {
+                let out = redactor.push(line);
+                assert!(
+                    !out.contains("SECRETKEYMATERIAL123456"),
+                    "PEM body emitted mid-stream: {out:?}"
+                );
+                all.push_str(&out);
+            }
+            all.push_str(&redactor.finish());
+            assert!(
+                !all.contains("SECRETKEYMATERIAL123456"),
+                "reassembled stream leaks malformed PEM body: {all:?}"
+            );
+            assert!(
+                all.contains("[REDACTED_SECRET]"),
+                "malformed PEM stream missing redaction marker: {all:?}"
             );
         }
     }
@@ -1748,12 +2001,57 @@ mod tests {
                 "expected benign value {value}"
             );
         }
+        for value in vectors["authorization_intake"]["positive"]
+            .as_array()
+            .expect("positive authorization intake values")
+        {
+            let value = value.as_str().unwrap();
+            assert!(
+                redaction.contains_secret_shape(value),
+                "strict intake must reject {value}"
+            );
+        }
+        for value in vectors["authorization_intake"]["negative"]
+            .as_array()
+            .expect("negative authorization intake values")
+        {
+            let value = value.as_str().unwrap();
+            assert!(
+                !redaction.contains_secret_shape(value),
+                "strict intake must allow placeholder/benign value {value}"
+            );
+        }
+        for value in vectors["transcript_redaction"]["positive"]
+            .as_array()
+            .expect("positive transcript redaction values")
+        {
+            let value = value.as_str().unwrap();
+            assert_ne!(
+                redaction.redact_text(value),
+                value,
+                "transcript policy must redact {value}"
+            );
+        }
+        for value in vectors["transcript_redaction"]["negative"]
+            .as_array()
+            .expect("negative transcript redaction values")
+        {
+            let value = value.as_str().unwrap();
+            assert_eq!(
+                redaction.redact_text(value),
+                value,
+                "transcript policy must leave prose/placeholders unchanged: {value}"
+            );
+        }
         for reference in vectors["vault_references"]["valid"]
             .as_array()
             .expect("valid vault references")
         {
             let reference = reference.as_str().unwrap();
-            assert!(is_vault_secret_ref(reference), "expected vault ref {reference}");
+            assert!(
+                is_vault_secret_ref(reference),
+                "expected vault ref {reference}"
+            );
         }
         for reference in vectors["vault_references"]["invalid"]
             .as_array()
@@ -1763,18 +2061,6 @@ mod tests {
             assert!(
                 !is_vault_secret_ref(reference),
                 "expected invalid vault ref {reference}"
-            );
-        }
-
-        for (value, token) in [
-            ("Bearer qzwfjrlpxvmc", "qzwfjrlpxvmc"),
-            ("basic QZWFJRLPXVMC", "QZWFJRLPXVMC"),
-        ] {
-            let redacted = redaction.redact_text(value);
-            assert_ne!(redacted, value, "single-case credential was not redacted");
-            assert!(
-                !redacted.contains(token),
-                "single-case credential token survived redaction: {redacted}"
             );
         }
     }
@@ -1797,6 +2083,8 @@ mod tests {
             serde_json::json!({"note": "xoxe-123456789012-abcdefghijklmn"}),
             serde_json::json!({"note": "xoxe.xoxp-123456789012-abcdefghijklmn"}),
             serde_json::json!({"\x78oxb-123456789012-123456789012-abcdefghijklmn": "ordinary"}),
+            serde_json::json!({"note": "Bearer authentication"}),
+            serde_json::json!({"ordinary": "Basic configuration"}),
         ] {
             assert!(
                 contains_raw_secret_field(&bad, &redaction),
@@ -1811,8 +2099,6 @@ mod tests {
             serde_json::json!({"token_budget": 5000, "max_tokens": 8000}),
             serde_json::json!({"secretary_name": "Ada", "keyboard_layout": "us"}),
             serde_json::json!({"password_hint": "favorite trail"}),
-            serde_json::json!({"note": "Bearer authentication is disabled"}),
-            serde_json::json!({"note": "Basic authentication is disabled"}),
         ] {
             assert!(
                 !contains_raw_secret_field(&ok, &redaction),

@@ -980,7 +980,7 @@ impl PlaybookRun {
         Ok((run, steps))
     }
 
-    fn replay_incomplete_steps(&self) -> Vec<PlaybookStepIntent> {
+    pub fn replay_incomplete_steps(&self) -> Vec<PlaybookStepIntent> {
         self.ir
             .topological_order()
             .unwrap_or_default()
