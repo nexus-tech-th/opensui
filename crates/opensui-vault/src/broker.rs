@@ -788,9 +788,9 @@ impl SecretBroker {
                 StoreRollbackOutcome::RolledBack
             }
             Err(error) => {
-                if pending_restored
-                    || matches!(error, AtomicWriteError::PostPublicationDirectorySync)
-                {
+                // Live reconciliation uses this map as the visible snapshot. A durable
+                // intent still needs to remove the ciphertext if rollback never renamed.
+                if matches!(error, AtomicWriteError::PostPublicationDirectorySync) {
                     entries.remove(id);
                 }
                 if pending_restored {
@@ -995,6 +995,8 @@ impl SecretBroker {
 
     /// Reconcile an uncertain failed store by removing any ciphertext that may have been
     /// published for it. The opaque handle never grants redemption of the secret.
+    /// Both success values confirm durable absence. A pending journal can complete
+    /// removal before the explicit lookup and therefore yield `false`.
     pub fn reconcile_uncertain_store(
         &self,
         handle: &VaultRecoveryHandle,
@@ -2145,6 +2147,11 @@ mod tests {
             SecretBroker::new_file_backed(&key, &entries, RedactionRegistry::new()).unwrap();
         assert!(memory_entry_keys(&reopened).contains(&secret_id));
         let persisted_handle = VaultRecoveryHandle::from_token(handle.as_str().to_owned());
+        assert!(matches!(
+            SecretBroker::new(RedactionRegistry::new())
+                .reconcile_uncertain_store(&persisted_handle),
+            Err(VaultError::InvalidRecoveryHandle)
+        ));
         assert!(reopened
             .reconcile_uncertain_store(&persisted_handle)
             .unwrap());
@@ -2156,6 +2163,61 @@ mod tests {
             reopened.reconcile_uncertain_store(&VaultRecoveryHandle::from_token("not-a-handle")),
             Err(VaultError::InvalidRecoveryHandle)
         ));
+    }
+
+    #[test]
+    fn pending_store_rewrites_visible_ciphertext_after_an_unpublished_rollback() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for restart_first in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let key = temp.path().join("master.key");
+            let path = temp.path().join("entries.json");
+            let open =
+                || SecretBroker::new_file_backed(&key, &path, RedactionRegistry::new()).unwrap();
+            let mut broker = open();
+            let scope = SecretScope {
+                thread_id: "fixture".into(),
+                agent_id: "app".into(),
+                label: "key".into(),
+            };
+            let neighbor = broker
+                .store_secret(scope.clone(), "fixture-neighbor", Duration::hours(1), false)
+                .unwrap();
+            broker.entries_write_calls.store(0, SeqCst);
+            broker.fail_directory_sync.store(true, SeqCst);
+            broker.fail_entries_pre_publication_on_call.store(2, SeqCst);
+            assert!(matches!(
+                broker.store_secret(
+                    scope.clone(),
+                    "fixture-unreturned",
+                    Duration::hours(1),
+                    false
+                ),
+                Err(VaultError::PersistenceUncertain)
+            ));
+            let journal = broker.read_mutation_journal().unwrap().unwrap();
+            assert_eq!(journal.state, MutationJournalState::Pending);
+            assert!(memory_entry_keys(&broker).contains(&journal.secret_id));
+            assert_memory_matches_snapshot(&broker, &path);
+            if restart_first {
+                drop(broker);
+                broker = open();
+            } else {
+                broker.fail_directory_sync.store(false, SeqCst);
+            }
+            assert_eq!(
+                broker.resolve_secret(&neighbor, &scope).unwrap(),
+                "fixture-neighbor"
+            );
+            assert_eq!(memory_entry_keys(&broker), [neighbor.id.clone()]);
+            assert_memory_matches_snapshot(&broker, &path);
+            assert_eq!(
+                broker.read_mutation_journal().unwrap().unwrap().state,
+                MutationJournalState::Settled
+            );
+            drop(broker);
+            assert_eq!(memory_entry_keys(&open()), [neighbor.id]);
+        }
     }
 
     #[test]
