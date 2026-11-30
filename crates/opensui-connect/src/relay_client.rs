@@ -42,6 +42,8 @@ pub type RelayRpcHandler =
     Arc<dyn Fn(String, Vec<u8>) -> BoxedConnectFuture<Vec<u8>> + Send + Sync>;
 pub type PairingApprovalHandler =
     Arc<dyn Fn(RemotePairingApprovalRequest) -> BoxedConnectFuture<bool> + Send + Sync>;
+pub type PairingEnrollmentOutcomeHandler =
+    Arc<dyn Fn(String, bool) -> BoxedConnectFuture<()> + Send + Sync>;
 
 type ConnectWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -179,6 +181,7 @@ pub struct RelayClientConfig {
     pub parent_scopes: Vec<String>,
     pub rpc_handler: RelayRpcHandler,
     pub pairing_approver: PairingApprovalHandler,
+    pub pairing_enrollment_outcome: Option<PairingEnrollmentOutcomeHandler>,
     pub initial_reconnect_delay: Duration,
     pub max_reconnect_delay: Duration,
     pub max_reconnect_attempts: Option<u32>,
@@ -780,35 +783,42 @@ async fn authenticate_pairing_device(
     if !approval {
         return Err(ConnectError::RemoteDeviceRejected);
     }
+    let pairing_session_id_for_outcome = hello.pairing_session_id.clone();
+    let enrollment_result: ConnectResult<AuthenticatedDevice> = async {
     let enrollment = config.pairing_engine.complete_remote_noise_enrollment(
-        &config.identity,
-        RemoteNoiseEnrollmentInput {
-            pairing_session_id: hello.pairing_session_id,
-            environment_id: config.environment_id.clone(),
-            device: hello.device,
-            requested_scopes: hello.requested_scopes,
-            parent_scopes: config.parent_scopes.clone(),
-            transcript_hash,
-            handshake_sas: sas,
-            host_approved_sas: transport.sas(),
-            device_expires_at: None,
-        },
-    )?;
-    if enrollment.sas != transport.sas() {
-        return Err(ConnectError::PairingSasMismatch);
+            &config.identity,
+            RemoteNoiseEnrollmentInput {
+                pairing_session_id: hello.pairing_session_id,
+                environment_id: config.environment_id.clone(),
+                device: hello.device,
+                requested_scopes: hello.requested_scopes,
+                parent_scopes: config.parent_scopes.clone(),
+                transcript_hash,
+                handshake_sas: sas,
+                host_approved_sas: transport.sas(),
+                device_expires_at: None,
+            },
+        )?;
+        if enrollment.sas != transport.sas() {
+            return Err(ConnectError::PairingSasMismatch);
+        }
+        let device = config
+            .repository
+            .insert_device_with_id(&enrollment.grant.device_id, enrollment.new_device.clone())
+            .await?;
+        config.repository.mark_device_trusted(&device.id).await?;
+        let device = config.repository.device_by_id(&device.id).await?;
+        insert_connect_session(&config.repository, &device, &enrollment.transcript_hash_b64).await?;
+        transport.verify_remote_fingerprint(&device.key_fingerprint)?;
+        Ok(AuthenticatedDevice {
+            device_id: device.id,
+            enrollment_grant: Some(enrollment.grant),
+        })
+    }.await;
+    if let Some(outcome) = &config.pairing_enrollment_outcome {
+        let _ = outcome(pairing_session_id_for_outcome, enrollment_result.is_ok()).await;
     }
-    let device = config
-        .repository
-        .insert_device_with_id(&enrollment.grant.device_id, enrollment.new_device.clone())
-        .await?;
-    config.repository.mark_device_trusted(&device.id).await?;
-    let device = config.repository.device_by_id(&device.id).await?;
-    insert_connect_session(&config.repository, &device, &enrollment.transcript_hash_b64).await?;
-    transport.verify_remote_fingerprint(&device.key_fingerprint)?;
-    Ok(AuthenticatedDevice {
-        device_id: device.id,
-        enrollment_grant: Some(enrollment.grant),
-    })
+    enrollment_result
 }
 
 async fn authenticate_reconnecting_device(

@@ -1782,8 +1782,13 @@ async fn resolve_attention(
     }
     let redacted = state.engine.redaction().redact_json(&payload);
     let mut existing_kind: Option<AttentionKind> = None;
+    let mut pairing_session_id: Option<String> = None;
     if let Ok(existing) = state.engine.db().get_attention_item(&attention_id).await {
         existing_kind = Some(existing.kind);
+        pairing_session_id = existing.context.as_ref()
+            .and_then(|context| context.get("pairing_session_id"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
         if existing.kind == AttentionKind::DevicePairing
             && existing.resolved_at.is_none()
             && state
@@ -1796,6 +1801,12 @@ async fn resolve_attention(
                 StatusCode::CONFLICT,
                 "attention item is already resolved because the pairing waiter is gone".into(),
             ));
+        }
+        if existing.kind == AttentionKind::DevicePairing
+            && payload.get("choice").and_then(Value::as_str) == Some("Approve pairing")
+            && pairing_session_id.as_deref().is_some_and(|session| !state.engine.pairing_session_is_usable_for_approval(session))
+        {
+            return Err((StatusCode::CONFLICT, "this pairing session already ended".into()));
         }
     }
     let linked_action = state
@@ -1884,6 +1895,13 @@ async fn resolve_attention(
         }
     };
     state.engine.invalidate_pairing_session_if_rejected(&item);
+    if item.kind == AttentionKind::DevicePairing
+        && pairing_session_id.is_some()
+        && !(item.resolution_payload.as_ref().and_then(|payload| payload.get("choice")).and_then(Value::as_str) == Some("Approve pairing")
+            || item.resolution_payload.as_ref().and_then(|payload| payload.get("approved")).and_then(Value::as_bool) == Some(true))
+    {
+        state.engine.end_open_pairing_siblings(pairing_session_id.as_deref().unwrap(), Some(&item.id)).await;
+    }
     let audit_thread_id = item.thread_id.clone().or(resolution_thread_id.clone());
     let _ = state
         .engine

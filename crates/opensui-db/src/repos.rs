@@ -3036,6 +3036,83 @@ impl Database {
         self.get_attention_item(attention_id).await
     }
 
+    /// Resolve every still-open pairing approval for a session in one transaction. A pairing
+    /// session is single-use across all concurrent relay streams, so sibling approvals must not
+    /// remain acceptable after the session ends. `except_id` preserves the row whose terminal
+    /// resolution caused the session cleanup.
+    pub async fn resolve_open_device_pairing_siblings(
+        &self,
+        session_id: &str,
+        except_id: Option<&str>,
+        resolution: serde_json::Value,
+    ) -> DbResult<Vec<AttentionItem>> {
+        let mut tx = self.pool().begin().await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM attention_items
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND (? IS NULL OR id != ?)
+            "#,
+        )
+        .bind(session_id)
+        .bind(except_id)
+        .bind(except_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let now = Utc::now().to_rfc3339();
+        let res_s = serde_json::to_string(&resolution)?;
+        sqlx::query(
+            "UPDATE attention_items SET resolved_at = ?, resolution_payload = ? WHERE resolved_at IS NULL AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&now)
+        .bind(&res_s)
+        .bind(serde_json::to_string(&ids)?)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut items = Vec::new();
+        for id in ids {
+            items.push(self.get_attention_item(&id).await?);
+        }
+        Ok(items)
+    }
+
+    /// Correct the approved attention item for a session after Noise enrollment or durable
+    /// persistence fails. The approval decision remains true, but enrollment is honestly false.
+    pub async fn mark_device_pairing_enrollment_failed_for_session(
+        &self,
+        session_id: &str,
+        reason: &str,
+    ) -> DbResult<Option<AttentionItem>> {
+        let payload = serde_json::json!({"approved": true, "enrolled": false, "reason": reason});
+        let id: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT id FROM attention_items
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND (
+                    json_extract(resolution_payload, '$.choice') = 'Approve pairing'
+                    OR json_extract(resolution_payload, '$.approved') = 1
+              )
+              AND COALESCE(json_extract(resolution_payload, '$.enrolled'), 1) != 0
+            ORDER BY resolved_at DESC LIMIT 1
+            "#,
+        )
+        .bind(session_id)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(id) = id else { return Ok(None); };
+        sqlx::query("UPDATE attention_items SET resolution_payload = ? WHERE id = ?")
+            .bind(payload.to_string())
+            .bind(&id)
+            .execute(self.pool())
+            .await?;
+        self.get_attention_item(&id).await.map(Some)
+    }
+
     /// Correct an approved pairing that was never consumed by its Noise waiter. This is not a
     /// second approval decision: it replaces the outcome with the honest enrollment failure.
     pub async fn mark_device_pairing_enrollment_disconnected(

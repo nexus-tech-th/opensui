@@ -287,6 +287,25 @@ describe('honest companion pairing', () => {
     expect(screen.queryByText('Just paired')).toBeNull();
   });
 
+  it.each([
+    ['rejected', { choice: 'Reject pairing' }, 'Pairing was rejected. Start a new pairing session to try again.'],
+    ['expired', { expired: true, approved: false }, 'That pairing session expired'],
+    ['sibling-ended', { approved: false, reason: 'this pairing session already ended' }, 'That pairing session expired'],
+  ])('ends the originating QR for a cross-browser %s resolution', async (_name, resolution_payload, copy) => {
+    const item = pairingAttention();
+    daemon.data.attention = [item];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    await act(async () => {
+      FakeSocket.latest().emit({ type: 'attention_resolved', attention_id: item.id, item: { ...item, resolved_at: new Date().toISOString(), resolution_payload } });
+    });
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(screen.getByText(copy)).toBeTruthy();
+    expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
+  });
+
   it('settles an inbox-approved pairing while Connect is unmounted', async () => {
     daemon.data.attention = [pairingAttention()];
     let setConnectMounted: (mounted: boolean) => void = () => undefined;

@@ -113,6 +113,7 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
         parent_scopes: parent_scopes.clone(),
         rpc_handler,
         pairing_approver,
+        pairing_enrollment_outcome: None,
         initial_reconnect_delay: Duration::from_millis(10),
         max_reconnect_delay: Duration::from_millis(50),
         max_reconnect_attempts: Some(3),
