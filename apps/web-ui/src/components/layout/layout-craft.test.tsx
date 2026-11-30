@@ -1,16 +1,20 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChannelSummaryDto, QueuedMailboxMessageDto, TeammateMessageDto } from '../../types/protocol';
 import { agent, installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../../test/fake-daemon';
 import { ChatHeader } from './ChatHeader';
 import { Composer } from './Composer';
-import { deriveWorkspaceFolders, findFolderForAgent, flattenFolders, folderTreeDepth, moveAgentToFolder } from './folders';
+import { applyFolderCustomization, deriveWorkspaceFolders, findFolderForAgent, flattenFolders, folderTreeDepth, moveAgentToFolder } from './folders';
 import { Sidebar } from './Sidebar';
 
 let daemon: FakeDaemon;
 
 beforeEach(() => {
   daemon = installFakeDaemon();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 async function renderLive(ui: React.ReactNode) {
@@ -256,7 +260,7 @@ describe('Sui Channels', () => {
     fireEvent.click(await screen.findByRole('button', { name: /team-room/ }));
     expect(await screen.findByText('@Rin please re-check the loop')).toBeTruthy();
     expect(screen.getByText('hop 4')).toBeTruthy();
-    expect(screen.getByText('REJECTED · anti-loop')).toBeTruthy();
+    expect(screen.getByText('Rejected · anti-loop')).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText('Message channel team-room'), { target: { value: 'Please review the release plan' } });
     await act(async () => {
@@ -265,7 +269,7 @@ describe('Sui Channels', () => {
     await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/chn_team/messages')).toHaveLength(1));
     expect((daemon.callsTo('POST', '/api/channels/chn_team/messages')[0].body as { body: string }).body).toBe('Please review the release plan');
 
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New channel' }));
     fireEvent.change(screen.getByLabelText('Channel name'), { target: { value: 'release-room' } });
     fireEvent.change(screen.getByLabelText('Purpose'), { target: { value: 'Release coordination' } });
     fireEvent.click(screen.getByLabelText('Mei'));
@@ -303,6 +307,80 @@ describe('three-level folders', () => {
     const group = screen.getByRole('group', { name: 'Move Rin to folder' });
     fireEvent.click(within(group).getByRole('button', { name: /^dev/ }));
     expect(JSON.parse(window.localStorage.getItem('opensui.folderAssignments') ?? '{}')).toEqual({ live_agent: 'dir:home/dev' });
+  });
+
+  it('creates, renames, nests at most three levels, and ignores cyclic persisted folders', () => {
+    const customized = applyFolderCustomization([], [
+      { id: 'custom_grandchild', name: 'Grandchild', parentId: 'custom_child' },
+      { id: 'custom_root', name: 'Root crew', parentId: null },
+      { id: 'custom_child', name: 'Child crew', parentId: 'custom_root' },
+      { id: 'custom_fourth', name: 'Too deep', parentId: 'custom_grandchild' },
+      { id: 'cycle_a', name: 'Cycle A', parentId: 'cycle_b' },
+      { id: 'cycle_b', name: 'Cycle B', parentId: 'cycle_a' },
+    ]);
+    const flat = flattenFolders(customized);
+    expect(flat.map(({ node, depth }) => `${node.name}:${depth}`)).toEqual(['Root crew:0', 'Child crew:1', 'Grandchild:2']);
+    expect(flat.some(({ node }) => node.name === 'Too deep')).toBe(false);
+    expect(flat.some(({ node }) => node.name.startsWith('Cycle'))).toBe(false);
+  });
+
+  it('creates, renames, and persists collapse state for custom folders in the sidebar', async () => {
+    await renderLive(<Sidebar />);
+    fireEvent.click(screen.getByRole('button', { name: 'New folder' }));
+    fireEvent.change(screen.getByLabelText('Folder name'), { target: { value: '  Release   crew  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create folder' }));
+
+    expect(await screen.findByRole('button', { name: /Collapse folder Release crew/ })).toBeTruthy();
+    let stored = JSON.parse(window.localStorage.getItem('opensui.customFolders') ?? '[]') as Array<{ id: string; name: string; parentId: string | null }>;
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ name: 'Release crew', parentId: null });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rename folder Release crew' }));
+    const renameInput = screen.getByLabelText('Rename folder') as HTMLInputElement;
+    expect(renameInput.value).toBe('Release crew');
+    fireEvent.change(renameInput, { target: { value: 'Launch crew' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save name' }));
+
+    expect(await screen.findByRole('button', { name: /Collapse folder Launch crew/ })).toBeTruthy();
+    stored = JSON.parse(window.localStorage.getItem('opensui.customFolders') ?? '[]') as Array<{ id: string; name: string; parentId: string | null }>;
+    expect(stored[0].name).toBe('Launch crew');
+
+    fireEvent.click(screen.getByRole('button', { name: /Collapse folder Launch crew/ }));
+    const openState = JSON.parse(window.localStorage.getItem('opensui.folderOpen') ?? '{}') as Record<string, boolean>;
+    expect(openState[stored[0].id]).toBe(false);
+  });
+});
+
+describe('tablet teammate drawer', () => {
+  it('opens as a modal drawer, traps tab focus, and restores the opener on Escape', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(max-width: 1099px)',
+      media: query,
+      onchange: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    }));
+
+    await renderLive(<Sidebar />);
+    const opener = screen.getByRole('button', { name: /Open teammate sidebar/ });
+    fireEvent.click(opener);
+    const dialog = screen.getByRole('dialog', { name: 'Teammates' });
+    const close = screen.getByRole('button', { name: 'Close teammate sidebar' });
+    await waitFor(() => expect(document.activeElement).toBe(close));
+
+    const first = screen.getByRole('button', { name: 'Pause all agents' });
+    first.focus();
+    fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).not.toBe(first);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(opener));
+    expect(dialog.className).toContain('-translate-x-full');
+    expect(dialog.getAttribute('inert')).not.toBeNull();
   });
 });
 

@@ -160,7 +160,7 @@ describe('layout regressions that only a real browser can see', () => {
     // The old `left-14` drawer offset once leaked onto desktop and slid the sidebar over the chat.
     const sidebar = source('Sidebar.tsx');
     expect(sidebar).toContain('fixed inset-y-0 left-0');
-    expect(sidebar).toContain('md:relative');
+    expect(sidebar).toContain('min-[1100px]:relative');
     expect(sidebar).not.toMatch(/\bleft-14\b/);
     expect(source('LeftRail.tsx')).toMatch(/\bhidden\b[^"']*\bmd:flex\b/);
     expect(source('MobileNav.tsx')).toMatch(/\bmd:hidden\b/);

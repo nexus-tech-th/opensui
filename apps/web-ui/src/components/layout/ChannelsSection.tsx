@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { ChevronDown, ChevronRight, MessageCircle, Plus, RefreshCw, SendHorizonal, Users } from 'lucide-react';
+import { ChevronDown, ChevronRight, Hash, MessageCircle, Plus, RefreshCw, SendHorizonal, Users } from 'lucide-react';
 import { api, ApiError } from '../../lib/api';
 import { cx, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
@@ -16,15 +16,19 @@ function senderName(message: TeammateMessageDto, agents: Agent[]): string {
   return agents.find((agent) => agent.id === message.from_agent_id)?.name ?? 'Teammate';
 }
 
+function messageStatusLabel(status: TeammateMessageDto['status']): string {
+  return status.charAt(0) + status.slice(1).toLowerCase();
+}
+
 function MessageBadges({ message }: { message: TeammateMessageDto }) {
   return (
-    <span className="flex shrink-0 flex-wrap items-center gap-1">
+    <span className="flex flex-wrap items-center gap-1">
       <span className="chip px-1.5 text-[10px]" title={`Deterministic teammate-hop count ${message.hop_count}`}>hop {message.hop_count}</span>
       {message.reply_required && <span className="chip px-1.5 text-[10px]" data-tone="accent">reply needed</span>}
       {message.status === 'REJECTED' ? (
-        <span className="chip px-1.5 text-[10px] font-semibold" data-tone="bad" title="Rust deterministic anti-loop guard rejected this message">REJECTED · anti-loop</span>
+        <span className="chip px-1.5 text-[10px] font-semibold" data-tone="bad" title="Rust deterministic anti-loop guard rejected this message">Rejected · anti-loop</span>
       ) : (
-        <span className="chip px-1.5 text-[10px]" data-tone={message.status === 'QUEUED' ? 'accent' : undefined}>{message.status.toLowerCase()}</span>
+        <span className="chip px-1.5 text-[10px]" data-tone={message.status === 'QUEUED' ? 'accent' : undefined}>{messageStatusLabel(message.status)}</span>
       )}
     </span>
   );
@@ -50,7 +54,8 @@ export function ChannelsSection() {
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!leadAgentId && state.agents[0]) setLeadAgentId(state.agents[0].id);
+    const validLead = state.agents.some((agent) => agent.id === leadAgentId);
+    if (!validLead) setLeadAgentId(state.agents[0]?.id ?? '');
   }, [leadAgentId, state.agents]);
 
   const loadChannels = useCallback(async (report = false) => {
@@ -62,15 +67,15 @@ export function ChannelsSection() {
     } catch (error) {
       const message = describeError(error);
       setLoadError(message);
-      if (report) notify(`Couldn’t load Sui Channels: ${message}`, 'error');
+      if (report) notify(`Couldn’t load Sui channels: ${message}`, 'error');
     } finally {
       setLoading(false);
     }
   }, [live, notify]);
 
   useEffect(() => {
-    if (live && sectionOpen) void loadChannels();
-  }, [live, sectionOpen, loadChannels]);
+    if (live) void loadChannels();
+  }, [live, loadChannels]);
 
   const loadMessages = useCallback(async (channelId: string) => {
     try {
@@ -87,10 +92,12 @@ export function ChannelsSection() {
     }
   }, []);
 
+  useEffect(() => {
+    if (openChannelId && !loadedMessages[openChannelId]) void loadMessages(openChannelId);
+  }, [openChannelId, loadedMessages, loadMessages]);
+
   const toggleChannel = (channelId: string) => {
-    const nextOpen = openChannelId === channelId ? null : channelId;
-    setOpenChannelId(nextOpen);
-    if (nextOpen && !loadedMessages[nextOpen]) void loadMessages(nextOpen);
+    setOpenChannelId((current) => (current === channelId ? null : channelId));
   };
 
   const toggleMember = (agentId: string) => {
@@ -146,13 +153,21 @@ export function ChannelsSection() {
 
   const heading = (
     <div className="mt-4 mb-1.5 flex items-center gap-1 px-1.5">
-      <button type="button" onClick={() => setSectionOpen((value) => !value)} aria-expanded={sectionOpen} className="flex min-w-0 flex-1 items-center gap-1 rounded-md py-0.5 text-left hover:bg-hover">
-        <span className="eyebrow">Sui Channels</span>
-        {sectionOpen ? <ChevronDown className="size-3 text-ink-3" /> : <ChevronRight className="size-3 text-ink-3" />}
+      <button type="button" onClick={() => setSectionOpen((value) => !value)} aria-expanded={sectionOpen} className="flex min-h-7 min-w-0 flex-1 items-center gap-1 rounded-md py-0.5 text-left hover:bg-hover max-md:min-h-11">
+        {sectionOpen ? <ChevronDown className="size-3 shrink-0 text-ink-3" /> : <ChevronRight className="size-3 shrink-0 text-ink-3" />}
+        <span className="eyebrow truncate">Sui Channels</span>
+        {live && channels.length > 0 && <span className="ml-auto text-[11px] text-ink-3 tabular-nums">{channels.length}</span>}
       </button>
       {sectionOpen && live && (
-        <button type="button" onClick={() => setCreateOpen((value) => !value)} aria-expanded={createOpen} className="ghost-button h-6 px-1.5 text-[11px] max-md:min-h-11 max-md:px-2.5" disabled={state.agents.length === 0}>
-          <Plus className="size-3.5" /> New
+        <button
+          type="button"
+          onClick={() => setCreateOpen((value) => !value)}
+          aria-expanded={createOpen}
+          className="ghost-button h-7 shrink-0 px-1.5 text-[11px] max-md:min-h-11 max-md:px-2.5"
+          disabled={state.agents.length === 0}
+          title={state.agents.length === 0 ? 'Summon a droplet before creating a channel' : 'Create a channel'}
+        >
+          <Plus className="size-3.5" /> New channel
         </button>
       )}
     </div>
@@ -163,9 +178,12 @@ export function ChannelsSection() {
       <section aria-label="Sui Channels">
         {heading}
         {sectionOpen && (
-          <div className="inset mx-0.5 px-2.5 py-2">
-            <div className="flex items-center gap-2 text-[12.5px] font-medium text-ink-2"><MessageCircle className="size-4 text-accent" /> Team rooms appear here</div>
-            <p className="hint mt-1">Demo preview: connect to a live daemon to create channels, post to the lead, and watch deterministic anti-loop badges.</p>
+          <div className="mx-0.5 rounded-[12px] border border-dashed border-line-strong bg-surface/70 p-3">
+            <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
+              <span className="grid size-8 place-items-center rounded-lg bg-accent-soft text-accent"><MessageCircle className="size-4" /></span>
+              Team rooms appear here
+            </div>
+            <p className="hint mt-2">Connect to a live daemon to create channels, post to the lead, and watch anti-loop badges.</p>
           </div>
         )}
       </section>
@@ -178,14 +196,23 @@ export function ChannelsSection() {
       {sectionOpen && (
         <>
       {createOpen && (
-        <form onSubmit={(event) => void createChannel(event)} className="card mx-0.5 mb-2 p-2.5">
+        <form
+          onSubmit={(event) => void createChannel(event)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.stopPropagation();
+              setCreateOpen(false);
+            }
+          }}
+          className="card mx-0.5 mb-2 p-2.5"
+        >
           <label className="field-label text-[11.5px]">
             Channel name
-            <input value={name} onChange={(event) => setName(event.target.value)} placeholder="release-craft" className="field h-9 text-xs" />
+            <input autoFocus required value={name} onChange={(event) => setName(event.target.value)} maxLength={80} placeholder="release-craft" className="field h-9 text-xs" />
           </label>
           <label className="field-label mt-2 text-[11.5px]">
-            Purpose
-            <input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="What this room is for" className="field h-9 text-xs" />
+            Purpose <span className="font-normal text-ink-3">optional</span>
+            <input aria-label="Purpose" value={description} onChange={(event) => setDescription(event.target.value)} maxLength={160} placeholder="What this room is for" className="field h-9 text-xs" />
           </label>
           <label className="field-label mt-2 text-[11.5px]">
             Lead droplet
@@ -200,7 +227,7 @@ export function ChannelsSection() {
                 const lead = agent.id === leadAgentId;
                 const checked = lead || memberIds.includes(agent.id);
                 return (
-                  <label key={agent.id} className="flex min-h-8 items-center gap-1.5 rounded-md px-1.5 text-xs text-ink-2 hover:bg-hover">
+                  <label key={agent.id} title={agent.name} className="flex min-h-8 items-center gap-1.5 rounded-md px-1.5 text-xs text-ink-2 hover:bg-hover max-md:min-h-11">
                     <input type="checkbox" checked={checked} disabled={lead} onChange={() => toggleMember(agent.id)} className="size-3.5 accent-[var(--accent-bright)]" />
                     <span className="truncate">{agent.name}</span>
                   </label>
@@ -218,9 +245,10 @@ export function ChannelsSection() {
       )}
 
       {loadError && (
-        <div className="inset mx-0.5 mb-2 flex items-center gap-2 px-2.5 py-2 text-xs text-warn" role="status">
-          <span className="min-w-0 flex-1">Channels need the Wave 4E daemon routes.</span>
-          <button type="button" onClick={() => void loadChannels(true)} disabled={loading} className="ghost-button h-7 px-1.5 text-[11px] max-md:min-h-11 max-md:px-2.5">
+        <div className="inset mx-0.5 mb-2 px-2.5 py-2 text-xs" role="alert">
+          <div className="font-semibold text-bad">Channels didn’t load.</div>
+          <p className="hint mt-0.5 break-words">{loadError}</p>
+          <button type="button" onClick={() => void loadChannels(true)} disabled={loading} className="ghost-button mt-1.5 h-7 px-1.5 text-[11px] max-md:min-h-11 max-md:px-2.5">
             <RefreshCw className={cx('size-3.5', loading && 'animate-spin')} /> Retry
           </button>
         </div>
@@ -232,31 +260,37 @@ export function ChannelsSection() {
           const open = openChannelId === channel.id;
           const lead = leadAgent(summary, state.agents);
           const messages = messagesByChannel[channel.id] ?? [];
+          const needsReply = messages.some((message) => message.reply_required && message.status === 'QUEUED');
           const draft = drafts[channel.id] ?? '';
           return (
-            <article key={channel.id} className="inset overflow-hidden">
-              <button type="button" onClick={() => toggleChannel(channel.id)} aria-expanded={open} className="flex min-h-11 w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-hover">
-                <span className="relative block size-7 shrink-0">
+            <article key={channel.id} className={cx('inset overflow-hidden transition-colors', open && 'border-accent-line bg-surface shadow-sm')}>
+              <button type="button" onClick={() => toggleChannel(channel.id)} aria-expanded={open} className="flex min-h-12 w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-hover">
+                <span className="relative block size-8 shrink-0">
                   {lead ? <DropletView size="sm" config={lead.droplet_config} status={lead.status} className="absolute inset-0" label={`${lead.name} lead droplet`} /> : <MessageCircle className="m-1 size-5 text-ink-3" />}
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[13px] font-semibold text-ink"># {channel.name}</span>
-                  <span className="block truncate text-[11px] text-ink-3">{lead ? `lead ${lead.name}` : 'lead unknown'} · {summary.members.length} member{summary.members.length === 1 ? '' : 's'}</span>
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <Hash className="size-3 shrink-0 text-ink-3" aria-hidden />
+                    <span className="truncate text-[13px] font-semibold text-ink" title={channel.name}>{channel.name}</span>
+                    {needsReply && <span className="chip shrink-0 px-1.5 text-[10px]" data-tone="accent">reply needed</span>}
+                  </span>
+                  <span className="mt-0.5 block truncate text-[11px] text-ink-3">
+                    {lead ? `Led by ${lead.name}` : 'Lead unknown'} · {summary.members.length} member{summary.members.length === 1 ? '' : 's'}
+                  </span>
                 </span>
-                <span className="chip shrink-0 px-1.5 text-[10px]"><Users className="size-3" />{summary.members.length}</span>
                 {open ? <ChevronDown className="size-3.5 shrink-0 text-ink-3" /> : <ChevronRight className="size-3.5 shrink-0 text-ink-3" />}
               </button>
               {open && (
                 <div className="border-t border-line px-2 py-2">
-                  {channel.description && <p className="hint mb-2">{channel.description}</p>}
+                  {channel.description && <p className="hint mb-2 break-words">{channel.description}</p>}
                   {messageErrors[channel.id] && <div className="mb-2 text-xs text-warn" role="status">Couldn’t load channel messages: {messageErrors[channel.id]}</div>}
                   {!messageErrors[channel.id] && !loadedMessages[channel.id] && <div className="hint py-2" role="status">Gathering channel messages…</div>}
                   {loadedMessages[channel.id] && messages.length === 0 && <p className="hint py-1.5">No channel messages yet. The lead receives posts without an @mention.</p>}
                   {messages.length > 0 && (
-                    <ol className="flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-0.5" aria-label={`Messages in ${channel.name}`}>
+                    <ol className="chat-scroll flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-0.5" aria-label={`Messages in ${channel.name}`}>
                       {messages.slice(-8).map((message) => (
                         <li key={message.id} className="rounded-lg bg-surface px-2 py-1.5 ring-1 ring-line ring-inset">
-                          <div className="flex items-start justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                             <div className="min-w-0 text-[11px] text-ink-3">
                               <span className="font-semibold text-ink-2">{senderName(message, state.agents)}</span> · {timeAgo(message.created_at)}
                             </div>
@@ -289,9 +323,24 @@ export function ChannelsSection() {
           );
         })}
         {!loading && channels.length === 0 && !loadError && (
-          <p className="hint px-1.5 py-1">No channels yet — create one when several droplets need the same room.</p>
+          <div className="mx-0.5 rounded-[12px] border border-dashed border-line-strong bg-surface/70 p-3">
+            <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
+              <span className="grid size-8 place-items-center rounded-lg bg-accent-soft text-accent"><Users className="size-4" /></span>
+              No channels yet
+            </div>
+            <p className="hint mt-2">Create a room when several droplets need to coordinate on the same outcome.</p>
+            <button type="button" onClick={() => setCreateOpen(true)} disabled={state.agents.length === 0} className="outline-button mt-2.5 h-8 px-2.5 text-xs max-md:min-h-11">
+              <Plus className="size-3.5" /> Create channel
+            </button>
+          </div>
         )}
-        {loading && channels.length === 0 && <p className="hint px-1.5 py-1" role="status">Gathering channels…</p>}
+        {loading && channels.length === 0 && (
+          <div className="mx-0.5 rounded-[12px] border border-line bg-surface/70 p-3" role="status">
+            <div className="flex items-center gap-2 text-[13px] font-medium text-ink-2">
+              <RefreshCw className="size-4 animate-spin text-accent" /> Gathering channels…
+            </div>
+          </div>
+        )}
       </div>
         </>
       )}
