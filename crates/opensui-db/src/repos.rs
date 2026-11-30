@@ -1278,36 +1278,94 @@ impl Database {
         output_json: Option<&serde_json::Value>,
         retry_count: Option<u32>,
     ) -> DbResult<DelegatedTask> {
-        let current = self.get_delegated_task(task_id).await?;
-        let now = Utc::now().to_rfc3339();
-        let next_summary = summary.map(str::to_string).or(current.summary);
-        let next_output = match output_json {
-            Some(v) => Some(serde_json::to_string(v)?),
-            None => current
-                .output_json
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?,
-        };
-        let next_retries = retry_count.unwrap_or(current.retry_count);
+        let mut conn = self.pool().acquire().await?;
+        Self::write_delegated_result(
+            &mut conn,
+            task_id,
+            work_state,
+            summary,
+            output_json,
+            retry_count,
+        )
+        .await
+        .map(|(task, _)| task)
+    }
 
-        sqlx::query(
-            r#"
-            UPDATE delegated_tasks
-            SET work_state = ?, summary = ?, output_json = ?, retry_count = ?, updated_at = ?
-            WHERE id = ?
-            "#,
+    async fn write_delegated_result(
+        conn: &mut sqlx::SqliteConnection,
+        task_id: &str,
+        work_state: WorkState,
+        summary: Option<&str>,
+        output_json: Option<&serde_json::Value>,
+        retry_count: Option<u32>,
+    ) -> DbResult<(DelegatedTask, bool)> {
+        let row = sqlx::query(
+            "UPDATE delegated_tasks SET work_state=?, summary=COALESCE(?,summary),
+             output_json=COALESCE(?,output_json), retry_count=COALESCE(?,retry_count),
+             updated_at=? WHERE id=? AND work_state NOT IN ('result_available','failed','cancelled') RETURNING *",
         )
         .bind(work_state.as_str())
-        .bind(next_summary)
-        .bind(next_output)
-        .bind(next_retries as i64)
-        .bind(&now)
+        .bind(summary)
+        .bind(output_json.map(serde_json::to_string).transpose()?)
+        .bind(retry_count)
+        .bind(Utc::now().to_rfc3339())
         .bind(task_id)
-        .execute(self.pool())
+        .fetch_optional(&mut *conn)
         .await?;
+        if let Some(updated) = row {
+            return Ok((row_to_delegated_task(updated)?, true));
+        }
+        let row = sqlx::query("SELECT * FROM delegated_tasks WHERE id=?")
+            .bind(task_id)
+            .fetch_optional(conn)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("delegated task {task_id}")))?;
+        let terminal = row_to_delegated_task(row)?;
+        if terminal.work_state != work_state
+            || summary.is_some_and(|s| terminal.summary.as_deref() != Some(s))
+            || output_json.is_some_and(|v| terminal.output_json.as_ref() != Some(v))
+            || retry_count.is_some_and(|n| terminal.retry_count != n)
+        {
+            return Err(DbError::Conflict(format!(
+                "delegated task {task_id} already has a terminal result"
+            )));
+        }
+        Ok((terminal, false))
+    }
 
-        self.get_delegated_task(task_id).await
+    /// Publish the terminal child state and reserve the closed sibling batch before
+    /// either becomes visible. The outbox retains delivery if the driver stops here.
+    pub async fn finish_delegation_and_reserve_wake(
+        &self,
+        task_id: &str,
+        state: WorkState,
+        summary: &str,
+        retries: Option<u32>,
+        render: impl FnOnce(&str, &[DelegatedTask]) -> (String, String),
+    ) -> DbResult<(DelegatedTask, Option<OutboxEffect>)> {
+        if !matches!(
+            state,
+            WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
+        ) {
+            return Err(DbError::InvalidInput(
+                "expected a terminal delegation state".into(),
+            ));
+        }
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let (task, changed) =
+            Self::write_delegated_result(&mut tx, task_id, state, Some(summary), None, retries)
+                .await?;
+        if changed {
+            self.update_thread_state_in_transaction(&mut tx, &task.child_thread_id, state)
+                .await?;
+        }
+        let wake =
+            Self::reserve_completed_child_wake(&mut tx, &task.parent_thread_id, |children| {
+                render(&task.parent_thread_id, children)
+            })
+            .await?;
+        tx.commit().await?;
+        Ok((task, wake))
     }
 
     pub async fn mark_delegated_task_delivered(&self, task_id: &str) -> DbResult<()> {
@@ -2203,6 +2261,16 @@ impl Database {
         render: impl FnOnce(&[DelegatedTask]) -> (String, String),
     ) -> DbResult<Option<OutboxEffect>> {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let effect = Self::reserve_completed_child_wake(&mut tx, parent, render).await?;
+        tx.commit().await?;
+        Ok(effect)
+    }
+
+    async fn reserve_completed_child_wake(
+        conn: &mut sqlx::SqliteConnection,
+        parent: &str,
+        render: impl FnOnce(&[DelegatedTask]) -> (String, String),
+    ) -> DbResult<Option<OutboxEffect>> {
         let children = sqlx::query(
             "SELECT * FROM delegated_tasks AS task WHERE parent_thread_id=? AND delivered_at IS NULL
              AND work_state IN ('result_available','failed','cancelled')
@@ -2213,7 +2281,7 @@ impl Database {
         )
         .bind(parent)
         .bind(parent)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *conn)
         .await?
         .into_iter()
         .map(row_to_delegated_task)
@@ -2224,7 +2292,7 @@ impl Database {
         let (prompt, key) = render(&children);
         let ids: Vec<_> = children.iter().map(|c| &c.id).collect();
         let effect = Self::enqueue_idempotent_on(
-            &mut tx,
+            conn,
             OutboxKind::WakeParent,
             serde_json::json!({
                 "thread_id": parent,
@@ -2244,7 +2312,7 @@ impl Database {
                 .and_then(|s| s.lines().next())
                 .unwrap_or("");
             Self::record_work_step_on(
-                &mut tx,
+                conn,
                 parent,
                 WorkStepKind::SubagentSummary,
                 &format!(
@@ -2259,10 +2327,9 @@ impl Database {
             sqlx::query("INSERT INTO delegated_wake_members(task_id, effect_id) VALUES (?,?)")
                 .bind(&child.id)
                 .bind(&effect.id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
-        tx.commit().await?;
         Ok(Some(effect))
     }
 

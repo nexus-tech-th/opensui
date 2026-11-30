@@ -406,6 +406,30 @@ fn corrective_prompt(
     format!("Verification command `{command}` failed (exit {exit_code}, retry {attempt}/{}). Fix the root cause and verify:\n\n{tail}", task.max_retries)
 }
 
+fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, String) {
+    let mut body = String::from("## Delegated Subagent Completion Wakeup\n");
+    for child in children {
+        body.push_str(&format!(
+            "\n### [{}] {} ({})\n- Task ID: `{}` | Child Thread: `{}`\n- Summary: {}\n",
+            child.work_state.as_str(),
+            child.title,
+            child.role.as_str(),
+            child.id,
+            child.child_thread_id,
+            child.summary.as_deref().unwrap_or("(no summary)")
+        ));
+        if let Some(output) = &child.output_json {
+            body.push_str(&format!("- Structured Output: `{output}`\n"));
+        }
+    }
+    let ids: Vec<_> = children.iter().map(|child| child.id.as_str()).collect();
+    let key = format!(
+        "wake-parent:{parent}:{}",
+        blake3::hash(ids.join(",").as_bytes())
+    );
+    (body, key)
+}
+
 impl OrchestratorEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -3427,16 +3451,9 @@ impl OrchestratorEngine {
         };
         let current = self.db.get_delegated_task(task_id).await?;
         if current.work_state != WorkState::Working {
-            // A crash can land between committing the child result and enqueueing
-            // its parent wake. Replaying the driver must finish that handoff.
-            if current.delivered_at.is_none()
-                && matches!(
-                    current.work_state,
-                    WorkState::ResultAvailable | WorkState::Cancelled | WorkState::Failed
-                )
-            {
-                self.maybe_wake_parent(&current.parent_thread_id).await?;
-            }
+            let wake = self.reconcile_terminal_delegation(&current).await?;
+            self.try_deliver_parent_wake(&current.parent_thread_id, wake)
+                .await?;
             return self.settle_outbox_result(&active_claim, Ok(())).await;
         }
         let expected = active_claim.payload["verification_attempt"].as_u64();
@@ -3502,39 +3519,61 @@ impl OrchestratorEngine {
         self.settle_outbox_result(&active_claim, result).await
     }
 
-    /// Guaranteed terminal failure finalizer: marks the delegated task Failed, reconciles
-    /// the mission attempt/item, releases ALL in-memory and durable SQLite path locks,
-    /// persists redacted failure evidence, raises a Needs You attention item, and wakes
-    /// the parent. It never propagates secondary errors — a failure of the failure path
-    /// must still leave the task terminal.
+    // A driver can resume after the result committed but before mission bookkeeping,
+    // or after a legacy daemon stopped before reserving the parent's wake.
+    async fn reconcile_terminal_delegation(
+        &self,
+        task: &DelegatedTask,
+    ) -> EngineResult<Option<OutboxEffect>> {
+        use opensui_missions::AttemptStatus;
+        let outcome = match task.work_state {
+            WorkState::ResultAvailable => AttemptStatus::Completed,
+            WorkState::Cancelled => AttemptStatus::Cancelled,
+            WorkState::Failed => AttemptStatus::Failed,
+            _ => return Ok(None),
+        };
+        self.reconcile_mission_for_task(
+            &task.id,
+            outcome,
+            task.summary.as_deref().unwrap_or_default(),
+        )
+        .await?;
+        if task.delivered_at.is_none() {
+            return self.queue_completed_children(&task.parent_thread_id).await;
+        }
+        Ok(None)
+    }
+
+    /// Record failure evidence, release locks, and publish the terminal result to the parent.
     async fn fail_delegated_task_terminally(
         self: &Arc<Self>,
         task_id: &str,
         repo_key: &str,
         safe_error: &str,
     ) -> EngineResult<()> {
-        self.path_locks.release(repo_key, task_id);
         let task = self.db.get_delegated_task(task_id).await?;
         if matches!(
             task.work_state,
             WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
         ) {
-            self.reconcile_mission_for_task(
-                task_id,
-                opensui_missions::AttemptStatus::Failed,
-                safe_error,
-            )
-            .await?;
-            return Ok(());
+            self.path_locks.release(repo_key, task_id);
+            let wake = self.reconcile_terminal_delegation(&task).await?;
+            return self
+                .try_deliver_parent_wake(&task.parent_thread_id, wake)
+                .await;
         }
         let summary = format!("Delegated task failed terminally: {safe_error}");
-        let failed = self
+        let (failed, wake) = self
             .db
-            .update_delegated_task_result(task_id, WorkState::Failed, Some(&summary), None, None)
+            .finish_delegation_and_reserve_wake(
+                task_id,
+                WorkState::Failed,
+                &summary,
+                None,
+                render_child_wake,
+            )
             .await?;
-        self.db
-            .update_thread_state(&failed.child_thread_id, WorkState::Failed)
-            .await?;
+        self.path_locks.release(repo_key, task_id);
         let _ = self
             .db
             .append_event(
@@ -3568,7 +3607,8 @@ impl OrchestratorEngine {
         self.reconcile_mission_for_task(task_id, opensui_missions::AttemptStatus::Failed, &summary)
             .await?;
         self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
-        self.maybe_wake_parent(&task.parent_thread_id).await?;
+        self.try_deliver_parent_wake(&task.parent_thread_id, wake)
+            .await?;
         Ok(())
     }
 
@@ -3623,19 +3663,19 @@ impl OrchestratorEngine {
                     return Ok(())
                 }
                 Err(e) => {
-                    self.path_locks.release(repo_key, task_id);
                     let safe_err = self.redaction().redact_text(&e.to_string());
                     let err_summary = format!("Child execution failed: {safe_err}");
-                    let failed = self
+                    let (failed, wake) = self
                         .db
-                        .update_delegated_task_result(
+                        .finish_delegation_and_reserve_wake(
                             task_id,
                             WorkState::Failed,
-                            Some(&err_summary),
-                            None,
+                            &err_summary,
                             Some(attempt),
+                            render_child_wake,
                         )
                         .await?;
+                    self.path_locks.release(repo_key, task_id);
                     self.reconcile_mission_for_task(
                         task_id,
                         opensui_missions::AttemptStatus::Failed,
@@ -3643,7 +3683,8 @@ impl OrchestratorEngine {
                     )
                     .await?;
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
-                    self.maybe_wake_parent(&task.parent_thread_id).await?;
+                    self.try_deliver_parent_wake(&task.parent_thread_id, wake)
+                        .await?;
                     return Ok(());
                 }
             };
@@ -3789,21 +3830,21 @@ Reasons: {}",
                 // Verification failed -> self-heal or escalate!
                 attempt += 1;
                 if attempt > task.max_retries {
-                    self.path_locks.release(repo_key, task_id);
                     let summary = format!(
                         "Verification failed after {} retries (`{}` exit={}):\n{}",
                         task.max_retries, outcome.command, outcome.exit_code, outcome.output_tail
                     );
-                    let failed = self
+                    let (failed, wake) = self
                         .db
-                        .update_delegated_task_result(
+                        .finish_delegation_and_reserve_wake(
                             task_id,
                             WorkState::Failed,
-                            Some(&summary),
-                            None,
+                            &summary,
                             Some(attempt),
+                            render_child_wake,
                         )
                         .await?;
+                    self.path_locks.release(repo_key, task_id);
                     let att = self
                         .db
                         .create_attention_item(
@@ -3831,7 +3872,8 @@ Reasons: {}",
                     self.emit_ws(WsServerEvent::DelegationUpdated { task: failed });
                     self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &child_thread.id)
                         .await?;
-                    self.maybe_wake_parent(&task.parent_thread_id).await?;
+                    self.try_deliver_parent_wake(&task.parent_thread_id, wake)
+                        .await?;
                     return Ok(());
                 }
 
@@ -3903,21 +3945,17 @@ Reasons: {}",
             }
         }
 
-        self.path_locks.release(repo_key, task_id);
-
-        let updated = self
+        let (updated, wake) = self
             .db
-            .update_delegated_task_result(
+            .finish_delegation_and_reserve_wake(
                 task_id,
                 WorkState::ResultAvailable,
-                Some(summary),
-                None,
+                summary,
                 Some(retries),
+                render_child_wake,
             )
             .await?;
-        self.db
-            .update_thread_state(&updated.child_thread_id, WorkState::ResultAvailable)
-            .await?;
+        self.path_locks.release(repo_key, task_id);
         self.db
             .append_event(
                 Some(&updated.parent_thread_id),
@@ -3940,14 +3978,24 @@ Reasons: {}",
         )
         .await?;
 
-        self.maybe_wake_parent(&updated.parent_thread_id).await?;
+        self.try_deliver_parent_wake(&updated.parent_thread_id, wake)
+            .await?;
         Ok(())
     }
 
     /// Zero-polling reactive parent wakeup: once all active children of a parent thread have reached
     /// terminal states, deliver a single concise batch summary back to the parent orchestrator.
     async fn maybe_wake_parent(self: &Arc<Self>, parent_thread_id: &str) -> EngineResult<()> {
-        let Some(effect) = self.queue_completed_children(parent_thread_id).await? else {
+        let effect = self.queue_completed_children(parent_thread_id).await?;
+        self.try_deliver_parent_wake(parent_thread_id, effect).await
+    }
+
+    async fn try_deliver_parent_wake(
+        self: &Arc<Self>,
+        parent_thread_id: &str,
+        effect: Option<OutboxEffect>,
+    ) -> EngineResult<()> {
+        let Some(effect) = effect else {
             return Ok(());
         };
         let slot = self.turn_slot(parent_thread_id);
@@ -3966,37 +4014,10 @@ Reasons: {}",
         self.settle_outbox_result(&claim, result).await
     }
 
-    async fn enqueue_parent_wakeup_durable(&self, parent_thread_id: &str) -> EngineResult<()> {
-        self.queue_completed_children(parent_thread_id).await?;
-        Ok(())
-    }
-
     async fn queue_completed_children(&self, parent: &str) -> EngineResult<Option<OutboxEffect>> {
         Ok(self
             .db
-            .enqueue_completed_child_wake(parent, |children| {
-                let mut body = String::from("## Delegated Subagent Completion Wakeup\n");
-                for child in children {
-                    body.push_str(&format!(
-                        "\n### [{}] {} ({})\n- Task ID: `{}` | Child Thread: `{}`\n- Summary: {}\n",
-                        child.work_state.as_str(),
-                        child.title,
-                        child.role.as_str(),
-                        child.id,
-                        child.child_thread_id,
-                        child.summary.as_deref().unwrap_or("(no summary)")
-                    ));
-                    if let Some(output) = &child.output_json {
-                        body.push_str(&format!("- Structured Output: `{output}`\n"));
-                    }
-                }
-                let ids: Vec<_> = children.iter().map(|child| child.id.as_str()).collect();
-                let key = format!(
-                    "wake-parent:{parent}:{}",
-                    blake3::hash(ids.join(",").as_bytes())
-                );
-                (body, key)
-            })
+            .enqueue_completed_child_wake(parent, |children| render_child_wake(parent, children))
             .await?)
     }
 
@@ -4023,6 +4044,18 @@ Reasons: {}",
                 cancelled_ids.append(&mut sub);
             }
 
+            // Descendants may still need cancellation after this coordinator finished.
+            // Its own published result and the parent's reserved message are immutable.
+            if matches!(
+                task.work_state,
+                WorkState::ResultAvailable | WorkState::Failed | WorkState::Cancelled
+            ) {
+                self.reconcile_terminal_delegation(&task).await?;
+                if task.work_state == WorkState::Cancelled {
+                    cancelled_ids.push(task.id);
+                }
+                return Ok(cancelled_ids);
+            }
             // Locks were acquired against the parent repository key (falling back to the
             // agent workspace), not necessarily the child thread repo. Release the exact key.
             let parent_thread = self.db.get_thread(&task.parent_thread_id).await?;
@@ -4031,29 +4064,23 @@ Reasons: {}",
                 .repo_path
                 .clone()
                 .unwrap_or(agent.workspace_path.clone());
-            self.path_locks.release(&repo_key, &task.id);
 
             let msg = format!(
                 "Cancelled: {}",
                 reason.unwrap_or("requested by orchestrator")
             );
-            let updated = self
+            let (updated, _) = self
                 .db
-                .update_delegated_task_result(
+                .finish_delegation_and_reserve_wake(
                     &task.id,
                     WorkState::Cancelled,
-                    Some(&msg),
+                    &msg,
                     None,
-                    None,
+                    render_child_wake,
                 )
                 .await?;
-            self.db
-                .update_thread_state(&task.child_thread_id, WorkState::Cancelled)
-                .await?;
-            // P1-2 R3c: reconciliation and wakeup failures must never silently vanish.
-            // Both are attempted and the first error is propagated to the caller after
-            // the cancellation itself has landed, so a stranded mission item or a missing
-            // parent wakeup is always visible upstream instead of being dropped.
+            self.path_locks.release(&repo_key, &task.id);
+            // The committed wake remains deliverable even if mission reconciliation fails.
             let reconcile_result = self
                 .reconcile_mission_for_task(
                     &task.id,
@@ -4069,22 +4096,8 @@ Reasons: {}",
                 );
             }
             self.emit_ws(WsServerEvent::DelegationUpdated { task: updated });
-            // Terminal cancellation must always wake the parent so it never waits forever
-            // on a child that will never complete. The durable idempotent outbox effect
-            // guarantees delivery through the outbox worker even without Arc access here.
-            let wake_result = self
-                .enqueue_parent_wakeup_durable(&task.parent_thread_id)
-                .await;
-            if let Err(err) = &wake_result {
-                tracing::warn!(
-                    task_id = %task.id,
-                    error = %self.vault.redaction().redact_text(&err.to_string()),
-                    "durable parent wakeup enqueue failed during cascade cancellation"
-                );
-            }
             cancelled_ids.push(task.id);
             reconcile_result?;
-            wake_result?;
             Ok(cancelled_ids)
         })
     }

@@ -3597,9 +3597,10 @@ fn waiting_delegation(key: &str, verify: Option<&str>) -> DelegateTaskRequest {
 /// Version 23 added one table, one extra index and the recovery backfill.
 async fn restore_v22_delegation_schema(db: &Database) {
     sqlx::raw_sql(
-        "DROP TABLE delegated_wake_members;
+        "DROP TABLE legacy_quota_wakes;
+                   DROP TABLE delegated_wake_members;
                    DROP INDEX idx_outbox_active_delegation;
-                   DELETE FROM _sqlx_migrations WHERE version=23;",
+                   DELETE FROM _sqlx_migrations WHERE version>=23;",
     )
     .execute(db.pool())
     .await
@@ -4022,4 +4023,425 @@ async fn upgrade_links_legacy_corrective_turns_with_or_without_a_committed_reply
             1
         );
     }
+}
+
+#[tokio::test]
+async fn quota_deferred_legacy_wakes_recover_the_exact_batch_and_existing_receipt() {
+    for (status, received) in [
+        ("PENDING", false),
+        ("RUNNING", false),
+        ("FAILED", false),
+        ("DONE", false),
+        ("PENDING", true),
+        ("DONE", true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        let state = tmp.path().join("state.sqlite");
+        let boot = |db| {
+            let providers = ProviderRegistry::new();
+            providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+            OrchestratorEngine::new(
+                db,
+                providers,
+                tmp.path().join("worktrees"),
+                RedactionRegistry::new(),
+                None,
+            )
+        };
+        let db = Database::connect_file(&state).await.unwrap();
+        let engine = boot(db.clone());
+        let (agent, parent) = agent_and_thread(&engine, repo.to_str().unwrap()).await;
+        let mut children = Vec::new();
+        for title in ["one", "two", "earlier manual read"] {
+            let child = engine
+                .create_root_thread(&agent.id, title, repo.to_str())
+                .await
+                .unwrap();
+            let task = db
+                .create_delegated_task(
+                    None,
+                    &parent.id,
+                    &child.id,
+                    DelegationRole::Implementation,
+                    title,
+                    title,
+                    IsolationMode::Shared,
+                    &[],
+                    None,
+                    0,
+                    None,
+                    "mock",
+                    "mock-model",
+                )
+                .await
+                .unwrap();
+            sqlx::query("UPDATE delegated_tasks SET work_state='result_available',delivered_at=? WHERE id=?")
+                .bind(if title=="earlier manual read" { "2025-01-01T00:00:00Z" } else { "2025-02-01T00:00:00Z" })
+                .bind(&task.id).execute(db.pool()).await.unwrap();
+            children.push(task);
+        }
+        let ids: Vec<&str> = children[..2].iter().map(|c| c.id.as_str()).collect();
+        let key = format!(
+            "wake-parent:{}:{}",
+            parent.id,
+            blake3::hash(ids.join(",").as_bytes())
+        );
+        // The third task's identity also appears in free-form summary text. Only the
+        // first two belong to the batch authenticated by its key.
+        let mut prompt = "## Delegated Subagent Completion Wakeup\n".to_owned();
+        for child in &children {
+            prompt.push_str(&format!(
+                "- Task ID: `{}` | Child Thread: `{}`\n",
+                child.id, child.child_thread_id
+            ));
+        }
+        let payload = if received {
+            let msg = db
+                .append_message(
+                    &parent.id,
+                    MessageRole::SubagentResult,
+                    CreatedBy::SubagentWakeup,
+                    &prompt,
+                    json!({}),
+                )
+                .await
+                .unwrap();
+            db.append_message(
+                &parent.id,
+                MessageRole::Assistant,
+                CreatedBy::Agent,
+                "already answered",
+                json!({"in_reply_to":msg.id}),
+            )
+            .await
+            .unwrap();
+            json!({"thread_id":parent.id,"created_by":"subagent_wakeup","input_message_id":msg.id})
+        } else {
+            json!({"thread_id":parent.id,"created_by":"subagent_wakeup","prompt":prompt,"fresh_context":false})
+        };
+        let wake = db
+            .enqueue_outbox_idempotent(OutboxKind::RetryRateLimit, payload, None, &key)
+            .await
+            .unwrap();
+        let nested = if status == "RUNNING" {
+            let outer = engine
+                .create_root_thread(&agent.id, "outer", repo.to_str())
+                .await
+                .unwrap();
+            Some(
+                db.create_delegated_task(
+                    None,
+                    &outer.id,
+                    &parent.id,
+                    DelegationRole::Implementation,
+                    "nested parent",
+                    "outer assignment",
+                    IsolationMode::Shared,
+                    &[],
+                    None,
+                    0,
+                    None,
+                    "mock",
+                    "mock-model",
+                )
+                .await
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        sqlx::query("DELETE FROM outbox_effects WHERE kind='START_TURN'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE outbox_effects SET status=?,attempts=9,run_after='2099-01-01T00:00:00Z' WHERE id=?")
+            .bind(status).bind(&wake.id).execute(db.pool()).await.unwrap();
+        restore_v22_delegation_schema(&db).await;
+        drop(engine);
+        drop(db);
+        let db = Database::connect_file(&state).await.unwrap();
+        let engine = boot(db.clone());
+        let restored: (String, String, String, String) = sqlx::query_as(
+            "SELECT kind,status,run_after,payload_json FROM outbox_effects WHERE id=?",
+        )
+        .bind(&wake.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(restored.0, "WAKE_PARENT");
+        assert_eq!(
+            restored.1,
+            if received && status == "DONE" {
+                "DONE"
+            } else {
+                "PENDING"
+            }
+        );
+        assert_eq!(restored.2, "2099-01-01T00:00:00Z");
+        let payload: serde_json::Value = serde_json::from_str(&restored.3).unwrap();
+        assert_eq!(payload["delivered_tasks"], json!(ids));
+        assert!(payload["delegated_task_id"].is_null());
+        let members: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM delegated_wake_members WHERE effect_id=?")
+                .bind(&wake.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(members, 2);
+        for c in &children[..2] {
+            assert_eq!(
+                db.get_delegated_task(&c.id)
+                    .await
+                    .unwrap()
+                    .delivered_at
+                    .is_some(),
+                received
+            );
+        }
+        let neighbor_date: String =
+            sqlx::query_scalar("SELECT delivered_at FROM delegated_tasks WHERE id=?")
+                .bind(&children[2].id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(neighbor_date, "2025-01-01T00:00:00Z");
+        if let Some(nested) = nested {
+            let drivers: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox_effects WHERE kind='START_TURN' AND json_extract(payload_json,'$.delegated_task_id')=?")
+                .bind(&nested.id).fetch_one(db.pool()).await.unwrap();
+            assert_eq!(drivers, 1);
+            sqlx::query("UPDATE outbox_effects SET run_after='2099-01-01T00:00:00Z' WHERE kind='START_TURN'").execute(db.pool()).await.unwrap();
+        }
+        if !received {
+            let takeover = engine
+                .create_thread_takeover(&parent.id, &json!({}))
+                .await
+                .unwrap();
+            deliver_quota_retry(&engine, &db, &wake.id).await;
+            assert!(db
+                .get_delegated_task(ids[0])
+                .await
+                .unwrap()
+                .delivered_at
+                .is_none());
+            engine
+                .resume_thread_takeover(takeover["takeover"]["id"].as_str().unwrap(), &json!({}))
+                .await
+                .unwrap();
+        }
+        if restored.1 != "DONE" {
+            deliver_quota_retry(&engine, &db, &wake.id).await;
+        }
+        let messages = db.list_messages(&parent.id, 0, 100).await.unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.created_by == CreatedBy::SubagentWakeup)
+                .count(),
+            1
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.role == MessageRole::Assistant)
+                .count(),
+            1
+        );
+        if received {
+            assert!(messages.iter().any(|m| m.content == "already answered"));
+        }
+        drop(engine);
+        drop(db);
+        let db = Database::connect_file(&state).await.unwrap();
+        assert!(db
+            .get_delegated_task(ids[0])
+            .await
+            .unwrap()
+            .delivered_at
+            .is_some());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM legacy_quota_wakes")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM outbox_effects WHERE id=?")
+                .bind(&wake.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            "DONE"
+        );
+    }
+}
+
+#[tokio::test]
+async fn terminal_handoff_survives_post_result_error_and_approval_cancellation_without_a_driver() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    init_repo(&repo);
+    let state = root.path().join("state.sqlite");
+    let boot = |db| {
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+        OrchestratorEngine::new(
+            db,
+            providers,
+            root.path().join("trees"),
+            RedactionRegistry::new(),
+            None,
+        )
+    };
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    let (agent, parent) = agent_and_thread(&engine, repo.to_str().unwrap()).await;
+    let completed =
+        interrupt_delegation_setup(&engine, &parent.id, waiting_delegation("successful", None))
+            .await;
+    sqlx::query("CREATE TRIGGER fail_after_result BEFORE INSERT ON orchestration_events
+                 WHEN NEW.event_type='subagent.result_available' BEGIN SELECT RAISE(ABORT,'event unavailable'); END")
+        .execute(db.pool()).await.unwrap();
+    let claim = db.claim_due_outbox(1).await.unwrap().pop().unwrap();
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+    assert_eq!(
+        db.get_delegated_task(&completed.id)
+            .await
+            .unwrap()
+            .work_state,
+        WorkState::ResultAvailable
+    );
+    assert_eq!(
+        db.get_thread(&completed.child_thread_id)
+            .await
+            .unwrap()
+            .work_state,
+        WorkState::ResultAvailable
+    );
+    let completed_wake: String =
+        sqlx::query_scalar("SELECT effect_id FROM delegated_wake_members WHERE task_id=?")
+            .bind(&completed.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+
+    let cancelled = interrupt_delegation_setup(
+        &engine,
+        &parent.id,
+        waiting_delegation("awaiting-approval", None),
+    )
+    .await;
+    db.create_attention_item(
+        &agent.id,
+        Some(&cancelled.child_thread_id),
+        Some(&cancelled.id),
+        AttentionKind::CommandApproval,
+        "Approve verification",
+        "Verification waits for local approval",
+        &[],
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET status='DONE' WHERE json_extract(payload_json,'$.delegated_task_id')=?")
+        .bind(&cancelled.id).execute(db.pool()).await.unwrap();
+    let before = db
+        .get_thread(&cancelled.child_thread_id)
+        .await
+        .unwrap()
+        .work_state;
+    sqlx::query("CREATE TRIGGER fail_wake BEFORE INSERT ON delegated_wake_members BEGIN SELECT RAISE(ABORT,'reservation unavailable'); END")
+        .execute(db.pool()).await.unwrap();
+    assert!(engine
+        .cancel_delegated_task_cascade(&cancelled.id, Some("operator cancelled"))
+        .await
+        .is_err());
+    assert_eq!(
+        db.get_delegated_task(&cancelled.id)
+            .await
+            .unwrap()
+            .work_state,
+        WorkState::Working
+    );
+    assert_eq!(
+        db.get_thread(&cancelled.child_thread_id)
+            .await
+            .unwrap()
+            .work_state,
+        before
+    );
+    sqlx::query("DROP TRIGGER fail_wake")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    engine
+        .cancel_delegated_task_cascade(&cancelled.id, Some("operator cancelled"))
+        .await
+        .unwrap();
+    let cancelled_wake: String =
+        sqlx::query_scalar("SELECT effect_id FROM delegated_wake_members WHERE task_id=?")
+            .bind(&cancelled.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_ne!(completed_wake, cancelled_wake);
+    assert!(db
+        .update_delegated_task_result(
+            &cancelled.id,
+            WorkState::Working,
+            None,
+            Some(&json!({"late":true})),
+            None
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        db.get_delegated_task(&cancelled.id)
+            .await
+            .unwrap()
+            .work_state,
+        WorkState::Cancelled
+    );
+    drop(engine);
+    drop(db);
+
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    let wakes = db.claim_due_outbox(10).await.unwrap();
+    assert_eq!(wakes.len(), 2);
+    for wake in wakes {
+        assert_eq!(wake.kind, OutboxKind::WakeParent);
+        engine.run_claimed_outbox_effect(&wake).await.unwrap();
+    }
+    for task in [&completed, &cancelled] {
+        assert!(db
+            .get_delegated_task(&task.id)
+            .await
+            .unwrap()
+            .delivered_at
+            .is_some());
+    }
+    let messages = db.list_messages(&parent.id, 0, 40).await.unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.created_by == CreatedBy::SubagentWakeup)
+            .count(),
+        2
+    );
+    assert_eq!(
+        db.list_messages(&completed.child_thread_id, 0, 10)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .count(),
+        1
+    );
+    assert!(db
+        .list_messages(&cancelled.child_thread_id, 0, 10)
+        .await
+        .unwrap()
+        .is_empty());
 }

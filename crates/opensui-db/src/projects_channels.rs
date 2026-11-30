@@ -2145,7 +2145,7 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 23);
+        assert_eq!(migration_count, 24);
 
         let columns = sqlx::query("PRAGMA table_info(line_channels)")
             .fetch_all(db.pool())

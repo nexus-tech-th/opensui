@@ -86,7 +86,7 @@ impl Database {
 
     pub async fn migrate(&self) -> DbResult<()> {
         sqlx::migrate!("./migrations").run(&self.pool).await?;
-        Ok(())
+        self.repair_legacy_quota_wakes().await
     }
 
     pub fn pool(&self) -> &SqlitePool {

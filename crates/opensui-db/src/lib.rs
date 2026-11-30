@@ -1,6 +1,7 @@
 pub mod application_credentials;
 pub mod applications;
 pub mod error;
+mod legacy_quota_wakes;
 pub mod pool;
 pub mod projects_channels;
 pub mod providers;
