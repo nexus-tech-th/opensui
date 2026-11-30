@@ -62,6 +62,27 @@ impl fmt::Debug for VaultRecoveryHandle {
     }
 }
 
+/// Pre-minted, deletion-only cleanup capability for one prospective secret-store ID.
+/// Control-plane callers may durably retain its opaque recovery handle before opening
+/// the risky vault write. The ticket never contains plaintext, a bearer MAC, scope, or
+/// a usable `SecretRef`, and it cannot redeem the secret.
+pub struct VaultStoreRecoveryTicket {
+    secret_id: String,
+    recovery_handle: VaultRecoveryHandle,
+}
+
+impl VaultStoreRecoveryTicket {
+    pub fn recovery_handle(&self) -> &VaultRecoveryHandle {
+        &self.recovery_handle
+    }
+}
+
+impl fmt::Debug for VaultStoreRecoveryTicket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("VaultStoreRecoveryTicket(<opaque>)")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretScope {
     pub thread_id: String,
@@ -261,21 +282,25 @@ pub struct SecretBroker {
     uncertain_mutation: Arc<RwLock<Option<UncertainMutation>>>,
     redaction: RedactionRegistry,
     persistence_path: Option<std::path::PathBuf>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     fail_directory_sync: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     entries_write_calls: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     fail_entries_pre_publication_on_call: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
+    fail_entries_pre_publication_count: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    fail_entries_pre_publication_start_call: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(any(test, feature = "fault-injection"))]
     journal_write_calls: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     fail_journal_pre_publication_on_call: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     fail_journal_directory_sync: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     journal_directory_sync_calls: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     fail_journal_directory_sync_on_call: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -289,21 +314,27 @@ impl SecretBroker {
             uncertain_mutation: Arc::new(RwLock::new(None)),
             redaction,
             persistence_path: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_directory_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             entries_write_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_entries_pre_publication_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
+            fail_entries_pre_publication_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "fault-injection"))]
+            fail_entries_pre_publication_start_call: Arc::new(std::sync::atomic::AtomicUsize::new(
+                0,
+            )),
+            #[cfg(any(test, feature = "fault-injection"))]
             journal_write_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_journal_pre_publication_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_journal_directory_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             journal_directory_sync_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_journal_directory_sync_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
@@ -363,21 +394,27 @@ impl SecretBroker {
             uncertain_mutation: Arc::new(RwLock::new(None)),
             redaction,
             persistence_path: Some(entries_path),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_directory_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             entries_write_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_entries_pre_publication_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
+            fail_entries_pre_publication_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "fault-injection"))]
+            fail_entries_pre_publication_start_call: Arc::new(std::sync::atomic::AtomicUsize::new(
+                0,
+            )),
+            #[cfg(any(test, feature = "fault-injection"))]
             journal_write_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_journal_pre_publication_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_journal_directory_sync: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             journal_directory_sync_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             fail_journal_directory_sync_on_call: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         {
@@ -639,7 +676,7 @@ impl SecretBroker {
         encoded: &[u8],
         fault: DirectorySyncFault,
     ) -> Result<(), AtomicWriteError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         let write_call = self.note_write_attempt(fault);
         let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4().simple()));
         let write = (|| -> std::io::Result<()> {
@@ -651,7 +688,7 @@ impl SecretBroker {
             let _ = std::fs::remove_file(tmp);
             return Err(AtomicWriteError::PrePublication);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         if self.should_fail_pre_publication(fault, write_call) {
             let _ = std::fs::remove_file(tmp);
             return Err(AtomicWriteError::PrePublication);
@@ -664,7 +701,7 @@ impl SecretBroker {
             .map_err(|_| AtomicWriteError::PostPublicationDirectorySync)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     fn note_write_attempt(&self, fault: DirectorySyncFault) -> usize {
         match fault {
             DirectorySyncFault::Entries => {
@@ -680,8 +717,28 @@ impl SecretBroker {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     fn should_fail_pre_publication(&self, fault: DirectorySyncFault, write_call: usize) -> bool {
+        let entries_start = self
+            .fail_entries_pre_publication_start_call
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if fault == DirectorySyncFault::Entries && entries_start != 0 && write_call >= entries_start
+        {
+            let mut remaining = self
+                .fail_entries_pre_publication_count
+                .load(std::sync::atomic::Ordering::SeqCst);
+            while remaining != 0 {
+                match self.fail_entries_pre_publication_count.compare_exchange(
+                    remaining,
+                    remaining - 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => remaining = actual,
+                }
+            }
+        }
         let configured = match fault {
             DirectorySyncFault::Entries => &self.fail_entries_pre_publication_on_call,
             DirectorySyncFault::Journal => &self.fail_journal_pre_publication_on_call,
@@ -803,7 +860,7 @@ impl SecretBroker {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     fn sync_target_parent_directory(
         &self,
         path: &std::path::Path,
@@ -834,7 +891,7 @@ impl SecretBroker {
         sync_parent_directory(path)
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "fault-injection")))]
     fn sync_target_parent_directory(
         &self,
         path: &std::path::Path,
@@ -889,12 +946,64 @@ impl SecretBroker {
         &self.redaction
     }
 
+    /// Test-only deterministic fault script used by cross-crate recovery integration
+    /// tests. It makes the next file-backed store reach the recovery-required path and
+    /// makes the first immediate cleanup write fail too; a restarted broker has no fault
+    /// state and can reconcile normally. Never enable this feature for production builds.
+    #[cfg(feature = "fault-injection")]
+    pub fn inject_uncertain_store_recovery_required_with_cleanup_failure(&self) {
+        use std::sync::atomic::Ordering;
+        self.fail_directory_sync.store(false, Ordering::SeqCst);
+        self.entries_write_calls.store(0, Ordering::SeqCst);
+        self.fail_entries_pre_publication_on_call
+            .store(0, Ordering::SeqCst);
+        self.fail_entries_pre_publication_count
+            .store(2, Ordering::SeqCst);
+        self.fail_entries_pre_publication_start_call
+            .store(2, Ordering::SeqCst);
+        self.journal_write_calls.store(0, Ordering::SeqCst);
+        self.fail_journal_pre_publication_on_call
+            .store(3, Ordering::SeqCst);
+        self.fail_journal_directory_sync
+            .store(false, Ordering::SeqCst);
+        self.journal_directory_sync_calls.store(0, Ordering::SeqCst);
+        self.fail_journal_directory_sync_on_call
+            .store(2, Ordering::SeqCst);
+    }
+
+    /// Mint a deletion-only recovery ticket for one prospective store. The engine can
+    /// durably reserve `ticket.recovery_handle()` in private control-plane storage before
+    /// opening the risky vault mutation; the ticket itself never grants secret access.
+    pub fn prepare_store_recovery_ticket(&self) -> VaultStoreRecoveryTicket {
+        let secret_id = format!("sec_{}", Uuid::new_v4().simple());
+        let recovery_handle = self.recovery_handle_for(&secret_id);
+        VaultStoreRecoveryTicket {
+            secret_id,
+            recovery_handle,
+        }
+    }
+
     /// Store a secret encrypted at rest, register it with the redaction registry,
     /// and return a scoped, time-limited, one-use `SecretRef`. If ciphertext publication
     /// can neither be proven absent nor durably scheduled for rollback, the error carries
     /// an opaque `VaultRecoveryHandle` instead of falsely reporting a definite no-op.
     pub fn store_secret(
         &self,
+        scope: SecretScope,
+        plaintext: &str,
+        ttl: Duration,
+        one_use: bool,
+    ) -> Result<SecretRef, VaultError> {
+        let ticket = self.prepare_store_recovery_ticket();
+        self.store_secret_with_recovery_ticket(ticket, scope, plaintext, ttl, one_use)
+    }
+
+    /// Store using a pre-minted deletion-only recovery ticket. This is the same mutation
+    /// contract as `store_secret`; the only difference is that the caller could durably
+    /// reserve the opaque cleanup handle before the risky publication began.
+    pub fn store_secret_with_recovery_ticket(
+        &self,
+        ticket: VaultStoreRecoveryTicket,
         scope: SecretScope,
         plaintext: &str,
         ttl: Duration,
@@ -917,13 +1026,19 @@ impl SecretBroker {
             .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_bytes())
             .map_err(|_| VaultError::Crypto)?;
 
-        let id = format!("sec_{}", Uuid::new_v4().simple());
+        let VaultStoreRecoveryTicket {
+            secret_id: id,
+            recovery_handle,
+        } = ticket;
         let expires_at = Utc::now() + ttl;
         let mac = self.compute_mac(&id, &scope, expires_at);
 
         let mut guard = self.entries.write().expect("vault lock");
         if let Err(error) = self.reconcile_outstanding_mutation(&mut guard) {
             return Err(error.into_vault_error());
+        }
+        if guard.contains_key(&id) {
+            return Err(VaultError::Crypto);
         }
         guard.insert(
             id.clone(),
@@ -953,7 +1068,7 @@ impl SecretBroker {
                         error.rollback_intent_is_durable(),
                     ) {
                         StoreRollbackOutcome::Uncertain => {
-                            VaultError::PersistenceRecoveryRequired(self.recovery_handle_for(&id))
+                            VaultError::PersistenceRecoveryRequired(recovery_handle)
                         }
                         StoreRollbackOutcome::RolledBack
                         | StoreRollbackOutcome::ReconciliationDurable => error.into_vault_error(),

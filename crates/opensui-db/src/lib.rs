@@ -6,6 +6,7 @@ pub mod projects_channels;
 pub mod providers;
 pub mod repos;
 pub mod stream_batcher;
+pub mod vault_recovery;
 
 pub use application_credentials::{
     ApplicationAgentToolGrant, ApplicationCredentialBinding, NewApplicationCredentialBinding,

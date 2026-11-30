@@ -467,7 +467,11 @@ async fn forge_webhook_rejects_missing_delivery_id_and_stale_timestamp() {
     let fixture = fixture().await;
     let router = fixture.router;
     let secret = "wave4b-webhook-secret";
-    let secret_ref = fixture.engine.store_webhook_signing_secret(secret).unwrap();
+    let secret_ref = fixture
+        .engine
+        .store_webhook_signing_secret(secret)
+        .await
+        .unwrap();
     let trigger_id = fixture
         .engine
         .create_forge_webhook_trigger("github-test", secret_ref)
@@ -646,7 +650,11 @@ async fn real_github_webhook_without_timestamp_succeeds_and_replays_cleanly() {
     let fixture = fixture().await;
     let router = fixture.router;
     let secret = "wave4b-webhook-secret";
-    let secret_ref = fixture.engine.store_webhook_signing_secret(secret).unwrap();
+    let secret_ref = fixture
+        .engine
+        .store_webhook_signing_secret(secret)
+        .await
+        .unwrap();
     let trigger_id = fixture
         .engine
         .create_forge_webhook_trigger("github-real", secret_ref)

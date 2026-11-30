@@ -650,14 +650,13 @@ impl OrchestratorEngine {
         };
         let scope = line_channel_scope(channel_id, key);
         let secret_ref = self
-            .vault()
-            .store_secret(
+            .store_secret_recoverable(
                 scope,
                 plaintext,
                 Duration::days(LINE_SECRET_TTL_DAYS),
                 false,
             )
-            .map_err(EngineError::Vault)?;
+            .await?;
         Ok(LineSecretRotation {
             key,
             new_id: secret_ref.id,

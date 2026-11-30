@@ -8,6 +8,7 @@ pub mod projects_channels;
 pub mod prompts;
 pub mod provider_control;
 pub mod runtime_services;
+pub mod vault_recovery;
 pub mod verifier;
 
 pub use control_plane::*;
