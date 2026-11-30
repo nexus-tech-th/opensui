@@ -88,8 +88,9 @@ function MenuItem({ label, detail, icon, onClick, disabled, danger = false }: {
   );
 }
 
-function ApplicationActionsMenu({ application, busyAction, onProbe, onConfigure, onAccess, onToggleEnabled, onRemove }: {
+function ApplicationActionsMenu({ application, primaryAction, busyAction, onProbe, onConfigure, onAccess, onToggleEnabled, onRemove }: {
   application: InstalledApplication;
+  primaryAction: PrimaryAction;
   busyAction: string | null;
   onProbe: () => void;
   onConfigure: () => void;
@@ -137,10 +138,10 @@ function ApplicationActionsMenu({ application, busyAction, onProbe, onConfigure,
       </button>
       {open && (
         <div ref={panelRef} role="menu" aria-label={`Actions for ${application.name}`} onKeyDown={keyDown} className="popover-panel absolute top-full right-0 z-50 mt-1.5 max-h-[calc(100dvh-6rem)] w-64 overflow-y-auto p-1.5 max-md:fixed max-md:top-auto max-md:right-3 max-md:bottom-[calc(4rem+env(safe-area-inset-bottom))] max-md:left-3 max-md:mt-0 max-md:w-auto">
-          <MenuItem label={probing ? 'Testing and discovering…' : 'Test and discover'} detail={application.enabled ? 'Probe through the Vault-brokered MCP gateway' : 'Enable this app before testing'} icon={probing ? <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin text-accent" /> : <FlaskConical className="mt-0.5 size-4 shrink-0 text-ink-3" />} disabled={busy || !application.enabled} onClick={() => choose(onProbe)} />
-          <MenuItem label="Configure" detail="Endpoint, transport, and write-only credentials" icon={<KeyRound className="mt-0.5 size-4 shrink-0 text-ink-3" />} onClick={() => choose(onConfigure)} />
+          {primaryAction !== 'test' && <MenuItem label={probing ? 'Testing and discovering…' : 'Test and discover'} detail={application.enabled ? 'Probe through the Vault-brokered MCP gateway' : 'Enable this app before testing'} icon={probing ? <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin text-accent" /> : <FlaskConical className="mt-0.5 size-4 shrink-0 text-ink-3" />} disabled={busy || !application.enabled} onClick={() => choose(onProbe)} />}
+          {primaryAction !== 'configure' && primaryAction !== 'credentials' && <MenuItem label="Configure" detail="Endpoint, transport, and write-only credentials" icon={<KeyRound className="mt-0.5 size-4 shrink-0 text-ink-3" />} onClick={() => choose(onConfigure)} />}
           <MenuItem label="Droplet access" detail="Choose which droplets may use these tools" icon={<ShieldCheck className="mt-0.5 size-4 shrink-0 text-ink-3" />} onClick={() => choose(onAccess)} />
-          <MenuItem label={application.enabled ? 'Disable' : 'Enable'} detail={application.enabled ? 'Pause tool access without deleting keys' : 'Resume brokered tool access'} icon={<Check className="mt-0.5 size-4 shrink-0 text-ink-3" />} disabled={busy} onClick={() => choose(onToggleEnabled)} />
+          {primaryAction !== 'enable' && <MenuItem label={application.enabled ? 'Disable' : 'Enable'} detail={application.enabled ? 'Pause tool access without deleting keys' : 'Resume brokered tool access'} icon={<Check className="mt-0.5 size-4 shrink-0 text-ink-3" />} disabled={busy} onClick={() => choose(onToggleEnabled)} />}
           <div role="separator" className="mx-1.5 my-1 border-t border-line" />
           <MenuItem label={removing ? 'Removing…' : confirmRemove ? 'Confirm remove' : 'Remove…'} detail={confirmRemove ? 'Second explicit click deletes this app' : 'Requires a second confirmation click'} icon={<Trash2 className="mt-0.5 size-4 shrink-0 text-bad" />} disabled={busy} danger onClick={() => {
             if (!confirmRemove) {
@@ -218,7 +219,7 @@ function InstalledApplicationCard({ application, entry, busyAction, loadAgentToo
             {primaryBusy ? <Loader2 className="size-3.5 animate-spin" /> : primary.icon}
             {action === 'test' && probing ? 'Testing…' : action === 'enable' && enabling ? 'Enabling…' : primary.label}
           </button>
-          <ApplicationActionsMenu application={application} busyAction={busyAction} onProbe={onProbe} onConfigure={onConfigure} onAccess={onAccess} onToggleEnabled={onToggleEnabled} onRemove={onRemove} />
+          <ApplicationActionsMenu application={application} primaryAction={action} busyAction={busyAction} onProbe={onProbe} onConfigure={onConfigure} onAccess={onAccess} onToggleEnabled={onToggleEnabled} onRemove={onRemove} />
         </div>
       </div>
       {application.last_error && (
