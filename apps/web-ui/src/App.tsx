@@ -19,7 +19,7 @@ export function isDeskPetMode(search: string = window.location.search, hash = ''
 }
 
 export function HashRouteSync() {
-  const { state, setActiveView, selectAgent, selectThread, selectMission, openStudio, closeStudio } = useWorkspace();
+  const { state, setActiveView, selectAgent, selectThread, selectMission, openStudio, requestCloseStudio, clearPendingStudioClose } = useWorkspace();
   const initialized = useRef(false);
   const applyingHash = useRef(false);
   const initialCanonicalWritePending = useRef(true);
@@ -32,7 +32,15 @@ export function HashRouteSync() {
   const applyRoute = useCallback((initialRoute?: ReturnType<typeof parseHashRoute>) => {
     const current = stateRef.current;
     const route = initialRoute ?? parseHashRoute();
+    const routeHash = hashForRoute(route);
+    const replacingStudio = current.studioOpen && (route.studioAgentId === undefined || current.studioAgentId !== route.studioAgentId);
+    if (replacingStudio && current.studioDirty) {
+      requestCloseStudio(routeHash);
+      return;
+    }
+
     let navigated = false;
+    const consumePendingStudioClose = !current.studioOpen && current.pendingStudioCloseHash === routeHash;
     if (current.activeView !== route.view) {
       setActiveView(route.view);
       navigated = true;
@@ -43,7 +51,7 @@ export function HashRouteSync() {
         navigated = true;
       }
     } else if (current.studioOpen) {
-      closeStudio();
+      requestCloseStudio();
       navigated = true;
     }
     if (route.agentId && route.agentId !== current.selectedAgentId && current.agents.some((agent) => agent.id === route.agentId)) {
@@ -62,6 +70,7 @@ export function HashRouteSync() {
       selectMission(null);
       navigated = true;
     }
+    if (consumePendingStudioClose) clearPendingStudioClose();
     // React flushes these effect-time updates before a zero timeout. Suppressing the writer only
     // when a dispatch really happened prevents echoing pre-route state back into the URL.
     if (navigated) {
@@ -70,7 +79,7 @@ export function HashRouteSync() {
         applyingHash.current = false;
       }, 0);
     }
-  }, [closeStudio, openStudio, selectAgent, selectMission, selectThread, setActiveView]);
+  }, [clearPendingStudioClose, openStudio, requestCloseStudio, selectAgent, selectMission, selectThread, setActiveView]);
 
   useEffect(() => {
     applyRoute();
@@ -102,7 +111,7 @@ export function HashRouteSync() {
         workspaceRoute.settingsAnchor = currentHashRoute.settingsAnchor;
       }
     }
-    const desired = hashForRoute(workspaceRoute);
+    const desired = !state.studioOpen && state.pendingStudioCloseHash ? state.pendingStudioCloseHash : hashForRoute(workspaceRoute);
     if (window.location.hash !== desired) {
       if (initialCanonicalWritePending.current) {
         // Boot/hydration normalization must not create a phantom pre-hydration history entry;

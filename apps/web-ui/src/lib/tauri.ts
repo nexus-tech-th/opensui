@@ -5,6 +5,7 @@
 import { useEffect, useRef } from 'react';
 
 export const TAURI_EVENT_OPEN_NEEDS_YOU = 'opensui://open-needs-you';
+export const TAURI_EVENT_OPEN_ROUTE = 'opensui://open-route';
 export const TAURI_EVENT_AGENTS_PAUSED = 'opensui://agents-paused';
 export const TAURI_EVENT_SSH_INSTALL_LOG = 'opensui:ssh-install-log';
 

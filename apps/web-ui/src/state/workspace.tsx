@@ -11,7 +11,8 @@ import {
 import { api, ApiError, isOfflineQueueReceipt, isUnauthorizedError, websocketUrl } from '../lib/api';
 import { ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from '../lib/runtime-config';
 import { flushOfflineOutbox } from '../lib/offline-outbox';
-import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, useTauriEvent } from '../lib/tauri';
+import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, TAURI_EVENT_OPEN_ROUTE, useTauriEvent } from '../lib/tauri';
+import { isInternalHashRoute } from '../lib/router';
 import {
   createDemoContextPack,
   createDemoForgePrGuide,
@@ -145,6 +146,10 @@ interface WorkspaceContextValue {
   /** `null` summons a new droplet; an id edits that droplet. */
   openStudio: (agentId: string | null) => void;
   closeStudio: () => void;
+  requestCloseStudio: (hash?: string | null) => void;
+  cancelStudioCloseGuard: () => void;
+  clearPendingStudioClose: () => void;
+  setStudioDirty: (dirty: boolean) => void;
   togglePin: (agentId: string) => void;
   seedComposer: (text: string) => void;
   notify: (message: string, tone?: NoticeTone) => void;
@@ -470,6 +475,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const setSidebarOpen = useCallback((open: boolean) => dispatch({ type: 'set-sidebar-open', open }), []);
   const openStudio = useCallback((agentId: string | null) => dispatch({ type: 'open-studio', agentId }), []);
   const closeStudio = useCallback(() => dispatch({ type: 'close-studio' }), []);
+  const requestCloseStudio = useCallback((hash: string | null = null) => dispatch({ type: 'request-close-studio', hash }), []);
+  const cancelStudioCloseGuard = useCallback(() => dispatch({ type: 'cancel-close-studio' }), []);
+  const clearPendingStudioClose = useCallback(() => dispatch({ type: 'clear-pending-studio-close' }), []);
+  const setStudioDirty = useCallback((dirty: boolean) => dispatch({ type: 'set-studio-dirty', dirty }), []);
   const dismissNotice = useCallback((id: number) => dispatch({ type: 'dismiss-notice', id }), []);
   const seedComposer = useCallback((text: string) => dispatch({ type: 'seed-composer', text, nonce: Date.now() }), []);
 
@@ -1580,6 +1589,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   useTauriEvent(TAURI_EVENT_OPEN_NEEDS_YOU, () => setActiveView('attention'));
+  useTauriEvent(TAURI_EVENT_OPEN_ROUTE, (payload) => {
+    if (isInternalHashRoute(payload)) window.location.hash = payload;
+  });
   useTauriEvent(TAURI_EVENT_AGENTS_PAUSED, () => {
     // The tray already called the daemon; we only trust what the daemon now reports.
     if (!isLive()) return;
@@ -1599,6 +1611,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSidebarOpen,
       openStudio,
       closeStudio,
+      requestCloseStudio,
+      cancelStudioCloseGuard,
+      clearPendingStudioClose,
+      setStudioDirty,
       togglePin,
       seedComposer,
       notify,
@@ -1667,6 +1683,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSidebarOpen,
       openStudio,
       closeStudio,
+      requestCloseStudio,
+      cancelStudioCloseGuard,
+      clearPendingStudioClose,
+      setStudioDirty,
       togglePin,
       seedComposer,
       notify,

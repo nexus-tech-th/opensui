@@ -26,6 +26,7 @@ use tray::{TrayAction, TrayEffect};
 
 const EVENT_DESK_PET_STATE: &str = "opensui:desk-pet-state";
 const EVENT_OPEN_NEEDS_YOU: &str = "opensui://open-needs-you";
+const EVENT_OPEN_ROUTE: &str = "opensui://open-route";
 const EVENT_AGENTS_PAUSED: &str = "opensui://agents-paused";
 const EVENT_SSH_INSTALL_LOG: &str = "opensui:ssh-install-log";
 
@@ -239,9 +240,32 @@ fn get_desktop_status(state: tauri::State<'_, DesktopState>) -> DesktopStatus {
     state.status()
 }
 
+fn valid_internal_route(hash: &str) -> bool {
+    hash.starts_with("#/") && hash.chars().all(|ch| !ch.is_control() && !ch.is_whitespace())
+}
+
+fn validated_internal_route(hash: Option<String>) -> Result<Option<String>, String> {
+    match hash {
+        Some(route) if !route.is_empty() => {
+            if valid_internal_route(&route) {
+                Ok(Some(route))
+            } else {
+                Err("open_main_window only accepts an internal `#/…` route".to_owned())
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 #[tauri::command]
-fn open_main_window(app: AppHandle) {
+fn open_main_window(app: AppHandle, hash: Option<String>) -> Result<(), String> {
+    let route = validated_internal_route(hash)?;
     show_main_window(&app);
+    if let Some(route) = route {
+        app.emit(EVENT_OPEN_ROUTE, route)
+            .map_err(|error| format!("failed to emit main-window route: {error}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

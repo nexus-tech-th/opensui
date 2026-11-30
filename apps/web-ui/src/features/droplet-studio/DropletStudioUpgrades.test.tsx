@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { agent, installFakeDaemon, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { HashRouteSync } from '../../App';
+import { agent, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import { DropletStudio } from './DropletStudio';
 
 let daemon: FakeDaemon;
@@ -151,6 +152,82 @@ describe('Droplet Studio execution upgrades', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
     });
     expect(harness.value().state.studioOpen).toBe(false);
+  });
+
+  it('waits for delayed agent hydration before filling a deep-linked edit form', async () => {
+    let releaseAgents!: (response: Response) => void;
+    const agentsReply = new Promise<Response>((resolve) => {
+      releaseAgents = resolve;
+    });
+    daemon.on('GET /api/agents', () => agentsReply);
+    window.location.hash = '#/studio/live_agent';
+    const harness = renderWithWorkspace(<><HashRouteSync /><DropletStudio /></>);
+
+    await screen.findByText('Preparing the studio…');
+    expect(screen.queryByLabelText('Name')).toBeNull();
+
+    releaseAgents(json([agent()]));
+    await harness.ready('live');
+    expect((await screen.findByLabelText('Name') as HTMLInputElement).value).toBe('Rin');
+    expect((screen.getByLabelText('Role title') as HTMLInputElement).value).toBe('Backend Lead');
+    expect((screen.getByLabelText(/Workspace path/) as HTMLInputElement).value).toBe('/home/dev/code/service-api');
+    expect((screen.getByLabelText('Provider') as HTMLSelectElement).value).toBe('claude-code');
+    expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('claude-opus-5-5');
+  });
+
+  it('treats late provider defaults as the clean create baseline without overwriting input', async () => {
+    daemon.on('GET /api/providers', () => json({ error: 'providers unavailable' }, 500));
+    const harness = await openStudio(null);
+    expect((screen.getByLabelText('Provider') as HTMLSelectElement).value).toBe('');
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Nami' } });
+    await waitFor(() => expect(harness.value().state.studioDirty).toBe(true));
+
+    daemon.restore('GET /api/providers');
+    await act(async () => {
+      expect(await harness.value().retryPanel('providers')).toBe(true);
+    });
+    await waitFor(() => expect((screen.getByLabelText('Provider') as HTMLSelectElement).value).toBe('gemini'));
+    expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('gemini-2.5-pro');
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Nami');
+
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: '' } });
+    await waitFor(() => expect(harness.value().state.studioDirty).toBe(false));
+  });
+
+  it('keeps a dirty Studio open through hash navigation until changes are discarded', async () => {
+    const harness = renderWithWorkspace(<><HashRouteSync /><DropletStudio /></>);
+    await harness.ready('live');
+    await act(async () => harness.value().openStudio(null));
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Nami' } });
+    await waitFor(() => expect(harness.value().state.studioDirty).toBe(true));
+
+    await act(async () => {
+      window.location.hash = '#/projects';
+      window.dispatchEvent(new Event('hashchange'));
+    });
+    await waitFor(() => expect(window.location.hash).toBe('#/studio'));
+    expect(harness.value().state.studioOpen).toBe(true);
+    expect(harness.value().state.activeView).toBe('home');
+    expect(screen.getByRole('alert').textContent).toContain('Discard unsaved changes?');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+    await waitFor(() => expect(harness.value().state.studioOpen).toBe(false));
+    await waitFor(() => expect(window.location.hash).toBe('#/projects'));
+    await act(async () => window.dispatchEvent(new Event('hashchange')));
+    await waitFor(() => expect(harness.value().state.activeView).toBe('projects'));
+  });
+
+  it('uses a separate confirmation before discarding edits to summon another droplet', async () => {
+    const harness = await openStudio('live_agent');
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Rin updated' } });
+    fireEvent.click(screen.getByRole('button', { name: /Summon another/ }));
+    expect(screen.getByRole('alert').textContent).toContain('Discard these edits and summon another?');
+    expect(harness.value().state.studioOpen).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Discard and summon another' }));
+    await waitFor(() => expect(harness.value().state.studioAgentId).toBeNull());
+    expect(harness.value().state.studioOpen).toBe(true);
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('');
   });
 
 });

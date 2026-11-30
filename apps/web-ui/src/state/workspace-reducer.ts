@@ -122,6 +122,9 @@ export interface WorkspaceState {
   studioOpen: boolean;
   /** Agent being edited, or `null` when summoning a new droplet. */
   studioAgentId: string | null;
+  studioDirty: boolean;
+  studioCloseGuardOpen: boolean;
+  pendingStudioCloseHash: string | null;
   notices: Notice[];
 }
 
@@ -145,6 +148,10 @@ export type Action =
   | { type: 'set-pinned'; agentIds: string[] }
   | { type: 'set-sidebar-open'; open: boolean }
   | { type: 'open-studio'; agentId: string | null }
+  | { type: 'set-studio-dirty'; dirty: boolean }
+  | { type: 'request-close-studio'; hash: string | null }
+  | { type: 'cancel-close-studio' }
+  | { type: 'clear-pending-studio-close' }
   | { type: 'close-studio' }
   | { type: 'push-notice'; notice: Notice }
   | { type: 'dismiss-notice'; id: number }
@@ -235,6 +242,9 @@ export function createInitialWorkspaceState(): WorkspaceState {
     sidebarOpen: false,
     studioOpen: false,
     studioAgentId: null,
+    studioDirty: false,
+    studioCloseGuardOpen: false,
+    pendingStudioCloseHash: null,
     notices: [],
   };
 }
@@ -356,6 +366,7 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     pendingSends = settleSends(pendingSends, unseen(existing, messagesByThread[id]));
   }
   for (const id of Object.keys(result.threadErrors)) threadStatus[id] = 'error';
+  const studioOpen = state.studioOpen && (sameWorld || state.connectionMode === 'connecting');
   return {
     ...state,
     ...snapshot,
@@ -378,7 +389,10 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     threadErrors: result.threadErrors,
     selectedAgentId: selection.agentId,
     selectedThreadId: selection.threadId,
-    studioOpen: sameWorld ? state.studioOpen : false,
+    studioOpen,
+    studioDirty: studioOpen ? state.studioDirty : false,
+    studioCloseGuardOpen: studioOpen ? state.studioCloseGuardOpen : false,
+    pendingStudioCloseHash: studioOpen ? state.pendingStudioCloseHash : null,
   };
 }
 
@@ -470,9 +484,33 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'set-sidebar-open':
       return { ...state, sidebarOpen: action.open };
     case 'open-studio':
-      return { ...state, studioOpen: true, studioAgentId: action.agentId, sidebarOpen: false };
+      return {
+        ...state,
+        studioOpen: true,
+        studioAgentId: action.agentId,
+        studioDirty: false,
+        studioCloseGuardOpen: false,
+        pendingStudioCloseHash: null,
+        sidebarOpen: false,
+      };
+    case 'set-studio-dirty':
+      return state.studioDirty === action.dirty ? state : { ...state, studioDirty: action.dirty };
+    case 'request-close-studio':
+      if (!state.studioOpen) return state;
+      if (state.studioDirty) {
+        return {
+          ...state,
+          studioCloseGuardOpen: true,
+          pendingStudioCloseHash: action.hash ?? state.pendingStudioCloseHash,
+        };
+      }
+      return { ...state, studioOpen: false, studioCloseGuardOpen: false, studioDirty: false };
+    case 'cancel-close-studio':
+      return { ...state, studioCloseGuardOpen: false, pendingStudioCloseHash: null };
+    case 'clear-pending-studio-close':
+      return state.pendingStudioCloseHash === null ? state : { ...state, pendingStudioCloseHash: null };
     case 'close-studio':
-      return { ...state, studioOpen: false };
+      return { ...state, studioOpen: false, studioDirty: false, studioCloseGuardOpen: false };
     case 'push-notice': {
       const others = state.notices.filter(
         (notice) => notice.message !== action.notice.message || notice.tone !== action.notice.tone,
