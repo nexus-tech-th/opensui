@@ -139,7 +139,7 @@ describe('phone tab bar', () => {
 
     fireEvent.click(within(bar).getByRole('button', { name: 'More' }));
     const menu = screen.getByRole('menu', { name: 'More navigation' });
-    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Apps', 'Quota', 'Connect', 'Settings', 'Search & Commands⌘K']);
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Apps', 'Quota', 'Connect', 'Settings', 'Search or command⌘/Ctrl+K']);
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Apps' }));
     expect(harness.value().state.activeView).toBe('apps');
     expect(within(bar).getByRole('button', { name: 'More' }).getAttribute('aria-current')).toBe('page');
@@ -150,7 +150,7 @@ describe('phone tab bar', () => {
     expect(within(bar).getByRole('button', { name: 'More' }).getAttribute('aria-current')).toBe('page');
 
     fireEvent.click(within(bar).getByRole('button', { name: 'More' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /Search & Commands/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Search or command/ }));
     expect(await screen.findByRole('dialog', { name: 'Command palette' })).toBeTruthy();
   });
 });
