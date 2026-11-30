@@ -1,9 +1,10 @@
 /** AGENTS.md 3D rule: one shared WebGL context, drei <View> scissoring, adaptive frame rate. */
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import App from '../../App';
-import { installFakeDaemon } from '../../test/fake-daemon';
+import { DropletStudio } from '../../features/droplet-studio/DropletStudio';
+import { installFakeDaemon, renderWithWorkspace } from '../../test/fake-daemon';
 import { registerDropletFrameNeeds } from './frameBudget';
 import SharedDropletCanvasImpl from './SharedDropletCanvasImpl';
 
@@ -61,6 +62,15 @@ describe('single shared canvas', () => {
     const props = canvasProps[canvasProps.length - 1];
     expect(props.frameloop).toBe('never');
     expect(props.gl).toMatchObject({ powerPreference: 'default', alpha: true });
+  });
+
+  it('bounds the Look tab to one live preview per option row plus the hero', async () => {
+    installFakeDaemon();
+    const harness = renderWithWorkspace(<DropletStudio />);
+    await harness.ready('live');
+    await act(async () => harness.value().openStudio(null));
+    fireEvent.click(screen.getByRole('tab', { name: 'Look' }));
+    await waitFor(() => expect(screen.getAllByTestId('droplet-view-slot')).toHaveLength(7), { timeout: 5_000 });
   });
 
   it('keeps one canvas in the desk pet window too', async () => {

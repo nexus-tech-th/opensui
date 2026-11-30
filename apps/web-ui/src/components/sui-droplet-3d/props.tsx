@@ -72,7 +72,9 @@ function Flat({ shape, circle, color, order = 10, opacity = 1, position, rotatio
   );
 }
 
-function setOpacity(node: THREE.Object3D, opacity: number): void {
+export function setOpacity(node: THREE.Object3D, opacity: number): void {
+  const own = (node as THREE.Mesh).material as THREE.MeshBasicMaterial | undefined;
+  if (own) own.opacity = opacity;
   for (let index = 0; index < node.children.length; index += 1) {
     const material = (node.children[index] as THREE.Mesh).material as THREE.MeshBasicMaterial | undefined;
     if (material) material.opacity = opacity;
@@ -593,7 +595,7 @@ export function SleepZzz({ boost = 1 }: { boost?: number }) {
       const phase = (time * 0.2 + index / letters.length) % 1;
       letters[index].position.set(0.56 + phase * 0.44 + Math.sin(phase * 6.2) * 0.04, 0.46 + phase * 0.6, 0);
       letters[index].scale.setScalar((0.62 + phase * 0.58) * boost);
-      setOpacity(letters[index].children[0], Math.min(1, Math.sin(phase * Math.PI) * 2.2 + 0.18));
+      setOpacity(letters[index], Math.min(1, Math.sin(phase * Math.PI) * 2.2 + 0.18));
     }
   });
   return (

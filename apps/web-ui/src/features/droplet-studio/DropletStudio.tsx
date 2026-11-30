@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, Loader2, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
+import { CssDroplet } from '../../components/sui-droplet-3d/CssDroplet';
 import { PanelError } from '../../components/ui/PanelError';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { api } from '../../lib/api';
@@ -56,10 +57,14 @@ const EXPRESSION_HINTS: Record<RestingExpression, string> = {
   cool: 'level and narrow',
 };
 
-function MiniDropletPreview({ config, className }: { config: SuiDropletConfig; className?: string }) {
+function MiniDropletPreview({ config, className, live = false }: { config: SuiDropletConfig; className?: string; live?: boolean }) {
   return (
     <span className={cx('relative block size-12 shrink-0 overflow-visible', className)} aria-hidden="true">
-      <DropletView size="sm" config={config} status="IDLE" scale={0.9} modal className="absolute inset-0" label="" />
+      {live ? (
+        <DropletView size="sm" config={config} status="IDLE" scale={0.9} modal className="absolute inset-0" label="" />
+      ) : (
+        <CssDroplet config={config} status="IDLE" compact scale={0.9} />
+      )}
     </span>
   );
 }
@@ -289,7 +294,7 @@ function ArchivedDropletsSection() {
 }
 
 function StudioDialog() {
-  const { state, closeStudio, openStudio, summonDroplet, updateAgent, refreshWorkspace, notify } = useWorkspace();
+  const { state, closeStudio, requestCloseStudio, cancelStudioCloseGuard, setStudioDirty, openStudio, summonDroplet, updateAgent, refreshWorkspace, notify } = useWorkspace();
   const editing = state.agents.find((agent) => agent.id === state.studioAgentId) ?? null;
   const preferred = defaultProvider(state.providers);
 
@@ -313,7 +318,7 @@ function StudioDialog() {
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [studioTab, setStudioTab] = useState<StudioTab>('core');
-  const [closeGuardOpen, setCloseGuardOpen] = useState(false);
+  const [summonAnotherGuardOpen, setSummonAnotherGuardOpen] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -357,7 +362,7 @@ function StudioDialog() {
   };
   const missingText = missing.join(', ');
 
-  const formSnapshot = JSON.stringify({
+  const formSnapshot = {
     name: name.trim(),
     roleTitle: roleTitle.trim(),
     prompt: prompt.trim(),
@@ -370,27 +375,34 @@ function StudioDialog() {
     backupModels,
     providerInstanceId,
     config,
-  });
-  const [initialSnapshot] = useState(formSnapshot);
-  const dirty = initialSnapshot !== formSnapshot;
-
-  const requestClose = () => {
-    if (closeGuardOpen) {
-      setCloseGuardOpen(false);
-      return;
-    }
-    if (dirty) {
-      setCloseGuardOpen(true);
-      return;
-    }
-    closeStudio();
   };
+  const [initialSnapshot, setInitialSnapshot] = useState(() => formSnapshot);
+  const dirty = JSON.stringify(initialSnapshot) !== JSON.stringify(formSnapshot);
+
+  useEffect(() => {
+    if (editing) return;
+    setInitialSnapshot((current) => {
+      let next = current;
+      if (chosenProvider === null && provider && next.provider !== provider) next = { ...next, provider };
+      const settledModel = model.trim();
+      if (chosenModel === null && !customModel && settledModel && next.model !== settledModel) next = { ...next, model: settledModel };
+      return next;
+    });
+  }, [chosenModel, chosenProvider, customModel, editing, model, provider]);
+
+  useEffect(() => {
+    setStudioDirty(dirty);
+  }, [dirty, setStudioDirty]);
+  useEffect(() => () => setStudioDirty(false), [setStudioDirty]);
+
+  const closeGuardOpen = state.studioCloseGuardOpen;
+  const requestClose = () => requestCloseStudio();
 
   useDialogFocus(true, requestClose, dialogRef, closeRef);
 
   useEffect(() => {
-    if (closeGuardOpen) keepEditingRef.current?.focus();
-  }, [closeGuardOpen]);
+    if (closeGuardOpen || summonAnotherGuardOpen) keepEditingRef.current?.focus();
+  }, [closeGuardOpen, summonAnotherGuardOpen]);
 
   const update = <K extends keyof SuiDropletConfig>(key: K, value: SuiDropletConfig[K]) => {
     setConfig((current) => ({ ...current, [key]: value }));
@@ -502,6 +514,7 @@ function StudioDialog() {
   };
 
   const title = editing ? `Editing ${editing.name}` : 'Summon a new droplet';
+  const guardKind = closeGuardOpen ? 'close' : summonAnotherGuardOpen ? 'summon' : null;
 
   const selectStudioTab = (next: StudioTab, focus = false) => {
     setStudioTab(next);
@@ -633,7 +646,7 @@ function StudioDialog() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="section-title">Core setup</h3>
                     {editing && (
-                      <button type="button" onClick={() => (dirty ? setCloseGuardOpen(true) : openStudio(null))} className="ghost-button h-9 px-2 text-xs max-md:min-h-11">
+                      <button type="button" onClick={() => (dirty ? setSummonAnotherGuardOpen(true) : openStudio(null))} className="ghost-button h-9 px-2 text-xs max-md:min-h-11">
                         <Copy className="size-3.5" /> Summon another
                       </button>
                     )}
@@ -775,7 +788,7 @@ function StudioDialog() {
                   <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 xl:grid-cols-5">
                     {shapes.map((shape) => (
                       <OptionButton key={shape.key} selected={config.shape === shape.key} hint={shape.hint} onClick={() => update('shape', shape.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
-                        <MiniDropletPreview config={{ ...config, shape: shape.key }} />
+                        <MiniDropletPreview config={{ ...config, shape: shape.key }} live={config.shape === shape.key} />
                         <span className="text-xs leading-tight">{shape.label}</span>
                         <span className="text-[10.5px] leading-tight font-normal text-ink-3">{shape.hint}</span>
                       </OptionButton>
@@ -786,7 +799,7 @@ function StudioDialog() {
                   <div className="grid gap-1.5 sm:grid-cols-2">
                     {materials.map((material) => (
                       <OptionButton key={material.key} selected={config.material === material.key} hint={material.hint} onClick={() => update('material', material.key)} className="flex items-center gap-2.5 p-2">
-                        <MiniDropletPreview config={{ ...config, material: material.key }} />
+                        <MiniDropletPreview config={{ ...config, material: material.key }} live={config.material === material.key} />
                         <span className="min-w-0">
                           <span className="block leading-tight">{material.label}</span>
                           <span className="block text-[11px] leading-snug font-normal text-ink-3">{material.hint}</span>
@@ -819,7 +832,7 @@ function StudioDialog() {
                     <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                       {RESTING_EXPRESSIONS.map((expression) => (
                         <OptionButton key={expression} selected={config.resting_expression === expression} hint={EXPRESSION_HINTS[expression]} onClick={() => update('resting_expression', expression)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
-                          <MiniDropletPreview config={{ ...config, resting_expression: expression }} />
+                          <MiniDropletPreview config={{ ...config, resting_expression: expression }} live={config.resting_expression === expression} />
                           <span className="text-xs leading-tight">{label(expression)}</span>
                         </OptionButton>
                       ))}
@@ -832,7 +845,7 @@ function StudioDialog() {
                       <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
                         {headgear.map((item) => (
                           <OptionButton key={item.key} selected={config.headgear === item.key} onClick={() => update('headgear', item.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
-                            <MiniDropletPreview config={{ ...config, headgear: item.key }} />
+                            <MiniDropletPreview config={{ ...config, headgear: item.key }} live={config.headgear === item.key} />
                             <span className="text-xs leading-tight">{item.label}</span>
                           </OptionButton>
                         ))}
@@ -843,7 +856,7 @@ function StudioDialog() {
                       <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                         {eyewear.map((item) => (
                           <OptionButton key={item.key} selected={config.eyewear === item.key} onClick={() => update('eyewear', item.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
-                            <MiniDropletPreview config={{ ...config, eyewear: item.key }} />
+                            <MiniDropletPreview config={{ ...config, eyewear: item.key }} live={config.eyewear === item.key} />
                             <span className="text-xs leading-tight">{item.label}</span>
                           </OptionButton>
                         ))}
@@ -854,7 +867,7 @@ function StudioDialog() {
                       <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                         {particles.map((item) => (
                           <OptionButton key={item.key} selected={config.particles === item.key} onClick={() => update('particles', item.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
-                            <MiniDropletPreview config={{ ...config, particles: item.key }} />
+                            <MiniDropletPreview config={{ ...config, particles: item.key }} live={config.particles === item.key} />
                             <span className="text-xs leading-tight">{item.label}</span>
                           </OptionButton>
                         ))}
@@ -978,18 +991,23 @@ function StudioDialog() {
 
           {/* Outside every scroll container, so the way out and the way forward never leave the screen. */}
           <footer className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-line bg-surface px-3 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] md:px-5 md:py-3">
-            {closeGuardOpen ? (
+            {guardKind ? (
               <div role="alert" className="flex w-full flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-warn bg-warn-soft px-3 py-2">
                 <span className="min-w-0 flex-1 text-xs leading-snug text-ink-2 max-sm:basis-full">
-                  <span className="block font-semibold text-warn">Discard unsaved changes?</span>
+                  <span className="block font-semibold text-warn">{guardKind === 'summon' ? 'Discard these edits and summon another?' : 'Discard unsaved changes?'}</span>
                   {editing ? `Your edits to ${editing.name} have not been saved.` : 'This new droplet has not been summoned.'}
                 </span>
                 <span className="ml-auto flex items-center gap-2 max-sm:ml-0 max-sm:grid max-sm:w-full max-sm:grid-cols-2">
-                  <button ref={keepEditingRef} type="button" onClick={() => setCloseGuardOpen(false)} className="outline-button h-9 px-3 max-md:h-11">
+                  <button
+                    ref={keepEditingRef}
+                    type="button"
+                    onClick={() => (guardKind === 'summon' ? setSummonAnotherGuardOpen(false) : cancelStudioCloseGuard())}
+                    className="outline-button h-9 px-3 max-md:h-11"
+                  >
                     Keep editing
                   </button>
-                  <button type="button" onClick={closeStudio} className="danger-solid h-9 px-3 max-md:h-11">
-                    Discard changes
+                  <button type="button" onClick={() => (guardKind === 'summon' ? openStudio(null) : closeStudio())} className="danger-solid h-9 px-3 max-md:h-11">
+                    {guardKind === 'summon' ? 'Discard and summon another' : 'Discard changes'}
                   </button>
                 </span>
               </div>
@@ -1043,9 +1061,52 @@ function StudioDialog() {
   );
 }
 
+function StudioMessageDialog({ title, message, loading = false, summonNew = false }: { title: string; message: string; loading?: boolean; summonNew?: boolean }) {
+  const { closeStudio, openStudio } = useWorkspace();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useDialogFocus(true, closeStudio, dialogRef, closeRef);
+  return (
+    <div className="fixed inset-0 z-[55] grid place-items-center bg-slate-950/45 p-4 backdrop-blur-[3px]" data-testid="studio-backdrop">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="studio-title" tabIndex={-1} className="studio-dialog w-[min(92vw,26rem)] rounded-2xl border border-line-strong bg-surface p-5 text-center text-ink shadow-pop">
+        <div className="flex justify-end">
+          <button ref={closeRef} type="button" onClick={closeStudio} className="ghost-button size-9" aria-label="Close droplet studio">
+            <X className="size-5" />
+          </button>
+        </div>
+        {loading && <Loader2 className="mx-auto size-7 animate-spin text-accent" aria-hidden />}
+        <h2 id="studio-title" className="mt-1 text-base font-semibold tracking-[-0.02em]">3D Droplet Studio</h2>
+        <p className="mt-2 text-sm font-semibold text-ink">{title}</p>
+        <p className="mt-1 text-sm leading-relaxed text-ink-2">{message}</p>
+        <div className="mt-4 flex flex-wrap justify-center gap-2">
+          {summonNew && (
+            <button type="button" onClick={() => openStudio(null)} className="cute-button h-9 px-4">
+              <Plus className="size-4" /> Summon a new droplet
+            </button>
+          )}
+          <button type="button" onClick={closeStudio} className="outline-button h-9 px-4">Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function DropletStudio() {
   const { state } = useWorkspace();
   if (!state.studioOpen) return null;
+  if (state.connectionMode === 'connecting') {
+    return <StudioMessageDialog loading title="Preparing the studio…" message="Loading droplets and provider defaults before the form opens." />;
+  }
+  if (state.studioAgentId && !state.agents.some((agent) => agent.id === state.studioAgentId)) {
+    const locked = state.connectionMode === 'locked';
+    return (
+      <StudioMessageDialog
+        title={locked ? 'OpenSUI is locked' : 'Droplet not found'}
+        message={locked ? 'Unlock OpenSUI before checking this droplet link.' : 'No active droplet with this id exists in the current workspace. The link may be stale, or the droplet may have been archived.'}
+        summonNew={!locked}
+      />
+    );
+  }
   // Closing unmounts the dialog and the key changes with the subject, so the form always starts fresh.
   return <StudioDialog key={state.studioAgentId ?? 'new'} />;
 }

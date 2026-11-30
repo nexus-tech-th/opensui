@@ -10,6 +10,7 @@ import { DropletScene } from './DropletScene';
 import { compactEyeStyle, eyeExpression, eyeStyle, EYE_STYLES } from './eyes';
 import { frontSurfaceZ, getBubbleTexture, getEyePlacement, getSoftGlowTexture } from './geometry';
 import { POSE_COLORS, POSE_PROPS, orbitFor } from './poses';
+import { setOpacity } from './props';
 import { createPosture, posture } from './posture';
 import { createDropletRecord } from './viewRegistry';
 
@@ -19,6 +20,19 @@ vi.mock('@react-three/fiber', async () => await vi.importActual('@react-three/fi
 extend(THREE as unknown as Catalogue);
 
 describe('the fifteen poses', () => {
+  it('fades a sleeping letter mesh itself and its grouped pieces', () => {
+    const ownMaterial = new THREE.MeshBasicMaterial({ transparent: true });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), ownMaterial);
+    setOpacity(mesh, 0.35);
+    expect(ownMaterial.opacity).toBeCloseTo(0.35);
+
+    const childMaterial = new THREE.MeshBasicMaterial({ transparent: true });
+    const letter = new THREE.Group();
+    letter.add(new THREE.Mesh(new THREE.BoxGeometry(), childMaterial));
+    setOpacity(letter, 0.2);
+    expect(childMaterial.opacity).toBeCloseTo(0.2);
+  });
+
   it('gives every state but Idle its own prop', () => {
     expect(POSE_PROPS.IDLE).toBeNull();
     const props = AGENT_STATUSES.filter((status) => status !== 'IDLE').map((status) => POSE_PROPS[status]);

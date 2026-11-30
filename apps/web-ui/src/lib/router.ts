@@ -101,6 +101,10 @@ export function parseHashRoute(hash: string = typeof window === 'undefined' ? ''
   }
 }
 
+export function isInternalHashRoute(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('#/') && !/[\u0000-\u001f\u007f\s]/.test(value);
+}
+
 export function hashForRoute(route: HashRoute): string {
   if (route.deskPet) return '#/desk-pet';
   if (route.studioAgentId !== undefined) return `#/studio${route.studioAgentId ? `/${segment(route.studioAgentId)}` : ''}`;

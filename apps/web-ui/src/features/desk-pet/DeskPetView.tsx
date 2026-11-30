@@ -110,7 +110,7 @@ export function DeskPetView() {
   const openMainWindow = useCallback(async () => {
     if (isTauriRuntime()) {
       try {
-        await invokeTauri('open_main_window');
+        await invokeTauri('open_main_window', { hash: destinationHash || null });
       } catch (error) {
         console.warn('OpenSUI desk pet could not open main window', error);
       }

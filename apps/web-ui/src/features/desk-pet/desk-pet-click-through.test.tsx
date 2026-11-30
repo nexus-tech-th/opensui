@@ -2,6 +2,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../../App';
+import { isInternalHashRoute } from '../../lib/router';
 import { invokeTauri, isTauriRuntime } from '../../lib/tauri';
 import { agent, installFakeDaemon, text, type FakeDaemon } from '../../test/fake-daemon';
 import { deskPetDestination, pauseHint } from './destination';
@@ -45,6 +46,14 @@ describe('desk pet click-through', () => {
     expect(deskPetDestination({ mood: 'idle', focus: null }).label).toBe('Open OpenSUI');
   });
 
+  it('accepts only internal hash routes for main-window delivery', () => {
+    expect(isInternalHashRoute('#/needs-you')).toBe(true);
+    expect(isInternalHashRoute('#/chat/agent%20one')).toBe(true);
+    expect(isInternalHashRoute('https://example.test')).toBe(false);
+    expect(isInternalHashRoute('#/chat/has space')).toBe(false);
+    expect(isInternalHashRoute(42)).toBe(false);
+  });
+
   it('offers the destination from the status peek and closes it with Escape', async () => {
     render(<App />);
     await waitFor(() => expect(pet().dataset.mood).toBe('needs_you'));
@@ -65,7 +74,18 @@ describe('desk pet click-through', () => {
     expect(pet().dataset.host).toBe('desktop');
     fireEvent.click(petButton());
     fireEvent.click(screen.getByRole('button', { name: 'Review in Needs You' }));
-    expect(vi.mocked(invokeTauri)).toHaveBeenCalledWith('open_main_window');
+    expect(vi.mocked(invokeTauri)).toHaveBeenCalledWith('open_main_window', { hash: '#/needs-you' });
+  });
+
+  it('sends the focused droplet chat destination to the desktop window', async () => {
+    vi.mocked(isTauriRuntime).mockReturnValue(true);
+    daemon.data.attention = [];
+    daemon.data.agents = [agent({ status: 'CODING' })];
+    render(<App />);
+    await waitFor(() => expect(pet().dataset.mood).toBe('working'));
+    fireEvent.click(petButton());
+    fireEvent.click(screen.getByRole('button', { name: 'Open chat with Rin' }));
+    expect(vi.mocked(invokeTauri)).toHaveBeenCalledWith('open_main_window', { hash: '#/chat/live_agent' });
   });
 
   it('keeps the peek up while its link has focus, then lets it fade', async () => {
