@@ -2549,6 +2549,24 @@ impl Database {
         }
         let children = Self::undelivered_terminal_children(&mut tx, parent).await?;
         if children.is_empty() {
+            // The empty-scan decision and the DONE transition must be one atomic write:
+            // a completion reservation can legitimately materialize this same row, and
+            // acknowledging that payload away would lose the child outcome forever.
+            // The conditional update rechecks the claim ownership, the bare payload and
+            // the absence of member rows inside the same immediate transaction, so a
+            // materialization that won the writer lock first can never be clobbered.
+            sqlx::query(
+                "UPDATE outbox_effects SET status = 'DONE', updated_at = ?
+                 WHERE id = ? AND attempts = ? AND status = 'RUNNING' AND kind = 'WAKE_PARENT'
+                   AND json_extract(payload_json, '$.prompt') IS NULL
+                   AND json_extract(payload_json, '$.input_message_id') IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM delegated_wake_members WHERE effect_id = outbox_effects.id)",
+            )
+            .bind(now.to_rfc3339())
+            .bind(&marker.id)
+            .bind(marker.attempts)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             return Ok(None);
         }
@@ -2875,8 +2893,23 @@ impl Database {
             "DONE"
         };
         let now = Utc::now();
-        sqlx::query("UPDATE outbox_effects SET status = ?, last_error = ?, run_after = ?, updated_at = ? WHERE id = ? AND attempts = ? AND status = 'RUNNING'")
+        // Defense in depth: a parent wake whose member tasks are still undelivered and
+        // whose input was never appended must never be acknowledged as DONE — the
+        // terminal child outcome it carries would be unrecoverable. The row then stays
+        // RUNNING until the visibility reaper makes it claimable again.
+        sqlx::query(
+            "UPDATE outbox_effects SET status = ?, last_error = ?, run_after = ?, updated_at = ?
+             WHERE id = ? AND attempts = ? AND status = 'RUNNING'
+               AND (? <> 'DONE' OR kind <> 'WAKE_PARENT'
+                    OR json_extract(payload_json, '$.input_message_id') IS NOT NULL
+                    OR NOT EXISTS (
+                        SELECT 1 FROM delegated_wake_members AS member
+                        JOIN delegated_tasks AS task ON task.id = member.task_id
+                        WHERE member.effect_id = outbox_effects.id AND task.delivered_at IS NULL
+                    ))",
+        )
             .bind(status).bind(error).bind(retry.unwrap_or(now).to_rfc3339()).bind(now.to_rfc3339()).bind(&effect.id).bind(effect.attempts)
+            .bind(status)
             .execute(self.pool()).await?;
         Ok(())
     }
@@ -4697,6 +4730,87 @@ mod tests {
         assert!(
             !claimed.iter().any(|effect| effect.id == blocked_ids[1]),
             "the second successor is still causally blocked behind the first"
+        );
+    }
+
+    #[tokio::test]
+    async fn causal_wake_selection_uses_active_parent_index() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let index_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbox_active_wake_parent'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(index_exists, 1, "migration 0026 must create the partial index");
+
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN
+             SELECT * FROM outbox_effects AS candidate
+             WHERE status = 'PENDING' AND run_after <= '2999-01-01T00:00:00Z'
+               AND (kind <> 'WAKE_PARENT' OR NOT EXISTS (
+                   SELECT 1 FROM outbox_effects AS earlier
+                   WHERE earlier.kind = 'WAKE_PARENT'
+                     AND earlier.status IN ('PENDING','RUNNING')
+                     AND COALESCE(json_extract(earlier.payload_json,'$.parent_thread_id'), json_extract(earlier.payload_json,'$.thread_id'))
+                       = COALESCE(json_extract(candidate.payload_json,'$.parent_thread_id'), json_extract(candidate.payload_json,'$.thread_id'))
+                     AND earlier.rowid < candidate.rowid
+               ))
+             ORDER BY run_after ASC, rowid ASC
+             LIMIT 16",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        let detail = plan
+            .iter()
+            .map(|row| row.3.as_str())
+            .collect::<Vec<_>>()
+            .join("
+");
+        assert!(
+            detail.contains("idx_outbox_active_wake_parent"),
+            "the correlated causal scan must use the partial expression index, plan was:
+{detail}"
+        );
+
+        // At scale the predecessor must remain selectable behind a crowd of blocked
+        // successors; the index keeps the claim query bounded inside the write lock.
+        let parent = "thr_index_scale";
+        let first = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                serde_json::json!({
+                    "thread_id": parent,
+                    "parent_thread_id": parent,
+                    "created_by": "subagent_wakeup",
+                    "prompt": "original completion",
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        for index in 0..2000 {
+            db.enqueue_outbox(
+                OutboxKind::WakeParent,
+                serde_json::json!({
+                    "thread_id": parent,
+                    "parent_thread_id": parent,
+                    "created_by": "subagent_wakeup",
+                    "prompt": format!("blocked successor {index}"),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let claimed = db.claim_due_outbox(16).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, first.id);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "causal claim over 2000 blocked rows stayed bounded"
         );
     }
 

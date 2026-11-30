@@ -9876,6 +9876,180 @@ mod turn_guard_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_scan_settle_never_acknowledges_materialized_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, _controlled, _started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let (_child_d, task_d) = manual_delegated_task_fixture(&db, &parent, "active-d").await;
+        let marker = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                json!({"parent_thread_id": parent.id}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // The scan is legitimately empty while D is still working. The empty-scan
+        // decision and the DONE transition must commit atomically: the exact race the
+        // reviewer reproduced was scan-commit -> reservation materializes the marker ->
+        // late acknowledge marks it DONE and loses the outcome.
+        let claim = db
+            .claim_due_outbox_by_id(&marker.id)
+            .await
+            .unwrap()
+            .expect("bare marker must be claimable");
+        let scanned = db
+            .materialize_completed_child_wake(&claim, &parent.id, false, |children| {
+                render_child_wake(&parent.id, children)
+            })
+            .await
+            .unwrap();
+        assert!(scanned.is_none(), "an active sibling means no closed batch");
+
+        // D completes after the scan; its reservation must no longer reuse the marker
+        // because the atomic settle already retired it bare, before any member existed.
+        sqlx::query(
+            "UPDATE delegated_tasks SET work_state = 'result_available', summary = 'sibling d result', updated_at = ? WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&task_d.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let reserved = db
+            .enqueue_completed_child_wake(&parent.id, |children| {
+                render_child_wake(&parent.id, children)
+            })
+            .await
+            .unwrap()
+            .expect("completion must reserve a wake");
+
+        // The late acknowledge from the stale owner must not be able to destroy the
+        // outcome regardless of which row carries it.
+        db.finish_outbox_claim(&claim, None, None).await.unwrap();
+
+        assert_ne!(
+            reserved.id, marker.id,
+            "the retired marker cannot be reused once the empty scan settled atomically"
+        );
+        let (marker_status, marker_payload): (String, String) = sqlx::query_as(
+            "SELECT status, payload_json FROM outbox_effects WHERE id = ?",
+        )
+        .bind(&marker.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(marker_status, "DONE");
+        assert!(!marker_payload.contains("sibling d result"));
+        let member_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM delegated_wake_members WHERE effect_id = ?",
+        )
+        .bind(&marker.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(member_count, 0);
+        let lost: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM delegated_wake_members AS member
+             JOIN delegated_tasks AS task ON task.id = member.task_id
+             JOIN outbox_effects AS effect ON effect.id = member.effect_id
+             WHERE task.delivered_at IS NULL AND effect.status = 'DONE'
+               AND json_extract(effect.payload_json, '$.input_message_id') IS NULL",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(lost, 0, "no DONE wake may carry undelivered member tasks");
+
+        engine
+            .run_claimed_outbox_effect(
+                &db.claim_due_outbox_by_id(&reserved.id)
+                    .await
+                    .unwrap()
+                    .expect("the replacement wake must be claimable"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.get_delegated_task(&task_d.id)
+                .await
+                .unwrap()
+                .delivered_at
+                .is_some(),
+            "the child outcome must reach the parent exactly once"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_adopts_marker_materialized_by_reservation_exactly_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, _controlled, _started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let (_child_c, task_c) = manual_delegated_task_fixture(&db, &parent, "legacy-c").await;
+        mark_legacy_child_terminal(&db, &task_c, "legacy completion result").await;
+        let (_child_d, task_d) = manual_delegated_task_fixture(&db, &parent, "active-d").await;
+        let marker = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                json!({"parent_thread_id": parent.id}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // The worker claims the bare marker, then loses the writer race: the completion
+        // reservation materializes the RUNNING row before the worker's own scan.
+        let claim = db
+            .claim_due_outbox_by_id(&marker.id)
+            .await
+            .unwrap()
+            .expect("bare marker must be claimable");
+        sqlx::query(
+            "UPDATE delegated_tasks SET work_state = 'result_available', summary = 'sibling d result', updated_at = ? WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&task_d.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let reserved = db
+            .enqueue_completed_child_wake(&parent.id, |children| {
+                render_child_wake(&parent.id, children)
+            })
+            .await
+            .unwrap()
+            .expect("completion must reserve a wake");
+        assert_eq!(reserved.id, marker.id);
+
+        engine.run_claimed_outbox_effect(&claim).await.unwrap();
+
+        let rows = wake_rows(&db).await;
+        assert_eq!(rows.len(), 1, "exactly one wake row may ever carry this batch");
+        let (status,): (String,) =
+            sqlx::query_as("SELECT status FROM outbox_effects WHERE id = ?")
+                .bind(&marker.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "DONE");
+        for task in [&task_c, &task_d] {
+            assert!(
+                db.get_delegated_task(&task.id)
+                    .await
+                    .unwrap()
+                    .delivered_at
+                    .is_some(),
+                "adoption must deliver every member exactly once"
+            );
+        }
+        let messages = parent_wake_messages(&db, &parent.id).await;
+        assert_eq!(messages.len(), 1, "the parent must be woken exactly once");
+        assert!(messages[0].contains("legacy completion result"));
+        assert!(messages[0].contains("sibling d result"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn startup_reconciles_orphaned_direct_turn_before_sibling_settlement() {
         let tmp = tempfile::tempdir().unwrap();
         let (db, engine, parent, _controlled, _started_rx, _completed_rx) =
