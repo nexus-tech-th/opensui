@@ -676,6 +676,7 @@ export interface PlaybookSummaryDto {
   description: string;
   node_count: number;
   is_valid: boolean;
+  validation_error?: string | null;
   updated_at: string;
 }
 

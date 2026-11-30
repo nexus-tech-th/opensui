@@ -1140,36 +1140,106 @@ async fn playbook_run_rejects_secret_shaped_inline_ir_over_http_without_echo() {
     assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
     let pb: Value = serde_json::from_str(&pb_text).unwrap();
     let pb_id = pb["id"].as_str().unwrap();
-    let raw = "sk-1234567890abcdef";
+
+    for raw in [
+        "sk-1234567890abcdef",
+        "Bearer qzwfjrlpxvmc",
+        "basic QZWFJRLPXVMC",
+    ] {
+        for commands in [
+            json!([format!("true # {raw}")]),
+            json!(raw),
+        ] {
+            let (status, run_text, _) = request(
+                &fixture.router,
+                Method::POST,
+                &format!("/api/playbooks/{pb_id}/run"),
+                &bearer(),
+                Some(json!({
+                    "repo_path": fixture.repo_path,
+                    "ir": {
+                        "id": pb_id,
+                        "version": "1",
+                        "inputs": [],
+                        "nodes": {
+                            "verify": {
+                                "id": "verify",
+                                "kind": {
+                                    "type": "closed_loop_verify",
+                                    "config": { "commands": commands }
+                                }
+                            }
+                        },
+                        "edges": []
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "inline secret must fail: {run_text}");
+            assert!(run_text.contains("vault secret references"));
+            assert!(!run_text.contains(raw), "error echoed inline secret: {run_text}");
+        }
+    }
+    let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
+        .fetch_one(fixture.engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(run_count, 0, "rejected inline IR must never persist runs");
+}
+
+#[tokio::test]
+async fn invalid_stored_playbook_run_is_a_validation_400_with_actionable_detail() {
+    let fixture = fixture().await;
+    let ir = json!({
+        "id": "empty-verify-template",
+        "version": "1",
+        "inputs": [],
+        "nodes": {
+            "verify": {
+                "id": "verify",
+                "kind": {
+                    "type": "closed_loop_verify",
+                    "config": { "commands": [] }
+                }
+            }
+        },
+        "edges": []
+    });
+    let markdown = format!(
+        "# Empty Verify Template\n\n```json opensui-pir\n{}\n```\n",
+        serde_json::to_string_pretty(&ir).unwrap()
+    );
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "empty-verify-template",
+            "title": "Empty Verify Template",
+            "markdown": markdown
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    assert_eq!(pb["is_valid"], false);
+    assert!(pb["validation_error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("verification not configured"));
+    let pb_id = pb["id"].as_str().unwrap();
 
     let (status, run_text, _) = request(
         &fixture.router,
         Method::POST,
         &format!("/api/playbooks/{pb_id}/run"),
         &bearer(),
-        Some(json!({
-            "repo_path": fixture.repo_path,
-            "ir": {
-                "id": pb_id,
-                "version": "1",
-                "inputs": [],
-                "nodes": {
-                    "verify": {
-                        "id": "verify",
-                        "kind": {
-                            "type": "closed_loop_verify",
-                            "config": { "commands": [format!("true # {raw}")] }
-                        }
-                    }
-                },
-                "edges": []
-            }
-        })),
+        Some(json!({})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "inline secret must fail: {run_text}");
-    assert!(run_text.contains("vault secret references"));
-    assert!(!run_text.contains(raw), "error echoed inline secret: {run_text}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "validation failure must be a 400: {run_text}");
+    assert!(run_text.contains("verification not configured"), "unactionable error: {run_text}");
 }
 
 #[tokio::test]

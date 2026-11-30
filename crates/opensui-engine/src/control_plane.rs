@@ -78,6 +78,7 @@ pub struct PlaybookSummaryDto {
     pub description: String,
     pub node_count: usize,
     pub is_valid: bool,
+    pub validation_error: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -526,13 +527,19 @@ impl OrchestratorEngine {
         .await?;
         rows.into_iter()
             .map(|row| {
+                let markdown: String = row.get("markdown");
+                let validation_error = PlaybookIr::from_markdown(&markdown)
+                    .err()
+                    .map(|error| self.redaction().redact_text(&error.to_string()));
+                let is_valid = validation_error.is_none();
                 Ok(PlaybookSummaryDto {
                     id: row.get("id"),
                     slug: row.get("slug"),
                     title: row.get("title"),
                     description: row.get("description"),
                     node_count: row.get::<i64, _>("node_count") as usize,
-                    is_valid: row.get::<i64, _>("is_valid") != 0,
+                    is_valid,
+                    validation_error,
                     updated_at: parse_ts(&row.get::<String, _>("updated_at")),
                 })
             })
@@ -551,11 +558,13 @@ impl OrchestratorEngine {
             ));
         }
         let safe_markdown = self.redaction().redact_text(markdown);
-        let parsed = PlaybookIr::from_markdown(&safe_markdown).ok();
-        let is_valid = parsed
+        let parsed_result = PlaybookIr::from_markdown(&safe_markdown);
+        let validation_error = parsed_result
             .as_ref()
-            .map(|ir| ir.validate().is_ok())
-            .unwrap_or(false);
+            .err()
+            .map(|error| self.redaction().redact_text(&error.to_string()));
+        let parsed = parsed_result.ok();
+        let is_valid = validation_error.is_none();
         let _ir_value = if let Some(ir) = &parsed {
             serde_json::to_value(ir)?
         } else {
@@ -596,6 +605,11 @@ impl OrchestratorEngine {
             description: row.get("description"),
             node_count: row.get::<i64, _>("node_count") as usize,
             is_valid: row.get::<i64, _>("is_valid") != 0,
+            validation_error: if row.get::<i64, _>("is_valid") != 0 {
+                None
+            } else {
+                validation_error.clone()
+            },
             updated_at: parse_ts(&row.get::<String, _>("updated_at")),
         })
     }
@@ -939,7 +953,11 @@ impl OrchestratorEngine {
             .map_err(|e| redacted_error(self.redaction(), e))?;
         let chosen = candidates
             .iter()
-            .find(|c| c.provider == decision.chosen_provider && c.model == decision.chosen_model);
+            .find(|c| {
+                c.provider == decision.chosen_provider
+                    && c.account.id == decision.chosen_provider_account_id
+                    && c.model == decision.chosen_model
+            });
         let used = chosen
             .and_then(|c| c.quota.as_ref())
             .and_then(|q| q.worst_window())

@@ -96,6 +96,10 @@ async fn playbook_run_rejects_raw_secret_inputs_without_echoing_values() {
             "plain-input-value-002",
         ),
         (
+            json!({"deploy/token": "synthetic-lowercase-credential"}),
+            "synthetic-lowercase-credential",
+        ),
+        (
             json!({"outer": [{"sessionKey": "plain-input-value-003"}]}),
             "plain-input-value-003",
         ),
@@ -269,10 +273,24 @@ async fn empty_verify_ir_is_invalid_and_cannot_start() {
 async fn legacy_empty_verify_run_fails_closed_and_stops() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_fixture(&tmp).await;
+    let empty_template = format!(
+        "# Legacy Empty Verify\n\n```json opensui-pir\n{}\n```\n",
+        serde_json::to_string_pretty(&verify_ir("legacy-empty-verify", json!([]))).unwrap()
+    );
     let playbook = engine
-        .create_playbook("legacy-empty-verify", "Legacy Empty Verify", "# Legacy Empty Verify\n")
+        .create_playbook(
+            "legacy-empty-verify",
+            "Legacy Empty Verify",
+            &empty_template,
+        )
         .await
         .unwrap();
+    assert!(!playbook.is_valid);
+    assert!(playbook
+        .validation_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("verification not configured"));
     let now = chrono::Utc::now();
     let valid_ir: PlaybookIr = serde_json::from_value(verify_ir(&playbook.id, json!(["true"]))).unwrap();
     let (mut legacy_run, _) = PlaybookRun::start(valid_ir, Default::default(), now).unwrap();
@@ -314,10 +332,7 @@ async fn legacy_empty_verify_run_fails_closed_and_stops() {
     let err = engine
         .run_playbook(
             &playbook.id,
-            &json!({
-                "run_id": legacy_run.id,
-                "ir": verify_ir(&playbook.id, json!(["true"]))
-            }),
+            &json!({ "run_id": legacy_run.id }),
         )
         .await
         .unwrap_err();
@@ -334,4 +349,110 @@ async fn legacy_empty_verify_run_fails_closed_and_stops() {
         .unwrap();
     assert_eq!(status, "FAILED");
     assert_eq!(error.as_deref(), Some("verification not configured"));
+}
+
+
+#[tokio::test]
+async fn malformed_inline_ir_error_is_pathed_and_does_not_echo_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
+    let playbook = engine
+        .create_playbook("malformed-inline-ir", "Malformed Inline IR", "# Malformed Inline IR\n")
+        .await
+        .unwrap();
+    let sensitive_text = "synthetic-lowercase-credential";
+
+    let err = engine
+        .run_playbook(
+            &playbook.id,
+            &json!({ "ir": verify_ir(&playbook.id, json!(sensitive_text)) }),
+        )
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("invalid playbook IR at `ir.nodes.verify.kind`"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        !message.contains(sensitive_text),
+        "serde error echoed inline content: {message}"
+    );
+    let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(run_count, 0);
+}
+
+#[tokio::test]
+async fn route_preview_uses_winning_account_reserve_when_provider_and_model_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
+    let now = chrono::Utc::now().to_rfc3339();
+    for (id, reserve, health) in [
+        ("mock:a-first", 80.0, "UNKNOWN"),
+        ("mock:z-second", 5.0, "OK"),
+    ] {
+        sqlx::query(
+            "INSERT INTO provider_accounts (
+                id, provider, environment_id, label, auth_kind, pool_strategy,
+                interactive_reserve_percent, enabled, health_state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind("mock")
+        .bind("local")
+        .bind(id)
+        .bind("SUBSCRIPTION_OAUTH")
+        .bind("LEAST_LOADED")
+        .bind(reserve)
+        .bind(1)
+        .bind(health)
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    for id in ["mock:a-first", "mock:z-second"] {
+        engine
+            .ingest_quota_snapshot(json!({
+                "provider": "mock",
+                "snapshot": {
+                    "provider_account_id": id,
+                    "checked_at": now,
+                    "windows": [{
+                        "id": "session",
+                        "kind": "session",
+                        "label": "5h session",
+                        "used_percent": 10.0,
+                        "window_duration_mins": 300,
+                        "unit": "percent_only"
+                    }],
+                    "zero_spend_cap": false,
+                    "evidence": "native_exact",
+                    "staleness_seconds": 0
+                }
+            }))
+            .await
+            .unwrap();
+    }
+
+    let route = engine
+        .route_task(&json!({"task_kind":"implementation","require_reasoning":true}))
+        .await
+        .unwrap();
+    assert_eq!(route["provider_id"], "mock");
+    assert_eq!(route["model_id"], "mock-mock-model");
+    assert!(
+        route["reason"].as_str().unwrap_or_default().contains("mock:z-second"),
+        "the lower-reserve second account must be the actual winner: {route}"
+    );
+    assert_eq!(
+        route["reserved_human_headroom_pct"].as_f64().unwrap(),
+        5.0,
+        "preview must use the winning account rather than the first provider+model match: {route}"
+    );
 }

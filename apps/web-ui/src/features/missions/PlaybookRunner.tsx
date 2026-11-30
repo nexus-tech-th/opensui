@@ -73,10 +73,14 @@ function RunReport({ result }: { result: PlaybookRunResponseDto }) {
 }
 
 const SECRET_VALUE_SHAPE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})/i;
-const AUTH_CREDENTIAL = /\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]+)/gi;
+const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/;
+const MCP_TOKEN_SHAPE = /\bmcp_tok_[0-9a-f]{32}\b/;
+const PSK_SHAPE = /\bpsk=[^\s&]+/i;
+const AUTH_CREDENTIAL = /\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})/gi;
 const SENSITIVE_LAST_WORDS = new Set(['secret', 'secrets', 'token', 'password', 'passwd', 'pwd', 'credential', 'credentials', 'authorization', 'cookie', 'bearer', 'apikey']);
 const SENSITIVE_LAST_PAIRS = new Set(['api key', 'access key', 'private key', 'secret key', 'session key', 'client secret', 'refresh token', 'access token']);
 const SENSITIVE_COMPACT_KEYS = new Set(['apikey', 'accesskey', 'privatekey', 'sessionkey', 'clientsecret', 'accesstoken', 'refreshtoken']);
+const AUTHORIZATION_PROSE_WORDS = new Set(['authentication', 'auth', 'token', 'tokens', 'header', 'headers', 'scheme', 'schemes', 'credential', 'credentials', 'authorization']);
 
 function keyWords(key: string): string[] {
   return key
@@ -87,7 +91,7 @@ function keyWords(key: string): string[] {
     .filter(Boolean);
 }
 
-function isSensitiveInputKey(key: string): boolean {
+export function isSensitiveInputKey(key: string): boolean {
   const words = keyWords(key);
   const last = words.at(-1) ?? '';
   const pair = words.slice(-2).join(' ');
@@ -96,15 +100,11 @@ function isSensitiveInputKey(key: string): boolean {
 }
 
 function looksLikeCredentialMaterial(token: string): boolean {
-  if (token.length < 12 || new Set(token).size < 6) return false;
-  const lower = /[a-z]/.test(token);
-  const upper = /[A-Z]/.test(token);
-  const digit = /[0-9]/.test(token);
-  return (lower && upper) || ((lower || upper) && digit);
+  return token.length >= 8 && !AUTHORIZATION_PROSE_WORDS.has(token.toLowerCase());
 }
 
-function hasSecretShape(value: string): boolean {
-  if (SECRET_VALUE_SHAPE.test(value)) return true;
+export function hasSecretShape(value: string): boolean {
+  if (SECRET_VALUE_SHAPE.test(value) || JWT_SHAPE.test(value) || MCP_TOKEN_SHAPE.test(value) || PSK_SHAPE.test(value)) return true;
   AUTH_CREDENTIAL.lastIndex = 0;
   for (let auth = AUTH_CREDENTIAL.exec(value); auth; auth = AUTH_CREDENTIAL.exec(value)) {
     if (looksLikeCredentialMaterial(auth[1])) return true;
@@ -112,8 +112,15 @@ function hasSecretShape(value: string): boolean {
   return false;
 }
 
-function isVaultRef(value: unknown): boolean {
-  return typeof value === 'string' && /^(?:opensui-secret:\/\/|sec_)/.test(value.trim());
+function vaultSecretRefId(value: string): string | null {
+  const trimmed = value.trim();
+  const id = trimmed.startsWith('opensui-secret://') ? trimmed.slice('opensui-secret://'.length) : trimmed.startsWith('sec_') ? trimmed : null;
+  if (id === null || id.length === 0 || id === 'sec_' || id.length > 128 || !/^[A-Za-z0-9_.-]+$/.test(id)) return null;
+  return id;
+}
+
+export function isVaultRef(value: unknown): boolean {
+  return typeof value === 'string' && vaultSecretRefId(value) !== null;
 }
 
 function findRawSecretInInputs(value: unknown): string | null {
@@ -130,9 +137,8 @@ function findRawSecretInInputs(value: unknown): string | null {
   }
   if (isRecord(value)) {
     for (const [key, entry] of Object.entries(value)) {
-      if (hasSecretShape(key) || (isSensitiveInputKey(key) && !isVaultRef(entry))) {
-        return `field "${key}"`;
-      }
+      if (hasSecretShape(key)) return 'a secret-shaped key';
+      if (isSensitiveInputKey(key) && !isVaultRef(entry)) return `field "${key}"`;
       const hit = findRawSecretInInputs(entry);
       if (hit) return hit;
     }
@@ -158,7 +164,7 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
           <CirclePlay className="size-4" />
           Run Playbook
         </button>
-        <span className="hint">Needs valid PIR graph before the daemon can run it.</span>
+        <span className="hint">{playbook.validation_error?.includes('verification not configured') ? 'Add at least one verification command.' : 'Needs valid PIR graph before the daemon can run it.'}</span>
       </div>
     );
   }

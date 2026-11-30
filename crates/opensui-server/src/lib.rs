@@ -3513,6 +3513,8 @@ fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String
     {
         StatusCode::CONFLICT
     } else if lower.contains("invalid")
+        || lower.contains("validation failed")
+        || lower.contains("playbook error:")
         || lower.contains("cannot")
         || lower.contains("requires")
         || lower.contains("denied")

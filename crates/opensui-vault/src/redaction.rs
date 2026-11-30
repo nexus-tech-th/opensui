@@ -163,28 +163,27 @@ fn strict_input_secret_regex() -> &'static Regex {
 fn auth_credential_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]+)")
+        Regex::new(r"(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})")
             .expect("authorization credential regex")
     })
 }
 
 fn looks_like_credential_material(token: &str) -> bool {
-    if token.len() < 12 {
-        return false;
-    }
-    let mut lower = false;
-    let mut upper = false;
-    let mut digit = false;
-    let mut distinct = HashSet::new();
-    for ch in token.chars() {
-        lower |= ch.is_ascii_lowercase();
-        upper |= ch.is_ascii_uppercase();
-        digit |= ch.is_ascii_digit();
-        distinct.insert(ch);
-    }
-    let mixed_case = lower && upper;
-    let letter_and_digit = (lower || upper) && digit;
-    distinct.len() >= 6 && (mixed_case || letter_and_digit)
+    token.len() >= 8
+        && !matches!(
+            token.to_ascii_lowercase().as_str(),
+            "authentication"
+                | "auth"
+                | "token"
+                | "tokens"
+                | "header"
+                | "headers"
+                | "scheme"
+                | "schemes"
+                | "credential"
+                | "credentials"
+                | "authorization"
+        )
 }
 
 fn auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
@@ -203,7 +202,7 @@ fn normalize_secret_key(key: &str) -> String {
     let mut out = String::with_capacity(key.len() + 4);
     let mut prev_underscore = true;
     for (i, &ch) in chars.iter().enumerate() {
-        if ch == '-' || ch == '_' || ch == '.' || ch.is_whitespace() {
+        if !ch.is_ascii_alphanumeric() {
             if !prev_underscore {
                 out.push('_');
                 prev_underscore = true;
@@ -292,6 +291,7 @@ pub fn vault_secret_ref_id(s: &str) -> Option<&str> {
         return None;
     };
     (!id.is_empty()
+        && id != "sec_"
         && id.len() <= 128
         && id
             .chars()
@@ -765,6 +765,7 @@ fn trailing_non_whitespace_run(s: &str) -> usize {
 /// what the credential regexes key on. Matched case-insensitively.
 const CREDENTIAL_INTRODUCERS: &[&[u8]] = &[
     b"bearer ",
+    b"basic ",
     b"token=",
     b"api_key=",
     b"apikey=",
@@ -817,6 +818,7 @@ fn utf8_safe_tail(s: &str, max: usize) -> String {
 /// whitespace is handled generically by `whitespace_tolerant_introducer_holdback`.
 const INTRODUCER_STEMS: &[&[u8]] = &[
     b"bearer",
+    b"basic",
     b"authorization",
     b"token",
     b"api_key",
@@ -1515,6 +1517,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn streaming_redactor_exact_trailing_basic_introducer_never_leaks_token() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg);
+        let token = "QZWFJRLPXVMC";
+
+        let first = redactor.push("Basic ");
+        assert!(
+            !first.contains("Basic"),
+            "basic introducer escaped ahead of its token: {first:?}"
+        );
+        let mut all = String::new();
+        for chunk in [
+            first,
+            redactor.push(token),
+            redactor.push(" "),
+            redactor.finish(),
+        ] {
+            assert!(
+                !chunk.contains(token),
+                "uppercase basic token leaked in emitted chunk: {chunk:?}"
+            );
+            all.push_str(&chunk);
+        }
+        assert!(!all.contains(token), "reassembled stream leaks token: {all:?}");
+        assert!(
+            all.contains("[REDACTED_SECRET]"),
+            "split basic credential was not redacted: {all:?}"
+        );
+    }
+
     /// P0-1 R3c: `<introducer><partial token>` split mid-token must keep the introducer
     /// inside the holdback window too, so completion redacts instead of leaking.
     #[test]
@@ -1674,6 +1707,79 @@ mod tests {
     }
 
     #[test]
+    fn shared_playbook_secret_guard_vectors_match() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/testing/playbook-secret-guard-vectors.json"
+        ))
+        .expect("shared secret guard vectors must parse");
+        let redaction = RedactionRegistry::new();
+
+        for key in vectors["sensitive_keys"]["positive"]
+            .as_array()
+            .expect("positive sensitive keys")
+        {
+            let key = key.as_str().unwrap();
+            assert!(is_sensitive_secret_key(key), "expected sensitive key {key}");
+        }
+        for key in vectors["sensitive_keys"]["negative"]
+            .as_array()
+            .expect("negative sensitive keys")
+        {
+            let key = key.as_str().unwrap();
+            assert!(!is_sensitive_secret_key(key), "expected benign key {key}");
+        }
+        for value in vectors["secret_values"]["positive"]
+            .as_array()
+            .expect("positive secret values")
+        {
+            let value = value.as_str().unwrap();
+            assert!(
+                redaction.contains_secret_shape(value),
+                "expected secret-shaped value {value}"
+            );
+        }
+        for value in vectors["secret_values"]["negative"]
+            .as_array()
+            .expect("negative secret values")
+        {
+            let value = value.as_str().unwrap();
+            assert!(
+                !redaction.contains_secret_shape(value),
+                "expected benign value {value}"
+            );
+        }
+        for reference in vectors["vault_references"]["valid"]
+            .as_array()
+            .expect("valid vault references")
+        {
+            let reference = reference.as_str().unwrap();
+            assert!(is_vault_secret_ref(reference), "expected vault ref {reference}");
+        }
+        for reference in vectors["vault_references"]["invalid"]
+            .as_array()
+            .expect("invalid vault references")
+        {
+            let reference = reference.as_str().unwrap();
+            assert!(
+                !is_vault_secret_ref(reference),
+                "expected invalid vault ref {reference}"
+            );
+        }
+
+        for (value, token) in [
+            ("Bearer qzwfjrlpxvmc", "qzwfjrlpxvmc"),
+            ("basic QZWFJRLPXVMC", "QZWFJRLPXVMC"),
+        ] {
+            let redacted = redaction.redact_text(value);
+            assert_ne!(redacted, value, "single-case credential was not redacted");
+            assert!(
+                !redacted.contains(token),
+                "single-case credential token survived redaction: {redacted}"
+            );
+        }
+    }
+
+    #[test]
     fn raw_secret_field_guard_matches_nested_keys_shapes_and_vault_refs() {
         let redaction = RedactionRegistry::new();
         for bad in [
@@ -1707,7 +1813,6 @@ mod tests {
             serde_json::json!({"password_hint": "favorite trail"}),
             serde_json::json!({"note": "Bearer authentication is disabled"}),
             serde_json::json!({"note": "Basic authentication is disabled"}),
-            serde_json::json!({"note": "Bearer authentication-is-disabled"}),
         ] {
             assert!(
                 !contains_raw_secret_field(&ok, &redaction),

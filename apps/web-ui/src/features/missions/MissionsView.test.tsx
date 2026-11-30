@@ -323,6 +323,20 @@ describe('calm authoring disclosure', () => {
     expect(await screen.findByRole('button', { name: 'Hide playbook form' })).toBeTruthy();
     expect(screen.getByLabelText('PLAYBOOK.md')).toBeTruthy();
   });
+
+  it('surfaces the missing verification command when the starter playbook is saved unchanged', async () => {
+    daemon.on('GET /api/playbooks', () => json([]));
+    daemon.on('POST /api/playbooks', () => json(playbook({
+      is_valid: false,
+      validation_error: "playbook error: closed-loop verify node 'verify': verification not configured",
+    })));
+    const harness = await renderLive(<PlaybooksView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Start from the template' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Save playbook' }));
+
+    await waitFor(() => expect(harness.value().state.notices.some((notice) => notice.message.includes('Add at least one verification command.'))).toBe(true));
+    expect(harness.value().state.notices.some((notice) => /no valid PIR block was found/i.test(notice.message))).toBe(false);
+  });
 });
 
 describe('interactive playbook runner', () => {
@@ -375,12 +389,16 @@ describe('interactive playbook runner', () => {
   });
 
   it('keeps invalid playbooks disabled with an honest PIR graph hint', async () => {
-    daemon.on('GET /api/playbooks', () => json([playbook({ id: 'pb_invalid', is_valid: false })]));
+    daemon.on('GET /api/playbooks', () => json([playbook({
+      id: 'pb_invalid',
+      is_valid: false,
+      validation_error: "playbook error: closed-loop verify node 'verify': verification not configured",
+    })]));
     await renderLive(<PlaybooksView />);
 
     const button = await screen.findByRole('button', { name: 'Run Playbook' });
     expect(button).toHaveProperty('disabled', true);
-    expect(screen.getByText(/Needs valid PIR graph/)).toBeTruthy();
+    expect(screen.getByText('Add at least one verification command.')).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/playbooks/pb_invalid/run')).toHaveLength(0);
   });
 
@@ -406,6 +424,14 @@ describe('interactive playbook runner', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.queryByText('run run_first')).toBeNull();
+    expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
+
+    // A secret-shaped key is reported without echoing that key back into the DOM.
+    fireEvent.change(inputs, { target: { value: '{"sk-1234567890abcdef":"ordinary"}' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
+    const keyAlert = await screen.findByRole('alert');
+    expect(keyAlert.textContent).toContain('a secret-shaped key');
+    expect(keyAlert.textContent).not.toContain('sk-1234567890abcdef');
     expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
   });
 });

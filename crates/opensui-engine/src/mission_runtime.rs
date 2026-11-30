@@ -1168,12 +1168,29 @@ impl OrchestratorEngine {
                 "invalid playbook run payload: sensitive values must use vault secret references (opensui-secret://... or sec_...), never raw secrets".into(),
             ));
         }
-        let ir = if let Some(ir_value) = body.get("ir") {
-            serde_json::from_value::<PlaybookIr>(ir_value.clone())?
+        let resume_run_id = body.get("run_id").and_then(Value::as_str);
+        let ir = if resume_run_id.is_some() {
+            None
         } else {
-            PlaybookIr::from_markdown(&markdown).map_err(EngineError::Mission)?
+            let ir = if let Some(ir_value) = body.get("ir") {
+                serde_path_to_error::deserialize::<_, PlaybookIr>(ir_value.clone()).map_err(|error| {
+                    let path = error.path().to_string();
+                    let path = if path.is_empty() {
+                        "ir".to_string()
+                    } else {
+                        format!("ir.{path}")
+                    };
+                    EngineError::InvalidState(format!(
+                        "invalid playbook IR at `{}`",
+                        redaction.redact_text(&path)
+                    ))
+                })?
+            } else {
+                PlaybookIr::from_markdown(&markdown).map_err(EngineError::Mission)?
+            };
+            ir.validate().map_err(EngineError::Mission)?;
+            Some(ir)
         };
-        ir.validate().map_err(EngineError::Mission)?;
         // Validate `thread_id` upfront BEFORE creating durable playbook state or running any
         // node so forged/nonexistent IDs (including `"system"`) always fail closed immediately.
         let validated_thread = match body.get("thread_id") {
@@ -1202,9 +1219,7 @@ impl OrchestratorEngine {
             })
             .unwrap_or_default();
         let now = Utc::now();
-        let (mut run, initial_steps) = if let Some(run_id) =
-            body.get("run_id").and_then(Value::as_str)
-        {
+        let (mut run, initial_steps) = if let Some(run_id) = resume_run_id {
             let mut restored = self.mission_repo.get_playbook_run(run_id).await?;
             let steps = restored
                 .emit_ready_steps(true, now)
@@ -1215,7 +1230,12 @@ impl OrchestratorEngine {
                 .get("mission_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let (run, steps) = PlaybookRun::start(ir, inputs, now).map_err(EngineError::Mission)?;
+            let (run, steps) = PlaybookRun::start(
+                ir.expect("new playbook runs require validated IR"),
+                inputs,
+                now,
+            )
+            .map_err(EngineError::Mission)?;
             self.mission_repo
                 .insert_playbook_run(
                     mission_id.as_deref(),

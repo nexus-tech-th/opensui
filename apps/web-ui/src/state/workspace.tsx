@@ -1212,7 +1212,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         const playbook = isLive() ? await api.createPlaybook(input) : createOfflinePlaybook(input);
         dispatch({ type: 'upsert-playbook', playbook });
         if (playbook.is_valid) notify(`Playbook “${playbook.title}” saved and valid.`, 'success');
-        else notify(`Saved “${playbook.title}”, but it needs repair: no valid PIR block was found.`, 'error');
+        else {
+          const detail = playbook.validation_error?.includes('verification not configured')
+            ? 'Add at least one verification command.'
+            : playbook.validation_error ?? 'No valid PIR block was found.';
+          notify(`Saved “${playbook.title}”, but it needs repair: ${detail}`, 'error');
+        }
         return playbook;
       } catch (error) {
         fail('Unable to create playbook', error);
