@@ -931,7 +931,7 @@ impl Database {
                 ));
             }
             if created_by == CreatedBy::SubagentWakeup {
-                Self::acknowledge_wake_input_on(&mut tx, &claim.id, thread_id, &now_s).await?;
+                Self::acknowledge_wake_input_on(tx, &claim.id, thread_id, &now_s).await?;
             }
         }
 

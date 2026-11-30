@@ -2535,6 +2535,11 @@ async fn restart_replay_of_legacy_visible_reply_marks_usage_unavailable_once_wit
     db.update_agent_status(&agent.id, AgentStatus::Coding)
         .await
         .unwrap();
+    sqlx::query("UPDATE threads SET provider_instance_id = 'later-operator-pin', reasoning_effort = 'high' WHERE id = ?")
+        .bind(&thread.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
     drop(engine);
     drop(db);
 
@@ -2579,6 +2584,14 @@ async fn restart_replay_of_legacy_visible_reply_marks_usage_unavailable_once_wit
     assert_eq!((recovered[0].2, recovered[0].3), (0, 0));
     assert_eq!(recovered[0].4, 0.0);
     assert_eq!(recovered[0].6, None);
+    let attribution: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT provider_instance_id, reasoning_effort FROM usage_ledger WHERE thread_id = ?",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(attribution, (None, None));
     let metadata: serde_json::Value = serde_json::from_str(&recovered[0].5).unwrap();
     assert_eq!(metadata["recovered_persisted_reply"], true);
     assert_eq!(metadata["actual_usage_unknown"], true);
@@ -2603,12 +2616,34 @@ async fn restart_replay_of_legacy_visible_reply_marks_usage_unavailable_once_wit
             .unwrap();
     assert_eq!(outbox_status, "DONE");
 
-    sqlx::query("UPDATE outbox_effects SET status = 'PENDING', run_after = '2000-01-01T00:00:00Z' WHERE id = ?")
-        .bind(&effect.id)
-        .execute(db.pool())
-        .await
-        .unwrap();
-    deliver_quota_retry(&engine, &db, &effect.id).await;
+    // A late duplicate must preserve an operator pause and, independently, a later
+    // unfinished turn on the same thread. The receipt still belongs to the old reply.
+    for (state, status) in [
+        (WorkState::Paused, AgentStatus::Paused),
+        (WorkState::Working, AgentStatus::Coding),
+    ] {
+        if state == WorkState::Working {
+            db.append_message(
+                &thread.id,
+                MessageRole::User,
+                CreatedBy::User,
+                "next task",
+                json!({}),
+            )
+            .await
+            .unwrap();
+        }
+        db.update_thread_state(&thread.id, state).await.unwrap();
+        db.update_agent_status(&agent.id, status).await.unwrap();
+        sqlx::query("UPDATE outbox_effects SET status = 'PENDING', run_after = '2000-01-01T00:00:00Z' WHERE id = ?")
+            .bind(&effect.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        deliver_quota_retry(&engine, &db, &effect.id).await;
+        assert_eq!(db.get_thread(&thread.id).await.unwrap().work_state, state);
+        assert_eq!(db.get_agent(&agent.id).await.unwrap().status, status);
+    }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     let recovered_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ?")
@@ -2626,6 +2661,77 @@ async fn restart_replay_of_legacy_visible_reply_marks_usage_unavailable_once_wit
     .await
     .unwrap();
     assert_eq!(reply_count, 1);
+}
+
+#[tokio::test]
+async fn legacy_reply_accounting_preserves_human_control_and_a_sibling_turn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db, repo) = mission_engine(&tmp).await;
+    let (agent, thread) = agent_and_thread(&engine, &repo).await;
+    let sibling = engine
+        .create_root_thread(&agent.id, "another task", Some(&repo))
+        .await
+        .unwrap();
+    let (input, effect) = enqueue_system_retry_turn(&db, &thread, "old prompt").await;
+    db.append_message(
+        &thread.id,
+        MessageRole::Assistant,
+        CreatedBy::Agent,
+        "old reply without provider metadata",
+        json!({ "in_reply_to": input.id }),
+    )
+    .await
+    .unwrap();
+    db.update_thread_state(&thread.id, WorkState::Working)
+        .await
+        .unwrap();
+    db.update_thread_state(&sibling.id, WorkState::Working)
+        .await
+        .unwrap();
+    db.update_agent_status(&agent.id, AgentStatus::Coding)
+        .await
+        .unwrap();
+    let takeover = engine
+        .create_thread_takeover(&thread.id, &json!({}))
+        .await
+        .unwrap();
+
+    deliver_quota_retry(&engine, &db, &effect.id).await;
+    let attribution: (String, Option<String>) = sqlx::query_as(
+        "SELECT provider, executed_model FROM usage_ledger WHERE thread_id = ? AND usage_status = 'UNAVAILABLE'",
+    )
+    .bind(&thread.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(attribution, ("unknown".to_owned(), None));
+    assert_eq!(
+        db.get_thread(&thread.id).await.unwrap().work_state,
+        WorkState::Working
+    );
+
+    engine
+        .resume_thread_takeover(takeover["takeover"]["id"].as_str().unwrap(), &json!({}))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE outbox_effects SET status = 'PENDING' WHERE id = ?")
+        .bind(&effect.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    deliver_quota_retry(&engine, &db, &effect.id).await;
+    assert_eq!(
+        db.get_thread(&thread.id).await.unwrap().work_state,
+        WorkState::Idle
+    );
+    assert_eq!(
+        db.get_thread(&sibling.id).await.unwrap().work_state,
+        WorkState::Working
+    );
+    assert_eq!(
+        db.get_agent(&agent.id).await.unwrap().status,
+        AgentStatus::Coding
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

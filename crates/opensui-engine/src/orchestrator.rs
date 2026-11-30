@@ -818,14 +818,13 @@ impl OrchestratorEngine {
         Ok(self.quota_repo.insert_usage_ledger_entry(&entry).await?)
     }
 
-    /// Write every user-visible and accounting consequence of a successful provider turn
-    /// in the caller-owned SQLite transaction. The message sequence is assigned first so
+    /// Commit the reply, usage and terminal state for a successful provider turn.
+    /// The message sequence is assigned first so
     /// the usage ledger references the exact durable `turn_seq`; the native-session
     /// binding/epoch and terminal thread/agent states are invisible until the same commit.
     #[allow(clippy::too_many_arguments)]
-    async fn write_successful_turn_commit(
+    async fn commit_successful_turn(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         agent_id: &str,
         thread_id: &str,
         used_provider: &str,
@@ -837,10 +836,11 @@ impl OrchestratorEngine {
         metadata: serde_json::Value,
         usage_entry: &mut UsageLedgerEntry,
     ) -> EngineResult<CommittedTurnSuccess> {
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         let updated_thread = self
             .db
             .update_thread_session_in_transaction(
-                tx,
+                &mut tx,
                 thread_id,
                 used_provider,
                 used_model,
@@ -852,7 +852,7 @@ impl OrchestratorEngine {
         let assistant_msg = self
             .db
             .append_message_in_transaction(
-                tx,
+                &mut tx,
                 thread_id,
                 MessageRole::Assistant,
                 CreatedBy::Agent,
@@ -863,7 +863,7 @@ impl OrchestratorEngine {
         usage_entry.turn_seq = Some(assistant_msg.seq);
         let inserted = self
             .quota_repo
-            .insert_usage_ledger_entry_in_transaction(tx, usage_entry)
+            .insert_usage_ledger_entry_in_transaction(&mut tx, usage_entry)
             .await?;
         if !inserted {
             return Err(EngineError::Conflict(format!(
@@ -876,7 +876,7 @@ impl OrchestratorEngine {
         }
         let active_children = self
             .db
-            .count_active_child_delegations_in_transaction(tx, thread_id)
+            .count_active_child_delegations_in_transaction(&mut tx, thread_id)
             .await?;
         let next_state = if active_children > 0 {
             WorkState::WaitingForChildren
@@ -889,11 +889,12 @@ impl OrchestratorEngine {
             AgentStatus::Idle
         };
         self.db
-            .update_thread_state_in_transaction(tx, thread_id, next_state)
+            .update_thread_state_in_transaction(&mut tx, thread_id, next_state)
             .await?;
         self.db
-            .update_agent_status_in_transaction(tx, agent_id, next_agent_status)
+            .update_agent_status_in_transaction(&mut tx, agent_id, next_agent_status)
             .await?;
+        tx.commit().await?;
         Ok(CommittedTurnSuccess {
             assistant_msg,
             updated_thread,
@@ -944,17 +945,13 @@ impl OrchestratorEngine {
             .db
             .find_delegated_task_by_child_thread(&thread.id)
             .await?;
-        let metadata_str = |key: &str, fallback: &str| {
+        let recorded = |key: &str| {
             reply
                 .metadata
                 .get(key)
                 .and_then(|value| value.as_str())
                 .filter(|value| !value.is_empty())
-                .unwrap_or(fallback)
-                .to_string()
         };
-        let provider = metadata_str("provider", &thread.provider);
-        let model = metadata_str("model", &thread.model);
 
         // Replay reconciliation writes are bookkeeping for an already-committed reply,
         // but they still use the same per-thread linearization point as takeover insertion
@@ -971,13 +968,17 @@ impl OrchestratorEngine {
         .await?;
         let mut inserted_unavailable = false;
         if existing_receipts == 0 {
-            let mut entry =
-                UsageLedgerEntry::new(&thread.agent_id, &thread.id, provider, model.clone());
+            // Configuration may have changed since this reply. Its immutable metadata is
+            // the only evidence of the provider and model that executed the old turn.
+            let mut entry = UsageLedgerEntry::new(
+                &thread.agent_id,
+                &thread.id,
+                recorded("provider").unwrap_or("unknown"),
+                recorded("model").unwrap_or("unknown"),
+            );
             entry.turn_seq = Some(reply.seq);
             entry.delegated_task_id = child_task.as_ref().map(|task| task.id.clone());
-            entry.provider_instance_id = thread.provider_instance_id.clone();
-            entry.executed_model = Some(model);
-            entry.reasoning_effort = Some(thread.reasoning_effort.clone());
+            entry.executed_model = recorded("model").map(str::to_owned);
             entry.usage_status = UsageStatus::Unavailable;
             entry.usage_scope = if child_task.is_some() {
                 UsageScope::NativeSubagents
@@ -1015,32 +1016,65 @@ impl OrchestratorEngine {
         } else {
             AgentStatus::Idle
         };
-        self.db
-            .update_thread_state_in_transaction(&mut tx, &thread.id, next_state)
-            .await?;
-        self.db
-            .update_agent_status_in_transaction(&mut tx, &thread.agent_id, next_agent_status)
-            .await?;
+        // A delayed outbox claim can outlive its turn. Repair only the unfinished
+        // transition for the latest reply, preserving subsequent work and operator intent.
+        let now = Utc::now().to_rfc3339();
+        let thread_settled = !slot.takeover_intent.load(Ordering::SeqCst)
+            && sqlx::query(
+                "UPDATE threads SET work_state = ?, updated_at = ?
+                 WHERE id = ? AND work_state = 'working'
+                   AND NOT EXISTS (SELECT 1 FROM thread_messages WHERE thread_id = threads.id AND seq > ?)
+                   AND NOT EXISTS (SELECT 1 FROM human_takeovers WHERE thread_id = threads.id
+                                   AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION'))",
+            )
+            .bind(next_state.as_str())
+            .bind(&now)
+            .bind(&thread.id)
+            .bind(reply.seq)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() == 1;
+        let agent_settled = thread_settled
+            && sqlx::query(
+                "UPDATE agents SET status = ?, updated_at = ?
+                 WHERE id = ? AND status = 'CODING'
+                   AND NOT EXISTS (SELECT 1 FROM threads WHERE agent_id = agents.id AND id <> ?
+                                   AND work_state IN ('working','compacting','waiting_for_children','rate_limit_waiting'))",
+            )
+            .bind(next_agent_status.as_str())
+            .bind(&now)
+            .bind(&thread.agent_id)
+            .bind(&thread.id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() == 1;
         tx.commit().await?;
 
-        let utilization_pct = (thread.context_tokens_used.saturating_mul(100))
-            .checked_div(thread.context_tokens_limit)
-            .unwrap_or(0)
-            .min(100) as u8;
-        self.emit_ws(WsServerEvent::ThreadStateChanged {
-            thread_id: thread.id.clone(),
-            work_state: next_state,
-            context: ContextWindowSnapshot {
-                tokens_used: thread.context_tokens_used,
-                tokens_limit: thread.context_tokens_limit,
-                utilization_pct,
-            },
-        });
-        self.emit_ws(WsServerEvent::AgentStatusChanged {
-            agent_id: thread.agent_id.clone(),
-            status: next_agent_status,
-            active_children,
-        });
+        if thread_settled {
+            let utilization_pct = (thread.context_tokens_used.saturating_mul(100))
+                .checked_div(thread.context_tokens_limit)
+                .unwrap_or(0)
+                .min(100) as u8;
+            self.emit_ws(WsServerEvent::ThreadStateChanged {
+                thread_id: thread.id.clone(),
+                work_state: next_state,
+                context: ContextWindowSnapshot {
+                    tokens_used: thread.context_tokens_used,
+                    tokens_limit: thread.context_tokens_limit,
+                    utilization_pct,
+                },
+            });
+        }
+        if agent_settled {
+            self.emit_ws(WsServerEvent::AgentStatusChanged {
+                agent_id: thread.agent_id.clone(),
+                status: next_agent_status,
+                active_children,
+            });
+        }
+        if !thread_settled && !inserted_unavailable {
+            return Ok(());
+        }
         let _ = self
             .db
             .append_event(
@@ -2784,10 +2818,8 @@ impl OrchestratorEngine {
                 // The native-session binding/epoch, visible assistant reply, exact usage
                 // receipt, and terminal thread/agent states are one durable atomic unit.
                 // No SQLite row from this group becomes visible unless every row commits.
-                let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-                let writes = self
-                    .write_successful_turn_commit(
-                        &mut tx,
+                let committed = match self
+                    .commit_successful_turn(
                         &agent.id,
                         &thread.id,
                         &used_provider,
@@ -2799,19 +2831,10 @@ impl OrchestratorEngine {
                         metadata,
                         &mut usage_entry,
                     )
-                    .await;
-                let committed = match writes {
-                    Ok(success) => match tx.commit().await {
-                        Ok(()) => success,
-                        Err(err) => {
-                            self.record_commit_failure_usage(&usage_entry).await;
-                            return Err(err.into());
-                        }
-                    },
+                    .await
+                {
+                    Ok(success) => success,
                     Err(err) => {
-                        if tx.rollback().await.is_err() {
-                            tracing::warn!("turn-completion rollback outcome was uncertain");
-                        }
                         self.record_commit_failure_usage(&usage_entry).await;
                         return Err(err);
                     }
