@@ -798,6 +798,9 @@ impl Database {
                     "turn input already linked or outbox claim expired".into(),
                 ));
             }
+            if created_by == CreatedBy::SubagentWakeup {
+                Self::acknowledge_wake_input_on(&mut tx, &claim.id, thread_id, &now_s).await?;
+            }
         }
         tx.commit().await?;
 
@@ -989,12 +992,17 @@ impl Database {
         provider: &str,
         model: &str,
     ) -> DbResult<DelegatedTask> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         if let Some(cid) = client_request_id {
-            if let Some(existing) = self
-                .find_delegated_task_by_request_id(parent_thread_id, cid)
-                .await?
+            if let Some(existing) = sqlx::query(
+                "SELECT * FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id=?",
+            )
+            .bind(parent_thread_id)
+            .bind(cid)
+            .fetch_optional(&mut *tx)
+            .await?
             {
-                return Ok(existing);
+                return row_to_delegated_task(existing);
             }
         }
         let now = Utc::now().to_rfc3339();
@@ -1002,13 +1010,13 @@ impl Database {
         let paths_json = serde_json::to_string(target_paths)?;
         let schema_json = output_schema.map(serde_json::to_string).transpose()?;
 
-        sqlx::query(
+        let row = sqlx::query(
             r#"
             INSERT INTO delegated_tasks (
                 id, client_request_id, parent_thread_id, child_thread_id, role, title,
                 task_prompt, provider, model, isolation, target_paths_json, verify_command, max_retries,
                 retry_count, output_schema_json, work_state, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'working', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'working', ?, ?) RETURNING *
             "#,
         )
         .bind(&id)
@@ -1027,10 +1035,23 @@ impl Database {
         .bind(&schema_json)
         .bind(&now)
         .bind(&now)
-        .execute(self.pool())
+        .fetch_one(&mut *tx)
         .await?;
-
-        self.get_delegated_task(&id).await
+        let task = row_to_delegated_task(row)?;
+        Self::enqueue_idempotent_on(
+            &mut tx,
+            OutboxKind::StartTurn,
+            serde_json::json!({
+                "thread_id": child_thread_id, "delegated_task_id": id,
+                "verification_attempt": 0, "prompt": task_prompt,
+                "created_by": "system", "fresh_context": true,
+            }),
+            None,
+            &format!("delegated-start:{id}"),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(task)
     }
 
     pub async fn find_delegated_task_by_request_id(
@@ -1873,7 +1894,8 @@ impl Database {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         if let Some(claim) = claim {
             let rescheduled = sqlx::query(
-                "UPDATE outbox_effects SET kind = 'RETRY_RATE_LIMIT', status = 'PENDING', payload_json = ?, run_after = ?, updated_at = ?
+                "UPDATE outbox_effects SET kind = CASE WHEN kind='WAKE_PARENT' THEN kind ELSE 'RETRY_RATE_LIMIT' END,
+                 status = 'PENDING', payload_json = ?, run_after = ?, updated_at = ?
                  WHERE id = ? AND attempts = ? AND status = 'RUNNING' AND kind IN ('START_TURN','RETRY_RATE_LIMIT','WAKE_PARENT')
                  AND json_extract(payload_json, '$.thread_id') = ?",
             )
@@ -1931,20 +1953,21 @@ impl Database {
             return Ok(None);
         }
         let key = format!("delegated-verification:{}:{next}", task.id);
-        let effect = Self::enqueue_idempotent_on(
-            &mut tx,
-            OutboxKind::StartTurn,
-            serde_json::json!({
-                "thread_id": task.child_thread_id,
-                "delegated_task_id": task.id,
-                "verification_attempt": next,
-                "prompt": prompt,
-                "created_by": "system",
-            }),
-            None,
-            &key,
-        )
-        .await?;
+        let mut payload = serde_json::json!({
+            "thread_id": task.child_thread_id,
+            "delegated_task_id": task.id,
+            "verification_attempt": next,
+            "prompt": prompt,
+            "created_by": "system",
+        });
+        if next == task.retry_count {
+            // An older driver advanced the counter and may already have written the
+            // correction and its direct reply before crashing.
+            payload["recover_legacy_input"] = serde_json::Value::Bool(true);
+        }
+        let effect =
+            Self::enqueue_idempotent_on(&mut tx, OutboxKind::StartTurn, payload, None, &key)
+                .await?;
         let successor = Self::claim_due_on(&mut tx, &effect.id).await?;
         if let Some(previous) = previous {
             // A newer claim for the same old attempt is superseded by the durable successor.
@@ -1963,12 +1986,18 @@ impl Database {
         Ok(successor)
     }
 
-    pub async fn latest_verification_step(&self, thread_id: &str) -> DbResult<Option<WorkStep>> {
+    pub async fn failed_verification_for_retry(
+        &self,
+        thread_id: &str,
+        retry: u32,
+    ) -> DbResult<Option<WorkStep>> {
         sqlx::query(
-            "SELECT * FROM work_steps WHERE thread_id=? AND kind=? ORDER BY seq DESC LIMIT 1",
+            "SELECT * FROM work_steps WHERE thread_id=? AND kind=? AND json_extract(details_json,'$.passed')=0
+             ORDER BY seq LIMIT 1 OFFSET ?",
         )
         .bind(thread_id)
         .bind(WorkStepKind::VerifyResult.as_str())
+        .bind(i64::from(retry.saturating_sub(1)))
         .fetch_optional(self.pool())
         .await?
         .map(row_to_work_step)
@@ -1980,6 +2009,28 @@ impl Database {
     pub async fn claim_due_outbox_by_id(&self, id: &str) -> DbResult<Option<OutboxEffect>> {
         let mut conn = self.pool().acquire().await?;
         Self::claim_due_on(&mut conn, id).await
+    }
+
+    /// The caller owns the per-child driver mutex. A background worker may already
+    /// hold the current database claim while waiting for the same mutex.
+    pub async fn claim_delegated_execution(&self, task_id: &str) -> DbResult<Option<OutboxEffect>> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let job = sqlx::query(
+            "SELECT * FROM outbox_effects WHERE json_extract(payload_json,'$.delegated_task_id')=?
+             AND status IN ('PENDING','RUNNING') AND kind IN ('START_TURN','RETRY_RATE_LIMIT')
+             ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(row_to_outbox)
+        .transpose()?;
+        let claimed = match job {
+            Some(job) if job.status == "PENDING" => Self::claim_due_on(&mut tx, &job.id).await?,
+            other => other,
+        };
+        tx.commit().await?;
+        Ok(claimed)
     }
 
     async fn claim_due_on(
@@ -2000,8 +2051,8 @@ impl Database {
         .transpose()
     }
 
-    /// Select the closed batch and publish its wake, summaries, and delivery cursors in
-    /// one transaction. Overlapping completions cannot publish overlapping batches.
+    /// Reserve the closed batch while publishing its wake and summaries. The parent
+    /// transcript append advances delivery cursors in its own transaction.
     pub async fn enqueue_completed_child_wake(
         &self,
         parent: &str,
@@ -2009,8 +2060,9 @@ impl Database {
     ) -> DbResult<Option<OutboxEffect>> {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         let children = sqlx::query(
-            "SELECT * FROM delegated_tasks WHERE parent_thread_id=? AND delivered_at IS NULL
+            "SELECT * FROM delegated_tasks AS task WHERE parent_thread_id=? AND delivered_at IS NULL
              AND work_state IN ('result_available','failed','cancelled')
+             AND NOT EXISTS (SELECT 1 FROM delegated_wake_members WHERE task_id=task.id)
              AND NOT EXISTS (SELECT 1 FROM delegated_tasks WHERE parent_thread_id=?
                              AND work_state IN ('working','waiting_for_children'))
              ORDER BY created_at ASC, id ASC",
@@ -2041,7 +2093,6 @@ impl Database {
             &key,
         )
         .await?;
-        let now = Utc::now().to_rfc3339();
         for child in children {
             let first_line = child
                 .summary
@@ -2061,17 +2112,34 @@ impl Database {
                 serde_json::json!({"task_id":child.id, "child_thread_id":child.child_thread_id}),
             )
             .await?;
-            sqlx::query(
-                "UPDATE delegated_tasks SET delivered_at=?, updated_at=? WHERE id=? AND delivered_at IS NULL",
-            )
-            .bind(&now)
-            .bind(&now)
-            .bind(&child.id)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("INSERT INTO delegated_wake_members(task_id, effect_id) VALUES (?,?)")
+                .bind(&child.id)
+                .bind(&effect.id)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(Some(effect))
+    }
+
+    async fn acknowledge_wake_input_on(
+        conn: &mut sqlx::SqliteConnection,
+        effect_id: &str,
+        parent: &str,
+        now: &str,
+    ) -> DbResult<()> {
+        sqlx::query(
+            "UPDATE delegated_tasks SET delivered_at=?, updated_at=?
+            WHERE parent_thread_id=? AND delivered_at IS NULL
+            AND id IN (SELECT task_id FROM delegated_wake_members WHERE effect_id=?)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(parent)
+        .bind(effect_id)
+        .execute(conn)
+        .await?;
+        Ok(())
     }
 
     pub async fn claim_due_outbox(&self, limit: i64) -> DbResult<Vec<OutboxEffect>> {
@@ -2143,6 +2211,84 @@ impl Database {
         .await?
         .map(row_to_outbox)
         .transpose()
+    }
+
+    /// Adopt a pre-outbox input on its original thread. Older direct turns had no
+    /// reply ID. Only the immediate assistant successor can be attributed to this
+    /// input without crossing a different turn.
+    pub async fn adopt_legacy_turn_input(
+        &self,
+        claim: &OutboxEffect,
+        thread_id: &str,
+    ) -> DbResult<Option<OutboxEffect>> {
+        let (role, actor) = match claim.kind {
+            OutboxKind::WakeParent => (MessageRole::SubagentResult, CreatedBy::SubagentWakeup),
+            _ if claim.payload["delegated_task_id"].is_string() => {
+                (MessageRole::System, CreatedBy::System)
+            }
+            _ => return Err(DbError::InvalidInput("unexpected legacy turn kind".into())),
+        };
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let mut payload = claim
+            .payload
+            .as_object()
+            .cloned()
+            .ok_or_else(|| DbError::InvalidInput("invalid legacy turn payload".into()))?;
+        let linked = payload
+            .get("input_message_id")
+            .and_then(serde_json::Value::as_str);
+        let input: Option<(String, i64)> = sqlx::query_as(
+            "SELECT id, seq FROM thread_messages WHERE thread_id=? AND role=? AND created_by=?
+             AND ((? IS NOT NULL AND id=?) OR (? IS NULL AND content=?))
+             ORDER BY seq LIMIT 1",
+        )
+        .bind(thread_id)
+        .bind(role.as_str())
+        .bind(actor.as_str())
+        .bind(linked)
+        .bind(linked)
+        .bind(linked)
+        .bind(payload.get("prompt").and_then(serde_json::Value::as_str))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let now = Utc::now().to_rfc3339();
+        if let Some((id, seq)) = input {
+            sqlx::query(
+                "UPDATE thread_messages SET metadata_json=json_set(metadata_json,'$.in_reply_to',?)
+                 WHERE thread_id=? AND seq=? AND role='assistant' AND created_by='agent'
+                   AND json_extract(metadata_json,'$.in_reply_to') IS NULL",
+            )
+            .bind(&id)
+            .bind(thread_id)
+            .bind(seq + 1)
+            .execute(&mut *tx)
+            .await?;
+            payload.insert("input_message_id".to_owned(), serde_json::Value::String(id));
+            payload.remove("prompt");
+            if actor == CreatedBy::SubagentWakeup {
+                Self::acknowledge_wake_input_on(&mut tx, &claim.id, thread_id, &now).await?;
+            }
+        } else if linked.is_some() {
+            return Err(DbError::Conflict(
+                "legacy turn input has inconsistent provenance".into(),
+            ));
+        }
+        payload.remove("recover_legacy_input");
+        let updated = sqlx::query(
+            "UPDATE outbox_effects SET payload_json=?, updated_at=? WHERE id=? AND attempts=? AND status='RUNNING' RETURNING *",
+        )
+        .bind(serde_json::to_string(&payload)?)
+        .bind(&now)
+        .bind(&claim.id)
+        .bind(claim.attempts)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(row_to_outbox)
+        .transpose()?;
+        if updated.is_some() {
+            tx.commit().await?;
+        }
+        Ok(updated)
     }
 
     pub async fn finish_outbox_claim(

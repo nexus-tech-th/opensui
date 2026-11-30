@@ -838,6 +838,10 @@ impl OrchestratorEngine {
             payload["delegated_task_id"] = json!(driver.task_id);
             payload["verification_attempt"] = json!(driver.index);
         }
+        if let Some(wake) = claim.filter(|claim| claim.kind == OutboxKind::WakeParent) {
+            payload["parent_thread_id"] = json!(thread.id);
+            payload["delivered_tasks"] = wake.payload["delivered_tasks"].clone();
+        }
         let active_children = self.db.count_active_child_delegations(&thread.id).await?;
         self.db
             .defer_turn_for_quota(&thread.id, payload, &key, retry_at, claim)
@@ -1531,7 +1535,20 @@ impl OrchestratorEngine {
             }
             Err(err) => {
                 let safe = self.redaction().redact_text(&err.to_string());
-                let retry = (effect.attempts <= 5).then(|| Utc::now() + Duration::seconds(15));
+                let retry = if effect.kind == OutboxKind::WakeParent
+                    && (matches!(err, EngineError::PermissionDenied(_))
+                        || self
+                            .db
+                            .current_outbox_claim(effect)
+                            .await?
+                            .is_some_and(|job| job.payload["input_message_id"].is_null()))
+                {
+                    // A takeover or a pre-input failure has not delivered this result.
+                    // Leave it recoverable even if the operator is away for hours.
+                    Some(Utc::now() + Duration::seconds(15 * (1 << effect.attempts.clamp(0, 4))))
+                } else {
+                    (effect.attempts <= 5).then(|| Utc::now() + Duration::seconds(15))
+                };
                 self.db
                     .finish_outbox_claim(effect, Some(&safe), retry)
                     .await?;
@@ -1551,9 +1568,27 @@ impl OrchestratorEngine {
             .ok_or_else(|| EngineError::InvalidState("outbox turn missing thread_id".into()))?;
         let slot = self.turn_slot(thread_id);
         let guard = slot.lease.clone().lock_owned().await;
-        let Some(claim) = self.db.current_outbox_claim(effect).await? else {
+        self.execute_queued_turn_with_lease(thread_id, effect, delegated_driver, slot, guard)
+            .await
+    }
+
+    async fn execute_queued_turn_with_lease(
+        self: &Arc<Self>,
+        thread_id: &str,
+        effect: &OutboxEffect,
+        delegated_driver: Option<DelegatedAttempt<'_>>,
+        slot: Arc<TurnSlot>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> EngineResult<Option<ThreadMessage>> {
+        let Some(mut claim) = self.db.current_outbox_claim(effect).await? else {
             return Ok(None);
         };
+        if claim.payload["recover_legacy_input"] == true {
+            let Some(adopted) = self.db.adopt_legacy_turn_input(&claim, thread_id).await? else {
+                return Ok(None);
+            };
+            claim = adopted;
+        }
         let input = match claim.payload["input_message_id"].as_str() {
             Some(id) => Some(self.db.get_thread_message(thread_id, id).await?),
             None => None,
@@ -2917,6 +2952,10 @@ impl OrchestratorEngine {
                 .insert(child_thread.id.clone(), lineage);
         }
 
+        // The task row and its runnable initial turn are published together. A
+        // periodic worker that claims it during setup must wait for lock handoff.
+        let child_slot = self.turn_slot(&child_thread.id);
+        let setup_guard = child_slot.delegated_driver.lock().await;
         let task = self
             .db
             .create_delegated_task(
@@ -2938,6 +2977,9 @@ impl OrchestratorEngine {
                 &target.model,
             )
             .await?;
+        if task.child_thread_id != child_thread.id {
+            return Ok(task);
+        }
 
         // Re-key path lock from temporary holder to durable task.id. The temporary hold
         // is released explicitly here and the RAII guard disarmed: from this point the
@@ -2998,7 +3040,7 @@ impl OrchestratorEngine {
             .await?;
 
         self.emit_ws(WsServerEvent::DelegationUpdated { task: task.clone() });
-
+        drop(setup_guard);
         match req.mode {
             DelegationMode::Async => {
                 let engine = Arc::clone(self);
@@ -3079,64 +3121,74 @@ impl OrchestratorEngine {
         // A reclaimed job waits for any live verification of this same child.
         let slot = self.turn_slot(&task.child_thread_id);
         let _driver_guard = slot.delegated_driver.lock().await;
-        let mut active_claim = claim.cloned();
-        if let Some(claim) = claim {
-            if self.db.current_outbox_claim(claim).await?.is_none() {
+        let claimed = match claim {
+            Some(effect) => self.db.current_outbox_claim(effect).await?,
+            None => self.db.claim_delegated_execution(task_id).await?,
+        };
+        let Some(mut active_claim) = claimed else {
+            return Ok(());
+        };
+        let current = self.db.get_delegated_task(task_id).await?;
+        if current.work_state != WorkState::Working {
+            // A crash can land between committing the child result and enqueueing
+            // its parent wake. Replaying the driver must finish that handoff.
+            if current.delivered_at.is_none()
+                && matches!(
+                    current.work_state,
+                    WorkState::ResultAvailable | WorkState::Cancelled | WorkState::Failed
+                )
+            {
+                self.maybe_wake_parent(&current.parent_thread_id).await?;
+            }
+            return self.settle_outbox_result(&active_claim, Ok(())).await;
+        }
+        let expected = active_claim.payload["verification_attempt"].as_u64();
+        if expected != Some(u64::from(current.retry_count)) {
+            // Older daemons could persist an increased retry count without a
+            // successor job. Recover its corrective prompt from the verifier record.
+            if !expected.is_some_and(|n| n < u64::from(current.retry_count)) {
+                return Err(EngineError::Conflict(
+                    "queued verification attempt is ahead of the delegated task".into(),
+                ));
+            }
+            let failed_step = self
+                .db
+                .failed_verification_for_retry(&current.child_thread_id, current.retry_count)
+                .await?;
+            let feedback = match failed_step {
+                Some(step) => corrective_prompt(
+                    &current,
+                    current.retry_count,
+                    step.details["command"].as_str().or(current.verify_command.as_deref()).unwrap_or_default(),
+                    step.details["exit_code"].as_i64().unwrap_or(1),
+                    step.details["tail"].as_str().unwrap_or_default(),
+                ),
+                None => format!(
+                    "Resume verification retry {}/{}. Run the configured verifier and address its findings.",
+                    current.retry_count, current.max_retries
+                ),
+            };
+            let Some(successor) = self
+                .db
+                .claim_delegated_verification_retry(
+                    &current,
+                    current.retry_count,
+                    &self.redaction().redact_text(&feedback),
+                    Some(&active_claim),
+                )
+                .await?
+            else {
                 return Ok(());
-            }
-            let current = self.db.get_delegated_task(task_id).await?;
-            if current.work_state != WorkState::Working {
-                return Ok(());
-            }
-            let expected = claim.payload["verification_attempt"].as_u64();
-            if expected != Some(u64::from(current.retry_count)) {
-                // Older daemons could persist an increased retry count without a
-                // successor job. Recover its corrective prompt from the verifier record.
-                if !expected.is_some_and(|n| n < u64::from(current.retry_count)) {
-                    return Err(EngineError::Conflict(
-                        "queued verification attempt is ahead of the delegated task".into(),
-                    ));
-                }
-                let failed_step = self
-                    .db
-                    .latest_verification_step(&current.child_thread_id)
-                    .await?
-                    .filter(|step| step.details["passed"] == false);
-                let feedback = match failed_step {
-                    Some(step) => corrective_prompt(
-                        &current,
-                        current.retry_count,
-                        step.details["command"].as_str().unwrap_or_default(),
-                        step.details["exit_code"].as_i64().unwrap_or(1),
-                        step.details["tail"].as_str().unwrap_or_default(),
-                    ),
-                    None => format!(
-                        "Resume verification retry {}/{}. Run the configured verifier and address its findings.",
-                        current.retry_count, current.max_retries
-                    ),
-                };
-                active_claim = self
-                    .db
-                    .claim_delegated_verification_retry(
-                        &current,
-                        current.retry_count,
-                        &self.redaction().redact_text(&feedback),
-                        Some(claim),
-                    )
-                    .await?;
-                if active_claim.is_none() {
-                    return Ok(());
-                }
-            }
-            // The daemon may have restarted since the child was deferred.
-            let paths =
-                opensui_missions::driver::normalize_target_lock_paths(&current.target_paths);
-            if let Err(err) = self.path_locks.acquire(repo_key, task_id, &paths) {
-                let safe = self.redaction().redact_text(&err.to_string());
-                return self
-                    .fail_delegated_task_terminally(task_id, repo_key, &safe)
-                    .await;
-            }
+            };
+            active_claim = successor;
+        }
+        // The daemon may have restarted since the child was deferred.
+        let paths = opensui_missions::driver::normalize_target_lock_paths(&current.target_paths);
+        if let Err(err) = self.path_locks.acquire(repo_key, task_id, &paths) {
+            let safe = self.redaction().redact_text(&err.to_string());
+            self.fail_delegated_task_terminally(task_id, repo_key, &safe)
+                .await?;
+            return self.settle_outbox_result(&active_claim, Ok(())).await;
         }
         let result = match self
             .run_closed_loop_inner(task_id, repo_key, &mut active_claim)
@@ -3150,10 +3202,7 @@ impl OrchestratorEngine {
                     .await
             }
         };
-        if let Some(claim) = active_claim {
-            return self.settle_outbox_result(&claim, result).await;
-        }
-        result
+        self.settle_outbox_result(&active_claim, result).await
     }
 
     /// Guaranteed terminal failure finalizer: marks the delegated task Failed, reconciles
@@ -3230,7 +3279,7 @@ impl OrchestratorEngine {
         self: &Arc<Self>,
         task_id: &str,
         repo_key: &str,
-        queued: &mut Option<OutboxEffect>,
+        queued: &mut OutboxEffect,
     ) -> EngineResult<()> {
         let mut task = self.db.get_delegated_task(task_id).await?;
         let child_thread = self.db.get_thread(&task.child_thread_id).await?;
@@ -3268,25 +3317,7 @@ impl OrchestratorEngine {
                 task_id,
                 index: attempt,
             });
-            let result = if let Some(claim) = queued.as_ref() {
-                self.execute_queued_turn(claim, driver).await
-            } else {
-                let slot = self.turn_slot(&child_thread.id);
-                let guard = slot.lease.clone().lock_owned().await;
-                self.execute_turn_with_lease(
-                    &child_thread.id,
-                    &task.task_prompt,
-                    CreatedBy::System,
-                    attempt == 0,
-                    slot,
-                    guard,
-                    None,
-                    None,
-                    driver,
-                )
-                .await
-                .map(Some)
-            };
+            let result = self.execute_queued_turn(queued, driver).await;
             let reply = match result {
                 Ok(Some(reply)) => reply,
                 Ok(None)
@@ -3410,6 +3441,7 @@ Reasons: {}",
                         ),
                         json!({
                             "passed": outcome.passed,
+                            "command": outcome.command,
                             "exit_code": outcome.exit_code,
                             "duration_ms": outcome.duration_ms,
                             "tail": outcome.output_tail,
@@ -3515,18 +3547,19 @@ Reasons: {}",
                     i64::from(outcome.exit_code),
                     &outcome.output_tail,
                 );
-                *queued = self
+                let Some(successor) = self
                     .db
                     .claim_delegated_verification_retry(
                         &task,
                         attempt,
                         &self.redaction().redact_text(&feedback),
-                        queued.as_ref(),
+                        Some(queued),
                     )
-                    .await?;
-                if queued.is_none() {
+                    .await?
+                else {
                     return Ok(());
-                }
+                };
+                *queued = successor;
             } else {
                 // No verify_command configured -> finalize directly.
                 self.finalize_subagent_task(task_id, repo_key, &reply.content, attempt)
@@ -3617,13 +3650,23 @@ Reasons: {}",
     /// Zero-polling reactive parent wakeup: once all active children of a parent thread have reached
     /// terminal states, deliver a single concise batch summary back to the parent orchestrator.
     async fn maybe_wake_parent(self: &Arc<Self>, parent_thread_id: &str) -> EngineResult<()> {
-        if let Some(effect) = self.queue_completed_children(parent_thread_id).await? {
-            if let Some(claim) = self.db.claim_due_outbox_by_id(&effect.id).await? {
-                let result = self.execute_queued_turn(&claim, None).await.map(|_| ());
-                self.settle_outbox_result(&claim, result).await?;
-            }
-        }
-        Ok(())
+        let Some(effect) = self.queue_completed_children(parent_thread_id).await? else {
+            return Ok(());
+        };
+        let slot = self.turn_slot(parent_thread_id);
+        let Ok(guard) = slot.lease.clone().try_lock_owned() else {
+            // A parent can be waiting for this very child inside its leased turn.
+            // The durable worker will claim the wake after the parent yields.
+            return Ok(());
+        };
+        let Some(claim) = self.db.claim_due_outbox_by_id(&effect.id).await? else {
+            return Ok(());
+        };
+        let result = self
+            .execute_queued_turn_with_lease(parent_thread_id, &claim, None, slot, guard)
+            .await
+            .map(|_| ());
+        self.settle_outbox_result(&claim, result).await
     }
 
     async fn enqueue_parent_wakeup_durable(&self, parent_thread_id: &str) -> EngineResult<()> {

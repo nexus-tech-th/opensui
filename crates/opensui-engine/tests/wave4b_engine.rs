@@ -3156,3 +3156,442 @@ async fn preflight_policy_failure_never_invents_unavailable_usage() {
         "pre-dispatch failure must not invent usage evidence"
     );
 }
+
+fn waiting_delegation(key: &str, verify: Option<&str>) -> DelegateTaskRequest {
+    serde_json::from_value(json!({
+        "client_request_id": key, "title": key, "task": format!("Work on {key}"),
+        "isolation": "shared", "mode": "wait", "verify_command": verify, "max_retries": 1
+    }))
+    .unwrap()
+}
+
+/// Build a version-22 database image using only this test's temporary database.
+/// Version 23 added one table, one extra index and the recovery backfill.
+async fn restore_v22_delegation_schema(db: &Database) {
+    sqlx::raw_sql(
+        "DROP TABLE delegated_wake_members;
+                   DROP INDEX idx_outbox_active_delegation;
+                   DELETE FROM _sqlx_migrations WHERE version=23;",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_child_returns_to_a_leased_parent_and_wake_survives_a_long_takeover() {
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    init_repo(&repo);
+    let state = root.path().join("state.sqlite");
+    let db = Database::connect_file(&state).await.unwrap();
+    let providers = ProviderRegistry::new();
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let hold = Mutex::new(hold);
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            if req.prompt == "Parent is waiting on delegate_task" {
+                entered.send(()).unwrap();
+                hold.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            Ok(response(&req, "done"))
+        }),
+    )));
+    let boot = |db| {
+        OrchestratorEngine::new(
+            db,
+            providers.clone(),
+            root.path().join("trees"),
+            RedactionRegistry::new(),
+            None,
+        )
+    };
+    let engine = boot(db.clone());
+    let (_, parent) = agent_and_thread(&engine, repo.to_str().unwrap()).await;
+    let busy = {
+        let (engine, parent) = (engine.clone(), parent.id.clone());
+        tokio::spawn(async move {
+            engine
+                .execute_turn(
+                    &parent,
+                    "Parent is waiting on delegate_task",
+                    CreatedBy::User,
+                    false,
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let task = tokio::time::timeout(
+        Duration::from_secs(3),
+        engine.spawn_delegated_task(&parent.id, waiting_delegation("leased-parent", None)),
+    )
+    .await
+    .expect("wait-mode child must finish while its parent still owns the lease")
+    .unwrap();
+    assert_eq!(task.work_state, WorkState::ResultAvailable);
+    assert!(task.delivered_at.is_none());
+    let wake: String =
+        sqlx::query_scalar("SELECT effect_id FROM delegated_wake_members WHERE task_id=?")
+            .bind(&task.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    release.send(()).unwrap();
+    busy.await.unwrap().unwrap();
+
+    let takeover = engine
+        .create_thread_takeover(&parent.id, &json!({}))
+        .await
+        .unwrap();
+    // Simulate the previous sender marking an undelivered batch as exhausted.
+    sqlx::query("UPDATE delegated_tasks SET delivered_at=updated_at WHERE id=?")
+        .bind(&task.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE outbox_effects SET status='FAILED', attempts=7 WHERE id=?")
+        .bind(&wake)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    restore_v22_delegation_schema(&db).await;
+    drop(engine);
+    drop(db);
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    for _ in 0..3 {
+        deliver_quota_retry(&engine, &db, &wake).await;
+        let status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id=?")
+            .bind(&wake)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "PENDING");
+        assert!(db
+            .get_delegated_task(&task.id)
+            .await
+            .unwrap()
+            .delivered_at
+            .is_none());
+    }
+    assert!(db
+        .list_messages(&parent.id, 0, 30)
+        .await
+        .unwrap()
+        .iter()
+        .all(|m| m.created_by != CreatedBy::SubagentWakeup));
+    engine
+        .resume_thread_takeover(takeover["takeover"]["id"].as_str().unwrap(), &json!({}))
+        .await
+        .unwrap();
+    deliver_quota_retry(&engine, &db, &wake).await;
+    assert!(db
+        .get_delegated_task(&task.id)
+        .await
+        .unwrap()
+        .delivered_at
+        .is_some());
+    let messages = db.list_messages(&parent.id, 0, 30).await.unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.created_by == CreatedBy::SubagentWakeup)
+            .count(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM outbox_effects WHERE id=?")
+            .bind(&wake)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        "DONE"
+    );
+}
+
+async fn interrupt_delegation_setup(
+    engine: &Arc<OrchestratorEngine>,
+    parent_id: &str,
+    request: DelegateTaskRequest,
+) -> DelegatedTask {
+    let key = request.client_request_id.clone().unwrap();
+    let db = engine.db();
+    sqlx::query("CREATE TRIGGER interrupt_setup BEFORE UPDATE OF work_state ON threads
+                 WHEN NEW.work_state='waiting_for_children' BEGIN SELECT RAISE(ABORT, 'setup interrupted'); END")
+        .execute(db.pool()).await.unwrap();
+    assert!(engine
+        .spawn_delegated_task(parent_id, request)
+        .await
+        .is_err());
+    sqlx::query("DROP TRIGGER interrupt_setup")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    db.find_delegated_task_by_request_id(parent_id, &key)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn restart_drives_the_initial_child_after_interrupted_setup_and_client_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    init_repo(&repo);
+    let state = root.path().join("state.sqlite");
+    let boot = |db| {
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+        OrchestratorEngine::new(
+            db,
+            providers,
+            root.path().join("trees"),
+            RedactionRegistry::new(),
+            None,
+        )
+    };
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    let (_, parent) = agent_and_thread(&engine, repo.to_str().unwrap()).await;
+    let request = waiting_delegation("initial-restart", None);
+    let task = interrupt_delegation_setup(&engine, &parent.id, request.clone()).await;
+    assert!(db
+        .list_messages(&task.child_thread_id, 0, 20)
+        .await
+        .unwrap()
+        .is_empty());
+    drop(engine);
+    drop(db);
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    assert_eq!(
+        engine
+            .spawn_delegated_task(&parent.id, request)
+            .await
+            .unwrap()
+            .id,
+        task.id
+    );
+    let initial = db.claim_due_outbox(16).await.unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].payload["delegated_task_id"], task.id);
+    engine.run_claimed_outbox_effect(&initial[0]).await.unwrap();
+    assert_eq!(
+        db.get_delegated_task(&task.id).await.unwrap().work_state,
+        WorkState::ResultAvailable
+    );
+    let child = db
+        .list_messages(&task.child_thread_id, 0, 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        child
+            .iter()
+            .filter(|m| m.content == task.task_prompt && m.created_by == CreatedBy::System)
+            .count(),
+        1
+    );
+    assert_eq!(
+        child
+            .iter()
+            .filter(|m| m.created_by == CreatedBy::Agent)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn terminal_child_recovery_delivers_its_result_without_rerunning_the_child() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    init_repo(&repo);
+    let state = root.path().join("state.sqlite");
+    let boot = |db| {
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+        OrchestratorEngine::new(
+            db,
+            providers,
+            root.path().join("trees"),
+            RedactionRegistry::new(),
+            None,
+        )
+    };
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    let (_, parent) = agent_and_thread(&engine, repo.to_str().unwrap()).await;
+    for legacy in [false, true] {
+        let key = if legacy {
+            "legacy-committed-result"
+        } else {
+            "committed-result"
+        };
+        let task =
+            interrupt_delegation_setup(&engine, &parent.id, waiting_delegation(key, None)).await;
+        db.update_delegated_task_result(
+            &task.id,
+            WorkState::ResultAvailable,
+            Some(key),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        if legacy {
+            sqlx::query("DELETE FROM outbox_effects WHERE json_extract(payload_json,'$.delegated_task_id')=?")
+                .bind(&task.id).execute(db.pool()).await.unwrap();
+            restore_v22_delegation_schema(&db).await;
+        }
+        let restarted = boot(Database::connect_file(&state).await.unwrap());
+        let jobs = restarted.db().claim_due_outbox(16).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        restarted.run_claimed_outbox_effect(&jobs[0]).await.unwrap();
+        assert!(db
+            .get_delegated_task(&task.id)
+            .await
+            .unwrap()
+            .delivered_at
+            .is_some());
+        assert!(db
+            .list_messages(&task.child_thread_id, 0, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    assert_eq!(
+        db.list_messages(&parent.id, 0, 20)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| m.created_by == CreatedBy::SubagentWakeup)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn upgrade_links_legacy_corrective_turns_with_or_without_a_committed_reply() {
+    for completed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join("verification.txt"), "approved").unwrap();
+        let state = root.path().join("state.sqlite");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let boot = |db| {
+            let counter = calls.clone();
+            let providers = ProviderRegistry::new();
+            providers.register(Arc::new(MockProviderAdapter::new(
+                "mock",
+                "Mock",
+                vec!["mock-model".into()],
+                Arc::new(move |req| {
+                    if req.prompt.starts_with("Verification command") {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(response(&req, "verification fixed"))
+                }),
+            )));
+            OrchestratorEngine::new(
+                db,
+                providers,
+                root.path().join("trees"),
+                RedactionRegistry::new(),
+                None,
+            )
+        };
+        let db = Database::connect_file(&state).await.unwrap();
+        let engine = boot(db.clone());
+        let (_, parent) = agent_and_thread(&engine, repo.to_str().unwrap()).await;
+        let verifier = "grep -q approved verification.txt";
+        let task = interrupt_delegation_setup(
+            &engine,
+            &parent.id,
+            waiting_delegation("legacy", Some(verifier)),
+        )
+        .await;
+        db.record_work_step(
+            &task.child_thread_id,
+            WorkStepKind::VerifyResult,
+            "failed",
+            json!({
+                "passed":false,"exit_code":1,"tail":"fixture from previous verifier"
+            }),
+        )
+        .await
+        .unwrap();
+        db.update_delegated_task_result(&task.id, WorkState::Working, None, None, Some(1))
+            .await
+            .unwrap();
+        let correction = format!("Verification command `{verifier}` failed (exit 1, retry 1/1). Fix the root cause and verify:\n\nfixture from previous verifier");
+        if completed {
+            engine
+                .execute_turn(&task.child_thread_id, &correction, CreatedBy::System, false)
+                .await
+                .unwrap();
+            // Legacy direct receipts did not identify their input.
+            sqlx::query("UPDATE thread_messages SET metadata_json=json_remove(metadata_json,'$.in_reply_to')
+                         WHERE thread_id=? AND role='assistant'")
+                .bind(&task.child_thread_id).execute(db.pool()).await.unwrap();
+        } else {
+            db.append_message(
+                &task.child_thread_id,
+                MessageRole::System,
+                CreatedBy::System,
+                &correction,
+                json!({}),
+            )
+            .await
+            .unwrap();
+        }
+        if completed {
+            // An earlier quota receipt had attempt zero when the unclaimed repair finished.
+            sqlx::query("UPDATE outbox_effects SET kind='RETRY_RATE_LIMIT' WHERE json_extract(payload_json,'$.delegated_task_id')=?")
+                .bind(&task.id).execute(db.pool()).await.unwrap();
+        } else {
+            // Older initial runs had no durable job at all.
+            sqlx::query("DELETE FROM outbox_effects WHERE json_extract(payload_json,'$.delegated_task_id')=?")
+                .bind(&task.id).execute(db.pool()).await.unwrap();
+        }
+        restore_v22_delegation_schema(&db).await;
+        drop(engine);
+        drop(db);
+        let db = Database::connect_file(&state).await.unwrap();
+        let engine = boot(db.clone());
+        let jobs = db.claim_due_outbox(16).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        engine.run_claimed_outbox_effect(&jobs[0]).await.unwrap();
+        let task = db.get_delegated_task(&task.id).await.unwrap();
+        assert_eq!(task.work_state, WorkState::ResultAvailable);
+        assert_eq!(task.retry_count, 1);
+        assert!(task.summary.unwrap().contains("[Verification Passed]"));
+        let messages = db
+            .list_messages(&task.child_thread_id, 0, 20)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content, correction);
+        assert_eq!(messages[1].metadata["in_reply_to"], messages[0].id);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_ledger WHERE thread_id=?")
+                .bind(&task.child_thread_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            1
+        );
+    }
+}
