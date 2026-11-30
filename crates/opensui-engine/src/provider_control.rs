@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use chrono::Utc;
 use opensui_acp::{
-    ProviderAuthManager, ProviderError, ProviderTurnRequest, canonical_api_key_env_var,
+    canonical_api_key_env_var, ProviderAuthManager, ProviderError, ProviderTurnRequest,
 };
+use opensui_db::DbError;
 use opensui_protocol::*;
 use opensui_quota::{ProviderAccount, QuotaSnapshot};
-use opensui_vault::{SecretScope, has_minimum_secret_entropy};
+use opensui_vault::{has_minimum_secret_entropy, RedactionRegistry, SecretScope};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -166,12 +167,45 @@ pub(crate) struct ProviderExecutionEvidence {
     pub model: String,
     pub provider_instance_id: Option<String>,
     pub provider_account_id: Option<String>,
+    /// Fingerprint of the exact non-secret instance row and opaque credential handle
+    /// used while preparing this dispatch. It is internal execution evidence only and
+    /// is never written to the usage ledger or exposed through control-plane APIs.
+    pub instance_auth_generation: Option<String>,
+}
+
+/// Per-dispatch private snapshot of exact allowlisted managed credential bytes.
+/// It is removed when the dispatch attempt that owns it finishes; the persistent
+/// managed login root remains the deliberate write/refresh boundary.
+#[derive(Debug)]
+pub(crate) struct ManagedCredentialSnapshot {
+    root: PathBuf,
+    material_generation: String,
+}
+
+impl ManagedCredentialSnapshot {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for ManagedCredentialSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderInstanceInjection {
     pub instance: ProviderInstance,
     pub verified_account_id: Option<String>,
+    pub auth_generation: String,
+    pub credential_snapshot: Option<Arc<ManagedCredentialSnapshot>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrimaryReserveBlock {
+    IdentityUnverified,
+    InsideHumanReserve,
 }
 
 #[derive(Debug)]
@@ -346,6 +380,174 @@ fn provider_key_scope(instance_id: &str) -> SecretScope {
         agent_id: "system".to_string(),
         label: "api_key".to_string(),
     }
+}
+
+const MAX_SNAPSHOT_AUTH_BYTES: u64 = 256 * 1024;
+
+fn managed_auth_file_allowlist(provider_id: &str) -> &'static [&'static str] {
+    match provider_id.strip_prefix("acp:").unwrap_or(provider_id) {
+        "claude-code" => &[".claude/.credentials.json", ".claude.json"],
+        "codex" => &[".codex/auth.json"],
+        "opencode" => &[".local/share/opencode/auth.json"],
+        "gemini" => &[".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
+        "devin" => &[
+            ".devin/auth.json",
+            ".devin/credentials.json",
+            ".devin/cli/auth.json",
+            ".devin/cli/credentials.json",
+            ".config/devin/auth.json",
+            ".config/devin/credentials.json",
+            ".config/devin/cli/auth.json",
+            ".config/devin/cli/credentials.json",
+        ],
+        _ => &[],
+    }
+}
+
+fn high_entropy_auth_literal(value: &str) -> bool {
+    value.len() >= 20
+        && !value.chars().any(char::is_whitespace)
+        && value.chars().any(|ch| ch.is_ascii_alphabetic())
+        && value.chars().any(|ch| ch.is_ascii_digit())
+}
+
+fn register_snapshot_json_secrets(
+    value: &serde_json::Value,
+    sensitive: bool,
+    redaction: &RedactionRegistry,
+) {
+    match value {
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            if has_minimum_secret_entropy(text) && (sensitive || high_entropy_auth_literal(text)) {
+                redaction.register_secret(text);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                register_snapshot_json_secrets(item, sensitive, redaction);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                let key = key.to_ascii_lowercase();
+                let sensitive_key = [
+                    "token",
+                    "secret",
+                    "password",
+                    "credential",
+                    "api_key",
+                    "apikey",
+                    "session",
+                ]
+                .iter()
+                .any(|needle| key.contains(needle));
+                register_snapshot_json_secrets(value, sensitive || sensitive_key, redaction);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn register_snapshot_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
+        register_snapshot_json_secrets(&parsed, false, redaction);
+        return;
+    }
+    for line in text.lines() {
+        let token = line
+            .split_once('=')
+            .map(|(_, value)| value.trim().trim_matches(['"', '\'']))
+            .unwrap_or_else(|| line.trim());
+        if has_minimum_secret_entropy(token) && high_entropy_auth_literal(token) {
+            redaction.register_secret(token);
+        }
+    }
+}
+
+fn sanitized_claude_json_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let parsed = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
+    let obj = parsed.as_object()?;
+    let mut safe = serde_json::Map::new();
+    for key in [
+        "oauthAccount",
+        "userID",
+        "hasCompletedOnboarding",
+        "numStartups",
+    ] {
+        if let Some(value) = obj.get(key) {
+            safe.insert(key.to_string(), value.clone());
+        }
+    }
+    if safe.is_empty() {
+        None
+    } else {
+        serde_json::to_vec(&serde_json::Value::Object(safe)).ok()
+    }
+}
+
+fn path_uses_symlink_component(root: &Path, rel: &str) -> bool {
+    let mut current = root.to_path_buf();
+    for component in Path::new(rel).components() {
+        current.push(component.as_os_str());
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_snapshot_auth_file(
+    source: &Path,
+    destination: &Path,
+    sanitize_claude_json: bool,
+    redaction: &RedactionRegistry,
+) -> EngineResult<Option<(u64, String)>> {
+    let Ok(meta) = std::fs::symlink_metadata(source) else {
+        return Ok(None);
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_SNAPSHOT_AUTH_BYTES {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Ok(None);
+        }
+    }
+    let raw = std::fs::read(source)?;
+    let bytes = if sanitize_claude_json {
+        let Some(sanitized) = sanitized_claude_json_bytes(&raw) else {
+            return Ok(None);
+        };
+        sanitized
+    } else {
+        raw
+    };
+    register_snapshot_file_secrets(&bytes, redaction);
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    use std::io::Write;
+    file.write_all(&bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    Ok(Some((bytes.len() as u64, hash)))
 }
 
 fn invalid(message: impl Into<String>) -> EngineError {
@@ -654,8 +856,13 @@ impl OrchestratorEngine {
         lock
     }
 
-    async fn lock_provider_credentials(&self, instance_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.provider_credential_lock(instance_id).lock_owned().await
+    async fn lock_provider_credentials(
+        &self,
+        instance_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.provider_credential_lock(instance_id)
+            .lock_owned()
+            .await
     }
 
     fn ensure_provider_credential_base(&self) -> EngineResult<PathBuf> {
@@ -701,6 +908,105 @@ impl OrchestratorEngine {
         std::fs::rename(&root, &quarantine)?;
         std::fs::remove_dir_all(&quarantine)?;
         Ok(true)
+    }
+
+    async fn instance_has_active_auth_session(&self, instance_id: &str) -> bool {
+        let sessions = self
+            .provider_auth_sessions
+            .lock()
+            .expect("provider auth session index lock")
+            .get(instance_id)
+            .map(|sessions| sessions.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for session_id in sessions {
+            if let Some(session) = self.provider_auth.get_session(&session_id).await {
+                if !session.status.is_terminal() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Stage exact allowlisted credential bytes for one dispatch attempt. The caller
+    /// must hold the instance credential lock; that lock is the read lease which keeps
+    /// a new managed login from starting during copying. An already-running async login
+    /// is a conflicting writer, so copying refuses instead of assembling a mixed home.
+    async fn stage_managed_credential_snapshot_locked(
+        &self,
+        instance: &ProviderInstance,
+        redaction: &RedactionRegistry,
+    ) -> EngineResult<Option<Arc<ManagedCredentialSnapshot>>> {
+        if !Self::managed_hosted_auth_method(instance.auth_method) {
+            return Ok(None);
+        }
+        if self.instance_has_active_auth_session(&instance.id).await {
+            return Err(EngineError::Conflict(
+                "provider login is still updating managed credentials; retry after the login finishes".into(),
+            ));
+        }
+        let live_root = self.ensure_managed_credential_home(&instance.id)?;
+        let base = self.ensure_provider_credential_base()?;
+        let raw_root = base.join(format!(
+            ".opensui-dispatch-{}-{}",
+            instance.id,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&raw_root)?;
+        let root = raw_root.canonicalize().map_err(EngineError::Io)?;
+        let base_canonical = base.canonicalize().map_err(EngineError::Io)?;
+        if !root.starts_with(&base_canonical) {
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(invalid(
+                "managed credential snapshot escaped its private base",
+            ));
+        }
+
+        let result = (|| {
+            for sub in [".config", ".local/share", ".local/state", ".cache", ".tmp"] {
+                std::fs::create_dir_all(root.join(sub))?;
+            }
+            let mut material = Vec::new();
+            for rel in managed_auth_file_allowlist(&instance.provider_id) {
+                // The allowlist is compile-time fixed and contains no parent traversal;
+                // source metadata is inspected without following symlinks, and unknown
+                // files in the managed home are never copied.
+                let source = live_root.join(rel);
+                let destination = root.join(rel);
+                if path_uses_symlink_component(&live_root, rel) {
+                    continue;
+                }
+                if let Some((len, hash)) = copy_snapshot_auth_file(
+                    &source,
+                    &destination,
+                    *rel == ".claude.json",
+                    redaction,
+                )? {
+                    material.push(format!("{rel}:{len}:{hash}"));
+                }
+            }
+            let material_generation = blake3::hash(material.join("\n").as_bytes())
+                .to_hex()
+                .to_string();
+            Ok((root.clone(), material_generation))
+        })();
+        let (root, material_generation) = match result {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&root);
+                return Err(err);
+            }
+        };
+        Ok(Some(Arc::new(ManagedCredentialSnapshot {
+            root,
+            material_generation,
+        })))
     }
 
     fn persist_provider_api_key_ids(&self) -> EngineResult<()> {
@@ -769,6 +1075,57 @@ impl OrchestratorEngine {
             .expect("provider api key id lock")
             .get(instance_id)
             .cloned()
+    }
+
+    /// Fingerprint the exact auth/execution-relevant instance state and the opaque
+    /// vault handle (never the key plaintext). Volatile probe timestamps and display
+    /// metadata are deliberately excluded; rotating a key, changing the account label,
+    /// endpoint, auth method/state, enablement, or default binding must produce a
+    /// different generation even if wall-clock row timestamps collide.
+    pub(crate) fn provider_instance_auth_generation(&self, instance: &ProviderInstance) -> String {
+        let key_handle = instance
+            .has_api_key
+            .then(|| self.provider_api_key_id(&instance.id))
+            .flatten();
+        let material = json!([
+            "opensui-provider-instance-auth-v1",
+            instance.id.as_str(),
+            instance.provider_id.as_str(),
+            instance.auth_method.as_str(),
+            instance.auth_state.as_str(),
+            instance.account_label.as_deref(),
+            instance.base_url.as_deref(),
+            instance.enabled,
+            instance.is_default,
+            instance.has_api_key,
+            instance.api_key_env_var.as_deref(),
+            instance.created_at.to_rfc3339(),
+            key_handle.as_deref(),
+        ]);
+        blake3::hash(material.to_string().as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    /// Re-check an exact credential generation immediately before reusing injected
+    /// material for a native session-expiry retry. The per-instance lock is held only
+    /// for the SQLite/index read, never across provider subprocess or network execution.
+    pub(crate) async fn provider_instance_auth_generation_matches(
+        &self,
+        instance_id: &str,
+        expected_generation: &str,
+    ) -> EngineResult<bool> {
+        let _guard = self.lock_provider_credentials(instance_id).await;
+        let instance = match self.db().get_provider_instance(instance_id).await {
+            Ok(instance) => instance,
+            Err(DbError::NotFound(_)) => return Ok(false),
+            Err(err) => return Err(EngineError::Db(err)),
+        };
+        let expected_row_generation = expected_generation
+            .split_once(":file-bytes:")
+            .map(|(row, _)| row)
+            .unwrap_or(expected_generation);
+        Ok(self.provider_instance_auth_generation(&instance) == expected_row_generation)
     }
 
     async fn store_provider_api_key(
@@ -1704,68 +2061,141 @@ impl OrchestratorEngine {
         pinned_instance_id: Option<&str>,
         credential_key: &str,
     ) -> EngineResult<Option<ProviderInstanceInjection>> {
-        let Some(instance) = self
-            .resolve_execution_provider_instance(&req.provider, pinned_instance_id)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let method_uses_api_key = Self::auth_method_uses_api_key(instance.auth_method);
-        req.allow_host_auth_files = !method_uses_api_key;
-        req.managed_credential_root = if Self::managed_hosted_auth_method(instance.auth_method) {
-            let credential_lock = self.provider_credential_lock(&instance.id);
+        let mut reselections = 0usize;
+        loop {
+            let Some(candidate) = self
+                .resolve_execution_provider_instance(&req.provider, pinned_instance_id)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let credential_lock = self.provider_credential_lock(&candidate.id);
             let _guard = credential_lock.lock().await;
-            Some(self.ensure_managed_credential_home(&instance.id)?)
-        } else {
-            None
-        };
-        if instance.auth_method == ProviderAuthMethod::ApiKey && !instance.has_api_key {
-            return Err(invalid(format!(
-                "provider instance '{}' uses api_key authentication but has no vault-backed API key",
-                instance.id
-            )));
-        }
-        if method_uses_api_key && instance.has_api_key {
-            let secret = self.redeem_provider_api_key(&instance)?;
-            req.redaction.register_secret(&secret);
-            let env_var = instance
-                .api_key_env_var
-                .clone()
-                .or_else(|| canonical_api_key_env_var(&instance.provider_id).map(str::to_string))
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "provider '{}' has no canonical API-key environment variable; set api_key_env_var explicitly",
-                        instance.provider_id
-                    ))
-                })?;
-            validate_api_key_env_var(&env_var)?;
-            self.turn_provider_credential_names
-                .lock()
-                .expect("turn provider credential lock")
-                .entry(credential_key.to_string())
-                .or_default()
-                .insert(env_var.clone());
-            // The built-in HTTP adapter reads the OpenAI bearer slot. Keep the
-            // operator's custom name too for alternative local adapters.
-            if instance.provider_id == "local" && env_var != "OPENAI_API_KEY" {
-                req.secret_env
-                    .insert("OPENAI_API_KEY".into(), secret.clone());
+            let instance = match self.db().get_provider_instance(&candidate.id).await {
+                Ok(instance) => instance,
+                Err(DbError::NotFound(_)) if pinned_instance_id.is_none() => {
+                    reselections += 1;
+                    if reselections >= 4 {
+                        return Err(EngineError::Conflict(
+                            "provider default instance changed repeatedly while preparing credentials".into(),
+                        ));
+                    }
+                    continue;
+                }
+                Err(err) => return Err(EngineError::Db(err)),
+            };
+            if instance.provider_id != req.provider {
+                return Err(invalid(format!(
+                    "provider instance '{}' belongs to provider '{}' but this thread targets '{}'",
+                    instance.id, instance.provider_id, req.provider
+                )));
             }
-            req.secret_env.insert(env_var, secret);
+            if !instance.enabled {
+                return Err(invalid(format!(
+                    "provider instance '{}' is disabled",
+                    instance.display_name
+                )));
+            }
+            let selected = self
+                .resolve_execution_provider_instance(&req.provider, pinned_instance_id)
+                .await?;
+            if selected.as_ref().map(|selected| selected.id.as_str()) != Some(instance.id.as_str())
+            {
+                reselections += 1;
+                if reselections >= 4 {
+                    return Err(EngineError::Conflict(
+                        "provider default instance changed repeatedly while preparing credentials"
+                            .into(),
+                    ));
+                }
+                continue;
+            }
+
+            // While this instance lock is held, managed login/update/delete operations
+            // cannot mutate the row, key handle, or live credential root. Snapshot only
+            // exact allowlisted files so the provider never reads a live HOME that an
+            // async login can keep rewriting after row validation.
+            let row_generation = self.provider_instance_auth_generation(&instance);
+            let credential_snapshot = self
+                .stage_managed_credential_snapshot_locked(&instance, &req.redaction)
+                .await?;
+            let method_uses_api_key = Self::auth_method_uses_api_key(instance.auth_method);
+            req.allow_host_auth_files = !method_uses_api_key;
+            req.managed_credential_root = credential_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.root().to_path_buf());
+            if instance.auth_method == ProviderAuthMethod::ApiKey && !instance.has_api_key {
+                return Err(invalid(format!(
+                    "provider instance '{}' uses api_key authentication but has no vault-backed API key",
+                    instance.id
+                )));
+            }
+            if method_uses_api_key && instance.has_api_key {
+                let secret = self.redeem_provider_api_key(&instance)?;
+                req.redaction.register_secret(&secret);
+                let env_var = instance
+                    .api_key_env_var
+                    .clone()
+                    .or_else(|| canonical_api_key_env_var(&instance.provider_id).map(str::to_string))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "provider '{}' has no canonical API-key environment variable; set api_key_env_var explicitly",
+                            instance.provider_id
+                        ))
+                    })?;
+                validate_api_key_env_var(&env_var)?;
+                self.turn_provider_credential_names
+                    .lock()
+                    .expect("turn provider credential lock")
+                    .entry(credential_key.to_string())
+                    .or_default()
+                    .insert(env_var.clone());
+                // The built-in HTTP adapter reads the OpenAI bearer slot. Keep the
+                // operator's custom name too for alternative local adapters.
+                if instance.provider_id == "local" && env_var != "OPENAI_API_KEY" {
+                    req.secret_env
+                        .insert("OPENAI_API_KEY".into(), secret.clone());
+                }
+                req.secret_env.insert(env_var, secret);
+            }
+            if let Some(base_url) = &instance.base_url {
+                req.endpoint_url = Some(base_url.clone());
+            }
+            // Capture account evidence from the same locked row whose credential material
+            // was staged. Quota/account lookups happen before dispatch and no SQLite or
+            // state lock is retained while the provider subprocess/network call runs.
+            let verified_account_id = self
+                .verified_quota_account_id_for_instance(&instance)
+                .await?;
+            let selected_after = self
+                .resolve_execution_provider_instance(&req.provider, pinned_instance_id)
+                .await?;
+            if selected_after.as_ref().map(|selected| selected.id.as_str())
+                != Some(instance.id.as_str())
+            {
+                return Err(EngineError::Conflict(
+                    "provider default instance changed while preparing credentials".into(),
+                ));
+            }
+            let auth_generation = match &credential_snapshot {
+                Some(snapshot) => blake3::hash(
+                    format!(
+                        "{}:file-bytes:{}",
+                        row_generation, snapshot.material_generation
+                    )
+                    .as_bytes(),
+                )
+                .to_hex()
+                .to_string(),
+                None => row_generation,
+            };
+            return Ok(Some(ProviderInstanceInjection {
+                instance,
+                verified_account_id,
+                auth_generation,
+                credential_snapshot,
+            }));
         }
-        if let Some(base_url) = &instance.base_url {
-            req.endpoint_url = Some(base_url.clone());
-        }
-        // Capture account evidence as the final step of dispatch preparation. Ledger
-        // attribution must use this snapshot even if the mutable instance row changes
-        // while the provider process is still running.
-        let verified_account_id = self
-            .verified_quota_account_id_for_instance(&instance)
-            .await?;
-        Ok(Some(ProviderInstanceInjection {
-            instance,
-            verified_account_id,
-        }))
     }
 
     async fn strip_provider_instance_credentials(
@@ -1811,6 +2241,39 @@ impl OrchestratorEngine {
             }
         }
         Ok(pairs)
+    }
+
+    /// Re-evaluate the primary reserve rule against the exact instance/account whose
+    /// credentials were just staged. This deliberately mirrors the early primary gate:
+    /// interactive turns are exempt, providers with no metered account data retain
+    /// unmetered behavior, and a verified account without its own snapshot is treated
+    /// exactly as it was by the pre-existing primary path.
+    pub(crate) async fn primary_instance_reserve_block(
+        &self,
+        instance: &ProviderInstance,
+        verified_account_id: Option<&str>,
+        interactive_exempt: bool,
+    ) -> EngineResult<Option<PrimaryReserveBlock>> {
+        if interactive_exempt {
+            return Ok(None);
+        }
+        let pairs = self.metered_snapshot_pairs(&instance.provider_id).await?;
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        let Some(verified) = verified_account_id else {
+            return Ok(Some(PrimaryReserveBlock::IdentityUnverified));
+        };
+        let Some((account, snapshot)) = pairs.iter().find(|(account, _)| account.id == verified)
+        else {
+            return Ok(None);
+        };
+        let max_used_pct = 100.0 - account.interactive_reserve_percent;
+        let has_headroom = snapshot
+            .worst_window()
+            .map(|window| window.used_percent <= max_used_pct)
+            .unwrap_or(true);
+        Ok((!has_headroom).then_some(PrimaryReserveBlock::InsideHumanReserve))
     }
 
     /// Conservative reserve gate for a concrete backup instance. Quota reserve data is
@@ -1921,6 +2384,21 @@ impl OrchestratorEngine {
                 evidence: primary_evidence,
             }),
             Err(ProviderError::SessionExpired { .. }) => {
+                if let (Some(instance_id), Some(generation)) = (
+                    primary_evidence.provider_instance_id.as_deref(),
+                    primary_evidence.instance_auth_generation.as_deref(),
+                ) {
+                    let unchanged = self
+                        .provider_instance_auth_generation_matches(instance_id, generation)
+                        .await
+                        .map_err(|err| provider_control_execution_error(&req.provider, err))?;
+                    if !unchanged {
+                        return Err(ProviderError::ExecutionFailed {
+                            provider: req.provider.clone(),
+                            message: "provider instance credentials changed while handling an expired session; refusing to mix stale execution state with fresh credential material".into(),
+                        });
+                    }
+                }
                 req.resume_session_id = None;
                 let handoff = handoff_builder();
                 opensui_acp::upsert_portable_handoff_delta(&mut req.turn_context_deltas, &handoff);
@@ -2007,6 +2485,9 @@ impl OrchestratorEngine {
                         provider_account_id: backup_injection
                             .as_ref()
                             .and_then(|injected| injected.verified_account_id.clone()),
+                        instance_auth_generation: backup_injection
+                            .as_ref()
+                            .map(|injected| injected.auth_generation.clone()),
                     };
                     let reserve_block = match &backup_injection {
                         Some(injected) => {

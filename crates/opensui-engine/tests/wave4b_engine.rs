@@ -283,12 +283,10 @@ async fn autonomous_turn_defers_at_twenty_percent_human_reserve_idempotently() {
         first.is_err(),
         "background turn unexpectedly entered the human reserve"
     );
-    assert!(
-        first
-            .unwrap_err()
-            .to_string()
-            .contains("20% human quota reserve")
-    );
+    assert!(first
+        .unwrap_err()
+        .to_string()
+        .contains("20% human quota reserve"));
     let second = engine
         .execute_turn(
             &thread.id,
@@ -345,18 +343,16 @@ async fn review_guide_risk_matches_real_file_evidence() {
         "medium-risk core source PR was misclassified: {guide}"
     );
     assert!(guide["estimated_review_seconds"].as_u64().unwrap() <= 90);
-    assert!(
-        guide["walkthrough_steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|step| {
-                step["file_path"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("orchestrator.rs")
-            })
-    );
+    assert!(guide["walkthrough_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|step| {
+            step["file_path"]
+                .as_str()
+                .unwrap_or("")
+                .contains("orchestrator.rs")
+        }));
 
     engine
         .track_forge_pr(&json!({
@@ -1053,11 +1049,13 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
     init_repo(&repo);
     let repo_path = repo.to_string_lossy().to_string();
     let providers = ProviderRegistry::new();
+    let (provider_started_tx, mut provider_started_rx) = tokio::sync::mpsc::unbounded_channel();
     providers.register(Arc::new(MockProviderAdapter::new(
         "mock",
         "Mock",
         vec!["mock-model".into()],
         Arc::new(move |req| {
+            let _ = provider_started_tx.send(());
             // Slow provider: the takeover lands while execution is in flight. Because
             // this adapter performs non-yielding synchronous work, Tokio cannot drop it
             // at the exact abort instant; it then deliberately emits a late delta. The
@@ -1087,8 +1085,14 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
             .execute_turn(&tid, "long running work", CreatedBy::User, false)
             .await
     });
-    // Let the turn enter provider execution, then take over.
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    // Wait until the adapter dispatch itself has actually started, then take over.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        provider_started_rx.recv(),
+    )
+    .await
+    .expect("provider dispatch did not start")
+    .expect("provider start signal closed");
     engine
         .create_thread_takeover(&thread.id, &json!({"user_note": "stop"}))
         .await
@@ -2013,12 +2017,10 @@ async fn captured_identity_survives_completion_mutation(delete_instance: bool) {
             )
             .await
     });
-    tokio::task::spawn_blocking(move || {
-        started_rx.recv_timeout(std::time::Duration::from_secs(5))
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(std::time::Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
     if delete_instance {
         assert!(db.delete_provider_instance("pinst-captured").await.unwrap());
     } else {
@@ -2148,12 +2150,10 @@ async fn backup_failover_uses_account_captured_at_backup_dispatch() {
             .execute_turn(&turn_thread, "background backup", CreatedBy::System, false)
             .await
     });
-    tokio::task::spawn_blocking(move || {
-        started_rx.recv_timeout(std::time::Duration::from_secs(5))
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(std::time::Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
     let mut mutated = db.get_provider_instance("pinst-backup").await.unwrap();
     mutated.account_label = Some("other@example.com".into());
     db.update_provider_instance(&mutated).await.unwrap();
@@ -2284,7 +2284,11 @@ async fn background_legacy_backup_with_exhausted_metered_accounts_is_never_execu
     )
     .await;
     let unmetered_thread = engine
-        .create_root_thread(&unmetered_agent.id, "unmetered legacy backup", Some(&repo_path))
+        .create_root_thread(
+            &unmetered_agent.id,
+            "unmetered legacy backup",
+            Some(&repo_path),
+        )
         .await
         .unwrap();
     engine
@@ -2297,4 +2301,196 @@ async fn background_legacy_backup_with_exhausted_metered_accounts_is_never_execu
         .await
         .expect("providers with no metered account configuration retain offline fallback behavior");
     assert_eq!(*unmetered_executions.lock().unwrap(), 1);
+}
+
+/// Physical credential-byte binding regression: the live managed HOME marker changes
+/// after dispatch preparation but before the fake provider reads it. The provider must
+/// read the private exact allowlisted snapshot captured for account A, never live bytes
+/// rewritten for account B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_dispatch_reads_ephemeral_allowlisted_credential_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let db = Database::connect_in_memory().await.unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let observed_root = Arc::new(Mutex::new(None));
+    let observed_root_provider = Arc::clone(&observed_root);
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "codex",
+        "Codex marker fake",
+        vec!["codex-model".into()],
+        Arc::new(move |req| {
+            let root = req
+                .managed_credential_root
+                .clone()
+                .expect("managed hosted dispatch must use a credential root");
+            *observed_root_provider.lock().unwrap() = Some(root.clone());
+            let _ = started_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+            let marker = std::fs::read_to_string(root.join(".codex/auth.json"))
+                .expect("snapshot must contain the exact allowlisted codex auth file");
+            Ok(response(&req, format!("provider-read:{marker}")))
+        }),
+    )));
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    db.create_provider_instance(&signed_in_hosted_instance(
+        "pinst-codex-a",
+        "codex",
+        "account-a@example.com",
+        true,
+    ))
+    .await
+    .unwrap();
+    let live_root = tmp.path().join("provider-credentials/pinst-codex-a");
+    std::fs::create_dir_all(live_root.join(".codex")).unwrap();
+    std::fs::write(live_root.join(".codex/auth.json"), "account=A").unwrap();
+    // A symlink and an arbitrary non-allowlisted file are live-host material and must
+    // never be copied or followed into the dispatch snapshot.
+    std::fs::write(live_root.join("arbitrary-host-notes.txt"), "do-not-copy").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        live_root.join("arbitrary-host-notes.txt"),
+        live_root.join(".codex/auth-link.json"),
+    )
+    .unwrap();
+    let agent = engine
+        .create_agent(CreateAgentRequest {
+            name: "credential snapshot test".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: ExecutionRole::Orchestrator,
+            workspace_path: repo_path.clone(),
+            standing_instructions: String::new(),
+            droplet_config: SuiDropletConfig::default(),
+            primary_provider: "codex".into(),
+            primary_provider_instance_id: Some("pinst-codex-a".into()),
+            primary_model: "codex-model".into(),
+            reasoning_effort: "high".into(),
+            backup_models: vec![],
+            delegation_policy: Default::default(),
+            access_policy: AccessPolicy::AskFirst,
+            busy_message_mode: BusyMessageMode::Queue,
+            handoff_token_cap: 8000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_root_thread(&agent.id, "credential snapshot", Some(&repo_path))
+        .await
+        .unwrap();
+
+    let turn_engine = Arc::clone(&engine);
+    let turn_thread = thread.id.clone();
+    let mut turn = tokio::spawn(async move {
+        turn_engine
+            .execute_turn(&turn_thread, "read credentials", CreatedBy::User, false)
+            .await
+    });
+    tokio::select! {
+        recv = tokio::task::spawn_blocking(move || started_rx.recv_timeout(std::time::Duration::from_secs(5))) => {
+            recv.unwrap().unwrap();
+        }
+        finished = &mut turn => {
+            panic!("provider turn finished before dispatch signal: {finished:?}");
+        }
+    }
+    // This is the synchronized mutation: dispatch has started, so any vulnerable live-HOME
+    // implementation would read account B here. The snapshot must remain account A.
+    std::fs::write(live_root.join(".codex/auth.json"), "account=B").unwrap();
+    release_tx.send(()).unwrap();
+    let message = turn
+        .await
+        .unwrap()
+        .expect("snapshot-backed provider turn completes");
+    assert!(
+        message.content.contains("account=A"),
+        "provider read wrong bytes: {}",
+        message.content
+    );
+    assert!(!message.content.contains("account=B"));
+    let used_root = observed_root.lock().unwrap().clone().unwrap();
+    assert_ne!(
+        used_root, live_root,
+        "provider must not receive the live shared HOME"
+    );
+    assert!(!used_root.join("arbitrary-host-notes.txt").exists());
+    assert!(!used_root.join(".codex/auth-link.json").exists());
+    assert!(
+        !used_root.exists(),
+        "per-attempt credential snapshot must be ephemeral"
+    );
+}
+
+#[tokio::test]
+async fn preflight_policy_failure_never_invents_unavailable_usage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let disabled =
+        signed_in_hosted_instance("pinst-disabled", "mock", "disabled@example.com", false);
+    db.create_provider_instance(&disabled).await.unwrap();
+    let (agent, _) = agent_and_thread(&engine, &repo_path).await;
+    let thread = engine
+        .create_thread_with_options(
+            &agent.id,
+            "disabled preflight",
+            Some(&repo_path),
+            opensui_engine::provider_control::CreateThreadExecutionOptions {
+                provider_instance_id: Some(Some("pinst-disabled".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut disabled = db.get_provider_instance("pinst-disabled").await.unwrap();
+    disabled.enabled = false;
+    db.update_provider_instance(&disabled).await.unwrap();
+    let err = engine
+        .execute_turn(
+            &thread.id,
+            "must fail before dispatch",
+            CreatedBy::User,
+            false,
+        )
+        .await
+        .expect_err("disabled pinned instance is a pre-dispatch policy failure");
+    assert!(
+        err.to_string().contains("disabled"),
+        "unexpected error: {err}"
+    );
+    let usage_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ?")
+            .bind(&thread.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        usage_count, 0,
+        "pre-dispatch failure must not invent usage evidence"
+    );
 }
