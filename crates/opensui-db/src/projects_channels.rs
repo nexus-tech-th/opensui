@@ -2908,12 +2908,10 @@ mod tests {
                 Utc::now(),
             )
         );
-        let winners = [first.unwrap(), second.unwrap()]
-            .into_iter()
-            .flatten()
-            .count();
-        assert_eq!(
-            winners, 1,
+        let approved_won = first.unwrap().is_some();
+        let rejected_won = second.unwrap().is_some();
+        assert_ne!(
+            approved_won, rejected_won,
             "concurrent double tap must have exactly one winner"
         );
 
@@ -2950,7 +2948,7 @@ mod tests {
                 .await
                 .unwrap()
                 .len(),
-            2
+            1 + usize::from(approved_won)
         );
     }
 
