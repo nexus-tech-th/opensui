@@ -376,7 +376,7 @@ export function ApplicationConfigModal({
               </label>
             </div>
             <label className="field-label">Tagline
-              <input value={tagline} onChange={(event) => setTagline(event.target.value)} className="field" maxLength={120} placeholder="What can droplets do with it?" />
+              <textarea value={tagline} onChange={(event) => setTagline(event.target.value)} className="field min-h-16 resize-none" maxLength={120} placeholder="What can droplets do with it?" rows={2} />
             </label>
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="field-label">Transport
