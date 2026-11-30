@@ -489,8 +489,10 @@ describe('inbox safety and keyboard recovery', () => {
     daemon.on('GET /api/secrets/requests', () => json([]));
 
     await renderInbox();
-    expect(await screen.findByText(/Checks are failing\. Approving records your review only/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Approve PR #7' })).toBeTruthy();
+    // One caution, from the shared decision control, so chat and the inbox say the same thing.
+    expect(await screen.findByText(/checks are failing — approval does not make this safe to merge\./i)).toBeTruthy();
+    expect(screen.getAllByText(/checks are failing/i)).toHaveLength(1);
+    expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('normalizes command approval copy and keeps the risky action visually guarded', async () => {

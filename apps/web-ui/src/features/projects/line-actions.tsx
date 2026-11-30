@@ -114,7 +114,7 @@ export function PendingLineActionCard({
   busy,
   resolving = false,
   compact = false,
-  approveLabel = 'Approve & Start',
+  approveLabel = 'Approve and start',
   onResolve,
 }: {
   action: PendingChannelActionRecord;

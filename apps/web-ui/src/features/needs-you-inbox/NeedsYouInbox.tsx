@@ -152,19 +152,19 @@ function SecretInput({ item }: { item: AttentionItem }) {
   );
 }
 
+function sentence(text: string): string {
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+}
+
 function prRiskLabel(risk: string): string {
   const normalized = risk.trim().replaceAll('_', ' ').toLowerCase() || 'unknown';
-  return normalized.includes('risk') ? normalized : `${normalized} risk`;
+  return sentence(normalized.includes('risk') ? normalized : `${normalized} risk`);
 }
 
 function prChecksLabel(checks: string): string {
   return checks.trim().replaceAll('_', ' ').toLowerCase() || 'unknown';
 }
 
-function hasFailingChecks(checks: string): boolean {
-  const normalized = checks.toLowerCase();
-  return normalized.includes('fail') || normalized.includes('error');
-}
 
 function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
   const { state, loadPrGuide, setPrGuide, notify } = useWorkspace();
@@ -173,7 +173,6 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
   const guide = state.prGuidesById[pr.id];
   const guidePanelId = `pr-guide-panel-${pr.id}`;
   const canOpenExternally = Boolean(pr.url && isExternalUrlAllowed(pr.url));
-  const failingChecks = hasFailingChecks(pr.checks_state);
 
   const toggleGuide = async () => {
     const opening = !open;
@@ -195,12 +194,12 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             <span className="chip" data-tone={riskTone(pr.risk_level)}>{prRiskLabel(pr.risk_level)}</span>
             <span className="chip" data-tone={checksTone(pr.checks_state)}>
-              checks {prChecksLabel(pr.checks_state)}
+              Checks {prChecksLabel(pr.checks_state)}
             </span>
             <span className="chip tabular-nums">
               <Clock3 className="size-3" /> ~{pr.estimated_review_seconds}s review
             </span>
-            {pr.status !== 'open' && <span className="chip">{pr.status.replaceAll('_', ' ').toLowerCase()}</span>}
+            {pr.status !== 'open' && <span className="chip">{sentence(pr.status.replaceAll('_', ' ').toLowerCase())}</span>}
           </div>
           {canOpenExternally && (
             <button
@@ -231,13 +230,6 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
               </div>
             )}
           </div>
-        )}
-
-        {failingChecks && (
-          <p className="mt-3 flex items-start gap-1.5 rounded-xl bg-warn-soft px-3 py-2 text-xs font-medium text-warn">
-            <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
-            Checks are failing. Approving records your review only; it does not bypass or rerun CI.
-          </p>
         )}
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
