@@ -104,7 +104,7 @@ describe('workspace live-to-demo fallback and state transitions', () => {
     await act(async () => {
       await harness.value().pairDevice({ device_name: 'Test Phone' });
     });
-    expect(harness.value().state.activePairing?.short_code).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
+    expect(harness.value().state.activePairing?.offer.short_code).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){2}$/);
 
     const device = harness.value().state.connectDevices.find((item) => !item.revoked);
     expect(device).toBeDefined();

@@ -18,6 +18,7 @@ import {
   createDemoForgePrGuide,
   createDemoKnowledgeScanResult,
   createDemoEnrolledConnectDevice,
+  createDemoPairingAttention,
   createDemoPairingSession,
   createDemoRouteDecision,
   createOfflineAgent,
@@ -28,16 +29,24 @@ import {
 import { writePref } from '../lib/prefs';
 import { isoNow, slugify, uid } from '../lib/utils';
 import {
+  isPairingApprovalItem,
+  PAIRING_APPROVE_CHOICE,
+  parsePairingApprovalSummary,
+  parsePairingDeviceId,
+} from '../lib/pairing';
+import {
   firstAvailableProvider,
   isAbsoluteWorkspacePath,
   isQueuedReply,
   isThreadMessage,
+  normalizeConnectDevice,
   normalizeMissionSummary,
 } from '../lib/wire';
 import type {
   AccessPolicy,
   Agent,
   AttentionItem,
+  ConnectDeviceDto,
   ConnectPairingSessionDto,
   ConnectPairRequest,
   ContextPackRequest,
@@ -190,7 +199,9 @@ interface WorkspaceContextValue {
   createIcsToken: (input: CreateIcsTokenRequest) => Promise<boolean>;
   revokeIcsToken: (token: string) => Promise<boolean>;
   pairDevice: (input?: ConnectPairRequest) => Promise<ConnectPairingSessionDto | null>;
-  clearPairing: () => void;
+  /** Direct small devices read used by pairing polling; it never hydrates unrelated panels. */
+  refreshConnectDevices: (options?: { background?: boolean }) => Promise<ConnectDeviceDto[]>;
+  stopPairing: () => void;
   revokeDevice: (deviceId: string) => Promise<boolean>;
   loadPrGuide: (prId: string, force?: boolean) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto) => void;
@@ -278,6 +289,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   /** Opaque vault references awaiting a successful resolve. Deliberately outside React state. */
   const vaultRefsRef = useRef(new Map<string, unknown>());
   const demoTimersRef = useRef(new Set<number>());
+  const seenPairingApprovalsRef = useRef<Set<string> | null>(null);
+  const announcedPairingExpiryRef = useRef<string | null>(null);
+  const announcedPairedDeviceRef = useRef<string | null>(null);
   stateRef.current = state;
 
   useEffect(() => {
@@ -294,6 +308,62 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     noticeIdRef.current += 1;
     dispatch({ type: 'push-notice', notice: { id: noticeIdRef.current, tone, message } });
   }, []);
+
+  // Pairing approval arrival is a security-relevant event, not card chrome. Announce it once here;
+  // the persistent approval cards themselves remain ordinary content.
+  useEffect(() => {
+    const openPairingApprovals = state.attention.filter((item) => !item.resolved_at && isPairingApprovalItem(item));
+    if (!seenPairingApprovalsRef.current) {
+      seenPairingApprovalsRef.current = new Set(openPairingApprovals.map((item) => item.id));
+      return;
+    }
+    for (const item of openPairingApprovals) {
+      if (seenPairingApprovalsRef.current.has(item.id)) continue;
+      seenPairingApprovalsRef.current.add(item.id);
+      const parsed = parsePairingApprovalSummary(item.summary);
+      const subject = parsed ? ` for “${parsed.label}” (${parsed.deviceId})` : ` “${item.title}” (${item.id})`;
+      notify(`Device pairing approval waiting${subject}. Compare the safety code before approving.`, 'info');
+    }
+  }, [state.attention, notify]);
+
+  // Expiry belongs to the workspace, not the Connect route: the one-time QR/PSK material leaves
+  // memory on time even when the viewer is looking at another page.
+  useEffect(() => {
+    const active = state.activePairing;
+    if (!active) return;
+    const sessionId = active.offer.session_id;
+    const expiresAtMs = Date.parse(active.offer.expires_at);
+    const expire = () => {
+      const current = stateRef.current.activePairing;
+      if (!current || current.offer.session_id !== sessionId) return;
+      dispatch({ type: 'end-pairing', reason: 'expired' });
+      if (announcedPairingExpiryRef.current !== sessionId) {
+        announcedPairingExpiryRef.current = sessionId;
+        notify('Pairing session expired. The QR and pairing material were discarded; start a new session to try again.', 'info');
+      }
+    };
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+      expire();
+      return;
+    }
+    const timer = window.setTimeout(expire, expiresAtMs - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [state.activePairing?.offer.session_id, state.activePairing?.offer.expires_at, notify]);
+
+  // Only the approved device id can settle the session. A merely new or unrelated row never does.
+  useEffect(() => {
+    const active = state.activePairing;
+    const approvedDeviceId = active?.approvedDeviceId;
+    if (!active || !approvedDeviceId || active.baselineDeviceIds.includes(approvedDeviceId)) return;
+    const device = state.connectDevices.find((candidate) => candidate.device_id === approvedDeviceId && !candidate.revoked);
+    if (!device) return;
+    dispatch({ type: 'end-pairing', reason: 'paired', deviceId: approvedDeviceId });
+    const announcementKey = `${active.offer.session_id}:${approvedDeviceId}`;
+    if (announcedPairedDeviceRef.current !== announcementKey) {
+      announcedPairedDeviceRef.current = announcementKey;
+      notify(`Device paired: ${device.name} now appears in Paired devices. Its fingerprint is shown for audit.`, 'success');
+    }
+  }, [state.activePairing, state.connectDevices, notify]);
 
   const fail = useCallback(
     (what: string, error: unknown) => {
@@ -969,6 +1039,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     async (item: AttentionItem, payload: Record<string, unknown>, successMessage: string): Promise<boolean> => {
       if (!isLive()) {
         dispatch({ type: 'remove-attention', attentionId: item.id });
+        if (isPairingApprovalItem(item) && payload.choice === PAIRING_APPROVE_CHOICE) {
+          const parsed = parsePairingApprovalSummary(item.summary);
+          const active = stateRef.current.activePairing;
+          if (parsed && active && item.id === `att_pair_${active.offer.session_id}`) {
+            dispatch({ type: 'upsert-connect-device', device: createDemoEnrolledConnectDevice(parsed.deviceId, parsed.label) });
+            dispatch({ type: 'pairing-device-approved', deviceId: parsed.deviceId });
+          }
+        }
         notify(successMessage, 'success');
         return true;
       }
@@ -983,6 +1061,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           fail(`Could not resolve “${item.title}” — the card is still open`, error);
         }
         return false;
+      }
+      if (isPairingApprovalItem(item) && payload.choice === PAIRING_APPROVE_CHOICE) {
+        const deviceId = parsePairingDeviceId(item.summary);
+        if (deviceId) dispatch({ type: 'pairing-device-approved', deviceId });
       }
       vaultRefsRef.current.delete(item.id);
       dispatch({ type: 'remove-attention', attentionId: item.id });
@@ -1427,26 +1509,46 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [fail, notify],
   );
 
+  const refreshConnectDevices = useCallback(
+    async (options: { background?: boolean } = {}): Promise<ConnectDeviceDto[]> => {
+      if (stateRef.current.connectionMode !== 'live') return stateRef.current.connectDevices;
+      const raw = await api.listConnectDevices({ background: options.background === true });
+      if (!Array.isArray(raw)) throw new Error('The daemon returned an unexpected shape for devices');
+      const devices = raw
+        .map(normalizeConnectDevice)
+        .filter((device): device is ConnectDeviceDto => device !== null);
+      dispatch({ type: 'set-connect-devices', devices });
+      return devices;
+    },
+    [],
+  );
+
   const pairDevice = useCallback(
     async (input: ConnectPairRequest = {}): Promise<ConnectPairingSessionDto | null> => {
+      const demo = stateRef.current.connectionMode === 'demo';
+      let baselineDeviceIds: string[];
+      if (demo) {
+        baselineDeviceIds = stateRef.current.connectDevices.map((device) => device.device_id);
+      } else {
+        try {
+          // Binding is impossible without knowing exactly which devices predated this offer.
+          baselineDeviceIds = (await refreshConnectDevices()).map((device) => device.device_id);
+        } catch (error) {
+          fail('Paired devices could not be read before pairing — the session was not created', error);
+          return null;
+        }
+      }
+
       try {
-        const demo = stateRef.current.connectionMode === 'demo';
+        const requestedDeviceName = input.device_name?.trim() || null;
         const pairing = demo
-          ? createDemoPairingSession(input.device_name ?? 'Companion device')
+          ? createDemoPairingSession(requestedDeviceName ?? 'Companion device')
           : await api.pairConnectDevice(input);
-        dispatch({ type: 'set-active-pairing', pairing });
+        dispatch({ type: 'start-pairing', pairing, baselineDeviceIds });
         if (demo) {
-          // The offline demo cannot run Noise, so it simulates the companion appearing after the
-          // same waiting state. The session id must still match, which makes expiry and cancellation safe.
-          const sessionId = pairing.session_id;
-          const label = input.device_name ?? 'My Companion Phone';
-          const timer = window.setTimeout(() => {
-            demoTimersRef.current.delete(timer);
-            const current = stateRef.current;
-            if (current.connectionMode !== 'demo' || current.activePairing?.session_id !== sessionId) return;
-            dispatch({ type: 'upsert-connect-device', device: createDemoEnrolledConnectDevice(sessionId, label) });
-          }, 1600);
-          demoTimersRef.current.add(timer);
+          // The offline demo cannot scan or run Noise. It therefore shows the same approval shape
+          // immediately and enrols its sample device only after the viewer approves it.
+          dispatch({ type: 'upsert-attention', item: createDemoPairingAttention(pairing.session_id, requestedDeviceName ?? 'My Companion Phone') });
         }
         return pairing;
       } catch (error) {
@@ -1454,10 +1556,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [fail],
+    [fail, refreshConnectDevices],
   );
 
-  const clearPairing = useCallback(() => dispatch({ type: 'set-active-pairing', pairing: null }), []);
+  const stopPairing = useCallback(() => dispatch({ type: 'end-pairing', reason: 'stopped' }), []);
 
   const revokeDevice = useCallback(
     async (deviceId: string) =>
@@ -1633,7 +1735,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       createIcsToken,
       revokeIcsToken,
       pairDevice,
-      clearPairing,
+      refreshConnectDevices,
+      stopPairing,
       revokeDevice,
       loadPrGuide,
       setPrGuide,
@@ -1703,7 +1806,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       createIcsToken,
       revokeIcsToken,
       pairDevice,
-      clearPairing,
+      refreshConnectDevices,
+      stopPairing,
       revokeDevice,
       loadPrGuide,
       setPrGuide,

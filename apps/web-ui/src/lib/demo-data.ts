@@ -1661,7 +1661,7 @@ export function createDemoConnectDevices(): ConnectDeviceDto[] {
       name: 'My Companion Phone',
       platform: 'ios',
       access_level: 'approve-and-review',
-      fingerprint: 'SAS 7F4A-9C2E-31D8',
+      fingerprint: 'demo-device-fingerprint-7F4A-9C2E-31D8',
       last_seen_at: minutesAgo(1),
       revoked: false,
     },
@@ -1670,7 +1670,7 @@ export function createDemoConnectDevices(): ConnectDeviceDto[] {
       name: 'MacBook Air',
       platform: 'macos',
       access_level: 'full-control-plane',
-      fingerprint: 'SAS B91E-04AF-D776',
+      fingerprint: 'demo-device-fingerprint-B91E-04AF-D776',
       last_seen_at: minutesAgo(18),
       revoked: false,
     },
@@ -1679,7 +1679,7 @@ export function createDemoConnectDevices(): ConnectDeviceDto[] {
       name: 'Old iPad',
       platform: 'ipados',
       access_level: 'read-only',
-      fingerprint: 'SAS 44C0-AA19-0E62',
+      fingerprint: 'demo-device-fingerprint-44C0-AA19-0E62',
       last_seen_at: minutesAgo(4320),
       revoked: true,
     },
@@ -1700,20 +1700,41 @@ export function createDemoPairingSession(deviceName = 'Companion device'): Conne
   };
 }
 
-/**
- * Simulates the companion completing its daemon-verified handshake while the web UI is offline.
- * The id is stable for one pairing session so polling remains idempotent.
- */
-export function createDemoEnrolledConnectDevice(sessionId: string, deviceName = 'My Companion Phone'): ConnectDeviceDto {
+export function demoDeviceIdForPairingSession(sessionId: string): string {
+  return `device_${sessionId.replace(/[^a-zA-Z0-9]+/g, '_')}`;
+}
+
+/** Offline demo copy of the daemon's pairing attention shape, clearly surfaced as a demo in the UI. */
+export function createDemoPairingAttention(sessionId: string, deviceName = 'My Companion Phone'): AttentionItem {
+  const label = deviceName.trim() || 'My Companion Phone';
+  const deviceId = demoDeviceIdForPairingSession(sessionId);
   const sas = groupPairingCode(crockfordBase32Code(PAIRING_CODE_LENGTH));
   return {
-    device_id: `device_${sessionId.replace(/[^a-zA-Z0-9]+/g, '_')}`,
+    id: `att_pair_${sessionId}`,
+    agent_id: 'agent_kori',
+    thread_id: null,
+    delegated_task_id: null,
+    kind: 'SECRET_REQUEST',
+    title: 'Approve remote device pairing',
+    summary: `Remote device \`${label}\` (${deviceId}) requests scopes task-delegate, read-only. Compare SAS \`${sas}\` on both devices before approving.`,
+    options: ['Approve pairing', 'Reject pairing'],
+    resolved_at: null,
+    resolution_payload: null,
+    created_at: isoNow(),
+  };
+}
+
+/**
+ * Simulates the companion appearing only after the viewer approves the demo pairing request.
+ * It deliberately carries only the fields the real devices contract exposes.
+ */
+export function createDemoEnrolledConnectDevice(deviceId: string, deviceName = 'My Companion Phone'): ConnectDeviceDto {
+  return {
+    device_id: deviceId,
     name: deviceName.trim() || 'My Companion Phone',
     platform: 'ios',
     access_level: 'task-delegate',
-    fingerprint: `DEMO SAS ${sas}`,
-    paired_via: 'remote-noise-xxpsk3',
-    sas_fingerprint: sas,
+    fingerprint: `demo-device-fingerprint-${crockfordBase32Code(12)}`,
     last_seen_at: isoNow(),
     revoked: false,
   };

@@ -263,7 +263,7 @@ describe('connect & pairing', () => {
   const offer = () =>
     json({ session_id: 'sess_1', qr_uri: 'opensui://pair?session=sess_1&psk=TOPSECRETPSK', short_code: '0123-4567-89AB', sas_fingerprint: 'PRE-HANDSHAKE-VALUE', sas_verified: false, expires_at: new Date(Date.now() + 300_000).toISOString() }, 201);
 
-  it('uses a neutral default name, shows a 12-character code, and never renders the pairing URI', async () => {
+  it('uses a neutral default name and never renders the pairing URI or short code', async () => {
     daemon.on('POST /api/connect/pair', offer);
     await renderLive(<ConnectView />);
     expect((screen.getByLabelText('Device name') as HTMLInputElement).value).toBe(DEFAULT_DEVICE_NAME);
@@ -271,12 +271,13 @@ describe('connect & pairing', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
     });
-    expect(screen.getByTestId('pairing-code').textContent).toBe('0123-4567-89AB');
-    expect(screen.getByText(/Type this code in the companion app/)).toBeTruthy();
+    expect(screen.queryByTestId('pairing-code')).toBeNull();
+    expect(screen.queryByText(/Type this code in the companion app/)).toBeNull();
+    expect(document.body.innerHTML).not.toContain('0123-4567-89AB');
     expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
     // Text, attributes, titles: the whole serialised DOM.
     expect(document.body.innerHTML).not.toMatch(/psk=|TOPSECRETPSK|opensui:\/\//);
-    expect(screen.getByText(/Waiting for a daemon-verified handshake/i)).toBeTruthy();
+    expect(screen.getByText(/Waiting for your phone to connect/i)).toBeTruthy();
     expect(document.body.textContent).not.toContain('PRE-HANDSHAKE-VALUE');
     expect(screen.queryByLabelText('Code on the paired device')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Complete pairing' })).toBeNull();

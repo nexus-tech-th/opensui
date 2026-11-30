@@ -260,14 +260,16 @@ export function normalizeConnectDevice(raw: unknown): ConnectDeviceDto | null {
   if (!deviceId) return null;
   const scopes = Array.isArray(raw.scopes) ? raw.scopes : [];
   const scoped = ['full-access', 'task-delegate', 'approval-required'].find((scope) => scopes.includes(scope)) ?? 'read-only';
+  const pairedVia = text(raw.paired_via);
+  const sasFingerprint = text(raw.sas_fingerprint) ?? text(raw.sas);
   return {
     device_id: deviceId,
     name: text(raw.name) ?? text(raw.label) ?? 'Paired device',
     platform: text(raw.platform) ?? 'unknown',
     access_level: text(raw.access_level) ?? scoped,
     fingerprint: text(raw.fingerprint) ?? text(raw.key_fingerprint) ?? 'not reported',
-    paired_via: text(raw.paired_via),
-    sas_fingerprint: text(raw.sas_fingerprint) ?? text(raw.sas),
+    ...(pairedVia ? { paired_via: pairedVia } : {}),
+    ...(sasFingerprint ? { sas_fingerprint: sasFingerprint } : {}),
     last_seen_at: text(raw.last_seen_at),
     revoked: raw.revoked === true || Boolean(raw.revoked_at) || raw.trust_state === 'revoked',
   };

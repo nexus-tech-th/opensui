@@ -19,15 +19,20 @@ import { EmptyState } from '../../components/ui/EmptyState';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { cx, hexToRgba, timeAgo } from '../../lib/utils';
+import { ApiError } from '../../lib/api';
+import {
+  formatHourMinute,
+  isPairingApprovalItem,
+} from '../../lib/pairing';
 import {
   activeSandboxTierLabel,
-  groupPairingCode,
   normalizeSandboxTier,
   sandboxTierColor,
 } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type { ConnectDeviceDto } from '../../types/protocol';
 import { NotificationWebhooksCard, PrivateIcsFeedsCard } from './NotificationsAndFeedsPanel';
+import { PairingApprovalDetails } from './PairingApprovalDetails';
 import { RemoteSshServersCard } from './RemoteSshServersCard';
 
 export const DEFAULT_DEVICE_NAME = 'My Companion Phone';
@@ -172,30 +177,6 @@ function CopyValueButton({ value, label }: { value: string; label: string }) {
   );
 }
 
-function reportedSafetyCode(device: ConnectDeviceDto): string | null {
-  const explicit = device.sas_fingerprint?.trim();
-  if (explicit) return explicit;
-  const embedded = /(?:^|\b)SAS\s+(.+)$/i.exec(device.fingerprint.trim());
-  return embedded?.[1]?.trim() || null;
-}
-
-function isLocalTofu(device: ConnectDeviceDto): boolean {
-  return device.paired_via?.trim().toLowerCase() === 'local-tofu';
-}
-
-function comparisonGuidance(device: ConnectDeviceDto): string {
-  if (reportedSafetyCode(device)) {
-    return 'Compare the daemon-reported fingerprint or safety code with your phone. If they differ, revoke the device now.';
-  }
-  const fingerprintReported = Boolean(device.fingerprint.trim()) && device.fingerprint !== 'not reported';
-  if (fingerprintReported) {
-    return isLocalTofu(device)
-      ? 'Local TOFU pairing has no Noise SAS. Compare the daemon-reported device fingerprint with your phone; revoke it if they differ.'
-      : 'The daemon did not report a Noise SAS. Compare the device fingerprint only with the value your phone shows; revoke it if they differ.';
-  }
-  return 'The daemon did not report a device fingerprint or Noise SAS. Do not trust this device unless you can verify it another way; revoke it if unsure.';
-}
-
 function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto; highlighted?: boolean }) {
   const { state, revokeDevice } = useWorkspace();
   const [confirming, setConfirming] = useState(false);
@@ -204,9 +185,6 @@ function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto;
   const wasConfirmingRef = useRef(false);
   const busy = Boolean(state.busy[`device:${device.device_id}`]);
   const showHighlight = highlighted && !device.revoked;
-  const localTofu = isLocalTofu(device);
-  const explicitSas = device.sas_fingerprint?.trim() ?? '';
-  const showExplicitSas = Boolean(explicitSas) && !device.fingerprint.includes(explicitSas);
 
   useEffect(() => {
     if (confirming) confirmButtonRef.current?.focus();
@@ -236,7 +214,7 @@ function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto;
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <h3 className="min-w-0 break-words text-[13.5px] font-semibold text-ink">{device.name}</h3>
             <span className="chip" data-tone={device.revoked ? undefined : 'good'}>{device.revoked ? 'revoked' : 'paired'}</span>
-            {showHighlight && <span className="chip" data-tone="accent">New — compare</span>}
+            {showHighlight && <span className="chip" data-tone="accent">Just paired</span>}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
             <span>{platformLabel(device.platform)}</span>
@@ -249,21 +227,12 @@ function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto;
             <span className="min-w-0 break-all">{device.fingerprint}</span>
             <CopyValueButton value={device.fingerprint} label={`Copy device fingerprint for ${device.name}`} />
           </div>
-          {showExplicitSas && (
-            <div className="mt-1.5 flex items-start gap-1.5 font-mono text-[11px] leading-relaxed text-ink-2">
-              <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-good" />
-              <span className="font-sans font-semibold text-ink-3">SAS</span>
-              <span className="min-w-0 break-all">{explicitSas}</span>
-              <CopyValueButton value={explicitSas} label={`Copy safety code for ${device.name}`} />
-            </div>
-          )}
-          {localTofu && (
-            <p className="mt-2 text-xs font-medium text-warn">Local TOFU pairing — no Noise SAS exists for this device.</p>
-          )}
           {showHighlight && (
-            <div role="status" className="mt-2 rounded-xl border border-accent-line bg-surface px-2.5 py-2">
-              <div className="text-xs font-semibold text-ink">Newly enrolled — compare before trusting</div>
-              <p className="mt-1 text-xs leading-relaxed text-ink-2">{comparisonGuidance(device)}</p>
+            <div className="mt-2 rounded-xl border border-accent-line bg-surface px-2.5 py-2">
+              <div className="text-xs font-semibold text-ink">Just paired — fingerprint audit aid</div>
+              <p className="mt-1 text-xs leading-relaxed text-ink-2">
+                This is the daemon-reported device fingerprint kept for audit. It is not the safety code you already compared during approval. Revoke is one confirmed tap away if this is not your phone.
+              </p>
             </div>
           )}
         </div>
@@ -299,25 +268,31 @@ function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto;
 }
 
 export function ConnectView() {
-  const { state, pairDevice, clearPairing, retryPanel, notify } = useWorkspace();
+  const { state, pairDevice, refreshConnectDevices, stopPairing, retryPanel, notify } = useWorkspace();
   const [deviceName, setDeviceName] = useState(DEFAULT_DEVICE_NAME);
   const [relayUrl, setRelayUrl] = useState('');
   const [relayTouched, setRelayTouched] = useState(false);
   const [pairingBusy, setPairingBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [expired, setExpired] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [connectTab, setConnectTab] = useState<ConnectTab>('companion');
-  const [newlyPairedDeviceId, setNewlyPairedDeviceId] = useState<string | null>(null);
+  const [pollIssue, setPollIssue] = useState<{ kind: 'auth' | 'failed' } | null>(null);
+  const [pollRetryNonce, setPollRetryNonce] = useState(0);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const pairingBaselineRef = useRef<Set<string> | null>(null);
-  const announcedDeviceRef = useRef<string | null>(null);
-  const pairing = state.activePairing;
+  const pairingSession = state.activePairing;
+  const pairing = pairingSession?.offer ?? null;
   const sandbox = state.sandboxCapabilities;
   const pairingExpiresAt = pairing ? new Date(pairing.expires_at).getTime() : 0;
   const secondsLeft = pairing && Number.isFinite(pairingExpiresAt) ? Math.max(0, Math.floor((pairingExpiresAt - now) / 1000)) : 0;
   const relayValidation = relayUrlError(relayUrl);
   const visibleRelayError = relayTouched ? relayValidation : null;
+  const pairingApprovals = state.attention
+    .filter((item) => !item.resolved_at && isPairingApprovalItem(item))
+    .slice()
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const justPairedDeviceId = state.pairingEnd?.reason === 'paired' ? state.pairingEnd.deviceId : null;
+  const justPairedDevice = justPairedDeviceId
+    ? state.connectDevices.find((device) => device.device_id === justPairedDeviceId) ?? null
+    : null;
 
   useEffect(() => {
     if (!pairing) return;
@@ -326,35 +301,43 @@ export function ConnectView() {
     return () => window.clearInterval(timer);
   }, [pairing]);
 
-  // An expired offer is dropped straight away, taking its pre-shared key out of memory.
-  useEffect(() => {
-    if (pairing && (!Number.isFinite(pairingExpiresAt) || pairingExpiresAt <= now)) {
-      setExpired(true);
-      clearPairing();
-    }
-  }, [pairing, pairingExpiresAt, now, clearPairing]);
-
-  // While the offer is live, re-read only the small devices panel. The chain waits for each
-  // request to settle before scheduling the next one, and the expiry cap bounds the total count.
+  // The pairing poller reads only the small devices collection. It never calls retryPanel: a
+  // background poll must never fan out into a full workspace hydration or an auth failure storm.
   useEffect(() => {
     if (!pairing || state.connectionMode !== 'live' || !Number.isFinite(pairingExpiresAt)) return;
     let stopped = false;
+    let inFlight = false;
+    let failures = 0;
     let timer: number | undefined;
-    let attempts = 0;
     const expiresAt = pairingExpiresAt;
-    const remaining = Math.max(0, expiresAt - Date.now());
-    const maxAttempts = Math.max(1, Math.min(PAIRING_DEVICE_POLL_MAX_ATTEMPTS, Math.ceil(remaining / PAIRING_DEVICE_POLL_MS)));
+    const delays = [3_000, 6_000, 12_000, 30_000];
 
+    const schedule = (delay: number) => {
+      timer = window.setTimeout(() => void poll(), delay);
+    };
     const poll = async () => {
-      if (stopped || attempts >= maxAttempts || Date.now() >= expiresAt) return;
-      attempts += 1;
+      if (stopped || inFlight || Date.now() >= expiresAt) return;
+      inFlight = true;
       try {
-        await retryPanel('devices');
-      } catch {
-        // retryPanel already records panel failures; a failed look must never become a request storm.
-      }
-      if (!stopped && attempts < maxAttempts && Date.now() < expiresAt) {
-        timer = window.setTimeout(() => void poll(), PAIRING_DEVICE_POLL_MS);
+        await refreshConnectDevices({ background: true });
+        if (stopped) return;
+        failures = 0;
+        setPollIssue(null);
+        if (Date.now() < expiresAt) schedule(PAIRING_DEVICE_POLL_MS);
+      } catch (error) {
+        if (stopped) return;
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          setPollIssue({ kind: 'auth' });
+          return;
+        }
+        failures += 1;
+        if (failures >= 5) {
+          setPollIssue({ kind: 'failed' });
+          return;
+        }
+        if (Date.now() < expiresAt) schedule(delays[failures - 1] ?? 30_000);
+      } finally {
+        inFlight = false;
       }
     };
 
@@ -363,26 +346,7 @@ export function ConnectView() {
       stopped = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [pairing, pairingExpiresAt, state.connectionMode, retryPanel]);
-
-  // A device that was absent when this offer started can only be trusted as the new enrolment
-  // when the daemon's devices list changes. Once it appears, the one-time QR leaves memory.
-  useEffect(() => {
-    if (!pairing) return;
-    if (!pairingBaselineRef.current) {
-      pairingBaselineRef.current = new Set(state.connectDevices.map((device) => device.device_id));
-      return;
-    }
-    const baseline = pairingBaselineRef.current;
-    const arrived = state.connectDevices.find((device) => !device.revoked && !baseline.has(device.device_id));
-    if (!arrived) return;
-    setNewlyPairedDeviceId(arrived.device_id);
-    if (announcedDeviceRef.current !== arrived.device_id) {
-      announcedDeviceRef.current = arrived.device_id;
-      notify(`${arrived.name} appeared in Paired devices. Compare its reported fingerprint or safety code with your phone.`, 'success');
-    }
-    clearPairing();
-  }, [pairing, state.connectDevices, notify, clearPairing]);
+  }, [pairing, pairingExpiresAt, state.connectionMode, refreshConnectDevices, pollRetryNonce]);
 
   const startPairing = async () => {
     if (relayUrlError(relayUrl)) {
@@ -390,26 +354,23 @@ export function ConnectView() {
       return;
     }
     setPairingBusy(true);
-    setExpired(false);
-    pairingBaselineRef.current = new Set(state.connectDevices.map((device) => device.device_id));
-    announcedDeviceRef.current = null;
-    setNewlyPairedDeviceId(null);
     try {
-      const created = await pairDevice({ device_name: deviceName.trim() || undefined, relay_url: relayUrl.trim() || undefined });
-      if (!created) pairingBaselineRef.current = null;
+      await pairDevice({ device_name: deviceName.trim() || undefined, relay_url: relayUrl.trim() || undefined });
     } finally {
       setPairingBusy(false);
     }
   };
 
-  const copyCode = async () => {
+  const stopPairingSession = () => {
     if (!pairing) return;
-    if (await copyText(pairing.short_code)) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
-    } else {
-      setCopied(false);
-    }
+    const until = formatHourMinute(pairing.expires_at);
+    stopPairing();
+    notify(`Anyone who already scanned this code would still need your approval until ${until}.`, 'info');
+  };
+
+  const retryDevicePolling = () => {
+    setPollIssue(null);
+    setPollRetryNonce((nonce) => nonce + 1);
   };
 
   const activeDevices = state.connectDevices.filter((device) => !device.revoked);
@@ -439,7 +400,7 @@ export function ConnectView() {
     <Page>
       <PageHeader
         title="Connect & security"
-        subtitle="Pair a phone with a short-lived QR code. The daemon verifies the handshake before a device is enrolled."
+        subtitle="Pair a phone with a short-lived QR code. OpenSUI enrols it only after you approve the safety-code request."
         actions={<Stat value={state.panelErrors.devices ? '?' : activeDevices.length} label="paired devices" tone="good" />}
       />
 
@@ -475,7 +436,7 @@ export function ConnectView() {
           <div className="grid items-start gap-4 xl:grid-cols-[minmax(340px,0.92fr)_minmax(0,1.08fr)]">
             <section className="card flex min-w-0 flex-col p-4">
               <h2 className="section-title flex items-center gap-2"><QrCode className="size-4 text-accent" /> Pair a companion device</h2>
-              <p className="hint mt-0.5">Creates a short-lived, single-use pairing session. Never screenshot or share the QR or pairing code.</p>
+              <p className="hint mt-0.5">Creates a short-lived, single-use pairing session. Never screenshot or share the QR.</p>
               <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
                 <label className="field-label">Device name
                   <input value={deviceName} onChange={(event) => setDeviceName(event.target.value)} className="field" />
@@ -507,136 +468,173 @@ export function ConnectView() {
               </button>
 
               {pairing && secondsLeft > 0 ? (
-                <div className="mt-3">
+                <div className="mt-3" data-testid="pairing-waiting">
                   <div className="grid items-start gap-3.5 min-[420px]:grid-cols-[132px_minmax(0,1fr)]">
-                    <div className="max-w-44 max-[419px]:mx-auto max-[419px]:w-44">
+                    <div className="w-[132px] max-w-full max-[419px]:mx-auto">
                       <PairingQrMatrix uri={pairing.qr_uri} />
                     </div>
                     <div className="min-w-0">
-                      <div className="eyebrow">Can’t scan? Type this code in the companion app</div>
-                      <div className="mt-1 flex items-center gap-1.5">
-                        <span data-testid="pairing-code" className="inset max-w-full px-2.5 py-1.5 font-mono text-[16px] font-semibold tracking-wider break-all text-ink">{groupPairingCode(pairing.short_code)}</span>
-                        <button type="button" onClick={() => void copyCode()} className="icon-button size-9 max-md:size-11 shrink-0" aria-label="Copy pairing code">
-                          {copied ? <CheckCircle2 className="size-4 text-good" /> : <Copy className="size-4" />}
-                        </button>
-                      </div>
-                      <div role="status" aria-live="polite" className="mt-2 flex items-start gap-1.5 rounded-lg bg-accent-soft px-2.5 py-1.5 text-xs leading-snug text-accent">
+                      <div className="eyebrow">Scan with the companion app</div>
+                      <div className="mt-2 flex items-start gap-1.5 rounded-lg bg-accent-soft px-2.5 py-1.5 text-xs leading-snug text-accent">
                         <Hourglass className="mt-px size-3.5 shrink-0" />
-                        <span>Waiting for a daemon-verified handshake. This browser never completes pairing or supplies device evidence.</span>
+                        <span>Waiting for your phone to connect. This browser never completes pairing or supplies device evidence.</span>
                       </div>
-                      <div className="mt-2 flex items-center gap-1.5 text-xs text-ink-3 tabular-nums">
-                        <Timer className="size-3.5" /> expires in {formatExpiry(secondsLeft)}
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-ink-3 tabular-nums">
+                        <Timer className="size-3.5" /> QR expires in {formatExpiry(secondsLeft)}
+                        {state.connectionMode === 'demo' && <span className="chip" data-tone="accent">offline demo — no real key material</span>}
                       </div>
                     </div>
                   </div>
                   <ol className="mt-3 grid gap-1.5 border-t border-line pt-3 text-xs leading-relaxed text-ink-2">
-                    <li><b className="font-semibold text-ink">1.</b> Scan the QR with the OpenSUI companion app on your phone, or type the pairing code there.</li>
-                    <li><b className="font-semibold text-ink">2.</b> The daemon verifies the Noise handshake over the transport path.</li>
-                    <li><b className="font-semibold text-ink">3.</b> Your phone appears under Paired devices; compare its reported fingerprint or SAS there.</li>
+                    <li><b className="font-semibold text-ink">1.</b> Scan the QR with the OpenSUI companion app.</li>
+                    <li><b className="font-semibold text-ink">2.</b> When the phone connects, OpenSUI asks you to approve it. Compare the safety code (SAS) on the phone with the one shown in the request, then approve. You have about 90 seconds.</li>
+                    <li><b className="font-semibold text-ink">3.</b> After approval, the phone appears under Paired devices.</li>
                   </ol>
+                  <button type="button" onClick={stopPairingSession} className="outline-button mt-3 min-h-11 w-full justify-center" data-tone="bad">
+                    Stop pairing
+                  </button>
                 </div>
               ) : (
-                  <div className="mt-3 flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-line-strong bg-sunken px-4 py-8 text-center">
-                    <div className="grid size-12 place-items-center rounded-full bg-accent-soft text-accent">
-                      <QrCode className="size-6" />
-                    </div>
-                    <div className="mt-3 text-[13.5px] font-semibold text-ink">
-                      {expired ? 'That pairing session expired' : 'Ready to pair securely'}
-                    </div>
-                    <p className="hint mx-auto mt-1 max-w-sm">
-                      {expired ? 'Start a new session when you are ready.' : 'Tap pair and the QR appears here. It is single-use, short-lived, and never shown as text.'}
-                    </p>
-                    <div className="mt-3 flex flex-wrap justify-center gap-1.5">
-                      <span className="chip">single-use</span>
-                      <span className="chip">expires quickly</span>
-                      <span className="chip">compare fingerprints</span>
-                    </div>
-                    <p className="mt-3 flex items-start justify-center gap-1.5 text-left text-xs leading-relaxed text-ink-3">
-                      <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-good" />
-                      <span>Never screenshot or share the QR. Compare the daemon-reported fingerprint or SAS before trusting the device.</span>
-                    </p>
+                <div className="mt-3 flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-line-strong bg-sunken px-4 py-8 text-center">
+                  <div className="grid size-12 place-items-center rounded-full bg-accent-soft text-accent">
+                    {state.pairingEnd?.reason === 'paired' ? <CheckCircle2 className="size-6" /> : <QrCode className="size-6" />}
                   </div>
+                  <div className="mt-3 text-[13.5px] font-semibold text-ink">
+                    {state.pairingEnd?.reason === 'expired'
+                      ? 'That pairing session expired'
+                      : state.pairingEnd?.reason === 'stopped'
+                        ? 'Pairing stopped locally'
+                        : state.pairingEnd?.reason === 'paired'
+                          ? 'Device paired'
+                          : 'Ready to pair securely'}
+                  </div>
+                  <p className="hint mx-auto mt-1 max-w-sm">
+                    {state.pairingEnd?.reason === 'expired'
+                      ? 'The QR and pairing material were discarded. Start a new session when you are ready.'
+                      : state.pairingEnd?.reason === 'stopped'
+                        ? 'The QR was cleared here. OpenSUI cannot revoke a scan that already happened, but every device still needs your approval.'
+                        : state.pairingEnd?.reason === 'paired'
+                          ? `${justPairedDevice?.name ?? 'The approved device'} is listed under Paired devices.`
+                          : 'Tap pair and the QR appears here. It is single-use, short-lived, and never shown as text.'}
+                  </p>
+                  <div className="mt-3 flex flex-wrap justify-center gap-1.5">
+                    <span className="chip">single-use</span>
+                    <span className="chip">approval required</span>
+                    <span className="chip">QR only</span>
+                  </div>
+                  <p className="mt-3 flex items-start justify-center gap-1.5 text-left text-xs leading-relaxed text-ink-3">
+                    <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-good" />
+                    <span>Never screenshot or share the QR. The approval request is the trust decision; a device fingerprint is only an audit aid afterwards.</span>
+                  </p>
+                </div>
               )}
+
+              {pairingApprovals.length > 0 && (
+                <div className="mt-3 grid gap-2">
+                  {pairingApprovals.map((item) => (
+                    <section key={item.id} className="rounded-xl border border-warn/45 bg-warn-soft/35 p-3" data-pairing-approval={item.id}>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="chip" data-tone="warn"><Smartphone className="size-3" /> Device pairing</span>
+                        {state.connectionMode === 'demo' && <span className="chip" data-tone="accent">offline demo</span>}
+                      </div>
+                      <h3 className="mt-2 text-sm font-semibold text-ink">{item.title}</h3>
+                      <PairingApprovalDetails item={item} />
+                    </section>
+                  ))}
+                </div>
+              )}
+
             </section>
 
             <section className="card overflow-hidden">
-                <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2.5">
-                  <div>
-                    <h2 className="section-title flex items-center gap-2"><Link2 className="size-4 text-accent" /> Paired devices</h2>
-                    <div className="hint mt-0.5">Scopes, fingerprints, and revocation.</div>
-                  </div>
-                  <button type="button" onClick={() => void retryPanel('devices')} className="ghost-button h-8 px-2.5">Refresh</button>
+              <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2.5">
+                <div>
+                  <h2 className="section-title flex items-center gap-2"><Link2 className="size-4 text-accent" /> Paired devices</h2>
+                  <div className="hint mt-0.5">Scopes, fingerprints, and revocation.</div>
                 </div>
-                <PanelError panel="devices" className="mx-3.5 mb-3" />
-                <div className="divide-y divide-line border-t border-line">
-                  {state.connectDevices.map((device) => <DeviceCard key={device.device_id} device={device} highlighted={device.device_id === newlyPairedDeviceId} />)}
+                <button type="button" onClick={() => void retryPanel('devices')} className="ghost-button h-8 min-h-11 px-2.5 md:min-h-8">Refresh</button>
+              </div>
+              <PanelError panel="devices" className="mx-3.5 mb-3" />
+              {pollIssue && pairing && (
+                <div className="mx-3.5 mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-bad/35 bg-bad-soft px-3 py-2.5 text-xs text-ink" data-testid="pairing-poll-error">
+                  <ShieldAlert className="size-4 shrink-0 text-bad" />
+                  <span className="min-w-0 flex-1">
+                    {pollIssue.kind === 'auth'
+                      ? 'Paired devices could not be refreshed — sign in again.'
+                      : 'Paired devices could not be refreshed after several tries.'}
+                  </span>
+                  <button type="button" onClick={retryDevicePolling} className="outline-button min-h-11 px-3">Retry</button>
                 </div>
-                {state.connectDevices.length === 0 && !state.panelErrors.devices && (
-                  <EmptyState title="No companions yet" mascot="cozy" className="m-3 shadow-none!">Pair your phone with the QR card and it will show up here.</EmptyState>
-                )}
-              </section>
+              )}
+              <div className="divide-y divide-line border-t border-line">
+                {state.connectDevices.map((device) => <DeviceCard key={device.device_id} device={device} highlighted={device.device_id === justPairedDeviceId} />)}
+              </div>
+              {state.connectDevices.length === 0 && !state.panelErrors.devices && (
+                <EmptyState title="No companions yet" mascot="cozy" className="m-3 shadow-none!">Pair your phone with the QR card and it will show up here.</EmptyState>
+              )}
+            </section>
 
-              <section className="card p-3.5">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <h2 className="section-title flex items-center gap-2"><ShieldCheck className="size-4 text-good" /> Sandbox & trust tier</h2>
-                    <div className="hint mt-0.5">A capability probe of the daemon host.</div>
-                  </div>
-                  {sandbox && (
-                    <span className="chip" data-tone={state.connectionMode === 'demo' ? 'warn' : 'good'}>
-                      {state.connectionMode === 'demo' ? 'demo sample' : `host: ${activeSandboxTierLabel(sandbox)}`}
-                    </span>
-                  )}
+            <section className="card p-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="section-title flex items-center gap-2"><ShieldCheck className="size-4 text-good" /> Sandbox & trust tier</h2>
+                  <div className="hint mt-0.5">A capability probe of the daemon host.</div>
                 </div>
-                <PanelError panel="sandbox" className="mt-3" />
-                {sandbox ? (
-                  <>
-                    <div className="mt-3 grid gap-2">
-                      {sandbox.tiers.map((tier) => {
-                        const tierId = normalizeSandboxTier(tier.tier);
-                        const active = normalizeSandboxTier(sandbox.active_tier) === tierId;
-                        const color = sandboxTierColor(tier.tier, tier.available);
-                        return (
-                          <div
-                            key={tier.tier}
-                            data-tier={tierId}
-                            className={cx('rounded-[10px] border p-3', tier.available ? 'bg-surface' : 'bg-sunken')}
-                            style={{ borderColor: hexToRgba(color, 0.55), boxShadow: `inset 3px 0 0 ${hexToRgba(color, tier.available ? 0.85 : 0.35)}` }}
-                          >
-                            <div className="flex flex-wrap items-start gap-2.5">
-                              {tier.available ? <ShieldCheck className="mt-0.5 size-4 shrink-0" style={{ color }} /> : <ShieldAlert className="mt-0.5 size-4 shrink-0 text-ink-3" />}
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                                  <div className="text-[12.5px] leading-snug font-semibold text-ink">{tier.label}</div>
-                                  <span className="chip" data-tone={tier.available ? 'good' : undefined}>{tier.available ? 'available' : 'unavailable'}</span>
-                                  {active && <span className="chip" data-tone="accent">{state.connectionMode === 'demo' ? 'sample active tier' : 'active host tier'}</span>}
-                                </div>
-                                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
-                                  <span className="font-mono text-[10.5px] text-ink-3">{tierId}</span>
-                                  <span className="text-xs text-ink-3">{tierGuidance(tier.tier)}</span>
-                                </div>
+                {sandbox && (
+                  <span className="chip" data-tone={state.connectionMode === 'demo' ? 'warn' : 'good'}>
+                    {state.connectionMode === 'demo' ? 'demo sample' : `host: ${activeSandboxTierLabel(sandbox)}`}
+                  </span>
+                )}
+              </div>
+              <PanelError panel="sandbox" className="mt-3" />
+              {sandbox ? (
+                <>
+                  <div className="mt-3 grid gap-2">
+                    {sandbox.tiers.map((tier) => {
+                      const tierId = normalizeSandboxTier(tier.tier);
+                      const active = normalizeSandboxTier(sandbox.active_tier) === tierId;
+                      const color = sandboxTierColor(tier.tier, tier.available);
+                      return (
+                        <div
+                          key={tier.tier}
+                          data-tier={tierId}
+                          className={cx('rounded-[10px] border p-3', tier.available ? 'bg-surface' : 'bg-sunken')}
+                          style={{ borderColor: hexToRgba(color, 0.55), boxShadow: `inset 3px 0 0 ${hexToRgba(color, tier.available ? 0.85 : 0.35)}` }}
+                        >
+                          <div className="flex flex-wrap items-start gap-2.5">
+                            {tier.available ? <ShieldCheck className="mt-0.5 size-4 shrink-0" style={{ color }} /> : <ShieldAlert className="mt-0.5 size-4 shrink-0 text-ink-3" />}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <div className="text-[12.5px] leading-snug font-semibold text-ink">{tier.label}</div>
+                                <span className="chip" data-tone={tier.available ? 'good' : undefined}>{tier.available ? 'available' : 'unavailable'}</span>
+                                {active && <span className="chip" data-tone="accent">{state.connectionMode === 'demo' ? 'sample active tier' : 'active host tier'}</span>}
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <span className="font-mono text-[10.5px] text-ink-3">{tierId}</span>
+                                <span className="text-xs text-ink-3">{tierGuidance(tier.tier)}</span>
                               </div>
                             </div>
                           </div>
-                        );
-                      })}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                    <div className="inset px-3 py-2 text-xs">
+                      <span className="text-ink-3">bubblewrap</span>{' '}
+                      <b className={cx('font-semibold', sandbox.bwrap_available ? 'text-good' : 'text-bad')}>{sandbox.bwrap_available ? 'available' : 'missing'}</b>
                     </div>
-                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                      <div className="inset px-3 py-2 text-xs">
-                        <span className="text-ink-3">bubblewrap</span>{' '}
-                        <b className={cx('font-semibold', sandbox.bwrap_available ? 'text-good' : 'text-bad')}>{sandbox.bwrap_available ? 'available' : 'missing'}</b>
-                      </div>
-                      <div className="inset px-3 py-2 text-xs">
-                        <span className="text-ink-3">container runtime</span>{' '}
-                        <b className="font-semibold text-ink">{sandbox.container_runtime?.trim() || 'not detected'}</b>
-                      </div>
+                    <div className="inset px-3 py-2 text-xs">
+                      <span className="text-ink-3">container runtime</span>{' '}
+                      <b className="font-semibold text-ink">{sandbox.container_runtime?.trim() || 'not detected'}</b>
                     </div>
-                    <p className="hint mt-2.5">This probe describes the daemon host. It does not prove which tier any individual turn used.</p>
-                  </>
-                ) : (
-                  !state.panelErrors.sandbox && <div className="hint mt-3 rounded-[10px] border border-dashed border-line-strong p-4">Sandbox capabilities have not been reported.</div>
-                )}
-              </section>
+                  </div>
+                  <p className="hint mt-2.5">This probe describes the daemon host. It does not prove which tier any individual turn used.</p>
+                </>
+              ) : (
+                !state.panelErrors.sandbox && <div className="hint mt-3 rounded-[10px] border border-dashed border-line-strong p-4">Sandbox capabilities have not been reported.</div>
+              )}
+            </section>
 
             <NotificationWebhooksCard />
             <div className="min-w-0 xl:col-span-2">

@@ -614,4 +614,58 @@ describe('LINE project confirmations', () => {
   });
 
 
+  it('renders daemon pairing approvals as guarded approval cards, never as secret requests', async () => {
+    daemon.data.attention = [attention({
+      id: 'att_pairing_inbox',
+      kind: 'SECRET_REQUEST',
+      thread_id: null,
+      title: 'Approve remote device pairing',
+      summary: 'Remote device `Pocket Phone` (dev_pair) requests scopes task-delegate. Compare SAS `AAAA-BBBB-CCCC` on both devices before approving.',
+      options: ['Approve pairing', 'Reject pairing'],
+      created_at: new Date().toISOString(),
+    })];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    await renderInbox();
+
+    const card = (await screen.findByText('Approve remote device pairing')).closest('article')!;
+    expect(within(card).getByText('Device pairing')).toBeTruthy();
+    expect(within(card).getByText('AAAA-BBBB-CCCC')).toBeTruthy();
+    expect(within(card).getByText(/Approval window closes in 1:30/)).toBeTruthy();
+    expect(within(card).queryByLabelText(/Secret value for/)).toBeNull();
+    expect(within(card).queryByText(/vault/i)).toBeNull();
+    expect(within(card).queryByText(/Never type or paste passwords, tokens, or keys here/)).toBeNull();
+
+    const approve = within(card).getByRole('button', { name: 'Approve pairing' });
+    const warning = document.getElementById(approve.getAttribute('aria-describedby')!);
+    expect(warning?.textContent).toContain('Approve only if the code on your phone matches exactly');
+    expect(approve.className).toContain('outline-button');
+    expect(approve.className).not.toContain('cute-button');
+    fireEvent.click(approve);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/attention/att_pairing_inbox/resolve')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/attention/att_pairing_inbox/resolve')[0].rawBody).toBe('{"choice":"Approve pairing"}');
+  });
+
+  it('shows expired inbox pairing requests with only a Dismiss action that rejects them', async () => {
+    daemon.data.attention = [attention({
+      id: 'att_pairing_expired',
+      kind: 'SECRET_REQUEST',
+      thread_id: null,
+      title: 'Approve remote device pairing',
+      summary: 'Remote device `Old Phone` (dev_old) requests scopes read-only. Compare SAS `DDDD-EEEE-FFFF` on both devices before approving.',
+      options: ['Approve pairing', 'Reject pairing'],
+      created_at: new Date(Date.now() - 91_000).toISOString(),
+    })];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    await renderInbox();
+
+    const card = (await screen.findByText('Approve remote device pairing')).closest('article')!;
+    expect(within(card).getByText('The daemon stopped waiting and rejected this pairing; start a new session to try again')).toBeTruthy();
+    expect(within(card).queryByRole('button', { name: 'Approve pairing' })).toBeNull();
+    expect(within(card).queryByRole('button', { name: 'Reject pairing' })).toBeNull();
+    fireEvent.click(within(card).getByRole('button', { name: 'Dismiss' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/attention/att_pairing_expired/resolve')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/attention/att_pairing_expired/resolve')[0].rawBody).toBe('{"choice":"Reject pairing"}');
+  });
+
+
 });

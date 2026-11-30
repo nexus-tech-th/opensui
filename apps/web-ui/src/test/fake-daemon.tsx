@@ -763,6 +763,14 @@ export function createFakeDaemon() {
       const q = (new URL(call.path, 'http://daemon.test').searchParams.get('q') ?? '').toLowerCase();
       return json({ results: data.threads.filter((item) => item.title.toLowerCase().includes(q)).map((item) => ({ thread: item, snippet: `Snippet for ${item.title}`, matched_in: 'title' })) });
     }
+    const attentionResolveRoute = /^\/api\/attention\/([^/]+)\/resolve$/.exec(path);
+    if (attentionResolveRoute && call.method === 'POST') {
+      const item = data.attention.find((candidate) => candidate.id === decodeURIComponent(attentionResolveRoute[1]));
+      if (!item || item.resolved_at) return json({ error: 'not_found' }, 404);
+      item.resolved_at = now();
+      item.resolution_payload = call.body ?? {};
+      return json({ resolved: true, attention_id: item.id });
+    }
 
     switch (key) {
       case 'GET /health':
