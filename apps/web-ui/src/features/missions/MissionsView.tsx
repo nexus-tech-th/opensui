@@ -19,6 +19,7 @@ import { HumanTakeoverBanner } from './HumanTakeoverBanner';
 import { LiveMissionInspector } from './MissionDagPanel';
 import { MissionProgressBar } from './MissionProgressBar';
 import { PlaybookRunner } from './PlaybookRunner';
+import { humanizeWireStatus } from './mission-dag-utils';
 
 interface LayerNode {
   id: string;
@@ -91,18 +92,31 @@ function statusIcon(status: LayerNode['status']) {
 function missionTone(status: MissionSummaryDto['status']): Tone {
   if (status === 'COMPLETE') return 'good';
   if (status === 'FAILED' || status === 'BLOCKED_NEEDS_HUMAN') return 'bad';
+  if (status === 'NEEDS_INPUT' || status === 'PLAN_READY' || status === 'AWAITING_APPROVAL') return 'warn';
   if (status === 'PAUSED' || status === 'CANCELLED' || status === 'UNKNOWN') return 'idle';
   if (status === 'VERIFYING' || status === 'REVIEWING' || status === 'REPLANNING') return 'iris';
   return 'accent';
 }
 
+function missionStatusText(status: MissionSummaryDto['status']): string {
+  return status === 'UNKNOWN' ? 'Status unknown' : humanizeWireStatus(missionStatusLabel(status));
+}
+
+function MissionCount({ value, label, suffix = '', danger = false }: { value: number; label: string; suffix?: string; danger?: boolean }) {
+  return (
+    <span className={cx('inline-flex items-baseline gap-1 whitespace-nowrap', danger && value > 0 && 'text-bad')}>
+      <b className={cx('font-mono font-medium', danger && value > 0 ? 'text-bad' : 'text-ink')}>{value}{suffix}</b>
+      <span>{label}</span>
+    </span>
+  );
+}
 
 /** Missions and playbooks are two sides of long-running work, so they share one header. */
 function WorkTabs({ children }: { children?: ReactNode }) {
   const { state, setActiveView } = useWorkspace();
   const current = state.activeView === 'playbooks' ? 'playbooks' : 'missions';
   return (
-    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-b border-line">
+    <div className="mt-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-1 border-b border-line">
       <nav className="flex gap-4" aria-label="Missions and playbooks">
         {([
           ['missions', 'Missions'],
@@ -113,7 +127,7 @@ function WorkTabs({ children }: { children?: ReactNode }) {
             type="button"
             onClick={() => setActiveView(key)}
             aria-current={current === key ? 'page' : undefined}
-            className={cx('relative h-10 text-[13.5px] transition-colors', current === key ? 'font-semibold text-ink' : 'font-medium text-ink-3 hover:text-ink')}
+            className={cx('relative min-h-11 px-1 text-[13.5px] transition-colors', current === key ? 'font-semibold text-ink' : 'font-medium text-ink-3 hover:text-ink')}
           >
             {text}
             {current === key && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-accent-bright" aria-hidden />}
@@ -132,31 +146,32 @@ function MissionCard({ mission }: { mission: MissionSummaryDto }) {
   const paused = mission.status === 'PAUSED';
   const terminal = isTerminalMissionStatus(mission.status);
   const selected = state.selectedMissionId === mission.id;
+  const live = state.connectionMode === 'live';
+  const detailId = `mission-detail-${mission.id}`;
 
   return (
     <article className={cx('card p-3.5', selected && 'ring-2 ring-accent-line')} aria-label={mission.title} data-selected={selected || undefined}>
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
             <span className="chip" data-tone={tone === 'idle' ? undefined : tone}>
-              {missionStatusLabel(mission.status)}
+              {missionStatusText(mission.status)}
             </span>
-            <span className="chip" title={mission.mode}>{missionKindLabel(mission.mode)}</span>
-            <span className="text-[11.5px] text-ink-3">updated {timeAgo(mission.updated_at)}</span>
+            <span className="chip max-w-full" title={mission.mode}>{missionKindLabel(mission.mode)}</span>
+            <time className="text-[11.5px] text-ink-3" dateTime={mission.updated_at}>Updated {timeAgo(mission.updated_at)}</time>
           </div>
-          <h3 className="mt-2 text-sm font-semibold text-ink">{mission.title}</h3>
+          <h3 className="mt-2 break-words text-sm font-semibold text-ink">{mission.title}</h3>
         </div>
-        <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
-          {state.connectionMode === 'live' && (
-            <button
-              type="button"
-              onClick={() => selectMission(selected ? null : mission.id)}
-              aria-expanded={selected}
-              className="ghost-button h-9 px-2.5"
-            >
-              {selected ? 'Hide DAG' : 'Inspect DAG'}
-            </button>
-          )}
+        <div className="flex max-w-full flex-wrap justify-end gap-1.5 max-sm:w-full">
+          <button
+            type="button"
+            onClick={() => selectMission(selected ? null : mission.id)}
+            aria-expanded={selected}
+            aria-controls={detailId}
+            className="ghost-button h-9 px-2.5"
+          >
+            {selected ? (live ? 'Hide DAG' : 'Hide details') : (live ? 'Inspect DAG' : 'View details')}
+          </button>
           {!terminal && (
             <button
               type="button"
@@ -171,13 +186,13 @@ function MissionCard({ mission }: { mission: MissionSummaryDto }) {
         </div>
       </div>
       <div className="mt-3">
-        <MissionProgressBar value={mission.progress_pct} tone={tone} />
+        <MissionProgressBar value={mission.progress_pct} tone={tone} label={`Progress for ${mission.title}`} />
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-3 tabular-nums">
-        <span><b className="font-mono font-medium text-ink">{mission.progress_pct}%</b> progress</span>
-        <span><b className="font-mono font-medium text-ink">{mission.active_items}</b> active</span>
-        <span><b className="font-mono font-medium text-ink">{mission.completed_items}</b> complete</span>
-        <span className={mission.blocked_items > 0 ? 'text-bad' : undefined}><b className={cx('font-mono font-medium', mission.blocked_items > 0 ? 'text-bad' : 'text-ink')}>{mission.blocked_items}</b> blocked</span>
+        <MissionCount value={mission.progress_pct} suffix="%" label="progress" />
+        <MissionCount value={mission.active_items} label="active" />
+        <MissionCount value={mission.completed_items} label="complete" />
+        <MissionCount value={mission.blocked_items} label="blocked" danger />
       </div>
     </article>
   );
@@ -219,7 +234,7 @@ function NewMissionCard({ titleRef }: { titleRef: RefObject<HTMLInputElement | n
   return (
     <form onSubmit={(event) => void submit(event)} className="card p-4">
       <h2 className="section-title flex items-center gap-2"><Plus className="size-4 text-accent" /> Start a new mission</h2>
-      <div className="mt-3 grid gap-3">
+      <div className="mt-3 grid gap-3 md:grid-cols-2">
         <label className="field-label">Mission title
           <input ref={titleRef} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Port the settings parity slice" className="field" />
         </label>
@@ -229,23 +244,77 @@ function NewMissionCard({ titleRef }: { titleRef: RefObject<HTMLInputElement | n
           </select>
           <span className="font-normal text-ink-3">{MISSION_KIND_LABELS[mode].hint}</span>
         </label>
+        <div className="grid gap-1">
+          <label className="field-label">
+            <span>Repo path{' '}<span className="font-normal text-ink-3">(optional)</span></span>
+            <input value={repoPath} onChange={(event) => setTypedPath(event.target.value)} list="mission-repo-paths" placeholder="/absolute/path/to/repo" aria-invalid={badPath} aria-describedby="mission-repo-path-hint" className="field font-mono md:text-[12.5px]!" />
+          </label>
+          {badPath ? (
+            <p id="mission-repo-path-hint" className="text-xs text-bad">Use an absolute path.</p>
+          ) : (
+            <p id="mission-repo-path-hint" className="text-xs text-ink-3">Defaults to the selected droplet’s workspace.</p>
+          )}
+        </div>
         <label className="field-label">
-          <span>Repo path <span className="font-normal text-ink-3">(optional)</span></span>
-          <input value={repoPath} onChange={(event) => setTypedPath(event.target.value)} list="mission-repo-paths" placeholder="/absolute/path/to/repo" aria-invalid={badPath} className="field font-mono md:text-[12.5px]!" />
-        </label>
-        <datalist id="mission-repo-paths">
-          {knownPaths.map((path) => <option key={path} value={path} />)}
-        </datalist>
-        {badPath && <p className="-mt-2 text-xs text-bad">Use an absolute path.</p>}
-        <label className="field-label">
-          <span>Goal <span className="font-normal text-ink-3">(optional)</span></span>
+          <span>Goal{' '}<span className="font-normal text-ink-3">(optional)</span></span>
           <input value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="Evidence-backed outcome" className="field" />
         </label>
       </div>
-      <button type="submit" disabled={busy || !title.trim() || badPath} className="cute-button mt-4 w-full max-md:min-h-11">
-        {busy ? 'Creating…' : 'Create mission'}
-      </button>
+      <datalist id="mission-repo-paths">
+        {knownPaths.map((path) => <option key={path} value={path} />)}
+      </datalist>
+      <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+        <p className="hint mr-auto">Only a title is required.</p>
+        <button type="submit" disabled={busy || !title.trim() || badPath} className="cute-button max-md:min-h-11 max-md:w-full disabled:cursor-not-allowed disabled:opacity-60 disabled:saturate-50 disabled:shadow-none">
+          {busy ? 'Creating…' : 'Create mission'}
+        </button>
+      </div>
     </form>
+  );
+}
+
+function DemoMissionDetail({ mission }: { mission: MissionSummaryDto }) {
+  const tone = missionTone(mission.status);
+  return (
+    <section id={`mission-detail-${mission.id}`} className="card p-4" aria-label={`Demo mission detail for ${mission.title}`}>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 className="section-title">Mission detail</h2>
+          <p className="hint mt-0.5">Offline demo summary. Connect to the live daemon for the bottom-up DAG, workers, and evidence.</p>
+        </div>
+        <span className="chip" data-tone="warn">Demo snapshot</span>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-x-1.5 gap-y-1">
+        <span className="chip" data-tone={tone === 'idle' ? undefined : tone}>{missionStatusText(mission.status)}</span>
+        <span className="chip" title={mission.mode}>{missionKindLabel(mission.mode)}</span>
+      </div>
+      <h3 className="mt-2 break-words text-base font-semibold text-ink">{mission.title}</h3>
+      <div className="mt-3">
+        <MissionProgressBar value={mission.progress_pct} tone={tone} label={`Progress for ${mission.title}`} />
+      </div>
+      <dl className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="inset min-w-0 p-2.5">
+          <dt className="eyebrow">Mission ID</dt>
+          <dd className="mt-1 break-all font-mono text-[11.5px] text-ink-2">{mission.id}</dd>
+        </div>
+        <div className="inset p-2.5">
+          <dt className="eyebrow">Progress</dt>
+          <dd className="mt-1 font-mono text-[12px] text-ink-2 tabular-nums">{mission.progress_pct}%</dd>
+        </div>
+        <div className="inset p-2.5">
+          <dt className="eyebrow">Items</dt>
+          <dd className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-ink-3 tabular-nums">
+            <MissionCount value={mission.active_items} label="active" />
+            <MissionCount value={mission.completed_items} label="complete" />
+            <MissionCount value={mission.blocked_items} label="blocked" danger />
+          </dd>
+        </div>
+        <div className="inset p-2.5">
+          <dt className="eyebrow">Updated</dt>
+          <dd className="mt-1 text-xs text-ink-2"><time dateTime={mission.updated_at}>{timeAgo(mission.updated_at)}</time></dd>
+        </div>
+      </dl>
+    </section>
   );
 }
 
@@ -255,31 +324,31 @@ function DemoParityBlueprint() {
     <section className="card overflow-hidden">
       <div className="flex flex-wrap items-start justify-between gap-2 px-4 pt-3.5 pb-3">
         <div>
-          <h2 className="section-title">iOS ➔ Android Parity Matrix</h2>
+          <h2 className="section-title">iOS ➔ Android parity matrix</h2>
           <div className="hint mt-0.5">An illustration of bottom-up ordering. The numbers are not real.</div>
         </div>
-        <span className="chip" data-tone="warn">demo sample</span>
+        <span className="chip" data-tone="warn">Demo sample</span>
       </div>
       {/* A ladder, bottom layer first: it fits any width without a sideways scroll. */}
       <ol className="divide-y divide-line border-t border-line">
         {layers.map((node) => (
-          <li key={node.id} className="grid gap-x-5 gap-y-2 px-4 py-3 md:grid-cols-[minmax(0,15rem)_9rem_minmax(0,1fr)] md:items-center">
+          <li key={node.id} className="grid gap-x-5 gap-y-2 px-4 py-3 md:grid-cols-[minmax(0,1fr)_10rem] md:items-center xl:grid-cols-[minmax(0,15rem)_9rem_minmax(0,1fr)]">
             <div className="flex min-w-0 items-start gap-2">
-              <span className="mt-0.5">{statusIcon(node.status)}</span>
+              <span className="mt-0.5" aria-hidden>{statusIcon(node.status)}</span>
               <div className="min-w-0">
-                <div className="text-[13px] font-semibold text-ink">{node.title}</div>
-                <div className="text-xs text-ink-3">{node.detail}</div>
+                <div className="break-words text-[13px] font-semibold text-ink">{node.title}</div>
+                <div className="break-words text-xs text-ink-3">{node.detail}</div>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <div className="flex-1">
-                <MissionProgressBar value={node.progress} tone={node.status === 'complete' ? 'good' : node.status === 'waiting' ? 'idle' : 'accent'} />
+                <MissionProgressBar value={node.progress} tone={node.status === 'complete' ? 'good' : node.status === 'waiting' ? 'idle' : 'accent'} label={`Progress for ${node.title}`} />
               </div>
               <span className="w-9 text-right font-mono text-[11.5px] text-ink-2 tabular-nums">{node.progress}%</span>
             </div>
-            <div className="min-w-0 font-mono text-[11px] leading-5 text-ink-3">
+            <div className="min-w-0 font-mono text-[11px] leading-5 text-ink-3 md:col-span-2 xl:col-span-1">
               {node.pairs.map((pair) => (
-                <div key={pair} className="truncate" title={pair}>{pair}</div>
+                <div key={pair} className="break-all" title={pair}>{pair}</div>
               ))}
             </div>
           </li>
@@ -339,52 +408,68 @@ export function MissionsView() {
     <Page>
       <PageHeader title="Missions & Playbooks" subtitle="Longer outcomes your droplets keep working toward, with progress you can pause at any time.">
         <WorkTabs>
-          <div className="hint flex flex-wrap items-center gap-x-3 pb-1.5 tabular-nums">
-            <span>{activeItems} active items</span>
-            <span>{completedItems} completed</span>
-            <span className={blockedItems > 0 ? 'text-bad' : undefined}>{blockedItems} blocked</span>
-            <span className="chip">{state.connectionMode === 'live' ? 'live server missions' : 'offline demo missions'}</span>
+          <div className="hint flex flex-wrap items-center gap-x-3 gap-y-1 pb-1.5 tabular-nums">
+            <MissionCount value={activeItems} label="active" />
+            <MissionCount value={completedItems} label="complete" />
+            <MissionCount value={blockedItems} label="blocked" danger />
+            <span className="chip" data-tone={state.connectionMode === 'live' ? 'good' : 'accent'}>{state.connectionMode === 'live' ? 'Live server' : 'Offline demo'}</span>
           </div>
         </WorkTabs>
       </PageHeader>
 
       <PanelError panel="missions" />
       <HumanTakeoverBanner />
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
-        <section className="flex min-w-0 flex-col gap-3">
-          {missions.length > 0 && (
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="eyebrow">In flight</h2>
-              <Stat value={aggregateProgress === null ? '—' : `${aggregateProgress}%`} label="average progress" />
-            </div>
-          )}
-          {missions.map((mission) => <MissionCard key={mission.id} mission={mission} />)}
-          {missions.length === 0 && !state.panelErrors.missions && (
-            <EmptyState
-              title="No missions yet"
-              mascot="curious"
-              mood="PLANNING"
-              action={
-                <button type="button" onClick={openMissionComposer} className="cute-button">
-                  Create your first mission
-                </button>
-              }
+      <section className="flex min-w-0 flex-col gap-3" aria-label="Missions">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <h2 className="eyebrow">In flight</h2>
+          <div className="flex flex-wrap items-center gap-2 max-sm:w-full max-sm:justify-between">
+            {missions.length > 0 && <Stat value={aggregateProgress === null ? '—' : `${aggregateProgress}%`} label="average progress" />}
+            <button
+              type="button"
+              onClick={() => (missionComposerOpen ? setMissionComposerOpen(false) : openMissionComposer())}
+              aria-expanded={missionComposerOpen}
+              aria-controls="mission-composer-panel"
+              className={missionComposerOpen ? 'outline-button max-md:min-h-11' : 'cute-button max-md:min-h-11'}
             >
-              Start with one tiny outcome. Your droplet will happily take it from there.
-            </EmptyState>
+              <Plus className={cx('size-4 transition-transform', missionComposerOpen && 'rotate-45')} />
+              {missionComposerOpen ? 'Hide mission form' : 'New mission'}
+            </button>
+          </div>
+        </div>
+        <div
+          id="mission-composer-panel"
+          aria-hidden={!missionComposerOpen}
+          className={cx(
+            'transition-opacity duration-150 ease-out',
+            missionComposerOpen ? 'opacity-100' : 'pointer-events-none hidden opacity-0',
           )}
-        </section>
-        <section className="grid min-w-0 gap-2" aria-label="Mission authoring">
-          <button type="button" onClick={() => (missionComposerOpen ? setMissionComposerOpen(false) : openMissionComposer())} aria-expanded={missionComposerOpen} className={missionComposerOpen ? 'outline-button justify-self-start max-md:min-h-11' : 'cute-button justify-self-start max-md:min-h-11'}>
-            <Plus className="size-4" /> {missionComposerOpen ? 'Hide mission form' : '+ New Mission'}
-          </button>
-          <div inert={!missionComposerOpen} className={cx(!missionComposerOpen && 'max-h-0 overflow-hidden opacity-0 pointer-events-none')}>
+        >
+          <div inert={!missionComposerOpen}>
             <NewMissionCard titleRef={titleRef} />
           </div>
-        </section>
-      </div>
+        </div>
+        {missions.length > 0 ? (
+          <ul className="grid gap-3">
+            {missions.map((mission) => <li key={mission.id}><MissionCard mission={mission} /></li>)}
+          </ul>
+        ) : !state.panelErrors.missions && (
+          <EmptyState
+            title="No missions yet"
+            mascot="curious"
+            mood="PLANNING"
+            action={
+              <button type="button" onClick={openMissionComposer} className="cute-button">
+                Create your first mission
+              </button>
+            }
+          >
+            Start with one tiny outcome. Your droplet will happily take it from there.
+          </EmptyState>
+        )}
+      </section>
 
       {state.connectionMode === 'live' && selectedMission && <LiveMissionInspector mission={selectedMission} />}
+      {state.connectionMode === 'demo' && selectedMission && <DemoMissionDetail mission={selectedMission} />}
       {state.connectionMode === 'demo' && <DemoParityBlueprint />}
     </Page>
   );
@@ -392,17 +477,18 @@ export function MissionsView() {
 
 function PlaybookCard({ playbook }: { playbook: PlaybookSummaryDto }) {
   return (
-    <article className="card p-3.5">
-      <div className="flex flex-wrap items-center gap-1.5">
+    <article className="card flex h-full min-w-0 flex-col p-3.5">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
         <span className="chip" data-tone={playbook.is_valid ? 'good' : 'warn'}>
-          {playbook.is_valid ? 'valid dag' : 'needs repair'}
+          {playbook.is_valid ? 'Valid DAG' : 'Needs repair'}
         </span>
-        <span className="chip font-mono text-[10.5px]!">{playbook.slug}</span>
-        <span className="text-[11.5px] text-ink-3">updated {timeAgo(playbook.updated_at)}</span>
+        <span className="chip max-w-full break-all font-mono text-[10.5px]!" title={playbook.slug}>{playbook.slug}</span>
+        <time className="text-[11.5px] text-ink-3" dateTime={playbook.updated_at}>Updated {timeAgo(playbook.updated_at)}</time>
       </div>
-      <h3 className="mt-2 text-sm font-semibold text-ink">{playbook.title}</h3>
-      <p className="mt-1 text-[13px] leading-relaxed text-ink-2">{playbook.description}</p>
-      <div className="mt-2 font-mono text-[11px] text-ink-3 tabular-nums">{playbook.node_count} typed nodes</div>
+      <h3 className="mt-2 break-words text-sm font-semibold text-ink">{playbook.title}</h3>
+      <p className="mt-1 break-words text-[13px] leading-relaxed text-ink-2">{playbook.description}</p>
+      <div className="mt-2 text-xs text-ink-3 tabular-nums"><MissionCount value={playbook.node_count} label="typed nodes" /></div>
+      <div className="flex-1" />
       <PlaybookRunner playbook={playbook} />
     </article>
   );
@@ -417,14 +503,15 @@ function NewPlaybookCard({ slugRef }: { slugRef: RefObject<HTMLInputElement | nu
   // `null` keeps the generated template in step with slug and title until it is hand-edited.
   const [edited, setEdited] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const markdown = edited ?? buildPlaybookMarkdown(slugify(slug, DEFAULT_PLAYBOOK.slug), title.trim() || DEFAULT_PLAYBOOK.title);
+  const canonicalSlug = slugify(slug, DEFAULT_PLAYBOOK.slug);
+  const markdown = edited ?? buildPlaybookMarkdown(canonicalSlug, title.trim() || DEFAULT_PLAYBOOK.title);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!slug.trim() || !title.trim() || !markdown.trim()) return;
     setBusy(true);
     try {
-      await createPlaybook({ slug: slug.trim(), title: title.trim(), markdown });
+      await createPlaybook({ slug: canonicalSlug, title: title.trim(), markdown });
     } finally {
       setBusy(false);
     }
@@ -436,6 +523,7 @@ function NewPlaybookCard({ slugRef }: { slugRef: RefObject<HTMLInputElement | nu
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         <label className="field-label">Slug
           <input ref={slugRef} value={slug} onChange={(event) => setSlug(event.target.value)} className="field font-mono md:text-[12.5px]!" />
+          {canonicalSlug !== slug.trim() && <span className="font-normal text-ink-3">Saved as{' '}<span className="font-mono text-[11px]">{canonicalSlug}</span></span>}
         </label>
         <label className="field-label">Title
           <input value={title} onChange={(event) => setTitle(event.target.value)} className="field" />
@@ -444,9 +532,9 @@ function NewPlaybookCard({ slugRef }: { slugRef: RefObject<HTMLInputElement | nu
       <label className="field-label mt-3">PLAYBOOK.md
         <textarea value={markdown} onChange={(event) => setEdited(event.target.value)} rows={11} spellCheck={false} className="field resize-y font-mono leading-relaxed md:text-[11.5px]!" />
       </label>
-      <p className="hint mt-1.5">The workflow itself is the <span className="font-mono text-[11px]">json opensui-pir</span> block.</p>
+      <p className="hint mt-1.5">The workflow itself is the{' '}<span className="font-mono text-[11px]">json opensui-pir</span>{' '}block.</p>
       <div className="mt-3 flex flex-wrap gap-2">
-        <button type="submit" disabled={busy || !slug.trim() || !title.trim() || !markdown.trim()} className="cute-button max-md:min-h-11">
+        <button type="submit" disabled={busy || !slug.trim() || !title.trim() || !markdown.trim()} className="cute-button max-md:min-h-11 disabled:cursor-not-allowed disabled:opacity-60 disabled:saturate-50 disabled:shadow-none">
           {busy ? 'Saving…' : 'Save playbook'}
         </button>
         {edited !== null && (
@@ -471,57 +559,81 @@ export function PlaybooksView() {
     <Page>
       <PageHeader
         title="Missions & Playbooks"
-        subtitle={<>Playbooks are reusable workflows as typed graphs, with ports of type <span className="font-mono text-xs">text/json/diff/report/file/ref</span>. The daemon validates each one when you save it.</>}
+        subtitle={<>Playbooks are reusable workflows as typed graphs, with ports of type{' '}<span className="font-mono text-xs">text/json/diff/report/file/ref</span>. The daemon validates each one when you save it.</>}
       >
         <WorkTabs />
       </PageHeader>
 
       <PanelError panel="playbooks" />
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_430px]">
-        <section className="flex min-w-0 flex-col gap-3">
-          {state.playbooks.map((playbook) => <PlaybookCard key={playbook.id} playbook={playbook} />)}
-          {state.playbooks.length === 0 && !state.panelErrors.playbooks && (
-            <EmptyState
-              title="No playbooks yet"
-              mascot="cozy"
-              action={
-                <button type="button" onClick={openPlaybookComposer} className="cute-button">
-                  Start from the template
-                </button>
-              }
-            >
-              The starter playbook is ready on the form — name it and save.
-            </EmptyState>
-          )}
-        </section>
-        <section className="grid min-w-0 gap-2" aria-label="Playbook authoring">
-          <button type="button" onClick={() => (playbookComposerOpen ? setPlaybookComposerOpen(false) : openPlaybookComposer())} aria-expanded={playbookComposerOpen} className={playbookComposerOpen ? 'outline-button justify-self-start max-md:min-h-11' : 'cute-button justify-self-start max-md:min-h-11'}>
-            <Plus className="size-4" /> {playbookComposerOpen ? 'Hide playbook form' : '+ New Playbook'}
+      <section className="flex min-w-0 flex-col gap-3" aria-label="Playbooks">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <h2 className="eyebrow">Saved playbooks</h2>
+          <button
+            type="button"
+            onClick={() => (playbookComposerOpen ? setPlaybookComposerOpen(false) : openPlaybookComposer())}
+            aria-expanded={playbookComposerOpen}
+            aria-controls="playbook-composer-panel"
+            className={playbookComposerOpen ? 'outline-button max-md:min-h-11' : 'cute-button max-md:min-h-11'}
+          >
+            <Plus className={cx('size-4 transition-transform', playbookComposerOpen && 'rotate-45')} />
+            {playbookComposerOpen ? 'Hide playbook form' : 'New playbook'}
           </button>
-          <div inert={!playbookComposerOpen} className={cx(!playbookComposerOpen && 'max-h-0 overflow-hidden opacity-0 pointer-events-none')}>
+        </div>
+        <div
+          id="playbook-composer-panel"
+          aria-hidden={!playbookComposerOpen}
+          className={cx(
+            'transition-opacity duration-150 ease-out',
+            playbookComposerOpen ? 'opacity-100' : 'pointer-events-none hidden opacity-0',
+          )}
+        >
+          <div inert={!playbookComposerOpen}>
             <NewPlaybookCard slugRef={slugRef} />
           </div>
-        </section>
-      </div>
+        </div>
+        {state.playbooks.length > 0 ? (
+          <ul className={cx('grid items-stretch gap-3', state.playbooks.length > 1 && 'xl:grid-cols-2')}>
+            {state.playbooks.map((playbook) => <li key={playbook.id} className="min-w-0"><PlaybookCard playbook={playbook} /></li>)}
+          </ul>
+        ) : !state.panelErrors.playbooks && (
+          <EmptyState
+            title="No playbooks yet"
+            mascot="cozy"
+            action={
+              <button type="button" onClick={openPlaybookComposer} className="cute-button">
+                Start from the template
+              </button>
+            }
+          >
+            The starter playbook is ready on the form — name it and save.
+          </EmptyState>
+        )}
+      </section>
 
       {state.connectionMode === 'demo' && (
         <section className="card p-4">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="section-title">Example pipeline</h2>
-            <span className="chip" data-tone="warn">demo sample</span>
+            <span className="chip" data-tone="warn">Demo sample</span>
           </div>
-          <ol className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          <ol className="mt-3 grid gap-2.5 lg:grid-cols-2 xl:grid-cols-3">
             {playbookNodes.map((node, index) => (
-              <li key={node.id} className="inset p-3">
+              <li key={node.id} className="inset min-w-0 p-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="eyebrow">{node.type}</span>
-                  <span className="grid size-5 place-items-center rounded-full bg-surface font-mono text-[10.5px] text-ink-3 ring-1 ring-line">{index + 1}</span>
+                  <span className="eyebrow">{humanizeWireStatus(node.type)}</span>
+                  <span className="grid size-5 place-items-center rounded-full bg-surface font-mono text-[10.5px] text-ink-3 ring-1 ring-line" aria-hidden>{index + 1}</span>
                 </div>
-                <div className="mt-1.5 text-[13px] font-semibold text-ink">{node.title}</div>
-                <div className="text-xs text-ink-3">{node.detail}</div>
-                <div className="mt-2 font-mono text-[11px] leading-5">
-                  <div className="truncate text-ink-2">in: {node.input}</div>
-                  <div className="truncate text-accent">out: {node.output}</div>
+                <div className="mt-1.5 break-words text-[13px] font-semibold text-ink">{node.title}</div>
+                <div className="break-words text-xs text-ink-3">{node.detail}</div>
+                <div className="mt-2 grid gap-1 font-mono text-[11px] leading-5">
+                  <div className="flex min-w-0 gap-1.5 text-ink-2">
+                    <span className="w-8 shrink-0 text-ink-3">in</span>
+                    <span className="min-w-0 break-all" title={node.input}>{node.input}</span>
+                  </div>
+                  <div className="flex min-w-0 gap-1.5 text-accent">
+                    <span className="w-8 shrink-0 text-ink-3">out</span>
+                    <span className="min-w-0 break-all" title={node.output}>{node.output}</span>
+                  </div>
                 </div>
               </li>
             ))}

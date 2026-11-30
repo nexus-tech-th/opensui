@@ -154,7 +154,7 @@ describe('live mission DAG inspector', () => {
     await renderLive(<MissionsView />);
 
     await waitFor(() => expect(daemon.callsTo('GET', '/api/missions/mis_live/dag').length).toBeGreaterThan(0));
-    expect(await screen.findByText('Live Mission Inspector')).toBeTruthy();
+    expect(await screen.findByText('Live mission inspector')).toBeTruthy();
 
     const body = document.body.textContent ?? '';
     expect(body.indexOf('Layer 0 · Scaffold')).toBeGreaterThanOrEqual(0);
@@ -164,23 +164,23 @@ describe('live mission DAG inspector', () => {
     expect(screen.getByText('Port the network core')).toBeTruthy();
     expect(screen.getAllByText('android/core/network/ApiClient.kt').length).toBeGreaterThan(0);
     expect(screen.getAllByText('ios/APIClient.swift').length).toBeGreaterThan(0);
-    expect(screen.getByText(/depends on scaffold · done/)).toBeTruthy();
-    expect(screen.getByText(/depends on network · implementing/)).toBeTruthy();
+    expect(screen.getByText(/Depends on scaffold · Done/)).toBeTruthy();
+    expect(screen.getByText(/Depends on network · Implementing/)).toBeTruthy();
     expect(screen.getAllByText(/codex \/ gpt-5-codex/).length).toBeGreaterThan(0);
     expect(screen.getByText('Stuck & blocker signals')).toBeTruthy();
     expect(screen.getByText('Verification failed twice for the login parity item.')).toBeTruthy();
-    expect(screen.getAllByText('retry 2').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Retry 2').length).toBeGreaterThan(0);
     expect(screen.getAllByRole('button', { name: 'Open thread' }).length).toBeGreaterThan(0);
-    expect(screen.getAllByRole('button', { name: /Step in \(Takeover\)/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('button', { name: /Take over/ }).length).toBeGreaterThan(0);
     expect(body).not.toContain('demo sample');
   });
 
-  it('Tick Mission calls POST /api/missions/{id}/tick', async () => {
+  it('Tick mission calls POST /api/missions/{id}/tick', async () => {
     installMissionRoutes(daemon);
     daemon.on('POST /api/missions/mis_live/tick', () => json({ mission_id: 'mis_live', ready_count: 1, dispatched: [], dispatch_errors: [], stuck_signals_recorded: 0 }));
     await renderLive(<MissionsView />);
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Tick Mission' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Tick mission' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/missions/mis_live/tick')).toHaveLength(1));
   });
 
@@ -194,7 +194,7 @@ describe('live mission DAG inspector', () => {
     await waitFor(() => expect(daemon.callsTo('GET', '/api/missions/mis_live/dag').length).toBeGreaterThan(before));
   });
 
-  it('Step in (Takeover) starts a human takeover for the linked worker thread', async () => {
+  it('Take over starts a human takeover for the linked worker thread', async () => {
     installMissionRoutes(daemon);
     const takeover: HumanTakeoverDto = {
       id: 'takeover_new',
@@ -213,7 +213,7 @@ describe('live mission DAG inspector', () => {
 
     await waitFor(() => expect(document.querySelector<HTMLElement>('[data-mission-item="login"]')).toBeTruthy());
     const loginRow = document.querySelector<HTMLElement>('[data-mission-item="login"]');
-    fireEvent.click(within(loginRow!).getByRole('button', { name: /Step in \(Takeover\)/ }));
+    fireEvent.click(within(loginRow!).getByRole('button', { name: /Take over/ }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/threads/worker_thread/takeovers')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/threads/worker_thread/takeovers')[0].body).toEqual({
@@ -293,7 +293,7 @@ describe('human takeover banner', () => {
     expect(screen.getByText(/Inspecting the failed login verification by hand\./)).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText('Release note (optional)'), { target: { value: 'Human fixed the blocker' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Release Takeover & Resume' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Release and resume' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/takeovers/takeover_1/release')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/takeovers/takeover_1/release')[0].body).toEqual({ user_note: 'Human fixed the blocker' });
@@ -301,32 +301,63 @@ describe('human takeover banner', () => {
 });
 
 
+
+describe('demo mission detail', () => {
+  it('shows an offline detail summary instead of hiding mission context', async () => {
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<MissionsView />);
+    await harness.ready('demo');
+
+    fireEvent.click((await screen.findAllByRole('button', { name: 'View details' }))[0]);
+    expect(await screen.findByText('Mission detail')).toBeTruthy();
+    expect(screen.getByText(/Offline demo summary/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Hide details' })).toBeTruthy();
+  });
+});
+
 describe('calm authoring disclosure', () => {
-  it('collapses mission authoring behind + New Mission and opens it from the empty-state CTA', async () => {
+  it('collapses mission authoring behind New mission and opens it from the empty-state CTA', async () => {
     daemon.data.missions = [];
     await renderLive(<MissionsView />);
-    expect(screen.getByRole('button', { name: '+ New Mission' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.getByText('Start a new mission').closest('.card')?.parentElement?.className).toContain('max-h-0');
+    expect(screen.getByRole('button', { name: 'New mission' }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText('Start a new mission').closest('#mission-composer-panel')?.className).toContain('hidden');
 
     fireEvent.click(screen.getByRole('button', { name: 'Create your first mission' }));
     expect(await screen.findByRole('button', { name: 'Hide mission form' })).toBeTruthy();
     expect(screen.getByLabelText('Mission title')).toBeTruthy();
   });
 
-  it('collapses the playbook markdown editor behind + New Playbook and opens it from the template CTA', async () => {
+  it('collapses the playbook markdown editor behind New playbook and opens it from the template CTA', async () => {
     daemon.on('GET /api/playbooks', () => json([]));
     await renderLive(<PlaybooksView />);
-    expect(screen.getByRole('button', { name: '+ New Playbook' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.getByText('Create playbook').closest('.card')?.parentElement?.className).toContain('max-h-0');
+    expect(screen.getByRole('button', { name: 'New playbook' }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText('Create playbook').closest('#playbook-composer-panel')?.className).toContain('hidden');
 
     fireEvent.click(screen.getByRole('button', { name: 'Start from the template' }));
     expect(await screen.findByRole('button', { name: 'Hide playbook form' })).toBeTruthy();
     expect(screen.getByLabelText('PLAYBOOK.md')).toBeTruthy();
   });
+
+  it('canonicalizes a typed slug before saving both the request and generated PIR', async () => {
+    daemon.on('GET /api/playbooks', () => json([]));
+    daemon.on('POST /api/playbooks', () => json(playbook({ id: 'pb_new', slug: 'custom-slug', title: 'Custom playbook' })));
+    await renderLive(<PlaybooksView />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'New playbook' }));
+    fireEvent.change(screen.getByLabelText('Slug'), { target: { value: ' Custom Slug!! ' } });
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Custom playbook' } });
+    expect(screen.getByText('custom-slug')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Save playbook' }));
+
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/playbooks')).toHaveLength(1));
+    const body = daemon.callsTo('POST', '/api/playbooks')[0].body as { slug: string; markdown: string };
+    expect(body.slug).toBe('custom-slug');
+    expect(body.markdown).toContain('"id": "custom-slug"');
+  });
 });
 
 describe('interactive playbook runner', () => {
-  it('Run Playbook invokes POST /api/playbooks/{id}/run and renders the real run outcome', async () => {
+  it('Run playbook invokes POST /api/playbooks/{id}/run and renders the real run outcome', async () => {
     daemon.on('GET /api/playbooks', () => json([playbook()]));
     const result: PlaybookRunResponseDto = {
       run_id: 'run_42',
@@ -342,15 +373,15 @@ describe('interactive playbook runner', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
     fireEvent.change(screen.getByLabelText(/Repo path/), { target: { value: '/home/dev/code/service-api' } });
     fireEvent.change(screen.getByLabelText(/JSON inputs/), { target: { value: '{"pr_number":42}' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')[0].body).toEqual({
       repo_path: '/home/dev/code/service-api',
       inputs: { pr_number: 42 },
     });
-    expect(await screen.findByText('run completed')).toBeTruthy();
-    expect(screen.getByText('run run_42')).toBeTruthy();
+    expect(await screen.findByText('Run completed')).toBeTruthy();
+    expect(screen.getByText('Run run_42')).toBeTruthy();
     expect(screen.getByText('watch')).toBeTruthy();
     expect(screen.getByText('human approval')).toBeTruthy();
     expect(screen.getAllByText(/mis_created/).length).toBeGreaterThan(0);
@@ -368,19 +399,32 @@ describe('interactive playbook runner', () => {
     }));
 
     await renderLive(<PlaybooksView />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Run Playbook' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Run playbook' }));
 
     expect(await screen.findByText('Delta mapper rejected an empty repository diff.')).toBeTruthy();
-    expect(screen.getByText('run failed')).toBeTruthy();
+    expect(screen.getByText('Run failed')).toBeTruthy();
+  });
+
+
+  it('rejects a relative repo path before calling the daemon', async () => {
+    daemon.on('GET /api/playbooks', () => json([playbook()]));
+    await renderLive(<PlaybooksView />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
+    fireEvent.change(screen.getByLabelText(/Repo path/), { target: { value: 'relative/repo' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
+
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Use an absolute repo path, for example /home/dev/code/service-api.');
+    expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(0);
   });
 
   it('keeps invalid playbooks disabled with an honest PIR graph hint', async () => {
     daemon.on('GET /api/playbooks', () => json([playbook({ id: 'pb_invalid', is_valid: false })]));
     await renderLive(<PlaybooksView />);
 
-    const button = await screen.findByRole('button', { name: 'Run Playbook' });
+    const button = await screen.findByRole('button', { name: 'Run playbook' });
     expect(button).toHaveProperty('disabled', true);
-    expect(screen.getByText(/Needs valid PIR graph/)).toBeTruthy();
+    expect(screen.getByText(/Needs a valid PIR graph/)).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/playbooks/pb_invalid/run')).toHaveLength(0);
   });
 
@@ -398,14 +442,14 @@ describe('interactive playbook runner', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
     const inputs = screen.getByLabelText(/JSON inputs/);
     fireEvent.change(inputs, { target: { value: '{"api_key":"opensui-secret://sec_123"}' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
-    expect(await screen.findByText('run run_first')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
+    expect(await screen.findByText('Run run_first')).toBeTruthy();
 
     // Now supply a raw secret -> blocked client-side AND stale prior run report is cleared.
     fireEvent.change(inputs, { target: { value: '{"api_key":"raw-secret-token-value"}' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Run Playbook' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
-    expect(screen.queryByText('run run_first')).toBeNull();
+    expect(screen.queryByText('Run run_first')).toBeNull();
     expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
   });
 });
