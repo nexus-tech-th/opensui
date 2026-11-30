@@ -2,18 +2,53 @@
  * A deliberately small Markdown renderer that only ever produces React elements. Daemon output is
  * untrusted, so there is no HTML passthrough, and only http(s) links become anchors.
  */
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { FileText } from 'lucide-react';
 import { isExternalUrlAllowed, openExternalUrl } from '../../lib/tauri';
 import { cx } from '../../lib/utils';
+
+type TableAlign = 'left' | 'center' | 'right';
 
 type Block =
   | { kind: 'heading'; level: number; text: string }
   | { kind: 'paragraph'; text: string }
   | { kind: 'quote'; text: string }
-  | { kind: 'list'; ordered: boolean; items: string[] }
+  | { kind: 'list'; ordered: boolean; start: number; items: string[] }
   | { kind: 'code'; language: string; text: string }
+  | { kind: 'table'; header: string[]; aligns: TableAlign[]; rows: string[][] }
   | { kind: 'rule' };
+
+function splitTableRow(line: string): string[] {
+  const cells: string[] = [];
+  let cell = '';
+  const text = line.trim();
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '\\' && text[index + 1] === '|') {
+      cell += '|';
+      index += 1;
+    } else if (char === '|') {
+      cells.push(cell.trim());
+      cell = '';
+    } else {
+      cell += char;
+    }
+  }
+  cells.push(cell.trim());
+  if (line.trim().startsWith('|')) cells.shift();
+  if (line.trim().endsWith('|')) cells.pop();
+  return cells;
+}
+
+function tableAlignments(line: string): TableAlign[] | null {
+  const cells = splitTableRow(line);
+  if (!cells.length || !cells.every((cell) => /^:?-{3,}:?$/.test(cell))) return null;
+  return cells.map((cell) => (cell.startsWith(':') && cell.endsWith(':') ? 'center' : cell.endsWith(':') ? 'right' : 'left'));
+}
+
+function paddedCells<T>(cells: T[], width: number, fallback: T): T[] {
+  return Array.from({ length: width }, (_, index) => cells[index] ?? fallback);
+}
 
 /** `lineBreak` is what joins the lines of a paragraph: a space for documents, a newline for chat. */
 export function parseMarkdown(source: string, lineBreak = ' '): Block[] {
@@ -35,9 +70,29 @@ export function parseMarkdown(source: string, lineBreak = ' '): Block[] {
       blocks.push({ kind: 'code', language: fence[2].trim(), text: body.join('\n') });
       continue;
     }
+
+    const alignments = index + 1 < lines.length && line.includes('|') ? tableAlignments(lines[index + 1]) : null;
+    if (alignments) {
+      flush();
+      const header = splitTableRow(line);
+      const rows: string[][] = [];
+      for (index += 2; index < lines.length && lines[index].trim() && lines[index].includes('|'); index += 1) {
+        rows.push(splitTableRow(lines[index]));
+      }
+      index -= 1;
+      const width = Math.max(header.length, alignments.length, ...rows.map((row) => row.length));
+      blocks.push({
+        kind: 'table',
+        header: paddedCells(header, width, ''),
+        aligns: paddedCells(alignments, width, 'left'),
+        rows: rows.map((row) => paddedCells(row, width, '')),
+      });
+      continue;
+    }
+
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
-    const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    const numbered = /^\s*(\d+)[.)]\s+(.*)$/.exec(line);
     if (heading) {
       flush();
       blocks.push({ kind: 'heading', level: heading[1].length, text: heading[2] });
@@ -47,17 +102,27 @@ export function parseMarkdown(source: string, lineBreak = ' '): Block[] {
     } else if (bullet || numbered) {
       flush();
       const ordered = Boolean(numbered);
-      const item = (bullet ?? numbered)![1];
+      const item = ordered ? numbered![2] : bullet![1];
+      const start = ordered ? Number.parseInt(numbered![1], 10) : 1;
       const previous = blocks[blocks.length - 1];
       if (previous?.kind === 'list' && previous.ordered === ordered) previous.items.push(item);
-      else blocks.push({ kind: 'list', ordered, items: [item] });
+      else blocks.push({ kind: 'list', ordered, start, items: [item] });
     } else if (line.startsWith('>')) {
       flush();
-      blocks.push({ kind: 'quote', text: line.replace(/^>\s?/, '') });
+      const quoted: string[] = [];
+      for (; index < lines.length && lines[index].startsWith('>'); index += 1) quoted.push(lines[index].replace(/^>\s?/, ''));
+      index -= 1;
+      blocks.push({ kind: 'quote', text: quoted.join('\n') });
     } else if (!line.trim()) {
       flush();
     } else {
-      paragraph.push(line.trim());
+      const continuation = /^\s{2,}(\S.*)$/.exec(line);
+      const previous = blocks[blocks.length - 1];
+      if (!paragraph.length && continuation && previous?.kind === 'list' && previous.items.length) {
+        previous.items[previous.items.length - 1] += ` ${continuation[1].trim()}`;
+      } else {
+        paragraph.push(line.trim());
+      }
     }
   }
   flush();
@@ -67,7 +132,7 @@ export function parseMarkdown(source: string, lineBreak = ' '): Block[] {
 /** `dir/file.ext`, optionally followed by `:12`, `:12-40`, or `#symbol`. */
 const FILE_REFERENCE = /^(?:[\w@.~-]+\/)*[\w@.-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+(?:-\d+)?)?(?:#[\w.:-]+)?$/;
 // The look-behind keeps the bare-path branch from lighting up in the middle of a URL.
-const INLINE = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^()\s]+\)|(?<![\w:/.@-])(?:[\w@.-]+\/)+[\w@.-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+(?:-\d+)?)?)/g;
+const INLINE = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^()\s]+\)|https?:\/\/[^\s<>()]+|(?<![\w:/.@-])(?:[\w@.-]+\/)+[\w@.-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+(?:-\d+)?)?)/g;
 
 export function isFileReference(value: string): boolean {
   if (!FILE_REFERENCE.test(value)) return false;
@@ -103,6 +168,32 @@ function fileReference(reference: string, key: number, options: InlineOptions): 
   );
 }
 
+function externalLink(label: ReactNode, href: string, key: number): ReactNode {
+  if (!isExternalUrlAllowed(href)) {
+    return (
+      <span key={key} className="md-link cursor-not-allowed opacity-70" title="Remote HTTP links are not opened because they are not encrypted">
+        {label}
+      </span>
+    );
+  }
+  return (
+    <a
+      key={key}
+      href={href}
+      target="_blank"
+      rel="noreferrer noopener"
+      className="md-link"
+      title={href}
+      onClick={(event) => {
+        event.preventDefault();
+        void openExternalUrl(href).catch(() => undefined);
+      }}
+    >
+      {label}
+    </a>
+  );
+}
+
 function renderInline(text: string, options: InlineOptions): ReactNode[] {
   return text.split(INLINE).map((part, index) => {
     if (!part) return null;
@@ -119,34 +210,25 @@ function renderInline(text: string, options: InlineOptions): ReactNode[] {
     const link = /^\[([^\]]+)\]\(([^()\s]+)\)$/.exec(part);
     if (link) {
       const [, label, href] = link;
-      if (isSafeHref(href)) {
-        if (!isExternalUrlAllowed(href)) {
-          return (
-            <span key={index} className="md-link cursor-not-allowed opacity-70" title="Remote HTTP links are not opened because they are not encrypted">
-              {label}
-            </span>
-          );
-        }
-        return (
-          <a
-            key={index}
-            href={href}
-            target="_blank"
-            rel="noreferrer noopener"
-            className="md-link"
-            onClick={(event) => {
-              event.preventDefault();
-              void openExternalUrl(href).catch(() => undefined);
-            }}
-          >
-            {label}
-          </a>
-        );
-      }
+      if (isSafeHref(href)) return externalLink(label, href, index);
       return isFileReference(href) ? (
         fileReference(href, index, options)
       ) : (
         <span key={index}>{label}</span>
+      );
+    }
+    if (/^https?:\/\//i.test(part)) {
+      let href = part;
+      let trailing = '';
+      while (/[,.;:!?]$/.test(href)) {
+        trailing = href.slice(-1) + trailing;
+        href = href.slice(0, -1);
+      }
+      return (
+        <Fragment key={index}>
+          {externalLink(href, href, index)}
+          {trailing}
+        </Fragment>
       );
     }
     return isFileReference(part) ? fileReference(part, index, options) : part;
@@ -175,15 +257,42 @@ export function Markdown({ source, onCitation, renderText, variant = 'document',
             return (
               <figure key={index}>
                 {block.language && <figcaption>{block.language}</figcaption>}
-                <pre>
+                <pre tabIndex={0}>
                   <code>{block.text}</code>
                 </pre>
               </figure>
             );
+          case 'table':
+            return (
+              <div key={index} className="md-table-wrap" role="region" aria-label="Scrollable table" tabIndex={0}>
+                <table>
+                  <thead>
+                    <tr>
+                      {block.header.map((cell, cellIndex) => (
+                        <th key={cellIndex} scope="col" style={{ textAlign: block.aligns[cellIndex] }}>
+                          {renderInline(cell, options)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {block.rows.map((row, rowIndex) => (
+                      <tr key={rowIndex}>
+                        {row.map((cell, cellIndex) => (
+                          <td key={cellIndex} style={{ textAlign: block.aligns[cellIndex] }}>
+                            {renderInline(cell, options)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
           case 'list': {
             const Tag = block.ordered ? 'ol' : 'ul';
             return (
-              <Tag key={index}>
+              <Tag key={index} start={block.ordered ? block.start : undefined}>
                 {block.items.map((item, itemIndex) => (
                   <li key={itemIndex}>{renderInline(item, options)}</li>
                 ))}
