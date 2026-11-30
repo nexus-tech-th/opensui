@@ -55,6 +55,7 @@ export function useProviderInstances(enabled = true): ProviderInstancesSnapshot 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [unsupported, setUnsupported] = useState(false);
+  const [settled, setSettled] = useState(false);
   const requestRef = useRef(0);
 
   const reload = useCallback(async () => {
@@ -81,7 +82,10 @@ export function useProviderInstances(enabled = true): ProviderInstancesSnapshot 
       }
       return false;
     } finally {
-      if (request === requestRef.current) setLoading(false);
+      if (request === requestRef.current) {
+        setLoading(false);
+        setSettled(true);
+      }
     }
   }, [enabled, live]);
 
@@ -89,6 +93,7 @@ export function useProviderInstances(enabled = true): ProviderInstancesSnapshot 
     requestRef.current += 1;
     setLoading(false);
     setError(null);
+    setSettled(false);
     if (!enabled || !live) {
       setInstances([]);
       setCatalog([]);
@@ -99,5 +104,5 @@ export function useProviderInstances(enabled = true): ProviderInstancesSnapshot 
   }, [enabled, live, reload]);
 
   const mergedCatalog = useMemo(() => mergeProviderCatalog(catalog, state.providers), [catalog, state.providers]);
-  return { instances, catalog: mergedCatalog, loading, error, unsupported, reload };
+  return { instances, catalog: mergedCatalog, loading: loading || (live && enabled && !settled), error, unsupported, reload };
 }
