@@ -376,6 +376,14 @@ export function MissionsView() {
   const completedItems = missions.reduce((sum, mission) => sum + mission.completed_items, 0);
   const blockedItems = missions.reduce((sum, mission) => sum + mission.blocked_items, 0);
   const selectedMission = state.selectedMissionId ? missions.find((mission) => mission.id === state.selectedMissionId) ?? null : null;
+  const missionDetailRef = useRef<HTMLDivElement>(null);
+  // On phones the detail renders below every mission card, so a deep link or a tap would look like
+  // nothing happened. Bring the selected mission's detail into view there.
+  useEffect(() => {
+    if (!selectedMission?.id || typeof window.matchMedia !== 'function' || !window.matchMedia('(max-width: 767px)').matches) return;
+    const detail = missionDetailRef.current?.firstElementChild;
+    if (detail instanceof HTMLElement && typeof detail.scrollIntoView === 'function') detail.scrollIntoView({ block: 'start' });
+  }, [selectedMission?.id]);
 
   useEffect(() => {
     if (state.connectionMode === 'live') void loadTakeovers();
@@ -468,8 +476,10 @@ export function MissionsView() {
         )}
       </section>
 
-      {state.connectionMode === 'live' && selectedMission && <LiveMissionInspector mission={selectedMission} />}
-      {state.connectionMode === 'demo' && selectedMission && <DemoMissionDetail mission={selectedMission} />}
+      <div ref={missionDetailRef} className="contents">
+        {state.connectionMode === 'live' && selectedMission && <LiveMissionInspector mission={selectedMission} />}
+        {state.connectionMode === 'demo' && selectedMission && <DemoMissionDetail mission={selectedMission} />}
+      </div>
       {state.connectionMode === 'demo' && <DemoParityBlueprint />}
     </Page>
   );

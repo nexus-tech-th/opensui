@@ -37,12 +37,22 @@ function countdownReset(iso: string | null | undefined, now: number): string {
   return `Resets in ${s}s`;
 }
 
-function burnProjection(quota: QuotaProviderLimitDto): string {
+/** The reserve the router actually enforces: an account reserve of 0 means "use the policy reserve". */
+function effectiveReservePct(quota: QuotaProviderLimitDto, globalReservePct: number | null): number {
+  const own = clampPct(quota.human_reserve_pct);
+  return own > 0 ? own : clampPct(globalReservePct ?? 0);
+}
+
+function burnProjection(quota: QuotaProviderLimitDto, reservePct: number): string {
+  const autonomousCeiling = 100 - reservePct;
+  const used = clampPct(quota.used_pct);
+  const intoReserve = Math.max(0, used - autonomousCeiling);
+  // Past the ceiling the reserve is being spent; saying it is "protected" would be false.
+  if (intoReserve > 0) return `Using your reserve: ${formatPct(Math.max(0, reservePct - intoReserve))} of ${formatPct(reservePct)} left`;
+  if (used >= autonomousCeiling) return 'Autonomous ceiling reached — reserve untouched';
   const burnRate = Number.isFinite(quota.burn_rate_pct_per_hour) ? quota.burn_rate_pct_per_hour : 0;
   if (burnRate <= 0) return 'Autonomous burn stable';
-  const autonomousCeiling = 100 - clampPct(quota.human_reserve_pct);
-  const pointsLeft = Math.max(0, autonomousCeiling - clampPct(quota.used_pct));
-  if (pointsLeft <= 0) return 'Autonomous ceiling reached — reserve protected';
+  const pointsLeft = autonomousCeiling - used;
   const hours = pointsLeft / burnRate;
   if (hours < 1) return `Autonomous ceiling in ~${Math.max(1, Math.round(hours * 60))}m`;
   if (hours < 48) return `Autonomous ceiling in ~${hours.toFixed(1)}h`;
@@ -68,11 +78,11 @@ function quotaStatusTone(status: string, fallback: QuotaLevel): QuotaLevel | 'ac
   return fallback;
 }
 
-function QuotaBar({ quota, now, className, wide = false }: { quota: QuotaProviderLimitDto; now: number; className?: string; wide?: boolean }) {
+function QuotaBar({ quota, now, globalReservePct, className, wide = false }: { quota: QuotaProviderLimitDto; now: number; globalReservePct: number | null; className?: string; wide?: boolean }) {
   const color = providerColor(quota.provider_id);
   // The daemon reports `unknown` when it has never measured this account, so 0% would be a guess.
   const measured = quota.status.trim().toLowerCase() !== 'unknown';
-  const reservePct = clampPct(quota.human_reserve_pct);
+  const reservePct = effectiveReservePct(quota, globalReservePct);
   const autonomousCap = 100 - reservePct;
   const used = clampPct(quota.used_pct);
   const meterUsed = measured ? used : 0;
@@ -83,7 +93,9 @@ function QuotaBar({ quota, now, className, wide = false }: { quota: QuotaProvide
   const level: QuotaLevel = used >= autonomousCap ? 'bad' : used >= autonomousCap - 10 ? 'warn' : 'good';
   const statusTone = quotaStatusTone(quota.status, level);
   const meterText = measured
-    ? `${formatPct(used)} used. Autonomous work stops at ${formatPct(autonomousCap)}; the final ${formatPct(reservePct)} is reserved for your own chats.`
+    ? reserveUsed > 0
+      ? `${formatPct(used)} used. Autonomous work stops at ${formatPct(autonomousCap)}; ${formatPct(reserveUsed)} of the ${formatPct(reservePct)} kept for your own chats is already used, ${formatPct(Math.max(0, reservePct - reserveUsed))} left.`
+      : `${formatPct(used)} used. Autonomous work stops at ${formatPct(autonomousCap)}; the final ${formatPct(reservePct)} is reserved for your own chats.`
     : `Not measured yet. When measured, autonomous work will stop at ${formatPct(autonomousCap)}; the final ${formatPct(reservePct)} is reserved for your own chats.`;
 
   return (
@@ -147,7 +159,7 @@ function QuotaBar({ quota, now, className, wide = false }: { quota: QuotaProvide
           </li>
           <li className="flex min-w-0 items-center gap-1.5">
             <TimerReset className="size-3.5 shrink-0 text-ink-3" aria-hidden />
-            <span className="min-w-0">{measured ? burnProjection(quota) : 'No projection yet'}</span>
+            <span className="min-w-0">{measured ? burnProjection(quota, reservePct) : 'No projection yet'}</span>
           </li>
           <li className="flex min-w-0 items-center gap-1.5 tabular-nums">
             <BatteryCharging className="size-3.5 shrink-0 text-ink-3" aria-hidden />
@@ -159,8 +171,10 @@ function QuotaBar({ quota, now, className, wide = false }: { quota: QuotaProvide
   );
 }
 
-function ReserveLegend({ reservePct }: { reservePct: number }) {
-  const reserve = clampPct(reservePct);
+/** `reservePct` is null when accounts keep different reserves; the legend then explains the stripes
+ * generically instead of stating one ceiling that would be false for some cards. */
+function ReserveLegend({ reservePct }: { reservePct: number | null }) {
+  const reserve = clampPct(reservePct ?? 20);
   const autonomousCap = 100 - reserve;
   return (
     <div className="card flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-2.5 text-xs text-ink-2" aria-label="Human reserve legend">
@@ -174,10 +188,14 @@ function ReserveLegend({ reservePct }: { reservePct: number }) {
           <span className="reserve-stripes absolute inset-y-0 right-0" style={{ width: `${reserve}%` }} />
           <span className="absolute inset-y-0 w-0.5 bg-accent-bright" style={{ left: `${autonomousCap}%` }} />
         </span>
-        <span className="min-w-0">
-          Agents stop at <span className="font-semibold text-ink tabular-nums">{formatPct(autonomousCap)}</span>; the striped final{' '}
-          <span className="font-semibold text-accent tabular-nums">{formatPct(reserve)}</span> stays for your own chats.
-        </span>
+        {reservePct === null ? (
+          <span className="min-w-0">Agents stop where each bar's stripes begin; the striped tail is that account's own reserve for your chats.</span>
+        ) : (
+          <span className="min-w-0">
+            Agents stop at <span className="font-semibold text-ink tabular-nums">{formatPct(autonomousCap)}</span>; the striped final{' '}
+            <span className="font-semibold text-accent tabular-nums">{formatPct(reserve)}</span> stays for your own chats.
+          </span>
+        )}
       </span>
     </div>
   );
@@ -412,7 +430,8 @@ export function QuotaDashboard() {
 
   const providers = state.quotaLimits?.providers ?? [];
   const reservePct = state.quotaLimits?.global_human_reserve_pct ?? null;
-  const legendReservePct = reservePct ?? providers[0]?.human_reserve_pct ?? null;
+  const effectiveReserves = new Set(providers.map((quota) => Math.round(effectiveReservePct(quota, reservePct) * 10) / 10));
+  const legendReservePct = effectiveReserves.size === 1 ? [...effectiveReserves][0] : null;
   const measured = providers.filter((quota) => quota.status.trim().toLowerCase() !== 'unknown');
   const averageUse = measured.length ? measured.reduce((sum, quota) => sum + clampPct(quota.used_pct), 0) / measured.length : null;
   const costs = state.quotaCosts;
@@ -488,7 +507,7 @@ export function QuotaDashboard() {
       </PageHeader>
 
       <PanelError panel="quotaLimits" />
-      {providers.length > 0 && legendReservePct !== null && <ReserveLegend reservePct={legendReservePct} />}
+      {providers.length > 0 && <ReserveLegend reservePct={legendReservePct} />}
       {providers.length > 0 && (
         <div className="grid gap-3 xl:grid-cols-2">
           {providers.map((quota, index) => (
@@ -496,6 +515,7 @@ export function QuotaDashboard() {
               key={quota.account_id ?? quota.provider_id}
               quota={quota}
               now={now}
+              globalReservePct={reservePct}
               className={spanLastProvider && index === providers.length - 1 ? 'xl:col-span-2' : undefined}
               wide={spanLastProvider && index === providers.length - 1}
             />

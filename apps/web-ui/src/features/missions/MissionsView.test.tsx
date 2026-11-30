@@ -406,15 +406,29 @@ describe('interactive playbook runner', () => {
   });
 
 
-  it('rejects a relative repo path before calling the daemon', async () => {
+  it('warns about a relative repo path but leaves acceptance to the daemon', async () => {
     daemon.on('GET /api/playbooks', () => json([playbook()]));
     await renderLive(<PlaybooksView />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
     fireEvent.change(screen.getByLabelText(/Repo path/), { target: { value: 'relative/repo' } });
+    expect(screen.getByText(/A relative path resolves against the daemon's working directory/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
 
-    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Use an absolute repo path, for example /home/dev/code/service-api.');
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')[0].body).toMatchObject({ repo_path: 'relative/repo' });
+  });
+
+  it('refuses raw secrets in run inputs under suffixed or camel-case keys', async () => {
+    daemon.on('GET /api/playbooks', () => json([playbook()]));
+    await renderLive(<PlaybooksView />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
+    for (const inputs of ['{"aws_secret_access_key":"abc123"}', '{"githubToken":"x"}', '{"nested":{"X-Api-Key":"k"}}']) {
+      fireEvent.change(screen.getByLabelText(/JSON inputs/), { target: { value: inputs } });
+      fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
+      expect(await screen.findByRole('alert')).toBeTruthy();
+    }
     expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(0);
   });
 

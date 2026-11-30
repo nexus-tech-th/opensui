@@ -44,7 +44,8 @@ function rowsFor(costs: QuotaCostsResponse): { rows: SpendRow[]; unattributedUsd
     unattributedUsd,
     unattributedSharePct: denominator > 0 ? (unattributedUsd / denominator) * 100 : 0,
     overAttributedUsd,
-    overAttributedSharePct: denominator > 0 ? (overAttributedUsd / denominator) * 100 : 0,
+    // Relative to the reported total it exceeds, so "$50 over $100" reads as 50%, not 33%.
+    overAttributedSharePct: reportedTotal > 0 ? (overAttributedUsd / reportedTotal) * 100 : 0,
     denominator,
   };
 }
@@ -110,7 +111,7 @@ export function SpendBreakdown({ costs }: { costs: QuotaCostsResponse }) {
         <div className="mt-2 flex items-start gap-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs leading-relaxed text-ink-2">
           <span className="mt-1.5 size-2 shrink-0 rounded-full bg-warn" aria-hidden />
           <span>
-            <span className="font-semibold text-ink">Provider total mismatch:</span> provider rows add up to {formatUsd(overAttributedUsd)} ({formatPct(overAttributedSharePct)}) more than the reported monthly total, so shares use the provider total.
+            <span className="font-semibold text-ink">Provider total mismatch:</span> provider rows add up to {formatUsd(overAttributedUsd)} more than the reported monthly total ({formatPct(overAttributedSharePct)} over it), so shares use the provider total.
           </span>
         </div>
       )}

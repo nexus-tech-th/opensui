@@ -120,7 +120,8 @@ describe('QuotaDashboard quota meters', () => {
     }));
     await renderLive();
 
-    expect(screen.getByText('Autonomous ceiling reached — reserve protected')).toBeTruthy();
+    // 92% used against an 80% ceiling: 12 of the 20 reserve points are spent, and the copy says so.
+    expect(screen.getByText('Using your reserve: 8% of 20% left')).toBeTruthy();
     expect(screen.getByText('Exhausted').closest('.chip')?.getAttribute('data-tone')).toBe('bad');
     expect(screen.getByRole('heading', { name: label }).className).toContain('break-words');
     expect(screen.getByRole('progressbar', { name: `${label} quota used` }).children).toHaveLength(4);
@@ -249,7 +250,7 @@ describe('QuotaDashboard spend visualization', () => {
     expect(screen.getByText('Provider total mismatch:')).toBeTruthy();
     const note = screen.getByText(/shares use the provider total/);
     expect(note.textContent).toContain('$50.00');
-    expect(note.textContent).toContain('33.3%');
+    expect(note.textContent).toContain('50% over it');
   });
 
 });

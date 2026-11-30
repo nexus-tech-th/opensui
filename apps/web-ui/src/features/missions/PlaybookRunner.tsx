@@ -72,8 +72,17 @@ function RunReport({ result }: { result: PlaybookRunResponseDto }) {
   );
 }
 
-const SENSITIVE_INPUT_KEY = /^(?:secret|api[_-]?key|password|passwd|pwd|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|authorization|cookie|bearer)$/i;
-const SENSITIVE_INPUT_VALUE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,})/i;
+// A UX guard only: the daemon must enforce the same rule. Keys match as whole words in any casing or
+// separator style, so `aws_secret_access_key`, `githubToken` and `X-Api-Key` are all caught.
+const SENSITIVE_KEY_WORDS = /(?:^|_)(?:secret|secrets|api_?key|apikey|password|passwd|pwd|token|tokens|access_?key|private_?key|session_?key|credential|credentials|authorization|cookie|bearer)(?:_|$)/;
+const SENSITIVE_KEY_SUFFIX = /(?:secret|token|password|apikey|privatekey|accesskey)$/;
+const SENSITIVE_INPUT_KEY = {
+  test(key: string): boolean {
+    const words = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    return SENSITIVE_KEY_WORDS.test(words) || SENSITIVE_KEY_SUFFIX.test(words.replace(/_/g, ''));
+  },
+};
+const SENSITIVE_INPUT_VALUE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,})/i;
 
 function isVaultRef(value: unknown): boolean {
   return typeof value === 'string' && /^(?:opensui-secret:\/\/|sec_)/.test(value.trim());
@@ -153,11 +162,6 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
       }
     }
 
-    if (repoPath.trim() && !isAbsoluteWorkspacePath(repoPath)) {
-      setLocalError('Use an absolute repo path, for example /home/dev/code/service-api.');
-      return;
-    }
-
     const payload: RunPlaybookRequest = {};
     if (repoPath.trim()) payload.repo_path = repoPath.trim();
     if (inputs) payload.inputs = inputs;
@@ -196,7 +200,11 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
         <div id={inputsPanelId} className="inset mt-3 grid gap-3 p-3" aria-label={`Run inputs for ${playbook.title}`}>
           <label className="field-label">
             <span>Repo path{' '}<span className="font-normal text-ink-3">(optional)</span></span>
-            <input value={repoPath} onChange={(event) => setRepoPath(event.target.value)} placeholder="/absolute/path/to/repo" aria-invalid={Boolean(repoPath.trim()) && !isAbsoluteWorkspacePath(repoPath)} className="field font-mono md:text-[12.5px]!" />
+            <input value={repoPath} onChange={(event) => setRepoPath(event.target.value)} placeholder="/absolute/path/to/repo" className="field font-mono md:text-[12.5px]!" />
+            {/* The daemon decides what it accepts; relative paths resolve against its working directory. */}
+            {repoPath.trim() && !isAbsoluteWorkspacePath(repoPath) && (
+              <span className="hint text-warn">A relative path resolves against the daemon's working directory. An absolute path is safer.</span>
+            )}
           </label>
           <label className="field-label">
             <span>JSON inputs{' '}<span className="font-normal text-ink-3">(optional)</span></span>

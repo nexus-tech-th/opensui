@@ -45,7 +45,7 @@ export function buildPlaybookMarkdown(slug: string, title: string): string {
   return [
     `# Playbook: ${title}`,
     '',
-    'A fresh cross-model review and verification with evidence.',
+    'A fresh cross-model review, then verification once you add its commands.',
     'A human approval gate comes last, so nothing ships without you.',
     '',
     '## Canonical OpenSUI PIR',
