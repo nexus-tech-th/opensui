@@ -1,5 +1,7 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { useRef } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import { CommandPalette } from './CommandPalette';
 import { LeftRail } from './layout/LeftRail';
 import { agent, installFakeDaemon, json, renderWithWorkspace, text, thread, type FakeDaemon } from '../test/fake-daemon';
@@ -217,6 +219,23 @@ describe('CommandPalette', () => {
     await openPalette();
     fireEvent.click(screen.getByRole('button', { name: 'Close command palette' }));
     expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+  });
+
+  it('keeps Tab inside the palette when it opens over a modal dialog', async () => {
+    function LowerDialog() {
+      const ref = useRef<HTMLDivElement>(null);
+      useDialogFocus(true, () => undefined, ref);
+      return <div ref={ref} role="dialog" aria-label="Lower dialog"><button type="button">Inside lower dialog</button></div>;
+    }
+    const harness = renderWithWorkspace(<><LowerDialog /><CommandPalette /></>);
+    await harness.ready('live');
+    const palette = await openPalette();
+    const search = screen.getByLabelText('Search commands');
+    search.focus();
+
+    fireEvent.keyDown(search, { key: 'Tab' });
+    expect(palette.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Inside lower dialog' }));
   });
 
   it('consumes Escape before lower dialogs or window handlers see it', async () => {

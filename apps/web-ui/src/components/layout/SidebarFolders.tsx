@@ -213,7 +213,7 @@ function FolderAgentRow({ agent, depth, folderId, interactions, providerLabel }:
           aria-label={`${pinned ? 'Unpin' : 'Pin'} ${agent.name}`}
           aria-pressed={pinned}
           title={`${pinned ? 'Unpin' : 'Pin'} ${agent.name}`}
-          className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 max-md:size-11 max-md:opacity-100"
+          className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 max-md:size-11 max-md:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100"
         >
           {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
         </button>
@@ -223,7 +223,7 @@ function FolderAgentRow({ agent, depth, folderId, interactions, providerLabel }:
           aria-label={`Move ${agent.name} to folder`}
           aria-expanded={open}
           title={`Move ${agent.name} to another folder`}
-          className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 max-md:size-11 max-md:opacity-100"
+          className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 max-md:size-11 max-md:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100"
         >
           <FolderInput className="size-3.5" />
         </button>
@@ -326,14 +326,14 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
             {visibleCount}
           </span>
         </button>
-        <span className="flex shrink-0 items-center opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100">
+        <span className="flex shrink-0 items-center opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100 pointer-coarse:opacity-100">
           <button
             type="button"
             onClick={() => interactions.onCreateFolder(node.id)}
             disabled={!canNest}
             aria-label={canNest ? `New folder inside ${node.name}` : `Folders can only nest three levels deep`}
             title={canNest ? `New folder inside ${node.name}` : 'Folders already use the deepest of three levels'}
-            className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 max-md:size-11"
+            className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 max-md:size-11 pointer-coarse:size-11"
           >
             <FolderPlus className="size-3.5" />
           </button>
@@ -342,7 +342,7 @@ function FolderNodeView({ node, depth, open, toggle, interactions, knownAgentIds
             onClick={() => interactions.onRenameFolder(node, depth)}
             aria-label={`Rename folder ${node.name}`}
             title={`Rename folder ${node.name}`}
-            className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 max-md:size-11"
+            className="grid place-items-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink size-6 max-md:size-11 pointer-coarse:size-11"
           >
             <Pencil className="size-3.5" />
           </button>

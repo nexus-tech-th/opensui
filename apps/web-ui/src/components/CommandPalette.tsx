@@ -7,6 +7,7 @@ import { defaultDroplet } from '../lib/demo-data';
 import { cx } from '../lib/utils';
 import { useReducedMotion } from '../hooks/useReducedMotion';
 import { CssDroplet } from './sui-droplet-3d/CssDroplet';
+import { pushLayer } from '../hooks/layerStack';
 
 type PaletteGroup = 'navigation' | 'actions' | 'agents' | 'threads' | 'missions';
 
@@ -149,6 +150,14 @@ export function CommandPalette() {
   const [backendState, setBackendState] = useState<'idle' | 'searching' | 'ready' | 'error'>('idle');
   const [recentIds, setRecentIds] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Join the shared layer stack while open, so a dialog underneath (Droplet Studio, a modal) stops
+  // answering Tab and Escape and cannot pull focus back out of the palette.
+  useEffect(() => {
+    if (!open) return;
+    const layer = pushLayer();
+    return () => layer.release();
+  }, [open]);
   const dialogRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);

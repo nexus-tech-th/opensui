@@ -354,7 +354,7 @@ describe('three-level folders', () => {
 describe('tablet teammate drawer', () => {
   it('opens as a modal drawer, traps tab focus, and restores the opener on Escape', async () => {
     vi.stubGlobal('matchMedia', (query: string) => ({
-      matches: query === '(max-width: 1099px)',
+      matches: query === '(max-width: 1099.98px)',
       media: query,
       onchange: null,
       addEventListener: () => undefined,
@@ -379,7 +379,7 @@ describe('tablet teammate drawer', () => {
 
     fireEvent.keyDown(dialog, { key: 'Escape' });
     await waitFor(() => expect(document.activeElement).toBe(opener));
-    expect(dialog.className).toContain('-translate-x-full');
+    expect(dialog.className).toContain('-translate-x-[calc(100%+5rem)]');
     expect(dialog.getAttribute('inert')).not.toBeNull();
   });
 });

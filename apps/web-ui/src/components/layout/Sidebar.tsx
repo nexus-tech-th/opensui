@@ -272,7 +272,7 @@ function NeedsYouPill() {
 function CollapsedTeamRail({ openerRef, onOpen, agents, attentionCount }: { openerRef: RefObject<HTMLButtonElement | null>; onOpen: () => void; agents: Agent[]; attentionCount: number }) {
   const previewAgents = agents.filter((agent) => !agent.hidden_at).slice(0, 3);
   return (
-    <nav className="relative z-20 hidden h-full w-12 shrink-0 border-r border-line bg-shell md:max-[1099px]:block" aria-label="Collapsed teammate sidebar">
+    <nav className="relative z-20 hidden h-full w-12 shrink-0 border-r border-line bg-shell md:max-[1100px]:block" aria-label="Collapsed teammate sidebar">
       <button
         ref={openerRef}
         type="button"
@@ -307,7 +307,8 @@ export function Sidebar() {
   const tabletOpenerRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const drawerWasOpenRef = useRef(false);
-  const drawerMode = useMediaQuery('(max-width: 1099px)');
+  // Matches the CSS range (md:max-[1100px], min-[1100px]) exactly, including fractional widths.
+  const drawerMode = useMediaQuery('(max-width: 1099.98px)');
   useDismissable(state.sidebarOpen && drawerMode, () => setSidebarOpen(false), asideRef, tabletOpenerRef);
   // On phones and tablets the sidebar slides over the stage, so droplets underneath stand down.
   useDropletOccluder(asideRef, state.sidebarOpen && drawerMode);
@@ -379,7 +380,7 @@ export function Sidebar() {
   return (
     <>
       <div
-        className={cx('fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] transition-opacity duration-200 min-[1100px]:hidden', state.sidebarOpen ? 'opacity-100' : 'pointer-events-none opacity-0')}
+        className={cx('fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] transition-opacity duration-200 md:left-14 min-[1100px]:hidden', state.sidebarOpen ? 'opacity-100' : 'pointer-events-none opacity-0')}
         onClick={() => setSidebarOpen(false)}
         aria-hidden
       />
@@ -394,9 +395,12 @@ export function Sidebar() {
         onKeyDown={trapDrawerFocus}
         className={cx(
           'z-50 flex h-full w-[min(300px,86vw)] shrink-0 flex-col overflow-hidden border-r border-line bg-shell transition-transform duration-300 ease-out',
-          'fixed inset-y-0 left-0 rounded-r-2xl shadow-pop min-[1100px]:rounded-none min-[1100px]:shadow-none',
+          // From md the 56 px primary rail stays above the stage (it covers the droplet canvas), so the
+          // drawer and its scrim start beside it instead of sliding underneath it.
+          'fixed inset-y-0 left-0 rounded-r-2xl shadow-pop md:left-14 min-[1100px]:left-0 min-[1100px]:rounded-none min-[1100px]:shadow-none',
           'pt-[env(safe-area-inset-top)] min-[1100px]:visible min-[1100px]:relative min-[1100px]:z-20 min-[1100px]:w-[264px] min-[1100px]:translate-x-0 min-[1100px]:pt-0',
-          state.sidebarOpen ? 'translate-x-0' : '-translate-x-full min-[1100px]:translate-x-0',
+          // Closed, it moves past the rail and its own shadow so no edge peeks out.
+          state.sidebarOpen ? 'translate-x-0' : '-translate-x-[calc(100%+5rem)] min-[1100px]:translate-x-0',
         )}
       >
         <div className="relative flex h-14 shrink-0 items-center justify-between gap-1 border-b border-line pr-2 pl-3.5">
