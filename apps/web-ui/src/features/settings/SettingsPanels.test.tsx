@@ -62,9 +62,9 @@ describe('settings category tabs', () => {
 
     fireEvent.keyDown(tablist, { key: 'ArrowRight' });
     expect(screen.getByRole('tab', { name: 'Workspace & memory' }).getAttribute('aria-selected')).toBe('true');
-    expect(screen.getByText('Git-backed Memory')).toBeTruthy();
-    expect(screen.getByText('Knowledge & Context Pack')).toBeTruthy();
-    expect(screen.getByText('Living Repo Wiki')).toBeTruthy();
+    expect(screen.getByText('Git-backed memory')).toBeTruthy();
+    expect(screen.getByText('Knowledge & context pack')).toBeTruthy();
+    expect(screen.getByText('Living repo wiki')).toBeTruthy();
 
     fireEvent.keyDown(tablist, { key: 'ArrowRight' });
     expect(screen.getByRole('tab', { name: 'Security & sandbox' }).getAttribute('aria-selected')).toBe('true');
@@ -172,15 +172,15 @@ describe('living repo wiki viewer', () => {
     await waitFor(() => expect(clipboardText).toContain('crates/server/src/lib.rs:12-20'));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Regenerate Wiki' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Regenerate wiki' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/index/wiki/regenerate')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/index/wiki/regenerate')[0].body).toEqual({ repo_path: '/home/dev/code/service-api' });
     await screen.findByRole('button', { name: /Fresh architecture/ });
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Regenerate Wiki' }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Regenerate wiki' }) as HTMLButtonElement).disabled).toBe(false));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Scan Repo Index' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Scan repo index' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/index/scan')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/index/scan')[0].body).toEqual({ repo_path: '/home/dev/code/service-api' });
@@ -217,8 +217,17 @@ describe('living repo wiki viewer', () => {
     expect(deepGraph?.edges).toHaveLength(199);
 
     const { view } = renderWithWorkspace(<MermaidDiagram source={deepSource} />);
-    expect(view.container.querySelector('svg[aria-label="Mermaid architecture diagram"]')).toBeTruthy();
+    const deepSvg = view.container.querySelector('svg[aria-label="Mermaid architecture diagram"]');
+    expect(deepSvg).toBeTruthy();
+    expect(Number(deepSvg?.getAttribute('width'))).toBeGreaterThan(0);
+    expect(Number(deepSvg?.getAttribute('height'))).toBeGreaterThan(400);
     expect(view.container.textContent).toContain('Step 199');
+
+    const longLabel = 'A very long architecture label that must wrap instead of overlapping neighboring nodes';
+    const wrapped = renderWithWorkspace(<><MermaidDiagram source={`flowchart LR\n  A["${longLabel}"] --> B["Verifier"]`} /><MermaidDiagram source={`flowchart LR\n  A["${longLabel}"] --> B["Verifier"]`} /></>);
+    expect(wrapped.view.container.querySelectorAll('tspan').length).toBeGreaterThan(4);
+    const markerIds = Array.from(wrapped.view.container.querySelectorAll('marker')).map((marker) => marker.id);
+    expect(new Set(markerIds).size).toBe(markerIds.length);
 
     const oversizedLines = ['flowchart TB'];
     for (let i = 0; i < 520; i += 1) oversizedLines.push(`  n${i} --> n${i + 1}`);
@@ -320,7 +329,7 @@ describe('git-backed memory manager', () => {
     });
     expect(daemon.callsTo('PATCH', '/api/memory/mem_1').at(-1)?.body).toMatchObject({ content: 'Run cargo test and clippy before completion.' });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Forget / Delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Forget Verify with cargo test' }));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Confirm forget' }));
     });

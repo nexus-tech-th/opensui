@@ -75,7 +75,8 @@ describe('LINE OA multi-agent channels settings', () => {
     expect(daemon.data.lineChannels[0]).not.toHaveProperty('channel_secret');
     expect(daemon.data.lineChannels[0]).not.toHaveProperty('channel_access_token');
     expect(await screen.findByText('Ops Dedicated OA')).toBeTruthy();
-    expect(screen.getAllByText('Vault: Stored')).toHaveLength(2);
+    expect(screen.getAllByText('Secret stored')).toHaveLength(1);
+    expect(screen.getAllByText('Token stored')).toHaveLength(1);
 
     editor = within(screen.getByRole('form', { name: 'Add LINE OA channel' }));
     fillCommonChannelFields(editor, 'Company Group Hub');
@@ -103,6 +104,45 @@ describe('LINE OA multi-agent channels settings', () => {
     expect(document.body.textContent).not.toContain('line-secret-hub');
     expect(document.body.textContent).not.toContain('line-token-hub');
     expect(await screen.findByText('Company Group Hub')).toBeTruthy();
+  });
+
+
+  it('validates required routing fields and write-only secrets before any mutation', async () => {
+    const daemon = installFakeDaemon();
+    seedLineData(daemon, { channels: false });
+    await renderLineCard(daemon);
+
+    const editor = within(screen.getByRole('form', { name: 'Add LINE OA channel' }));
+    fireEvent.click(editor.getByRole('button', { name: 'Create channel' }));
+    expect(editor.getByText('Name this LINE OA channel.')).toBeTruthy();
+    expect(editor.getByText('Choose the droplet that answers this dedicated bot.')).toBeTruthy();
+    expect(editor.getByText('Add at least one owner LINE user ID.')).toBeTruthy();
+    expect(editor.getByText('Paste both write-only secrets before creating the channel.')).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/channels/line')).toHaveLength(0);
+
+    fireEvent.change(editor.getByLabelText('Channel name'), { target: { value: 'Validated OA' } });
+    fireEvent.change(editor.getByLabelText('Owner LINE user IDs'), { target: { value: 'Uowner_valid' } });
+    fireEvent.change(editor.getByLabelText('Bound droplet'), { target: { value: 'agent_kori' } });
+    expect(editor.queryByText('Name this LINE OA channel.')).toBeNull();
+    expect(editor.queryByText('Add at least one owner LINE user ID.')).toBeNull();
+    const secret = editor.getByLabelText(/Channel secret/) as HTMLInputElement;
+    const token = editor.getByLabelText(/Channel access token/) as HTMLInputElement;
+    fireEvent.change(secret, { target: { value: 'validated-secret' } });
+    fireEvent.click(editor.getByRole('button', { name: 'Create channel' }));
+    expect(editor.getByText('Paste both write-only secrets before creating the channel.')).toBeTruthy();
+    expect(daemon.callsTo('POST', '/api/channels/line')).toHaveLength(0);
+
+    fireEvent.change(token, { target: { value: 'validated-token' } });
+    expect(editor.queryByText('Paste both write-only secrets before creating the channel.')).toBeNull();
+    fireEvent.click(editor.getByRole('button', { name: 'Create channel' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/line')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/channels/line')[0].body).toMatchObject({
+      name: 'Validated OA',
+      agent_id: 'agent_kori',
+      owner_user_ids: ['Uowner_valid'],
+      channel_secret: 'validated-secret',
+      channel_access_token: 'validated-token',
+    });
   });
 
 
@@ -149,12 +189,13 @@ describe('LINE OA multi-agent channels settings', () => {
     fireEvent.click(within(dedicated).getByRole('button', { name: /Copy webhook URL/ }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('/webhooks/line/line_chan_dedicated'));
     expect(within(dedicated).getByText(/\/webhooks\/line\/line_chan_dedicated/)).toBeTruthy();
-    expect(within(dedicated).getAllByText('Vault: Stored')).toHaveLength(2);
+    expect(within(dedicated).getByText('Secret stored')).toBeTruthy();
+    expect(within(dedicated).getByText('Token stored')).toBeTruthy();
     expect(daemon.data.lineChannels.find((channel) => channel.id === 'line_chan_dedicated')).toMatchObject({ has_channel_secret: true, has_access_token: true });
 
     const hub = screen.getByRole('article', { name: 'LINE OA channel Team Group Hub OA' });
-    const tokenBadge = within(hub).getByLabelText('Vault token: Missing');
-    expect(tokenBadge.textContent).toBe('Vault: Missing');
+    const tokenBadge = within(hub).getByLabelText('Vault token: missing');
+    expect(tokenBadge.textContent).toBe('Token missing');
     expect(document.body.textContent).not.toContain('channel_secret');
     expect(document.body.textContent).not.toContain('channel_access_token');
   });

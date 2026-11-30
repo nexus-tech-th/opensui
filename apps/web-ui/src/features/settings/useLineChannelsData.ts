@@ -26,6 +26,16 @@ function missing(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
 }
 
+function describeMutation(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 400 || error.status === 422) return 'The daemon rejected those channel settings. Check required fields and LINE IDs; secret-bearing error details are not echoed.';
+    if (error.status === 401 || error.status === 403) return 'The daemon refused this channel change. Check the current permission ceiling.';
+    if (error.status === 404) return 'That channel or shared group is no longer available. Refresh the channel list.';
+    if (error.status === 409) return 'That channel change conflicts with the daemon’s current state. Refresh and try again.';
+  }
+  return describe(error);
+}
+
 function scrubChannelSecrets(channel: LineChannelRecord): LineChannelRecord {
   const scrubbed = { ...channel } as LineChannelRecord & { channel_secret?: string; channel_access_token?: string };
   delete scrubbed.channel_secret;
@@ -109,7 +119,7 @@ export function useLineChannelsData() {
       notify(success, 'success');
       return result;
     } catch (error) {
-      notify(`LINE channel change failed: ${describe(error)}`, 'error');
+      notify(`LINE channel change failed: ${describeMutation(error)}`, 'error');
       return null;
     } finally {
       markBusy(key, false);
