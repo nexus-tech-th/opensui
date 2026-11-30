@@ -44,6 +44,8 @@ After the daemon is running, open the Web UI or desktop app and go to **Settings
 
 Each managed CLI turn gets a private copy of the selected account’s credential files. Signing in to a different account affects subsequent turns. If the provider expires the managed login, sign in again under **Providers & Accounts**. Tokens refreshed inside a running turn stay with that turn.
 
+Background turns on metered providers need quota data from the last five minutes. For a managed account, OpenSUI checks the signed-in account’s own headroom before dispatch, failover, and session retry. If a turn is deferred for missing or stale data, run `opensui quota probe` to request a new reading. Interactive turns remain available.
+
 ### 2. Vault API Keys
 
 Choose API-key authentication and paste the key once. Keys such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and `DEVIN_API_KEY` are stored write-only through `opensui-vault`; raw values are never persisted in SQLite, transcripts, or logs, and the UI does not read them back after saving.
