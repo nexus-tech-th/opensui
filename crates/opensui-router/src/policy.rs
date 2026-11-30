@@ -60,7 +60,7 @@ impl BudgetGuardEvaluator {
                 "no quota evidence",
             );
         };
-        if snapshot.staleness_seconds > 300 {
+        if snapshot.is_stale() {
             return missing_evidence_decision(
                 priority,
                 mission_critical_may_use_reserve,

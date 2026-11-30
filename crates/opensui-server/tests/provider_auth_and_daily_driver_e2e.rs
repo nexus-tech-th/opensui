@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use axum::body::to_bytes;
 use axum::http::{Method, StatusCode};
 use opensui_acp::{
-    AcpRegistryManager, MockProviderAdapter, ProviderError, ProviderRegistry, ProviderTurnResponse,
-    TokenUsage,
+    AcpRegistryManager, MockProviderAdapter, ProviderAdapter, ProviderCapabilities, ProviderError,
+    ProviderRegistry, ProviderTurnRequest, ProviderTurnResponse, TokenUsage,
 };
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
@@ -1701,32 +1701,26 @@ async fn completed_response_discarded_by_takeover_still_records_exact_usage_only
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_turn_records_usage_as_explicitly_unknown() {
     let fixture = fixture().await;
-    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-    fixture
-        .engine
-        .providers()
-        .register(Arc::new(MockProviderAdapter::new(
-            "claude-code",
-            "Slow Claude",
-            vec!["claude-code-mock-model".into()],
-            Arc::new(move |_req| {
-                let _ = started_tx.send(());
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                Ok(ProviderTurnResponse {
-                    provider_session_id: "sess-cancelled-unknown".into(),
-                    assistant_text: "late response that must not commit".into(),
-                    usage: TokenUsage {
-                        uncached_input_tokens: 99,
-                        cached_input_tokens: 0,
-                        output_tokens: 99,
-                        reasoning_tokens: 0,
-                    },
-                    resumed_existing_session: false,
-                    structured_output: None,
-                    metadata: json!({"mock": true}),
-                })
-            }),
-        )));
+    struct PendingProvider(tokio::sync::Notify);
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for PendingProvider {
+        fn provider_id(&self) -> &'static str {
+            "claude-code"
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            MockProviderAdapter::echo(self.provider_id()).capabilities()
+        }
+        async fn execute_turn(
+            &self,
+            _: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse, ProviderError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let provider = Arc::new(PendingProvider(tokio::sync::Notify::new()));
+    fixture.engine.providers().register(provider.clone());
     let agent = create_agent(&fixture).await;
     let repo_dir = fixture.tmp.path().join("cancelled-turn-repo");
     std::fs::create_dir_all(&repo_dir).unwrap();
@@ -1751,9 +1745,9 @@ async fn cancelled_turn_records_usage_as_explicitly_unknown() {
         )
         .await
     });
-    started_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), provider.0.notified())
+        .await
+        .expect("provider dispatch did not start");
     api!(
         &fixture.router,
         Method::POST,

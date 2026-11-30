@@ -588,7 +588,11 @@ pub fn register_auth_file_secrets(bytes: &[u8], redaction: &RedactionRegistry) {
 /// Credential paths relative to the CLI home for managed and host-auth execution.
 pub fn provider_cli_auth_files(provider_id: &str) -> &'static [&'static str] {
     match provider_id.strip_prefix("acp:").unwrap_or(provider_id) {
-        "claude-code" => &[".claude/.credentials.json", ".claude.json"],
+        "claude-code" => &[
+            ".claude/.credentials.json",
+            ".claude/.claude.json",
+            ".claude.json",
+        ],
         "codex" => &[".codex/auth.json"],
         "opencode" => &[".local/share/opencode/auth.json"],
         "gemini" => &[".gemini/oauth_creds.json", ".gemini/google_accounts.json"],
@@ -636,7 +640,7 @@ fn copy_regular_auth_file(src: &Path, dst: &Path, redaction: &RedactionRegistry)
     }
 }
 
-/// Copy ONLY minimal auth-identity fields from host `~/.claude.json` into the ephemeral
+/// Copy only minimal auth-identity fields from Claude's user state into the ephemeral
 /// sandbox HOME, stripping `mcpServers`, `projects`, `hooks`, and any executable config,
 /// and registering any token-shaped fields into the turn-local redaction registry.
 fn copy_sanitized_claude_json(src: &Path, dst: &Path, redaction: &RedactionRegistry) {
@@ -810,7 +814,7 @@ impl EphemeralSandboxHome {
                 for rel in provider_cli_auth_files(provider) {
                     let source = host_home.join(rel);
                     let destination = root.join(rel);
-                    if *rel == ".claude.json" {
+                    if source.ends_with(".claude.json") {
                         copy_sanitized_claude_json(&source, &destination, redaction);
                     } else {
                         copy_regular_auth_file(&source, &destination, redaction);

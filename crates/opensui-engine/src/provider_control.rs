@@ -9,7 +9,7 @@ use opensui_acp::{
 };
 use opensui_db::DbError;
 use opensui_protocol::*;
-use opensui_quota::{ProviderAccount, QuotaSnapshot};
+use opensui_quota::{ProbeEvidence, ProviderAccount, QuotaSnapshot};
 use opensui_vault::{has_minimum_secret_entropy, RedactionRegistry, SecretScope};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -167,6 +167,9 @@ pub(crate) struct ProviderExecutionEvidence {
     pub model: String,
     pub provider_instance_id: Option<String>,
     pub provider_account_id: Option<String>,
+    /// Account whose reserve was evaluated for this attempt. A legacy routing
+    /// choice can populate this field without establishing billing attribution.
+    pub reserve_evaluation_account_id: Option<String>,
     /// Fingerprint of the exact non-secret instance row and opaque credential handle
     /// used while preparing this dispatch. It is internal execution evidence only and
     /// is never written to the usage ledger or exposed through control-plane APIs.
@@ -203,9 +206,49 @@ pub(crate) struct ProviderInstanceInjection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrimaryReserveBlock {
+pub(crate) enum ReserveBlock {
     IdentityUnverified,
+    MissingEvidence,
     InsideHumanReserve,
+}
+
+impl ReserveBlock {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::IdentityUnverified => "provider account identity needs verification before human reserve accounting can be applied",
+            Self::MissingEvidence => "a current quota snapshot is required to protect the human quota reserve",
+            Self::InsideHumanReserve => "provider account is inside the configured human quota reserve",
+        }
+    }
+}
+
+pub(crate) enum ReserveAccount<'a> {
+    /// Configured instances and backup attempts need proven account identity.
+    Exact(Option<&'a str>),
+    /// Legacy primary turns retain their sticky routing candidate when it is still enabled.
+    LegacyPrimary(Option<&'a str>),
+}
+
+#[derive(Default)]
+pub(crate) struct ReserveAssessment {
+    pub account_id: Option<String>,
+    pub block: Option<ReserveBlock>,
+}
+
+impl ReserveAssessment {
+    fn for_account(account: &ProviderAccount, remaining: Option<f64>) -> Self {
+        let block = match remaining {
+            None => Some(ReserveBlock::MissingEvidence),
+            Some(pct) if pct < account.interactive_reserve_percent => {
+                Some(ReserveBlock::InsideHumanReserve)
+            }
+            Some(_) => None,
+        };
+        Self {
+            account_id: Some(account.id.clone()),
+            block,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -502,7 +545,9 @@ fn managed_auth_material(
         let Some(file) = open_managed_auth_file(live_root, rel)? else {
             continue;
         };
-        if let Some(bytes) = read_snapshot_auth_file(file, *rel == ".claude.json")? {
+        if let Some(bytes) =
+            read_snapshot_auth_file(file, Path::new(rel).ends_with(".claude.json"))?
+        {
             generation.update(rel.as_bytes());
             generation.update(&[0]);
             generation.update(blake3::hash(&bytes).as_bytes());
@@ -2220,126 +2265,75 @@ impl OrchestratorEngine {
         Ok(())
     }
 
-    async fn metered_snapshot_pairs(
+    async fn current_quota_remaining(
         &self,
-        provider_id: &str,
-    ) -> EngineResult<Vec<(ProviderAccount, QuotaSnapshot)>> {
+        account: &ProviderAccount,
+    ) -> EngineResult<Option<f64>> {
+        let remaining = self
+            .quota_repo
+            .latest_snapshot(&account.id)
+            .await?
+            .map(|stored| stored.snapshot)
+            .filter(|snap| {
+                !snap.is_stale()
+                    && snap.unavailable.is_none()
+                    && snap.evidence != ProbeEvidence::Unavailable
+            })
+            .as_ref()
+            .and_then(QuotaSnapshot::worst_remaining_percent);
+        Ok(remaining)
+    }
+
+    /// Empty account configuration is unmetered. A configured account with missing
+    /// or stale observations has unknown headroom, even if a sibling account is fresh.
+    pub(crate) async fn evaluate_provider_reserve(
+        &self,
+        provider: &str,
+        binding: ReserveAccount<'_>,
+    ) -> EngineResult<ReserveAssessment> {
         let accounts = self
             .quota_repo
-            .list_provider_accounts(Some(provider_id), true)
+            .list_provider_accounts(Some(provider), true)
             .await?;
-        let mut pairs = Vec::new();
-        for account in &accounts {
-            if let Some(stored) = self.quota_repo.latest_snapshot(&account.id).await? {
-                pairs.push((account.clone(), stored.snapshot));
+        if accounts.is_empty() {
+            return Ok(ReserveAssessment::default());
+        }
+        let bound_id = match binding {
+            ReserveAccount::Exact(id) | ReserveAccount::LegacyPrimary(id) => id,
+        };
+        if let Some(account) = accounts
+            .iter()
+            .find(|account| Some(account.id.as_str()) == bound_id)
+        {
+            return Ok(ReserveAssessment::for_account(
+                account,
+                self.current_quota_remaining(account).await?,
+            ));
+        }
+        if matches!(binding, ReserveAccount::Exact(_)) {
+            return Ok(ReserveAssessment {
+                account_id: None,
+                block: Some(ReserveBlock::IdentityUnverified),
+            });
+        }
+        let mut best = None;
+        for account in accounts {
+            if let Some(remaining) = self.current_quota_remaining(&account).await? {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, previous)| remaining > *previous)
+                {
+                    best = Some((account, remaining));
+                }
             }
         }
-        Ok(pairs)
-    }
-
-    /// Re-evaluate the primary reserve rule against the exact instance/account whose
-    /// credentials were just staged. This deliberately mirrors the early primary gate:
-    /// interactive turns are exempt, providers with no metered account data retain
-    /// unmetered behavior, and a verified account without its own snapshot is treated
-    /// exactly as it was by the pre-existing primary path.
-    pub(crate) async fn primary_instance_reserve_block(
-        &self,
-        instance: &ProviderInstance,
-        verified_account_id: Option<&str>,
-        interactive_exempt: bool,
-    ) -> EngineResult<Option<PrimaryReserveBlock>> {
-        if interactive_exempt {
-            return Ok(None);
-        }
-        let pairs = self.metered_snapshot_pairs(&instance.provider_id).await?;
-        if pairs.is_empty() {
-            return Ok(None);
-        }
-        let Some(verified) = verified_account_id else {
-            return Ok(Some(PrimaryReserveBlock::IdentityUnverified));
-        };
-        let Some((account, snapshot)) = pairs.iter().find(|(account, _)| account.id == verified)
-        else {
-            return Ok(None);
-        };
-        let max_used_pct = 100.0 - account.interactive_reserve_percent;
-        let has_headroom = snapshot
-            .worst_window()
-            .map(|window| window.used_percent <= max_used_pct)
-            .unwrap_or(true);
-        Ok((!has_headroom).then_some(PrimaryReserveBlock::InsideHumanReserve))
-    }
-
-    /// Conservative reserve gate for a concrete backup instance. Quota reserve data is
-    /// account-specific: when any metered account data exists for the provider, an instance
-    /// whose executing account is missing, ambiguous, or has no fresh snapshot cannot be
-    /// treated as if the reserve did not apply. Interactive user turns keep their explicit
-    /// exemption; autonomous/background failover skips that candidate honestly.
-    async fn failover_instance_reserve_block_reason(
-        &self,
-        instance: &ProviderInstance,
-        verified_account_id: Option<&str>,
-        interactive_exempt: bool,
-    ) -> EngineResult<Option<String>> {
-        if interactive_exempt {
-            return Ok(None);
-        }
-        let pairs = self.metered_snapshot_pairs(&instance.provider_id).await?;
-        if pairs.is_empty() {
-            return Ok(None);
-        }
-        let Some(verified) = verified_account_id else {
-            return Ok(Some(
-                "provider account identity needs verification before human reserve accounting can be applied"
-                    .into(),
-            ));
-        };
-        let Some((account, snapshot)) = pairs.iter().find(|(account, _)| account.id == verified)
-        else {
-            return Ok(Some(
-                "verified provider account has no quota snapshot for human reserve accounting"
-                    .into(),
-            ));
-        };
-        let max_used_pct = 100.0 - account.interactive_reserve_percent;
-        let has_headroom = snapshot
-            .worst_window()
-            .map(|window| window.used_percent <= max_used_pct)
-            .unwrap_or(false);
-        if has_headroom {
-            Ok(None)
-        } else {
-            Ok(Some(
-                "backup provider account is inside the configured human quota reserve".into(),
-            ))
-        }
-    }
-
-    /// Legacy host-CLI backup execution has no provider-controlled account binding. Once
-    /// enabled metered account rows exist for that provider, an unknown host identity
-    /// must not be treated as headroom: the host CLI may still be logged in as an
-    /// exhausted account even when its latest snapshot is missing or stale. Providers
-    /// with no metered account configuration retain the existing unmetered/offline
-    /// fallback behavior, and interactive user turns retain their explicit exemption.
-    async fn legacy_failover_reserve_block_reason(
-        &self,
-        provider_id: &str,
-        interactive_exempt: bool,
-    ) -> EngineResult<Option<String>> {
-        if interactive_exempt {
-            return Ok(None);
-        }
-        let metered_accounts = self
-            .quota_repo
-            .list_provider_accounts(Some(provider_id), true)
-            .await?;
-        if metered_accounts.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(
-            "legacy host CLI provider account identity needs verification before human reserve accounting can be applied"
-                .into(),
-        ))
+        Ok(match best {
+            Some((account, remaining)) => ReserveAssessment::for_account(&account, Some(remaining)),
+            None => ReserveAssessment {
+                account_id: None,
+                block: Some(ReserveBlock::MissingEvidence),
+            },
+        })
     }
 
     /// Mirror ProviderRegistry's resume/failover semantics while re-resolving credentials
@@ -2390,6 +2384,21 @@ impl OrchestratorEngine {
                         return Err(ProviderError::ExecutionFailed {
                             provider: req.provider.clone(),
                             message: "provider instance credentials changed while handling an expired session; refusing to mix stale execution state with fresh credential material".into(),
+                        });
+                    }
+                }
+                if !interactive_reserve_exempt {
+                    let binding = ReserveAccount::Exact(
+                        primary_evidence.reserve_evaluation_account_id.as_deref(),
+                    );
+                    let reserve = self
+                        .evaluate_provider_reserve(&req.provider, binding)
+                        .await
+                        .map_err(|err| provider_control_execution_error(&req.provider, err))?;
+                    if let Some(block) = reserve.block {
+                        return Err(ProviderError::ExecutionFailed {
+                            provider: req.provider.clone(),
+                            message: format!("session retry deferred: {}", block.reason()),
                         });
                     }
                 }
@@ -2470,48 +2479,44 @@ impl OrchestratorEngine {
                             continue;
                         }
                     };
+                    let verified = backup_injection
+                        .as_ref()
+                        .and_then(|injected| injected.verified_account_id.clone());
                     let backup_evidence = ProviderExecutionEvidence {
                         provider: backup.provider.clone(),
                         model: backup.model.clone(),
                         provider_instance_id: backup_injection
                             .as_ref()
                             .map(|injected| injected.instance.id.clone()),
-                        provider_account_id: backup_injection
-                            .as_ref()
-                            .and_then(|injected| injected.verified_account_id.clone()),
+                        provider_account_id: verified.clone(),
+                        reserve_evaluation_account_id: verified,
                         instance_auth_generation: backup_injection
                             .as_ref()
                             .map(|injected| injected.auth_generation.clone()),
                     };
-                    let reserve_block = match &backup_injection {
-                        Some(injected) => {
-                            self.failover_instance_reserve_block_reason(
-                                &injected.instance,
-                                injected.verified_account_id.as_deref(),
-                                interactive_reserve_exempt,
-                            )
+                    if !interactive_reserve_exempt {
+                        let binding =
+                            ReserveAccount::Exact(backup_evidence.provider_account_id.as_deref());
+                        match self
+                            .evaluate_provider_reserve(&backup.provider, binding)
                             .await
-                        }
-                        None => {
-                            self.legacy_failover_reserve_block_reason(
-                                &backup.provider,
-                                interactive_reserve_exempt,
-                            )
-                            .await
-                        }
-                    };
-                    match reserve_block {
-                        Ok(None) => {}
-                        Ok(Some(reason)) => {
-                            last_err = ProviderError::ExecutionFailed {
-                                provider: backup.provider.clone(),
-                                message: format!("backup provider candidate skipped: {reason}"),
-                            };
-                            continue;
-                        }
-                        Err(err) => {
-                            last_err = provider_control_execution_error(&backup.provider, err);
-                            continue;
+                        {
+                            Ok(reserve) => {
+                                if let Some(block) = reserve.block {
+                                    last_err = ProviderError::ExecutionFailed {
+                                        provider: backup.provider.clone(),
+                                        message: format!(
+                                            "backup provider candidate skipped: {}",
+                                            block.reason()
+                                        ),
+                                    };
+                                    continue;
+                                }
+                            }
+                            Err(err) => {
+                                last_err = provider_control_execution_error(&backup.provider, err);
+                                continue;
+                            }
                         }
                     }
                     record_dispatch(&evidence_sink, &backup_evidence);
@@ -3124,6 +3129,36 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn managed_claude_snapshot_sanitizes_current_and_legacy_user_state() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        let paths = [".claude/.claude.json", ".claude.json"];
+        for path in paths {
+            let state = json!({
+                "oauthAccount": {"accountUuid": path},
+                "hasCompletedOnboarding": true,
+                "projects": {"example": {}},
+                "hooks": {"fixture": []}
+            });
+            std::fs::write(home.path().join(path), state.to_string()).unwrap();
+        }
+        let mut copied = Vec::new();
+        managed_auth_material(home.path(), "claude-code", |path, bytes| {
+            let contents: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(
+                contents,
+                json!({
+                    "oauthAccount": {"accountUuid": path}, "hasCompletedOnboarding": true
+                })
+            );
+            copied.push(path.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(copied, paths);
+    }
 
     #[test]
     fn managed_devin_snapshot_includes_native_toml_and_redacts_its_token() {

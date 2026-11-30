@@ -286,7 +286,7 @@ async fn autonomous_turn_defers_at_twenty_percent_human_reserve_idempotently() {
     assert!(first
         .unwrap_err()
         .to_string()
-        .contains("20% human quota reserve"));
+        .contains("configured human quota reserve"));
     let second = engine
         .execute_turn(
             &thread.id,
@@ -1039,31 +1039,45 @@ async fn provider_instance_reserve_uses_verified_identity_not_best_headroom() {
         .expect("interactive user turn remains exempt from the reserve gate");
 }
 
-/// P1-11/W7-4: a human takeover landing while the provider executes must cancel/preempt
-/// the turn and commit zero post-takeover assistant messages or checkpoints. The usage
-/// ledger instead records one explicit UNAVAILABLE row because exact usage is unknowable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
+    finish_provider_poll_after_takeover(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_provider_error_during_takeover_is_recorded_once() {
+    finish_provider_poll_after_takeover(true).await;
+}
+
+async fn finish_provider_poll_after_takeover(terminal_error: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_repo(&repo);
     let repo_path = repo.to_string_lossy().to_string();
     let providers = ProviderRegistry::new();
     let (provider_started_tx, mut provider_started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
     providers.register(Arc::new(MockProviderAdapter::new(
         "mock",
         "Mock",
         vec!["mock-model".into()],
         Arc::new(move |req| {
             let _ = provider_started_tx.send(());
-            // Slow provider: the takeover lands while execution is in flight. Because
-            // this adapter performs non-yielding synchronous work, Tokio cannot drop it
-            // at the exact abort instant; it then deliberately emits a late delta. The
-            // engine's cancellation output gate must suppress that delta rather than
-            // broadcasting or batching it after human control begins.
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            // Hold the adapter's final poll open until the operator owns the thread.
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             if let Some(on_delta) = &req.on_delta {
                 on_delta("late post-takeover provider output".into());
+            }
+            if terminal_error {
+                return Err(opensui_acp::ProviderError::ExecutionFailed {
+                    provider: "mock".into(),
+                    message: "private fixture failure".into(),
+                });
             }
             Ok(response(&req, "slow completion"))
         }),
@@ -1098,13 +1112,13 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
         .await
         .unwrap();
 
+    release_tx.send(()).unwrap();
     let outcome = turn.await.unwrap();
     assert!(
         outcome.is_err(),
         "preempted turn must not succeed after takeover"
     );
 
-    // No post-takeover assistant text; interrupted usage is explicit unknown evidence.
     let assistant_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant'",
     )
@@ -1117,7 +1131,7 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
         "post-takeover assistant message committed"
     );
     let usage_rows = sqlx::query(
-        "SELECT usage_status, uncached_input_tokens, output_tokens FROM usage_ledger WHERE thread_id = ?",
+        "SELECT usage_status, uncached_input_tokens, output_tokens, metadata_json FROM usage_ledger WHERE thread_id = ?",
     )
     .bind(&thread.id)
     .fetch_all(db.pool())
@@ -1129,18 +1143,20 @@ async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
         "cancelled turn must have exactly one usage row"
     );
     let usage_row = &usage_rows[0];
-    assert_eq!(
-        sqlx::Row::try_get::<String, _>(usage_row, "usage_status").unwrap(),
-        "UNAVAILABLE"
-    );
-    assert_eq!(
-        sqlx::Row::try_get::<i64, _>(usage_row, "uncached_input_tokens").unwrap(),
-        0
-    );
-    assert_eq!(
-        sqlx::Row::try_get::<i64, _>(usage_row, "output_tokens").unwrap(),
-        0
-    );
+    let status = sqlx::Row::get::<String, _>(usage_row, "usage_status");
+    let input = sqlx::Row::get::<i64, _>(usage_row, "uncached_input_tokens");
+    let output = sqlx::Row::get::<i64, _>(usage_row, "output_tokens");
+    let raw_metadata = sqlx::Row::get::<String, _>(usage_row, "metadata_json");
+    let metadata: serde_json::Value = serde_json::from_str(&raw_metadata).unwrap();
+    if terminal_error {
+        assert_eq!((status.as_str(), input, output), ("UNAVAILABLE", 0, 0));
+        assert_eq!(metadata["terminal_provider_error"], true);
+        assert_eq!(metadata["failure_kind"], "execution_failed");
+        assert!(!raw_metadata.contains("private fixture failure"));
+    } else {
+        assert_eq!((status.as_str(), input, output), ("COMPLETE", 128, 48));
+        assert_eq!(metadata["discarded_by_takeover"], true);
+    }
     let stream_chunk_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM orchestration_events WHERE thread_id = ? AND event_type = 'stream.chunk'",
     )
@@ -1931,6 +1947,194 @@ async fn backup_chain_agent(
         })
         .await
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let path = repo.to_str().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let expire = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let expire_next = expire.clone();
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Exhausted",
+        vec!["mock-model".into()],
+        Arc::new(|_| {
+            Err(opensui_acp::ProviderError::UsageLimitExceeded {
+                provider: "mock".into(),
+                resets_at: None,
+                message: "fixture".into(),
+            })
+        }),
+    )));
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock-backup",
+        "Metered",
+        vec!["backup-model".into()],
+        Arc::new(move |req| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if expire_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                return Err(opensui_acp::ProviderError::SessionExpired {
+                    provider: req.provider,
+                    session_id: req.resume_session_id.unwrap_or_default(),
+                });
+            }
+            Ok(response(&req, "completed"))
+        }),
+    )));
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    db.create_provider_instance(&signed_in_hosted_instance(
+        "pinst-metered",
+        "mock-backup",
+        "metered@example.test",
+        true,
+    ))
+    .await
+    .unwrap();
+    let agent = backup_chain_agent(
+        &engine,
+        path,
+        ModelTarget {
+            provider: "mock-backup".into(),
+            model: "backup-model".into(),
+            reasoning_effort: "high".into(),
+        },
+    )
+    .await;
+    let primary = engine
+        .create_thread_with_options(
+            &agent.id,
+            "pinned",
+            Some(path),
+            opensui_engine::provider_control::CreateThreadExecutionOptions {
+                provider: Some("mock-backup".into()),
+                model: Some("backup-model".into()),
+                provider_instance_id: Some(Some("pinst-metered".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let backup = engine
+        .create_root_thread(&agent.id, "failover", Some(path))
+        .await
+        .unwrap();
+    let snapshot = || {
+        reserve_test_snapshot(
+            "mock-backup",
+            "metered-account",
+            10.0,
+            "metered@example.test",
+        )
+    };
+    engine.ingest_quota_snapshot(snapshot()).await.unwrap();
+    sqlx::query("DELETE FROM quota_snapshots WHERE provider_account_id = 'metered-account'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    for scenario in [
+        "no observations",
+        "only a sibling observation",
+        "stale own observation",
+        "own observation without windows",
+    ] {
+        match scenario {
+            "only a sibling observation" => {
+                engine
+                    .ingest_quota_snapshot(reserve_test_snapshot(
+                        "mock-backup",
+                        "sibling",
+                        2.0,
+                        "sibling@example.test",
+                    ))
+                    .await
+                    .unwrap();
+            }
+            "stale own observation" => {
+                let mut old = snapshot();
+                old["snapshot"]["checked_at"] =
+                    json!(chrono::Utc::now() - chrono::Duration::hours(1));
+                engine.ingest_quota_snapshot(old).await.unwrap();
+            }
+            "own observation without windows" => {
+                let mut empty = snapshot();
+                empty["snapshot"]["windows"] = json!([]);
+                engine.ingest_quota_snapshot(empty).await.unwrap();
+            }
+            _ => {}
+        }
+        for thread in [&primary, &backup] {
+            let error = engine
+                .execute_turn(&thread.id, scenario, CreatedBy::System, false)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("current quota snapshot"),
+                "{scenario}: {error}"
+            );
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+    engine
+        .execute_turn(&primary.id, "interactive", CreatedBy::User, false)
+        .await
+        .unwrap();
+    engine.ingest_quota_snapshot(snapshot()).await.unwrap();
+    for thread in [&primary, &backup] {
+        engine
+            .execute_turn(&thread.id, "fresh headroom", CreatedBy::Routine, false)
+            .await
+            .unwrap();
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // Age the executing account's evidence while its first provider attempt is in flight.
+    expire.store(true, std::sync::atomic::Ordering::SeqCst);
+    let running = engine.clone();
+    let turn = tokio::spawn(async move {
+        running
+            .execute_turn(&primary.id, "resume", CreatedBy::Routine, false)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE quota_snapshots SET checked_at = ? WHERE provider_account_id = 'metered-account'",
+    )
+    .bind((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    release_tx.send(()).unwrap();
+    let error = turn.await.unwrap().unwrap_err();
+    assert!(
+        error.to_string().contains("current quota snapshot"),
+        "{error}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 async fn captured_identity_survives_completion_mutation(delete_instance: bool) {

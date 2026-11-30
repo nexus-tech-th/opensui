@@ -189,6 +189,11 @@ pub struct QuotaSnapshot {
 }
 
 impl QuotaSnapshot {
+    /// Routing and dispatch use the same five-minute quota evidence window.
+    pub fn is_stale(&self) -> bool {
+        self.staleness_seconds > 300
+    }
+
     pub fn worst_window(&self) -> Option<&QuotaWindow> {
         self.windows.iter().max_by(|a, b| {
             a.used_percent

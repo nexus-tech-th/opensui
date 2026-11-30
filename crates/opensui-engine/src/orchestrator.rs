@@ -34,7 +34,7 @@ use crate::prompts::{
     TurnContextInput,
 };
 use crate::provider_control::{
-    PrimaryReserveBlock, ProviderExecutionEvidence, ProviderExecutionOutcome,
+    ProviderExecutionEvidence, ProviderExecutionOutcome, ReserveAccount, ReserveBlock,
 };
 
 fn generate_daemon_token() -> String {
@@ -170,6 +170,18 @@ impl Drop for TurnCancelRegistration {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.slot.cancel.lock() {
             *guard = None;
+        }
+    }
+}
+
+struct InjectedCredentialCleanup {
+    engine: Arc<OrchestratorEngine>,
+    credential_key: String,
+}
+impl Drop for InjectedCredentialCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut names) = self.engine.turn_provider_credential_names.lock() {
+            names.remove(&self.credential_key);
         }
     }
 }
@@ -622,7 +634,6 @@ impl OrchestratorEngine {
         failed_over: bool,
         execution_evidence: &ProviderExecutionEvidence,
         discarded_by_takeover: bool,
-        bound_account_id: Option<&str>,
     ) -> EngineResult<UsageLedgerEntry> {
         let mut usage_entry =
             UsageLedgerEntry::new(agent_id, &thread.id, used_provider, used_model);
@@ -660,7 +671,7 @@ impl OrchestratorEngine {
             "failed_over": failed_over,
             "resumed_existing_session": resp.resumed_existing_session,
             "discarded_by_takeover": discarded_by_takeover,
-            "reserve_evaluation_account_id": bound_account_id,
+            "reserve_evaluation_account_id": execution_evidence.reserve_evaluation_account_id,
             "account_attribution": if usage_entry.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
         }));
         PricingEngine::default().price_entry(&mut usage_entry);
@@ -758,17 +769,11 @@ impl OrchestratorEngine {
         thread_id: &str,
         redacted_prompt: &str,
         created_by: CreatedBy,
-        block: PrimaryReserveBlock,
+        block: ReserveBlock,
     ) -> EngineResult<EngineError> {
-        let (kind, message) = match block {
-            PrimaryReserveBlock::IdentityUnverified => (
-                "quota-identity",
-                "background turn deferred: provider account identity needs verification before human reserve accounting can be applied",
-            ),
-            PrimaryReserveBlock::InsideHumanReserve => (
-                "quota-reserve",
-                "background turn deferred to preserve the 20% human quota reserve",
-            ),
+        let kind = match block {
+            ReserveBlock::IdentityUnverified => "quota-identity",
+            ReserveBlock::InsideHumanReserve | ReserveBlock::MissingEvidence => "quota-reserve",
         };
         let retry_key = format!(
             "{}:{}:{}",
@@ -785,7 +790,10 @@ impl OrchestratorEngine {
                 &retry_key,
             )
             .await?;
-        Ok(EngineError::InvalidState(message.into()))
+        Ok(EngineError::InvalidState(format!(
+            "background turn deferred: {}",
+            block.reason()
+        )))
     }
 
     pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1547,197 +1555,82 @@ impl OrchestratorEngine {
             None
         };
 
-        // Autonomous/background work must preserve at least the configured 20% human
-        // interactive reserve. The reserve is evaluated against the CONCRETE execution
-        // account the turn is bound to — never against "any account with headroom", which
-        // would let a turn silently drain an already-exhausted account just because a
-        // sibling account is fresh. Provider-instance turns use only the account verified
-        // by provider identity evidence. Legacy no-instance execution keeps sticky-thread
-        // continuity first, then the enabled account with the most remaining headroom.
-        let mut bound_account_id: Option<String> = None;
-        {
-            let accounts = self
-                .quota_repo
-                .list_provider_accounts(Some(&thread.provider), true)
-                .await?;
-            let mut pairs = Vec::new();
-            for account in &accounts {
-                if let Some(stored) = self.quota_repo.latest_snapshot(&account.id).await? {
-                    pairs.push((account.clone(), stored.snapshot));
-                }
-            }
-            let configured_instance_identity_missing =
-                execution_instance.is_some() && verified_instance_account_id.is_none();
-            if !pairs.is_empty()
-                && configured_instance_identity_missing
-                && !matches!(created_by, CreatedBy::User)
+        let interactive = matches!(created_by, CreatedBy::User);
+        let sticky: Option<String> = if execution_instance.is_none() {
+            sqlx::query_scalar(
+                "SELECT json_extract(metadata_json, '$.reserve_evaluation_account_id') FROM usage_ledger WHERE thread_id = ? AND provider = ? AND json_extract(metadata_json, '$.reserve_evaluation_account_id') IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
+            )
+            .bind(&thread.id)
+            .bind(&thread.provider)
+            .fetch_optional(self.db.pool())
+            .await?
+            .flatten()
+        } else {
+            None
+        };
+        let binding = if execution_instance.is_some() {
+            ReserveAccount::Exact(verified_instance_account_id.as_deref())
+        } else {
+            ReserveAccount::LegacyPrimary(sticky.as_deref())
+        };
+        let mut reserve = self
+            .evaluate_provider_reserve(&thread.provider, binding)
+            .await?;
+        let mut rerouted = false;
+        if !interactive && reserve.block.is_some() && execution_instance.is_none() {
+            // Rebind a legacy primary only if the backup is unmetered or its actual
+            // execution instance has fresh headroom. Pinned turns stay on their account.
+            if let Ok(route) = self
+                .route_task(&json!({"task_kind": "implementation", "prompt_tokens": 2_000}))
+                .await
             {
-                let retry_key = format!(
-                    "quota-identity:{}:{}",
-                    thread.id,
-                    blake3::hash(redacted_prompt.as_bytes()).to_hex()
-                );
-                let _ = self
-                    .db
-                    .enqueue_outbox_idempotent(
-                        OutboxKind::RetryRateLimit,
-                        json!({"thread_id": thread.id, "prompt": redacted_prompt, "created_by": created_by.as_str()}),
-                        Some(Utc::now() + Duration::seconds(60)),
-                        &retry_key,
-                    )
-                    .await?;
-                return Err(EngineError::InvalidState(
-                    "background turn deferred: provider account identity needs verification before human reserve accounting can be applied".into(),
-                ));
-            }
-            if !pairs.is_empty()
-                && (execution_instance.is_none() || verified_instance_account_id.is_some())
-            {
-                let sticky: Option<String> = sqlx::query_scalar(
-                    "SELECT json_extract(metadata_json, '$.reserve_evaluation_account_id') FROM usage_ledger WHERE thread_id = ? AND provider = ? AND json_extract(metadata_json, '$.reserve_evaluation_account_id') IS NOT NULL ORDER BY occurred_at DESC LIMIT 1",
-                )
-                .bind(&thread.id)
-                .bind(&thread.provider)
-                .fetch_optional(self.db.pool())
-                .await?
-                .flatten();
-                let chosen = if let Some(verified) = verified_instance_account_id.as_deref() {
-                    pairs.iter().find(|(a, _)| a.id == verified)
-                } else if execution_instance.is_some() {
-                    None
-                } else if let Some(bound) = sticky {
-                    pairs.iter().find(|(a, _)| a.id == bound).or_else(|| {
-                        pairs.iter().max_by(|(_, sa), (_, sb)| {
-                            let ra = sa
-                                .worst_window()
-                                .map(|w| w.remaining_percent())
-                                .unwrap_or(0.0);
-                            let rb = sb
-                                .worst_window()
-                                .map(|w| w.remaining_percent())
-                                .unwrap_or(0.0);
-                            ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                    })
-                } else {
-                    pairs.iter().max_by(|(_, sa), (_, sb)| {
-                        let ra = sa
-                            .worst_window()
-                            .map(|w| w.remaining_percent())
-                            .unwrap_or(0.0);
-                        let rb = sb
-                            .worst_window()
-                            .map(|w| w.remaining_percent())
-                            .unwrap_or(0.0);
-                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                };
-                let mut has_headroom = true;
-                if let Some((account, snap)) = chosen {
-                    bound_account_id = Some(account.id.clone());
-                    // P2-1 R3c: the deferral threshold derives from the account's OWN
-                    // configured interactive reserve (100% - reserve), never a hardcoded
-                    // constant — an operator-tightened 30% reserve must actually bite.
-                    let max_used_pct = 100.0 - account.interactive_reserve_percent;
-                    has_headroom = snap
-                        .worst_window()
-                        .map(|w| w.used_percent <= max_used_pct)
-                        .unwrap_or(true);
-                }
-                // Interactive user turns are the very workload the reserve protects: they are
-                // NEVER deferred. Autonomous/background turns fail closed when their concrete
-                // bound account lacks fresh headroom.
-                if !has_headroom && matches!(created_by, CreatedBy::User) {
-                    has_headroom = true;
-                }
-                if !has_headroom && execution_instance.is_none() {
-                    // Ask the real SmartModelRouter for a reserve-aware backup before deferring.
-                    // route_task is the shared control-plane adapter that builds candidates from
-                    // live quota snapshots and persists an explainable routing decision.
-                    if let Ok(route) = self
-                        .route_task(&json!({"task_kind": "implementation", "prompt_tokens": 2_000}))
+                if let (Some(provider), Some(model)) = (
+                    route
+                        .get("provider_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|p| *p != thread.provider),
+                    route.get("model_id").and_then(|v| v.as_str()),
+                ) {
+                    if let Ok(instance) = self
+                        .resolve_execution_provider_instance(provider, None)
                         .await
                     {
-                        let routed_provider = route.get("provider_id").and_then(|v| v.as_str());
-                        let routed_model = route.get("model_id").and_then(|v| v.as_str());
-                        if let (Some(provider), Some(model)) = (routed_provider, routed_model) {
-                            if provider != thread.provider {
-                                // P1-13 R3b: rerouting rebinds to the BACKUP provider's own
-                                // concrete account — never carry the exhausted original
-                                // account binding across providers, and never execute under
-                                // a backup account whose own reserve was never checked.
-                                let backup_accounts = self
-                                    .quota_repo
-                                    .list_provider_accounts(Some(provider), true)
-                                    .await?;
-                                let mut backup_pairs = Vec::new();
-                                for account in &backup_accounts {
-                                    if let Some(stored) =
-                                        self.quota_repo.latest_snapshot(&account.id).await?
-                                    {
-                                        backup_pairs.push((account.clone(), stored.snapshot));
-                                    }
-                                }
-                                if backup_pairs.is_empty() {
-                                    // Local/$0 provider with no metered accounts: unbound.
-                                    bound_account_id = None;
-                                    thread.provider = provider.to_string();
-                                    thread.model = model.to_string();
-                                    has_headroom = true;
-                                } else if let Some((account, snap)) =
-                                    backup_pairs.iter().max_by(|(_, sa), (_, sb)| {
-                                        let ra = sa
-                                            .worst_window()
-                                            .map(|w| w.remaining_percent())
-                                            .unwrap_or(0.0);
-                                        let rb = sb
-                                            .worst_window()
-                                            .map(|w| w.remaining_percent())
-                                            .unwrap_or(0.0);
-                                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
-                                    })
-                                {
-                                    // P2-1 R3c: same account-configured reserve for the
-                                    // backup account — a backup is only viable headroom
-                                    // if ITS OWN reserve threshold is satisfied.
-                                    let backup_max_used_pct =
-                                        100.0 - account.interactive_reserve_percent;
-                                    let backup_headroom = snap
-                                        .worst_window()
-                                        .map(|w| w.used_percent <= backup_max_used_pct)
-                                        .unwrap_or(true);
-                                    if backup_headroom || matches!(created_by, CreatedBy::User) {
-                                        bound_account_id = Some(account.id.clone());
-                                        thread.provider = provider.to_string();
-                                        thread.model = model.to_string();
-                                        has_headroom = true;
-                                    }
-                                }
+                        let verified = match instance {
+                            Some(instance) => {
+                                self.verified_quota_account_id_for_instance(&instance)
+                                    .await?
                             }
+                            None => None,
+                        };
+                        let candidate = self
+                            .evaluate_provider_reserve(
+                                provider,
+                                ReserveAccount::Exact(verified.as_deref()),
+                            )
+                            .await?;
+                        if candidate.block.is_none() {
+                            reserve = candidate;
+                            thread.provider = provider.to_string();
+                            thread.model = model.to_string();
+                            rerouted = true;
                         }
                     }
                 }
-                if !has_headroom {
-                    let retry_key = format!(
-                        "quota-reserve:{}:{}",
-                        thread.id,
-                        blake3::hash(redacted_prompt.as_bytes()).to_hex()
-                    );
-                    let _ = self
-                        .db
-                        .enqueue_outbox_idempotent(
-                            OutboxKind::RetryRateLimit,
-                            json!({"thread_id": thread.id, "prompt": redacted_prompt, "created_by": created_by.as_str()}),
-                            Some(Utc::now() + Duration::seconds(60)),
-                            &retry_key,
-                        )
-                        .await?;
-                    return Err(EngineError::InvalidState(
-                        "background turn deferred to preserve the 20% human quota reserve".into(),
-                    ));
-                }
             }
         }
+        if !interactive {
+            if let Some(block) = reserve.block {
+                return Err(self
+                    .background_reserve_deferral_error(
+                        &thread.id,
+                        &redacted_prompt,
+                        created_by,
+                        block,
+                    )
+                    .await?);
+            }
+        }
+        let mut bound_account_id = reserve.account_id;
 
         let role = match created_by {
             CreatedBy::SubagentWakeup => MessageRole::SubagentResult,
@@ -2105,8 +1998,11 @@ impl OrchestratorEngine {
         // Redeem the effective instance's key only after the turn-local redactor exists,
         // then register it before it can be passed to a child process. A configured custom
         // base URL rides on `endpoint_url` for endpoint-aware adapters.
-        let redacted_prompt_for_reserve = req.prompt.clone();
         let credential_key = format!("{}:turn:{turn_id}", thread.id);
+        let credential_cleanup = InjectedCredentialCleanup {
+            engine: Arc::clone(self),
+            credential_key: credential_key.clone(),
+        };
         let primary_injection = self
             .inject_provider_instance_credentials(
                 &mut req,
@@ -2114,25 +2010,21 @@ impl OrchestratorEngine {
                 &credential_key,
             )
             .await?;
-        if let Some(injected) = &primary_injection {
-            if let Some(block) = self
-                .primary_instance_reserve_block(
-                    &injected.instance,
-                    injected.verified_account_id.as_deref(),
-                    matches!(created_by, CreatedBy::User),
-                )
-                .await?
-            {
-                let err = self
-                    .background_reserve_deferral_error(
-                        &thread.id,
-                        &redacted_prompt_for_reserve,
-                        created_by,
-                        block,
-                    )
-                    .await?;
-                return Err(err);
+        if !interactive {
+            let binding = match &primary_injection {
+                Some(injected) => ReserveAccount::Exact(injected.verified_account_id.as_deref()),
+                None if rerouted || execution_instance.is_some() => ReserveAccount::Exact(None),
+                None => ReserveAccount::LegacyPrimary(bound_account_id.as_deref()),
+            };
+            let current = self
+                .evaluate_provider_reserve(&req.provider, binding)
+                .await?;
+            if let Some(block) = current.block {
+                return Err(self
+                    .background_reserve_deferral_error(&thread.id, &req.prompt, created_by, block)
+                    .await?);
             }
+            bound_account_id = current.account_id;
         }
         let primary_execution_evidence = ProviderExecutionEvidence {
             provider: req.provider.clone(),
@@ -2143,6 +2035,7 @@ impl OrchestratorEngine {
             provider_account_id: primary_injection
                 .as_ref()
                 .and_then(|injected| injected.verified_account_id.clone()),
+            reserve_evaluation_account_id: bound_account_id,
             instance_auth_generation: primary_injection
                 .as_ref()
                 .map(|injected| injected.auth_generation.clone()),
@@ -2166,24 +2059,8 @@ impl OrchestratorEngine {
         let handoff_messages_task = messages.clone();
         let handoff_steps_task = work_steps.clone();
         let execution_provider_label = thread.provider.clone();
-        let credential_cleanup_engine = Arc::clone(self);
-        let credential_cleanup_key = credential_key.clone();
         let mut execution = AbortOnDrop::new(tokio::spawn(async move {
-            struct InjectedCredentialCleanup {
-                engine: Arc<OrchestratorEngine>,
-                credential_key: String,
-            }
-            impl Drop for InjectedCredentialCleanup {
-                fn drop(&mut self) {
-                    if let Ok(mut names) = self.engine.turn_provider_credential_names.lock() {
-                        names.remove(&self.credential_key);
-                    }
-                }
-            }
-            let _credential_cleanup = InjectedCredentialCleanup {
-                engine: credential_cleanup_engine,
-                credential_key: credential_cleanup_key,
-            };
+            let _credential_cleanup = credential_cleanup;
             // Keep the private credential byte snapshot alive for the full provider
             // process lifetime, including a native session-expiry retry. Its Drop is
             // the ephemeral cleanup boundary; provider token refreshes inside the
@@ -2221,48 +2098,35 @@ impl OrchestratorEngine {
         // if an adapter keeps running after its task is aborted.
         let output_cancelled_for_takeover = Arc::clone(&output_cancelled);
         let redactor_for_takeover = Arc::clone(&stream_redactor);
-        let (cancelled, cancel_signalled) = tokio::select! {
+        let (joined, cancel_signalled) = tokio::select! {
             biased;
             _ = wait_turn_cancelled(&mut cancel_rx) => {
                 {
                     let _guard = redactor_for_takeover.lock().expect("stream redactor lock");
                     output_cancelled_for_takeover.store(true, Ordering::SeqCst);
                 }
-                // If the provider task had already completed, abort is a no-op and its exact
-                // usage remains recoverable even though user-visible output must be discarded.
-                let already_finished = execution.as_mut().is_finished();
+                // A running poll may finish during abort. Joining recovers its actual outcome.
                 execution.as_mut().abort();
-                let completed = if already_finished {
-                    match execution.as_mut().await {
-                        Ok(result) => Some(result),
-                        Err(err) => Some(Err(ProviderError::ExecutionFailed {
-                            provider: execution_provider_label.clone(),
-                            message: format!("provider execution task failed: {err}"),
-                        })),
-                    }
-                } else {
-                    None
-                };
-                (completed, true)
+                (execution.as_mut().await, true)
             }
-            res = execution.as_mut() => {
-                (match res {
-                    Ok(result) => Some(result),
-                    Err(err) => Some(Err(ProviderError::ExecutionFailed {
-                        provider: execution_provider_label.clone(),
-                        message: format!("provider execution task failed: {err}"),
-                    })),
-                }, false)
-            }
+            result = execution.as_mut() => (result, false)
+        };
+        let completed = match joined {
+            Ok(result) => Some(result),
+            Err(err) if cancel_signalled && err.is_cancelled() => None,
+            Err(err) => Some(Err(ProviderError::ExecutionFailed {
+                provider: execution_provider_label,
+                message: format!("provider execution task failed: {err}"),
+            })),
         };
         // P0-1: flush redaction holdback only when execution itself completed. A takeover
         // must discard held-back provider text rather than emitting it after cancellation.
-        if cancelled.is_some() && !cancel_signalled {
+        if completed.is_some() && !cancel_signalled {
             flush_streaming();
         }
         drop(flush_streaming);
 
-        if cancelled.is_none() {
+        if completed.is_none() {
             self.mcp_sessions.revoke(&mcp_token);
             // Abort and await the batcher before recording cancellation. Joining the
             // collector ensures any already-started SQLite write finishes strictly before
@@ -2301,16 +2165,14 @@ impl OrchestratorEngine {
                 "turn cancelled: human takeover interrupted provider execution".into(),
             ));
         }
-        let result = cancelled.expect("cancelled checked above");
+        let result = completed.expect("provider task returned an outcome");
 
         // P1-11 R3b atomic write gate: the takeover re-check AND every commit write below
         // execute inside the per-thread commit gate. `create_thread_takeover` inserts its
         // record under the same gate, so takeover insertion and turn commits are fully
         // linearized — a takeover can never slip between the check and the writes.
         let _commit_guard = slot.commit_gate.lock().await;
-        // P1-11: even when the provider future completed, a takeover that landed during
-        // execution must prevent ANY post-takeover writes: no assistant message, no
-        // checkpoint, no usage ledger, no outbox effects.
+        // A takeover discards assistant output and checkpoints. Account for any provider work.
         let post_takeover: Option<String> = sqlx::query_scalar(
             "SELECT id FROM human_takeovers WHERE thread_id = ? AND status IN ('HANDOFF_PENDING','HUMAN_CONTROL','RESUME_RECONCILIATION') LIMIT 1",
         )
@@ -2318,9 +2180,9 @@ impl OrchestratorEngine {
         .fetch_optional(self.db.pool())
         .await?;
         let pending_takeover_intent = slot.takeover_intent.load(Ordering::SeqCst);
-        if let Some(takeover_id) = post_takeover
-            .or_else(|| pending_takeover_intent.then(|| "pending-takeover-insert".to_string()))
-        {
+        if let Some(takeover_id) = post_takeover.or_else(|| {
+            (pending_takeover_intent || cancel_signalled).then(|| "takeover-requested".to_string())
+        }) {
             {
                 let _guard = stream_redactor.lock().expect("stream redactor lock");
                 output_cancelled.store(true, Ordering::SeqCst);
@@ -2349,7 +2211,6 @@ impl OrchestratorEngine {
                         outcome.failed_over,
                         &outcome.evidence,
                         true,
-                        bound_account_id.as_deref(),
                     )
                     .await?;
                 self.quota_repo
@@ -2476,7 +2337,6 @@ impl OrchestratorEngine {
                         failed_over,
                         &execution_evidence,
                         false,
-                        bound_account_id.as_deref(),
                     )
                     .await?;
                 self.quota_repo
