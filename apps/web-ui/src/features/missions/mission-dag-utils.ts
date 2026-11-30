@@ -64,8 +64,15 @@ export function missionDagLayerLabels(dag: MissionDagDto): ReadonlyMap<number, s
 }
 
 export function humanizeWireStatus(value: string | null | undefined): string {
-  if (!value) return 'unknown';
-  return value.toLowerCase().replaceAll('_', ' ');
+  if (!value) return 'Unknown';
+  const humanized = value.toLowerCase().replaceAll('_', ' ');
+  return humanized.charAt(0).toUpperCase() + humanized.slice(1);
+}
+
+/** Same wire text for the middle of a sentence, after a prefix such as “Verification”. */
+export function humanizeWireStatusContinuation(value: string | null | undefined): string {
+  const humanized = humanizeWireStatus(value);
+  return humanized.charAt(0).toLowerCase() + humanized.slice(1);
 }
 
 export function itemLayerRank(item: MissionItemDto): number {
@@ -92,8 +99,8 @@ export function missionItemTone(status: string | null | undefined): Tone {
   if (normalized === 'DONE') return 'good';
   if (isBlockedItemStatus(normalized)) return 'bad';
   if (normalized === 'CANCELLED') return 'idle';
-  if (normalized.includes('VERIFY') || normalized.includes('REVIEW')) return 'iris';
-  if (normalized === 'READY' || normalized === 'DISCOVERED' || normalized === 'CONTEXT_PREPARED') return 'warn';
+  if (normalized.includes('VERIFY') || normalized.includes('REVIEW') || normalized.includes('HEAL') || normalized === 'REWORK') return 'iris';
+  if (normalized === 'READY' || normalized === 'DISCOVERED' || normalized === 'CONTEXT_PREPARED' || normalized === 'OUT_OF_SYNC' || normalized === 'REPLANNING') return 'warn';
   return 'accent';
 }
 

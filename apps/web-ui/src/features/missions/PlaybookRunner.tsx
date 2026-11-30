@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { CirclePlay, Settings2 } from 'lucide-react';
 import type { Tone } from '../../lib/status';
-import { cx } from '../../lib/utils';
+import { isAbsoluteWorkspacePath } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import type { PlaybookRunResponseDto, PlaybookSummaryDto, RunPlaybookRequest } from '../../types/protocol';
-import { compactJson, humanizeWireStatus, isRecord, readString } from './mission-dag-utils';
+import { compactJson, humanizeWireStatusContinuation, isRecord, readString } from './mission-dag-utils';
 
 function runTone(status: string): Tone {
   const normalized = status.toUpperCase();
@@ -47,9 +47,9 @@ function RunReport({ result }: { result: PlaybookRunResponseDto }) {
   return (
     <div className="inset mt-3 p-3" aria-live="polite" aria-label="Playbook run result">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="chip" data-tone={runTone(result.status)}>run {humanizeWireStatus(result.status)}</span>
-        <span className="chip font-mono text-[10.5px]!" title={result.run_id}>run {result.run_id}</span>
-        {missionId && <span className="chip font-mono text-[10.5px]!" data-tone="accent" title={missionId}>mission {missionId}</span>}
+        <span className="chip" data-tone={runTone(result.status)}>Run {humanizeWireStatusContinuation(result.status)}</span>
+        <span className="chip max-w-full break-all font-mono text-[10.5px]!" title={result.run_id}>Run {result.run_id}</span>
+        {missionId && <span className="chip max-w-full break-all font-mono text-[10.5px]!" data-tone="accent" title={missionId}>Mission {missionId}</span>}
       </div>
       {error && <p role="alert" className="mt-2 text-xs font-medium text-bad">{error}</p>}
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -113,15 +113,19 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
   const [localError, setLocalError] = useState<string | null>(null);
   const [result, setResult] = useState<PlaybookRunResponseDto | null>(null);
   const live = state.connectionMode === 'live';
+  const inputsPanelId = useId();
+  const runHintId = useId();
 
   if (!playbook.is_valid) {
     return (
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <button type="button" disabled className="outline-button h-9 px-3">
-          <CirclePlay className="size-4" />
-          Run Playbook
-        </button>
-        <span className="hint">Needs valid PIR graph before the daemon can run it.</span>
+      <div className="mt-3 border-t border-line pt-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" disabled aria-describedby={runHintId} className="outline-button h-9 px-3 disabled:cursor-not-allowed disabled:opacity-60 disabled:saturate-50">
+            <CirclePlay className="size-4" />
+            Run playbook
+          </button>
+          <span id={runHintId} className="hint max-w-full">Needs a valid PIR graph before the daemon can run it.</span>
+        </div>
       </div>
     );
   }
@@ -149,6 +153,11 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
       }
     }
 
+    if (repoPath.trim() && !isAbsoluteWorkspacePath(repoPath)) {
+      setLocalError('Use an absolute repo path, for example /home/dev/code/service-api.');
+      return;
+    }
+
     const payload: RunPlaybookRequest = {};
     if (repoPath.trim()) payload.repo_path = repoPath.trim();
     if (inputs) payload.inputs = inputs;
@@ -166,30 +175,31 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
   return (
     <div className="mt-3 border-t border-line pt-3">
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" onClick={() => void run()} disabled={!live || busy} className="cute-button h-9 px-3">
+        <button type="button" onClick={() => void run()} disabled={!live || busy} aria-describedby={!live ? runHintId : undefined} className="cute-button h-9 px-3 disabled:cursor-not-allowed disabled:opacity-60 disabled:saturate-50 disabled:shadow-none">
           <CirclePlay className="size-4" />
-          {busy ? 'Running…' : 'Run Playbook'}
+          {busy ? 'Running…' : 'Run playbook'}
         </button>
         <button
           type="button"
           onClick={() => setOpen((current) => !current)}
           aria-expanded={open}
+          aria-controls={inputsPanelId}
           className="ghost-button h-9 px-2.5"
         >
           <Settings2 className="size-3.5" />
           {open ? 'Hide run inputs' : 'Configure run'}
         </button>
-        {!live && <span className="hint">Connect to the live daemon to run this playbook.</span>}
+        {!live && <span id={runHintId} className="hint max-w-full">Connect to the live daemon to run this playbook.</span>}
       </div>
 
       {open && (
-        <div className="inset mt-3 grid gap-3 p-3" aria-label={`Run inputs for ${playbook.title}`}>
+        <div id={inputsPanelId} className="inset mt-3 grid gap-3 p-3" aria-label={`Run inputs for ${playbook.title}`}>
           <label className="field-label">
-            <span>Repo path <span className="font-normal text-ink-3">(optional)</span></span>
-            <input value={repoPath} onChange={(event) => setRepoPath(event.target.value)} placeholder="/absolute/path/to/repo" className="field font-mono md:text-[12.5px]!" />
+            <span>Repo path{' '}<span className="font-normal text-ink-3">(optional)</span></span>
+            <input value={repoPath} onChange={(event) => setRepoPath(event.target.value)} placeholder="/absolute/path/to/repo" aria-invalid={Boolean(repoPath.trim()) && !isAbsoluteWorkspacePath(repoPath)} className="field font-mono md:text-[12.5px]!" />
           </label>
           <label className="field-label">
-            <span>JSON inputs <span className="font-normal text-ink-3">(optional)</span></span>
+            <span>JSON inputs{' '}<span className="font-normal text-ink-3">(optional)</span></span>
             <textarea
               value={inputsText}
               onChange={(event) => setInputsText(event.target.value)}
@@ -199,7 +209,7 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
               className="field resize-y font-mono leading-relaxed md:text-[11.5px]!"
             />
           </label>
-          <p className={cx('hint -mt-1')}>Never paste raw tokens, passwords, or keys — pass vault references (<code className="md-inline-code">opensui-secret://sec_…</code>) instead.</p>
+          <p className="hint -mt-1">Never paste raw tokens, passwords, or keys — pass vault references{' '}<code className="md-inline-code">opensui-secret://sec_…</code>{' '}instead.</p>
         </div>
       )}
 

@@ -31,8 +31,8 @@ function TakeoverRow({ takeover }: { takeover: HumanTakeoverDto }) {
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="chip" data-tone="iris">{humanizeWireStatus(takeover.status)}</span>
-            <span className="chip">{agent?.name ?? 'unknown droplet'}</span>
-            <span className="text-[11.5px] text-ink-3">started {timeAgo(takeover.started_at)}</span>
+            <span className="chip">{agent?.name ?? 'Unknown droplet'}</span>
+            <time className="text-[11.5px] text-ink-3" dateTime={takeover.started_at}>Started {timeAgo(takeover.started_at)}</time>
           </div>
           <div className="mt-1.5 text-[13px] font-semibold text-ink">
             {thread?.title ?? takeover.thread_id} is paused for human control
@@ -43,7 +43,7 @@ function TakeoverRow({ takeover }: { takeover: HumanTakeoverDto }) {
           </div>
           {takeover.user_note && <p className="mt-1.5 text-xs leading-relaxed text-ink-2">“{takeover.user_note}”</p>}
         </div>
-        <div className="flex min-w-52 flex-1 flex-col gap-2 sm:max-w-72">
+        <form className="flex min-w-52 flex-1 flex-col gap-2 sm:max-w-72" onSubmit={(event) => { event.preventDefault(); void release(); }}>
           <label className="sr-only" htmlFor={`release-note-${takeover.id}`}>Release note (optional)</label>
           <input
             id={`release-note-${takeover.id}`}
@@ -52,11 +52,11 @@ function TakeoverRow({ takeover }: { takeover: HumanTakeoverDto }) {
             placeholder="Release note (optional)"
             className="field h-9 text-xs"
           />
-          <button type="button" onClick={() => void release()} disabled={busy} className="cute-button h-9 px-3">
+          <button type="submit" disabled={busy} className="cute-button h-9 px-3">
             <ShieldCheck className="size-4" />
-            {busy ? 'Releasing…' : 'Release Takeover & Resume'}
+            {busy ? 'Releasing…' : 'Release and resume'}
           </button>
-        </div>
+        </form>
       </div>
     </li>
   );

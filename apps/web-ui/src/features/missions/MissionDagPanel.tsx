@@ -13,6 +13,7 @@ import {
   filePairsForItem,
   groupMissionItemsByLayer,
   humanizeWireStatus,
+  humanizeWireStatusContinuation,
   isBlockedItemStatus,
   isRecord,
   missionDagLayerLabels,
@@ -38,7 +39,7 @@ function PathList({ label, paths, tone }: { label: string; paths: string[]; tone
       <div className="eyebrow">{label}</div>
       <div className="mt-1 grid gap-1 font-mono text-[11px] leading-5 text-ink-2">
         {paths.map((path) => (
-          <div key={path} className={cx('truncate rounded-md px-2 py-0.5 ring-1 ring-inset', tone === 'accent' ? 'bg-accent-soft text-accent ring-accent-line' : 'bg-iris-soft text-iris ring-iris/20')} title={path}>
+          <div key={path} className={cx('break-all rounded-md px-2 py-0.5 ring-1 ring-inset', tone === 'accent' ? 'bg-accent-soft text-accent ring-accent-line' : 'bg-iris-soft text-iris ring-iris/20')} title={path}>
             {path}
           </div>
         ))}
@@ -78,26 +79,26 @@ function MissionItemRow({
             <span className="chip" data-tone={missionItemTone(item.status)}>{humanizeWireStatus(item.status)}</span>
             {item.kind && <span className="chip font-mono text-[10.5px]!">{humanizeWireStatus(item.kind)}</span>}
             <span className="chip" data-tone={verificationTone(item.verification_status)}>
-              verify {humanizeWireStatus(item.verification_status ?? 'NOT_RUN')}
+              Verification {humanizeWireStatusContinuation(item.verification_status ?? 'NOT_RUN')}
             </span>
-            {(item.retry_count ?? 0) > 0 && <span className="chip" data-tone="warn">retry {item.retry_count}</span>}
+            {(item.retry_count ?? 0) > 0 && <span className="chip" data-tone="warn">Retry {item.retry_count}</span>}
           </div>
-          <h4 className="mt-1.5 text-[13px] font-semibold text-ink">{item.title}</h4>
-          <div className="mt-0.5 text-xs text-ink-3">
+          <h4 className="mt-1.5 break-words text-[13px] font-semibold text-ink">{item.title}</h4>
+          <div className="mt-0.5 break-words text-xs text-ink-3">
             {agent || thread ? (
               <>
-                assigned to <b className="font-medium text-ink-2">{agent?.name ?? thread?.title ?? 'linked thread'}</b>
+                Assigned to <b className="font-medium text-ink-2">{agent?.name ?? thread?.title ?? 'linked thread'}</b>
                 {provider && <span> · {provider}{thread?.model ? ` / ${thread.model}` : ''}</span>}
               </>
             ) : provider ? (
-              <>assigned provider <b className="font-medium text-ink-2">{provider}</b> · no worker thread linked yet</>
+              <>Assigned provider <b className="font-medium text-ink-2">{provider}</b> · no worker thread linked yet</>
             ) : (
-              'not assigned to a worker thread yet'
+              'Not assigned to a worker thread yet'
             )}
           </div>
         </div>
         {assignedThreadId && (
-          <div className="flex shrink-0 flex-wrap gap-1.5">
+          <div className="flex max-w-full flex-wrap gap-1.5">
             <button type="button" onClick={() => selectThread(assignedThreadId)} className="ghost-button h-8 px-2.5">
               <ArrowUpRight className="size-3.5" />
               Open thread
@@ -110,7 +111,7 @@ function MissionItemRow({
               data-tone={activeTakeover ? 'warn' : undefined}
             >
               <Hand className="size-3.5" />
-              {activeTakeover ? 'Takeover active' : takeoverBusyItemId === item.id ? 'Stepping in…' : 'Step in (Takeover)'}
+              {activeTakeover ? 'Takeover active' : takeoverBusyItemId === item.id ? 'Taking over…' : 'Take over'}
             </button>
           </div>
         )}
@@ -126,8 +127,8 @@ function MissionItemRow({
           <div className="eyebrow">source → target pairs</div>
           <div className="mt-1 grid gap-1 font-mono text-[11px] leading-5 text-ink-3">
             {pairs.map((pair) => (
-              <div key={`${pair.source}→${pair.target}`} className="truncate" title={`${pair.source} → ${pair.target}`}>
-                {pair.source} <span className="text-accent">→</span> {pair.target}
+              <div key={`${pair.source}→${pair.target}`} className="break-all" title={`${pair.source} → ${pair.target}`}>
+                {pair.source}{' '}<span className="text-accent">→</span>{' '}{pair.target}
               </div>
             ))}
           </div>
@@ -141,11 +142,11 @@ function MissionItemRow({
             {dependencies.map((dependency) => (
               <span
                 key={dependency.key}
-                className="chip"
+                className="chip max-w-full whitespace-normal break-all"
                 data-tone={dependency.unresolved ? 'warn' : 'good'}
                 title={dependency.title ?? dependency.key}
               >
-                depends on {dependency.key} · {humanizeWireStatus(dependency.status)}
+                Depends on {dependency.key} · {humanizeWireStatus(dependency.status)}
               </span>
             ))}
           </div>
@@ -238,13 +239,13 @@ function StuckSignalsPanel({
                     <span className="chip" data-tone="bad">{humanizeWireStatus(entry.status)}</span>
                     {entry.severity && <span className="chip" data-tone="warn">{humanizeWireStatus(entry.severity)}</span>}
                     <span className="chip font-mono text-[10.5px]!">{entry.itemKey}</span>
-                    {entry.retryCount > 0 && <span className="chip" data-tone="warn">retry {entry.retryCount}</span>}
+                    {entry.retryCount > 0 && <span className="chip" data-tone="warn">Retry {entry.retryCount}</span>}
                   </div>
                   <div className="mt-1.5 text-[13px] font-semibold text-ink">{entry.title}</div>
                   <p className="mt-1 text-xs leading-relaxed text-ink-2">{entry.reason}</p>
                 </div>
                 {entry.threadId && (
-                  <div className="flex shrink-0 flex-wrap gap-1.5">
+                  <div className="flex max-w-full flex-wrap gap-1.5">
                     <button type="button" onClick={() => selectThread(entry.threadId!)} className="ghost-button h-8 px-2.5">
                       <ArrowUpRight className="size-3.5" />
                       Open thread
@@ -257,7 +258,7 @@ function StuckSignalsPanel({
                         className="outline-button h-8 px-2.5"
                       >
                         <Hand className="size-3.5" />
-                        {activeTakeover ? 'Human control active' : takeoverBusyItemId === entry.item.id ? 'Stepping in…' : 'Step in (Takeover)'}
+                        {activeTakeover ? 'Human control active' : takeoverBusyItemId === entry.item.id ? 'Taking over…' : 'Take over'}
                       </button>
                     )}
                   </div>
@@ -341,15 +342,15 @@ export function LiveMissionInspector({ mission }: { mission: MissionSummaryDto }
   const stuckEntries = useMemo(() => (dag ? buildStuckEntries(dag) : []), [dag]);
 
   return (
-    <section className="card overflow-hidden" aria-label={`Live mission inspector for ${mission.title}`}>
+    <section id={`mission-detail-${mission.id}`} className="card overflow-hidden" aria-label={`Live mission inspector for ${mission.title}`}>
       <div className="flex flex-wrap items-start justify-between gap-3 px-4 pt-3.5 pb-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
-            <h2 className="section-title">Live Mission Inspector</h2>
-            <span className="chip" data-tone="accent">live dag</span>
+            <h2 className="section-title">Live mission inspector</h2>
+            <span className="chip" data-tone="accent">Live DAG</span>
           </div>
           <p className="hint mt-0.5">
-            Bottom-up layer truth for <b className="font-medium text-ink-2">{mission.title}</b>, straight from the daemon.
+            Bottom-up layer truth for{' '}<b className="font-medium text-ink-2">{mission.title}</b>, straight from the daemon.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -364,7 +365,7 @@ export function LiveMissionInspector({ mission }: { mission: MissionSummaryDto }
             title={terminal ? 'Terminal missions cannot be ticked' : 'Run one mission watcher tick'}
             className="cute-button h-9 px-3"
           >
-            {ticking ? 'Ticking…' : 'Tick Mission'}
+            {ticking ? 'Ticking…' : 'Tick mission'}
           </button>
         </div>
       </div>
@@ -399,13 +400,13 @@ export function LiveMissionInspector({ mission }: { mission: MissionSummaryDto }
                   <div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <h3 className="text-[13px] font-semibold text-ink">{layer.title}</h3>
-                      <CountChip value={layer.completed} label="complete" tone="good" />
-                      <CountChip value={layer.active} label="active" tone="accent" />
+                      <CountChip value={layer.completed} label="complete" tone={layer.completed ? 'good' : undefined} />
+                      <CountChip value={layer.active} label="active" tone={layer.active ? 'accent' : undefined} />
                       <CountChip value={layer.blocked} label="blocked" tone={layer.blocked ? 'bad' : undefined} />
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <div className="flex-1"><MissionProgressBar value={layer.progress} tone={layer.blocked ? 'bad' : layer.progress === 100 ? 'good' : 'accent'} /></div>
+                    <div className="flex-1"><MissionProgressBar value={layer.progress} tone={layer.blocked ? 'bad' : layer.progress === 100 ? 'good' : 'accent'} label={`Progress for ${layer.title}`} /></div>
                     <span className="w-10 text-right font-mono text-[11.5px] text-ink-2 tabular-nums">{layer.progress}%</span>
                   </div>
                 </div>
