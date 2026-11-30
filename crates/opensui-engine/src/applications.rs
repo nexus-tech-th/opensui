@@ -563,7 +563,7 @@ impl OrchestratorEngine {
         app.has_credentials = !supplied.is_empty();
         finish_status(&mut app, complete, true);
 
-        let bindings = self.store_application_bindings(&app, &supplied)?;
+        let bindings = self.store_application_bindings(&app, &supplied).await?;
         let created = match self
             .db()
             .create_application_with_credentials(&app, &bindings)
@@ -688,7 +688,7 @@ impl OrchestratorEngine {
             }
         }
         let rotated = if clear { BTreeMap::new() } else { supplied };
-        let new_bindings = self.store_application_bindings(&app, &rotated)?;
+        let new_bindings = self.store_application_bindings(&app, &rotated).await?;
         let new_binding_ids = new_bindings
             .iter()
             .filter_map(|binding| secret_ref_id(&binding.secret_ref_json))
@@ -970,7 +970,7 @@ impl OrchestratorEngine {
         Ok(outcome)
     }
 
-    fn store_application_bindings(
+    async fn store_application_bindings(
         &self,
         app: &InstalledApplication,
         credentials: &ApplicationCredentials,
@@ -981,16 +981,19 @@ impl OrchestratorEngine {
                 continue;
             }
             let scope = application_scope(&app.id, key);
-            let secret_ref = match self.vault().store_secret(
-                scope,
-                value,
-                Duration::days(APPLICATION_SECRET_TTL_DAYS),
-                false,
-            ) {
+            let secret_ref = match self
+                .store_secret_recoverable(
+                    scope,
+                    value,
+                    Duration::days(APPLICATION_SECRET_TTL_DAYS),
+                    false,
+                )
+                .await
+            {
                 Ok(secret_ref) => secret_ref,
                 Err(err) => {
-                    drop_application_bindings(self, &stored)?;
-                    return Err(EngineError::Vault(err));
+                    let _ = drop_application_bindings(self, &stored);
+                    return Err(err);
                 }
             };
             let secret_ref_json = serde_json::to_string(&secret_ref)?;

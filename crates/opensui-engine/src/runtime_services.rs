@@ -447,9 +447,9 @@ impl OrchestratorEngine {
             ));
         }
         let scope = notification_webhook_scope(label);
-        let secret_ref =
-            self.vault()
-                .store_secret(scope, url, chrono::Duration::days(365), false)?;
+        let secret_ref = self
+            .store_secret_recoverable(scope, url, chrono::Duration::days(365), false)
+            .await?;
         let secret_ref_json = serde_json::to_string(&secret_ref)?;
         let id = body
             .get("id")

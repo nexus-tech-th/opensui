@@ -42,6 +42,7 @@ uuid.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+opensui-vault = { workspace = true, features = ["fault-injection"] }
 tempfile.workspace = true
 hmac.workspace = true
 sha2.workspace = true

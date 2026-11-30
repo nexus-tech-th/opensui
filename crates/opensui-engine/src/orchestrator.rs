@@ -158,6 +158,9 @@ pub struct OrchestratorEngine {
     /// Serializes operator PATCH/DELETE credential binding read-modify-write cycles.
     /// Network and subprocess MCP I/O deliberately occurs outside this lock.
     pub(crate) application_write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes pre-reserved vault store tickets against background cleanup so a
+    /// reconciliation worker can never interpret an in-flight reservation as abandonment.
+    pub(crate) vault_recovery_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// RAII cleanup for a turn's cancellation registration: once the turn ends (for any
@@ -521,6 +524,7 @@ impl OrchestratorEngine {
             turn_provider_credential_names: std::sync::Mutex::new(HashMap::new()),
             provider_credential_locks: std::sync::Mutex::new(HashMap::new()),
             application_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            vault_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -856,6 +860,21 @@ impl OrchestratorEngine {
     /// Start durable runtime hygiene workers for the real daemon. Tests can simply not call
     /// this; production `opensui serve` invokes it exactly once after constructing the engine.
     pub fn start_background_workers(self: &Arc<Self>) {
+        // Retry privately retained vault cleanup tickets immediately at startup and then
+        // periodically as vault/SQLite storage recovers. Logs deliberately carry only a
+        // count or a fixed message: never handles, scopes, plaintext, MACs, or source errors.
+        let recovery_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match recovery_engine.reconcile_vault_recovery_tickets().await {
+                    Ok(0) => {}
+                    Ok(count) => tracing::info!(count, "vault recovery tickets reconciled"),
+                    Err(_) => tracing::warn!("vault recovery reconciliation could not complete"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
         // Rehydrate persisted vault secret ciphertext metadata into the central redaction
         // registry before any worker can log, persist, or broadcast text derived from it.
         let rehydrate_engine = Arc::clone(self);
@@ -4240,9 +4259,8 @@ impl OrchestratorEngine {
             .map(|expires| expires - Utc::now())
             .unwrap_or_else(|| Duration::minutes(30));
         let secret_ref = self
-            .vault
-            .store_secret(scope.clone(), value, ttl, false)
-            .map_err(EngineError::Vault)?;
+            .store_secret_recoverable(scope.clone(), value, ttl, false)
+            .await?;
         let secret_ref_json = serde_json::to_string(&secret_ref)?;
         let fulfilled = match self
             .db

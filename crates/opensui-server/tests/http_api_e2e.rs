@@ -436,7 +436,10 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
 
     // Signed webhook ingestion verifies HMAC without persisting the signing secret.
     let webhook_secret = "wave2-webhook-test-secret";
-    let secret_ref = engine.store_webhook_signing_secret(webhook_secret).unwrap();
+    let secret_ref = engine
+        .store_webhook_signing_secret(webhook_secret)
+        .await
+        .unwrap();
     let trigger_id = engine
         .create_forge_webhook_trigger("github-test", secret_ref)
         .await

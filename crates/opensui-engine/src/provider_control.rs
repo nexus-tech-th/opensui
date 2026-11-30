@@ -1185,14 +1185,13 @@ impl OrchestratorEngine {
             ));
         }
         let secret_ref = self
-            .vault()
-            .store_secret(
+            .store_secret_recoverable(
                 provider_key_scope(instance_id),
                 api_key,
                 chrono::Duration::days(PROVIDER_KEY_TTL_DAYS),
                 false,
             )
-            .map_err(EngineError::Vault)?;
+            .await?;
         if let Err(err) = self.set_provider_api_key_id(instance_id, &secret_ref.id) {
             let _ = self.vault().drop_secret(&secret_ref.id);
             return Err(err);

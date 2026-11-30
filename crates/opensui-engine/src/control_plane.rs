@@ -1570,12 +1570,11 @@ impl OrchestratorEngine {
         }
     }
 
-    pub fn store_webhook_signing_secret(&self, secret: &str) -> EngineResult<String> {
+    pub async fn store_webhook_signing_secret(&self, secret: &str) -> EngineResult<String> {
         let scope = Self::webhook_secret_scope();
         let sref = self
-            .vault()
-            .store_secret(scope, secret, chrono::Duration::days(30), false)
-            .map_err(EngineError::Vault)?;
+            .store_secret_recoverable(scope, secret, chrono::Duration::days(30), false)
+            .await?;
         serde_json::to_string(&sref).map_err(EngineError::Json)
     }
 

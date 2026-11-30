@@ -1478,8 +1478,8 @@ async fn create_secret(
     };
     let secret_ref = state
         .engine
-        .vault()
-        .store_secret(scope, value, chrono::Duration::days(30), false)
+        .store_secret_recoverable(scope, value, chrono::Duration::days(30), false)
+        .await
         .map_err(|e| api_err(&state, e))?;
     Ok((
         StatusCode::CREATED,

@@ -29,6 +29,8 @@ pub enum EngineError {
     LockConflict(#[from] LockConflict),
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
+    #[error("vault storage recovery is required; the credential operation was not applied")]
+    VaultRecoveryRequired,
     #[error("mcp error: {0}")]
     Mcp(#[from] McpError),
     #[error("mission error: {0}")]
