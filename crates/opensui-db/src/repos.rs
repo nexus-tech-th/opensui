@@ -727,6 +727,21 @@ impl Database {
         content: &str,
         metadata: serde_json::Value,
     ) -> DbResult<ThreadMessage> {
+        self.append_message_with_claim(thread_id, role, created_by, content, metadata, None)
+            .await
+    }
+
+    /// Append and, for a queued turn, bind its original input to the claimed job in
+    /// the same transaction. A replay can resume this message after a daemon restart.
+    pub async fn append_message_with_claim(
+        &self,
+        thread_id: &str,
+        role: MessageRole,
+        created_by: CreatedBy,
+        content: &str,
+        metadata: serde_json::Value,
+        claim: Option<&OutboxEffect>,
+    ) -> DbResult<ThreadMessage> {
         let thread = self.get_thread(thread_id).await?;
         let turn_lock = self.turn_lock(thread_id);
         let _turn_guard = turn_lock.lock().await;
@@ -761,6 +776,20 @@ impl Database {
         .bind(&now_s)
         .execute(&mut *tx)
         .await?;
+        if let Some(claim) = claim {
+            let linked = sqlx::query(
+                "UPDATE outbox_effects SET payload_json = json_set(json_remove(payload_json, '$.prompt'), '$.input_message_id', ?), updated_at = ?
+                 WHERE id = ? AND attempts = ? AND status = 'RUNNING' AND kind IN ('START_TURN','RETRY_RATE_LIMIT')
+                 AND json_extract(payload_json, '$.thread_id') = ? AND json_extract(payload_json, '$.input_message_id') IS NULL",
+            )
+            .bind(&id).bind(&now_s).bind(&claim.id).bind(claim.attempts).bind(thread_id)
+            .execute(&mut *tx).await?;
+            if linked.rows_affected() != 1 {
+                return Err(DbError::Conflict(
+                    "turn input already linked or outbox claim expired".into(),
+                ));
+            }
+        }
         tx.commit().await?;
 
         if created_by == CreatedBy::User {
@@ -780,6 +809,28 @@ impl Database {
             metadata,
             created_at: now,
         })
+    }
+
+    pub async fn get_thread_message(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+    ) -> DbResult<ThreadMessage> {
+        let row = sqlx::query("SELECT * FROM thread_messages WHERE thread_id = ? AND id = ?")
+            .bind(thread_id)
+            .bind(message_id)
+            .fetch_one(self.pool())
+            .await?;
+        row_to_message(row)
+    }
+
+    /// A reply can outlive its outbox acknowledgment if the daemon exits during delivery.
+    pub async fn reply_to_input(&self, input: &ThreadMessage) -> DbResult<Option<ThreadMessage>> {
+        sqlx::query(
+            "SELECT * FROM thread_messages WHERE thread_id = ? AND seq > ? AND role = 'assistant'
+             AND created_by = 'agent' AND json_extract(metadata_json, '$.in_reply_to') = ? ORDER BY seq LIMIT 1",
+        ).bind(&input.thread_id).bind(input.seq).bind(&input.id).fetch_optional(self.pool()).await?
+        .map(row_to_message).transpose()
     }
 
     pub async fn list_messages(
@@ -1773,6 +1824,53 @@ impl Database {
         })
     }
 
+    /// Keep the thread, agent and durable recovery job in agreement. A claimed turn
+    /// that still lacks quota evidence reschedules itself, regardless of retry count.
+    pub async fn defer_turn_for_quota(
+        &self,
+        thread_id: &str,
+        payload: serde_json::Value,
+        key: &str,
+        run_after: DateTime<Utc>,
+        claim: Option<&OutboxEffect>,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let retry = run_after.to_rfc3339();
+        let payload = serde_json::to_string(&payload)?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(claim) = claim {
+            let rescheduled = sqlx::query(
+                "UPDATE outbox_effects SET kind = 'RETRY_RATE_LIMIT', status = 'PENDING', payload_json = ?, run_after = ?, updated_at = ?
+                 WHERE id = ? AND attempts = ? AND status = 'RUNNING' AND kind IN ('START_TURN','RETRY_RATE_LIMIT')
+                 AND json_extract(payload_json, '$.thread_id') = ?",
+            )
+            .bind(&payload).bind(&retry).bind(&now).bind(&claim.id).bind(claim.attempts).bind(thread_id)
+            .execute(&mut *tx).await?;
+            if rescheduled.rows_affected() != 1 {
+                return Err(DbError::Conflict(
+                    "outbox claim expired during quota deferral".into(),
+                ));
+            }
+        } else {
+            // The same text may be requested again after an earlier job has finished.
+            sqlx::query("UPDATE outbox_effects SET idempotency_key = NULL WHERE idempotency_key = ? AND status IN ('DONE','FAILED')")
+                .bind(key).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO outbox_effects (id, kind, payload_json, status, attempts, run_after, created_at, updated_at, idempotency_key)
+                 VALUES (?, 'RETRY_RATE_LIMIT', ?, 'PENDING', 0, ?, ?, ?, ?)
+                 ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING",
+            )
+            .bind(format!("obx_{}", Uuid::new_v4().simple()))
+            .bind(&payload).bind(&retry).bind(&now).bind(&now).bind(key).execute(&mut *tx).await?;
+        }
+        sqlx::query("UPDATE threads SET work_state = ?, rate_limit_reset_at = ?, updated_at = ? WHERE id = ?")
+            .bind(WorkState::RateLimitWaiting.as_str()).bind(&retry).bind(&now).bind(thread_id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE agents SET status = ?, updated_at = ? WHERE id = (SELECT agent_id FROM threads WHERE id = ?)")
+            .bind(AgentStatus::RateLimitWaiting.as_str()).bind(&now).bind(thread_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn claim_due_outbox(&self, limit: i64) -> DbResult<Vec<OutboxEffect>> {
         let now = Utc::now().to_rfc3339();
         // Claim selection and RUNNING transition are one immediate transaction. Competing
@@ -1793,7 +1891,7 @@ impl Database {
 
         let mut effects = Vec::with_capacity(rows.len());
         for row in rows {
-            let eff = row_to_outbox(row)?;
+            let mut eff = row_to_outbox(row)?;
             sqlx::query(
                 "UPDATE outbox_effects SET status = 'RUNNING', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'PENDING'",
             )
@@ -1801,6 +1899,9 @@ impl Database {
             .bind(&eff.id)
             .execute(&mut *tx)
             .await?;
+            eff.status = "RUNNING".into();
+            eff.attempts += 1;
+            eff.updated_at = parse_dt(&now)?;
             effects.push(eff);
         }
         tx.commit().await?;
@@ -1823,6 +1924,42 @@ impl Database {
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected())
+    }
+
+    /// Reload after taking the thread lease, since a queued claim can expire while waiting.
+    pub async fn current_outbox_claim(
+        &self,
+        effect: &OutboxEffect,
+    ) -> DbResult<Option<OutboxEffect>> {
+        sqlx::query(
+            "SELECT * FROM outbox_effects WHERE id = ? AND attempts = ? AND status = 'RUNNING'",
+        )
+        .bind(&effect.id)
+        .bind(effect.attempts)
+        .fetch_optional(self.pool())
+        .await?
+        .map(row_to_outbox)
+        .transpose()
+    }
+
+    pub async fn finish_outbox_claim(
+        &self,
+        effect: &OutboxEffect,
+        error: Option<&str>,
+        retry: Option<DateTime<Utc>>,
+    ) -> DbResult<()> {
+        let status = if retry.is_some() {
+            "PENDING"
+        } else if error.is_some() {
+            "FAILED"
+        } else {
+            "DONE"
+        };
+        let now = Utc::now();
+        sqlx::query("UPDATE outbox_effects SET status = ?, last_error = ?, run_after = ?, updated_at = ? WHERE id = ? AND attempts = ? AND status = 'RUNNING'")
+            .bind(status).bind(error).bind(retry.unwrap_or(now).to_rfc3339()).bind(now.to_rfc3339()).bind(&effect.id).bind(effect.attempts)
+            .execute(self.pool()).await?;
+        Ok(())
     }
 
     pub async fn complete_outbox(&self, id: &str) -> DbResult<()> {

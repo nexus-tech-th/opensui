@@ -206,7 +206,7 @@ pub(crate) struct ProviderInstanceInjection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReserveBlock {
+pub enum ReserveBlock {
     IdentityUnverified,
     MissingEvidence,
     InsideHumanReserve,
@@ -2350,7 +2350,7 @@ impl OrchestratorEngine {
         evidence_sink: ProviderExecutionEvidenceSink,
         interactive_reserve_exempt: bool,
         handoff_builder: F,
-    ) -> Result<ProviderExecutionOutcome, ProviderError>
+    ) -> EngineResult<ProviderExecutionOutcome>
     where
         F: Fn() -> String,
     {
@@ -2384,7 +2384,7 @@ impl OrchestratorEngine {
                         return Err(ProviderError::ExecutionFailed {
                             provider: req.provider.clone(),
                             message: "provider instance credentials changed while handling an expired session; refusing to mix stale execution state with fresh credential material".into(),
-                        });
+                        }.into());
                     }
                 }
                 if !interactive_reserve_exempt {
@@ -2396,10 +2396,7 @@ impl OrchestratorEngine {
                         .await
                         .map_err(|err| provider_control_execution_error(&req.provider, err))?;
                     if let Some(block) = reserve.block {
-                        return Err(ProviderError::ExecutionFailed {
-                            provider: req.provider.clone(),
-                            message: format!("session retry deferred: {}", block.reason()),
-                        });
+                        return Err(EngineError::QuotaDeferred(block));
                     }
                 }
                 req.resume_session_id = None;
@@ -2426,9 +2423,11 @@ impl OrchestratorEngine {
                         provider,
                         resets_at,
                         message,
-                    });
+                    }
+                    .into());
                 }
                 let handoff = handoff_builder();
+                let mut deferred_backup = None;
                 let mut last_err = ProviderError::UsageLimitExceeded {
                     provider,
                     resets_at,
@@ -2503,13 +2502,7 @@ impl OrchestratorEngine {
                         {
                             Ok(reserve) => {
                                 if let Some(block) = reserve.block {
-                                    last_err = ProviderError::ExecutionFailed {
-                                        provider: backup.provider.clone(),
-                                        message: format!(
-                                            "backup provider candidate skipped: {}",
-                                            block.reason()
-                                        ),
-                                    };
+                                    deferred_backup = Some(block);
                                     continue;
                                 }
                             }
@@ -2533,9 +2526,12 @@ impl OrchestratorEngine {
                         Err(err) => last_err = err,
                     }
                 }
-                Err(last_err)
+                match deferred_backup {
+                    Some(block) => Err(EngineError::QuotaDeferred(block)),
+                    None => Err(last_err.into()),
+                }
             }
-            Err(other) => Err(other),
+            Err(other) => Err(other.into()),
         }
     }
 

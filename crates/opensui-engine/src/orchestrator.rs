@@ -34,7 +34,7 @@ use crate::prompts::{
     TurnContextInput,
 };
 use crate::provider_control::{
-    ProviderExecutionEvidence, ProviderExecutionOutcome, ReserveAccount, ReserveBlock,
+    ProviderExecutionEvidence, ProviderExecutionOutcome, ReserveAccount,
 };
 
 fn generate_daemon_token() -> String {
@@ -82,6 +82,7 @@ impl Drop for PathLockGuard {
 
 pub(crate) struct TurnSlot {
     pub lease: Arc<tokio::sync::Mutex<()>>,
+    delegated_driver: tokio::sync::Mutex<()>,
     pub cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     /// Monotonic turn generation counter used to fence async drop-cleanup tasks so a stale
     /// aborted turn can never overwrite a replacement turn's `WorkState`.
@@ -356,7 +357,29 @@ async fn wait_turn_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
 #[derive(Debug, Clone, Copy)]
 enum UnavailableUsageCause {
     CancelledBeforeCompletion,
+    QuotaDeferred,
     TerminalProviderError(&'static str),
+}
+
+#[derive(Clone, Copy)]
+struct QueuedTurn<'a> {
+    claim: &'a OutboxEffect,
+    input: Option<&'a ThreadMessage>,
+}
+
+#[derive(Clone, Copy)]
+struct DelegatedAttempt<'a> {
+    task_id: &'a str,
+    index: u32,
+}
+
+enum RetryInput<'a> {
+    Pending {
+        prompt: &'a str,
+        created_by: CreatedBy,
+        fresh_context: bool,
+    },
+    Stored(&'a ThreadMessage),
 }
 
 impl OrchestratorEngine {
@@ -573,6 +596,7 @@ impl OrchestratorEngine {
             .or_insert_with(|| {
                 Arc::new(TurnSlot {
                     lease: Arc::new(tokio::sync::Mutex::new(())),
+                    delegated_driver: tokio::sync::Mutex::new(()),
                     cancel: std::sync::Mutex::new(None),
                     active_turn_id: std::sync::atomic::AtomicU64::new(0),
                     takeover_intent: AtomicBool::new(false),
@@ -626,7 +650,7 @@ impl OrchestratorEngine {
         agent_id: &str,
         thread: &Thread,
         delegated_task_id: Option<&str>,
-        dedupe_seq: i64,
+        usage_key: &str,
         turn_seq: Option<i64>,
         used_provider: &str,
         used_model: &str,
@@ -666,7 +690,7 @@ impl OrchestratorEngine {
         } else {
             opensui_quota::AttributionConfidence::Estimated
         };
-        usage_entry.dedupe_key = Some(format!("engine-turn:{}:{dedupe_seq}", thread.id));
+        usage_entry.dedupe_key = Some(usage_key.to_owned());
         usage_entry.metadata = self.vault.redaction().redact_json(&json!({
             "failed_over": failed_over,
             "resumed_existing_session": resp.resumed_existing_session,
@@ -687,7 +711,7 @@ impl OrchestratorEngine {
         agent_id: &str,
         thread: &Thread,
         delegated_task_id: Option<&str>,
-        dedupe_seq: i64,
+        usage_key: &str,
         execution_evidence: &ProviderExecutionEvidence,
         metadata: serde_json::Value,
     ) -> UsageLedgerEntry {
@@ -713,7 +737,7 @@ impl OrchestratorEngine {
         } else {
             opensui_quota::AttributionConfidence::Estimated
         };
-        usage_entry.dedupe_key = Some(format!("engine-turn:{}:{dedupe_seq}", thread.id));
+        usage_entry.dedupe_key = Some(usage_key.to_owned());
         usage_entry.metadata = self.vault.redaction().redact_json(&metadata);
         usage_entry
     }
@@ -729,7 +753,7 @@ impl OrchestratorEngine {
         agent_id: &str,
         thread: &Thread,
         delegated_task_id: Option<&str>,
-        dedupe_seq: i64,
+        usage_key: &str,
         evidence_sink: &crate::provider_control::ProviderExecutionEvidenceSink,
         cause: UnavailableUsageCause,
     ) -> EngineResult<bool> {
@@ -741,6 +765,11 @@ impl OrchestratorEngine {
             return Ok(false);
         };
         let metadata = match cause {
+            UnavailableUsageCause::QuotaDeferred => json!({
+                "quota_deferred_after_dispatch": true,
+                "actual_usage_unknown": true,
+                "account_attribution": if evidence.provider_account_id.is_some() { "provider_verified" } else { "unverified" },
+            }),
             UnavailableUsageCause::CancelledBeforeCompletion => json!({
                 "cancelled_before_completion": true,
                 "actual_usage_unknown": true,
@@ -757,43 +786,54 @@ impl OrchestratorEngine {
             agent_id,
             thread,
             delegated_task_id,
-            dedupe_seq,
+            usage_key,
             &evidence,
             metadata,
         );
         Ok(self.quota_repo.insert_usage_ledger_entry(&entry).await?)
     }
 
-    async fn background_reserve_deferral_error(
+    async fn schedule_quota_retry(
         &self,
-        thread_id: &str,
-        redacted_prompt: &str,
-        created_by: CreatedBy,
-        block: ReserveBlock,
-    ) -> EngineResult<EngineError> {
-        let kind = match block {
-            ReserveBlock::IdentityUnverified => "quota-identity",
-            ReserveBlock::InsideHumanReserve | ReserveBlock::MissingEvidence => "quota-reserve",
+        thread: &Thread,
+        input: RetryInput<'_>,
+        claim: Option<&OutboxEffect>,
+        delegated_driver: Option<DelegatedAttempt<'_>>,
+        retry_at: DateTime<Utc>,
+    ) -> EngineResult<()> {
+        let (key, mut payload) = match input {
+            RetryInput::Stored(input) => (
+                format!("quota-resume:{}:{}", thread.id, input.id),
+                json!({"thread_id": thread.id, "input_message_id": input.id, "created_by": input.created_by.as_str()}),
+            ),
+            RetryInput::Pending {
+                prompt,
+                created_by,
+                fresh_context,
+            } => (
+                format!(
+                    "quota-reserve:{}:{}:{fresh_context}:{}",
+                    thread.id,
+                    created_by.as_str(),
+                    blake3::hash(prompt.as_bytes())
+                ),
+                json!({"thread_id": thread.id, "prompt": prompt, "created_by": created_by.as_str(), "fresh_context": fresh_context}),
+            ),
         };
-        let retry_key = format!(
-            "{}:{}:{}",
-            kind,
-            thread_id,
-            blake3::hash(redacted_prompt.as_bytes()).to_hex()
-        );
-        let _ = self
-            .db
-            .enqueue_outbox_idempotent(
-                OutboxKind::RetryRateLimit,
-                json!({"thread_id": thread_id, "prompt": redacted_prompt, "created_by": created_by.as_str()}),
-                Some(Utc::now() + Duration::seconds(60)),
-                &retry_key,
-            )
+        if let Some(driver) = delegated_driver {
+            payload["delegated_task_id"] = json!(driver.task_id);
+            payload["verification_attempt"] = json!(driver.index);
+        }
+        let active_children = self.db.count_active_child_delegations(&thread.id).await?;
+        self.db
+            .defer_turn_for_quota(&thread.id, payload, &key, retry_at, claim)
             .await?;
-        Ok(EngineError::InvalidState(format!(
-            "background turn deferred: {}",
-            block.reason()
-        )))
+        self.emit_ws(WsServerEvent::AgentStatusChanged {
+            agent_id: thread.agent_id.clone(),
+            status: AgentStatus::RateLimitWaiting,
+            active_children,
+        });
+        Ok(())
     }
 
     pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -910,64 +950,8 @@ impl OrchestratorEngine {
                 for effect in effects {
                     let engine = Arc::clone(&engine);
                     tokio::spawn(async move {
-                        let result = match effect.kind {
-                            OutboxKind::StartTurn | OutboxKind::RetryRateLimit => {
-                                let thread_id = effect
-                                    .payload
-                                    .get("thread_id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                let prompt = effect
-                                    .payload
-                                    .get("prompt")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Continue where you left off.");
-                                if thread_id.is_empty() {
-                                    Err(EngineError::InvalidState(
-                                        "outbox turn missing thread_id".into(),
-                                    ))
-                                } else {
-                                    engine
-                                        .execute_turn(thread_id, prompt, CreatedBy::System, false)
-                                        .await
-                                        .map(|_| ())
-                                }
-                            }
-                            OutboxKind::WakeParent => {
-                                if let Some(thread_id) =
-                                    effect.payload.get("thread_id").and_then(|v| v.as_str())
-                                {
-                                    if let Some(prompt) =
-                                        effect.payload.get("prompt").and_then(|v| v.as_str())
-                                    {
-                                        engine
-                                            .execute_turn(
-                                                thread_id,
-                                                prompt,
-                                                CreatedBy::SubagentWakeup,
-                                                false,
-                                            )
-                                            .await
-                                            .map(|_| ())
-                                    } else {
-                                        engine.maybe_wake_parent(thread_id).await
-                                    }
-                                } else {
-                                    Ok(())
-                                }
-                            }
-                            _ => Ok(()),
-                        };
-                        match result {
-                            Ok(()) => {
-                                let _ = engine.db.complete_outbox(&effect.id).await;
-                            }
-                            Err(err) => {
-                                let safe = engine.redaction().redact_text(&err.to_string());
-                                let retry = (effect.attempts < 5)
-                                    .then(|| Utc::now() + Duration::seconds(15));
-                                let _ = engine.db.fail_outbox(&effect.id, &safe, retry).await;
-                            }
+                        if let Err(err) = engine.run_claimed_outbox_effect(&effect).await {
+                            tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "outbox settlement failed");
                         }
                     });
                 }
@@ -1018,6 +1002,8 @@ impl OrchestratorEngine {
                                             slot,
                                             guard,
                                             teammate_wake,
+                                            None,
+                                            None,
                                         )
                                         .await;
                                 });
@@ -1465,14 +1451,123 @@ impl OrchestratorEngine {
             slot,
             guard,
             None,
+            None,
+            None,
         )
         .await
+    }
+
+    /// Deliver one database claim. A quota deferral has already made the job pending
+    /// again in the same transaction that marked the thread as waiting.
+    pub async fn run_claimed_outbox_effect(
+        self: &Arc<Self>,
+        effect: &OutboxEffect,
+    ) -> EngineResult<()> {
+        let result = match effect.kind {
+            OutboxKind::RetryRateLimit | OutboxKind::StartTurn => {
+                match effect.payload["delegated_task_id"].as_str() {
+                    Some(task_id) => self.resume_queued_delegation(task_id, effect).await,
+                    None => self.execute_queued_turn(effect, None).await.map(|_| ()),
+                }
+            }
+            OutboxKind::WakeParent => {
+                if let Some(thread_id) = effect.payload.get("thread_id").and_then(|v| v.as_str()) {
+                    if let Some(prompt) = effect.payload.get("prompt").and_then(|v| v.as_str()) {
+                        self.execute_turn(thread_id, prompt, CreatedBy::SubagentWakeup, false)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        self.maybe_wake_parent(thread_id).await
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
+
+        match result {
+            Ok(())
+            | Err(EngineError::QuotaDeferred(_))
+            | Err(EngineError::Provider(ProviderError::UsageLimitExceeded { .. })) => {
+                self.db.finish_outbox_claim(effect, None, None).await?;
+            }
+            Err(err) => {
+                let safe = self.redaction().redact_text(&err.to_string());
+                let retry = (effect.attempts <= 5).then(|| Utc::now() + Duration::seconds(15));
+                self.db
+                    .finish_outbox_claim(effect, Some(&safe), retry)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_queued_turn(
+        self: &Arc<Self>,
+        effect: &OutboxEffect,
+        delegated_driver: Option<DelegatedAttempt<'_>>,
+    ) -> EngineResult<Option<ThreadMessage>> {
+        let thread_id = effect.payload["thread_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| EngineError::InvalidState("outbox turn missing thread_id".into()))?;
+        let slot = self.turn_slot(thread_id);
+        let guard = slot.lease.clone().lock_owned().await;
+        let Some(claim) = self.db.current_outbox_claim(effect).await? else {
+            return Ok(None);
+        };
+        let input = match claim.payload["input_message_id"].as_str() {
+            Some(id) => Some(self.db.get_thread_message(thread_id, id).await?),
+            None => None,
+        };
+        if let Some(input) = &input {
+            if let Some(reply) = self.db.reply_to_input(input).await? {
+                return Ok(Some(reply));
+            }
+        }
+        let prompt = input
+            .as_ref()
+            .map(|msg| msg.content.as_str())
+            .or_else(|| claim.payload["prompt"].as_str())
+            .unwrap_or("Continue where you left off.");
+        let actor = input.as_ref().map(|msg| msg.created_by).unwrap_or_else(|| {
+            CreatedBy::from_db(claim.payload["created_by"].as_str().unwrap_or("system"))
+        });
+        let actor = match (actor, &input) {
+            (CreatedBy::User, Some(_)) => {
+                return Err(EngineError::InvalidState(
+                    "an outbox turn cannot resume a human-authored input".into(),
+                ))
+            }
+            // Old outbox rows executed as system wakes, even with a user label.
+            (CreatedBy::User, None) => CreatedBy::System,
+            (actor, _) => actor,
+        };
+        let fresh_context =
+            input.is_none() && claim.payload["fresh_context"].as_bool().unwrap_or(false);
+        self.execute_turn_with_lease(
+            thread_id,
+            prompt,
+            actor,
+            fresh_context,
+            slot,
+            guard,
+            None,
+            Some(QueuedTurn {
+                claim: &claim,
+                input: input.as_ref(),
+            }),
+            delegated_driver,
+        )
+        .await
+        .map(Some)
     }
 
     /// Lease-holding variant of `execute_turn`. The caller proves exclusive turn ownership
     /// by passing the owned lease guard; the guard is held for the whole turn duration.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn execute_turn_with_lease(
+    async fn execute_turn_with_lease(
         self: &Arc<Self>,
         thread_id: &str,
         prompt: &str,
@@ -1481,6 +1576,8 @@ impl OrchestratorEngine {
         slot: Arc<TurnSlot>,
         _lease_guard: tokio::sync::OwnedMutexGuard<()>,
         teammate_wake: Option<(String, u32)>,
+        queued: Option<QueuedTurn<'_>>,
+        delegated_driver: Option<DelegatedAttempt<'_>>,
     ) -> EngineResult<ThreadMessage> {
         // Maintain server-side teammate causation lineage across turn boundaries
         // (subagent wakeups, queued follow-ups, system turns) so delegating or pausing
@@ -1620,14 +1717,23 @@ impl OrchestratorEngine {
         }
         if !interactive {
             if let Some(block) = reserve.block {
-                return Err(self
-                    .background_reserve_deferral_error(
-                        &thread.id,
-                        &redacted_prompt,
+                let input = match queued.and_then(|q| q.input) {
+                    Some(input) => RetryInput::Stored(input),
+                    None => RetryInput::Pending {
+                        prompt: &redacted_prompt,
                         created_by,
-                        block,
-                    )
-                    .await?);
+                        fresh_context,
+                    },
+                };
+                self.schedule_quota_retry(
+                    &thread,
+                    input,
+                    queued.map(|q| q.claim),
+                    delegated_driver,
+                    Utc::now() + Duration::seconds(60),
+                )
+                .await?;
+                return Err(EngineError::QuotaDeferred(block));
             }
         }
         let mut bound_account_id = reserve.account_id;
@@ -1638,13 +1744,32 @@ impl OrchestratorEngine {
             CreatedBy::Agent => MessageRole::Assistant,
             _ => MessageRole::User,
         };
-        let user_msg = self
-            .db
-            .append_message(&thread.id, role, created_by, &redacted_prompt, json!({}))
-            .await?;
-        self.emit_ws(WsServerEvent::MessageAppended {
-            message: user_msg.clone(),
-        });
+        let user_msg = match queued.and_then(|q| q.input) {
+            Some(input) => input.clone(),
+            None => {
+                let message = self
+                    .db
+                    .append_message_with_claim(
+                        &thread.id,
+                        role,
+                        created_by,
+                        &redacted_prompt,
+                        json!({}),
+                        queued.map(|q| q.claim),
+                    )
+                    .await?;
+                self.emit_ws(WsServerEvent::MessageAppended {
+                    message: message.clone(),
+                });
+                message
+            }
+        };
+        // A deferred dispatch and a later successful dispatch share the same transcript
+        // input. Each durable claim gets its own usage receipt.
+        let mut usage_key = format!("engine-turn:{}:{}", thread.id, user_msg.seq);
+        if let Some(queued) = queued {
+            usage_key.push_str(&format!(":{}:{}", queued.claim.id, queued.claim.attempts));
+        }
 
         // Pre-send auto-compaction check (Layer 4 Continuity).
         let util_pct = (thread.context_tokens_used.saturating_mul(100))
@@ -1675,6 +1800,9 @@ impl OrchestratorEngine {
         self.db
             .update_thread_state(&thread.id, WorkState::Working)
             .await?;
+        if thread.rate_limit_reset_at.is_some() {
+            self.db.set_thread_rate_limit(&thread.id, None).await?;
+        }
         let mut turn_state_guard = TurnStateGuard {
             db: self.db.clone(),
             slot: Arc::clone(&slot),
@@ -2020,9 +2148,16 @@ impl OrchestratorEngine {
                 .evaluate_provider_reserve(&req.provider, binding)
                 .await?;
             if let Some(block) = current.block {
-                return Err(self
-                    .background_reserve_deferral_error(&thread.id, &req.prompt, created_by, block)
-                    .await?);
+                self.schedule_quota_retry(
+                    &thread,
+                    RetryInput::Stored(&user_msg),
+                    queued.map(|q| q.claim),
+                    delegated_driver,
+                    Utc::now() + Duration::seconds(60),
+                )
+                .await?;
+                turn_state_guard.disarm();
+                return Err(EngineError::QuotaDeferred(block));
             }
             bound_account_id = current.account_id;
         }
@@ -2105,19 +2240,24 @@ impl OrchestratorEngine {
                     let _guard = redactor_for_takeover.lock().expect("stream redactor lock");
                     output_cancelled_for_takeover.store(true, Ordering::SeqCst);
                 }
-                // A running poll may finish during abort. Joining recovers its actual outcome.
+                self.mcp_sessions.revoke(&mcp_token);
                 execution.as_mut().abort();
-                (execution.as_mut().await, true)
+                // Preserve a final poll's receipt if it returns promptly. A blocked
+                // synchronous adapter must not keep the thread lease or its MCP token.
+                const FINAL_POLL_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+                (tokio::time::timeout(FINAL_POLL_GRACE, execution.as_mut()).await.ok(), true)
             }
-            result = execution.as_mut() => (result, false)
+            result = execution.as_mut() => (Some(result), false)
         };
         let completed = match joined {
-            Ok(result) => Some(result),
-            Err(err) if cancel_signalled && err.is_cancelled() => None,
-            Err(err) => Some(Err(ProviderError::ExecutionFailed {
+            Some(Ok(result)) => Some(result),
+            Some(Err(err)) if cancel_signalled && err.is_cancelled() => None,
+            Some(Err(err)) => Some(Err(ProviderError::ExecutionFailed {
                 provider: execution_provider_label,
                 message: format!("provider execution task failed: {err}"),
-            })),
+            }
+            .into())),
+            None => None,
         };
         // P0-1: flush redaction holdback only when execution itself completed. A takeover
         // must discard held-back provider text rather than emitting it after cancellation.
@@ -2144,7 +2284,7 @@ impl OrchestratorEngine {
                     &agent.id,
                     &thread,
                     child_task.as_ref().map(|task| task.id.as_str()),
-                    user_msg.seq,
+                    &usage_key,
                     &execution_evidence,
                     UnavailableUsageCause::CancelledBeforeCompletion,
                 )
@@ -2203,7 +2343,7 @@ impl OrchestratorEngine {
                         &agent.id,
                         &thread,
                         child_task.as_ref().map(|task| task.id.as_str()),
-                        user_msg.seq,
+                        &usage_key,
                         None,
                         &outcome.provider,
                         &outcome.model,
@@ -2217,19 +2357,24 @@ impl OrchestratorEngine {
                     .insert_usage_ledger_entry(&usage_entry)
                     .await?;
             } else if let Err(err) = &result {
-                let failure_kind = match err {
-                    ProviderError::UsageLimitExceeded { .. } => "usage_limit_exceeded",
-                    ProviderError::SessionExpired { .. } => "session_expired",
-                    _ => "execution_failed",
+                let cause = match err {
+                    EngineError::QuotaDeferred(_) => UnavailableUsageCause::QuotaDeferred,
+                    EngineError::Provider(ProviderError::UsageLimitExceeded { .. }) => {
+                        UnavailableUsageCause::TerminalProviderError("usage_limit_exceeded")
+                    }
+                    EngineError::Provider(ProviderError::SessionExpired { .. }) => {
+                        UnavailableUsageCause::TerminalProviderError("session_expired")
+                    }
+                    _ => UnavailableUsageCause::TerminalProviderError("execution_failed"),
                 };
                 let _ = self
                     .record_unavailable_usage_if_dispatched(
                         &agent.id,
                         &thread,
                         child_task.as_ref().map(|task| task.id.as_str()),
-                        user_msg.seq,
+                        &usage_key,
                         &execution_evidence,
-                        UnavailableUsageCause::TerminalProviderError(failure_kind),
+                        cause,
                     )
                     .await?;
             }
@@ -2302,6 +2447,15 @@ impl OrchestratorEngine {
                     .structured_output
                     .as_ref()
                     .map(|val| turn_redaction.redact_json(val));
+                let mut metadata = json!({
+                    "provider": used_provider,
+                    "model": used_model,
+                    "resumed": resp.resumed_existing_session,
+                    "structured_output": safe_structured_output,
+                });
+                if queued.is_some() {
+                    metadata["in_reply_to"] = json!(user_msg.id);
+                }
                 let assistant_msg = self
                     .db
                     .append_message(
@@ -2309,12 +2463,7 @@ impl OrchestratorEngine {
                         MessageRole::Assistant,
                         CreatedBy::Agent,
                         &safe_reply,
-                        json!({
-                            "provider": used_provider,
-                            "model": used_model,
-                            "resumed": resp.resumed_existing_session,
-                            "structured_output": safe_structured_output,
-                        }),
+                        metadata,
                     )
                     .await?;
                 self.emit_ws(WsServerEvent::MessageAppended {
@@ -2329,7 +2478,7 @@ impl OrchestratorEngine {
                         &agent.id,
                         &thread,
                         child_task.as_ref().map(|task| task.id.as_str()),
-                        user_msg.seq,
+                        &usage_key,
                         Some(assistant_msg.seq),
                         &used_provider,
                         &used_model,
@@ -2427,17 +2576,38 @@ impl OrchestratorEngine {
 
                 Ok(assistant_msg)
             }
-            Err(ProviderError::UsageLimitExceeded {
+            Err(EngineError::QuotaDeferred(block)) => {
+                self.record_unavailable_usage_if_dispatched(
+                    &agent.id,
+                    &thread,
+                    child_task.as_ref().map(|task| task.id.as_str()),
+                    &usage_key,
+                    &execution_evidence,
+                    UnavailableUsageCause::QuotaDeferred,
+                )
+                .await?;
+                self.schedule_quota_retry(
+                    &thread,
+                    RetryInput::Stored(&user_msg),
+                    queued.map(|q| q.claim),
+                    delegated_driver,
+                    Utc::now() + Duration::seconds(60),
+                )
+                .await?;
+                turn_state_guard.disarm();
+                Err(EngineError::QuotaDeferred(block))
+            }
+            Err(EngineError::Provider(ProviderError::UsageLimitExceeded {
                 provider,
                 resets_at,
                 message,
-            }) => {
+            })) => {
                 let _ = self
                     .record_unavailable_usage_if_dispatched(
                         &agent.id,
                         &thread,
                         child_task.as_ref().map(|task| task.id.as_str()),
-                        user_msg.seq,
+                        &usage_key,
                         &execution_evidence,
                         UnavailableUsageCause::TerminalProviderError("usage_limit_exceeded"),
                     )
@@ -2445,27 +2615,26 @@ impl OrchestratorEngine {
                 // Schedule durable system-authored auto-recovery (NEVER masquerading as user).
                 let retry_at = resets_at.unwrap_or_else(|| Utc::now() + Duration::minutes(5))
                     + Duration::seconds(30);
-                self.db
-                    .update_thread_state(&thread.id, WorkState::RateLimitWaiting)
-                    .await?;
+                // Human limits schedule a system wake. Background work resumes its own
+                // input, including any delegated verification step that owns the turn.
+                let input = if interactive {
+                    RetryInput::Pending {
+                        prompt: "Continue where you left off.",
+                        created_by: CreatedBy::System,
+                        fresh_context: false,
+                    }
+                } else {
+                    RetryInput::Stored(&user_msg)
+                };
+                self.schedule_quota_retry(
+                    &thread,
+                    input,
+                    queued.map(|q| q.claim),
+                    delegated_driver,
+                    retry_at,
+                )
+                .await?;
                 turn_state_guard.disarm();
-                self.db
-                    .set_thread_rate_limit(&thread.id, Some(retry_at))
-                    .await?;
-                self.set_agent_status(&agent.id, AgentStatus::RateLimitWaiting, &thread.id)
-                    .await?;
-                self.db
-                    .enqueue_outbox(
-                        OutboxKind::RetryRateLimit,
-                        json!({
-                            "thread_id": thread.id,
-                            "provider": provider,
-                            "created_by": "system",
-                            "prompt": "Continue where you left off."
-                        }),
-                        Some(retry_at),
-                    )
-                    .await?;
                 Err(EngineError::Provider(ProviderError::UsageLimitExceeded {
                     provider,
                     resets_at,
@@ -2478,7 +2647,7 @@ impl OrchestratorEngine {
                         &agent.id,
                         &thread,
                         child_task.as_ref().map(|task| task.id.as_str()),
-                        user_msg.seq,
+                        &usage_key,
                         &execution_evidence,
                         UnavailableUsageCause::TerminalProviderError("execution_failed"),
                     )
@@ -2489,7 +2658,7 @@ impl OrchestratorEngine {
                 turn_state_guard.disarm();
                 self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &thread.id)
                     .await?;
-                Err(EngineError::Provider(other))
+                Err(other)
             }
         }
     }
@@ -2836,7 +3005,61 @@ impl OrchestratorEngine {
         task_id: &str,
         repo_key: &str,
     ) -> EngineResult<()> {
-        match self.run_closed_loop_inner(task_id, repo_key).await {
+        self.drive_delegated_child(task_id, repo_key, None).await
+    }
+
+    async fn resume_queued_delegation(
+        self: &Arc<Self>,
+        task_id: &str,
+        claim: &OutboxEffect,
+    ) -> EngineResult<()> {
+        let task = self.db.get_delegated_task(task_id).await?;
+        if claim.payload["thread_id"].as_str() != Some(&task.child_thread_id) {
+            return Err(EngineError::InvalidState(
+                "outbox delegation does not own the queued thread".into(),
+            ));
+        }
+        let parent = self.db.get_thread(&task.parent_thread_id).await?;
+        let repo_key = match parent.repo_path {
+            Some(repo) => repo,
+            None => self.db.get_agent(&parent.agent_id).await?.workspace_path,
+        };
+        self.drive_delegated_child(task_id, &repo_key, Some(claim))
+            .await
+    }
+
+    async fn drive_delegated_child(
+        self: &Arc<Self>,
+        task_id: &str,
+        repo_key: &str,
+        claim: Option<&OutboxEffect>,
+    ) -> EngineResult<()> {
+        let task = self.db.get_delegated_task(task_id).await?;
+        // A reclaimed job waits for any live verification of this same child.
+        let slot = self.turn_slot(&task.child_thread_id);
+        let _driver_guard = slot.delegated_driver.lock().await;
+        if let Some(claim) = claim {
+            if self.db.current_outbox_claim(claim).await?.is_none() {
+                return Ok(());
+            }
+            let current = self.db.get_delegated_task(task_id).await?;
+            if current.work_state != WorkState::Working
+                || claim.payload["verification_attempt"].as_u64()
+                    != Some(u64::from(current.retry_count))
+            {
+                return Ok(());
+            }
+            // The daemon may have restarted since the child was deferred.
+            let paths =
+                opensui_missions::driver::normalize_target_lock_paths(&current.target_paths);
+            if let Err(err) = self.path_locks.acquire(repo_key, task_id, &paths) {
+                let safe = self.redaction().redact_text(&err.to_string());
+                return self
+                    .fail_delegated_task_terminally(task_id, repo_key, &safe)
+                    .await;
+            }
+        }
+        match self.run_closed_loop_inner(task_id, repo_key, claim).await {
             Ok(()) => Ok(()),
             Err(err) => {
                 let safe = self.redaction().redact_text(&err.to_string());
@@ -2921,6 +3144,7 @@ impl OrchestratorEngine {
         self: &Arc<Self>,
         task_id: &str,
         repo_key: &str,
+        mut queued: Option<&OutboxEffect>,
     ) -> EngineResult<()> {
         let mut task = self.db.get_delegated_task(task_id).await?;
         let child_thread = self.db.get_thread(&task.child_thread_id).await?;
@@ -2934,7 +3158,7 @@ impl OrchestratorEngine {
             .unwrap_or_else(|| PathBuf::from(&agent.workspace_path));
 
         let mut prompt = task.task_prompt.clone();
-        let mut attempt: u32 = 0;
+        let mut attempt = task.retry_count;
 
         loop {
             // Check cancellation before starting/retrying.
@@ -2955,11 +3179,36 @@ impl OrchestratorEngine {
                 return Ok(());
             }
 
-            let reply = match self
-                .execute_turn(&child_thread.id, &prompt, CreatedBy::System, attempt == 0)
+            let driver = Some(DelegatedAttempt {
+                task_id,
+                index: attempt,
+            });
+            let result = if let Some(claim) = queued.take() {
+                self.execute_queued_turn(claim, driver).await
+            } else {
+                let slot = self.turn_slot(&child_thread.id);
+                let guard = slot.lease.clone().lock_owned().await;
+                self.execute_turn_with_lease(
+                    &child_thread.id,
+                    &prompt,
+                    CreatedBy::System,
+                    attempt == 0,
+                    slot,
+                    guard,
+                    None,
+                    None,
+                    driver,
+                )
                 .await
-            {
-                Ok(m) => m,
+                .map(Some)
+            };
+            let reply = match result {
+                Ok(Some(reply)) => reply,
+                Ok(None)
+                | Err(EngineError::QuotaDeferred(_))
+                | Err(EngineError::Provider(ProviderError::UsageLimitExceeded { .. })) => {
+                    return Ok(())
+                }
                 Err(e) => {
                     self.path_locks.release(repo_key, task_id);
                     let safe_err = self.redaction().redact_text(&e.to_string());
@@ -3381,7 +3630,14 @@ Reasons: {}",
                 false,
             )
             .await;
-        if wake_result.is_ok() {
+        if matches!(
+            &wake_result,
+            Ok(_)
+                | Err(EngineError::QuotaDeferred(_))
+                | Err(EngineError::Provider(
+                    ProviderError::UsageLimitExceeded { .. }
+                ))
+        ) {
             self.db.complete_outbox(&effect.id).await?;
         }
         wake_result?;

@@ -647,6 +647,10 @@ fn copy_regular_auth_file(src: &Path, dst: &Path, redaction: &RedactionRegistry)
         return;
     };
     register_auth_file_secrets(&bytes, redaction);
+    write_sandbox_auth_file(dst, &bytes);
+}
+
+fn write_sandbox_auth_file(dst: &Path, bytes: &[u8]) {
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -658,7 +662,7 @@ fn copy_regular_auth_file(src: &Path, dst: &Path, redaction: &RedactionRegistry)
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     if let Ok(mut f) = opts.open(dst) {
-        let _ = f.write_all(&bytes);
+        let _ = f.write_all(bytes);
     }
 }
 
@@ -699,16 +703,7 @@ fn copy_sanitized_claude_json(src: &Path, dst: &Path, redaction: &RedactionRegis
         return;
     };
     register_auth_file_secrets(&serialized, redaction);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    if let Ok(mut f) = opts.open(dst) {
-        let _ = f.write_all(&serialized);
-    }
+    write_sandbox_auth_file(dst, &serialized);
 }
 
 fn sandbox_home_base_dir() -> PathBuf {
@@ -3225,6 +3220,23 @@ impl ProviderAdapter for LocalOpenAiAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_claude_state_is_copied_without_a_credentials_file() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("host/.claude/.claude.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(
+            &state,
+            r#"{"hasCompletedOnboarding":true,"hooks":{"fixture":[]}}"#,
+        )
+        .unwrap();
+        let destination = root.path().join("sandbox/.claude/.claude.json");
+        copy_sanitized_claude_json(&state, &destination, &RedactionRegistry::new());
+        let copy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(destination).unwrap()).unwrap();
+        assert_eq!(copy, serde_json::json!({"hasCompletedOnboarding":true}));
+    }
 
     #[test]
     fn cli_status_does_not_turn_local_disk_exhaustion_or_assistant_text_into_quota_failover() {

@@ -1041,15 +1041,27 @@ async fn provider_instance_reserve_uses_verified_identity_not_best_headroom() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn human_takeover_preempts_turn_with_zero_post_takeover_commits() {
-    finish_provider_poll_after_takeover(false).await;
+    finish_provider_poll_after_takeover(FinalPoll::Complete).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_provider_error_during_takeover_is_recorded_once() {
-    finish_provider_poll_after_takeover(true).await;
+    finish_provider_poll_after_takeover(FinalPoll::Fail).await;
 }
 
-async fn finish_provider_poll_after_takeover(terminal_error: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_provider_poll_releases_the_thread_after_takeover() {
+    finish_provider_poll_after_takeover(FinalPoll::Stall).await;
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FinalPoll {
+    Complete,
+    Fail,
+    Stall,
+}
+
+async fn finish_provider_poll_after_takeover(final_poll: FinalPoll) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_repo(&repo);
@@ -1058,6 +1070,7 @@ async fn finish_provider_poll_after_takeover(terminal_error: bool) {
     let (provider_started_tx, mut provider_started_rx) = tokio::sync::mpsc::unbounded_channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let release_rx = Mutex::new(release_rx);
+    let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
     providers.register(Arc::new(MockProviderAdapter::new(
         "mock",
         "Mock",
@@ -1073,7 +1086,8 @@ async fn finish_provider_poll_after_takeover(terminal_error: bool) {
             if let Some(on_delta) = &req.on_delta {
                 on_delta("late post-takeover provider output".into());
             }
-            if terminal_error {
+            delta_tx.send(()).unwrap();
+            if final_poll == FinalPoll::Fail {
                 return Err(opensui_acp::ProviderError::ExecutionFailed {
                     provider: "mock".into(),
                     message: "private fixture failure".into(),
@@ -1112,8 +1126,25 @@ async fn finish_provider_poll_after_takeover(terminal_error: bool) {
         .await
         .unwrap();
 
-    release_tx.send(()).unwrap();
-    let outcome = turn.await.unwrap();
+    let outcome = if final_poll == FinalPoll::Stall {
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), turn)
+            .await
+            .expect("takeover held the thread while the provider was stuck")
+            .unwrap();
+        assert_eq!(
+            db.get_thread(&thread.id).await.unwrap().work_state,
+            WorkState::Idle
+        );
+        release_tx.send(()).unwrap();
+        outcome
+    } else {
+        release_tx.send(()).unwrap();
+        turn.await.unwrap()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), delta_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         outcome.is_err(),
         "preempted turn must not succeed after takeover"
@@ -1148,11 +1179,14 @@ async fn finish_provider_poll_after_takeover(terminal_error: bool) {
     let output = sqlx::Row::get::<i64, _>(usage_row, "output_tokens");
     let raw_metadata = sqlx::Row::get::<String, _>(usage_row, "metadata_json");
     let metadata: serde_json::Value = serde_json::from_str(&raw_metadata).unwrap();
-    if terminal_error {
+    if final_poll == FinalPoll::Fail {
         assert_eq!((status.as_str(), input, output), ("UNAVAILABLE", 0, 0));
         assert_eq!(metadata["terminal_provider_error"], true);
         assert_eq!(metadata["failure_kind"], "execution_failed");
         assert!(!raw_metadata.contains("private fixture failure"));
+    } else if final_poll == FinalPoll::Stall {
+        assert_eq!((status.as_str(), input, output), ("UNAVAILABLE", 0, 0));
+        assert_eq!(metadata["cancelled_before_completion"], true);
     } else {
         assert_eq!((status.as_str(), input, output), ("COMPLETE", 128, 48));
         assert_eq!(metadata["discarded_by_takeover"], true);
@@ -2089,6 +2123,18 @@ async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
                 .execute_turn(&thread.id, scenario, CreatedBy::System, false)
                 .await
                 .unwrap_err();
+            assert!(matches!(
+                error,
+                opensui_engine::EngineError::QuotaDeferred(_)
+            ));
+            assert_eq!(
+                db.get_thread(&thread.id).await.unwrap().work_state,
+                WorkState::RateLimitWaiting
+            );
+            assert_eq!(
+                db.get_agent(&agent.id).await.unwrap().status,
+                AgentStatus::RateLimitWaiting
+            );
             assert!(
                 error.to_string().contains("current quota snapshot"),
                 "{scenario}: {error}"
@@ -2112,9 +2158,10 @@ async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
     // Age the executing account's evidence while its first provider attempt is in flight.
     expire.store(true, std::sync::atomic::Ordering::SeqCst);
     let running = engine.clone();
+    let primary_id = primary.id.clone();
     let turn = tokio::spawn(async move {
         running
-            .execute_turn(&primary.id, "resume", CreatedBy::Routine, false)
+            .execute_turn(&primary_id, "resume", CreatedBy::Routine, false)
             .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(3), started_rx.recv())
@@ -2135,6 +2182,222 @@ async fn metered_primary_and_backup_wait_for_their_own_current_quota() {
         "{error}"
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    let input = db
+        .list_messages(&primary.id, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|msg| msg.content == "resume")
+        .unwrap();
+    assert_eq!(input.created_by, CreatedBy::Routine);
+    let retry_id: String = sqlx::query_scalar("SELECT id FROM outbox_effects WHERE status='PENDING' AND json_extract(payload_json,'$.input_message_id') = ?")
+        .bind(&input.id).fetch_one(db.pool()).await.unwrap();
+    // Each delivery uses the production queue handler. Passing the ordinary failure
+    // limit must leave this exact job pending while the account observation is stale.
+    for _ in 0..6 {
+        deliver_quota_retry(&engine, &db, &retry_id).await;
+        assert_eq!(
+            db.get_thread(&primary.id).await.unwrap().work_state,
+            WorkState::RateLimitWaiting
+        );
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    engine.ingest_quota_snapshot(snapshot()).await.unwrap();
+    deliver_quota_retry(&engine, &db, &retry_id).await;
+    let final_thread = db.get_thread(&primary.id).await.unwrap();
+    assert_eq!(final_thread.work_state, WorkState::Idle);
+    assert!(final_thread.rate_limit_reset_at.is_none());
+    let status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id = ?")
+        .bind(&retry_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "DONE");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert_eq!(
+        db.list_messages(&primary.id, 0, 100)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|msg| msg.content == "resume")
+            .count(),
+        1
+    );
+    let usage_key = format!("engine-turn:{}:{}", primary.id, input.seq);
+    let receipts: Vec<(String,String)> = sqlx::query_as("SELECT usage_status, metadata_json FROM usage_ledger WHERE dedupe_key = ? OR dedupe_key LIKE ? ORDER BY occurred_at")
+        .bind(&usage_key).bind(format!("{usage_key}:%")).fetch_all(db.pool()).await.unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].0, "UNAVAILABLE");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&receipts[0].1).unwrap()
+            ["quota_deferred_after_dispatch"],
+        true
+    );
+    assert_eq!(receipts[1].0, "COMPLETE");
+
+    // Change evidence exactly between input persistence and credential injection.
+    sqlx::query("CREATE TRIGGER age_quota_on_input AFTER INSERT ON thread_messages WHEN NEW.content = 'late gate' BEGIN UPDATE quota_snapshots SET checked_at='2001-01-01T00:00:00+00:00' WHERE provider_account_id='metered-account'; END")
+        .execute(db.pool()).await.unwrap();
+    let err = engine
+        .execute_turn(&primary.id, "late gate", CreatedBy::Routine, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, opensui_engine::EngineError::QuotaDeferred(_)));
+    let late = db
+        .list_messages(&primary.id, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|msg| msg.content == "late gate")
+        .unwrap();
+    let job: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE json_extract(payload_json,'$.input_message_id') = ?",
+    )
+    .bind(&late.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    engine.ingest_quota_snapshot(snapshot()).await.unwrap();
+    deliver_quota_retry(&engine, &db, &job).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(
+        db.list_messages(&primary.id, 0, 100)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|msg| msg.content == "late gate")
+            .count(),
+        1
+    );
+    // Recover a text-only, pre-append job and redeliver its claim after the reply
+    // was committed. Both deliveries must refer to the same durable input.
+    let early_job: String = sqlx::query_scalar("SELECT id FROM outbox_effects WHERE json_extract(payload_json, '$.thread_id')=? AND json_extract(payload_json, '$.prompt')='no observations'")
+        .bind(&primary.id).fetch_one(db.pool()).await.unwrap();
+    deliver_quota_retry(&engine, &db, &early_job).await;
+    sqlx::query("UPDATE outbox_effects SET status='PENDING' WHERE id=?")
+        .bind(&early_job)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    deliver_quota_retry(&engine, &db, &early_job).await;
+    let messages = db.list_messages(&primary.id, 0, 100).await.unwrap();
+    let early: Vec<_> = messages
+        .iter()
+        .filter(|msg| msg.content == "no observations")
+        .collect();
+    assert_eq!(early.len(), 1);
+    assert_eq!(early[0].created_by, CreatedBy::System);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 7);
+}
+
+async fn deliver_quota_retry(engine: &Arc<OrchestratorEngine>, db: &Database, id: &str) {
+    sqlx::query("UPDATE outbox_effects SET run_after = '2000-01-01T00:00:00Z' WHERE id = ?")
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let claim = db
+        .claim_due_outbox(1)
+        .await
+        .unwrap()
+        .pop()
+        .expect("quota retry must remain pending");
+    assert_eq!(claim.id, id);
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+}
+
+#[tokio::test]
+async fn quota_deferred_delegation_resumes_verification_and_parent_delivery_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_str().unwrap();
+    let state = tmp.path().join("state.sqlite");
+    let boot = |db| {
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(MockProviderAdapter::new(
+            "mock",
+            "Mock",
+            vec!["mock-model".into()],
+            Arc::new(|req| Ok(structured_response(&req, true))),
+        )));
+        OrchestratorEngine::new(
+            db,
+            registry,
+            tmp.path().join("worktrees"),
+            RedactionRegistry::new(),
+            None,
+        )
+    };
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    let (_, parent) = agent_and_thread(&engine, repo_path).await;
+    let quota = |used| reserve_test_snapshot("mock", "child-meter", used, "child@example.test");
+    engine.ingest_quota_snapshot(quota(95.0)).await.unwrap();
+    let task = engine
+        .spawn_delegated_task(
+            &parent.id,
+            DelegateTaskRequest {
+                client_request_id: Some("child-quota-recovery".into()),
+                title: "verify deferred child".into(),
+                task: "return structured evidence".into(),
+                role: DelegationRole::Implementation,
+                target: None,
+                isolation: IsolationMode::Shared,
+                base_ref: None,
+                target_paths: vec!["src/core".into()],
+                verify_command: None,
+                max_retries: 0,
+                requested_access_policy: None,
+                output_schema: Some(opensui_missions::default_worker_output_schema()),
+                mode: DelegationMode::Wait,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(task.work_state, WorkState::Working);
+    assert_eq!(
+        db.get_thread(&task.child_thread_id)
+            .await
+            .unwrap()
+            .work_state,
+        WorkState::RateLimitWaiting
+    );
+    let job: String = sqlx::query_scalar("SELECT id FROM outbox_effects WHERE status='PENDING' AND json_extract(payload_json,'$.delegated_task_id')=?")
+        .bind(&task.id).fetch_one(db.pool()).await.unwrap();
+    drop(engine);
+    drop(db);
+
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = boot(db.clone());
+    deliver_quota_retry(&engine, &db, &job).await;
+    assert_eq!(
+        db.get_delegated_task(&task.id).await.unwrap().work_state,
+        WorkState::Working
+    );
+    engine.ingest_quota_snapshot(quota(10.0)).await.unwrap();
+    deliver_quota_retry(&engine, &db, &job).await;
+    let task = db.get_delegated_task(&task.id).await.unwrap();
+    assert_eq!(task.work_state, WorkState::ResultAvailable);
+    assert!(task.output_json.is_some());
+    assert!(task.delivered_at.is_some());
+    let child_messages = db
+        .list_messages(&task.child_thread_id, 0, 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        child_messages
+            .iter()
+            .filter(|msg| msg.content == task.task_prompt && msg.created_by == CreatedBy::System)
+            .count(),
+        1
+    );
+    assert!(db
+        .list_messages(&parent.id, 0, 20)
+        .await
+        .unwrap()
+        .iter()
+        .any(|msg| msg.created_by == CreatedBy::SubagentWakeup));
 }
 
 async fn captured_identity_survives_completion_mutation(delete_instance: bool) {

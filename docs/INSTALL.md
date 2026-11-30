@@ -44,7 +44,7 @@ After the daemon is running, open the Web UI or desktop app and go to **Settings
 
 Each managed CLI turn gets a private copy of the selected account’s credential files. Signing in to a different account affects subsequent turns. If the provider expires the managed login, sign in again under **Providers & Accounts**. Tokens refreshed inside a running turn stay with that turn.
 
-Background turns on metered providers need quota data from the last five minutes. For a managed account, OpenSUI checks the signed-in account’s own headroom before dispatch, failover, and session retry. If a turn is deferred for missing or stale data, run `opensui quota probe` to request a new reading. Interactive turns remain available.
+Background turns on metered providers need quota data from the last five minutes. For a managed account, OpenSUI checks the signed-in account’s own headroom before dispatch, failover, and session retry. A deferred turn enters the rate-limit waiting state and resumes the same input when headroom is available. If a turn is deferred for missing or stale data, run `opensui quota probe` to request a new reading. Interactive turns remain available.
 
 ### 2. Vault API Keys
 

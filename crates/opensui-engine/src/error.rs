@@ -19,6 +19,8 @@ pub enum EngineError {
     Db(#[from] DbError),
     #[error("provider error: {0}")]
     Provider(#[from] ProviderError),
+    #[error("background turn deferred: {}", .0.reason())]
+    QuotaDeferred(crate::provider_control::ReserveBlock),
     #[error("ACP registry error: {0}")]
     AcpRegistry(#[from] AcpRegistryError),
     #[error("worktree error: {0}")]
