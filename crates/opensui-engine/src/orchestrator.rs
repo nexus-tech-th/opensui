@@ -1510,10 +1510,14 @@ impl OrchestratorEngine {
                 self.execute_queued_turn(effect, None).await.map(|_| ())
             }
             OutboxKind::WakeParent => {
-                if let Some(parent) = effect.payload["thread_id"].as_str() {
-                    self.maybe_wake_parent(parent).await
-                } else {
-                    Ok(())
+                match effect.payload["parent_thread_id"]
+                    .as_str()
+                    .or_else(|| effect.payload["thread_id"].as_str())
+                {
+                    Some(parent) => self.maybe_wake_parent(parent).await,
+                    None => Err(EngineError::InvalidState(
+                        "parent wake missing target thread".into(),
+                    )),
                 }
             }
             _ => Ok(()),
@@ -1536,6 +1540,8 @@ impl OrchestratorEngine {
             Err(err) => {
                 let safe = self.redaction().redact_text(&err.to_string());
                 let retry = if effect.kind == OutboxKind::WakeParent
+                    && (effect.payload["prompt"].is_string()
+                        || effect.payload["input_message_id"].is_string())
                     && (matches!(err, EngineError::PermissionDenied(_))
                         || self
                             .db
