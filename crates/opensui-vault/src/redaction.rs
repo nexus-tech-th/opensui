@@ -90,7 +90,7 @@ impl RedactionRegistry {
         spans
     }
 
-    pub fn redact_text(&self, input: &str) -> String {
+    fn redact_text_atomic(&self, input: &str) -> String {
         // P0 R3f: interval-merged redaction with zero order hazard. Sequential
         // replace-all was unsound: if the built-in `psk=[^\s&]+` regex fired before a
         // registered literal that CONTAINS a psk fragment (`SECRETTOP!psk=abc!`), the
@@ -120,6 +120,13 @@ impl RedactionRegistry {
             cursor = end;
         }
         out.push_str(&input[cursor..]);
+        out
+    }
+
+    pub fn redact_text(&self, input: &str) -> String {
+        let mut streaming = StreamingRedactor::new(self.clone());
+        let mut out = streaming.push(input);
+        out.push_str(&streaming.finish());
         out
     }
 
@@ -229,7 +236,7 @@ fn private_key_header_can_still_complete(fragment: &str) -> bool {
 fn auth_credential_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})")
+        Regex::new(r"(?i)\b(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})")
             .expect("authorization credential regex")
     })
 }
@@ -311,7 +318,7 @@ fn machine_generated_auth_token(token: &str) -> bool {
 fn authorization_assignment_context_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:\[\s*)?["']?authorization["']?(?:\s*\])?\s*(?:=>|:|=)\s*["']?\s*"#)
+        Regex::new(r#"(?i)(?:\[[ \t]*)?["']?authorization["']?(?:[ \t]*\])?[ \t]*(?:=>|:|=)[ \t]*["']?[ \t]*"#)
             .expect("authorization assignment context regex")
     })
 }
@@ -319,7 +326,7 @@ fn authorization_assignment_context_regex() -> &'static Regex {
 fn authorization_method_context_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\(\s*["']authorization["']\s*,\s*["']?\s*"#)
+        Regex::new(r#"(?i)\([ \t]*["']authorization["'][ \t]*,[ \t]*["']?[ \t]*"#)
             .expect("authorization method context regex")
     })
 }
@@ -338,10 +345,22 @@ struct TranscriptLine {
 fn line_ranges(input: &str) -> Vec<TranscriptLine> {
     let mut raw_ranges = Vec::new();
     let mut start = 0;
-    for (idx, byte) in input.bytes().enumerate() {
-        if byte == b'\n' {
+    let bytes = input.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\n' {
             raw_ranges.push((start, idx));
-            start = idx + 1;
+            idx += 1;
+            start = idx;
+        } else if bytes[idx] == b'\r' {
+            raw_ranges.push((start, idx));
+            idx += 1;
+            if idx < bytes.len() && bytes[idx] == b'\n' {
+                idx += 1;
+            }
+            start = idx;
+        } else {
+            idx += 1;
         }
     }
     raw_ranges.push((start, input.len()));
@@ -561,19 +580,20 @@ const KEY_PREFIXES: &[&str] = &[
 /// chunk boundaries (`sk-ab` then `cdef`), so redacting each chunk independently leaks
 /// secret material.
 ///
-/// Streaming line-context design: the redactor keeps a bounded (at most 8 KiB, most
-/// recent bytes only) copy of the current logical line's already-emitted text. That
-/// copy is classification-only context and is never re-emitted; a logical line ends at
-/// `\n`, `\r\n`, or a lone `\r`. Only word-bounded `bearer`, `basic`, and
-/// `authorization` (case-insensitive), `-----BEGIN`, registered-literal prefixes, and
-/// the existing built-in credential prefixes trigger line holdback; substrings such as
-/// `Basically` do not. While a trigger is pending, emission waits for end-of-line and
-/// the one-shot rules are evaluated on `line_context + pending`, with spans mapped onto
-/// only the pending bytes. If the held line exceeds 8 KiB, full-line redaction emits
-/// all but a bounded tail of at least 1 KiB, extended backward to the last trigger word;
-/// ordinary text is flushed rather than destroyed. The residual limitation is a single
-/// credential token longer than that tail. If a nested private-key BEGIN appears while
-/// capped PEM content is being swallowed, the stream never releases again.
+/// Streaming line-context design: logical lines end at `\n`, `\r\n`, or a lone `\r`,
+/// using one shared line definition for one-shot and streaming. Transcript credential
+/// contexts use horizontal whitespace only, so line endings are hard boundaries.
+/// One-shot `redact_text` is defined as one streaming push plus `finish()`. Untriggered
+/// lines stream progressively behind only text that can still become a secret trigger.
+/// Once a word-bounded Bearer/Basic/Authorization trigger, `-----BEGIN`, a built-in
+/// credential prefix, or a registered-literal prefix is present, the rest of that line
+/// is atomic: nothing more emits until the line ending, when complete-line redaction is
+/// applied to context plus held bytes. If a redaction span intersects already-emitted
+/// context, the held part fails closed. No partial flushes of triggered lines occur.
+/// If a triggered line's held part exceeds 64 KiB before its ending, one redaction
+/// marker replaces it and the rest of the line is swallowed; this documented residual
+/// over-redacts long triggered lines but never under-redacts them. PEM remains a
+/// line-level exact-label state machine, and a nested private-key BEGIN never releases.
 ///
 /// In addition, the longest suffix that is a proper prefix of any registered secret
 /// pattern and the trailing contiguous run of non-whitespace characters stay buffered
@@ -606,6 +626,7 @@ pub struct StreamingRedactor {
     /// Once a nested private-key BEGIN is observed inside capped PEM material, no END
     /// marker can prove the stream safe again; swallow permanently.
     pem_swallow_permanent: bool,
+    swallowing_credential_line: bool,
 }
 
 impl StreamingRedactor {
@@ -619,6 +640,7 @@ impl StreamingRedactor {
             swallowing_pem_end_marker: String::new(),
             line_context: String::new(),
             pem_swallow_permanent: false,
+            swallowing_credential_line: false,
         }
     }
 
@@ -680,6 +702,25 @@ impl StreamingRedactor {
         // continuation bytes are conceptually inside the redaction marker. Discard
         // leading non-whitespace until the whitespace terminator proves the token ended.
         let mut chunk = pem_remainder.as_deref().unwrap_or(chunk);
+        let mut line_end_out = String::new();
+        if self.swallowing_credential_line {
+            let bytes = chunk.as_bytes();
+            let end_pos = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
+            let Some(pos) = end_pos else {
+                return line_end_out;
+            };
+            let mut end = pos + 1;
+            if bytes[pos] == b'\r' && bytes.get(end) == Some(&b'\n') {
+                end += 1;
+            }
+            line_end_out.push_str(&chunk[pos..end]);
+            self.note_line_emission(&line_end_out);
+            self.swallowing_credential_line = false;
+            chunk = &chunk[end..];
+            if chunk.is_empty() {
+                return line_end_out;
+            }
+        }
         if self.swallowing_secret_token {
             let skip: usize = chunk
                 .chars()
@@ -722,7 +763,7 @@ impl StreamingRedactor {
                 break;
             }
         }
-        out
+        format!("{line_end_out}{out}")
     }
 
     /// Bounded fail-safe drain for an overlarge pending buffer (P0/P1 R3g). Three cases:
@@ -765,7 +806,7 @@ impl StreamingRedactor {
                     let sentinel_len = core_len + first_ws_len;
                     if self.pending.len() > sentinel_len {
                         let excess: String = self.pending.drain(sentinel_len..).collect();
-                        let emission = self.registry.redact_text(&excess);
+                        let emission = self.registry.redact_text_atomic(&excess);
                         self.note_line_emission(&emission);
                         return emission;
                     }
@@ -848,7 +889,7 @@ impl StreamingRedactor {
             return String::new();
         }
         let drained: String = self.pending.drain(..drain_end).collect();
-        let emission = self.registry.redact_text(&drained);
+        let emission = self.registry.redact_text_atomic(&drained);
         self.note_line_emission(&emission);
         emission
     }
@@ -919,6 +960,7 @@ impl StreamingRedactor {
         self.pem_end_tail.clear();
         self.swallowing_pem_end_marker.clear();
         self.pem_swallow_permanent = false;
+        self.swallowing_credential_line = false;
         if let Some(begin) = unclosed_pem_begin_index(&self.pending) {
             let mut emission = self.redact_pending_prefix(begin);
             self.pending.clear();
@@ -974,7 +1016,11 @@ impl StreamingRedactor {
         let combined = format!("{}{}", self.line_context, self.pending);
         let absolute_end = context_len + emit_len;
         let mut spans = Vec::new();
+        let mut intersects_context = false;
         for (start, end) in self.registry.redaction_spans(&combined) {
+            if start < context_len && end > context_len {
+                intersects_context = true;
+            }
             if end <= context_len || start >= absolute_end {
                 continue;
             }
@@ -996,6 +1042,12 @@ impl StreamingRedactor {
             merged.push((start, end));
         }
         let prefix = &self.pending[..emit_len];
+        if intersects_context {
+            self.pending.drain(..emit_len);
+            let out = "[REDACTED_SECRET]".to_string();
+            self.note_line_emission(&out);
+            return out;
+        }
         let mut out = String::with_capacity(prefix.len());
         let mut cursor = 0usize;
         for (start, end) in merged {
@@ -1026,36 +1078,23 @@ impl StreamingRedactor {
         }
     }
 
-    /// If a trigger-held incomplete line exceeds the bounded line cap, flush ordinary
-    /// text instead of destroying it. At least 1 KiB remains buffered, and the cut is
-    /// extended backward to the last trigger word so a credential/assignment context is
-    /// never split. The emitted part becomes classification-only line context.
+    /// Triggered lines are atomic. If the held part crosses the hard 64 KiB memory
+    /// bound before a line ending, fail closed with one marker and swallow the rest of
+    /// that line. This is over-redaction, never partial credential release.
     fn contain_overlong_credential_line(&mut self) -> Option<String> {
-        const HELD_LINE_CAP: usize = 8 * 1024;
-        const HELD_LINE_TAIL: usize = 1024;
         if self.unclosed_pem_clamp().is_some() {
             return None;
         }
         let line_start = logical_line_start(&self.pending);
         let line = &self.pending[line_start..];
-        if !transcript_trigger_regex().is_match(line)
-            || line.len() + self.line_context.len() <= HELD_LINE_CAP
-        {
+        if !transcript_trigger_regex().is_match(line) || line.len() <= MAX_PENDING_BYTES {
             return None;
         }
-        let mut relative_cut = line.len().saturating_sub(HELD_LINE_TAIL);
-        if let Some(trigger_start) = transcript_trigger_regex()
-            .find_iter(line)
-            .map(|found| found.start())
-            .last()
-        {
-            relative_cut = relative_cut.min(trigger_start);
-        }
-        relative_cut = floor_char_boundary(line, relative_cut);
-        if relative_cut == 0 {
-            return None;
-        }
-        Some(self.redact_pending_prefix(line_start + relative_cut))
+        let mut emission = self.redact_pending_prefix(line_start);
+        self.pending.clear();
+        self.swallowing_credential_line = true;
+        emission.push_str("[REDACTED_SECRET]");
+        Some(emission)
     }
 
     /// If an unclosed PEM block grows beyond the safety cap, truncate it fail-safe:
@@ -1100,7 +1139,19 @@ impl StreamingRedactor {
         // already-emitted line context supplies any prefix emitted before the trigger.
         let line_start = logical_line_start(&self.pending);
         let current_line = &self.pending[line_start..];
-        if transcript_trigger_regex().is_match(current_line) {
+        let registered_or_builtin_trigger = current_line.contains("-----BEGIN")
+            || KEY_PREFIXES
+                .iter()
+                .any(|prefix| current_line.contains(prefix))
+            || {
+                let guard = self.registry.patterns.read().expect("redaction lock");
+                guard.iter().any(|pat| {
+                    !pat.is_empty()
+                        && (current_line.contains(pat.as_str())
+                            || proper_prefix_suffix_len(current_line.as_bytes(), pat.as_bytes()) > 0)
+                })
+            };
+        if transcript_trigger_regex().is_match(current_line) || registered_or_builtin_trigger {
             hold = hold.max(current_line.len());
         }
 
@@ -1644,11 +1695,8 @@ mod tests {
             all.contains("[REDACTED_SECRET]"),
             "suspect overflow must emit a redaction marker"
         );
-        // Stream shape: exactly one marker followed by the terminating whitespace.
-        assert_eq!(
-            all, "[REDACTED_SECRET] ",
-            "unexpected stream shape: {all:?}"
-        );
+        // Triggered lines are atomic: the marker is the whole output until a line ending.
+        assert_eq!(all, "[REDACTED_SECRET]", "unexpected stream shape: {all:?}");
     }
 
     /// P1 R3g: the post-drain memory bound is unconditional — even when a small benign
@@ -1697,40 +1745,15 @@ mod tests {
         );
     }
 
-    /// P0 R3f probe 2: Unicode whitespace introducers. Rust regex `\s` accepts vertical
-    /// tab U+000B and NBSP U+00A0, so the introducer holdback must classify whitespace
-    /// with `char::is_whitespace` — ASCII-only scanning would emit the introducer and
-    /// leak the token that follows.
+    /// Transcript Bearer/Basic rules deliberately accept horizontal whitespace only.
+    /// Vertical tab and NBSP do not form transcript credentials or cross logical lines.
     #[test]
-    fn streaming_redactor_unicode_whitespace_introducer_never_leaks_token() {
+    fn streaming_redactor_unicode_whitespace_is_not_horizontal_auth_whitespace() {
         let token = "abcdef1234567890";
         for introducer in ["Bearer\u{000b}", "Bearer\u{00a0}"] {
             let reg = RedactionRegistry::new();
-            let mut redactor = StreamingRedactor::new(reg);
-            let mut all = String::new();
-            for chunk in [introducer, token, " "] {
-                let out = redactor.push(chunk);
-                assert!(
-                    !out.contains(token),
-                    "raw token emitted after {introducer:?}: {out:?}"
-                );
-                all.push_str(&out);
-                if !all.contains("[REDACTED_SECRET]") {
-                    assert!(
-                        !all.contains("Bearer"),
-                        "introducer emitted ahead of token for {introducer:?}: {all:?}"
-                    );
-                }
-            }
-            all.push_str(&redactor.finish());
-            assert!(
-                !all.contains(token),
-                "reassembled stream leaks token for {introducer:?}: {all:?}"
-            );
-            assert!(
-                all.contains("[REDACTED_SECRET]"),
-                "unicode-whitespace bearer token not redacted for {introducer:?}: {all:?}"
-            );
+            let input = format!("{introducer}{token} ");
+            assert_eq!(reg.redact_text(&input), input);
         }
     }
 
@@ -2441,6 +2464,104 @@ SECRETKEYMATERIAL123456
             "encoded registered literal leaked after overflow: {out:?}"
         );
         assert!(out.contains("[REDACTED_SECRET]"), "{out:?}");
+    }
+
+    fn random_chunked_output(reg: &RedactionRegistry, input: &str, seed: u64) -> String {
+        let mut state = seed.max(1);
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let boundaries: Vec<usize> = input
+            .char_indices()
+            .map(|(idx, _)| idx)
+            .chain(std::iter::once(input.len()))
+            .collect();
+        let mut redactor = StreamingRedactor::new(reg.clone());
+        let mut out = String::new();
+        let mut pos = 0usize;
+        while pos + 1 < boundaries.len() {
+            let step = 1 + (random() as usize % 13);
+            let next = (pos + step).min(boundaries.len() - 1);
+            out.push_str(&redactor.push(&input[boundaries[pos]..boundaries[next]]));
+            pos = next;
+        }
+        out.push_str(&redactor.finish());
+        out
+    }
+
+    #[test]
+    fn randomized_chunking_matches_one_shot_for_vectors_and_mixed_lines() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/testing/playbook-secret-guard-vectors.json"
+        ))
+        .expect("shared secret guard vectors must parse");
+        let reg = RedactionRegistry::new();
+        reg.register_secret("multiline\nregistered-secret-value");
+        for polarity in ["positive", "negative"] {
+            for value in vectors["transcript_redaction"][polarity]
+                .as_array()
+                .expect("transcript vectors")
+            {
+                let input = value.as_str().unwrap();
+                let expected = reg.redact_text(input);
+                for seed in 1..=200u64 {
+                    assert_eq!(
+                        random_chunked_output(&reg, input, seed),
+                        expected,
+                        "random chunking seed {seed} mismatch for {input:?}"
+                    );
+                }
+            }
+        }
+        let pem = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\ntail";
+        let multiline_literal = "prefix multiline\nregistered-secret-value suffix";
+        let cases = [
+            "basic password\nsuffix",
+            "basic Authorization\nsuffix",
+            "Bearer abcdefgh\rnote: tail",
+            "Authorization: \rBearer qzwfjrlpxvmc suffix",
+            "note: Bearer qzwfjrlpxvmc\rAuthorization: Bearer abcdef1234\rplain",
+            pem,
+            multiline_literal,
+        ];
+        for input in cases {
+            let expected = reg.redact_text(input);
+            for seed in 1..=200u64 {
+                assert_eq!(
+                    random_chunked_output(&reg, input, seed + 10_000),
+                    expected,
+                    "random chunking seed {seed} mismatch for {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn triggered_lines_emit_at_line_end_and_cap_fails_closed() {
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg.clone());
+        assert_eq!(redactor.push("Bearer ordinary documentation words"), "");
+        let emitted = redactor.push("\nnext");
+        assert!(
+            emitted.starts_with("Bearer ordinary documentation words\n"),
+            "triggered ordinary line must emit at its line ending: {emitted:?}"
+        );
+
+        let long = format!("Bearer {}", "x".repeat(66_000));
+        let mut redactor = StreamingRedactor::new(reg);
+        let mut out = redactor.push(&long);
+        out.push_str(&redactor.finish());
+        assert_eq!(out, "[REDACTED_SECRET]");
+        assert!(!out.contains("xxxx"));
+
+        let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+        let mut out = redactor.push(&long);
+        out.push_str(&redactor.push("\nsuffix"));
+        out.push_str(&redactor.finish());
+        assert_eq!(out, "[REDACTED_SECRET]\nsuffix");
     }
 
     #[test]
