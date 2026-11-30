@@ -72,7 +72,7 @@ export interface ActivePairingSession {
   approvedDeviceId: string | null;
 }
 
-export type PairingEndReason = 'expired' | 'stopped' | 'paired' | 'disconnected';
+export type PairingEndReason = 'expired' | 'stopped' | 'paired' | 'disconnected' | 'rejected';
 
 export interface PairingSessionEnd {
   reason: PairingEndReason;
@@ -754,9 +754,11 @@ function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceSt
         return workspaceReducer(next, { type: 'end-pairing', reason: 'disconnected', deviceId: context.device_id });
       }
       if (approved) {
-        next = workspaceReducer(next, { type: 'pairing-device-approved', deviceId: context.device_id });
+        return workspaceReducer(next, { type: 'pairing-device-approved', deviceId: context.device_id });
       }
-      return next;
+      const record = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+      const daemonEnded = record.expired === true || record.reason === 'this pairing session already ended';
+      return workspaceReducer(next, { type: 'end-pairing', reason: daemonEnded ? 'expired' : 'rejected', deviceId: context.device_id });
     }
     case 'mission_updated': {
       const incoming = normalizeMissionSummary(event.mission);

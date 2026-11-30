@@ -43,6 +43,7 @@ pub use push::{
 pub use relay_client::{
     derive_relay_mailbox_id, device_pairing_proof_message, jittered_reconnect_delay,
     paired_device_resume_psk, BoxedConnectFuture, PairingApprovalHandler,
+    PairingEnrollmentOutcomeHandler,
     ProvenPairingClientHelloV1, ReconnectClientHelloV1, RelayClient, RelayClientConfig,
     RelayHostConnection, RelayPairingExchange, RelayPeerClient, RelayPeerSession, RelayRpcExchange,
     RelayRpcHandler, RemotePairingApprovalRequest, SecureClientHelloV1, SecureHostHelloV1,

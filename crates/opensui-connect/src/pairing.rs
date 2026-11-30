@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -49,6 +50,19 @@ const VISUAL_FORMAT_CONTROL_RANGES: &[(char, char)] = &[
     ('\u{e0001}', '\u{e0001}'),
     ('\u{e0020}', '\u{e007f}'),
 ];
+
+fn canonical_pairing_metadata(value: &str) -> String {
+    value.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect()
+}
+
+fn contains_encoded_psk(fields: &[&str], encoded_psk: &str) -> bool {
+    let canonical = canonical_pairing_metadata(&fields.concat());
+    let mut variants = vec![encoded_psk.to_string()];
+    if let Ok(raw) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded_psk) {
+        variants.push(base64::engine::general_purpose::STANDARD.encode(raw));
+    }
+    variants.iter().map(|secret| canonical_pairing_metadata(secret)).any(|secret| canonical.contains(&secret))
+}
 
 fn is_visual_format_control(ch: char) -> bool {
     VISUAL_FORMAT_CONTROL_RANGES
@@ -541,6 +555,23 @@ impl PairingEngine {
     ) -> ConnectResult<RemoteNoiseEnrollment> {
         let mut input = input;
         input.device.label = sanitize_pairing_display_label(&input.device.label, 120);
+        if !input.pairing_session_id.trim().is_empty() {
+            if let Ok(psk) = self.noise_psk_for_session(&input.pairing_session_id) {
+                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psk.as_bytes());
+                let scope_refs: Vec<&str> = input.requested_scopes.iter().map(String::as_str).collect();
+                let mut fields = vec![
+                    input.device.device_id.as_str(),
+                    input.device.label.as_str(),
+                    input.device.app_version.as_str(),
+                ];
+                fields.extend(scope_refs);
+                if contains_encoded_psk(&fields, &encoded) {
+                    return Err(ConnectError::InvalidInput(
+                        "remote enrollment metadata contains live pairing material".to_string(),
+                    ));
+                }
+            }
+        }
         if input.pairing_session_id.trim().is_empty()
             || input.device.device_id.trim().is_empty()
             || input.device.device_id.len() > 128
@@ -897,6 +928,17 @@ mod tests {
             PairingSessionStatus::Consumed
         );
         assert!(engine.consume(&session_id).is_err());
+    }
+
+    #[test]
+    fn remote_app_version_cannot_embed_exact_or_grouped_live_psk() {
+        let engine=PairingEngine::new();
+        let offer=engine.create_session(PairingSessionConfig::new("env","fp")).unwrap();
+        let encoded=URL_SAFE_NO_PAD.encode(offer.psk.as_bytes());
+        for version in [encoded.clone(), encoded.chars().collect::<Vec<_>>().chunks(4).map(|c|c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")] {
+            let input=RemoteNoiseEnrollmentInput{pairing_session_id:offer.session_id.clone(),environment_id:"env".into(),device:DeviceIdentityV1{device_id:"dev".into(),label:"Phone".into(),platform:DevicePlatform::Android,app_version:version,noise_public_key:"noise".into(),signing_public_key:"sign".into()},requested_scopes:vec!["read-only".into()],parent_scopes:vec!["read-only".into()],transcript_hash:[0;32],handshake_sas:"x".into(),host_approved_sas:"x".into(),device_expires_at:None};
+            assert!(engine.complete_remote_noise_enrollment(&IdentityKeypair::generate(),input).is_err());
+        }
     }
 
     #[test]
