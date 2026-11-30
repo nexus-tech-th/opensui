@@ -22,11 +22,11 @@ describe('ErrorBoundary', () => {
 
     expect(screen.getByRole('alert')).toBeTruthy();
     expect(screen.getByText('outside survives')).toBeTruthy();
-    expect(screen.getByText('Reload Panel')).toBeTruthy();
+    expect(screen.getByText('Reload panel')).toBeTruthy();
     expect(document.body.textContent).not.toContain(secret);
 
     explode = false;
-    fireEvent.click(screen.getByText('Reload Panel'));
+    fireEvent.click(screen.getByText('Reload panel'));
     expect(await screen.findByText('panel healthy')).toBeTruthy();
     consoleError.mockRestore();
   });
@@ -37,7 +37,7 @@ describe('ErrorBoundary', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     render(<ErrorBoundary label="Quota"><Bomb secret="abcdef1234567890abcdef1234567890" /></ErrorBoundary>);
-    fireEvent.click(screen.getByText('Copy Error Summary'));
+    fireEvent.click(screen.getByText('Copy error summary'));
     expect(writeText).toHaveBeenCalledOnce();
     expect(writeText.mock.calls[0][0]).toContain('Quota');
     expect(writeText.mock.calls[0][0]).not.toContain('abcdef1234567890abcdef1234567890');
