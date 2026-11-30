@@ -1225,6 +1225,20 @@ impl Database {
         row.map(row_to_delegated_task).transpose()
     }
 
+    /// Transaction-composable variant used when a turn's delegation baseline and its
+    /// visible `working` claim must be read/written on one immediate SQLite timeline.
+    pub async fn find_delegated_task_by_child_thread_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        child_thread_id: &str,
+    ) -> DbResult<Option<DelegatedTask>> {
+        let row = sqlx::query("SELECT * FROM delegated_tasks WHERE child_thread_id = ?")
+            .bind(child_thread_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        row.map(row_to_delegated_task).transpose()
+    }
+
     pub async fn list_child_delegations(
         &self,
         parent_thread_id: &str,
@@ -2033,7 +2047,7 @@ impl Database {
         run_after: Option<DateTime<Utc>>,
         idempotency_key: &str,
     ) -> DbResult<OutboxEffect> {
-        Self::enqueue_idempotent_on(&mut **tx, kind, payload, run_after, idempotency_key).await
+        Self::enqueue_idempotent_on(&mut *tx, kind, payload, run_after, idempotency_key).await
     }
 
     async fn enqueue_idempotent_on(
@@ -2103,10 +2117,29 @@ impl Database {
         run_after: DateTime<Utc>,
         claim: Option<&OutboxEffect>,
     ) -> DbResult<()> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        self.defer_turn_for_quota_in_transaction(
+            &mut tx, thread_id, payload, key, run_after, claim,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Transaction-composable quota deferral. The engine can therefore make deferral
+    /// conditional on a terminal-delegation re-check in the same immediate write transaction.
+    pub async fn defer_turn_for_quota_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+        payload: serde_json::Value,
+        key: &str,
+        run_after: DateTime<Utc>,
+        claim: Option<&OutboxEffect>,
+    ) -> DbResult<()> {
         let now = Utc::now().to_rfc3339();
         let retry = run_after.to_rfc3339();
         let payload = serde_json::to_string(&payload)?;
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         if let Some(claim) = claim {
             let rescheduled = sqlx::query(
                 "UPDATE outbox_effects SET kind = CASE WHEN kind='WAKE_PARENT' THEN kind ELSE 'RETRY_RATE_LIMIT' END,
@@ -2115,7 +2148,7 @@ impl Database {
                  AND json_extract(payload_json, '$.thread_id') = ?",
             )
             .bind(&payload).bind(&retry).bind(&now).bind(&claim.id).bind(claim.attempts).bind(thread_id)
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
             if rescheduled.rows_affected() != 1 {
                 return Err(DbError::Conflict(
                     "outbox claim expired during quota deferral".into(),
@@ -2124,20 +2157,19 @@ impl Database {
         } else {
             // The same text may be requested again after an earlier job has finished.
             sqlx::query("UPDATE outbox_effects SET idempotency_key = NULL WHERE idempotency_key = ? AND status IN ('DONE','FAILED')")
-                .bind(key).execute(&mut *tx).await?;
+                .bind(key).execute(&mut **tx).await?;
             sqlx::query(
                 "INSERT INTO outbox_effects (id, kind, payload_json, status, attempts, run_after, created_at, updated_at, idempotency_key)
                  VALUES (?, 'RETRY_RATE_LIMIT', ?, 'PENDING', 0, ?, ?, ?, ?)
                  ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING",
             )
             .bind(format!("obx_{}", Uuid::new_v4().simple()))
-            .bind(&payload).bind(&retry).bind(&now).bind(&now).bind(key).execute(&mut *tx).await?;
+            .bind(&payload).bind(&retry).bind(&now).bind(&now).bind(key).execute(&mut **tx).await?;
         }
         sqlx::query("UPDATE threads SET work_state = ?, rate_limit_reset_at = ?, updated_at = ? WHERE id = ?")
-            .bind(WorkState::RateLimitWaiting.as_str()).bind(&retry).bind(&now).bind(thread_id).execute(&mut *tx).await?;
+            .bind(WorkState::RateLimitWaiting.as_str()).bind(&retry).bind(&now).bind(thread_id).execute(&mut **tx).await?;
         sqlx::query("UPDATE agents SET status = ?, updated_at = ? WHERE id = (SELECT agent_id FROM threads WHERE id = ?)")
-            .bind(AgentStatus::RateLimitWaiting.as_str()).bind(&now).bind(thread_id).execute(&mut *tx).await?;
-        tx.commit().await?;
+            .bind(AgentStatus::RateLimitWaiting.as_str()).bind(&now).bind(thread_id).execute(&mut **tx).await?;
         Ok(())
     }
 
@@ -2255,7 +2287,18 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "UPDATE outbox_effects SET status='RUNNING', attempts=attempts+1, updated_at=?
-            WHERE id=? AND status='PENDING' AND run_after<=? RETURNING *",
+            WHERE id=? AND status='PENDING' AND run_after<=?
+              AND (kind <> 'WAKE_PARENT' OR NOT EXISTS (
+                  SELECT 1 FROM outbox_effects AS earlier
+                  WHERE earlier.kind = 'WAKE_PARENT'
+                    AND earlier.status IN ('PENDING','RUNNING')
+                    AND (json_extract(earlier.payload_json,'$.prompt') IS NOT NULL
+                         OR json_extract(earlier.payload_json,'$.input_message_id') IS NOT NULL)
+                    AND COALESCE(json_extract(earlier.payload_json,'$.parent_thread_id'), json_extract(earlier.payload_json,'$.thread_id'))
+                      = COALESCE(json_extract(outbox_effects.payload_json,'$.parent_thread_id'), json_extract(outbox_effects.payload_json,'$.thread_id'))
+                    AND earlier.rowid < outbox_effects.rowid
+              ))
+            RETURNING *",
         )
         .bind(&now)
         .bind(id)
@@ -2346,6 +2389,96 @@ impl Database {
         Ok(Some(effect))
     }
 
+    /// Does an executable parent wake created before `effect` still await or run?
+    /// Recovery marker wakes are excluded: their materialized prompt wake is the causal
+    /// wake itself, not a newer independent result.
+    pub async fn has_earlier_executable_parent_wake(
+        &self,
+        effect: &OutboxEffect,
+    ) -> DbResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM outbox_effects AS earlier
+                JOIN outbox_effects AS current ON current.id = ?
+                WHERE earlier.kind = 'WAKE_PARENT'
+                  AND earlier.status IN ('PENDING','RUNNING')
+                  AND (json_extract(earlier.payload_json,'$.prompt') IS NOT NULL
+                       OR json_extract(earlier.payload_json,'$.input_message_id') IS NOT NULL)
+                  AND COALESCE(json_extract(earlier.payload_json,'$.parent_thread_id'), json_extract(earlier.payload_json,'$.thread_id'))
+                    = COALESCE(json_extract(current.payload_json,'$.parent_thread_id'), json_extract(current.payload_json,'$.thread_id'))
+                  AND earlier.rowid < current.rowid
+            )",
+        )
+        .bind(&effect.id)
+        .fetch_one(self.pool())
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Fold a post-terminal child follow-up into its still-unclaimed completion wake.
+    /// The wake member row is the causal link: the parent must see the terminal result
+    /// before, or together with, any follow-up produced on the durable child thread.
+    pub async fn fold_delegated_followup_into_pending_completion_wake_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task: &DelegatedTask,
+        followup_prompt: &str,
+        source_message_id: &str,
+    ) -> DbResult<Option<OutboxEffect>> {
+        let row = sqlx::query(
+            "SELECT effect.* FROM outbox_effects AS effect
+             JOIN delegated_wake_members AS member ON member.effect_id = effect.id
+             WHERE member.task_id = ? AND effect.kind = 'WAKE_PARENT' AND effect.status = 'PENDING'
+             ORDER BY effect.rowid DESC LIMIT 1",
+        )
+        .bind(&task.id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut effect = row_to_outbox(row)?;
+        if effect.payload.get("input_message_id").is_some_and(|v| v.is_string()) {
+            return Ok(None);
+        }
+        let Some(base_prompt) = effect.payload.get("prompt").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let mut payload = effect.payload.clone();
+        payload["prompt"] = serde_json::Value::String(format!(
+            "{base_prompt}\n\n{followup_prompt}"
+        ));
+        if !payload.get("followups").is_some_and(|v| v.is_array()) {
+            payload["followups"] = serde_json::json!([]);
+        }
+        if let Some(followups) = payload
+            .get_mut("followups")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            followups.push(serde_json::json!({
+                "delegated_task_id": task.id,
+                "child_thread_id": task.child_thread_id,
+                "source_message_id": source_message_id,
+                "prompt": followup_prompt,
+            }));
+        }
+        let now = Utc::now();
+        let updated = sqlx::query(
+            "UPDATE outbox_effects SET payload_json = ?, updated_at = ? WHERE id = ? AND status = 'PENDING'",
+        )
+        .bind(serde_json::to_string(&payload)?)
+        .bind(now.to_rfc3339())
+        .bind(&effect.id)
+        .execute(&mut **tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(None);
+        }
+        effect.payload = payload;
+        effect.updated_at = now;
+        Ok(Some(effect))
+    }
+
     async fn acknowledge_wake_input_on(
         conn: &mut sqlx::SqliteConnection,
         effect_id: &str,
@@ -2375,7 +2508,7 @@ impl Database {
             r#"
             SELECT * FROM outbox_effects
             WHERE status = 'PENDING' AND run_after <= ?
-            ORDER BY run_after ASC
+            ORDER BY run_after ASC, rowid ASC
             LIMIT ?
             "#,
         )

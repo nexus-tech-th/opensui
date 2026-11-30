@@ -127,6 +127,7 @@ pub struct OrchestratorEngine {
     pub(crate) cognition_root: PathBuf,
     pub(crate) acp_registry: std::sync::RwLock<Option<Arc<AcpRegistryManager>>>,
     daemon_token: String,
+    boot_id: String,
     pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
     pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Server-side teammate causation binding: while a turn triggered by a teammate or
@@ -394,6 +395,23 @@ enum CommittedTurnSuccess {
     },
 }
 
+struct TerminalTurnSettlement {
+    terminal_state: WorkState,
+    terminal_source: &'static str,
+    next_agent_status: AgentStatus,
+    active_children: u32,
+}
+
+enum QuotaRetryOutcome {
+    Deferred,
+    Terminal(TerminalTurnSettlement),
+}
+
+enum ProviderFailureOutcome {
+    Failed,
+    Terminal(TerminalTurnSettlement),
+}
+
 fn work_state_is_terminal(state: WorkState) -> bool {
     matches!(
         state,
@@ -416,7 +434,6 @@ struct TurnDelegationBaseline {
     thread_state: WorkState,
     owning_task: Option<DelegatedTask>,
     driver_task_id: Option<String>,
-    driver_attempt: Option<u32>,
 }
 
 impl TurnDelegationBaseline {
@@ -429,7 +446,6 @@ impl TurnDelegationBaseline {
             thread_state,
             owning_task: owning_task.cloned(),
             driver_task_id: delegated_driver.map(|driver| driver.task_id.to_string()),
-            driver_attempt: delegated_driver.map(|driver| driver.index),
         }
     }
 
@@ -440,24 +456,23 @@ impl TurnDelegationBaseline {
     }
 }
 
-/// Classify only a non-terminal -> terminal transition for the state that was relevant
-/// when this exact turn was dispatched. A post-terminal follow-up starts with a terminal
-/// baseline and is therefore allowed to commit new visible work on the durable child thread.
+/// Classify terminal state relevant to this exact turn. Ordinary post-terminal follow-ups
+/// still require a non-terminal -> terminal transition, but a driver-owned attempt fails
+/// closed whenever its exact owning task is terminal at outcome time.
 fn terminal_delegation_transition(
     baseline: &TurnDelegationBaseline,
     current_thread_state: WorkState,
     current_task: Option<(&str, WorkState, u32)>,
 ) -> Option<(WorkState, &'static str)> {
-    if let Some((current_task_id, current_state, current_retry_count)) = current_task {
+    if let Some((current_task_id, current_state, _)) = current_task {
         let task_transition = match (&baseline.owning_task, baseline.driver_task_id.as_deref()) {
             (Some(base), Some(driver_id))
                 if base.id == current_task_id && driver_id == current_task_id =>
             {
-                let exact_attempt = baseline.driver_attempt.is_some_and(|attempt| {
-                    base.retry_count == attempt && current_retry_count == attempt
-                });
-                (!work_state_is_terminal(base.work_state) && work_state_is_terminal(current_state))
-                    || (!exact_attempt && work_state_is_terminal(current_state))
+                // Driver-owned attempts fail closed: once their exact owning task is
+                // terminal, no later provider outcome from that driver may resurrect or
+                // replace it. Post-terminal user/system follow-ups are not driver turns.
+                work_state_is_terminal(current_state)
             }
             (Some(base), None) if base.id == current_task_id => {
                 !work_state_is_terminal(base.work_state) && work_state_is_terminal(current_state)
@@ -662,6 +677,7 @@ impl OrchestratorEngine {
                         .filter(|v| v.len() >= 32)
                 })
                 .unwrap_or_else(generate_daemon_token),
+            boot_id: format!("boot_{}", uuid::Uuid::new_v4().simple()),
             db,
             providers,
             worktrees: WorktreeManager::new(worktrees_dir),
@@ -979,6 +995,200 @@ impl OrchestratorEngine {
         Ok(terminal)
     }
 
+    /// Capture the delegation baseline and visibly claim the thread in one immediate
+    /// transaction. For driver-owned work this is also the final admission gate: if
+    /// cancellation/result publication won while the driver was waiting for the child
+    /// lease, the driver never writes `working` or dispatches a provider turn.
+    async fn capture_delegation_baseline_and_mark_working(
+        &self,
+        thread_id: &str,
+        turn_id: u64,
+        durable_effect_id: Option<&str>,
+        delegated_driver: Option<DelegatedAttempt<'_>>,
+    ) -> EngineResult<(TurnDelegationBaseline, Option<DelegatedTask>)> {
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let current_state: String = sqlx::query_scalar(
+            "SELECT work_state FROM threads WHERE id = ?",
+        )
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| EngineError::NotFound(format!("thread {thread_id}")))?;
+        let current_state = WorkState::from_db(&current_state);
+        let child_task = self
+            .db
+            .find_delegated_task_by_child_thread_in_transaction(&mut tx, thread_id)
+            .await?;
+        if let Some(driver) = delegated_driver {
+            let Some(owning) = child_task
+                .as_ref()
+                .filter(|task| task.id == driver.task_id)
+            else {
+                return Err(EngineError::InvalidState(
+                    "delegated driver no longer owns the child thread".into(),
+                ));
+            };
+            if work_state_is_terminal(owning.work_state) {
+                return Err(EngineError::PermissionDenied(format!(
+                    "delegated task {} reached terminal state {} before driver dispatch",
+                    owning.id,
+                    owning.work_state.as_str()
+                )));
+            }
+            if owning.retry_count != driver.index {
+                return Err(EngineError::Conflict(format!(
+                    "delegated task {} advanced from attempt {} to {} before driver dispatch",
+                    owning.id, driver.index, owning.retry_count
+                )));
+            }
+        }
+        let baseline = TurnDelegationBaseline::capture(
+            current_state,
+            child_task.as_ref(),
+            delegated_driver,
+        );
+        self.db
+            .update_thread_state_in_transaction(&mut tx, thread_id, WorkState::Working)
+            .await?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO orchestration_events (thread_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(thread_id)
+        .bind("turn.execution_started")
+        .bind(serde_json::to_string(&json!({
+            "boot_id": self.boot_id,
+            "turn_id": turn_id,
+            "durable_effect_id": durable_effect_id,
+            "delegated_task_id": delegated_driver.map(|driver| driver.task_id),
+            "verification_attempt": delegated_driver.map(|driver| driver.index),
+        }))?)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((baseline, child_task))
+    }
+
+    async fn terminal_transition_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+        baseline: &TurnDelegationBaseline,
+    ) -> EngineResult<(WorkState, Option<(WorkState, &'static str)>)> {
+        let current_thread_state: String =
+            sqlx::query_scalar("SELECT work_state FROM threads WHERE id = ?")
+                .bind(thread_id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| EngineError::NotFound(format!("thread {thread_id}")))?;
+        let current_thread_state = WorkState::from_db(&current_thread_state);
+        let current_task = match baseline.relevant_task_id() {
+            Some(task_id) => {
+                let row: Option<(String, String, i64)> = sqlx::query_as(
+                    "SELECT id, work_state, retry_count FROM delegated_tasks WHERE id = ?",
+                )
+                .bind(task_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+                row.map(|(id, state, retry_count)| {
+                    (id, WorkState::from_db(&state), retry_count as u32)
+                })
+            }
+            None => None,
+        };
+        let terminal = terminal_delegation_transition(
+            baseline,
+            current_thread_state,
+            current_task
+                .as_ref()
+                .map(|task| (task.0.as_str(), task.1, task.2)),
+        );
+        Ok((current_thread_state, terminal))
+    }
+
+    /// Preserve/repair a terminal cancellation image and reconcile the owning agent in
+    /// the same write transaction that classifies the race.
+    async fn settle_terminal_transition_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        agent_id: &str,
+        thread_id: &str,
+        baseline: &TurnDelegationBaseline,
+    ) -> EngineResult<Option<TerminalTurnSettlement>> {
+        let (current_thread_state, terminal) = self
+            .terminal_transition_in_transaction(tx, thread_id, baseline)
+            .await?;
+        let Some((terminal_state, terminal_source)) = terminal else {
+            return Ok(None);
+        };
+        if current_thread_state != terminal_state {
+            self.db
+                .update_thread_state_in_transaction(tx, thread_id, terminal_state)
+                .await?;
+        }
+        let (next_agent_status, active_children) = self
+            .reconcile_agent_status_after_thread_in_transaction(tx, agent_id, thread_id)
+            .await?;
+        Ok(Some(TerminalTurnSettlement {
+            terminal_state,
+            terminal_source,
+            next_agent_status,
+            active_children,
+        }))
+    }
+
+    /// Write a provider failure only if cancellation/terminal publication did not win
+    /// on the same immediate SQLite timeline.
+    async fn fail_turn_unless_terminal_transition(
+        &self,
+        agent_id: &str,
+        thread_id: &str,
+        baseline: &TurnDelegationBaseline,
+    ) -> EngineResult<ProviderFailureOutcome> {
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(settlement) = self
+            .settle_terminal_transition_in_transaction(&mut tx, agent_id, thread_id, baseline)
+            .await?
+        {
+            tx.commit().await?;
+            return Ok(ProviderFailureOutcome::Terminal(settlement));
+        }
+        self.db
+            .update_thread_state_in_transaction(&mut tx, thread_id, WorkState::Failed)
+            .await?;
+        self.db
+            .update_agent_status_in_transaction(&mut tx, agent_id, AgentStatus::NeedsYou)
+            .await?;
+        tx.commit().await?;
+        Ok(ProviderFailureOutcome::Failed)
+    }
+
+    async fn note_terminal_turn_outcome(
+        &self,
+        agent_id: &str,
+        thread_id: &str,
+        settlement: &TerminalTurnSettlement,
+    ) {
+        let _ = self
+            .db
+            .append_event(
+                Some(thread_id),
+                "turn.preempted",
+                json!({
+                    "reason": "terminal_state_committed",
+                    "terminal_state": settlement.terminal_state.as_str(),
+                    "terminal_source": settlement.terminal_source,
+                }),
+            )
+            .await;
+        self.emit_ws(WsServerEvent::AgentStatusChanged {
+            agent_id: agent_id.to_string(),
+            status: settlement.next_agent_status,
+            active_children: settlement.active_children,
+        });
+    }
+
     /// Build the durable exact-usage row for a provider response that completed. This is
     /// independent of assistant-message/checkpoint visibility so a completed response can
     /// still be accounted when a human takeover discards its user-visible effects.
@@ -1281,26 +1491,39 @@ impl OrchestratorEngine {
                 Some(task) if work_state_is_terminal(task.work_state) => {
                     let prompt = render_delegated_followup_wake(task, safe_reply);
                     let key = format!("delegated-followup:{}:{}", task.id, assistant_msg.id);
-                    let effect = self
+                    let effect = match self
                         .db
-                        .enqueue_outbox_idempotent_in_transaction(
+                        .fold_delegated_followup_into_pending_completion_wake_in_transaction(
                             &mut tx,
-                            OutboxKind::WakeParent,
-                            json!({
-                                "thread_id": task.parent_thread_id,
-                                "parent_thread_id": task.parent_thread_id,
-                                "created_by": "subagent_wakeup",
-                                "prompt": prompt,
-                                "fresh_context": false,
-                                "subagent_followup": true,
-                                "followup_delegated_task_id": task.id,
-                                "child_thread_id": task.child_thread_id,
-                                "source_message_id": assistant_msg.id,
-                            }),
-                            None,
-                            &key,
+                            task,
+                            &prompt,
+                            &assistant_msg.id,
                         )
-                        .await?;
+                        .await?
+                    {
+                        Some(existing) => existing,
+                        None => {
+                            self.db
+                                .enqueue_outbox_idempotent_in_transaction(
+                                    &mut tx,
+                                    OutboxKind::WakeParent,
+                                    json!({
+                                        "thread_id": task.parent_thread_id,
+                                        "parent_thread_id": task.parent_thread_id,
+                                        "created_by": "subagent_wakeup",
+                                        "prompt": prompt,
+                                        "fresh_context": false,
+                                        "subagent_followup": true,
+                                        "followup_delegated_task_id": task.id,
+                                        "child_thread_id": task.child_thread_id,
+                                        "source_message_id": assistant_msg.id,
+                                    }),
+                                    None,
+                                    &key,
+                                )
+                                .await?
+                        }
+                    };
                     Some((task.parent_thread_id.clone(), effect))
                 }
                 _ => None,
@@ -1535,7 +1758,8 @@ impl OrchestratorEngine {
         claim: Option<&OutboxEffect>,
         delegated_driver: Option<DelegatedAttempt<'_>>,
         retry_at: DateTime<Utc>,
-    ) -> EngineResult<()> {
+        delegation_baseline: &TurnDelegationBaseline,
+    ) -> EngineResult<QuotaRetryOutcome> {
         let (key, mut payload) = match input {
             RetryInput::Stored(input) => (
                 format!("quota-resume:{}:{}", thread.id, input.id),
@@ -1563,16 +1787,37 @@ impl OrchestratorEngine {
             payload["parent_thread_id"] = json!(thread.id);
             payload["delivered_tasks"] = wake.payload["delivered_tasks"].clone();
         }
-        let active_children = self.db.count_active_child_delegations(&thread.id).await?;
+
+        // Cancellation and quota deferral share one immediate-write timeline. If the
+        // delegated task became terminal first, no `rate_limit_waiting` image and no live
+        // retry job may be published for the dead attempt.
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(settlement) = self
+            .settle_terminal_transition_in_transaction(
+                &mut tx,
+                &thread.agent_id,
+                &thread.id,
+                delegation_baseline,
+            )
+            .await?
+        {
+            tx.commit().await?;
+            return Ok(QuotaRetryOutcome::Terminal(settlement));
+        }
         self.db
-            .defer_turn_for_quota(&thread.id, payload, &key, retry_at, claim)
+            .defer_turn_for_quota_in_transaction(
+                &mut tx, &thread.id, payload, &key, retry_at, claim,
+            )
             .await?;
+        tx.commit().await?;
+
+        let active_children = self.db.count_active_child_delegations(&thread.id).await?;
         self.emit_ws(WsServerEvent::AgentStatusChanged {
             agent_id: thread.agent_id.clone(),
             status: AgentStatus::RateLimitWaiting,
             active_children,
         });
-        Ok(())
+        Ok(QuotaRetryOutcome::Deferred)
     }
 
     pub(crate) fn mission_tick_lock(&self, mission_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1590,6 +1835,115 @@ impl OrchestratorEngine {
     /// envelope as engine-originated changes.
     pub fn broadcast_ws(&self, ev: WsServerEvent) {
         self.emit_ws(ev);
+    }
+
+    /// Reconcile active thread states orphaned by a daemon crash. Durable outbox turns
+    /// and active delegated drivers are deliberately preserved because their ownership
+    /// survives restart; direct in-memory turns do not. Ownership evidence is the
+    /// `turn.execution_started` event written in the same transaction as `working`.
+    async fn reconcile_orphaned_active_turns(&self) -> EngineResult<usize> {
+        let threads: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, agent_id FROM threads WHERE work_state IN ('working','compacting','rate_limit_waiting') ORDER BY created_at ASC",
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut reconciled = 0usize;
+        for (thread_id, agent_id) in threads {
+            let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+            let current_state: Option<String> =
+                sqlx::query_scalar("SELECT work_state FROM threads WHERE id = ?")
+                    .bind(&thread_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(current_state) = current_state else {
+                continue;
+            };
+            if !matches!(
+                WorkState::from_db(&current_state),
+                WorkState::Working | WorkState::Compacting | WorkState::RateLimitWaiting
+            ) {
+                continue;
+            }
+
+            let durable_turn_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM outbox_effects
+                    WHERE status IN ('PENDING','RUNNING')
+                      AND kind IN ('START_TURN','RETRY_RATE_LIMIT','WAKE_PARENT')
+                      AND json_extract(payload_json,'$.thread_id') = ?
+                      AND (kind <> 'WAKE_PARENT'
+                           OR json_extract(payload_json,'$.prompt') IS NOT NULL
+                           OR json_extract(payload_json,'$.input_message_id') IS NOT NULL)
+                )",
+            )
+            .bind(&thread_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let active_delegation_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM delegated_tasks
+                    WHERE child_thread_id = ? AND work_state IN ('working','waiting_for_children')
+                )",
+            )
+            .bind(&thread_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if durable_turn_exists || active_delegation_exists {
+                continue;
+            }
+
+            let owner_boot: Option<String> = sqlx::query_scalar(
+                "SELECT json_extract(payload_json, '$.boot_id') FROM orchestration_events
+                 WHERE thread_id = ? AND event_type = 'turn.execution_started'
+                 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(&thread_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+            if owner_boot.as_deref() == Some(self.boot_id.as_str()) {
+                continue;
+            }
+
+            let active_children = self
+                .db
+                .count_active_child_delegations_in_transaction(&mut tx, &thread_id)
+                .await?;
+            let recovered = if active_children > 0 {
+                WorkState::WaitingForChildren
+            } else {
+                WorkState::Idle
+            };
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE threads SET work_state = ?, rate_limit_reset_at = NULL, updated_at = ? WHERE id = ?",
+            )
+            .bind(recovered.as_str())
+            .bind(&now)
+            .bind(&thread_id)
+            .execute(&mut *tx)
+            .await?;
+            self.reconcile_agent_status_after_thread_in_transaction(
+                &mut tx, &agent_id, &thread_id,
+            )
+            .await?;
+            sqlx::query(
+                "INSERT INTO orchestration_events (thread_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(&thread_id)
+            .bind("turn.orphan_reconciled")
+            .bind(serde_json::to_string(&json!({
+                "prior_state": current_state,
+                "recovered_state": recovered.as_str(),
+                "prior_boot_id": owner_boot,
+            }))?)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            reconciled += 1;
+        }
+        Ok(reconciled)
     }
 
     /// Start durable runtime hygiene workers for the real daemon. Tests can simply not call
@@ -1688,6 +2042,11 @@ impl OrchestratorEngine {
             // immediately requeued at startup, stale ephemeral Tier-1 sandbox homes from
             // dead daemon PIDs are swept off the async worker pool, and the visibility
             // timeout reaper runs on every loop pass for workers stuck mid-execution.
+            match engine.reconcile_orphaned_active_turns().await {
+                Ok(0) => {}
+                Ok(count) => tracing::info!(count, "orphaned active turns reconciled at startup"),
+                Err(err) => tracing::warn!(error = %engine.redaction().redact_text(&err.to_string()), "orphaned active turn reconciliation failed"),
+            }
             let _ = engine.db.requeue_stale_running_outbox(0).await;
             let _ = tokio::task::spawn_blocking(opensui_acp::sweep_stale_sandbox_homes).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
@@ -2217,6 +2576,17 @@ impl OrchestratorEngine {
         self: &Arc<Self>,
         effect: &OutboxEffect,
     ) -> EngineResult<()> {
+        if effect.kind == OutboxKind::WakeParent
+            && (effect.payload["prompt"].is_string() || effect.payload["input_message_id"].is_string())
+        {
+            // Batch claiming may legitimately return several wakes for one parent (and
+            // tests exercise that recovery shape). Execution, not claiming, is where
+            // causality is enforced: a later wake waits until every earlier executable
+            // wake for the same parent has left PENDING/RUNNING.
+            while self.db.has_earlier_executable_parent_wake(effect).await? {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
         let result = match effect.kind {
             OutboxKind::RetryRateLimit | OutboxKind::StartTurn => {
                 match effect.payload["delegated_task_id"].as_str() {
@@ -2438,6 +2808,31 @@ impl OrchestratorEngine {
             ));
         }
 
+        // The delegation baseline, durable turn-ownership evidence, and visible
+        // `working` claim are one immediate transaction. A driver that loses the
+        // lease race to cancellation is rejected before it can resurrect the child.
+        let durable_effect_id = queued.map(|q| q.claim.id.as_str());
+        let (delegation_baseline, child_task) = self
+            .capture_delegation_baseline_and_mark_working(
+                thread_id,
+                turn_id,
+                durable_effect_id,
+                delegated_driver,
+            )
+            .await?;
+        let mut turn_state_guard = TurnStateGuard {
+            db: self.db.clone(),
+            slot: Arc::clone(&slot),
+            turn_id,
+            thread_id: thread.id.clone(),
+            armed: true,
+        };
+        if thread.rate_limit_reset_at.is_some() {
+            self.db.set_thread_rate_limit(&thread.id, None).await?;
+        }
+        self.set_agent_status(&agent.id, AgentStatus::Coding, &thread.id)
+            .await?;
+
         let redacted_prompt = self.vault.redaction().redact_text(prompt);
 
         // Resolve the instance binding before quota reserve evaluation and before any
@@ -2529,14 +2924,21 @@ impl OrchestratorEngine {
                         fresh_context,
                     },
                 };
-                self.schedule_quota_retry(
-                    &thread,
-                    input,
-                    queued.map(|q| q.claim),
-                    delegated_driver,
-                    Utc::now() + Duration::seconds(60),
-                )
-                .await?;
+                let quota_outcome = self
+                    .schedule_quota_retry(
+                        &thread,
+                        input,
+                        queued.map(|q| q.claim),
+                        delegated_driver,
+                        Utc::now() + Duration::seconds(60),
+                        &delegation_baseline,
+                    )
+                    .await?;
+                if let QuotaRetryOutcome::Terminal(settlement) = &quota_outcome {
+                    self.note_terminal_turn_outcome(&agent.id, &thread.id, settlement)
+                        .await;
+                }
+                turn_state_guard.disarm();
                 return Err(EngineError::QuotaDeferred(block));
             }
         }
@@ -2600,36 +3002,6 @@ impl OrchestratorEngine {
             portable_handoff = Some(bundle.rendered_context);
             thread = self.db.get_thread(&thread.id).await?;
         }
-
-        // Capture the terminal baseline before this turn visibly claims the thread. A
-        // full-session child's original delegated task remains attached after it finishes;
-        // only a non-terminal -> terminal transition relative to this exact dispatch may
-        // discard the turn. Driver turns additionally retain their exact attempt identity.
-        let child_task = self
-            .db
-            .find_delegated_task_by_child_thread(&thread.id)
-            .await?;
-        let dispatch_thread_state = self.db.get_thread(&thread.id).await?.work_state;
-        let delegation_baseline = TurnDelegationBaseline::capture(
-            dispatch_thread_state,
-            child_task.as_ref(),
-            delegated_driver,
-        );
-        self.db
-            .update_thread_state(&thread.id, WorkState::Working)
-            .await?;
-        if thread.rate_limit_reset_at.is_some() {
-            self.db.set_thread_rate_limit(&thread.id, None).await?;
-        }
-        let mut turn_state_guard = TurnStateGuard {
-            db: self.db.clone(),
-            slot: Arc::clone(&slot),
-            turn_id,
-            thread_id: thread.id.clone(),
-            armed: true,
-        };
-        self.set_agent_status(&agent.id, AgentStatus::Coding, &thread.id)
-            .await?;
 
         let messages = self.db.list_latest_messages(&thread.id, 500).await?;
         let work_steps = self.db.list_recent_work_steps(&thread.id, 60).await?;
@@ -2962,14 +3334,20 @@ impl OrchestratorEngine {
                 .evaluate_provider_reserve(&req.provider, binding)
                 .await?;
             if let Some(block) = current.block {
-                self.schedule_quota_retry(
-                    &thread,
-                    RetryInput::Stored(&user_msg),
-                    queued.map(|q| q.claim),
-                    delegated_driver,
-                    Utc::now() + Duration::seconds(60),
-                )
-                .await?;
+                let quota_outcome = self
+                    .schedule_quota_retry(
+                        &thread,
+                        RetryInput::Stored(&user_msg),
+                        queued.map(|q| q.claim),
+                        delegated_driver,
+                        Utc::now() + Duration::seconds(60),
+                        &delegation_baseline,
+                    )
+                    .await?;
+                if let QuotaRetryOutcome::Terminal(settlement) = &quota_outcome {
+                    self.note_terminal_turn_outcome(&agent.id, &thread.id, settlement)
+                        .await;
+                }
                 turn_state_guard.disarm();
                 return Err(EngineError::QuotaDeferred(block));
             }
@@ -3506,14 +3884,20 @@ impl OrchestratorEngine {
                     UnavailableUsageCause::QuotaDeferred,
                 )
                 .await?;
-                self.schedule_quota_retry(
-                    &thread,
-                    RetryInput::Stored(&user_msg),
-                    queued.map(|q| q.claim),
-                    delegated_driver,
-                    Utc::now() + Duration::seconds(60),
-                )
-                .await?;
+                let quota_outcome = self
+                    .schedule_quota_retry(
+                        &thread,
+                        RetryInput::Stored(&user_msg),
+                        queued.map(|q| q.claim),
+                        delegated_driver,
+                        Utc::now() + Duration::seconds(60),
+                        &delegation_baseline,
+                    )
+                    .await?;
+                if let QuotaRetryOutcome::Terminal(settlement) = &quota_outcome {
+                    self.note_terminal_turn_outcome(&agent.id, &thread.id, settlement)
+                        .await;
+                }
                 turn_state_guard.disarm();
                 Err(EngineError::QuotaDeferred(block))
             }
@@ -3546,14 +3930,20 @@ impl OrchestratorEngine {
                 } else {
                     RetryInput::Stored(&user_msg)
                 };
-                self.schedule_quota_retry(
-                    &thread,
-                    input,
-                    queued.map(|q| q.claim),
-                    delegated_driver,
-                    retry_at,
-                )
-                .await?;
+                let quota_outcome = self
+                    .schedule_quota_retry(
+                        &thread,
+                        input,
+                        queued.map(|q| q.claim),
+                        delegated_driver,
+                        retry_at,
+                        &delegation_baseline,
+                    )
+                    .await?;
+                if let QuotaRetryOutcome::Terminal(settlement) = &quota_outcome {
+                    self.note_terminal_turn_outcome(&agent.id, &thread.id, settlement)
+                        .await;
+                }
                 turn_state_guard.disarm();
                 Err(EngineError::Provider(ProviderError::UsageLimitExceeded {
                     provider,
@@ -3572,12 +3962,32 @@ impl OrchestratorEngine {
                         UnavailableUsageCause::TerminalProviderError("execution_failed"),
                     )
                     .await?;
-                self.db
-                    .update_thread_state(&thread.id, WorkState::Failed)
+                let failure_outcome = self
+                    .fail_turn_unless_terminal_transition(
+                        &agent.id,
+                        &thread.id,
+                        &delegation_baseline,
+                    )
                     .await?;
                 turn_state_guard.disarm();
-                self.set_agent_status(&agent.id, AgentStatus::NeedsYou, &thread.id)
-                    .await?;
+                match failure_outcome {
+                    ProviderFailureOutcome::Terminal(settlement) => {
+                        self.note_terminal_turn_outcome(&agent.id, &thread.id, &settlement)
+                            .await;
+                    }
+                    ProviderFailureOutcome::Failed => {
+                        let active_children = self
+                            .db
+                            .count_active_child_delegations(&thread.id)
+                            .await
+                            .unwrap_or(0);
+                        self.emit_ws(WsServerEvent::AgentStatusChanged {
+                            agent_id: agent.id.clone(),
+                            status: AgentStatus::NeedsYou,
+                            active_children,
+                        });
+                    }
+                }
                 Err(other)
             }
         }
@@ -4254,9 +4664,13 @@ impl OrchestratorEngine {
             let result = self.execute_queued_turn(queued, driver).await;
             let reply = match result {
                 Ok(Some(reply)) => reply,
-                Ok(None)
-                | Err(EngineError::QuotaDeferred(_))
+                Ok(None) => {
+                    return Ok(());
+                }
+                Err(EngineError::QuotaDeferred(_))
                 | Err(EngineError::Provider(ProviderError::UsageLimitExceeded { .. })) => {
+                    self.settle_terminal_delegation_from_driver(task_id, repo_key)
+                        .await?;
                     return Ok(());
                 }
                 Err(e) => {
@@ -7446,6 +7860,12 @@ mod turn_guard_tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum ControlledFailureMode {
+        Execution,
+        UsageLimit,
+    }
+
     struct ControlledProvider {
         started_tx: tokio::sync::mpsc::UnboundedSender<()>,
         completed_tx: tokio::sync::mpsc::UnboundedSender<()>,
@@ -7453,6 +7873,7 @@ mod turn_guard_tests {
         cancel_observed: Arc<AtomicBool>,
         cancel_notify: Arc<tokio::sync::Notify>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        failure_mode: Arc<std::sync::Mutex<Option<ControlledFailureMode>>>,
     }
 
     struct ProviderCancellationWatch {
@@ -7492,10 +7913,17 @@ mod turn_guard_tests {
                     cancel_observed: Arc::new(AtomicBool::new(false)),
                     cancel_notify: Arc::new(tokio::sync::Notify::new()),
                     calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    failure_mode: Arc::new(std::sync::Mutex::new(None)),
                 }),
                 started_rx,
                 completed_rx,
             )
+        }
+    }
+
+    impl ControlledProvider {
+        fn fail_with(&self, mode: ControlledFailureMode) {
+            *self.failure_mode.lock().unwrap() = Some(mode);
         }
     }
 
@@ -7531,6 +7959,22 @@ mod turn_guard_tests {
             self.release.notified().await;
             cancellation_watch.disarm();
             let _ = self.completed_tx.send(());
+            match *self.failure_mode.lock().unwrap() {
+                Some(ControlledFailureMode::Execution) => {
+                    return Err(ProviderError::ExecutionFailed {
+                        provider: "mock-child".into(),
+                        message: "controlled execution failure".into(),
+                    });
+                }
+                Some(ControlledFailureMode::UsageLimit) => {
+                    return Err(ProviderError::UsageLimitExceeded {
+                        provider: "mock-child".into(),
+                        resets_at: Some(Utc::now() + Duration::minutes(5)),
+                        message: "controlled usage limit".into(),
+                    });
+                }
+                None => {}
+            }
             Ok(opensui_acp::ProviderTurnResponse {
                 provider_session_id: format!("child_sess_{}", uuid::Uuid::new_v4().simple()),
                 assistant_text: format!("controlled child finished: {}", req.prompt),
@@ -8362,4 +8806,386 @@ mod turn_guard_tests {
             "a queued wake on a terminal nested child must commit visibly and settle idle"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn driver_dispatch_after_committed_cancellation_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, controlled, _started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let task = engine
+            .spawn_delegated_task(
+                &parent.id,
+                controlled_delegate_request("driver-dispatch-cancel-race"),
+            )
+            .await
+            .unwrap();
+        let child_slot = engine.turn_slot(&task.child_thread_id);
+        let child_lease = child_slot.lease.clone().lock_owned().await;
+        let start_id: String = sqlx::query_scalar(
+            "SELECT id FROM outbox_effects WHERE idempotency_key = ?",
+        )
+        .bind(format!("delegated-start:{}", task.id))
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        let claim = db
+            .claim_due_outbox_by_id(&start_id)
+            .await
+            .unwrap()
+            .expect("initial delegated start must be claimable");
+        let run_engine = Arc::clone(&engine);
+        let runner =
+            tokio::spawn(async move { run_engine.run_claimed_outbox_effect(&claim).await });
+
+        // The driver is now behind the already-held child lease. Let cancellation win
+        // before the lease is released; the dispatch-time working pre-check has passed,
+        // so only the atomic admission gate can fail closed here.
+        engine
+            .cancel_delegated_task_cascade(&task.id, Some("driver admission race"))
+            .await
+            .unwrap();
+        drop(child_lease);
+        tokio::time::timeout(std::time::Duration::from_secs(3), runner)
+            .await
+            .expect("cancelled delegated driver timed out")
+            .expect("cancelled delegated driver panicked")
+            .unwrap();
+
+        assert_eq!(controlled.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            db.get_delegated_task(&task.id).await.unwrap().work_state,
+            WorkState::Cancelled
+        );
+        assert_eq!(
+            db.get_thread(&task.child_thread_id)
+                .await
+                .unwrap()
+                .work_state,
+            WorkState::Cancelled
+        );
+        let assistant_replies: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant'",
+        )
+        .bind(&task.child_thread_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(assistant_replies, 0);
+        let wake_members: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM delegated_wake_members WHERE task_id = ?")
+                .bind(&task.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(wake_members, 1);
+    }
+
+    async fn cancellation_then_controlled_provider_error_preserves_terminal(
+        mode: ControlledFailureMode,
+        key: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, controlled, mut started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let task = engine
+            .spawn_delegated_task(&parent.id, controlled_delegate_request(key))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("controlled child provider did not start")
+            .expect("controlled child provider start channel closed");
+
+        // Commit the terminal cancellation image while the provider future is still
+        // in flight, then let that same provider attempt finish with its error.
+        db.finish_delegation_and_reserve_wake(
+            &task.id,
+            WorkState::Cancelled,
+            "cancelled before provider error",
+            None,
+            render_child_wake,
+        )
+        .await
+        .unwrap();
+        controlled.fail_with(mode);
+        controlled.release.notify_one();
+        wait_for_delegated_start_done(&db, &task.id).await;
+
+        assert_eq!(
+            db.get_delegated_task(&task.id).await.unwrap().work_state,
+            WorkState::Cancelled
+        );
+        assert_eq!(
+            db.get_thread(&task.child_thread_id)
+                .await
+                .unwrap()
+                .work_state,
+            WorkState::Cancelled,
+            "provider error after cancellation must not overwrite terminal state"
+        );
+        let assistant_replies: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant'",
+        )
+        .bind(&task.child_thread_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(assistant_replies, 0);
+        let wake_members: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM delegated_wake_members WHERE task_id = ?")
+                .bind(&task.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(wake_members, 1);
+        let failure_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM orchestration_events WHERE event_type = 'delegated.terminal_failure' AND json_extract(payload_json, '$.task_id') = ?",
+        )
+        .bind(&task.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(failure_events, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_then_execution_failure_preserves_terminal_state() {
+        cancellation_then_controlled_provider_error_preserves_terminal(
+            ControlledFailureMode::Execution,
+            "cancel-then-execution-error",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_then_usage_limit_failure_preserves_terminal_state() {
+        cancellation_then_controlled_provider_error_preserves_terminal(
+            ControlledFailureMode::UsageLimit,
+            "cancel-then-usage-limit",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_then_quota_deferral_creates_no_live_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, _controlled, _started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let task = engine
+            .spawn_delegated_task(
+                &parent.id,
+                controlled_delegate_request("cancel-then-quota-deferral"),
+            )
+            .await
+            .unwrap();
+        let child_thread = db.get_thread(&task.child_thread_id).await.unwrap();
+        let before = db.get_delegated_task(&task.id).await.unwrap();
+        let baseline = TurnDelegationBaseline::capture(
+            WorkState::Working,
+            Some(&before),
+            Some(DelegatedAttempt {
+                task_id: &task.id,
+                index: before.retry_count,
+            }),
+        );
+        db.finish_delegation_and_reserve_wake(
+            &task.id,
+            WorkState::Cancelled,
+            "cancelled before quota deferral",
+            None,
+            render_child_wake,
+        )
+        .await
+        .unwrap();
+
+        let outcome = engine
+            .schedule_quota_retry(
+                &child_thread,
+                RetryInput::Pending {
+                    prompt: "continue delegated work",
+                    created_by: CreatedBy::System,
+                    fresh_context: false,
+                },
+                None,
+                Some(DelegatedAttempt {
+                    task_id: &task.id,
+                    index: before.retry_count,
+                }),
+                Utc::now() + Duration::seconds(60),
+                &baseline,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, QuotaRetryOutcome::Terminal(_)));
+        assert_eq!(
+            db.get_thread(&task.child_thread_id)
+                .await
+                .unwrap()
+                .work_state,
+            WorkState::Cancelled
+        );
+        let live_retries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'RETRY_RATE_LIMIT' AND status IN ('PENDING','RUNNING') AND json_extract(payload_json, '$.thread_id') = ?",
+        )
+        .bind(&task.child_thread_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(live_retries, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_completion_wake_coalesces_followup_in_causal_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, controlled, mut started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let parent_slot = engine.turn_slot(&parent.id);
+        let _parent_lease = parent_slot.lease.clone().lock_owned().await;
+        let task = engine
+            .spawn_delegated_task(
+                &parent.id,
+                controlled_delegate_request("wake-causal-order"),
+            )
+            .await
+            .unwrap();
+        complete_controlled_delegation(&db, &controlled, &mut started_rx, &task).await;
+        let wake_id: String =
+            sqlx::query_scalar("SELECT effect_id FROM delegated_wake_members WHERE task_id = ?")
+                .bind(&task.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+
+        let follow_engine = Arc::clone(&engine);
+        let child_id = task.child_thread_id.clone();
+        let follow_handle = tokio::spawn(async move {
+            follow_engine
+                .execute_turn(&child_id, "ordered post-terminal follow-up", CreatedBy::User, false)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("follow-up provider did not start")
+            .expect("follow-up provider start channel closed");
+        controlled.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), follow_handle)
+            .await
+            .expect("follow-up turn timed out")
+            .expect("follow-up turn task panicked")
+            .unwrap();
+
+        let pending_wakes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbox_effects WHERE kind = 'WAKE_PARENT' AND status = 'PENDING' AND json_extract(payload_json, '$.parent_thread_id') = ?",
+        )
+        .bind(&parent.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            pending_wakes, 1,
+            "follow-up must fold into the still-pending completion wake"
+        );
+        let payload: String =
+            sqlx::query_scalar("SELECT payload_json FROM outbox_effects WHERE id = ?")
+                .bind(&wake_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert!(payload.contains("[result_available]"));
+        assert!(payload.contains("ordered post-terminal follow-up"));
+
+        drop(_parent_lease);
+        let wake_claim = db
+            .claim_due_outbox_by_id(&wake_id)
+            .await
+            .unwrap()
+            .expect("coalesced wake must remain claimable");
+        engine.run_claimed_outbox_effect(&wake_claim).await.unwrap();
+        let wake_messages: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM thread_messages WHERE thread_id = ? AND created_by = 'subagent_wakeup' ORDER BY seq ASC",
+        )
+        .bind(&parent.id)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(wake_messages.len(), 1);
+        let original = wake_messages[0].find("[result_available]").unwrap();
+        let followup = wake_messages[0]
+            .find("ordered post-terminal follow-up")
+            .unwrap();
+        assert!(original < followup);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_reconciles_orphaned_direct_turn_before_sibling_settlement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, _controlled, _started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let orphan = engine
+            .create_root_thread(
+                &parent.agent_id,
+                "orphaned direct turn",
+                Some(&tmp.path().to_string_lossy()),
+            )
+            .await
+            .unwrap();
+        db.update_thread_state(&orphan.id, WorkState::Working)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO orchestration_events (thread_id, event_type, payload_json, created_at) VALUES (?, 'turn.execution_started', ?, ?)",
+        )
+        .bind(&orphan.id)
+        .bind(serde_json::to_string(&json!({
+            "boot_id": "boot_crashed_before_restart",
+            "turn_id": 1,
+        })).unwrap())
+        .bind(Utc::now().to_rfc3339())
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let sibling_effect = db
+            .enqueue_outbox(
+                OutboxKind::StartTurn,
+                json!({
+                    "thread_id": parent.id,
+                    "created_by": "user",
+                    "prompt": "sibling durable turn",
+                    "fresh_context": false,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // A new engine is a new boot generation even though this test reuses the same
+        // SQLite pool; ownership evidence, not process identity, drives reconciliation.
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(opensui_acp::MockProviderAdapter::echo("mock")));
+        let restarted = OrchestratorEngine::new(
+            db.clone(),
+            providers,
+            tmp.path().join("restarted-worktrees"),
+            RedactionRegistry::new(),
+            None,
+        );
+        assert_eq!(restarted.reconcile_orphaned_active_turns().await.unwrap(), 1);
+        assert_eq!(
+            db.get_thread(&orphan.id).await.unwrap().work_state,
+            WorkState::Idle
+        );
+
+        let claim = db
+            .claim_due_outbox_by_id(&sibling_effect.id)
+            .await
+            .unwrap()
+            .expect("durable sibling turn must survive startup reconciliation");
+        restarted.run_claimed_outbox_effect(&claim).await.unwrap();
+        assert_eq!(
+            db.get_agent(&parent.agent_id).await.unwrap().status,
+            AgentStatus::Idle,
+            "sibling settlement must be able to idle the agent after orphan reconciliation"
+        );
+    }
+
 }
