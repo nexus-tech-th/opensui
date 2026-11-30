@@ -173,7 +173,8 @@ describe('composer', () => {
     await act(async () => {
       fireEvent.click(send);
     });
-    fireEvent.click(within(screen.getByRole('group', { name: 'Message mode' })).getByRole('button', { name: /steer/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Message mode: Queue' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /steer/i }));
     fireEvent.change(box, { target: { value: 'two' } });
     expect(send.disabled).toBe(false);
     await act(async () => {
@@ -186,11 +187,10 @@ describe('composer', () => {
 
   it('marks Restart as a fresh-session mode and keeps Send proportioned with a sm+ label', async () => {
     await renderLive(<Composer />);
-    const modes = within(screen.getByRole('group', { name: 'Message mode' }));
-    const restart = modes.getByRole('button', { name: 'Restart' });
-    fireEvent.click(restart);
-    expect(restart.getAttribute('aria-pressed')).toBe('true');
-    expect(restart.className).toContain('bg-warn-soft');
+    fireEvent.click(screen.getByRole('button', { name: 'Message mode: Queue' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Restart/ }));
+    const restart = screen.getByRole('button', { name: 'Message mode: Restart' });
+    expect(restart.getAttribute('data-tone')).toBe('warn');
     expect(screen.getByText('Starts a fresh provider session')).toBeTruthy();
 
     const send = screen.getByRole('button', { name: 'Send message' });
@@ -204,13 +204,13 @@ describe('composer', () => {
     await renderLive(<Composer />);
     const trigger = screen.getByRole('button', { name: 'Mention a droplet' });
     fireEvent.click(trigger);
-    expect(screen.getByRole('menu')).toBeTruthy();
+    expect(screen.getByRole('listbox', { name: 'Droplet choices' })).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.queryByRole('listbox', { name: 'Droplet choices' })).toBeNull();
     expect(document.activeElement).toBe(trigger);
     fireEvent.click(trigger);
     fireEvent.pointerDown(document.body);
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.queryByRole('listbox', { name: 'Droplet choices' })).toBeNull();
   });
 });
 
