@@ -143,56 +143,67 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
   const selectedThreadRef = useRef(state.selectedThreadId);
   selectedThreadRef.current = state.selectedThreadId;
 
-  const run = async (key: string, request: ThreadOrganizeRequest, message: string) => {
+  // A finished action closes the menu and unmounts the focused item, so focus returns to the trigger
+  // (menu-button pattern); a failed one leaves the menu open, so focus returns to the control that ran
+  // it. Runs after the commit, and never takes focus the user already moved elsewhere meanwhile.
+  const focusAfterBusy = useRef<HTMLElement | 'trigger' | null>(null);
+  useEffect(() => {
+    const target = focusAfterBusy.current;
+    if (busyAction !== null || !target) return;
+    focusAfterBusy.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    if (target !== 'trigger' && target.isConnected) target.focus();
+    else triggerRef.current?.focus();
+  }, [busyAction]);
+
+  const withBusy = async (key: string, action: () => Promise<boolean>) => {
+    const origin = document.activeElement;
+    let closed = false;
     setBusyAction(key);
     try {
-      const updated = await organize(organized, request, message);
-      if (updated) {
-        if (request.action === 'archive' && selectedThreadRef.current === organized.id) selectActiveFallback();
-        setOpen(false);
-      }
+      closed = await action();
     } finally {
+      focusAfterBusy.current = !closed && origin instanceof HTMLElement && origin !== document.body ? origin : 'trigger';
       setBusyAction(null);
     }
   };
 
-  const reopen = async (target: Thread) => {
-    setBusyAction(`reopen:${target.id}`);
-    try {
-      const updated = await organize(target, { action: 'unarchive' }, `Reopened “${target.title || 'thread'}”.`);
-      if (updated) {
-        selectThread(target.id);
-        setOpen(false);
-      }
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const run = (key: string, request: ThreadOrganizeRequest, message: string) => withBusy(key, async () => {
+    const updated = await organize(organized, request, message);
+    if (!updated) return false;
+    if (request.action === 'archive' && selectedThreadRef.current === organized.id) selectActiveFallback();
+    setOpen(false);
+    return true;
+  });
 
-  const compact = async () => {
-    setBusyAction('compact');
-    try {
-      if (await compactThread()) setOpen(false);
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const reopen = (target: Thread) => withBusy(`reopen:${target.id}`, async () => {
+    const updated = await organize(target, { action: 'unarchive' }, `Reopened “${target.title || 'thread'}”.`);
+    if (!updated) return false;
+    selectThread(target.id);
+    setOpen(false);
+    return true;
+  });
 
-  const submitFork = async (event: FormEvent) => {
+  const compact = () => withBusy('compact', async () => {
+    if (!(await compactThread())) return false;
+    setOpen(false);
+    return true;
+  });
+
+  const submitFork = (event: FormEvent) => {
     event.preventDefault();
     const title = forkTitle.trim() || `Branch of ${organized.title || 'thread'}`;
-    setBusyAction('fork');
-    try {
+    return withBusy('fork', async () => {
       const created = await createSideThread(title);
-      if (!created) return;
+      if (!created) return false;
       if (state.connectionMode === 'live') await refreshWorkspace();
       notify(`Branched into “${created.title}”.`, 'success');
       setForkTitle('');
       setForkOpen(false);
       setOpen(false);
-    } finally {
-      setBusyAction(null);
-    }
+      return true;
+    });
   };
 
   const closeRecovery = () => {

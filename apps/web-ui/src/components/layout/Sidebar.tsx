@@ -61,6 +61,8 @@ function removeRepresentedAgents(nodes: FolderNode[], representedIds: ReadonlySe
   }));
 }
 
+const DRAWER_MEDIA_QUERY = 'not all and (min-width: 1100px)';
+
 function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia(query).matches : false,
@@ -307,8 +309,9 @@ export function Sidebar() {
   const tabletOpenerRef = useRef<HTMLButtonElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const drawerWasOpenRef = useRef(false);
-  // Matches the CSS range (md:max-[1100px], min-[1100px]) exactly, including fractional widths.
-  const drawerMode = useMediaQuery('(max-width: 1099.98px)');
+  // The exact complement of min-[1100px]; Tailwind compiles max-[1100px] to this same query, so the
+  // drawer's modal behaviour and its CSS agree even at fractional widths such as 1099.99px.
+  const drawerMode = useMediaQuery(DRAWER_MEDIA_QUERY);
   useDismissable(state.sidebarOpen && drawerMode, () => setSidebarOpen(false), asideRef, tabletOpenerRef);
   // On phones and tablets the sidebar slides over the stage, so droplets underneath stand down.
   useDropletOccluder(asideRef, state.sidebarOpen && drawerMode);

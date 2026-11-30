@@ -253,4 +253,18 @@ describe('QuotaDashboard spend visualization', () => {
     expect(note.textContent).toContain('50% over it');
   });
 
+  it('does not invent a percentage when provider rows cost money but no monthly total is reported', async () => {
+    daemon.on('GET /api/quota/costs', () => json({
+      total_usd_today: 0,
+      total_usd_month: 0,
+      by_provider: [{ provider_id: 'claude-code', input_tokens: 100, output_tokens: 50, cached_tokens: 0, cost_usd: 10 }],
+    }));
+    await renderLive();
+
+    const note = screen.getByText(/shares use the provider total/);
+    expect(note.textContent).toContain('$10.00');
+    expect(note.textContent).toContain('while the daemon reports no monthly total');
+    expect(note.textContent).not.toMatch(/% over it/);
+  });
+
 });

@@ -437,8 +437,10 @@ function applyFileFacts(file: GuideFileView, text: string | null) {
 function normalizeCitation(value: unknown): GuideCitationView | null {
   if (!isRecord(value)) return null;
   // A citation is evidence only when it points at real lines on a real side of the diff. A bare
-  // path or an open-ended range must not count towards a "ready" guide.
-  const side = firstString(value, ['side']);
+  // path, an open-ended range or a side other than the guide engine's `old`/`new` must not count
+  // towards a "ready" guide.
+  const rawSide = firstString(value, ['side'])?.trim().toLowerCase();
+  const side = rawSide === 'old' || rawSide === 'new' ? rawSide : null;
   const start = firstCount(value, ['start', 'start_line', 'startLine']);
   const end = firstCount(value, ['end', 'end_line', 'endLine']) ?? start;
   if (!side || start === null || start < 1 || end === null || end < start) return null;

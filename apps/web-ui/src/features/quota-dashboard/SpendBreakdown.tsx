@@ -17,7 +17,7 @@ function widthPct(value: number): string {
   return `${Math.round(Math.max(0, Math.min(100, value)) * 10) / 10}%`;
 }
 
-function rowsFor(costs: QuotaCostsResponse): { rows: SpendRow[]; unattributedUsd: number; unattributedSharePct: number; overAttributedUsd: number; overAttributedSharePct: number; denominator: number } {
+function rowsFor(costs: QuotaCostsResponse): { rows: SpendRow[]; unattributedUsd: number; unattributedSharePct: number; overAttributedUsd: number; overAttributedSharePct: number | null; denominator: number } {
   const rows = costs.by_provider.map((row) => ({
     ...row,
     input_tokens: clampNumber(row.input_tokens),
@@ -44,8 +44,9 @@ function rowsFor(costs: QuotaCostsResponse): { rows: SpendRow[]; unattributedUsd
     unattributedUsd,
     unattributedSharePct: denominator > 0 ? (unattributedUsd / denominator) * 100 : 0,
     overAttributedUsd,
-    // Relative to the reported total it exceeds, so "$50 over $100" reads as 50%, not 33%.
-    overAttributedSharePct: reportedTotal > 0 ? (overAttributedUsd / reportedTotal) * 100 : 0,
+    // Relative to the reported total it exceeds, so "$50 over $100" reads as 50%, not 33%. With no
+    // reported total the ratio is undefined, so there is no percentage to show.
+    overAttributedSharePct: reportedTotal > 0 ? (overAttributedUsd / reportedTotal) * 100 : null,
     denominator,
   };
 }
@@ -111,7 +112,7 @@ export function SpendBreakdown({ costs }: { costs: QuotaCostsResponse }) {
         <div className="mt-2 flex items-start gap-2 rounded-lg bg-warn-soft px-2.5 py-2 text-xs leading-relaxed text-ink-2">
           <span className="mt-1.5 size-2 shrink-0 rounded-full bg-warn" aria-hidden />
           <span>
-            <span className="font-semibold text-ink">Provider total mismatch:</span> provider rows add up to {formatUsd(overAttributedUsd)} more than the reported monthly total ({formatPct(overAttributedSharePct)} over it), so shares use the provider total.
+            <span className="font-semibold text-ink">Provider total mismatch:</span> provider rows add up to {formatUsd(overAttributedUsd)} {overAttributedSharePct === null ? 'while the daemon reports no monthly total' : `more than the reported monthly total (${formatPct(overAttributedSharePct)} over it)`}, so shares use the provider total.
           </span>
         </div>
       )}

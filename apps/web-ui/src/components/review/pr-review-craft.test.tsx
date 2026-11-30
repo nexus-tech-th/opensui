@@ -309,5 +309,15 @@ describe('60-second guide craft', () => {
     const cited = normalizePrGuide(guideFixture({ ...ready, stops: [stop({ path: 'x.ts', side: 'new', start: 3, end: 5 })] }));
     expect(cited.evidence.hasCitations).toBe(true);
     expect(cited.evidence.status).toBe('ready');
+
+    // Only the guide engine's two diff sides count; a malformed side is not evidence.
+    for (const side of ['middle', ' banana', 'both', '']) {
+      const odd = normalizePrGuide(guideFixture({ ...ready, stops: [stop({ path: 'x.ts', side, start: 3, end: 5 })] }));
+      expect(odd.evidence.hasCitations).toBe(false);
+      expect(odd.evidence.status).toBe('degraded');
+    }
+    const padded = normalizePrGuide(guideFixture({ ...ready, stops: [stop({ path: 'x.ts', side: ' OLD ', start: 3, end: 5 })] }));
+    expect(padded.evidence.hasCitations).toBe(true);
+    expect(padded.files.find((file) => file.path === 'x.ts')?.citations[0]?.side).toBe('old');
   });
 });

@@ -230,6 +230,53 @@ describe('Chat thread daily-driver controls', () => {
     expect(details.getByText(/Checks with you before risky actions/)).toBeTruthy();
   });
 
+  it('returns focus to the organize trigger after archiving from the menu instead of dropping it on the page', async () => {
+    daemon.data.threads.push(
+      makeThread({ id: 'thread_epsilon', parent_thread_id: 'live_thread', relationship_to_parent: 'fork', title: 'Epsilon branch', created_at: '2026-11-28T10:01:00.000Z' }),
+    );
+    daemon.on('PATCH /api/threads/thread_epsilon/organize', () => {
+      const target = daemon.data.threads.find((item) => item.id === 'thread_epsilon');
+      if (target) Object.assign(target, { archived: true, updated_at: '2026-11-28T10:06:00.000Z' });
+      return json(target);
+    });
+    await renderHeader();
+    fireEvent.click(screen.getByRole('tab', { name: 'Epsilon branch' }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Epsilon branch' }).getAttribute('aria-selected')).toBe('true'));
+
+    const trigger = screen.getByRole('button', { name: 'Organize thread' });
+    fireEvent.click(trigger);
+    const archive = screen.getByRole('menuitem', { name: /Archive thread/ });
+    archive.focus();
+    fireEvent.click(archive);
+
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/thread_epsilon/organize')).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole('tab', { name: 'Epsilon branch' })).toBeNull());
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.getByRole('tab', { name: 'Main chat' }).getAttribute('aria-selected')).toBe('true');
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Organize thread' })));
+  });
+
+  it('keeps focus on the menu item when an organize request fails', async () => {
+    daemon.on('PATCH /api/threads/live_thread/organize', () => json({ error: 'organize store busy' }, 503));
+    await renderHeader();
+    fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
+    const settle = screen.getByRole('menuitem', { name: /Settle thread/ });
+    settle.focus();
+    fireEvent.click(settle);
+    // Browsers drop focus to <body> once the focused item turns disabled while busy; jsdom keeps it
+    // (and ignores blur() on a disabled button), so emulate the browser's focus fixup.
+    expect((settle as HTMLButtonElement).disabled).toBe(true);
+    settle.removeAttribute('disabled');
+    settle.blur();
+    settle.setAttribute('disabled', '');
+    expect(document.activeElement).toBe(document.body);
+
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/live_thread/organize')).toHaveLength(1));
+    await waitFor(() => expect((screen.getByRole('menuitem', { name: /Settle thread/ }) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.getByRole('menu')).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Settle thread/ }));
+  });
+
   it('closes the recovery dialog with Escape and returns focus to the organize trigger', async () => {
     await renderHeader();
     const trigger = screen.getByRole('button', { name: 'Organize thread' });
