@@ -72,6 +72,19 @@ describe('in-chat review card craft', () => {
     expect(screen.getByText('Verified by Mizu + fresh Sora review')).toBeTruthy();
   });
 
+  it('only points aria-controls at the guide panel while it is open', async () => {
+    daemon.data.forgePrs = [pullRequest({ id: 'pr_live_7', number: 42 })];
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(inlineDiffGuide()));
+    await renderLive(<ReviewGuideCard metadata={{ pr_id: 'pr_live_7', title: 'Parser' }} />);
+
+    const toggle = screen.getByRole('button', { name: '60s review guide' });
+    expect(toggle.getAttribute('aria-controls')).toBeNull();
+    fireEvent.click(toggle);
+    await screen.findByText('A focused parser change.');
+    const panelId = toggle.getAttribute('aria-controls');
+    expect(panelId && document.getElementById(panelId)).toBeTruthy();
+  });
+
   it('reports a missing guide inline and offers a retry instead of silently showing an empty panel', async () => {
     daemon.data.forgePrs = [pullRequest({ id: 'pr_live_7' })];
     let available = false;
@@ -211,5 +224,59 @@ describe('60-second guide craft', () => {
       additions: 2,
       deletions: 1,
     });
+  });
+  it('shows reported zero CI counts and says "no required checks" only when all three are zero', () => {
+    const view = render(<PrGuide guide={inlineDiffGuide({ verification_proof: { ci_summary: { required_passing: 0 } } })} />);
+    expect(screen.getByText('0 passing')).toBeTruthy();
+    expect(screen.getByText('pending and failed not reported')).toBeTruthy();
+    view.unmount();
+
+    render(<PrGuide guide={inlineDiffGuide({ verification_proof: { ci_summary: { required_passing: 0, required_pending: 0, required_failed: 0 } } })} />);
+    expect(screen.getByText('no required checks')).toBeTruthy();
+    expect(screen.queryByText(/not reported/)).toBeNull();
+  });
+
+  it('refuses fractional, unsafe and overlong numbers as measured facts', () => {
+    const normalized = normalizePrGuide(guideFixture({
+      coverage: { changed_files: 2.5, covered_files: 2.5 },
+      verification_proof: { ci_summary: { required_passing: 1.5, required_failed: Number.MAX_SAFE_INTEGER + 2 } },
+      stops: [{
+        id: 'stop-1',
+        title: 'Huge note',
+        summary: 'A note with an impossible count.',
+        files: [{ path: 'src/a.ts', note: `status modified; +${'9'.repeat(400)}/-1` }],
+        excerpts: [],
+        notes: [],
+        questions: [],
+      }],
+    }));
+
+    expect(normalized.evidence.coverage.changedFiles).toBeNull();
+    expect(normalized.evidence.coverage.coveredFiles).toBeNull();
+    expect(normalized.verification.ciPassing).toBeNull();
+    expect(normalized.verification.ciFailed).toBeNull();
+    expect(normalized.files[0].additions).toBeNull();
+    expect(normalized.files[0].deletions).toBe(1);
+  });
+
+  it('treats a zero review estimate as unknown instead of ~0s', () => {
+    render(<PrGuide guide={guideFixture({ estimated_review_seconds: 0 })} />);
+    expect(screen.getByText('review time unknown')).toBeTruthy();
+    expect(screen.queryByText(/~0s/)).toBeNull();
+  });
+
+  it('does not let a placeholder excerpt without a line range make a guide ready', () => {
+    const stop = (excerpt: Record<string, unknown>) => ({
+      id: 'stop-1', title: 'Cite', summary: 'Cite one range.', files: [{ path: 'x.ts' }], excerpts: [excerpt], notes: [], questions: [],
+    });
+    const ready = { status: 'ready', coverage_complete: true, evidence_state: 'diff_grounded' };
+
+    const placeholder = normalizePrGuide(guideFixture({ ...ready, stops: [stop({ path: 'x.ts' })] }));
+    expect(placeholder.evidence.hasCitations).toBe(false);
+    expect(placeholder.evidence.status).toBe('degraded');
+
+    const cited = normalizePrGuide(guideFixture({ ...ready, stops: [stop({ path: 'x.ts', side: 'new', start: 3, end: 5 })] }));
+    expect(cited.evidence.hasCitations).toBe(true);
+    expect(cited.evidence.status).toBe('ready');
   });
 });

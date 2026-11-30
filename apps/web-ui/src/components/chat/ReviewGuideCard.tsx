@@ -10,7 +10,7 @@ function strings(value: unknown): string[] {
 }
 
 function countValue(value: unknown): number | null {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 const countFormat = new Intl.NumberFormat('en-US');
@@ -123,7 +123,7 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
       )}
 
       <div className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken/60 px-3 py-2.5">
-        <button type="button" onClick={() => void toggle()} aria-expanded={expanded} aria-controls={panelId} className="outline-button min-h-11">
+        <button type="button" onClick={() => void toggle()} aria-expanded={expanded} aria-controls={expanded ? panelId : undefined} className="outline-button min-h-11">
           {expanded ? <ChevronUp className="size-4" /> : <Play className="size-3.5" />}
           60s review guide
         </button>

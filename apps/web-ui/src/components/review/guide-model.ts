@@ -45,6 +45,27 @@ function firstNonNegativeNumber(record: RecordValue, keys: string[]): number | n
   return value !== null && value >= 0 ? value : null;
 }
 
+/** Counts (files, lines, checks) are exact facts: only non-negative safe integers qualify. */
+function firstCount(record: RecordValue, keys: string[]): number | null {
+  const value = firstNumber(record, keys);
+  return value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** A review estimate must be a real, positive duration; zero or nonsense reads as unknown. */
+export function reviewSeconds(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  const rounded = Math.round(value);
+  return rounded > 0 && Number.isSafeInteger(rounded) ? rounded : null;
+}
+
+function firstReviewSeconds(record: RecordValue, keys: string[]): number | null {
+  for (const key of keys) {
+    const value = reviewSeconds(asNumber(record[key]));
+    if (value !== null) return value;
+  }
+  return null;
+}
+
 export interface GuideCoverageView {
   complete: boolean | null;
   changedFiles: number | null;
@@ -371,10 +392,13 @@ function fileFactsFromText(text: string | null): { status: string | null; additi
   if (!text) return { status: null, additions: null, deletions: null };
   const match = /\bstatus\s+([a-z0-9_ -]+?)\s*;\s*\+(\d+)\s*\/\s*[−-](\d+)\b/i.exec(text);
   if (!match) return { status: null, additions: null, deletions: null };
+  const additions = Number(match[2]);
+  const deletions = Number(match[3]);
   return {
     status: match[1].trim() || null,
-    additions: Number(match[2]),
-    deletions: Number(match[3]),
+    // Hundreds of digits parse to Infinity or lose precision; that is not a measured fact.
+    additions: Number.isSafeInteger(additions) ? additions : null,
+    deletions: Number.isSafeInteger(deletions) ? deletions : null,
   };
 }
 
@@ -387,10 +411,16 @@ function applyFileFacts(file: GuideFileView, text: string | null) {
 
 function normalizeCitation(value: unknown): GuideCitationView | null {
   if (!isRecord(value)) return null;
+  // A citation is evidence only when it points at real lines on a real side of the diff. A bare
+  // path or an open-ended range must not count towards a "ready" guide.
+  const side = firstString(value, ['side']);
+  const start = firstCount(value, ['start', 'start_line', 'startLine']);
+  const end = firstCount(value, ['end', 'end_line', 'endLine']) ?? start;
+  if (!side || start === null || start < 1 || end === null || end < start) return null;
   return {
-    side: firstString(value, ['side']),
-    start: firstNumber(value, ['start', 'start_line', 'startLine']),
-    end: firstNumber(value, ['end', 'end_line', 'endLine']),
+    side,
+    start,
+    end,
     caption: firstString(value, ['caption', 'title', 'note']) ?? 'Diff citation',
   };
 }
@@ -455,9 +485,9 @@ function normalizeVerification(value: unknown): VerificationView {
         evidence: firstString(entry, ['evidence', 'output', 'summary']) ?? '',
       }];
     }),
-    ciPassing: firstNonNegativeNumber(ci, ['required_passing', 'requiredPassing', 'passing']),
-    ciPending: firstNonNegativeNumber(ci, ['required_pending', 'requiredPending', 'pending']),
-    ciFailed: firstNonNegativeNumber(ci, ['required_failed', 'requiredFailed', 'failed']),
+    ciPassing: firstCount(ci, ['required_passing', 'requiredPassing', 'passing']),
+    ciPending: firstCount(ci, ['required_pending', 'requiredPending', 'pending']),
+    ciFailed: firstCount(ci, ['required_failed', 'requiredFailed', 'failed']),
     coverageNotes: firstString(proof, ['coverage_notes', 'coverageNotes']),
     visualEvidence: asArray(proof.visual_evidence ?? proof.visualEvidence).flatMap((entry) => {
       if (!isRecord(entry)) return [];
@@ -524,8 +554,8 @@ function normalizeFiles(container: RecordValue, heatmap: RiskHeatmapView[]): Gui
     file.risk ??= firstString(record, ['risk', 'risk_level']);
     file.riskWhy ??= firstString(record, ['risk_note', 'riskNote', 'why']);
     file.rationale ??= firstString(record, ['rationale', 'summary', 'explanation', 'note']);
-    file.additions ??= firstNonNegativeNumber(record, ['additions', 'added', 'added_lines']);
-    file.deletions ??= firstNonNegativeNumber(record, ['deletions', 'removed', 'removed_lines']);
+    file.additions ??= firstCount(record, ['additions', 'added', 'added_lines']);
+    file.deletions ??= firstCount(record, ['deletions', 'removed', 'removed_lines']);
     applyFileFacts(file, firstString(record, ['rationale', 'summary', 'explanation', 'note']) ?? file.rationale);
     file.risk ??= riskFromText(file.rationale) ?? riskFromText(file.riskWhy);
     appendHunks(file, hunksFromContainer(record));
@@ -671,8 +701,8 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
   const riskHeatmap = normalizeRiskHeatmap(container.risk_heatmap ?? container.riskHeatmap);
   const decision = isRecord(container.decision_summary) ? container.decision_summary : isRecord(container.decisionSummary) ? container.decisionSummary : {};
   const coverageRecord = isRecord(container.coverage) ? container.coverage : {};
-  const changedFiles = firstNonNegativeNumber(coverageRecord, ['changed_files', 'changedFiles']);
-  const coveredFiles = firstNonNegativeNumber(coverageRecord, ['covered_files', 'coveredFiles']);
+  const changedFiles = firstCount(coverageRecord, ['changed_files', 'changedFiles']);
+  const coveredFiles = firstCount(coverageRecord, ['covered_files', 'coveredFiles']);
   const explicitCoverageComplete = asBoolean(container.coverage_complete ?? container.coverageComplete);
   const coverageComplete = explicitCoverageComplete ?? (
     changedFiles !== null && coveredFiles !== null ? coveredFiles === changedFiles : null
@@ -697,7 +727,7 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
         complete: coverageComplete,
         changedFiles,
         coveredFiles,
-        generatedExcluded: firstNonNegativeNumber(coverageRecord, ['generated_excluded', 'generatedExcluded']),
+        generatedExcluded: firstCount(coverageRecord, ['generated_excluded', 'generatedExcluded']),
         generatedExcludedFiles: asArray(coverageRecord.generated_excluded_files ?? coverageRecord.generatedExcludedFiles)
           .filter((file): file is string => typeof file === 'string'),
       },
@@ -709,9 +739,9 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
       summary: firstString(decision, ['one_liner', 'oneLiner']) ?? firstString(container, ['summary']) ?? guide.summary ?? '',
       mergeRecommendation: firstString(decision, ['merge_recommendation', 'mergeRecommendation']),
       confidence: firstString(decision, ['confidence']),
-      estimatedReviewSeconds: firstNonNegativeNumber(decision, ['estimated_review_seconds', 'estimatedReviewSeconds'])
-        ?? firstNonNegativeNumber(container, ['estimated_review_seconds', 'estimatedReviewSeconds'])
-        ?? (Number.isFinite(guide.estimated_review_seconds) && guide.estimated_review_seconds >= 0 ? guide.estimated_review_seconds : null),
+      estimatedReviewSeconds: firstReviewSeconds(decision, ['estimated_review_seconds', 'estimatedReviewSeconds'])
+        ?? firstReviewSeconds(container, ['estimated_review_seconds', 'estimatedReviewSeconds'])
+        ?? reviewSeconds(guide.estimated_review_seconds),
       riskLevel: firstString(container, ['risk_level', 'riskLevel']) ?? firstHeatRisk ?? 'unknown',
     },
     files,

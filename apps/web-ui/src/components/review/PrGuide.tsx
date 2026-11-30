@@ -177,7 +177,7 @@ function FileSection({ file, defaultOpen }: { file: GuideFileView; defaultOpen: 
         </span>
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-1.5">
-            <span className="chip capitalize" data-tone={riskTone(risk)}>{risk === 'unknown' ? 'file risk unknown' : `${risk} risk`}</span>
+            <span className="chip" data-tone={riskTone(risk)}>{risk === 'unknown' ? 'File risk unknown' : `${risk.charAt(0).toUpperCase()}${risk.slice(1)} risk`}</span>
             {file.mechanical && <span className="chip">mechanical</span>}
             {file.status && <span className="chip">{file.status}</span>}
             {hasMeasurements && (
@@ -292,8 +292,11 @@ function VerificationChecklist({ view }: { view: NormalizedPrGuide }) {
   const reportedCi = ciEntries.filter((entry) => entry.value !== null);
   const unreportedCi = ciEntries.filter((entry) => entry.value === null).map((entry) => entry.label);
   const ciTotal = reportedCi.reduce((sum, entry) => sum + (entry.value ?? 0), 0);
+  // Every reported count is a fact, zero included. Only a fully reported 0/0/0 means "no
+  // required checks"; anything missing is named as not reported rather than hidden.
+  const noRequiredChecks = unreportedCi.length === 0 && ciTotal === 0;
   const CiIcon = (proof.ciFailed ?? 0) > 0 || ciTotal === 0 ? CircleAlert : (proof.ciPending ?? 0) > 0 ? Clock3 : Check;
-  const ciIconClass = (proof.ciFailed ?? 0) > 0 || ciTotal === 0 ? 'text-bad' : (proof.ciPending ?? 0) > 0 ? 'text-warn' : 'text-good';
+  const ciIconClass = (proof.ciFailed ?? 0) > 0 ? 'text-bad' : ciTotal === 0 || (proof.ciPending ?? 0) > 0 ? 'text-warn' : 'text-good';
 
   return (
     <section className="inset mt-4 p-3" aria-label="Verification evidence checklist">
@@ -316,12 +319,12 @@ function VerificationChecklist({ view }: { view: NormalizedPrGuide }) {
           {hasCi && (
             <li className="flex flex-wrap items-center gap-1.5 rounded-lg bg-surface px-2.5 py-2 text-xs text-ink-2">
               <CiIcon className={cx('size-3.5', ciIconClass)} /> required checks:
-              {ciTotal > 0 ? (
+              {noRequiredChecks ? (
+                <span className="chip" data-tone="warn">no required checks</span>
+              ) : (
                 reportedCi.map((entry) => (
                   <span key={entry.label} className="chip tabular-nums" data-tone={entry.tone}>{entry.value} {entry.label}</span>
                 ))
-              ) : (
-                <span className="chip" data-tone="warn">no required check results reported</span>
               )}
               {unreportedCi.length > 0 && <span className="chip">{unreportedCi.join(' and ')} not reported</span>}
             </li>
@@ -359,7 +362,7 @@ function SuggestedPace({ seconds }: { seconds: number }) {
   return (
     <section className="mt-3" aria-label={`Suggested review pace, about ${formatReviewTime(safeSeconds)}`}>
       <h3 className="text-xs font-semibold text-ink">Suggested pace · ~{formatReviewTime(safeSeconds)}</h3>
-      <ol className="mt-1.5 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+      <ol className="mt-1.5 grid grid-cols-[repeat(auto-fit,minmax(7.5rem,1fr))] gap-1.5">
         {PACE_LABELS.map((label, index) => (
           <li key={label} className="rounded-lg bg-sunken px-2 py-1.5 text-[11.5px] leading-snug text-ink-2">
             <span className="block font-mono text-[10.5px] font-semibold text-accent tabular-nums">

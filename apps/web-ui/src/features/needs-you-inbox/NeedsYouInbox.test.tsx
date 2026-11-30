@@ -283,6 +283,7 @@ describe('honest 60-second PR guide', () => {
     const { rerender } = render(<PrGuide guide={degradedGuide} />);
 
     expect(screen.getByText('degraded evidence')).toBeTruthy();
+    expect(screen.getByText(/Real diff or coverage evidence is incomplete\. Inspect the source diff before approving\./)).toBeTruthy();
     expect(screen.queryByText('ready · real git diff + citations')).toBeNull();
 
     // A daemon claiming status=ready with neither diff hunks nor line citations must degrade honestly.
