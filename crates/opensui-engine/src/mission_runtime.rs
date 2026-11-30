@@ -25,6 +25,8 @@ use sqlx::Row;
 use crate::error::{EngineError, EngineResult};
 use crate::orchestrator::OrchestratorEngine;
 
+const WAITING_HUMAN_RESUME_NOTE: &str = "WAITING_HUMAN nodes keep waiting; resume does not create another attention item or attempt. Applying a gate's resolution to the run is not implemented yet (pre-existing gap); resume returns such a run unchanged.";
+
 pub fn initial_plan_for_mission(
     mission: &Mission,
     config: Option<&Value>,
@@ -1221,6 +1223,7 @@ impl OrchestratorEngine {
             .unwrap_or_default();
         let now = Utc::now();
         let mut pending_human = Vec::new();
+        let mut waiting_resume_note = false;
         let (mut run, initial_steps) = if let Some(run_id) = resume_run_id {
             let mut restored = self.mission_repo.get_playbook_run(run_id).await?;
             // Conservative resume recovery policy: only RUNNING and WAITING_HUMAN runs
@@ -1232,9 +1235,10 @@ impl OrchestratorEngine {
             // effects and start a new run", and the run is FAILED with that error. A
             // legacy empty-command verify node instead fails closed with
             // "verification not configured" because there is nothing to execute.
-            // WAITING_HUMAN nodes keep waiting without a new attention item or another
-            // attempt; their existing unresolved item and resolution path continue the
-            // run. No downstream steps are emitted for a failed run.
+            // WAITING_HUMAN nodes keep waiting; resume does not create another
+            // attention item or attempt. Applying a gate's resolution to the run is
+            // not implemented yet (pre-existing gap); resume returns such a run
+            // unchanged. No downstream steps are emitted for a failed run.
             if !matches!(
                 restored.status,
                 PlaybookRunStatus::Running | PlaybookRunStatus::WaitingHuman
@@ -1256,33 +1260,35 @@ impl OrchestratorEngine {
                 .cloned()
                 .collect::<Vec<_>>();
             let interrupted_error = "interrupted before completion; it may have partially run — check its effects and start a new run";
-            if let Some(legacy_verify) = uncertain_nodes.iter().find(|node_id| {
-                matches!(
-                    restored.ir.nodes.get(*node_id).map(|node| &node.kind),
-                    Some(PlaybookNodeKind::ClosedLoopVerify(config))
-                        if config.commands.iter().all(|command| command.trim().is_empty())
-                )
-            }) {
-                restored
-                    .fail_node_terminal(legacy_verify, "verification not configured", now)
-                    .map_err(EngineError::Mission)?;
-                self.mission_repo
-                    .update_playbook_run(&restored, Some("verification not configured"))
-                    .await?;
-                return Err(EngineError::InvalidState(
-                    "verification not configured".into(),
-                ));
-            }
-            if !uncertain_nodes.is_empty() {
-                for node_id in &uncertain_nodes {
+            let failures = uncertain_nodes
+                .iter()
+                .map(|node_id| {
+                    let legacy_empty_verify = matches!(
+                        restored.ir.nodes.get(node_id).map(|node| &node.kind),
+                        Some(PlaybookNodeKind::ClosedLoopVerify(config))
+                            if config.commands.iter().all(|command| command.trim().is_empty())
+                    );
+                    (
+                        node_id.clone(),
+                        if legacy_empty_verify {
+                            "verification not configured"
+                        } else {
+                            interrupted_error
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !failures.is_empty() {
+                for (node_id, error) in &failures {
                     restored
-                        .fail_node_terminal(node_id, interrupted_error, now)
+                        .fail_node_terminal(node_id, *error, now)
                         .map_err(EngineError::Mission)?;
                 }
+                let run_error = failures[0].1;
                 self.mission_repo
-                    .update_playbook_run(&restored, Some(interrupted_error))
+                    .update_playbook_run(&restored, Some(run_error))
                     .await?;
-                return Err(EngineError::InvalidState(interrupted_error.into()));
+                return Err(EngineError::InvalidState(run_error.into()));
             }
             pending_human.extend(
                 restored
@@ -1297,9 +1303,18 @@ impl OrchestratorEngine {
                     })
                     .cloned(),
             );
-            let steps = restored
-                .emit_ready_steps(true, now)
-                .map_err(EngineError::Mission)?;
+            waiting_resume_note = !pending_human.is_empty();
+            let has_pending_nodes = restored
+                .node_states
+                .values()
+                .any(|state| state.status == PlaybookNodeStatus::Pending);
+            let steps = if has_pending_nodes {
+                restored
+                    .emit_ready_steps(true, now)
+                    .map_err(EngineError::Mission)?
+            } else {
+                Vec::new()
+            };
             (restored, steps)
         } else {
             let mission_id = body
@@ -1322,8 +1337,10 @@ impl OrchestratorEngine {
             (run, steps)
         };
         let mut executed = Vec::new();
+        let mut processed_steps = false;
         let mut steps: VecDeque<_> = initial_steps.into_iter().collect();
         while let Some(step) = steps.pop_front() {
+            processed_steps = true;
             run.mark_started(&step.node_id, Utc::now())
                 .map_err(EngineError::Mission)?;
             let node = run
@@ -1509,15 +1526,21 @@ impl OrchestratorEngine {
             }
             self.mission_repo.update_playbook_run(&run, None).await?;
         }
-        self.mission_repo.update_playbook_run(&run, None).await?;
-        Ok(json!({
+        if processed_steps {
+            self.mission_repo.update_playbook_run(&run, None).await?;
+        }
+        let mut response = json!({
             "run_id": run.id,
             "status": run.status.as_str(),
             "executed_nodes": executed,
             "waiting_human_nodes": pending_human,
             "outputs": run.outputs,
             "checkpoint": run.checkpoint(Utc::now()).map_err(EngineError::Mission)?,
-        }))
+        });
+        if waiting_resume_note {
+            response["note"] = json!(WAITING_HUMAN_RESUME_NOTE);
+        }
+        Ok(response)
     }
 }
 

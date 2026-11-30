@@ -460,6 +460,79 @@ async fn interrupted_ready_or_running_verify_fails_without_reexecution() {
 }
 
 #[tokio::test]
+async fn parallel_uncertain_nodes_are_all_failed_before_resume_returns() {
+    const INTERRUPTED: &str = "interrupted before completion; it may have partially run — check its effects and start a new run";
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
+    let playbook = engine
+        .create_playbook(
+            "parallel-uncertain",
+            "Parallel Uncertain",
+            "# Parallel Uncertain\n",
+        )
+        .await
+        .unwrap();
+    let ir: PlaybookIr = serde_json::from_value(json!({
+        "id": playbook.id,
+        "version": "1",
+        "inputs": [],
+        "nodes": {
+            "alegacy": {
+                "id": "alegacy",
+                "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } }
+            },
+            "zside": {
+                "id": "zside",
+                "kind": { "type": "closed_loop_verify", "config": { "commands": ["printf x >> parallel-probe.txt"] } }
+            }
+        },
+        "edges": []
+    }))
+    .unwrap();
+    let now = chrono::Utc::now();
+    let (mut interrupted_run, initial_steps) = PlaybookRun::start(ir, Default::default(), now).unwrap();
+    assert_eq!(initial_steps.len(), 2);
+    if let Some(node) = interrupted_run.ir.nodes.get_mut("alegacy") {
+        if let PlaybookNodeKind::ClosedLoopVerify(config) = &mut node.kind {
+            config.commands.clear();
+        }
+    }
+    {
+        let zside = interrupted_run.node_states.get_mut("zside").unwrap();
+        zside.status = PlaybookNodeStatus::Running;
+        zside.attempts = 1;
+    }
+    persist_playbook_run(&db, &interrupted_run, now).await;
+
+    let err = engine
+        .run_playbook(
+            &playbook.id,
+            &json!({ "run_id": interrupted_run.id, "repo_path": tmp.path() }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("verification not configured"));
+    assert!(!tmp.path().join("parallel-probe.txt").exists());
+    let checkpoint: Value = serde_json::from_str(
+        &sqlx::query_scalar::<_, String>("SELECT checkpoint_json FROM playbook_runs WHERE id = ?")
+            .bind(&interrupted_run.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(checkpoint["status"], "FAILED");
+    assert_eq!(checkpoint["node_states"]["alegacy"]["status"], "FAILED");
+    assert_eq!(
+        checkpoint["node_states"]["alegacy"]["last_error"],
+        "verification not configured"
+    );
+    assert_eq!(checkpoint["node_states"]["zside"]["status"], "FAILED");
+    assert_eq!(checkpoint["node_states"]["zside"]["last_error"], INTERRUPTED);
+    assert_eq!(checkpoint["node_states"]["zside"]["attempts"], 1);
+}
+
+#[tokio::test]
 async fn waiting_human_resume_reuses_existing_attention_without_another_attempt() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_fixture(&tmp).await;
@@ -527,6 +600,13 @@ async fn waiting_human_resume_reuses_existing_attention_without_another_attempt(
     .await
     .unwrap();
     persist_playbook_run(&db, &waiting_run, now).await;
+    let checkpoint_before = sqlx::query_scalar::<_, String>(
+        "SELECT checkpoint_json FROM playbook_runs WHERE id = ?",
+    )
+    .bind(&waiting_run.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
 
     let resumed = engine
         .run_playbook(&playbook.id, &json!({ "run_id": waiting_run.id }))
@@ -535,6 +615,10 @@ async fn waiting_human_resume_reuses_existing_attention_without_another_attempt(
     assert_eq!(resumed["status"], "WAITING_HUMAN");
     assert_eq!(resumed["waiting_human_nodes"], json!(["gate"]));
     assert_eq!(resumed["executed_nodes"], json!([]));
+    assert_eq!(
+        resumed["note"],
+        "WAITING_HUMAN nodes keep waiting; resume does not create another attention item or attempt. Applying a gate's resolution to the run is not implemented yet (pre-existing gap); resume returns such a run unchanged."
+    );
     let attention_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attention_items")
         .fetch_one(db.pool())
         .await
@@ -543,14 +627,18 @@ async fn waiting_human_resume_reuses_existing_attention_without_another_attempt(
         attention_count, 1,
         "resume must not duplicate the existing attention item"
     );
-    let checkpoint: Value = serde_json::from_str(
-        &sqlx::query_scalar::<_, String>("SELECT checkpoint_json FROM playbook_runs WHERE id = ?")
-            .bind(&waiting_run.id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap(),
+    let checkpoint_after = sqlx::query_scalar::<_, String>(
+        "SELECT checkpoint_json FROM playbook_runs WHERE id = ?",
     )
+    .bind(&waiting_run.id)
+    .fetch_one(db.pool())
+    .await
     .unwrap();
+    assert_eq!(
+        checkpoint_after, checkpoint_before,
+        "a pure waiting-human resume must leave the persisted run unchanged"
+    );
+    let checkpoint: Value = serde_json::from_str(&checkpoint_after).unwrap();
     assert_eq!(checkpoint["node_states"]["gate"]["attempts"], 1);
     assert_eq!(checkpoint["node_states"]["gate"]["status"], "WAITING_HUMAN");
 }

@@ -303,19 +303,10 @@ fn machine_generated_auth_token(token: &str) -> bool {
         || has_inner_credential_punctuation(token)
 }
 
-fn line_bounds(input: &str, start: usize, end: usize) -> (usize, usize) {
-    let line_start = input[..start].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
-    let line_end = input[end..]
-        .find('\n')
-        .map(|idx| end + idx)
-        .unwrap_or(input.len());
-    (line_start, line_end)
-}
-
 fn authorization_assignment_context_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:\[\s*)?["']?authorization["']?(?:\s*\])?\s*(?:=>|:|=)\s*["']?$"#)
+        Regex::new(r#"(?i)(?:\[\s*)?["']?authorization["']?(?:\s*\])?\s*(?:=>|:|=)\s*["']?"#)
             .expect("authorization assignment context regex")
     })
 }
@@ -323,37 +314,77 @@ fn authorization_assignment_context_regex() -> &'static Regex {
 fn authorization_method_context_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:setheader|header)\s*\(\s*["']authorization["']\s*,\s*["']?$"#)
+        Regex::new(r#"(?i)\(\s*["']authorization["']\s*,\s*["']?"#)
             .expect("authorization method context regex")
     })
 }
 
-fn authorization_header_context(input: &str, start: usize) -> bool {
-    let (line_start, _) = line_bounds(input, start, start);
-    let prefix = &input[line_start..start];
-    authorization_assignment_context_regex().is_match(prefix)
-        || authorization_method_context_regex().is_match(prefix)
+struct TranscriptLine {
+    end: usize,
+    trim_start: usize,
+    trim_end: usize,
+    authorization_context_starts: HashSet<usize>,
 }
 
-fn whole_line_credential_context(input: &str, start: usize, end: usize) -> bool {
-    let (line_start, line_end) = line_bounds(input, start, end);
-    input[line_start..start].trim().is_empty() && input[end..line_end].trim().is_empty()
+/// Line bounds, trimmed content bounds, and Authorization assignment/method context
+/// positions, computed once per input. Context regexes are scanned over each line a
+/// single time; credential matches then only check whether they start exactly where a
+/// recognized context ended.
+fn line_ranges(input: &str) -> Vec<TranscriptLine> {
+    let mut raw_ranges = Vec::new();
+    let mut start = 0;
+    for (idx, byte) in input.bytes().enumerate() {
+        if byte == b'\n' {
+            raw_ranges.push((start, idx));
+            start = idx + 1;
+        }
+    }
+    raw_ranges.push((start, input.len()));
+    raw_ranges
+        .into_iter()
+        .map(|(line_start, line_end)| {
+            let line = &input[line_start..line_end];
+            let trim_start = line_start + (line.len() - line.trim_start().len());
+            let trim_end = line_end - (line.len() - line.trim_end().len());
+            let mut authorization_context_starts = HashSet::new();
+            if line.to_ascii_lowercase().contains("authorization") {
+                for regex in [
+                    authorization_assignment_context_regex(),
+                    authorization_method_context_regex(),
+                ] {
+                    for found in regex.find_iter(line) {
+                        authorization_context_starts.insert(line_start + found.end());
+                    }
+                }
+            }
+            TranscriptLine {
+                end: line_end,
+                trim_start,
+                trim_end,
+                authorization_context_starts,
+            }
+        })
+        .collect()
 }
 
 fn transcript_auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
+    let lines = line_ranges(input);
     auth_credential_regex()
         .captures_iter(input)
         .filter_map(|captures| {
             let raw_token = captures.get(1)?;
             let token = usable_auth_token(raw_token.as_str())?;
             let whole = captures.get(0)?;
-            let in_header = authorization_header_context(input, whole.start());
+            let line_index = lines.partition_point(|line| line.end < whole.start());
+            let line = lines.get(line_index)?;
+            let in_header = line.authorization_context_starts.contains(&whole.start());
             // A trailing punctuation character means the line is prose, not an exact
             // standalone credential line. Exact standalone lines and header/assignment
             // contexts need only the non-placeholder length test; the machine-generated
             // heuristic applies only when the credential shape is embedded in prose.
             let exact_whole_line = raw_token.as_str() == token
-                && whole_line_credential_context(input, whole.start(), whole.end());
+                && whole.start() == line.trim_start
+                && whole.end() == line.trim_end;
             let redact = in_header
                 || exact_whole_line
                 || (!in_header && !exact_whole_line && machine_generated_auth_token(token));
@@ -552,6 +583,9 @@ pub struct StreamingRedactor {
     /// Exact END marker matching the BEGIN label of the capped block. A mismatched
     /// `END ... PRIVATE KEY` marker is key material, never a release boundary.
     swallowing_pem_end_marker: String,
+    /// A credential-bearing line discarded after the bounded line cap. Everything
+    /// through its newline is swallowed so a partial credential can never leak.
+    swallowing_credential_line: bool,
 }
 
 impl StreamingRedactor {
@@ -563,6 +597,7 @@ impl StreamingRedactor {
             swallowing_pem: false,
             pem_end_tail: String::new(),
             swallowing_pem_end_marker: String::new(),
+            swallowing_credential_line: false,
         }
     }
 
@@ -589,6 +624,11 @@ impl StreamingRedactor {
         if self.swallowing_pem {
             let combined = format!("{}{chunk}", self.pem_end_tail);
             let marker = self.swallowing_pem_end_marker.clone();
+            if marker.is_empty() {
+                // Invariant violation: fail closed rather than treating an empty marker
+                // as an immediate release boundary.
+                return String::new();
+            }
             match combined.find(&marker).map(|idx| idx + marker.len()) {
                 Some(marker_end) => {
                     self.swallowing_pem = false;
@@ -611,6 +651,21 @@ impl StreamingRedactor {
         // continuation bytes are conceptually inside the redaction marker. Discard
         // leading non-whitespace until the whitespace terminator proves the token ended.
         let mut chunk = pem_remainder.as_deref().unwrap_or(chunk);
+        let mut swallowed_line_whitespace = String::new();
+        if self.swallowing_credential_line {
+            let newline = chunk.find('\n');
+            let scan_end = newline.unwrap_or(chunk.len());
+            swallowed_line_whitespace.extend(chunk[..scan_end].chars().filter(|ch| ch.is_whitespace()));
+            if newline.is_none() {
+                return swallowed_line_whitespace;
+            }
+            self.swallowing_credential_line = false;
+            swallowed_line_whitespace.push('\n');
+            chunk = &chunk[scan_end + 1..];
+            if chunk.is_empty() {
+                return swallowed_line_whitespace;
+            }
+        }
         if self.swallowing_secret_token {
             let skip: usize = chunk
                 .chars()
@@ -633,6 +688,9 @@ impl StreamingRedactor {
         if let Some(pem_emission) = self.contain_unclosed_pem() {
             out.push_str(&pem_emission);
         }
+        if let Some(auth_emission) = self.contain_overlong_credential_line() {
+            out.push_str(&auth_emission);
+        }
         let emit_end = self.emit_end();
         if emit_end > 0 {
             let prefix: String = self.pending.drain(..emit_end).collect();
@@ -651,7 +709,11 @@ impl StreamingRedactor {
                 break;
             }
         }
-        out
+        if swallowed_line_whitespace.is_empty() {
+            out
+        } else {
+            format!("{swallowed_line_whitespace}{out}")
+        }
     }
 
     /// Bounded fail-safe drain for an overlarge pending buffer (P0/P1 R3g). Three cases:
@@ -704,13 +766,7 @@ impl StreamingRedactor {
         // redacted before-block text + one marker, zero raw bytes retained, and the PEM
         // swallowing state machine takes over until the end marker arrives.
         if let Some(begin) = self.unclosed_pem_clamp() {
-            let before: String = self.pending.drain(..begin).collect();
-            let discarded = std::mem::take(&mut self.pending);
-            self.pem_end_tail = utf8_safe_tail(&discarded, MAX_PEM_END_TAIL_BYTES);
-            self.swallowing_pem = true;
-            let mut emission = self.registry.redact_text(&before);
-            emission.push_str("[REDACTED_SECRET]");
-            return emission;
+            return self.enter_pem_swallowing(begin);
         }
 
         // Suspect detection mirrors the holdback analysis: unclosed PEM, introducer at
@@ -837,6 +893,7 @@ impl StreamingRedactor {
         self.swallowing_secret_token = false;
         self.pem_end_tail.clear();
         self.swallowing_pem_end_marker.clear();
+        self.swallowing_credential_line = false;
         let rest = std::mem::take(&mut self.pending);
         if let Some(begin) = unclosed_pem_begin_index(&rest) {
             let mut emission = self.registry.redact_text(&rest[..begin]);
@@ -844,6 +901,56 @@ impl StreamingRedactor {
             return emission;
         }
         self.registry.redact_text(&rest)
+    }
+
+    /// Enter exact-label PEM swallowing after truncating an unclosed block. This is
+    /// shared by the PEM-tail cap and the total-pending overflow path so neither can
+    /// enter the state without the expected END marker.
+    fn enter_pem_swallowing(&mut self, begin: usize) -> String {
+        let label = pem_begin_regex()
+            .captures_iter(&self.pending)
+            .find_map(|captures| {
+                let whole = captures.get(0)?;
+                (whole.start() == begin)
+                    .then(|| captures.get(1).expect("pem label").as_str().to_string())
+            })
+            .expect("unclosed pem clamp must have a begin label");
+        let end_marker = format!("-----END {label}-----");
+        assert!(!end_marker.is_empty(), "PEM end marker must never be empty");
+        self.swallowing_pem_end_marker = end_marker;
+        let before: String = self.pending.drain(..begin).collect();
+        let discarded = std::mem::take(&mut self.pending);
+        let tail_bytes = MAX_PEM_END_TAIL_BYTES.max(self.swallowing_pem_end_marker.len() + 1);
+        self.pem_end_tail = utf8_safe_tail(&discarded, tail_bytes);
+        self.swallowing_pem = true;
+        let mut emission = self.registry.redact_text(&before);
+        emission.push_str("[REDACTED_SECRET]");
+        emission
+    }
+
+    /// If an incomplete credential-bearing line exceeds the bounded line cap, fail
+    /// closed into one marker and swallow through its newline. This path exists only
+    /// for pathological overlong lines; ordinary lines are held whole until newline so
+    /// streaming and one-shot redaction are identical.
+    fn contain_overlong_credential_line(&mut self) -> Option<String> {
+        const AUTH_LINE_CAP: usize = 8 * 1024;
+        if self.unclosed_pem_clamp().is_some() {
+            return None;
+        }
+        let line_start = self.pending.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+        let line = &self.pending[line_start..];
+        let lower = line.to_ascii_lowercase();
+        if line.len() <= AUTH_LINE_CAP
+            || !(lower.contains("authorization") || lower.contains("bearer") || lower.contains("basic"))
+        {
+            return None;
+        }
+        let before: String = self.pending.drain(..line_start).collect();
+        self.pending.clear();
+        self.swallowing_credential_line = true;
+        let mut emission = self.registry.redact_text(&before);
+        emission.push_str("[REDACTED_SECRET]");
+        Some(emission)
     }
 
     /// If an unclosed PEM block grows beyond the safety cap, truncate it fail-safe:
@@ -856,23 +963,7 @@ impl StreamingRedactor {
         if self.pending.len() - begin <= PEM_CAP {
             return None;
         }
-        let label = pem_begin_regex()
-            .captures_iter(&self.pending)
-            .find_map(|captures| {
-                let whole = captures.get(0)?;
-                (whole.start() == begin)
-                    .then(|| captures.get(1).expect("pem label").as_str().to_string())
-            })
-            .expect("unclosed pem clamp must have a begin label");
-        self.swallowing_pem_end_marker = format!("-----END {label}-----");
-        let before: String = self.pending.drain(..begin).collect();
-        let discarded = std::mem::take(&mut self.pending);
-        let tail_bytes = MAX_PEM_END_TAIL_BYTES.max(self.swallowing_pem_end_marker.len() + 1);
-        self.pem_end_tail = utf8_safe_tail(&discarded, tail_bytes);
-        self.swallowing_pem = true;
-        let mut emission = self.registry.redact_text(&before);
-        emission.push_str("[REDACTED_SECRET]");
-        Some(emission)
+        Some(self.enter_pem_swallowing(begin))
     }
 
     /// Byte index of an unclosed `-----BEGIN ` marker: a BEGIN with no subsequent END.
@@ -898,6 +989,20 @@ impl StreamingRedactor {
         // complement of what the credential regexes accept as terminators, so a token
         // is only ever emitted once a whitespace boundary proves it complete.
         let mut hold = trailing_non_whitespace_run(&self.pending);
+
+        // Authorization/introducer context is line-scoped. Once the current incomplete
+        // line names Authorization or contains Bearer/Basic, hold the whole line until
+        // its newline so streaming redaction sees the same whole-line and assignment
+        // context as one-shot redaction.
+        let line_start = self.pending.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+        let current_line = &self.pending[line_start..];
+        let current_lower = current_line.to_ascii_lowercase();
+        if current_lower.contains("authorization")
+            || current_lower.contains("bearer")
+            || current_lower.contains("basic")
+        {
+            hold = hold.max(current_line.len());
+        }
 
         // A trailing fragment of a PEM BEGIN marker or header can still grow into a key
         // block. Hold the whole fragment, including the exact whitespace-terminated
@@ -2036,6 +2141,101 @@ SECRETKEYMATERIAL123456
             );
             assert_eq!(redactor.finish(), "");
         }
+    }
+
+    #[test]
+    fn pem_overflow_after_held_prefix_requires_exact_end_marker() {
+        let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+        let mut out = String::new();
+        out.push_str(&redactor.push(&"x".repeat(1024)));
+        out.push_str(&redactor.push("-----BEGIN PRIVATE KEY-----\n"));
+        let body_line = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODkwYWJjZGVm\n";
+        let mut body_len = 0;
+        while body_len < 66 * 1024 {
+            out.push_str(&redactor.push(body_line));
+            body_len += body_line.len();
+        }
+        out.push_str(&redactor.push("POST_OVERFLOW_SECRET_CANARY1234567890\n"));
+        out.push_str(&redactor.push("-----END PRIVATE KEY-----\nafter_overflow_exact_end\n"));
+        out.push_str(&redactor.finish());
+        assert!(
+            !out.contains("POST_OVERFLOW_SECRET_CANARY1234567890"),
+            "overflow PEM swallow released the canary: {out:?}"
+        );
+        assert!(
+            !out.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVoxMjM0NTY3ODkwYWJjZGVm"),
+            "overflow PEM swallow released raw body lines"
+        );
+        assert!(
+            out.contains("after_overflow_exact_end\n"),
+            "exact END marker must release subsequent text: {out:?}"
+        );
+    }
+
+    #[test]
+    fn credential_line_cap_never_preempts_unclosed_pem() {
+        let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+        let mut out = String::new();
+        out.push_str(&redactor.push("-----BEGIN PRIVATE KEY-----\n"));
+        let body = format!("basic{}", "A".repeat(9_000));
+        out.push_str(&redactor.push(&body));
+        out.push_str(&redactor.push("\nAFTER_PEM_SECRET_CANARY1234567890\n"));
+        out.push_str(&redactor.finish());
+        assert!(
+            !out.contains("AFTER_PEM_SECRET_CANARY1234567890"),
+            "credential line cap released subsequent PEM material: {out:?}"
+        );
+        assert!(out.contains("[REDACTED_SECRET]"));
+    }
+
+    #[test]
+    fn streaming_matches_one_shot_for_every_transcript_vector() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/testing/playbook-secret-guard-vectors.json"
+        ))
+        .expect("shared secret guard vectors must parse");
+        let redaction = RedactionRegistry::new();
+        for polarity in ["positive", "negative"] {
+            for value in vectors["transcript_redaction"][polarity]
+                .as_array()
+                .expect("transcript vector array")
+            {
+                let value = value.as_str().unwrap();
+                let expected = redaction.redact_text(value);
+                for chunk_size in [1usize, 2, 3, 7, 16, usize::MAX] {
+                    let mut streaming = StreamingRedactor::new(RedactionRegistry::new());
+                    let mut assembled = String::new();
+                    if chunk_size == usize::MAX {
+                        assembled.push_str(&streaming.push(value));
+                    } else {
+                        let chars: Vec<char> = value.chars().collect();
+                        for chunk in chars.chunks(chunk_size) {
+                            let chunk: String = chunk.iter().collect();
+                            assembled.push_str(&streaming.push(&chunk));
+                        }
+                    }
+                    assembled.push_str(&streaming.finish());
+                    assert_eq!(
+                        assembled, expected,
+                        "{polarity} vector differs from one-shot at chunk size {chunk_size}: {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_transcript_credentials_scan_in_bounded_time() {
+        let input = "Bearer abcdef1234 ".repeat(20_000);
+        let redaction = RedactionRegistry::new();
+        let started = std::time::Instant::now();
+        let redacted = redaction.redact_text(&input);
+        let elapsed = started.elapsed();
+        assert!(!redacted.contains("abcdef1234"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "dense transcript scan took {elapsed:?}"
+        );
     }
 
     #[test]
