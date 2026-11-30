@@ -87,7 +87,12 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  useDismissable(open, () => setOpen(false), panelRef, triggerRef);
+  // Set when the user dismisses the menu (outside press or Escape) while an action is in flight.
+  const dismissedDuringBusy = useRef(false);
+  useDismissable(open, () => {
+    dismissedDuringBusy.current = true;
+    setOpen(false);
+  }, panelRef, triggerRef);
   useDropletOccluder(panelRef, open);
 
   useEffect(() => {
@@ -145,7 +150,8 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
 
   // A finished action closes the menu and unmounts the focused item, so focus returns to the trigger
   // (menu-button pattern); a failed one leaves the menu open, so focus returns to the control that ran
-  // it. Runs after the commit, and never takes focus the user already moved elsewhere meanwhile.
+  // it. Runs after the commit, never takes focus the user already moved elsewhere meanwhile, and does
+  // nothing when the user dismissed the menu mid-request: they chose where focus goes.
   const focusAfterBusy = useRef<HTMLElement | 'trigger' | null>(null);
   useEffect(() => {
     const target = focusAfterBusy.current;
@@ -153,18 +159,22 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
     focusAfterBusy.current = null;
     const active = document.activeElement;
     if (active && active !== document.body && active.isConnected) return;
-    if (target !== 'trigger' && target.isConnected) target.focus();
-    else triggerRef.current?.focus();
+    if (target === 'trigger') triggerRef.current?.focus();
+    else if (target.isConnected) target.focus();
+    else panelRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
   }, [busyAction]);
 
   const withBusy = async (key: string, action: () => Promise<boolean>) => {
     const origin = document.activeElement;
     let closed = false;
+    dismissedDuringBusy.current = false;
     setBusyAction(key);
     try {
       closed = await action();
     } finally {
-      focusAfterBusy.current = !closed && origin instanceof HTMLElement && origin !== document.body ? origin : 'trigger';
+      focusAfterBusy.current = dismissedDuringBusy.current
+        ? null
+        : !closed && origin instanceof HTMLElement && origin !== document.body ? origin : 'trigger';
       setBusyAction(null);
     }
   };

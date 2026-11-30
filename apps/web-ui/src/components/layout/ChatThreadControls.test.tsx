@@ -277,6 +277,33 @@ describe('Chat thread daily-driver controls', () => {
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Settle thread/ }));
   });
 
+  it('leaves focus alone when the user dismisses the organize menu while a request is in flight', async () => {
+    let release: () => void = () => undefined;
+    daemon.on('PATCH /api/threads/live_thread/organize', () => new Promise<Response>((resolve) => {
+      release = () => {
+        const target = daemon.data.threads.find((item) => item.id === 'live_thread');
+        if (target) Object.assign(target, { settled_at: '2026-11-28T10:06:00.000Z', updated_at: '2026-11-28T10:06:00.000Z' });
+        resolve(json(target));
+      };
+    }));
+    await renderHeader();
+    fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
+    const settle = screen.getByRole('menuitem', { name: /Settle thread/ });
+    settle.focus();
+    fireEvent.click(settle);
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/live_thread/organize')).toHaveLength(1));
+
+    // An outside press on a non-focusable spot dismisses the menu mid-request.
+    fireEvent.pointerDown(document.body);
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(document.activeElement).toBe(document.body);
+
+    release();
+    await waitFor(() => expect(daemon.data.threads.find((item) => item.id === 'live_thread')?.settled_at).toBeTruthy());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Organize thread' }));
+  });
+
   it('closes the recovery dialog with Escape and returns focus to the organize trigger', async () => {
     await renderHeader();
     const trigger = screen.getByRole('button', { name: 'Organize thread' });
