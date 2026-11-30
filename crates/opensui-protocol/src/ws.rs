@@ -45,6 +45,11 @@ pub enum WsServerEvent {
     },
     AttentionResolved {
         attention_id: String,
+        /// Backward-compatible resolved item snapshot. Pairing clients use its context and
+        /// resolution payload to settle sessions approved from another browser/device.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        item: Option<AttentionItem>,
     },
     /// Mission projection changed. The payload is serialized by `opensui-missions`;
     /// protocol deliberately keeps it acyclic instead of depending on a higher-layer crate.

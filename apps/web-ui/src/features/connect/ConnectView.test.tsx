@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { attention, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
+import { attention, FakeSocket, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import type { AttentionItem, ConnectDeviceDto } from '../../types/protocol';
 import { ConnectView } from './ConnectView';
 
@@ -240,6 +240,50 @@ describe('honest companion pairing', () => {
     await flushTimers(3_100);
     expect(harness.value().state.activePairing).not.toBeNull();
     expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
+    expect(screen.queryByText('Just paired')).toBeNull();
+  });
+
+  it('settles the originating session when another browser approves it', async () => {
+    const item = pairingAttention();
+    daemon.data.attention = [item];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    const resolved = {
+      ...item,
+      resolved_at: new Date().toISOString(),
+      resolution_payload: { choice: 'Approve pairing' },
+    };
+    await act(async () => {
+      FakeSocket.latest().emit({ type: 'attention_resolved', attention_id: item.id, item: resolved });
+    });
+    expect(harness.value().state.activePairing?.approvedDeviceId).toBe('dev_approved');
+    daemon.data.devices = [device()];
+    await flushTimers(3_100);
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
+    expect(screen.getByText('Just paired')).toBeTruthy();
+  });
+
+  it('shows the honest disconnected outcome instead of pairing success', async () => {
+    const item = pairingAttention();
+    daemon.data.attention = [item];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers();
+    const resolved = {
+      ...item,
+      resolved_at: new Date().toISOString(),
+      resolution_payload: { approved: true, enrolled: false, reason: 'the phone disconnected before pairing finished' },
+    };
+    await act(async () => {
+      FakeSocket.latest().emit({ type: 'attention_resolved', attention_id: item.id, item: resolved });
+    });
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(harness.value().state.pairingEnd?.reason).toBe('disconnected');
+    expect(screen.getByText('Approved, but the phone disconnected before pairing finished. Start a new pairing session.')).toBeTruthy();
     expect(screen.queryByText('Just paired')).toBeNull();
   });
 

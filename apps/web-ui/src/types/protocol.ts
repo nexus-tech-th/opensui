@@ -316,7 +316,7 @@ export type WsServerEvent =
   | { type: 'delegation_updated'; task: DelegatedTask }
   | { type: 'checkpoint_recorded'; checkpoint: TurnCheckpoint }
   | { type: 'attention_raised'; item: AttentionItem }
-  | { type: 'attention_resolved'; attention_id: string }
+  | { type: 'attention_resolved'; attention_id: string; item?: AttentionItem }
   /** Serialized by `opensui-missions`; the exact projection is forward-compatible. */
   | { type: 'mission_updated'; mission: unknown }
   /** Quota probe/routing projection. Usually a signal to refresh detailed quota panels. */

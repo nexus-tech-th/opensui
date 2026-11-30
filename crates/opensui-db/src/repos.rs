@@ -2891,10 +2891,15 @@ impl Database {
             == Some("device_pairing")
         {
             if let Some(object) = context.as_mut().and_then(|value| value.as_object_mut()) {
-                object.insert(
-                    "expires_at".into(),
-                    serde_json::json!((now + chrono::Duration::seconds(90)).to_rfc3339()),
-                );
+                let default_deadline = now + chrono::Duration::seconds(90);
+                let deadline = object
+                    .get("expires_at")
+                    .and_then(|value| value.as_str())
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| value.with_timezone(&Utc))
+                    .map(|provided| std::cmp::min(provided, default_deadline))
+                    .unwrap_or(default_deadline);
+                object.insert("expires_at".into(), serde_json::json!(deadline.to_rfc3339()));
             }
         }
         let context_json = context.as_ref().map(serde_json::to_string).transpose()?;
@@ -2993,6 +2998,75 @@ impl Database {
             )));
         }
         self.get_attention_item(attention_id).await
+    }
+
+
+    /// Atomically resolve a live device pairing only while its daemon deadline is still in
+    /// the future. The deadline check is part of the same conditional write, so a reaper and a
+    /// human approval cannot both win across a TOCTOU precheck.
+    pub async fn resolve_device_pairing_attention_item(
+        &self,
+        attention_id: &str,
+        resolution: serde_json::Value,
+    ) -> DbResult<AttentionItem> {
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let res_s = serde_json::to_string(&resolution)?;
+        let result = sqlx::query(
+            r#"
+            UPDATE attention_items
+            SET resolved_at = ?, resolution_payload = ?
+            WHERE id = ?
+              AND kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NULL
+              AND julianday(json_extract(context_json, '$.expires_at')) > julianday(?)
+            "#,
+        )
+        .bind(&now_s)
+        .bind(&res_s)
+        .bind(attention_id)
+        .bind(&now_s)
+        .execute(self.pool())
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(DbError::InvalidTimestamp(format!(
+                "attention item {attention_id} is already resolved or expired"
+            )));
+        }
+        self.get_attention_item(attention_id).await
+    }
+
+    /// Correct an approved pairing that was never consumed by its Noise waiter. This is not a
+    /// second approval decision: it replaces the outcome with the honest enrollment failure.
+    pub async fn mark_device_pairing_enrollment_disconnected(
+        &self,
+        attention_id: &str,
+    ) -> DbResult<Option<AttentionItem>> {
+        let payload = serde_json::json!({
+            "approved": true,
+            "enrolled": false,
+            "reason": "the phone disconnected before pairing finished"
+        });
+        let result = sqlx::query(
+            r#"
+            UPDATE attention_items
+            SET resolution_payload = ?
+            WHERE id = ?
+              AND kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND (
+                    json_extract(resolution_payload, '$.choice') = 'Approve pairing'
+                    OR json_extract(resolution_payload, '$.approved') = 1
+              )
+              AND COALESCE(json_extract(resolution_payload, '$.enrolled'), 1) != 0
+            "#,
+        )
+        .bind(payload.to_string())
+        .bind(attention_id)
+        .execute(self.pool())
+        .await?;
+        if result.rows_affected() == 0 { return Ok(None); }
+        self.get_attention_item(attention_id).await.map(Some)
     }
 
     // =========================== SECRET REQUESTS (METADATA ONLY) ===========================
@@ -4358,6 +4432,38 @@ mod tests {
             other => panic!("exactly one concurrent resolve may succeed: {other:?}"),
         };
         assert!(err.to_string().contains("already resolved"));
+
+        let near = Utc::now() + chrono::Duration::seconds(20);
+        let mut near_context = context.clone();
+        near_context["expires_at"] = serde_json::json!(near.to_rfc3339());
+        let near_item = db.create_attention_item_with_context(
+            &agent.id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(near_context),
+        ).await.unwrap();
+        let stored_near = db.get_attention_item(&near_item.id).await.unwrap();
+        let stored_deadline = DateTime::parse_from_rfc3339(stored_near.context.as_ref().unwrap()["expires_at"].as_str().unwrap()).unwrap().with_timezone(&Utc);
+        assert_eq!(stored_deadline, near);
+        assert!(db.resolve_device_pairing_attention_item(&near_item.id, serde_json::json!({"choice":"Approve pairing"})).await.is_ok());
+
+        let mut expired_context = context;
+        expired_context["expires_at"] = serde_json::json!((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+        let expired_item = db.create_attention_item_with_context(
+            &agent.id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(expired_context),
+        ).await.unwrap();
+        assert!(db.resolve_device_pairing_attention_item(&expired_item.id, serde_json::json!({"choice":"Approve pairing"})).await.is_err());
     }
 
 }

@@ -1,6 +1,7 @@
 import { readChoice, readStringList } from '../lib/prefs';
 import { isoNow } from '../lib/utils';
 import { normalizeMissionSummary } from '../lib/wire';
+import { parseDevicePairingContext } from '../lib/pairing';
 import type {
   AcpRegistryCatalogDto,
   Agent,
@@ -71,7 +72,7 @@ export interface ActivePairingSession {
   approvedDeviceId: string | null;
 }
 
-export type PairingEndReason = 'expired' | 'stopped' | 'paired';
+export type PairingEndReason = 'expired' | 'stopped' | 'paired' | 'disconnected';
 
 export interface PairingSessionEnd {
   reason: PairingEndReason;
@@ -736,8 +737,27 @@ function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceSt
       return upsertDelegation(state, event.task);
     case 'attention_raised':
       return workspaceReducer(state, { type: 'upsert-attention', item: event.item });
-    case 'attention_resolved':
-      return removeAttention(state, event.attention_id);
+    case 'attention_resolved': {
+      let next = removeAttention(state, event.attention_id);
+      const item = event.item;
+      if (!item || item.kind !== 'DEVICE_PAIRING') return next;
+      const context = parseDevicePairingContext(item.context);
+      const active = next.activePairing;
+      if (!context || !active || context.pairing_session_id !== active.offer.session_id) return next;
+      const payload = item.resolution_payload;
+      const approved = Boolean(payload && typeof payload === 'object' && !Array.isArray(payload)
+        && (((payload as Record<string, unknown>).approved === true)
+          || (payload as Record<string, unknown>).choice === 'Approve pairing'));
+      const disconnected = Boolean(payload && typeof payload === 'object' && !Array.isArray(payload)
+        && (payload as Record<string, unknown>).enrolled === false);
+      if (disconnected) {
+        return workspaceReducer(next, { type: 'end-pairing', reason: 'disconnected', deviceId: context.device_id });
+      }
+      if (approved) {
+        next = workspaceReducer(next, { type: 'pairing-device-approved', deviceId: context.device_id });
+      }
+      return next;
+    }
     case 'mission_updated': {
       const incoming = normalizeMissionSummary(event.mission);
       if (!incoming.id) return state;

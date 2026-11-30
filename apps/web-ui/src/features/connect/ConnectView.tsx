@@ -449,18 +449,22 @@ export function ConnectView() {
                       ? 'That pairing session expired'
                       : state.pairingEnd?.reason === 'stopped'
                         ? 'Pairing stopped locally'
-                        : state.pairingEnd?.reason === 'paired'
-                          ? 'Device paired'
-                          : 'Ready to pair securely'}
+                        : state.pairingEnd?.reason === 'disconnected'
+                          ? 'Approved, but not paired'
+                          : state.pairingEnd?.reason === 'paired'
+                            ? 'Device paired'
+                            : 'Ready to pair securely'}
                   </div>
                   <p className="hint mx-auto mt-1 max-w-sm">
                     {state.pairingEnd?.reason === 'expired'
                       ? 'The QR and pairing material were discarded. Start a new session when you are ready.'
                       : state.pairingEnd?.reason === 'stopped'
                         ? 'The QR was cleared here. OpenSUI cannot revoke a scan that already happened, but every device still needs your approval.'
-                        : state.pairingEnd?.reason === 'paired'
-                          ? `${justPairedDevice?.name ?? 'The approved device'} is listed under Paired devices.`
-                          : 'Tap pair and the QR appears here. It is single-use, short-lived, and never shown as text.'}
+                        : state.pairingEnd?.reason === 'disconnected'
+                          ? 'Approved, but the phone disconnected before pairing finished. Start a new pairing session.'
+                          : state.pairingEnd?.reason === 'paired'
+                            ? `${justPairedDevice?.name ?? 'The approved device'} is listed under Paired devices.`
+                            : 'Tap pair and the QR appears here. It is single-use, short-lived, and never shown as text.'}
                   </p>
                   <div className="mt-3 flex flex-wrap justify-center gap-1.5">
                     <span className="chip">single-use</span>

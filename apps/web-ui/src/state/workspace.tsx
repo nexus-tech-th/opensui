@@ -1048,6 +1048,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           const active = stateRef.current.activePairing;
           const sessionMatches = !structured || (active !== null && structured.pairing_session_id === active.offer.session_id);
           if (deviceId && active && sessionMatches) {
+            // Offline demo-only preview state for the honest enrollment failure path. Live mode
+            // always derives this outcome from the daemon's resolved attention item instead.
+            if (new URLSearchParams(window.location.search).get('demo_pairing_outcome') === 'disconnected') {
+              dispatch({ type: 'end-pairing', reason: 'disconnected', deviceId });
+              notify('Approved, but the phone disconnected before pairing finished. Start a new pairing session.', 'error');
+              return true;
+            }
             dispatch({ type: 'upsert-connect-device', device: createDemoEnrolledConnectDevice(deviceId, contextLabel ?? 'Demo companion') });
             dispatch({ type: 'pairing-device-approved', deviceId });
           }
