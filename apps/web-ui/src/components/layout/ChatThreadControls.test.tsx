@@ -1,8 +1,8 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createDemoProjects } from '../../lib/demo-data';
-import { installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
-import { ChatHeader } from './ChatHeader';
+import { installFakeDaemon, json, renderWithWorkspace, thread as makeThread, type FakeDaemon } from '../../test/fake-daemon';
+import { ChatHeader, threadTabs } from './ChatHeader';
 
 let daemon: FakeDaemon;
 
@@ -18,6 +18,19 @@ async function renderHeader() {
 }
 
 describe('Chat thread daily-driver controls', () => {
+  it('orders pinned side threads first and keeps archived threads out of the tab strip', () => {
+    const root = makeThread({ id: 'root' });
+    const tabs = threadTabs([
+      root,
+      makeThread({ id: 'archived', relationship_to_parent: 'fork', parent_thread_id: 'root', title: 'Archived branch', archived: true, created_at: '2026-11-28T10:01:00.000Z' }),
+      makeThread({ id: 'long', relationship_to_parent: 'fork', parent_thread_id: 'root', title: 'A very long Thai-mobile-parity branch name that must remain distinguishable', created_at: '2026-11-28T10:02:00.000Z' }),
+      makeThread({ id: 'pinned', relationship_to_parent: 'fork', parent_thread_id: 'root', title: 'Pinned review', pinned: true, created_at: '2026-11-28T10:03:00.000Z' }),
+      makeThread({ id: 'subagent', relationship_to_parent: 'subagent', parent_thread_id: 'root', title: 'Hidden child', created_at: '2026-11-28T10:04:00.000Z' }),
+    ], 'live_agent');
+
+    expect(tabs.map((tab) => tab.label)).toEqual(['Main chat', 'Pinned review', 'A very long Thai-mobile-parity branch name that must remain distinguishable']);
+  });
+
   it('switches provider instance, model, effort, and optionally starts a fresh session', async () => {
     await renderHeader();
     fireEvent.click(screen.getByRole('button', { name: /Thread execution:/ }));
@@ -64,12 +77,12 @@ describe('Chat thread daily-driver controls', () => {
     await renderHeader();
     expect(screen.queryByRole('button', { name: 'Open checkpoints and worktree recovery' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /Checkpoints & recovery/ }));
-    const dialog = within(await screen.findByRole('dialog', { name: /Checkpoints & Worktree Recovery/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Checkpoints and recovery/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: /Checkpoints and worktree recovery/ }));
     expect(await dialog.findByText(/Turn 3 · 1 changed file/)).toBeTruthy();
     expect(dialog.getByText('refs/opensui/checkpoints/chk_live')).toBeTruthy();
 
-    fireEvent.click(dialog.getByRole('button', { name: 'Restore Checkpoint' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Restore checkpoint' }));
     expect(daemon.callsTo('POST', '/api/threads/live_thread/checkpoints/chk_live/restore')).toHaveLength(0);
     fireEvent.click(dialog.getByRole('button', { name: 'Confirm restore' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/threads/live_thread/checkpoints/chk_live/restore')).toHaveLength(1));
@@ -87,9 +100,9 @@ describe('Chat thread daily-driver controls', () => {
     await renderHeader();
     expect(screen.queryByRole('button', { name: 'Open checkpoints and worktree recovery' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Organize thread' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /Checkpoints & recovery/ }));
-    const dialog = within(await screen.findByRole('dialog', { name: /Checkpoints & Worktree Recovery/ }));
-    fireEvent.click(await dialog.findByRole('button', { name: 'Safe Worktree Cleanup' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Checkpoints and recovery/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: /Checkpoints and worktree recovery/ }));
+    fireEvent.click(await dialog.findByRole('button', { name: 'Safe worktree cleanup' }));
     fireEvent.click(dialog.getByRole('button', { name: 'Confirm safe cleanup' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/worktrees/cleanup')).toHaveLength(1));
@@ -120,6 +133,83 @@ describe('Chat thread daily-driver controls', () => {
     fireEvent.click(screen.getByRole('button', { name: /Thread execution:/ }));
     expect(await screen.findByText(/execution switching is temporarily locked/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Apply execution target' })).toHaveProperty('disabled', true);
+  });
+
+  it('supports roving tab keyboard navigation and closes a side thread by archiving it', async () => {
+    daemon.data.threads.push(
+      makeThread({
+        id: 'thread_alpha',
+        parent_thread_id: 'live_thread',
+        relationship_to_parent: 'fork',
+        title: 'Alpha branch',
+        created_at: '2026-11-28T10:01:00.000Z',
+      }),
+      makeThread({
+        id: 'thread_beta',
+        parent_thread_id: 'live_thread',
+        relationship_to_parent: 'fork',
+        title: 'Beta branch',
+        created_at: '2026-11-28T10:02:00.000Z',
+      }),
+    );
+    daemon.on('PATCH /api/threads/thread_alpha/organize', (call) => {
+      const body = call.body as { action?: string };
+      const target = daemon.data.threads.find((item) => item.id === 'thread_alpha');
+      if (!target) return json({ error: 'not_found' }, 404);
+      Object.assign(target, {
+        archived: body.action === 'archive' ? true : body.action === 'unarchive' ? false : target.archived,
+        updated_at: '2026-11-28T10:06:00.000Z',
+      });
+      return json(target);
+    });
+    await renderHeader();
+
+    const main = screen.getByRole('tab', { name: 'Main chat' });
+    expect(main.getAttribute('tabindex')).toBe('0');
+    expect(screen.getByRole('tab', { name: 'Alpha branch' }).getAttribute('tabindex')).toBe('-1');
+    main.focus();
+    fireEvent.keyDown(main, { key: 'ArrowRight' });
+    const alpha = screen.getByRole('tab', { name: 'Alpha branch' });
+    await waitFor(() => expect(alpha.getAttribute('aria-selected')).toBe('true'));
+    expect(alpha.getAttribute('tabindex')).toBe('0');
+    expect(document.activeElement).toBe(alpha);
+
+    fireEvent.keyDown(alpha, { key: 'End' });
+    const beta = screen.getByRole('tab', { name: 'Beta branch' });
+    await waitFor(() => expect(beta.getAttribute('aria-selected')).toBe('true'));
+    fireEvent.keyDown(beta, { key: 'Home' });
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Main chat' }).getAttribute('aria-selected')).toBe('true'));
+
+    fireEvent.keyDown(screen.getByRole('tab', { name: 'Main chat' }), { key: 'ArrowRight' });
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Alpha branch' }).getAttribute('aria-selected')).toBe('true'));
+    fireEvent.click(screen.getByRole('button', { name: 'Close Alpha branch' }));
+    await waitFor(() => expect(daemon.callsTo('PATCH', '/api/threads/thread_alpha/organize')).toHaveLength(1));
+    expect((daemon.callsTo('PATCH', '/api/threads/thread_alpha/organize')[0].body as { action: string }).action).toBe('archive');
+    await waitFor(() => expect(screen.queryByRole('tab', { name: 'Alpha branch' })).toBeNull());
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Beta branch' }).getAttribute('aria-selected')).toBe('true'));
+    expect(screen.getByRole('tab', { name: 'Main chat' })).toBeTruthy();
+  });
+
+  it('keeps sandbox and access trust details explicit in the compact trust popover', async () => {
+    await renderHeader();
+    fireEvent.click(screen.getByRole('button', { name: /Thread trust:/ }));
+    const details = within(await screen.findByRole('group', { name: 'Thread trust details' }));
+    expect(details.getByText(/Host sandbox: Tier 1/)).toBeTruthy();
+    expect(details.getByText(/does not prove which tier a given turn runs in/)).toBeTruthy();
+    expect(details.getByText('Access: Ask first')).toBeTruthy();
+    expect(details.getByText(/Checks with you before risky actions/)).toBeTruthy();
+  });
+
+  it('closes the recovery dialog with Escape and returns focus to the organize trigger', async () => {
+    await renderHeader();
+    const trigger = screen.getByRole('button', { name: 'Organize thread' });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Checkpoints and recovery/ }));
+    expect(await screen.findByRole('dialog', { name: /Checkpoints and worktree recovery/ })).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Checkpoints and worktree recovery/ })).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
   });
 
 });
