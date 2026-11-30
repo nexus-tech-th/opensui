@@ -335,6 +335,26 @@ impl QuotaRepository {
     /// Insert exact per-turn usage. Returns `false` when `(provider, dedupe_key)`
     /// already exists, making transcript replays and adapter retries safe.
     pub async fn insert_usage_ledger_entry(&self, entry: &UsageLedgerEntry) -> QuotaResult<bool> {
+        Self::insert_usage_ledger_entry_on(self.db.pool(), entry).await
+    }
+
+    /// Transaction-composable form of the canonical usage-ledger insert. The SQL and
+    /// idempotence boundary are intentionally shared with `insert_usage_ledger_entry`.
+    pub async fn insert_usage_ledger_entry_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        entry: &UsageLedgerEntry,
+    ) -> QuotaResult<bool> {
+        Self::insert_usage_ledger_entry_on(&mut **tx, entry).await
+    }
+
+    async fn insert_usage_ledger_entry_on<'e, E>(
+        executor: E,
+        entry: &UsageLedgerEntry,
+    ) -> QuotaResult<bool>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    {
         let metadata_json = serde_json::to_string(&entry.metadata)?;
         let result = sqlx::query(
             r#"
@@ -392,7 +412,7 @@ impl QuotaRepository {
         .bind(&entry.source_event_id)
         .bind(metadata_json)
         .bind(Utc::now().to_rfc3339())
-        .execute(self.db.pool())
+        .execute(executor)
         .await?;
         Ok(result.rows_affected() == 1)
     }

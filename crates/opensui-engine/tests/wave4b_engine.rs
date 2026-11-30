@@ -2306,6 +2306,328 @@ async fn deliver_quota_retry(engine: &Arc<OrchestratorEngine>, db: &Database, id
     engine.run_claimed_outbox_effect(&claim).await.unwrap();
 }
 
+async fn enqueue_system_retry_turn(
+    db: &Database,
+    thread: &opensui_protocol::Thread,
+    prompt: &str,
+) -> (ThreadMessage, OutboxEffect) {
+    let input = db
+        .append_message(
+            &thread.id,
+            MessageRole::System,
+            CreatedBy::System,
+            prompt,
+            json!({}),
+        )
+        .await
+        .unwrap();
+    let effect = db
+        .enqueue_outbox_idempotent(
+            OutboxKind::RetryRateLimit,
+            json!({
+                "thread_id": thread.id,
+                "input_message_id": input.id,
+                "created_by": input.created_by.as_str(),
+            }),
+            None,
+            &format!("test-turn-retry:{}", input.id),
+        )
+        .await
+        .unwrap();
+    (input, effect)
+}
+
+#[tokio::test]
+async fn rolled_back_turn_completion_leaves_no_visible_reply_and_preserves_measured_usage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let db = Database::connect_file(tmp.path().join("state.sqlite"))
+        .await
+        .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Atomic Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut resp = response(&req, "atomic reply");
+            resp.provider_session_id = "native-session-atomic".into();
+            Ok(resp)
+        }),
+    )));
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (agent, thread) = agent_and_thread(&engine, &repo_path).await;
+    let (input, effect) = enqueue_system_retry_turn(&db, &thread, "atomic input").await;
+
+    sqlx::query(&format!(
+        "CREATE TRIGGER fail_assistant_insert BEFORE INSERT ON thread_messages \
+         WHEN NEW.thread_id = '{}' AND NEW.role = 'assistant' \
+         BEGIN SELECT RAISE(ABORT, 'injected assistant insert failure'); END",
+        thread.id
+    ))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    deliver_quota_retry(&engine, &db, &effect.id).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let visible_replies: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant' AND json_extract(metadata_json, '$.in_reply_to') = ?",
+    )
+    .bind(&thread.id)
+    .bind(&input.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        visible_replies, 0,
+        "a failed dependent-state commit must not expose the assistant reply"
+    );
+    let rolled_back_thread = db.get_thread(&thread.id).await.unwrap();
+    assert_eq!(rolled_back_thread.provider_session_id, None);
+    assert_eq!(rolled_back_thread.session_epoch, 1);
+    let compensated: Vec<(String, Option<i64>, i64, i64, String)> = sqlx::query_as(
+        "SELECT usage_status, turn_seq, uncached_input_tokens, output_tokens, metadata_json FROM usage_ledger WHERE thread_id = ?",
+    )
+    .bind(&thread.id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(compensated.len(), 1);
+    assert_eq!(compensated[0].0, "COMPLETE");
+    assert_eq!(compensated[0].1, None);
+    assert_eq!((compensated[0].2, compensated[0].3), (128, 48));
+    let compensation_metadata: serde_json::Value = serde_json::from_str(&compensated[0].4).unwrap();
+    assert_eq!(compensation_metadata["durable_commit_failure"], true);
+    assert_eq!(compensation_metadata["actual_usage_unknown"], false);
+
+    sqlx::query("DROP TRIGGER fail_assistant_insert")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    deliver_quota_retry(&engine, &db, &effect.id).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let reply = db
+        .reply_to_input(&input)
+        .await
+        .unwrap()
+        .expect("retry after rollback must execute because no reply became visible");
+    let final_thread = db.get_thread(&thread.id).await.unwrap();
+    assert_eq!(
+        final_thread.provider_session_id.as_deref(),
+        Some("native-session-atomic")
+    );
+    assert_eq!(final_thread.session_epoch, 2);
+    assert_eq!(reply.session_epoch, final_thread.session_epoch);
+    assert_eq!(final_thread.work_state, WorkState::Idle);
+    assert_eq!(
+        db.get_agent(&agent.id).await.unwrap().status,
+        AgentStatus::Idle
+    );
+    let committed_usage: Vec<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT usage_status, turn_seq, provider_session_id, native_session_id FROM usage_ledger WHERE thread_id = ? AND turn_seq = ?",
+    )
+    .bind(&thread.id)
+    .bind(reply.seq)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(committed_usage.len(), 1);
+    assert_eq!(committed_usage[0].0, "COMPLETE");
+    assert_eq!(committed_usage[0].1, reply.seq);
+    assert_eq!(
+        committed_usage[0].2.as_deref(),
+        Some("native-session-atomic")
+    );
+    assert_eq!(
+        committed_usage[0].3.as_deref(),
+        Some("native-session-atomic")
+    );
+
+    // A duplicate delivery after the durable reply exists is a replay, not a second dispatch.
+    sqlx::query("UPDATE outbox_effects SET status = 'PENDING', run_after = '2000-01-01T00:00:00Z' WHERE id = ?")
+        .bind(&effect.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    deliver_quota_retry(&engine, &db, &effect.id).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let reply_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant' AND json_extract(metadata_json, '$.in_reply_to') = ?",
+    )
+    .bind(&thread.id)
+    .bind(&input.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(reply_count, 1);
+    let usage_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ?")
+            .bind(&thread.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(usage_count, 2);
+}
+
+#[tokio::test]
+async fn restart_replay_of_legacy_visible_reply_marks_usage_unavailable_once_without_redispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let repo_path = repo.to_string_lossy().to_string();
+    let state = tmp.path().join("state.sqlite");
+    let db = Database::connect_file(&state).await.unwrap();
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::echo("mock")));
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let (agent, thread) = agent_and_thread(&engine, &repo_path).await;
+    let (input, effect) = enqueue_system_retry_turn(&db, &thread, "legacy input").await;
+
+    // Simulate the pre-atomic success ordering: native-session binding and the visible
+    // reply committed, then the daemon died before exact usage and final settlement.
+    let bound = db
+        .update_thread_session(
+            &thread.id,
+            "mock",
+            "mock-model",
+            Some("legacy-native-session"),
+            true,
+            Some(256),
+        )
+        .await
+        .unwrap();
+    let legacy_reply = db
+        .append_message(
+            &thread.id,
+            MessageRole::Assistant,
+            CreatedBy::Agent,
+            "legacy visible reply",
+            json!({
+                "in_reply_to": input.id,
+                "provider": "mock",
+                "model": "mock-model",
+            }),
+        )
+        .await
+        .unwrap();
+    db.update_thread_state(&thread.id, WorkState::Working)
+        .await
+        .unwrap();
+    db.update_agent_status(&agent.id, AgentStatus::Coding)
+        .await
+        .unwrap();
+    drop(engine);
+    drop(db);
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let providers = ProviderRegistry::new();
+    providers.register(Arc::new(MockProviderAdapter::new(
+        "mock",
+        "Restart Mock",
+        vec!["mock-model".into()],
+        Arc::new(move |req| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(response(&req, "must not redispatch"))
+        }),
+    )));
+    let db = Database::connect_file(&state).await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db.clone(),
+        providers,
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    deliver_quota_retry(&engine, &db, &effect.id).await;
+
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an already-visible legacy reply must never be re-dispatched"
+    );
+    type RecoveredUsageRow = (String, i64, i64, i64, f64, String, Option<String>);
+    let recovered: Vec<RecoveredUsageRow> = sqlx::query_as(
+        "SELECT usage_status, turn_seq, uncached_input_tokens, output_tokens, cost_usd, metadata_json, provider_account_id FROM usage_ledger WHERE thread_id = ?",
+    )
+    .bind(&thread.id)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].0, "UNAVAILABLE");
+    assert_eq!(recovered[0].1, legacy_reply.seq);
+    assert_eq!((recovered[0].2, recovered[0].3), (0, 0));
+    assert_eq!(recovered[0].4, 0.0);
+    assert_eq!(recovered[0].6, None);
+    let metadata: serde_json::Value = serde_json::from_str(&recovered[0].5).unwrap();
+    assert_eq!(metadata["recovered_persisted_reply"], true);
+    assert_eq!(metadata["actual_usage_unknown"], true);
+    assert_eq!(metadata["no_redispatch"], true);
+
+    let final_thread = db.get_thread(&thread.id).await.unwrap();
+    assert_eq!(final_thread.work_state, WorkState::Idle);
+    assert_eq!(
+        final_thread.provider_session_id.as_deref(),
+        Some("legacy-native-session")
+    );
+    assert_eq!(final_thread.session_epoch, bound.session_epoch);
+    assert_eq!(
+        db.get_agent(&agent.id).await.unwrap().status,
+        AgentStatus::Idle
+    );
+    let outbox_status: String =
+        sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id = ?")
+            .bind(&effect.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(outbox_status, "DONE");
+
+    sqlx::query("UPDATE outbox_effects SET status = 'PENDING', run_after = '2000-01-01T00:00:00Z' WHERE id = ?")
+        .bind(&effect.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    deliver_quota_retry(&engine, &db, &effect.id).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let recovered_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE thread_id = ?")
+            .bind(&thread.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(recovered_count, 1);
+    let reply_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND role = 'assistant' AND json_extract(metadata_json, '$.in_reply_to') = ?",
+    )
+    .bind(&thread.id)
+    .bind(&input.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(reply_count, 1);
+}
+
 #[tokio::test]
 async fn quota_deferred_delegation_resumes_verification_and_parent_delivery_after_restart() {
     let tmp = tempfile::tempdir().unwrap();

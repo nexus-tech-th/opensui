@@ -132,6 +132,24 @@ impl Database {
         Ok(())
     }
 
+    /// Transaction-composable variant of `update_agent_status` for multi-write
+    /// control-plane state transitions.
+    pub async fn update_agent_status_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        agent_id: &str,
+        status: AgentStatus,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE agents SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(status.as_str())
+            .bind(&now)
+            .bind(agent_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     /// Apply a first-party agent patch. JSON columns are re-serialized atomically;
     /// callers intentionally cannot patch hidden/deleted identity fields through this method.
     pub async fn update_agent(&self, agent_id: &str, patch: &serde_json::Value) -> DbResult<Agent> {
@@ -359,6 +377,24 @@ impl Database {
         Ok(())
     }
 
+    /// Transaction-composable variant of `update_thread_state` for dependent
+    /// turn-completion writes.
+    pub async fn update_thread_state_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+        work_state: WorkState,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE threads SET work_state = ?, updated_at = ? WHERE id = ?")
+            .bind(work_state.as_str())
+            .bind(&now)
+            .bind(thread_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     pub async fn update_thread_session(
         &self,
         thread_id: &str,
@@ -368,16 +404,56 @@ impl Database {
         bump_epoch: bool,
         tokens_used: Option<u64>,
     ) -> DbResult<Thread> {
-        let now = Utc::now().to_rfc3339();
-        let current = self.get_thread(thread_id).await?;
-        let next_epoch = if bump_epoch {
-            current.session_epoch + 1
-        } else {
-            current.session_epoch
-        };
-        let next_tokens = tokens_used.unwrap_or(current.context_tokens_used);
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let updated = self
+            .update_thread_session_in_transaction(
+                &mut tx,
+                thread_id,
+                provider,
+                model,
+                provider_session_id,
+                bump_epoch,
+                tokens_used,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
 
-        sqlx::query(
+    /// Update the durable provider binding inside a caller-owned immediate transaction.
+    /// The current epoch/token baseline is read through the same transaction, and the
+    /// returned row reflects the post-update binding. This keeps native-session binding,
+    /// epoch advancement, and any enclosing dependent writes on one SQLite timeline.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_thread_session_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+        provider: &str,
+        model: &str,
+        provider_session_id: Option<&str>,
+        bump_epoch: bool,
+        tokens_used: Option<u64>,
+    ) -> DbResult<Thread> {
+        let now = Utc::now().to_rfc3339();
+        let current =
+            sqlx::query("SELECT session_epoch, context_tokens_used FROM threads WHERE id = ?")
+                .bind(thread_id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))?;
+        let current_epoch: i64 = current.try_get("session_epoch")?;
+        let current_tokens: i64 = current.try_get("context_tokens_used")?;
+        let next_epoch = if bump_epoch {
+            current_epoch + 1
+        } else {
+            current_epoch
+        };
+        let next_tokens = tokens_used
+            .map(|tokens| tokens as i64)
+            .unwrap_or(current_tokens);
+
+        let updated = sqlx::query(
             r#"
             UPDATE threads
             SET provider = ?, model = ?, provider_session_id = ?, session_epoch = ?,
@@ -388,15 +464,21 @@ impl Database {
         .bind(provider)
         .bind(model)
         .bind(provider_session_id)
-        .bind(next_epoch as i64)
-        .bind(next_tokens as i64)
+        .bind(next_epoch)
+        .bind(next_tokens)
         .bind(&now)
         .bind(&now)
         .bind(thread_id)
-        .execute(self.pool())
+        .execute(&mut **tx)
         .await?;
-
-        self.get_thread(thread_id).await
+        if updated.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("thread {thread_id}")));
+        }
+        let row = sqlx::query("SELECT * FROM threads WHERE id = ?")
+            .bind(thread_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        row_to_thread(row)
     }
 
     /// Atomically update the durable execution target for a thread. When
@@ -742,15 +824,65 @@ impl Database {
         metadata: serde_json::Value,
         claim: Option<&OutboxEffect>,
     ) -> DbResult<ThreadMessage> {
-        let thread = self.get_thread(thread_id).await?;
         let turn_lock = self.turn_lock(thread_id);
         let _turn_guard = turn_lock.lock().await;
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let message = self
+            .append_message_with_claim_in_transaction(
+                &mut tx, thread_id, role, created_by, content, metadata, claim,
+            )
+            .await?;
+        tx.commit().await?;
+
+        if created_by == CreatedBy::User {
+            self.touch_user_activity(thread_id).await?;
+        } else if created_by == CreatedBy::SubagentWakeup || created_by == CreatedBy::Routine {
+            self.touch_background_wakeup(thread_id).await?;
+        }
+
+        Ok(message)
+    }
+
+    /// Append a message inside a caller-owned immediate transaction. The sequence number
+    /// and session epoch are read through that transaction, so callers can bind the row
+    /// atomically to a just-updated native-session epoch.
+    pub async fn append_message_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+        role: MessageRole,
+        created_by: CreatedBy,
+        content: &str,
+        metadata: serde_json::Value,
+    ) -> DbResult<ThreadMessage> {
+        self.append_message_with_claim_in_transaction(
+            tx, thread_id, role, created_by, content, metadata, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn append_message_with_claim_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+        role: MessageRole,
+        created_by: CreatedBy,
+        content: &str,
+        metadata: serde_json::Value,
+        claim: Option<&OutboxEffect>,
+    ) -> DbResult<ThreadMessage> {
+        let session_epoch: i64 =
+            sqlx::query_scalar("SELECT session_epoch FROM threads WHERE id = ?")
+                .bind(thread_id)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))?;
         let next_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM thread_messages WHERE thread_id = ?",
         )
         .bind(thread_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
         let now = Utc::now();
@@ -768,13 +900,13 @@ impl Database {
         .bind(&id)
         .bind(thread_id)
         .bind(next_seq)
-        .bind(thread.session_epoch as i64)
+        .bind(session_epoch)
         .bind(role.as_str())
         .bind(created_by.as_str())
         .bind(content)
         .bind(&meta_s)
         .bind(&now_s)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         if let Some(claim) = claim {
             let linked = sqlx::query(
@@ -783,26 +915,19 @@ impl Database {
                  AND json_extract(payload_json, '$.thread_id') = ? AND json_extract(payload_json, '$.input_message_id') IS NULL",
             )
             .bind(&id).bind(&now_s).bind(&claim.id).bind(claim.attempts).bind(thread_id)
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
             if linked.rows_affected() != 1 {
                 return Err(DbError::Conflict(
                     "turn input already linked or outbox claim expired".into(),
                 ));
             }
         }
-        tx.commit().await?;
-
-        if created_by == CreatedBy::User {
-            self.touch_user_activity(thread_id).await?;
-        } else if created_by == CreatedBy::SubagentWakeup || created_by == CreatedBy::Routine {
-            self.touch_background_wakeup(thread_id).await?;
-        }
 
         Ok(ThreadMessage {
             id,
             thread_id: thread_id.to_string(),
             seq: next_seq,
-            session_epoch: thread.session_epoch,
+            session_epoch: session_epoch as u32,
             role,
             created_by,
             content: content.to_string(),
@@ -1092,6 +1217,25 @@ impl Database {
         )
         .bind(parent_thread_id)
         .fetch_one(self.pool())
+        .await?;
+        Ok(count as u32)
+    }
+
+    /// Transaction-composable variant of `count_active_child_delegations` used when
+    /// terminal thread and agent states must agree with the same delegation snapshot.
+    pub async fn count_active_child_delegations_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        parent_thread_id: &str,
+    ) -> DbResult<u32> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM delegated_tasks
+            WHERE parent_thread_id = ? AND work_state IN ('working', 'waiting_for_children')
+            "#,
+        )
+        .bind(parent_thread_id)
+        .fetch_one(&mut **tx)
         .await?;
         Ok(count as u32)
     }
