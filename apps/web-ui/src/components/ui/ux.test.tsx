@@ -34,7 +34,7 @@ describe('safe Markdown', () => {
     const { container } = render(<Markdown source={source} />);
     expect(container.querySelector('script, img, iframe')).toBeNull();
     const links = Array.from(container.querySelectorAll('a'), (link) => link.getAttribute('href'));
-    expect(links).toEqual(['https://example.com', 'http://127.0.0.1:4310']);
+    expect(links).toEqual(['https://example.com', 'http://127.0.0.1:4310', 'https://github.com/org/repo/blob/main/README.md']);
     expect(screen.getByText('insecure').closest('a')).toBeNull();
     expect(screen.getByTitle(/Remote HTTP links are not opened/)).toBeTruthy();
   });

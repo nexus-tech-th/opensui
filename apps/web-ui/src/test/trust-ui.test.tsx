@@ -114,7 +114,8 @@ describe('chat honesty', () => {
     await renderLive(<ChatStream />);
     await screen.findByText('Wake up and check CI.');
     expect(screen.queryByText('You')).toBeNull();
-    expect(screen.getByText(/routine · not you/)).toBeTruthy();
+    expect(screen.getByText('Routine input')).toBeTruthy();
+    expect(screen.queryByText(/not you/)).toBeNull();
   });
 
   it('shows the delegated task’s real provider and model, and steers with an inline bar', async () => {
@@ -133,7 +134,8 @@ describe('chat honesty', () => {
       throw new Error('window.prompt must not be used');
     };
     await renderLive(<ChatStream />);
-    await screen.findByText('Gemini CLI · gemini-2.5-pro');
+    await screen.findByText('Gemini CLI');
+    expect(screen.getByText('gemini-2.5-pro')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Steer' }));
     fireEvent.change(screen.getByLabelText('Steer note for Ask codex nicely'), { target: { value: 'tests first' } });
     await act(async () => {
