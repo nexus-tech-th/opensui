@@ -1,7 +1,7 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use sqlx::{Connection, Row};
+use sqlx::Row;
 
 use crate::error::DbResult;
 use crate::pool::Database;
@@ -50,26 +50,6 @@ impl fmt::Debug for VaultRecoveryTicket {
 }
 
 impl Database {
-    /// Recovery tickets are the safety margin for power-loss/crash recovery, so their
-    /// reservation, deletion, and resealing commits must be durable before the engine
-    /// acts on them. Temporarily use FULL sync only on this short operation rather than
-    /// making every ordinary streamed/control-plane write pay FULL-sync write latency.
-    async fn acquire_recovery_ticket_connection(
-        &self,
-    ) -> DbResult<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
-        let mut conn = self.pool().acquire().await?;
-        sqlx::query("PRAGMA synchronous = FULL")
-            .execute(&mut *conn)
-            .await?;
-        Ok(conn)
-    }
-
-    async fn reset_recovery_ticket_connection(conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>) {
-        let _ = sqlx::query("PRAGMA synchronous = NORMAL")
-            .execute(&mut **conn)
-            .await;
-    }
-
     /// Reserve one bounded cleanup ticket before a risky vault store is opened.
     /// The count check and insert share one immediate transaction; no vault or other
     /// blocking I/O is performed while that transaction is open.
@@ -80,34 +60,31 @@ impl Database {
         max_tickets: i64,
     ) -> DbResult<bool> {
         let now = Utc::now().to_rfc3339();
-        let mut conn = self.acquire_recovery_ticket_connection().await?;
-        let result: DbResult<bool> = async {
-            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vault_recovery_tickets")
-                .fetch_one(&mut *tx)
-                .await?;
-            if count >= max_tickets {
-                return Ok(false);
-            }
-            sqlx::query(
-                r#"
-                INSERT INTO vault_recovery_tickets (
-                    id, sealed_handle, attempt_count, next_retry_at, created_at, updated_at
-                ) VALUES (?, ?, 0, 0, ?, ?)
-                "#,
-            )
-            .bind(id)
-            .bind(sealed_handle)
-            .bind(&now)
-            .bind(&now)
-            .execute(&mut *tx)
+        let mut tx = self
+            .vault_ticket_writes
+            .begin_with("BEGIN IMMEDIATE")
             .await?;
-            tx.commit().await?;
-            Ok(true)
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vault_recovery_tickets")
+            .fetch_one(&mut *tx)
+            .await?;
+        if count >= max_tickets {
+            return Ok(false);
         }
-        .await;
-        Self::reset_recovery_ticket_connection(&mut conn).await;
-        result
+        sqlx::query(
+            r#"
+            INSERT INTO vault_recovery_tickets (
+                id, sealed_handle, attempt_count, next_retry_at, created_at, updated_at
+            ) VALUES (?, ?, 0, 0, ?, ?)
+            "#,
+        )
+        .bind(id)
+        .bind(sealed_handle)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Re-create or refresh a safety-critical cleanup ticket when the outcome of an
@@ -119,8 +96,7 @@ impl Database {
         sealed_handle: &str,
     ) -> DbResult<()> {
         let now = Utc::now().to_rfc3339();
-        let mut conn = self.acquire_recovery_ticket_connection().await?;
-        let result = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO vault_recovery_tickets (
                 id, sealed_handle, attempt_count, next_retry_at, created_at, updated_at
@@ -135,21 +111,17 @@ impl Database {
         .bind(sealed_handle)
         .bind(&now)
         .bind(&now)
-        .execute(&mut *conn)
-        .await;
-        Self::reset_recovery_ticket_connection(&mut conn).await;
-        result?;
+        .execute(&self.vault_ticket_writes)
+        .await?;
         Ok(())
     }
 
     pub async fn delete_vault_recovery_ticket(&self, id: &str) -> DbResult<bool> {
-        let mut conn = self.acquire_recovery_ticket_connection().await?;
         let result = sqlx::query("DELETE FROM vault_recovery_tickets WHERE id = ?")
             .bind(id)
-            .execute(&mut *conn)
-            .await;
-        Self::reset_recovery_ticket_connection(&mut conn).await;
-        Ok(result?.rows_affected() != 0)
+            .execute(&self.vault_ticket_writes)
+            .await?;
+        Ok(result.rows_affected() != 0)
     }
 
     pub async fn list_due_vault_recovery_tickets(
@@ -220,6 +192,46 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_ticket_transactions_preserve_pool_settings_and_do_not_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect_file(dir.path().join("state.sqlite"))
+            .await
+            .unwrap();
+        let sync = |pool: sqlx::SqlitePool| async move {
+            sqlx::query_scalar::<_, i64>("PRAGMA synchronous")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(sync(db.pool().clone()).await, 1);
+        assert_eq!(sync(db.vault_ticket_writes.clone()).await, 2);
+
+        let writer = db.clone();
+        let (ready, in_transaction) = tokio::sync::oneshot::channel();
+        let writing = tokio::spawn(async move {
+            let mut tx = writer
+                .vault_ticket_writes
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO vault_recovery_tickets (id,sealed_handle,created_at,updated_at) VALUES ('interrupted','fixture','','')")
+                .execute(&mut *tx).await.unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        in_transaction.await.unwrap();
+        writing.abort();
+        assert!(writing.await.unwrap_err().is_cancelled());
+        assert!(db
+            .reserve_vault_recovery_ticket("next", "fixture", 1)
+            .await
+            .unwrap());
+        assert_eq!(db.count_vault_recovery_tickets().await.unwrap(), 1);
+        assert_eq!(sync(db.pool().clone()).await, 1);
+        assert_eq!(sync(db.vault_ticket_writes.clone()).await, 2);
+    }
 
     #[tokio::test]
     async fn migration_0022_adds_private_bounded_recovery_ticket_schema() {

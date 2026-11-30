@@ -13,6 +13,9 @@ use crate::error::DbResult;
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: SqlitePool,
+    /// File-backed ticket writes use one lazy WAL connection configured with FULL sync.
+    /// In-memory databases share their single connection with the ordinary pool.
+    pub(crate) vault_ticket_writes: SqlitePool,
     turn_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -34,12 +37,16 @@ impl Database {
             .busy_timeout(Duration::from_secs(5))
             .pragma("temp_store", "MEMORY");
 
+        let vault_ticket_writes = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(opts.clone().synchronous(SqliteSynchronous::Full));
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(opts)
             .await?;
 
         let db = Self {
+            vault_ticket_writes,
             pool,
             turn_locks: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -69,6 +76,7 @@ impl Database {
             .await?;
 
         let db = Self {
+            vault_ticket_writes: pool.clone(),
             pool,
             turn_locks: Arc::new(Mutex::new(HashMap::new())),
         };

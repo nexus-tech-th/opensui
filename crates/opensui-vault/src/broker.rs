@@ -67,7 +67,6 @@ impl fmt::Debug for VaultRecoveryHandle {
 /// the risky vault write. The ticket never contains plaintext, a bearer MAC, scope, or
 /// a usable `SecretRef`, and it cannot redeem the secret.
 pub struct VaultStoreRecoveryTicket {
-    secret_id: String,
     recovery_handle: VaultRecoveryHandle,
 }
 
@@ -977,10 +976,7 @@ impl SecretBroker {
     pub fn prepare_store_recovery_ticket(&self) -> VaultStoreRecoveryTicket {
         let secret_id = format!("sec_{}", Uuid::new_v4().simple());
         let recovery_handle = self.recovery_handle_for(&secret_id);
-        VaultStoreRecoveryTicket {
-            secret_id,
-            recovery_handle,
-        }
+        VaultStoreRecoveryTicket { recovery_handle }
     }
 
     /// Store a secret encrypted at rest, register it with the redaction registry,
@@ -1009,6 +1005,8 @@ impl SecretBroker {
         ttl: Duration,
         one_use: bool,
     ) -> Result<SecretRef, VaultError> {
+        let recovery_handle = ticket.recovery_handle;
+        let id = self.decode_recovery_handle(&recovery_handle)?;
         // Fail closed on secrets below RedactionRegistry's strict 6 non-whitespace
         // character minimum so the vault can never broker an unredacted secret.
         if !has_minimum_secret_entropy(plaintext) {
@@ -1026,10 +1024,6 @@ impl SecretBroker {
             .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_bytes())
             .map_err(|_| VaultError::Crypto)?;
 
-        let VaultStoreRecoveryTicket {
-            secret_id: id,
-            recovery_handle,
-        } = ticket;
         let expires_at = Utc::now() + ttl;
         let mac = self.compute_mac(&id, &scope, expires_at);
 
@@ -2278,6 +2272,45 @@ mod tests {
             reopened.reconcile_uncertain_store(&VaultRecoveryHandle::from_token("not-a-handle")),
             Err(VaultError::InvalidRecoveryHandle)
         ));
+    }
+
+    #[test]
+    fn a_store_ticket_only_opens_a_mutation_in_its_originating_vault() {
+        let origin = SecretBroker::new(RedactionRegistry::new());
+        let other = SecretBroker::new(RedactionRegistry::new());
+        let scope = SecretScope {
+            thread_id: "thread".into(),
+            agent_id: "agent".into(),
+            label: "fixture".into(),
+        };
+        let ticket = origin.prepare_store_recovery_ticket();
+        assert!(matches!(
+            other.store_secret_with_recovery_ticket(
+                ticket,
+                scope.clone(),
+                "fixture material",
+                Duration::minutes(1),
+                false
+            ),
+            Err(VaultError::InvalidRecoveryHandle)
+        ));
+        assert!(memory_entry_keys(&other).is_empty());
+
+        let ticket = origin.prepare_store_recovery_ticket();
+        let cleanup = ticket.recovery_handle().clone();
+        let stored = origin
+            .clone()
+            .store_secret_with_recovery_ticket(
+                ticket,
+                scope,
+                "fixture material",
+                Duration::minutes(1),
+                false,
+            )
+            .unwrap();
+        assert!(memory_entry_keys(&origin).contains(&stored.id));
+        assert!(origin.reconcile_uncertain_store(&cleanup).unwrap());
+        assert!(memory_entry_keys(&origin).is_empty());
     }
 
     #[test]
