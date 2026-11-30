@@ -9530,6 +9530,351 @@ mod turn_guard_tests {
         assert!(wake_messages[1].contains("follow-up committed before marker execution"));
     }
 
+    async fn commit_controlled_followup(
+        engine: &Arc<OrchestratorEngine>,
+        controlled: &ControlledProvider,
+        started_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        child_thread_id: &str,
+        text: &str,
+    ) {
+        let follow_engine = Arc::clone(engine);
+        let child_id = child_thread_id.to_string();
+        let prompt = text.to_string();
+        let follow = tokio::spawn(async move {
+            follow_engine
+                .execute_turn(&child_id, &prompt, CreatedBy::User, false)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("follow-up provider did not start")
+            .expect("follow-up provider start channel closed");
+        controlled.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), follow)
+            .await
+            .expect("follow-up timed out")
+            .expect("follow-up task panicked")
+            .unwrap();
+    }
+
+    async fn mark_legacy_child_terminal(db: &Database, task: &DelegatedTask, summary: &str) {
+        sqlx::query(
+            "UPDATE delegated_tasks SET work_state = 'result_available', summary = ?, delivered_at = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(summary)
+        .bind(Utc::now().to_rfc3339())
+        .bind(&task.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        db.update_thread_state(&task.child_thread_id, WorkState::ResultAvailable)
+            .await
+            .unwrap();
+    }
+
+    async fn run_next_parent_wake(db: &Database, engine: &Arc<OrchestratorEngine>) -> String {
+        let id: String = sqlx::query_scalar(
+            "SELECT id FROM outbox_effects WHERE kind = 'WAKE_PARENT' AND status = 'PENDING' ORDER BY rowid ASC LIMIT 1",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        let claim = db
+            .claim_due_outbox_by_id(&id)
+            .await
+            .unwrap()
+            .expect("the earliest pending wake is never causally blocked");
+        engine.run_claimed_outbox_effect(&claim).await.unwrap();
+        id
+    }
+
+    async fn parent_wake_messages(db: &Database, parent: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT content FROM thread_messages WHERE thread_id = ? AND created_by = 'subagent_wakeup' ORDER BY seq ASC",
+        )
+        .bind(parent)
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    }
+
+    async fn wake_rows(db: &Database) -> Vec<(i64, String, String)> {
+        sqlx::query_as(
+            "SELECT rowid, id, payload_json FROM outbox_effects WHERE kind = 'WAKE_PARENT' ORDER BY rowid ASC",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_marker_materializes_batch_despite_active_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, controlled, mut started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let (_child_c, task_c) = manual_delegated_task_fixture(&db, &parent, "legacy-c").await;
+        mark_legacy_child_terminal(&db, &task_c, "legacy completion result").await;
+        let (_child_d, task_d) = manual_delegated_task_fixture(&db, &parent, "active-d").await;
+        assert_eq!(
+            db.get_delegated_task(&task_d.id).await.unwrap().work_state,
+            WorkState::Working,
+            "sibling D must still be active when the marker is claimed"
+        );
+        let marker = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                json!({"parent_thread_id": parent.id}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let parent_slot = engine.turn_slot(&parent.id);
+        let parent_lease = parent_slot.lease.clone().lock_owned().await;
+        commit_controlled_followup(
+            &engine,
+            &controlled,
+            &mut started_rx,
+            &task_c.child_thread_id,
+            "follow-up committed while sibling active",
+        )
+        .await;
+
+        // The marker is claimed while sibling D is still working. It must materialize
+        // its legacy batch anyway: settling it as an empty scan would surrender the
+        // causal position of C's completion to rows inserted later.
+        let marker_claim = db
+            .claim_due_outbox_by_id(&marker.id)
+            .await
+            .unwrap()
+            .expect("bare marker must be claimable");
+        engine
+            .run_claimed_outbox_effect(&marker_claim)
+            .await
+            .unwrap();
+        let materialized: (i64, String, String) = sqlx::query_as(
+            "SELECT rowid, status, payload_json FROM outbox_effects WHERE id = ?",
+        )
+        .bind(&marker.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(materialized.1, "PENDING");
+        assert!(
+            materialized.2.contains("legacy completion result"),
+            "active siblings must not empty the legacy batch"
+        );
+        assert!(
+            !materialized.2.contains("follow-up committed while sibling active"),
+            "materialization must not absorb the detached follow-up"
+        );
+        let member_effect: String =
+            sqlx::query_scalar("SELECT effect_id FROM delegated_wake_members WHERE task_id = ?")
+                .bind(&task_c.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(member_effect, marker.id);
+
+        // D finishes only now; its wake is a separate later row because C is already
+        // membered in the materialized marker.
+        sqlx::query(
+            "UPDATE delegated_tasks SET work_state = 'result_available', summary = 'sibling d result', updated_at = ? WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&task_d.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let d_wake = db
+            .enqueue_completed_child_wake(&parent.id, |children| {
+                render_child_wake(&parent.id, children)
+            })
+            .await
+            .unwrap()
+            .expect("sibling D must reserve its own later wake");
+        assert_ne!(d_wake.id, marker.id);
+
+        drop(parent_lease);
+        assert_eq!(run_next_parent_wake(&db, &engine).await, marker.id);
+        let rows = wake_rows(&db).await;
+        let followup_id = rows[1].1.clone();
+        assert_eq!(run_next_parent_wake(&db, &engine).await, followup_id);
+        assert_eq!(run_next_parent_wake(&db, &engine).await, d_wake.id);
+
+        let messages = parent_wake_messages(&db, &parent.id).await;
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0].contains("legacy completion result"));
+        assert!(messages[1].contains("follow-up committed while sibling active"));
+        assert!(messages[2].contains("sibling d result"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completion_reservation_reuses_pending_bare_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, controlled, mut started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let (_child_c, task_c) = manual_delegated_task_fixture(&db, &parent, "legacy-c").await;
+        mark_legacy_child_terminal(&db, &task_c, "legacy completion result").await;
+        let (_child_d, task_d) = manual_delegated_task_fixture(&db, &parent, "active-d").await;
+        let marker = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                json!({"parent_thread_id": parent.id}),
+                None,
+            )
+            .await
+            .unwrap();
+        let marker_rowid: i64 =
+            sqlx::query_scalar("SELECT rowid FROM outbox_effects WHERE id = ?")
+                .bind(&marker.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+
+        let parent_slot = engine.turn_slot(&parent.id);
+        let parent_lease = parent_slot.lease.clone().lock_owned().await;
+        commit_controlled_followup(
+            &engine,
+            &controlled,
+            &mut started_rx,
+            &task_c.child_thread_id,
+            "follow-up committed before sibling completion",
+        )
+        .await;
+
+        // D completes before the marker is ever claimed. The reservation must reuse the
+        // earliest bare marker atomically instead of inserting a replacement whose
+        // rowid would fall behind the intervening follow-up.
+        sqlx::query(
+            "UPDATE delegated_tasks SET work_state = 'result_available', summary = 'sibling d result', updated_at = ? WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&task_d.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let reused = db
+            .enqueue_completed_child_wake(&parent.id, |children| {
+                render_child_wake(&parent.id, children)
+            })
+            .await
+            .unwrap()
+            .expect("completion must reserve a wake");
+        assert_eq!(
+            reused.id, marker.id,
+            "reservation must materialize the earliest bare marker in place"
+        );
+        let rows = wake_rows(&db).await;
+        assert_eq!(
+            rows.len(),
+            2,
+            "no later replacement wake may be inserted behind the follow-up"
+        );
+        assert_eq!(rows[0].0, marker_rowid);
+        assert!(rows[0].2.contains("legacy completion result"));
+        assert!(rows[0].2.contains("sibling d result"));
+        for task in [&task_c, &task_d] {
+            let member_effect: String =
+                sqlx::query_scalar("SELECT effect_id FROM delegated_wake_members WHERE task_id = ?")
+                    .bind(&task.id)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(member_effect, marker.id);
+        }
+
+        drop(parent_lease);
+        assert_eq!(run_next_parent_wake(&db, &engine).await, marker.id);
+        assert_eq!(run_next_parent_wake(&db, &engine).await, rows[1].1);
+
+        let messages = parent_wake_messages(&db, &parent.id).await;
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("legacy completion result"));
+        assert!(messages[0].contains("sibling d result"));
+        assert!(messages[1].contains("follow-up committed before sibling completion"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn followup_after_materialization_does_not_jump_detached_followup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, engine, parent, controlled, mut started_rx, _completed_rx) =
+            controlled_delegation_fixture(&tmp).await;
+        let (_child_c, task_c) = manual_delegated_task_fixture(&db, &parent, "legacy-c").await;
+        mark_legacy_child_terminal(&db, &task_c, "legacy completion result").await;
+        let marker = db
+            .enqueue_outbox(
+                OutboxKind::WakeParent,
+                json!({"parent_thread_id": parent.id}),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let parent_slot = engine.turn_slot(&parent.id);
+        let parent_lease = parent_slot.lease.clone().lock_owned().await;
+        commit_controlled_followup(
+            &engine,
+            &controlled,
+            &mut started_rx,
+            &task_c.child_thread_id,
+            "first follow-up before materialization",
+        )
+        .await;
+
+        // Materialize while the parent lease is busy: the row becomes a pending
+        // completion wake with the member rows, exactly the fold target shape.
+        let marker_claim = db
+            .claim_due_outbox_by_id(&marker.id)
+            .await
+            .unwrap()
+            .expect("bare marker must be claimable");
+        engine
+            .run_claimed_outbox_effect(&marker_claim)
+            .await
+            .unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id = ?")
+                .bind(&marker.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(status, "PENDING");
+
+        commit_controlled_followup(
+            &engine,
+            &controlled,
+            &mut started_rx,
+            &task_c.child_thread_id,
+            "second follow-up after materialization",
+        )
+        .await;
+
+        let rows = wake_rows(&db).await;
+        assert_eq!(
+            rows.len(),
+            3,
+            "the second follow-up must not fold ahead of the detached first one"
+        );
+        assert!(
+            !rows[0].2.contains("second follow-up after materialization"),
+            "folding into the completion wake would jump the detached follow-up"
+        );
+        assert!(rows[1].2.contains("first follow-up before materialization"));
+        assert!(rows[2].2.contains("second follow-up after materialization"));
+
+        drop(parent_lease);
+        assert_eq!(run_next_parent_wake(&db, &engine).await, marker.id);
+        assert_eq!(run_next_parent_wake(&db, &engine).await, rows[1].1);
+        assert_eq!(run_next_parent_wake(&db, &engine).await, rows[2].1);
+
+        let messages = parent_wake_messages(&db, &parent.id).await;
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0].contains("legacy completion result"));
+        assert!(messages[1].contains("first follow-up before materialization"));
+        assert!(messages[2].contains("second follow-up after materialization"));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn startup_reconciles_orphaned_direct_turn_before_sibling_settlement() {
         let tmp = tempfile::tempdir().unwrap();
