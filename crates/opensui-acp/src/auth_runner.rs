@@ -1364,12 +1364,13 @@ fn format(prefix: &str) -> String {
 }
 
 fn home_file_exists_in(credential_home: Option<&Path>, rel: &str) -> bool {
-    if let Some(home) = credential_home {
-        return home.join(rel).is_file();
-    }
-    std::env::var_os("HOME")
-        .map(|home| std::path::Path::new(&home).join(rel).is_file())
-        .unwrap_or(false)
+    let source = match credential_home {
+        Some(home) => Some(home.join(rel)),
+        None => crate::providers::host_cli_auth_file(rel),
+    };
+    source
+        .and_then(|path| std::fs::symlink_metadata(path).ok())
+        .is_some_and(|meta| meta.is_file())
 }
 
 fn devin_auth_file_exists_in(credential_home: Option<&Path>) -> bool {
@@ -1527,6 +1528,77 @@ impl IntoOption for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_probe_and_sandbox_copy_use_the_same_xdg_roots() {
+        use std::path::PathBuf;
+
+        const FIXTURE: &str = "OPENSUI_TEST_HOST_XDG_FIXTURE";
+        if let Some(expected) = std::env::var_os(FIXTURE) {
+            let host = PathBuf::from(std::env::var_os("HOME").unwrap());
+            assert!(devin_auth_file_exists_in(None));
+            assert!(!devin_auth_file_exists_in(Some(&host.join("managed"))));
+            let sandbox = crate::providers::EphemeralSandboxHome::create(
+                "devin",
+                &RedactionRegistry::new(),
+                true,
+            )
+            .unwrap();
+            for file in [
+                ".local/share/devin/credentials.toml",
+                ".config/devin/auth.json",
+            ] {
+                let contents = std::fs::read_to_string(sandbox.path().join(file)).unwrap();
+                assert_eq!(contents, expected.to_str().unwrap());
+            }
+            assert!(!sandbox.path().join(".local/share/devin/other.txt").exists());
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let config = temp.path().join("config");
+        for (data, config, marker) in [
+            (
+                home.join(".local/share"),
+                home.join(".config"),
+                "home fixture",
+            ),
+            (data.clone(), config.clone(), "xdg fixture"),
+        ] {
+            std::fs::create_dir_all(data.join("devin")).unwrap();
+            std::fs::create_dir_all(config.join("devin")).unwrap();
+            std::fs::write(data.join("devin/credentials.toml"), marker).unwrap();
+            std::fs::write(data.join("devin/other.txt"), "exclude").unwrap();
+            std::fs::write(config.join("devin/auth.json"), marker).unwrap();
+        }
+        for (data, config, expected) in [
+            (data, config, "xdg fixture"),
+            (
+                PathBuf::from("relative"),
+                PathBuf::from("relative"),
+                "home fixture",
+            ),
+        ] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "auth_runner::tests::host_probe_and_sandbox_copy_use_the_same_xdg_roots",
+                ])
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", data)
+                .env("XDG_CONFIG_HOME", config)
+                .env(FIXTURE, expected)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        }
+    }
 
     #[test]
     fn signed_out_probe_overrides_a_stale_credential_file() {

@@ -611,6 +611,28 @@ pub fn provider_cli_auth_files(provider_id: &str) -> &'static [&'static str] {
     }
 }
 
+/// Resolve an allowlisted sandbox-relative path in the host CLI's directory layout.
+pub(crate) fn host_cli_auth_file(rel: &str) -> Option<PathBuf> {
+    let path = Path::new(rel);
+    for (prefix, variable) in [
+        (".local/share", "XDG_DATA_HOME"),
+        (".config", "XDG_CONFIG_HOME"),
+    ] {
+        if let Ok(tail) = path.strip_prefix(prefix) {
+            if let Some(root) = std::env::var_os(variable)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                return Some(root.join(tail));
+            }
+        }
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|home| home.join(path))
+}
+
 /// Copy a single allowlisted host auth file into the ephemeral per-turn sandbox HOME.
 /// Refuses symlinks, non-regular files, and oversized files; writes with mode `0600`
 /// and registers extracted token literals into the turn-local redaction registry.
@@ -810,15 +832,15 @@ impl EphemeralSandboxHome {
             let _ = std::fs::create_dir_all(root.join(sub));
         }
         if allow_host_auth_files {
-            if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
-                for rel in provider_cli_auth_files(provider) {
-                    let source = host_home.join(rel);
-                    let destination = root.join(rel);
-                    if source.ends_with(".claude.json") {
-                        copy_sanitized_claude_json(&source, &destination, redaction);
-                    } else {
-                        copy_regular_auth_file(&source, &destination, redaction);
-                    }
+            for rel in provider_cli_auth_files(provider) {
+                let Some(source) = host_cli_auth_file(rel) else {
+                    continue;
+                };
+                let destination = root.join(rel);
+                if destination.ends_with(".claude.json") {
+                    copy_sanitized_claude_json(&source, &destination, redaction);
+                } else {
+                    copy_regular_auth_file(&source, &destination, redaction);
                 }
             }
         }
