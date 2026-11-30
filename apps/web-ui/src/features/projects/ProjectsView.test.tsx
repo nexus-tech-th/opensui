@@ -94,6 +94,7 @@ describe('Team Projects workspace', () => {
     seedProjects(daemon);
     await renderProjects(daemon);
 
+    await waitFor(() => expect(screen.getByRole<HTMLInputElement>('radio', { name: 'Make Kori primary lead' }).checked).toBe(true));
     const initialSaveRoster = screen.getByRole('button', { name: /Save agent roster/ }) as HTMLButtonElement;
     expect(initialSaveRoster.className).toContain('outline-button');
     expect(initialSaveRoster.disabled).toBe(true);
