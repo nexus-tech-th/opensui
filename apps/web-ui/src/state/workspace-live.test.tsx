@@ -441,6 +441,7 @@ describe('live mutations', () => {
         access_level: 'task-delegate',
         fingerprint: 'noise:1234',
         last_seen_at: null,
+        trust_state: 'trusted',
         revoked: false,
       },
     ]);

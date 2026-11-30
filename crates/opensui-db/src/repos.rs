@@ -2899,7 +2899,10 @@ impl Database {
                     .map(|value| value.with_timezone(&Utc))
                     .map(|provided| std::cmp::min(provided, default_deadline))
                     .unwrap_or(default_deadline);
-                object.insert("expires_at".into(), serde_json::json!(deadline.to_rfc3339()));
+                object.insert(
+                    "expires_at".into(),
+                    serde_json::json!(deadline.to_rfc3339()),
+                );
             }
         }
         let context_json = context.as_ref().map(serde_json::to_string).transpose()?;
@@ -3036,6 +3039,74 @@ impl Database {
         self.get_attention_item(attention_id).await
     }
 
+    /// Conditionally commit the terminal enrollment outcome for the exact approved attention
+    /// item. The UPDATE is the claim: a timeout/reconciliation path and a live outcome hook can
+    /// race, but only the first terminal transition wins.
+    pub async fn commit_device_pairing_enrollment_outcome(
+        &self,
+        attention_id: &str,
+        enrolled: bool,
+        reason: &str,
+    ) -> DbResult<Option<AttentionItem>> {
+        let payload = serde_json::json!({
+            "choice": "Approve pairing",
+            "approved": true,
+            "enrolled": enrolled,
+            "reason": reason,
+        });
+        let result = sqlx::query(
+            r#"
+            UPDATE attention_items
+            SET resolution_payload = ?
+            WHERE id = ?
+              AND kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(resolution_payload, '$.choice') = 'Approve pairing'
+              AND NOT EXISTS (
+                SELECT 1 FROM json_each(attention_items.resolution_payload)
+                WHERE json_each.key <> 'choice'
+              )
+              AND json_extract(resolution_payload, '$.enrolled') IS NULL
+            "#,
+        )
+        .bind(payload.to_string())
+        .bind(attention_id)
+        .execute(self.pool())
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_attention_item(attention_id).await.map(Some)
+    }
+
+    /// Approved pairing items that have no terminal enrollment outcome after the bounded
+    /// completion window. Startup and periodic reconciliation use these durable rows rather
+    /// than relay task liveness.
+    pub async fn list_unterminal_approved_device_pairing_attention_items(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> DbResult<Vec<AttentionItem>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM attention_items
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(resolution_payload, '$.choice') = 'Approve pairing'
+              AND NOT EXISTS (
+                SELECT 1 FROM json_each(attention_items.resolution_payload)
+                WHERE json_each.key <> 'choice'
+              )
+              AND json_extract(resolution_payload, '$.enrolled') IS NULL
+              AND julianday(resolved_at) <= julianday(?)
+            ORDER BY resolved_at ASC
+            "#,
+        )
+        .bind(cutoff.to_rfc3339())
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter().map(row_to_attention).collect()
+    }
+
     /// Resolve every still-open pairing approval for a session in one transaction. A pairing
     /// session is single-use across all concurrent relay streams, so sibling approvals must not
     /// remain acceptable after the session ends. `except_id` preserves the row whose terminal
@@ -3081,69 +3152,18 @@ impl Database {
 
     /// Correct the approved attention item for a session after Noise enrollment or durable
     /// persistence fails. The approval decision remains true, but enrollment is honestly false.
-    pub async fn mark_device_pairing_enrollment_failed_for_session(
-        &self,
-        session_id: &str,
-        reason: &str,
-    ) -> DbResult<Option<AttentionItem>> {
-        let payload = serde_json::json!({"approved": true, "enrolled": false, "reason": reason});
-        let id: Option<String> = sqlx::query_scalar(
-            r#"
-            SELECT id FROM attention_items
-            WHERE kind = 'DEVICE_PAIRING'
-              AND resolved_at IS NOT NULL
-              AND json_extract(context_json, '$.pairing_session_id') = ?
-              AND (
-                    json_extract(resolution_payload, '$.choice') = 'Approve pairing'
-                    OR json_extract(resolution_payload, '$.approved') = 1
-              )
-              AND COALESCE(json_extract(resolution_payload, '$.enrolled'), 1) != 0
-            ORDER BY resolved_at DESC LIMIT 1
-            "#,
-        )
-        .bind(session_id)
-        .fetch_optional(self.pool())
-        .await?;
-        let Some(id) = id else { return Ok(None); };
-        sqlx::query("UPDATE attention_items SET resolution_payload = ? WHERE id = ?")
-            .bind(payload.to_string())
-            .bind(&id)
-            .execute(self.pool())
-            .await?;
-        self.get_attention_item(&id).await.map(Some)
-    }
-
     /// Correct an approved pairing that was never consumed by its Noise waiter. This is not a
     /// second approval decision: it replaces the outcome with the honest enrollment failure.
     pub async fn mark_device_pairing_enrollment_disconnected(
         &self,
         attention_id: &str,
     ) -> DbResult<Option<AttentionItem>> {
-        let payload = serde_json::json!({
-            "approved": true,
-            "enrolled": false,
-            "reason": "the phone disconnected before pairing finished"
-        });
-        let result = sqlx::query(
-            r#"
-            UPDATE attention_items
-            SET resolution_payload = ?
-            WHERE id = ?
-              AND kind = 'DEVICE_PAIRING'
-              AND resolved_at IS NOT NULL
-              AND (
-                    json_extract(resolution_payload, '$.choice') = 'Approve pairing'
-                    OR json_extract(resolution_payload, '$.approved') = 1
-              )
-              AND COALESCE(json_extract(resolution_payload, '$.enrolled'), 1) != 0
-            "#,
+        self.commit_device_pairing_enrollment_outcome(
+            attention_id,
+            false,
+            "the phone disconnected before pairing finished",
         )
-        .bind(payload.to_string())
-        .bind(attention_id)
-        .execute(self.pool())
-        .await?;
-        if result.rows_affected() == 0 { return Ok(None); }
-        self.get_attention_item(attention_id).await.map(Some)
+        .await
     }
 
     // =========================== SECRET REQUESTS (METADATA ONLY) ===========================
@@ -4513,34 +4533,58 @@ mod tests {
         let near = Utc::now() + chrono::Duration::seconds(20);
         let mut near_context = context.clone();
         near_context["expires_at"] = serde_json::json!(near.to_rfc3339());
-        let near_item = db.create_attention_item_with_context(
-            &agent.id,
-            None,
-            None,
-            AttentionKind::DevicePairing,
-            "Approve remote device pairing",
-            "summary",
-            &["Approve pairing".into(), "Reject pairing".into()],
-            Some(near_context),
-        ).await.unwrap();
+        let near_item = db
+            .create_attention_item_with_context(
+                &agent.id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(near_context),
+            )
+            .await
+            .unwrap();
         let stored_near = db.get_attention_item(&near_item.id).await.unwrap();
-        let stored_deadline = DateTime::parse_from_rfc3339(stored_near.context.as_ref().unwrap()["expires_at"].as_str().unwrap()).unwrap().with_timezone(&Utc);
+        let stored_deadline = DateTime::parse_from_rfc3339(
+            stored_near.context.as_ref().unwrap()["expires_at"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&Utc);
         assert_eq!(stored_deadline, near);
-        assert!(db.resolve_device_pairing_attention_item(&near_item.id, serde_json::json!({"choice":"Approve pairing"})).await.is_ok());
+        assert!(db
+            .resolve_device_pairing_attention_item(
+                &near_item.id,
+                serde_json::json!({"choice":"Approve pairing"})
+            )
+            .await
+            .is_ok());
 
         let mut expired_context = context;
-        expired_context["expires_at"] = serde_json::json!((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
-        let expired_item = db.create_attention_item_with_context(
-            &agent.id,
-            None,
-            None,
-            AttentionKind::DevicePairing,
-            "Approve remote device pairing",
-            "summary",
-            &["Approve pairing".into(), "Reject pairing".into()],
-            Some(expired_context),
-        ).await.unwrap();
-        assert!(db.resolve_device_pairing_attention_item(&expired_item.id, serde_json::json!({"choice":"Approve pairing"})).await.is_err());
+        expired_context["expires_at"] =
+            serde_json::json!((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
+        let expired_item = db
+            .create_attention_item_with_context(
+                &agent.id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(expired_context),
+            )
+            .await
+            .unwrap();
+        assert!(db
+            .resolve_device_pairing_attention_item(
+                &expired_item.id,
+                serde_json::json!({"choice":"Approve pairing"})
+            )
+            .await
+            .is_err());
     }
-
 }

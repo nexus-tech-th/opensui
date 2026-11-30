@@ -5,28 +5,29 @@ use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
-use axum::{Json, Router, extract::DefaultBodyLimit};
+use axum::{extract::DefaultBodyLimit, Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use opensui_engine::OrchestratorEngine;
 use opensui_engine::orchestrator::EngineMcpBackend;
 use opensui_engine::projects_channels::{LineWebhookError, UpdateExternalChatGroupRequest};
 use opensui_engine::provider_control::{
     CreateProviderInstanceInput, CreateThreadExecutionOptions, ProviderLoginSubmitInput,
     UpdateProviderInstanceInput,
 };
+use opensui_engine::OrchestratorEngine;
 use opensui_mcp::{JsonRpcRequest, McpServer};
 use opensui_protocol::{
-    AcpAgentConfigUpdateRequest, AgentStatus, AttentionKind, CreateAgentRequest, CreateLineChannelRequest,
-    CreateProjectRequest, CreatedBy, DelegateTaskRequest, ProjectAgentAssignmentInput,
-    ProjectSummary, ProviderAuthMethod, QueueMode, UpdateAgentRequest, UpdateLineChannelRequest,
-    UpdateProjectRequest, UpdateThreadExecutionRequest, WorkState, WsServerEvent,
+    AcpAgentConfigUpdateRequest, AgentStatus, AttentionKind, CreateAgentRequest,
+    CreateLineChannelRequest, CreateProjectRequest, CreatedBy, DelegateTaskRequest,
+    ProjectAgentAssignmentInput, ProjectSummary, ProviderAuthMethod, QueueMode, UpdateAgentRequest,
+    UpdateLineChannelRequest, UpdateProjectRequest, UpdateThreadExecutionRequest, WorkState,
+    WsServerEvent,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tower_http::trace::TraceLayer;
 
 mod applications;
@@ -1785,10 +1786,21 @@ async fn resolve_attention(
     let mut pairing_session_id: Option<String> = None;
     if let Ok(existing) = state.engine.db().get_attention_item(&attention_id).await {
         existing_kind = Some(existing.kind);
-        pairing_session_id = existing.context.as_ref()
+        pairing_session_id = existing
+            .context
+            .as_ref()
             .and_then(|context| context.get("pairing_session_id"))
             .and_then(|value| value.as_str())
             .map(str::to_string);
+        if existing.kind == AttentionKind::DevicePairing {
+            let canonical = opensui_protocol::canonical_device_pairing_choice(&payload).is_some();
+            if !canonical {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "device pairing resolution must contain exactly one canonical choice: Approve pairing or Reject pairing".into(),
+                ));
+            }
+        }
         if existing.kind == AttentionKind::DevicePairing
             && existing.resolved_at.is_none()
             && state
@@ -1804,9 +1816,14 @@ async fn resolve_attention(
         }
         if existing.kind == AttentionKind::DevicePairing
             && payload.get("choice").and_then(Value::as_str) == Some("Approve pairing")
-            && pairing_session_id.as_deref().is_some_and(|session| !state.engine.pairing_session_is_usable_for_approval(session))
+            && pairing_session_id.as_deref().is_some_and(|session| {
+                !state.engine.pairing_session_is_usable_for_approval(session)
+            })
         {
-            return Err((StatusCode::CONFLICT, "this pairing session already ended".into()));
+            return Err((
+                StatusCode::CONFLICT,
+                "this pairing session already ended".into(),
+            ));
         }
     }
     let linked_action = state
@@ -1895,13 +1912,6 @@ async fn resolve_attention(
         }
     };
     state.engine.invalidate_pairing_session_if_rejected(&item);
-    if item.kind == AttentionKind::DevicePairing
-        && pairing_session_id.is_some()
-        && !(item.resolution_payload.as_ref().and_then(|payload| payload.get("choice")).and_then(Value::as_str) == Some("Approve pairing")
-            || item.resolution_payload.as_ref().and_then(|payload| payload.get("approved")).and_then(Value::as_bool) == Some(true))
-    {
-        state.engine.end_open_pairing_siblings(pairing_session_id.as_deref().unwrap(), Some(&item.id)).await;
-    }
     let audit_thread_id = item.thread_id.clone().or(resolution_thread_id.clone());
     let _ = state
         .engine
@@ -1921,6 +1931,30 @@ async fn resolve_attention(
         attention_id: attention_id.clone(),
         item: Some(item.clone()),
     });
+    if item.kind == AttentionKind::DevicePairing {
+        if let Some(session_id) = pairing_session_id.as_deref() {
+            match item
+                .resolution_payload
+                .as_ref()
+                .and_then(|payload| payload.get("choice"))
+                .and_then(Value::as_str)
+            {
+                Some("Approve pairing") => {
+                    state
+                        .engine
+                        .end_open_pairing_siblings(session_id, Some(&item.id), "paired_elsewhere")
+                        .await;
+                }
+                Some("Reject pairing") => {
+                    state
+                        .engine
+                        .end_open_pairing_siblings(session_id, Some(&item.id), "rejected")
+                        .await;
+                }
+                _ => {}
+            }
+        }
+    }
     state
         .engine
         .attention_answered_elsewhere(&attention_id)
@@ -4293,7 +4327,10 @@ mod pairing_attention_tests {
             allowed_hosts: AllowedHosts::default(),
         };
         let router = Router::new()
-            .route("/api/attention/{attention_id}/resolve", post(resolve_attention))
+            .route(
+                "/api/attention/{attention_id}/resolve",
+                post(resolve_attention),
+            )
             .with_state(state);
         let response = router
             .oneshot(
@@ -4309,6 +4346,105 @@ mod pairing_attention_tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let stored = db.get_attention_item(&item.id).await.unwrap();
         assert!(stored.resolved_at.is_some());
-        assert_eq!(stored.resolution_payload.unwrap(), json!({"expired":true,"approved":false}));
+        assert_eq!(
+            stored.resolution_payload.unwrap(),
+            json!({"expired":true,"approved":false})
+        );
+    }
+
+    #[tokio::test]
+    async fn device_pairing_resolution_rejects_noncanonical_decision_shapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let engine = OrchestratorEngine::new(
+            db.clone(),
+            opensui_acp::ProviderRegistry::new(),
+            tmp.path().join("worktrees"),
+            opensui_vault::RedactionRegistry::new(),
+            None,
+        );
+        let agent = engine
+            .create_agent(CreateAgentRequest {
+                name: "pairing-canonical-test".into(),
+                role_title: "Orchestrator".into(),
+                execution_role: opensui_protocol::ExecutionRole::Orchestrator,
+                workspace_path: tmp.path().to_string_lossy().to_string(),
+                standing_instructions: String::new(),
+                droplet_config: Default::default(),
+                primary_provider: "mock".into(),
+                primary_provider_instance_id: None,
+                primary_model: "mock-model".into(),
+                reasoning_effort: "medium".into(),
+                backup_models: vec![],
+                delegation_policy: Default::default(),
+                access_policy: opensui_protocol::AccessPolicy::WorkspaceOnly,
+                busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
+                handoff_token_cap: 8000,
+                auto_compact_threshold_pct: 75,
+            })
+            .await
+            .unwrap();
+        let mcp = McpServer::new(
+            engine.mcp_sessions().clone(),
+            Arc::new(EngineMcpBackend(Arc::clone(&engine))),
+        );
+        let state = AppState {
+            engine,
+            mcp,
+            idempotency: IdempotencyStore::default(),
+            allowed_hosts: AllowedHosts::default(),
+        };
+        let router = Router::new()
+            .route(
+                "/api/attention/{attention_id}/resolve",
+                post(resolve_attention),
+            )
+            .with_state(state);
+        for (index, payload) in [
+            json!({"approved":true}),
+            json!({"option":"Approve pairing"}),
+            json!({"choice":"Approve pairing","approved":true}),
+            json!({"choice":"Approve pairing","option":"Approve pairing"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = db
+                .create_attention_item_with_context(
+                    &agent.id,
+                    None,
+                    None,
+                    AttentionKind::DevicePairing,
+                    "Approve remote device pairing",
+                    "summary",
+                    &["Approve pairing".into(), "Reject pairing".into()],
+                    Some(json!({"type":"device_pairing","pairing_session_id":format!("sess_{index}"),"device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+                )
+                .await
+                .unwrap();
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/attention/{}/resolve", item.id))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "payload {payload} must not be a pairing decision"
+            );
+            assert!(db
+                .get_attention_item(&item.id)
+                .await
+                .unwrap()
+                .resolved_at
+                .is_none());
+        }
     }
 }

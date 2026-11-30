@@ -842,6 +842,8 @@ export interface ConnectDeviceDto {
   /** Noise-transcript safety code, only when the daemon actually reports one. */
   sas_fingerprint?: string | null;
   last_seen_at?: string | null;
+  /** Daemon-owned enrollment state. Pairing success is shown only for `trusted`. */
+  trust_state?: string | null;
   revoked: boolean;
 }
 

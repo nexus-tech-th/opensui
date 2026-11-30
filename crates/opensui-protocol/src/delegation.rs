@@ -190,3 +190,25 @@ pub struct AttentionItem {
     pub resolution_payload: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
 }
+
+/// Return the canonical human decision for a device-pairing attention item.
+/// The control plane deliberately accepts exactly one decision field: `choice`.
+/// Legacy `approved`, `option`, mixed payloads, and unrelated extra fields are not decisions.
+pub fn canonical_device_pairing_choice(payload: &serde_json::Value) -> Option<&str> {
+    let object = payload.as_object()?;
+    if object.len() != 1 {
+        return None;
+    }
+    match object.get("choice")?.as_str()? {
+        choice @ ("Approve pairing" | "Reject pairing") => Some(choice),
+        _ => None,
+    }
+}
+
+/// Shared approval predicate used by the HTTP guard, pairing waiter, and cleanup paths.
+pub fn device_pairing_resolution_is_approved(item: &AttentionItem) -> bool {
+    item.resolution_payload
+        .as_ref()
+        .and_then(canonical_device_pairing_choice)
+        == Some("Approve pairing")
+}
