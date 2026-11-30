@@ -1072,6 +1072,55 @@ async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
 }
 
 #[tokio::test]
+async fn playbook_run_rejects_raw_secret_inputs_over_http_without_echo() {
+    let fixture = fixture().await;
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "raw-input-rejection",
+            "title": "Raw Input Rejection",
+            "markdown": "# Raw Input Rejection\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+    let raw = "plain-http-secret-input-7788";
+
+    let (status, run_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({
+            "repo_path": fixture.repo_path,
+            "inputs": { "nested": { "deployToken": raw } },
+            "ir": {
+                "id": pb_id,
+                "version": "1",
+                "inputs": [],
+                "policies": { "secret_scopes": ["deploy"] },
+                "nodes": {
+                    "work": {
+                        "id": "work",
+                        "kind": { "type": "delegated_agents", "config": {} }
+                    }
+                },
+                "edges": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "raw input must fail: {run_text}");
+    assert!(run_text.contains("vault secret references"));
+    assert!(!run_text.contains(raw), "error echoed raw input: {run_text}");
+}
+
+#[tokio::test]
 async fn short_secret_rejected_and_forged_system_thread_cannot_redeem_webhook_secret() {
     let fixture = fixture().await;
 

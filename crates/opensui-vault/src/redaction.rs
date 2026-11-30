@@ -153,10 +153,101 @@ fn strict_input_secret_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,})",
+            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposr]-[A-Za-z0-9-]{8,})",
         )
         .expect("strict input secret regex")
     })
+}
+
+fn normalize_secret_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let mut out = String::with_capacity(key.len() + 4);
+    let mut prev_underscore = true;
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '-' || ch == '_' || ch == '.' || ch.is_whitespace() {
+            if !prev_underscore {
+                out.push('_');
+                prev_underscore = true;
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            if (prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower))
+                && !prev_underscore
+            {
+                out.push('_');
+            }
+        }
+        out.push(ch.to_ascii_lowercase());
+        prev_underscore = false;
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn sensitive_term_matches(normalized: &str, compact: &str, term: &str, compact_term: &str) -> bool {
+    normalized.contains(term) || compact.contains(compact_term)
+}
+
+pub fn is_sensitive_secret_key(key: &str) -> bool {
+    let normalized = normalize_secret_key(key);
+    let compact: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    sensitive_term_matches(&normalized, &compact, "secret", "secret")
+        || sensitive_term_matches(&normalized, &compact, "token", "token")
+        || sensitive_term_matches(&normalized, &compact, "password", "password")
+        || sensitive_term_matches(&normalized, &compact, "passwd", "passwd")
+        || sensitive_term_matches(&normalized, &compact, "pwd", "pwd")
+        || sensitive_term_matches(&normalized, &compact, "cookie", "cookie")
+        || sensitive_term_matches(&normalized, &compact, "bearer", "bearer")
+        || sensitive_term_matches(&normalized, &compact, "api_key", "apikey")
+        || sensitive_term_matches(&normalized, &compact, "private_key", "privatekey")
+        || sensitive_term_matches(&normalized, &compact, "authorization", "authorization")
+        || sensitive_term_matches(&normalized, &compact, "credential", "credential")
+        || sensitive_term_matches(&normalized, &compact, "access_key", "accesskey")
+        || sensitive_term_matches(&normalized, &compact, "session_key", "sessionkey")
+}
+
+pub fn is_vault_secret_ref(s: &str) -> bool {
+    let trimmed = s.trim();
+    let id = trimmed
+        .strip_prefix("opensui-secret://")
+        .or_else(|| trimmed.strip_prefix("sec_"));
+    let Some(id) = id else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+pub fn contains_raw_secret_field(
+    value: &serde_json::Value,
+    redaction: &RedactionRegistry,
+) -> bool {
+    match value {
+        serde_json::Value::String(s) => redaction.contains_secret_shape(s),
+        serde_json::Value::Object(map) => map.iter().any(|(key, val)| {
+            let sensitive = is_sensitive_secret_key(key);
+            let exempt = val
+                .as_str()
+                .map(|s| is_vault_secret_ref(s) && !redaction.contains_secret_shape(s))
+                .unwrap_or(false);
+            (sensitive && !exempt) || contains_raw_secret_field(val, redaction)
+        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| contains_raw_secret_field(item, redaction)),
+        _ => false,
+    }
 }
 
 /// Hard general memory bound for the streaming holdback buffer. Secret material in the
@@ -169,6 +260,7 @@ pub(crate) const MAX_PENDING_BYTES: usize = 64 * 1024;
 /// as suspect even before the full regex shape completes.
 const KEY_PREFIXES: &[&str] = &[
     "sk-ant-", "sk-", "eyJ", "AKIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "xoxa-", "xoxb-", "xoxp-", "xoxo-", "xoxs-", "xoxr-",
 ];
 
 /// Incremental redactor for streamed text. Token deltas can split a secret across
@@ -752,6 +844,7 @@ fn builtin_regexes() -> &'static [Regex] {
             r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
             // AWS access key ids.
             r"\bAKIA[0-9A-Z]{16}\b",
+            r"\bxox[abposr]-[A-Za-z0-9-]{8,}\b",
             // Explicit bearer credentials, OpenSUI per-turn MCP tokens, and pairing psk parameters.
             r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}",
             r"\bmcp_tok_[0-9a-f]{32}\b",
@@ -1503,6 +1596,43 @@ mod tests {
         assert!(
             out.contains("after_long_pem_ok\n"),
             "long valid PRIVATE KEY END marker failed to resume cleanly: {out:?}"
+        );
+    }
+
+    #[test]
+    fn raw_secret_field_guard_matches_nested_keys_shapes_and_vault_refs() {
+        let redaction = RedactionRegistry::new();
+        for bad in [
+            serde_json::json!({"nested": {"deploy": {"clientSecret": "plain"}}}),
+            serde_json::json!({"deploy_api_key": "plain"}),
+            serde_json::json!({"AWS_ACCESS_KEY": "plain"}),
+            serde_json::json!({"x-session-key": "plain"}),
+            serde_json::json!({"rotationCredentials": "plain"}),
+            serde_json::json!({"authorization": "plain"}),
+            serde_json::json!({"outer": [{"passwd": "plain"}]}),
+            serde_json::json!({"pem": "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"}),
+            serde_json::json!({"note": "\x78oxb-123456789012-123456789012-abcdefghijklmn"}),
+        ] {
+            assert!(
+                contains_raw_secret_field(&bad, &redaction),
+                "expected guard to reject {bad}"
+            );
+        }
+
+        for ok in [
+            serde_json::json!({"accessToken": "opensui-secret://sec_deploy_1"}),
+            serde_json::json!({"privateKey": "sec_ssh_key_01"}),
+            serde_json::json!({"nested": {"branch": "main", "retries": 2}}),
+        ] {
+            assert!(
+                !contains_raw_secret_field(&ok, &redaction),
+                "expected guard to allow {ok}"
+            );
+        }
+
+        assert_ne!(
+            redaction.redact_text("\x78oxb-123456789012-123456789012-abcdefghijklmn"),
+            "\x78oxb-123456789012-123456789012-abcdefghijklmn"
         );
     }
 }

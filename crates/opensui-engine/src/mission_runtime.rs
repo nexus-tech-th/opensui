@@ -1181,6 +1181,14 @@ impl OrchestratorEngine {
             }
         };
         let redaction = self.redaction();
+        if body
+            .get("inputs")
+            .is_some_and(|inputs| opensui_vault::contains_raw_secret_field(inputs, redaction))
+        {
+            return Err(EngineError::InvalidState(
+                "invalid playbook inputs: sensitive values must use vault secret references (opensui-secret://...), never raw secrets".into(),
+            ));
+        }
         let inputs = body
             .get("inputs")
             .and_then(Value::as_object)
@@ -1290,44 +1298,59 @@ impl OrchestratorEngine {
                             }
                         }
                     }
-                    let mut all = true;
-                    let mut summaries = Vec::new();
-                    for command in &config.commands {
-                        let outcome = crate::verifier::ClosedLoopVerifier::run_with_env(
-                            &workdir,
-                            command,
-                            opensui_protocol::SandboxTier::Tier0LocalTrusted,
-                            self.redaction(),
-                            4000,
-                            &secret_env,
-                        )
-                        .await?;
-                        if let Some(evidence) = &outcome.evidence {
-                            let _ = crate::verifier::ClosedLoopVerifier::persist_evidence(
-                                self.db().pool(),
-                                evidence,
-                                validated_thread.as_ref().map(|t| t.id.as_str()),
+                    let commands: Vec<&String> = config
+                        .commands
+                        .iter()
+                        .filter(|command| !command.trim().is_empty())
+                        .collect();
+                    let output_value = if commands.is_empty() {
+                        json!({
+                            "passed": false,
+                            "summary": "no verification commands were configured",
+                            "verification_configured": false,
+                        })
+                    } else {
+                        let mut all = true;
+                        let mut summaries = Vec::new();
+                        for command in commands {
+                            let outcome = crate::verifier::ClosedLoopVerifier::run_with_env(
+                                &workdir,
+                                command,
+                                opensui_protocol::SandboxTier::Tier0LocalTrusted,
+                                self.redaction(),
+                                4000,
+                                &secret_env,
                             )
-                            .await;
-                        }
-                        all &= outcome.passed;
-                        summaries.push(format!("{}:{}", outcome.command, outcome.exit_code));
-                    }
-                    if !all {
-                        run.fail_node(&step.node_id, summaries.join("; "), Utc::now())
-                            .map_err(EngineError::Mission)?;
-                        self.mission_repo
-                            .update_playbook_run(&run, Some("verification failed"))
                             .await?;
-                        return Err(EngineError::InvalidState(format!(
-                            "playbook verification failed: {}",
-                            summaries.join("; ")
-                        )));
-                    }
-                    let outputs = port_outputs(
-                        &node,
-                        json!({"passed": true, "summary": summaries.join("; ")}),
-                    );
+                            if let Some(evidence) = &outcome.evidence {
+                                let _ = crate::verifier::ClosedLoopVerifier::persist_evidence(
+                                    self.db().pool(),
+                                    evidence,
+                                    validated_thread.as_ref().map(|t| t.id.as_str()),
+                                )
+                                .await;
+                            }
+                            all &= outcome.passed;
+                            summaries.push(format!("{}:{}", outcome.command, outcome.exit_code));
+                        }
+                        if !all {
+                            run.fail_node(&step.node_id, summaries.join("; "), Utc::now())
+                                .map_err(EngineError::Mission)?;
+                            self.mission_repo
+                                .update_playbook_run(&run, Some("verification failed"))
+                                .await?;
+                            return Err(EngineError::InvalidState(format!(
+                                "playbook verification failed: {}",
+                                summaries.join("; ")
+                            )));
+                        }
+                        json!({
+                            "passed": true,
+                            "summary": summaries.join("; "),
+                            "verification_configured": true,
+                        })
+                    };
+                    let outputs = port_outputs(&node, output_value);
                     steps.extend(
                         run.complete_node(&step.node_id, outputs, Utc::now())
                             .map_err(EngineError::Mission)?,

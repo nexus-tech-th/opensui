@@ -21,7 +21,10 @@ use opensui_quota::{
     AuthKind, BurnRateAnalyzer, PoolStrategy, ProviderAccount, ProviderHealthState, QuotaSnapshot,
     UsageLedgerEntry,
 };
-use opensui_router::{PriorityClass, RouteCandidate, RouteRequest, SmartModelRouter, TaskRole};
+use opensui_router::{
+    effective_interactive_reserve_percent, PriorityClass, RouteCandidate, RouteRequest,
+    SmartModelRouter, TaskRole,
+};
 use opensui_sandbox::{probe_container_runtime, probe_host_capabilities, ContainerRuntimeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -89,6 +92,7 @@ pub struct QuotaProviderLimitDto {
     pub used_pct: f64,
     pub remaining_pct: f64,
     pub human_reserve_pct: f64,
+    pub effective_human_reserve_pct: f64,
     pub burn_rate_pct_per_hour: f64,
     #[ts(optional)]
     pub reset_at: Option<DateTime<Utc>>,
@@ -561,7 +565,7 @@ impl OrchestratorEngine {
         let id = opensui_missions::new_id("pbt");
         let description = first_description(&safe_markdown);
         let node_count = parsed.as_ref().map(|ir| ir.nodes.len()).unwrap_or(0) as i64;
-        sqlx::query(
+        let row = sqlx::query(
             r#"INSERT INTO playbook_templates (
                 id, slug, title, description, markdown, node_count, is_valid, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -571,7 +575,8 @@ impl OrchestratorEngine {
               markdown = excluded.markdown,
               node_count = excluded.node_count,
               is_valid = excluded.is_valid,
-              updated_at = excluded.updated_at"#,
+              updated_at = excluded.updated_at
+            RETURNING id, slug, title, description, node_count, is_valid, updated_at"#,
         )
         .bind(&id)
         .bind(slug)
@@ -582,16 +587,16 @@ impl OrchestratorEngine {
         .bind(is_valid as i64)
         .bind(ts(now))
         .bind(ts(now))
-        .execute(self.db().pool())
+        .fetch_one(self.db().pool())
         .await?;
         Ok(PlaybookSummaryDto {
-            id,
-            slug: slug.to_string(),
-            title: title.to_string(),
-            description: first_description(&safe_markdown),
-            node_count: parsed.as_ref().map(|ir| ir.nodes.len()).unwrap_or(0),
-            is_valid,
-            updated_at: now,
+            id: row.get("id"),
+            slug: row.get("slug"),
+            title: row.get("title"),
+            description: row.get("description"),
+            node_count: row.get::<i64, _>("node_count") as usize,
+            is_valid: row.get::<i64, _>("is_valid") != 0,
+            updated_at: parse_ts(&row.get::<String, _>("updated_at")),
         })
     }
 
@@ -602,6 +607,7 @@ impl OrchestratorEngine {
     pub async fn quota_limits(&self) -> EngineResult<Value> {
         let accounts = self.quota_repo.list_provider_accounts(None, false).await?;
         let analyzer = BurnRateAnalyzer::default();
+        let policy = opensui_quota::BudgetPolicy::default();
         let mut providers = Vec::new();
         for account in accounts {
             let latest = self.quota_repo.latest_snapshot(&account.id).await?;
@@ -616,7 +622,8 @@ impl OrchestratorEngine {
                 .and_then(|w| analyzer.analyze(&w.id, &snapshots, Utc::now()))
                 .map(|p| p.burn_rate_percent_per_minute * 60.0)
                 .unwrap_or(0.0);
-            let reserve = account.interactive_reserve_percent.clamp(0.0, 95.0);
+            let account_reserve = account.interactive_reserve_percent.clamp(0.0, 95.0);
+            let reserve = effective_interactive_reserve_percent(&policy, &account);
             let status = if latest.is_none() {
                 "unknown"
             } else if used >= 100.0 {
@@ -650,7 +657,8 @@ impl OrchestratorEngine {
                 account_email: account.email.clone(),
                 used_pct: used,
                 remaining_pct: (100.0 - used).max(0.0),
-                human_reserve_pct: reserve,
+                human_reserve_pct: account_reserve,
+                effective_human_reserve_pct: reserve,
                 burn_rate_pct_per_hour: burn_per_hour,
                 reset_at: worst.and_then(|w| w.resets_at),
                 status: status.to_string(),

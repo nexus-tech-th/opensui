@@ -29,6 +29,18 @@ fn missing_evidence_decision(
     }
 }
 
+pub fn effective_interactive_reserve_percent(
+    policy: &BudgetPolicy,
+    account: &ProviderAccount,
+) -> f64 {
+    if account.interactive_reserve_percent > 0.0 {
+        account.interactive_reserve_percent
+    } else {
+        policy.interactive_reserve_percent
+    }
+    .clamp(0.0, 95.0)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BudgetGuardEvaluator;
 
@@ -42,12 +54,7 @@ impl BudgetGuardEvaluator {
         model: &str,
         mission_critical_may_use_reserve: bool,
     ) -> GuardDecision {
-        let reserve = if account.interactive_reserve_percent > 0.0 {
-            account.interactive_reserve_percent
-        } else {
-            policy.interactive_reserve_percent
-        }
-        .clamp(0.0, 95.0);
+        let reserve = effective_interactive_reserve_percent(policy, account);
         let reserve_ceiling = (100.0 - reserve).max(0.0);
         let Some(snapshot) = snapshot else {
             return missing_evidence_decision(
@@ -294,6 +301,26 @@ mod tests {
             unavailable: None,
             raw_hash: None,
         }
+    }
+
+    #[test]
+    fn zero_account_reserve_uses_policy_reserve() {
+        let policy = BudgetPolicy::default();
+        let mut account = account();
+        account.interactive_reserve_percent = 0.0;
+        assert_eq!(effective_interactive_reserve_percent(&policy, &account), 20.0);
+        let decision = BudgetGuardEvaluator.evaluate(
+            PriorityClass::BackgroundRoutine,
+            &policy,
+            &account,
+            None,
+            "model",
+            true,
+        );
+        assert_eq!(decision.effective_ceiling_percent, 80.0);
+
+        account.interactive_reserve_percent = 10.0;
+        assert_eq!(effective_interactive_reserve_percent(&policy, &account), 10.0);
     }
 
     #[test]

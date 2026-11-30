@@ -29,7 +29,7 @@ function countdownReset(iso: string | null | undefined, now: number): string {
 
 function burnProjection(quota: QuotaProviderLimitDto): string {
   if (quota.burn_rate_pct_per_hour <= 0) return 'Burn projection stable';
-  const autonomousCeiling = Math.max(0, 100 - quota.human_reserve_pct);
+  const autonomousCeiling = Math.max(0, 100 - (quota.effective_human_reserve_pct ?? quota.human_reserve_pct));
   const pointsLeft = Math.max(0, autonomousCeiling - quota.used_pct);
   if (pointsLeft === 0) return 'At autonomous ceiling — human reserve protected';
   const hours = pointsLeft / quota.burn_rate_pct_per_hour;
@@ -41,7 +41,7 @@ function QuotaBar({ quota, now }: { quota: QuotaProviderLimitDto; now: number })
   const color = providerColor(quota.provider_id);
   // The daemon reports `unknown` when it has never measured this account, so 0% would be a guess.
   const measured = quota.status !== 'unknown';
-  const reservePct = Math.max(0, Math.min(100, quota.human_reserve_pct));
+  const reservePct = Math.max(0, Math.min(100, quota.effective_human_reserve_pct ?? quota.human_reserve_pct));
   const autonomousCap = 100 - reservePct;
   const used = Math.max(0, Math.min(100, quota.used_pct));
   const autonomousUsed = Math.min(used, autonomousCap);

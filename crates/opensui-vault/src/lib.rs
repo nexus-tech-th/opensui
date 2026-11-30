@@ -7,5 +7,8 @@ pub use audit::AuditLogger;
 pub use broker::{
     SecretBroker, SecretRef, SecretScope, VaultError, VaultRecoveryHandle, VaultStoreRecoveryTicket,
 };
-pub use redaction::{has_minimum_secret_entropy, RedactionRegistry, StreamingRedactor};
+pub use redaction::{
+    contains_raw_secret_field, has_minimum_secret_entropy, is_sensitive_secret_key,
+    is_vault_secret_ref, RedactionRegistry, StreamingRedactor,
+};
 pub use risk::CommandRiskClassifier;
