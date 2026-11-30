@@ -380,7 +380,7 @@ export function Sidebar() {
   return (
     <>
       <div
-        className={cx('fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] transition-opacity duration-200 md:left-14 min-[1100px]:hidden', state.sidebarOpen ? 'opacity-100' : 'pointer-events-none opacity-0')}
+        className={cx('fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] transition-opacity duration-200 md:max-[1100px]:left-14 min-[1100px]:hidden', state.sidebarOpen ? 'opacity-100' : 'pointer-events-none opacity-0')}
         onClick={() => setSidebarOpen(false)}
         aria-hidden
       />
@@ -396,8 +396,10 @@ export function Sidebar() {
         className={cx(
           'z-50 flex h-full w-[min(300px,86vw)] shrink-0 flex-col overflow-hidden border-r border-line bg-shell transition-transform duration-300 ease-out',
           // From md the 56 px primary rail stays above the stage (it covers the droplet canvas), so the
-          // drawer and its scrim start beside it instead of sliding underneath it.
-          'fixed inset-y-0 left-0 rounded-r-2xl shadow-pop md:left-14 min-[1100px]:left-0 min-[1100px]:rounded-none min-[1100px]:shadow-none',
+          // drawer and its scrim start beside it instead of sliding underneath it. The offset is scoped to
+          // the drawer range only: a min-[1100px] reset loses to md: in Tailwind's output order and would
+          // shift the docked desktop sidebar over the chat.
+          'fixed inset-y-0 left-0 rounded-r-2xl shadow-pop md:max-[1100px]:left-14 min-[1100px]:rounded-none min-[1100px]:shadow-none',
           'pt-[env(safe-area-inset-top)] min-[1100px]:visible min-[1100px]:relative min-[1100px]:z-20 min-[1100px]:w-[264px] min-[1100px]:translate-x-0 min-[1100px]:pt-0',
           // Closed, it moves past the rail and its own shadow so no edge peeks out.
           state.sidebarOpen ? 'translate-x-0' : '-translate-x-[calc(100%+5rem)] min-[1100px]:translate-x-0',

@@ -156,12 +156,14 @@ describe('layout regressions that only a real browser can see', () => {
     expect(css).not.toContain('background: #e11d48');
   });
 
-  it('hides the rail on phones, so the drawer needs no offset that could shift the desktop sidebar', () => {
+  it('hides the rail on phones and never lets a tablet drawer offset shift the desktop sidebar', () => {
     // The old `left-14` drawer offset once leaked onto desktop and slid the sidebar over the chat.
     const sidebar = source('Sidebar.tsx');
     expect(sidebar).toContain('fixed inset-y-0 left-0');
     expect(sidebar).toContain('min-[1100px]:relative');
-    expect(sidebar).not.toMatch(/\bleft-14\b/);
+    // The only rail offset allowed is the one scoped to the 768–1099 px drawer range.
+    expect((sidebar.match(/\S*left-14\b/g) ?? []).every((cls) => cls.includes('md:max-[1100px]:left-14'))).toBe(true);
+    expect(sidebar).not.toMatch(/(?<![\w-])md:left-14\b/);
     expect(source('LeftRail.tsx')).toMatch(/\bhidden\b[^"']*\bmd:flex\b/);
     expect(source('MobileNav.tsx')).toMatch(/\bmd:hidden\b/);
   });
