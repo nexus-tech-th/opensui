@@ -14,6 +14,13 @@ import { ProviderLoginModal } from './ProviderLoginModal';
 const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const BUILTIN_ORDER = ['claude-code', 'codex', 'devin', 'gemini', 'opencode', 'open-code', 'ollama', 'local'];
 
+type ProvidersHubTab = 'accounts' | 'registry';
+
+const PROVIDER_TABS: Array<{ key: ProvidersHubTab; label: string }> = [
+  { key: 'accounts', label: 'Connected accounts & providers' },
+  { key: 'registry', label: 'ACP agent registry' },
+];
+
 type EditorTarget =
   | { mode: 'create'; entry: ProviderCatalogEntry | null }
   | { mode: 'edit'; instance: ProviderInstance; entry: ProviderCatalogEntry | null };
@@ -33,16 +40,16 @@ function isBuiltInQuickProvider(entry: ProviderCatalogEntry): boolean {
 
 function binaryLabel(instance: ProviderInstance, entry?: ProviderCatalogEntry | null): { label: string; tone?: 'good' | 'warn' | 'accent' } {
   if (instance.auth_method === 'local_endpoint' || instance.base_url) return { label: 'Endpoint', tone: 'accent' };
-  return { label: entry?.binary_available ? 'CLI Ready' : 'Not Installed', tone: entry?.binary_available ? 'good' : 'warn' };
+  return { label: entry?.binary_available ? 'CLI ready' : 'Not installed', tone: entry?.binary_available ? 'good' : 'warn' };
 }
 
 function authLabel(instance: ProviderInstance): { label: string; tone?: 'good' | 'warn' | 'bad' | 'accent' } {
-  if (instance.auth_state === 'signed_in') return { label: instance.account_label ? `Signed In · ${instance.account_label}` : 'Signed In', tone: 'good' };
-  if (instance.has_api_key) return { label: 'Vault API Key', tone: 'good' };
-  if (instance.auth_state === 'pending') return { label: 'Sign-In Pending', tone: 'accent' };
+  if (instance.auth_state === 'signed_in') return { label: instance.account_label ? `Signed in · ${instance.account_label}` : 'Signed in', tone: 'good' };
+  if (instance.has_api_key) return { label: 'Vault API key', tone: 'good' };
+  if (instance.auth_state === 'pending') return { label: 'Sign-in pending', tone: 'accent' };
   if (instance.auth_state === 'expired') return { label: 'Expired', tone: 'warn' };
   if (instance.auth_state === 'error') return { label: 'Error', tone: 'bad' };
-  return { label: 'Sign-In Required', tone: 'warn' };
+  return { label: 'Sign-in required', tone: 'warn' };
 }
 
 function compactBody<T extends object>(body: T): T {
@@ -152,8 +159,8 @@ function ProviderEditor({ target, catalog, onClose, onSaved }: {
     <div className="fixed inset-0 z-[74] flex items-center justify-center bg-slate-950/45 p-3 backdrop-blur-[3px]" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="provider-editor-title" tabIndex={-1} className="card max-h-[92vh] w-full max-w-xl overflow-y-auto p-0 shadow-pop">
         <div className="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
-          <div>
-            <h2 id="provider-editor-title" className="section-title flex items-center gap-2"><Settings2 className="size-4 text-accent" /> {editing ? `Configure ${editing.display_name}` : 'Add Provider'}</h2>
+          <div className="min-w-0">
+            <h2 id="provider-editor-title" className="section-title flex items-center gap-2"><Settings2 className="size-4 shrink-0 text-accent" /> {editing ? <span className="min-w-0 break-words [overflow-wrap:anywhere]">Configure {editing.display_name}</span> : 'Add provider'}</h2>
             <p className="hint mt-0.5">Built-in CLI, local OpenAI-compatible endpoint, or an installed ACP agent.</p>
           </div>
           <button ref={closeRef} type="button" onClick={onClose} className="ghost-button size-9" aria-label="Close provider editor"><X className="size-4" /></button>
@@ -167,7 +174,7 @@ function ProviderEditor({ target, catalog, onClose, onSaved }: {
                 setDisplayName(next?.display_name ?? event.target.value);
                 setBaseUrl(next?.default_base_url ?? '');
                 setDefaultModel(next?.models[0] ?? '');
-              }} className="field">
+              }} className="field pointer-coarse:h-11">
                 {catalog.map((item) => <option key={item.provider_id} value={item.provider_id}>{item.display_name}{item.category === 'local_endpoint' ? ' — local/custom endpoint' : ''}</option>)}
                 {acpAgents.map((agent) => {
                   const id = agent.provider_id || `acp:${agent.id}`;
@@ -179,44 +186,44 @@ function ProviderEditor({ target, catalog, onClose, onSaved }: {
           )}
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="field-label">Display name
-              <input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="field" placeholder={entry?.display_name ?? 'Provider account'} />
+              <input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="field pointer-coarse:h-11" placeholder={entry?.display_name ?? 'Provider account'} />
             </label>
             <label className="field-label">Default effort
-              <select value={effort} onChange={(event) => setEffort(event.target.value)} className="field">
+              <select value={effort} onChange={(event) => setEffort(event.target.value)} className="field pointer-coarse:h-11">
                 {REASONING_EFFORTS.map((item) => <option key={item} value={item}>{item}</option>)}
               </select>
             </label>
           </div>
           {endpoint && (
             <label className="field-label">Base URL <span className="font-normal text-ink-3">OpenAI-compatible endpoint</span>
-              <input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} spellCheck={false} placeholder="http://127.0.0.1:11434/v1" className="field font-mono text-[12.5px]" />
+              <input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} spellCheck={false} placeholder="http://127.0.0.1:11434/v1" className="field font-mono text-[12.5px] pointer-coarse:h-11" />
             </label>
           )}
           <label className="field-label">Default model
             {models.length > 0 ? (
-              <select value={defaultModel} onChange={(event) => setDefaultModel(event.target.value)} className="field">
+              <select value={defaultModel} onChange={(event) => setDefaultModel(event.target.value)} className="field pointer-coarse:h-11">
                 {defaultModel && !models.includes(defaultModel) && <option value={defaultModel}>{defaultModel} (current)</option>}
                 {models.map((model) => <option key={model} value={model}>{model}</option>)}
               </select>
             ) : (
-              <input value={defaultModel} onChange={(event) => setDefaultModel(event.target.value)} spellCheck={false} placeholder="model id" className="field font-mono" />
+              <input value={defaultModel} onChange={(event) => setDefaultModel(event.target.value)} spellCheck={false} placeholder="model id" className="field font-mono pointer-coarse:h-11" />
             )}
           </label>
           <label className="field-label">
             <span className="flex items-center gap-1.5"><KeyRound className="size-3.5 text-accent" /> API key <span className="font-normal text-ink-3">optional, write-only vault</span></span>
-            <input ref={keyRef} type="password" autoComplete="off" spellCheck={false} placeholder={editing?.has_api_key ? 'Stored — paste only to rotate' : 'Paste once, never shown again'} className="field font-mono" />
+            <input ref={keyRef} type="password" autoComplete="off" spellCheck={false} placeholder={editing?.has_api_key ? 'Stored — paste only to rotate' : 'Paste once, never shown again'} className="field font-mono pointer-coarse:h-11" />
           </label>
           <div className="flex flex-wrap gap-3">
             <label className="flex min-h-11 items-center gap-2 text-[13px] font-medium text-ink-2"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} className="size-4 accent-[var(--accent-bright)]" /> Enabled</label>
             <label className="flex min-h-11 items-center gap-2 text-[13px] font-medium text-ink-2"><input type="checkbox" checked={isDefault} onChange={(event) => setIsDefault(event.target.checked)} className="size-4 accent-[var(--accent-bright)]" /> Default account for provider</label>
           </div>
-          {error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{error}</div>}
-          {probeSummary && <div role="status" className="rounded-xl bg-good-soft px-3 py-2 text-[13px] text-good">{probeSummary}</div>}
+          {error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] break-words text-bad">{error}</div>}
+          {probeSummary && <div role="status" className="rounded-xl bg-good-soft px-3 py-2 text-[13px] break-words text-good">{probeSummary}</div>}
           <div className="flex flex-wrap justify-end gap-2 border-t border-line pt-3">
             {editing && <button type="button" onClick={() => void probeExisting()} disabled={busy !== null} className="outline-button min-h-11 px-3"><FlaskConical className={cx('size-4', busy === 'probe' && 'animate-pulse')} /> Test /models</button>}
             {!editing && endpoint && <button type="button" onClick={(event) => void save(event, true)} disabled={busy !== null || !providerId} className="outline-button min-h-11 px-3"><FlaskConical className="size-4" /> Save & discover models</button>}
             <button type="button" onClick={onClose} className="outline-button min-h-11 px-3">Cancel</button>
-            <button type="submit" disabled={busy !== null || !providerId} className="cute-button min-h-11 px-4">{busy ? 'Working…' : editing ? 'Save Provider' : 'Add Provider'}</button>
+            <button type="submit" disabled={busy !== null || !providerId} className="cute-button min-h-11 px-4">{busy ? 'Working…' : editing ? 'Save provider' : 'Add provider'}</button>
           </div>
         </form>
       </div>
@@ -237,9 +244,9 @@ function primaryActionFor(instance: ProviderInstance): ProviderPrimaryAction {
 function primaryActionMeta(action: ProviderPrimaryAction): { label: string; icon: ReactNode } {
   if (action === 're-auth') return { label: 'Re-auth', icon: <LogIn className="size-3.5" /> };
   if (action === 'retest') return { label: 'Retest', icon: <FlaskConical className="size-3.5" /> };
-  if (action === 'continue-sign-in') return { label: 'Continue Sign-In', icon: <LogIn className="size-3.5" /> };
+  if (action === 'continue-sign-in') return { label: 'Continue sign-in', icon: <LogIn className="size-3.5" /> };
   if (action === 'configure') return { label: 'Configure', icon: <Settings2 className="size-3.5" /> };
-  return { label: 'Sign In', icon: <LogIn className="size-3.5" /> };
+  return { label: 'Sign in', icon: <LogIn className="size-3.5" /> };
 }
 
 function ProviderMenuItem({ label, detail, icon, onClick, disabled, danger = false }: {
@@ -301,7 +308,7 @@ function ProviderActionsMenu({ instance, primaryAction, busyAction, onSignIn, on
   const removing = busyAction === `remove:${instance.id}`;
   const signingOut = busyAction === `logout:${instance.id}`;
   const canSignOut = instance.auth_state === 'signed_in' || instance.has_api_key;
-  const signInLabel = canSignOut ? 'Re-auth' : 'Sign In';
+  const signInLabel = canSignOut ? 'Re-auth' : 'Sign in';
   const signActionIsPrimary = primaryAction === 'sign-in' || primaryAction === 're-auth' || primaryAction === 'continue-sign-in';
 
   const choose = (action: () => void) => {
@@ -352,7 +359,7 @@ function ProviderActionsMenu({ instance, primaryAction, busyAction, onSignIn, on
           )}
           {primaryAction !== 'configure' && (
             <ProviderMenuItem
-              label="Configure / API Key"
+              label="Configure / API key"
               detail="Endpoint, model, vault key, default flags"
               icon={<KeyRound className="mt-0.5 size-4 shrink-0 text-ink-3" />}
               onClick={() => choose(onConfigure)}
@@ -421,26 +428,26 @@ function ProviderInstanceRow({ instance, entry, busyAction, onSignIn, onConfigur
   };
 
   return (
-    <li data-provider-instance={instance.id} className="card p-3 shadow-none">
+    <li data-provider-instance={instance.id} className="card min-w-0 p-3 shadow-none">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[14px] font-semibold text-ink">{instance.display_name}</span>
+            <span className="min-w-0 break-words text-[14px] font-semibold text-ink [overflow-wrap:anywhere]">{instance.display_name}</span>
             {instance.is_default && <span className="chip" data-tone="accent">default</span>}
             {!instance.enabled && <span className="chip">disabled</span>}
           </div>
           <div className="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
-            <span className="font-mono">{instance.provider_id}</span>
-            {instance.base_url && <span className="max-w-full truncate font-mono">{instance.base_url}</span>}
-            {instance.default_model && <span>model {instance.default_model}</span>}
-            {instance.default_reasoning_effort && <span>effort {instance.default_reasoning_effort}</span>}
+            <span className="font-mono break-all">{instance.provider_id}</span>
+            {instance.base_url && <span className="max-w-full font-mono break-all">{instance.base_url}</span>}
+            {instance.default_model && <span className="break-words">model {instance.default_model}</span>}
+            {instance.default_reasoning_effort && <span className="break-words">effort {instance.default_reasoning_effort}</span>}
             {instance.last_checked_at && <span>checked {timeAgo(instance.last_checked_at)}</span>}
           </div>
           <div className="mt-2 flex flex-wrap gap-1.5">
-            <span className="chip" data-tone={binary.tone}>{binary.label}</span>
-            <span className="chip" data-tone={auth.tone}>{auth.tone === 'good' && <CheckCircle2 className="size-3" />}{auth.label}</span>
+            <span className="chip whitespace-normal" data-tone={binary.tone}>{binary.label}</span>
+            <span className="chip whitespace-normal [overflow-wrap:anywhere]" data-tone={auth.tone}>{auth.tone === 'good' && <CheckCircle2 className="size-3 shrink-0" />}{auth.label}</span>
           </div>
-          {instance.last_error && <p className="mt-2 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs text-bad">{instance.last_error}</p>}
+          {instance.last_error && <p className="mt-2 rounded-lg bg-bad-soft px-2.5 py-1.5 text-xs break-words text-bad [overflow-wrap:anywhere]">{instance.last_error}</p>}
         </div>
         <div className="flex shrink-0 content-start items-start justify-end gap-1.5 max-sm:w-full">
           <button
@@ -475,10 +482,11 @@ export function ProvidersHubCard() {
   const { state, notify, loadAcpRegistry } = useWorkspace();
   const live = state.connectionMode === 'live';
   const providers = useProviderInstances(true);
-  const [tab, setTab] = useState<'accounts' | 'registry'>('accounts');
+  const [tab, setTab] = useState<ProvidersHubTab>('accounts');
   const [loginInstance, setLoginInstance] = useState<ProviderInstance | null>(null);
   const [editor, setEditor] = useState<EditorTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const providerTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (live && !state.acpRegistry) void loadAcpRegistry();
@@ -486,9 +494,58 @@ export function ProvidersHubCard() {
 
   const entriesById = useMemo(() => new Map(providers.catalog.map((entry) => [entry.provider_id, entry])), [providers.catalog]);
   const configuredIds = new Set(providers.instances.map((instance) => instance.provider_id));
+  const quickRank = (entry: ProviderCatalogEntry) => {
+    const index = BUILTIN_ORDER.indexOf(providerKey(entry.provider_id));
+    return index === -1 ? BUILTIN_ORDER.length : index;
+  };
   const quickEntries = providers.unsupported ? [] : providers.catalog
     .filter((entry) => isBuiltInQuickProvider(entry) && !configuredIds.has(entry.provider_id))
-    .sort((a, b) => BUILTIN_ORDER.indexOf(providerKey(a.provider_id)) - BUILTIN_ORDER.indexOf(providerKey(b.provider_id)));
+    .sort((a, b) => quickRank(a) - quickRank(b) || a.display_name.localeCompare(b.display_name));
+  const offlineReason = 'Offline demo: provider setup is read-only until the daemon connection is live.';
+  const addProviderBlockReason = !live
+    ? offlineReason
+    : providers.unsupported
+      ? 'This daemon does not expose provider accounts yet. Upgrade the daemon to add one here.'
+      : providers.catalog.length === 0
+        ? 'No provider types have been reported by the daemon yet.'
+        : null;
+
+  const selectProviderTab = (next: ProvidersHubTab, focus = false) => {
+    setTab(next);
+    if (focus) {
+      const index = PROVIDER_TABS.findIndex((item) => item.key === next);
+      providerTabRefs.current[index]?.focus();
+    }
+  };
+
+  const onProviderTabKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = PROVIDER_TABS.findIndex((item) => item.key === tab);
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? PROVIDER_TABS.length - 1
+        : (currentIndex + (event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1) + PROVIDER_TABS.length) % PROVIDER_TABS.length;
+    selectProviderTab(PROVIDER_TABS[nextIndex].key, true);
+  };
+
+  const refreshProviders = () => {
+    if (!live) {
+      notify(offlineReason, 'info');
+      return;
+    }
+    if (!providers.loading) void providers.reload();
+  };
+
+  const openCreateEditor = (entry: ProviderCatalogEntry | null) => {
+    if (addProviderBlockReason) {
+      notify(addProviderBlockReason, 'info');
+      return;
+    }
+    setEditor({ mode: 'create', entry });
+  };
 
   const refreshAfterInstance = useCallback((_instance: ProviderInstance) => {
     void providers.reload();
@@ -534,47 +591,82 @@ export function ProvidersHubCard() {
   };
 
   return (
-    <section className="card p-4 md:col-span-2" aria-labelledby="providers-hub-title">
+    <section className="card min-w-0 p-4 md:col-span-2" aria-labelledby="providers-hub-title">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 id="providers-hub-title" className="section-title flex items-center gap-2"><CloudCog className="size-4 text-accent" /> Providers & Accounts</h2>
+        <div className="min-w-0 flex-1 basis-56">
+          <h2 id="providers-hub-title" className="section-title flex items-center gap-2"><CloudCog className="size-4 shrink-0 text-accent" /> Providers & accounts</h2>
           <div className="hint mt-0.5">T3-Code-style sign-in, endpoint discovery, vault keys, and the official ACP agent registry.</div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+          {!live && <span className="chip" data-tone="accent">demo read-only</span>}
           {providers.unsupported && <span className="chip" data-tone="warn">daemon upgrade needed</span>}
-          <button type="button" onClick={() => void providers.reload()} disabled={!live || providers.loading} className="ghost-button h-8 px-2.5 text-xs">
+          <button type="button" onClick={refreshProviders} aria-disabled={!live || providers.loading} className="ghost-button h-8 px-2.5 text-xs">
             <RefreshCw className={cx('size-3.5', providers.loading && 'animate-spin')} /> Refresh
           </button>
         </div>
       </div>
 
-      <div className="mt-4 flex max-w-full gap-1 overflow-x-auto rounded-xl bg-sunken p-1" role="tablist" aria-label="Provider settings tabs">
-        <button type="button" role="tab" aria-selected={tab === 'accounts'} onClick={() => setTab('accounts')} className={cx('min-h-10 flex-1 rounded-[10px] px-3 text-[13px] font-semibold whitespace-nowrap', tab === 'accounts' ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:text-ink')}>Connected Accounts & Providers</button>
-        <button type="button" role="tab" aria-selected={tab === 'registry'} onClick={() => setTab('registry')} className={cx('min-h-10 flex-1 rounded-[10px] px-3 text-[13px] font-semibold whitespace-nowrap', tab === 'registry' ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:text-ink')}>ACP Agent Registry (46+ Official Agents)</button>
+      <div className="mt-4 grid grid-cols-1 gap-1 rounded-xl bg-sunken p-1 sm:grid-cols-2" role="tablist" aria-label="Provider settings tabs" onKeyDown={onProviderTabKeyDown}>
+        {PROVIDER_TABS.map((item, index) => {
+          const selected = tab === item.key;
+          return (
+            <button
+              key={item.key}
+              ref={(node) => { providerTabRefs.current[index] = node; }}
+              type="button"
+              role="tab"
+              id={`providers-tab-${item.key}`}
+              aria-selected={selected}
+              aria-controls={`providers-panel-${item.key}`}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => selectProviderTab(item.key)}
+              className={cx(
+                'min-h-11 min-w-0 rounded-[10px] px-3 py-1.5 text-center text-[13px] leading-tight font-semibold whitespace-normal transition-colors',
+                selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-2 hover:bg-hover hover:text-ink',
+              )}
+            >
+              {item.label}
+            </button>
+          );
+        })}
       </div>
 
-      {tab === 'registry' ? <div className="mt-4"><AcpRegistryManager /></div> : (
-        <div className="mt-4 grid gap-4">
-          {!live && <div className="inset p-3 text-[13px] text-ink-2">Provider accounts load after the daemon connection is live.</div>}
-          {providers.error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{providers.error}</div>}
+      {tab === 'registry' ? (
+        <div role="tabpanel" id="providers-panel-registry" aria-labelledby="providers-tab-registry" className="mt-4 min-w-0">
+          <AcpRegistryManager />
+        </div>
+      ) : (
+        <div role="tabpanel" id="providers-panel-accounts" aria-labelledby="providers-tab-accounts" className="mt-4 grid min-w-0 gap-4">
+          {!live && (
+            <div id="providers-offline-note" className="inset flex items-start gap-2 border-dashed p-3 text-[13px] text-ink-2">
+              <CircleAlert className="mt-0.5 size-4 shrink-0 text-accent" />
+              <span>Offline demo: provider setup is read-only. Start <code className="md-inline-code">opensui serve</code> and refresh to connect real accounts.</span>
+            </div>
+          )}
+          {providers.loading && (
+            <div className="inset flex items-center gap-2 p-3 text-[13px] text-ink-2" role="status">
+              <Loader2 className="size-4 shrink-0 animate-spin text-accent" /> Loading provider accounts…
+            </div>
+          )}
+          {providers.error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] break-words text-bad">{providers.error}</div>}
           {providers.unsupported && live && (
             <div className="inset flex items-start gap-2 p-3 text-[13px] text-ink-2">
               <CircleAlert className="mt-0.5 size-4 shrink-0 text-warn" />
-              This daemon does not expose the Provider Instances API yet. Legacy detected CLIs are shown below; upgrade the daemon for in-app sign-in.
+              This daemon does not expose the provider instances API yet. Legacy detected CLIs are shown below; upgrade the daemon for in-app sign-in.
             </div>
           )}
 
           {providers.unsupported && live && (
-            <div>
+            <div className="min-w-0">
               <div className="eyebrow mb-2">Legacy detected CLIs</div>
               <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
                 {state.providers.filter((provider) => provider.provider_id !== 'mock').map((provider) => (
-                  <div key={provider.provider_id} className="inset p-3">
+                  <div key={provider.provider_id} className="inset min-w-0 p-3">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[13px] font-semibold text-ink">{provider.display_name}</span>
-                      <span className="chip" data-tone={provider.binary_available ? 'good' : 'warn'}>{provider.binary_available ? 'CLI Ready' : 'Not Installed'}</span>
+                      <span className="min-w-0 break-words text-[13px] font-semibold text-ink">{provider.display_name}</span>
+                      <span className="chip whitespace-normal" data-tone={provider.binary_available ? 'good' : 'warn'}>{provider.binary_available ? 'CLI ready' : 'Not installed'}</span>
                     </div>
-                    <p className="hint mt-1">Detected by the legacy provider probe. Upgrade the daemon to manage sign-in from this page.</p>
+                    <p className="hint mt-1 text-ink-2">Detected by the legacy provider probe. Upgrade the daemon to manage sign-in from this page.</p>
                   </div>
                 ))}
               </div>
@@ -583,16 +675,29 @@ export function ProvidersHubCard() {
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="eyebrow">Connected accounts</div>
-            <button type="button" onClick={() => setEditor({ mode: 'create', entry: providers.catalog[0] ?? null })} disabled={!live || providers.catalog.length === 0} className="cute-button h-9 px-3">
-              <Plus className="size-4" /> Add Provider
+            <button
+              type="button"
+              onClick={() => openCreateEditor(providers.catalog[0] ?? null)}
+              aria-disabled={Boolean(addProviderBlockReason)}
+              aria-describedby={!live ? 'providers-offline-note' : undefined}
+              title={addProviderBlockReason ?? 'Add provider'}
+              className={cx(addProviderBlockReason ? 'outline-button border-dashed text-ink-2' : 'cute-button', 'h-9 px-3')}
+            >
+              <Plus className="size-4" /> Add provider
             </button>
           </div>
 
           {providers.instances.length === 0 && !providers.loading && (
-            <div className="inset p-4 text-center text-[13px] text-ink-2">No provider accounts configured yet. Pick a quick setup card below or add a custom endpoint.</div>
+            <div className="inset p-4 text-center text-[13px] text-ink-2">
+              <span className="mx-auto block max-w-md break-words">
+                {live
+                  ? 'No provider accounts configured yet. Pick a quick setup card below or add a custom endpoint.'
+                  : 'No real provider accounts are connected in this offline demo. When the daemon is live, quick setup cards and custom endpoints are available here.'}
+              </span>
+            </div>
           )}
 
-          <ul className="grid gap-2">
+          <ul className="grid min-w-0 gap-2">
             {providers.instances.map((instance) => (
               <ProviderInstanceRow
                 key={instance.id}
@@ -609,21 +714,32 @@ export function ProvidersHubCard() {
           </ul>
 
           {quickEntries.length > 0 && (
-            <div>
+            <div className="min-w-0">
               <div className="eyebrow mb-2">Quick setup</div>
               <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
                 {quickEntries.map((entry) => (
-                  <button key={entry.provider_id} type="button" onClick={() => setEditor({ mode: 'create', entry })} disabled={!live} className="card group p-3 text-left shadow-none transition-transform hover:-translate-y-0.5">
-                    <span className="flex items-center gap-2">
+                  <button
+                    key={entry.provider_id}
+                    type="button"
+                    onClick={() => openCreateEditor(entry)}
+                    aria-disabled={Boolean(addProviderBlockReason)}
+                    aria-describedby={!live ? 'providers-offline-note' : undefined}
+                    title={addProviderBlockReason ?? `Set up ${entry.display_name}`}
+                    className={cx(
+                      'card group min-w-0 p-3 text-left shadow-none',
+                      addProviderBlockReason ? 'border-dashed bg-sunken' : 'transition-transform hover:-translate-y-0.5',
+                    )}
+                  >
+                    <span className="flex min-w-0 items-start gap-2">
                       <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-accent-soft text-accent"><Package2 className="size-4" /></span>
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[13px] font-semibold text-ink">{entry.display_name}</span>
-                        <span className="block truncate text-[11.5px] text-ink-3">{entry.description}</span>
+                        <span className="block break-words text-[13px] font-semibold text-ink [overflow-wrap:anywhere]">{entry.display_name}</span>
+                        <span className="mt-0.5 block break-words text-[11.5px] leading-snug text-ink-2">{entry.description}</span>
                       </span>
                     </span>
                     <span className="mt-2 flex flex-wrap gap-1.5">
-                      <span className="chip" data-tone={entry.binary_available ? 'good' : entry.default_auth_method === 'local_endpoint' ? 'accent' : 'warn'}>{entry.default_auth_method === 'local_endpoint' ? 'Endpoint' : entry.binary_available ? 'CLI Ready' : 'Not Installed'}</span>
-                      <span className="chip">1-click setup</span>
+                      <span className="chip whitespace-normal" data-tone={entry.binary_available ? 'good' : entry.default_auth_method === 'local_endpoint' ? 'accent' : 'warn'}>{entry.default_auth_method === 'local_endpoint' ? 'Endpoint' : entry.binary_available ? 'CLI ready' : 'Not installed'}</span>
+                      <span className="chip whitespace-normal" data-tone={live ? undefined : 'accent'}>{live ? '1-click setup' : 'demo read-only'}</span>
                     </span>
                   </button>
                 ))}
