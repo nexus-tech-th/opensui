@@ -56,7 +56,7 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     fireEvent.click(dialog.getByRole('button', { name: 'Start interactive login' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/start')).toHaveLength(1));
-    expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/start')[0].body).toMatchObject({ use_oauth_tunnel: true });
+    expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/start')[0].body).not.toHaveProperty('use_oauth_tunnel');
     expect(await dialog.findByText('ABCD-EFGH')).toBeTruthy();
     fireEvent.click(dialog.getByRole('button', { name: /Open in browser/ }));
     expect(open).toHaveBeenCalledWith('https://provider.example/login', '_blank', 'noopener,noreferrer');

@@ -1527,8 +1527,96 @@ export function createDemoForgePrGuide(prId: string): ForgePrGuideDto {
           : '42/42 unit tests, lint, screen recording, and hidden rollback checkpoint are attached. Approve if the hotspot looks right.',
       },
     ],
-  };
+    // The rich, diff-grounded projection a live daemon returns, so the demo guide shows the same
+    // evidence the daemon would: real hunks, full coverage, and the verification receipt.
+    ...(risky ? demoCiGuideEvidence : demoLoginGuideEvidence),
+  } as ForgePrGuideDto;
 }
+
+const demoLoginGuideEvidence = {
+  status: 'ready',
+  evidence_state: 'diff_grounded',
+  coverage_complete: true,
+  coverage: { changed_files: 4, covered_files: 4, generated_excluded: 0 },
+  head_sha: '7c1e9a4d2b',
+  diff_hunks: [
+    {
+      path: 'feature/auth/LoginViewModel.kt',
+      header: '@@ -18,6 +18,12 @@ class LoginViewModel',
+      lines: [
+        '     fun onSubmit(email: String, password: String) {',
+        '-        state = LoginState.Loading',
+        '+        if (state is LoginState.Loading) return',
+        '+        state = LoginState.Loading',
+        '         viewModelScope.launch {',
+        '-            state = repository.login(email, password).toState()',
+        '+            state = repository.login(email, password)',
+        '+                .fold(onSuccess = { LoginState.SignedIn(it) }, onFailure = { LoginState.Error(it.toMessage()) })',
+        '         }',
+        '     }',
+      ],
+    },
+    {
+      path: 'feature/auth/LoginScreen.kt',
+      header: '@@ -40,4 +40,9 @@ fun LoginScreen',
+      lines: [
+        '     PasswordField(value = password, onValueChange = onPassword)',
+        '+    if (state is LoginState.Error) {',
+        '+        ErrorBanner(message = state.message, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })',
+        '+    }',
+        '+    BiometricButton(enabled = canUseBiometrics, onClick = onBiometric)',
+        '     PrimaryButton(text = stringResource(R.string.sign_in), onClick = onSubmit)',
+      ],
+    },
+  ],
+  verification_proof: {
+    commands: [
+      { cmd: './gradlew testDebugUnitTest', status: 'passed', evidence: '42/42 tests passed in a clean worktree' },
+      { cmd: './gradlew lintDebug', status: 'passed', evidence: 'No new warnings' },
+    ],
+    ci_summary: { required_passing: 6, required_pending: 0, required_failed: 0 },
+    coverage_notes: 'Loading, error, biometric success and password fallback branches all have unit coverage.',
+    visual_evidence: [{ kind: 'screen recording', path: 'artifacts/auth/login-parity.mp4', caption: 'Login flow on a Pixel 8 emulator' }],
+  },
+};
+
+const demoCiGuideEvidence = {
+  status: 'ready',
+  evidence_state: 'diff_grounded',
+  coverage_complete: true,
+  coverage: { changed_files: 2, covered_files: 2, generated_excluded: 0 },
+  head_sha: 'b3d0f12e88',
+  diff_hunks: [
+    {
+      path: 'gradle/wrapper/gradle-wrapper.properties',
+      header: '@@ -1,5 +1,6 @@',
+      lines: [
+        ' distributionBase=GRADLE_USER_HOME',
+        '-distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-bin.zip',
+        '+distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10.2-bin.zip',
+        '+distributionSha256Sum=31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26',
+        ' zipStoreBase=GRADLE_USER_HOME',
+      ],
+    },
+    {
+      path: '.github/workflows/android-ci.yml',
+      header: '@@ -21,3 +21,4 @@ jobs:',
+      lines: [
+        '       - uses: gradle/actions/setup-gradle@v4',
+        '+        with: { validate-wrappers: true }',
+        '       - run: ./gradlew testDebugUnitTest --no-daemon',
+      ],
+    },
+  ],
+  verification_proof: {
+    commands: [
+      { cmd: './gradlew --version', status: 'passed', evidence: 'Gradle 8.10.2 from the pinned wrapper' },
+      { cmd: 'sha256sum gradle-8.10.2-bin.zip', status: 'passed', evidence: 'Matches distributionSha256Sum' },
+    ],
+    ci_summary: { required_passing: 4, required_pending: 0, required_failed: 1 },
+    coverage_notes: 'The instrumented emulator job still fails on the API 35 image; it looks unrelated to the wrapper pin but is not proven yet.',
+  },
+};
 
 export function createDemoSandboxCapabilities(): SandboxCapabilitiesDto {
   return {

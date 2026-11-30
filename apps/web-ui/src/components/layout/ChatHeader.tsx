@@ -413,7 +413,7 @@ export function ChatHeader() {
             className="absolute inset-0"
             label={`${agent.name} living avatar`}
           />
-          <span className="pointer-events-none absolute -right-0.5 -bottom-0.5 grid size-4 place-items-center rounded-full border border-line bg-raised text-accent opacity-0 shadow-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 max-md:opacity-70" aria-hidden>
+          <span className="pointer-events-none absolute -right-0.5 -bottom-0.5 grid size-4 place-items-center rounded-full border border-line bg-raised text-accent opacity-0 shadow-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 max-md:hidden" aria-hidden>
             <Sparkles className="size-2.5" />
           </span>
         </button>

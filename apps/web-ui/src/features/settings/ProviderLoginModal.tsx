@@ -116,7 +116,8 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
     setStarting(true);
     setError(null);
     try {
-      const reply = await api.startProviderLogin(instance.id, { use_oauth_tunnel: true });
+      // The daemon registers the OAuth callback tunnel itself; the start body carries only the method.
+      const reply = await api.startProviderLogin(instance.id);
       if (closeDuringStartRef.current) {
         closeDuringStartRef.current = false;
         if (ACTIVE_STATUSES.has(reply.session.status)) {
