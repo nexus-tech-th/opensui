@@ -272,7 +272,7 @@ describe('connect & pairing', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
     });
     expect(screen.getByTestId('pairing-code').textContent).toBe('0123-4567-89AB');
-    expect(screen.getByText('12-character pairing code')).toBeTruthy();
+    expect(screen.getByText(/Type this code in the companion app/)).toBeTruthy();
     expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
     // Text, attributes, titles: the whole serialised DOM.
     expect(document.body.innerHTML).not.toMatch(/psk=|TOPSECRETPSK|opensui:\/\//);

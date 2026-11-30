@@ -513,7 +513,7 @@ export function ConnectView() {
                       <PairingQrMatrix uri={pairing.qr_uri} />
                     </div>
                     <div className="min-w-0">
-                      <div className="eyebrow">12-character pairing code</div>
+                      <div className="eyebrow">Can’t scan? Type this code in the companion app</div>
                       <div className="mt-1 flex items-center gap-1.5">
                         <span data-testid="pairing-code" className="inset max-w-full px-2.5 py-1.5 font-mono text-[16px] font-semibold tracking-wider break-all text-ink">{groupPairingCode(pairing.short_code)}</span>
                         <button type="button" onClick={() => void copyCode()} className="icon-button size-9 max-md:size-11 shrink-0" aria-label="Copy pairing code">
@@ -530,7 +530,7 @@ export function ConnectView() {
                     </div>
                   </div>
                   <ol className="mt-3 grid gap-1.5 border-t border-line pt-3 text-xs leading-relaxed text-ink-2">
-                    <li><b className="font-semibold text-ink">1.</b> Scan the QR with the OpenSUI companion app on your phone.</li>
+                    <li><b className="font-semibold text-ink">1.</b> Scan the QR with the OpenSUI companion app on your phone, or type the pairing code there.</li>
                     <li><b className="font-semibold text-ink">2.</b> The daemon verifies the Noise handshake over the transport path.</li>
                     <li><b className="font-semibold text-ink">3.</b> Your phone appears under Paired devices; compare its reported fingerprint or SAS there.</li>
                   </ol>
