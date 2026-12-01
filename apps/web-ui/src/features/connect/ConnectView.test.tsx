@@ -502,7 +502,41 @@ describe('honest companion pairing', () => {
     expect(harness.value().state.activePairing).toBeNull();
     expect(screen.getAllByText(/demo-device-fingerprint-/).length).toBeGreaterThan(0);
   });
-});
+
+  it('recovers a just-before-expiry enrollment after the local expiry reconciliation', async () => {
+    const item = pairingAttention({
+      resolved_at: new Date().toISOString(),
+      resolution_payload: { choice: 'Approve pairing', approved: true, enrolled: true, reason: 'device enrollment committed' },
+    });
+    daemon.on('POST /api/connect/pair', () => pairingOffer(1_000));
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    daemon.data.attention = [item];
+    daemon.data.devices = [device()];
+    await flushTimers(1_100);
+    expect(harness.value().state.pairingEnd?.reason).toBe('paired');
+    expect(harness.value().state.pairingEnd?.deviceId).toBe('dev_approved');
+    expect(screen.getByText('Just paired')).toBeTruthy();
+  });
+
+  it('keeps a bounded post-expiry recovery poll until a terminal outcome appears', async () => {
+    daemon.on('POST /api/connect/pair', () => pairingOffer(1_000));
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    await flushTimers(1_100);
+    expect(harness.value().state.pairingEnd?.reason).toBe('expired');
+    daemon.data.attention = [pairingAttention({
+      resolved_at: new Date().toISOString(),
+      resolution_payload: { choice: 'Approve pairing', approved: true, enrolled: true, reason: 'device enrollment committed' },
+    })];
+    daemon.data.devices = [device()];
+    await flushTimers(1_100);
+    expect(harness.value().state.pairingEnd?.reason).toBe('paired');
+    expect(screen.getByText('Just paired')).toBeTruthy();
+  });
+
   it('recovers a missed terminal enrollment broadcast through the pairing outcome endpoint', async () => {
     const item = pairingAttention({
       resolved_at: new Date().toISOString(),
@@ -519,6 +553,7 @@ describe('honest companion pairing', () => {
     expect(screen.getByText('Just paired')).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/connect/pairing/sess_pair/outcome').length).toBeGreaterThan(0);
   });
+});
 
 describe('paired device revocation', () => {
   it('requires confirmation and keeps the device paired until the daemon succeeds', async () => {

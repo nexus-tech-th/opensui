@@ -48,6 +48,7 @@ import type {
   Agent,
   AttentionItem,
   ConnectDeviceDto,
+  ConnectPairingOutcomeDto,
   ConnectPairingSessionDto,
   ConnectPairRequest,
   ContextPackRequest,
@@ -279,6 +280,22 @@ export function effectivePinnedIds(state: Pick<WorkspaceState, 'pinnedAgentIds' 
   return state.pinnedAgentIds ?? (state.connectionMode === 'demo' ? demoPinnedAgentIds : []);
 }
 
+async function readPairingRecovery(sessionId: string): Promise<{ devices: ConnectDeviceDto[]; outcome: ConnectPairingOutcomeDto }> {
+  // Read the outcome first and devices second: enrollment commits both atomically, so this order
+  // cannot observe the terminal outcome before the device row it was committed with.
+  const outcome = await api.getConnectPairingOutcome(sessionId);
+  const rawDevices = await api.listConnectDevices({ background: true });
+  if (!Array.isArray(rawDevices)) throw new Error('The daemon returned an unexpected shape for devices');
+  return {
+    devices: rawDevices.map(normalizeConnectDevice).filter((device): device is ConnectDeviceDto => device !== null),
+    outcome,
+  };
+}
+
+function isTerminalPairingOutcome(outcome: { status: string; resolved_at?: string | null }): boolean {
+  return Boolean(outcome.resolved_at) && outcome.status !== 'pending' && outcome.status !== 'approved';
+}
+
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(workspaceReducer, undefined, createInitialWorkspaceState);
   const stateRef = useRef(state);
@@ -311,6 +328,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'push-notice', notice: { id: noticeIdRef.current, tone, message } });
   }, []);
 
+
+  const reconcilePairingOutcome = useCallback(async (sessionId: string): Promise<boolean> => {
+    const { devices, outcome } = await readPairingRecovery(sessionId);
+    if (!mountedRef.current) return false;
+    dispatch({ type: 'set-connect-devices', devices });
+    if (outcome.resolved_at) {
+      dispatch({ type: 'pairing-outcome', outcome });
+    }
+    const enrolledDeviceVisible = outcome.status !== 'enrolled'
+      || devices.some((device) => device.device_id === outcome.device_id && device.trust_state === 'trusted' && !device.revoked);
+    return isTerminalPairingOutcome(outcome) && enrolledDeviceVisible;
+  }, []);
+
   // Pairing approval arrival is a security-relevant event, not card chrome. Announce it once here;
   // the persistent approval cards themselves remain ordinary content.
   useEffect(() => {
@@ -339,6 +369,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const current = stateRef.current.activePairing;
       if (!current || current.offer.session_id !== sessionId) return;
       dispatch({ type: 'end-pairing', reason: 'expired' });
+      // A commit can win just before local expiry while its broadcast is lost. Do one final
+      // outcome+device read immediately; the bounded recovery effect below covers late visibility.
+      void reconcilePairingOutcome(sessionId).catch(() => undefined);
       if (announcedPairingExpiryRef.current !== sessionId) {
         announcedPairingExpiryRef.current = sessionId;
         notify('Pairing session expired. The QR and pairing material were discarded; start a new session to try again.', 'info');
@@ -350,7 +383,37 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     const timer = window.setTimeout(expire, expiresAtMs - Date.now());
     return () => window.clearTimeout(timer);
-  }, [state.activePairing?.offer.session_id, state.activePairing?.offer.expires_at, notify]);
+  }, [state.activePairing?.offer.session_id, state.activePairing?.offer.expires_at, notify, reconcilePairingOutcome]);
+
+  // Expiry is when a narrowly committed enrollment is most likely to lose its broadcast. Keep a
+  // short bounded recovery poll for locally expired sessions; terminal outcomes stop it.
+  useEffect(() => {
+    const end = state.pairingEnd;
+    if (!end || state.connectionMode !== 'live' || end.reason !== 'expired') return;
+    const endedAt = Date.parse(end.endedAt);
+    if (!Number.isFinite(endedAt)) return;
+    const deadline = endedAt + 30_000;
+    if (Date.now() >= deadline) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      if (stopped || Date.now() >= deadline) return;
+      try {
+        const terminal = await reconcilePairingOutcome(end.sessionId);
+        if (terminal) return;
+      } catch {
+        // The ordinary live reconnect/hydration path retries recovery after transient outages.
+      }
+      if (!stopped && Date.now() < deadline) {
+        timer = window.setTimeout(() => void poll(), 1_000);
+      }
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [state.pairingEnd?.sessionId, state.pairingEnd?.reason, state.pairingEnd?.endedAt, state.connectionMode, reconcilePairingOutcome]);
 
   // Only the approved device id can settle the session. A merely new or unrelated row never does.
   useEffect(() => {
@@ -416,8 +479,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       return;
     }
     dispatch({ type: 'hydrate', result });
+    const endedPairing = before.pairingEnd;
+    if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
+      void reconcilePairingOutcome(endedPairing.sessionId).catch(() => undefined);
+    }
     if (result.mode === 'live') void flushOfflineOutbox().catch(() => undefined);
-  }, []);
+  }, [reconcilePairingOutcome]);
 
   useEffect(() => {
     void hydrateWorkspace();
@@ -1551,14 +1618,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (stopped || inFlight || Date.now() >= expiresAt) return;
       inFlight = true;
       try {
-        const [, outcome] = await Promise.all([
-          refreshConnectDevices({ background: true }),
-          api.getConnectPairingOutcome(active.offer.session_id),
-        ]);
+        await reconcilePairingOutcome(active.offer.session_id);
         if (stopped) return;
-        if (outcome.item?.resolved_at) {
-          dispatch({ type: 'ws-event', event: { type: 'attention_resolved', attention_id: outcome.item.id, item: outcome.item } });
-        }
         failures = 0;
         if (stateRef.current.pairingPollError) dispatch({ type: 'set-pairing-poll-error', error: null });
         if (Date.now() < expiresAt) schedule(1500);
@@ -1584,7 +1645,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       stopped = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [state.activePairing?.offer.session_id, state.activePairing?.offer.expires_at, state.connectionMode, state.pairingPollRetryNonce, refreshConnectDevices]);
+  }, [state.activePairing?.offer.session_id, state.activePairing?.offer.expires_at, state.connectionMode, state.pairingPollRetryNonce, reconcilePairingOutcome]);
 
   const retryPairingPolling = useCallback(() => {
     dispatch({ type: 'retry-pairing-poll' });

@@ -4028,23 +4028,21 @@ async fn get_connect_pairing_outcome(
     } else {
         "failed"
     };
-    // Terminal recovery needs correlation and device metadata, never the pairwise verification
-    // material. Redact the SAS even though the live attention websocket still carries it for the
-    // interactive approval ceremony; this endpoint is a replayable recovery read.
-    let public_item = item.map(|mut item| {
-        if let Some(context) = item.context.as_mut().and_then(Value::as_object_mut) {
-            if context.contains_key("sas") {
-                context.insert("sas".to_string(), Value::String("[redacted]".to_string()));
-            }
-        }
-        item
-    });
+    // Terminal recovery is a narrow DTO, not a serialized attention row. Approval summaries embed
+    // the pairwise SAS for the interactive ceremony and contexts may carry verification metadata;
+    // neither belongs in a replayable recovery response.
+    let context = item.as_ref().and_then(|item| item.context.as_ref());
     Ok(Json(json!({
         "session_id": session_id,
-        "state": state_name,
+        "status": state_name,
         "reason": get("reason").and_then(Value::as_str),
-        "device_id": public_item.as_ref().and_then(|item| item.context.as_ref()).and_then(|context| context.get("device_id")).and_then(Value::as_str),
-        "item": public_item,
+        "cause": get("cause").and_then(Value::as_str),
+        "sibling": get("sibling").and_then(Value::as_bool).unwrap_or(false),
+        "device_id": context.and_then(|context| context.get("device_id")).and_then(Value::as_str),
+        "attention_id": item.as_ref().map(|item| item.id.as_str()),
+        "created_at": item.as_ref().map(|item| item.created_at.to_rfc3339()),
+        "resolved_at": item.as_ref().and_then(|item| item.resolved_at).map(|resolved| resolved.to_rfc3339()),
+        "expires_at": context.and_then(|context| context.get("expires_at")).and_then(Value::as_str),
     })))
 }
 
@@ -4555,7 +4553,7 @@ mod pairing_attention_tests {
                 None,
                 AttentionKind::DevicePairing,
                 "Approve remote device pairing",
-                "summary",
+                "Remote device `Phone` (dev_outcome) requests scopes read-only. Compare SAS `SECRET-SAS` on both devices before approving.",
                 &["Approve pairing".into(), "Reject pairing".into()],
                 Some(json!({"type":"device_pairing","pairing_session_id":"sess_outcome","device_id":"dev_outcome","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SECRET-SAS"})),
             )
@@ -4598,12 +4596,15 @@ mod pairing_attention_tests {
             .await
             .unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["state"], "enrolled");
+        assert_eq!(body["status"], "enrolled");
         assert_eq!(body["reason"], "device enrollment committed");
         assert_eq!(body["device_id"], "dev_outcome");
-        assert_eq!(body["item"]["id"], item.id);
-        assert_eq!(body["item"]["context"]["sas"], "[redacted]");
-        assert_ne!(body["item"]["context"]["sas"], "SECRET-SAS");
+        assert_eq!(body["attention_id"], item.id);
+        assert_eq!(body["sibling"], false);
+        assert!(body.get("item").is_none());
+        assert!(body.get("summary").is_none());
+        let raw = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!raw.contains("SECRET-SAS"));
     }
 
 }

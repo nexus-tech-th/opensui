@@ -8,6 +8,7 @@ import type {
   AgentStatus,
   AttentionItem,
   ConnectDeviceDto,
+  ConnectPairingOutcomeDto,
   ConnectPairingSessionDto,
   DelegatedTask,
   ForgePrGuideDto,
@@ -217,7 +218,8 @@ export type Action =
   | { type: 'mark-device-revoked'; deviceId: string }
   | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
   | { type: 'update-pr-status'; prId: string; status: string }
-  | { type: 'ws-event'; event: WsServerEvent };
+  | { type: 'ws-event'; event: WsServerEvent }
+  | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
 
 export function createInitialWorkspaceState(): WorkspaceState {
   return {
@@ -727,11 +729,113 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
         ...state,
         forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId ? { ...pr, status: action.status } : pr)),
       };
+    case 'pairing-outcome':
+      return reduceRecoveredPairingOutcome(state, action.outcome);
     case 'ws-event':
       return reduceWsEvent(state, action.event);
     default:
       return state;
   }
+}
+
+interface DevicePairingResolutionEvidence {
+  attentionId: string;
+  sessionId?: string;
+  deviceId: string;
+  payload: unknown;
+}
+
+function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePairingResolutionEvidence): WorkspaceState {
+  let next = removeAttention(state, evidence.attentionId);
+  const payload = evidence.payload;
+  const preliminary = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+  // Enrollment success is dominant even if a failure/sibling event already ended the QR.
+  // Preserve the recovered device id here; the trusted-row check upgrades the end state when
+  // that row is already present, or later when the device poll/upsert observes it.
+  const ended = next.pairingEnd;
+  if (!next.activePairing && ended && ended.sessionId === evidence.sessionId && preliminary.enrolled === true) {
+    const recovered = {
+      ...next,
+      pairingEnd: {
+        reason: ended.reason,
+        endedAt: ended.endedAt,
+        expiresAt: ended.expiresAt,
+        deviceId: ended.deviceId,
+        sessionId: ended.sessionId,
+        enrolledDeviceId: evidence.deviceId,
+        approvedAttentionId: evidence.attentionId,
+      },
+    };
+    return upgradeEndedPairingIfTrusted(recovered, recovered.connectDevices);
+  }
+  const active = next.activePairing;
+  if (!active || evidence.sessionId !== active.offer.session_id) return next;
+  const record = preliminary;
+  const cause = typeof record.cause === 'string' ? record.cause : typeof record.reason === 'string' ? record.reason : null;
+  const sibling = record.sibling === true || record.reason === 'this pairing session already ended';
+  if (active.approvedAttentionId && evidence.attentionId !== active.approvedAttentionId && (sibling || record.enrolled === false)) {
+    return next;
+  }
+  if (sibling) {
+    // Sibling rows are consequences, not causes. In particular, `paired_elsewhere` means
+    // enrollment is completing elsewhere: keep the existing poller running and never let
+    // the sibling substitute for the causal item's terminal `enrolled: true` outcome.
+    if (cause === 'paired_elsewhere') {
+      return next;
+    }
+    if (cause === 'rejected') {
+      return workspaceReducer(next, { type: 'end-pairing', reason: 'rejected', deviceId: evidence.deviceId });
+    }
+    if (cause === 'enrollment_failed') {
+      return workspaceReducer(next, { type: 'end-pairing', reason: 'failed', deviceId: evidence.deviceId });
+    }
+    if (cause === 'disconnected') {
+      return workspaceReducer(next, { type: 'end-pairing', reason: 'disconnected', deviceId: evidence.deviceId });
+    }
+    return workspaceReducer(next, { type: 'end-pairing', reason: 'expired', deviceId: evidence.deviceId });
+  }
+  if (record.enrolled === false) {
+    const reason = record.reason === 'the phone disconnected before pairing finished' ? 'disconnected' : 'failed';
+    return workspaceReducer(next, { type: 'end-pairing', reason, deviceId: evidence.deviceId });
+  }
+  // A bare approval is only a handshake decision. Polling starts after the daemon commits
+  // the terminal `enrolled: true` outcome for this exact attention item.
+  if (record.choice === 'Approve pairing' && record.enrolled === true) {
+    return workspaceReducer(next, { type: 'pairing-device-approved', deviceId: evidence.deviceId, attentionId: evidence.attentionId });
+  }
+  if (record.choice === 'Approve pairing') return next;
+  const daemonEnded = record.expired === true;
+  return workspaceReducer(next, { type: 'end-pairing', reason: daemonEnded ? 'expired' : 'rejected', deviceId: evidence.deviceId });
+}
+
+function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string, unknown> {
+  const reason = typeof outcome.reason === 'string' ? outcome.reason : undefined;
+  const cause = typeof outcome.cause === 'string' ? outcome.cause : undefined;
+  const sibling = outcome.sibling === true ? { sibling: true } : {};
+  if (outcome.status === 'enrolled') {
+    return { choice: 'Approve pairing', approved: true, enrolled: true, reason: reason ?? 'device enrollment committed', ...sibling };
+  }
+  if (outcome.status === 'disconnected') {
+    return { choice: 'Approve pairing', approved: true, enrolled: false, reason: reason ?? 'the phone disconnected before pairing finished', cause: cause ?? 'disconnected', ...sibling };
+  }
+  if (outcome.status === 'failed') {
+    return { choice: 'Approve pairing', approved: true, enrolled: false, reason: reason ?? 'pairing could not be completed', ...(cause ? { cause } : {}), ...sibling };
+  }
+  if (outcome.status === 'rejected') return { choice: 'Reject pairing', ...sibling };
+  if (outcome.status === 'expired') return { expired: true, approved: false, ...sibling };
+  if (outcome.status === 'approved') return { choice: 'Approve pairing', ...sibling };
+  if (cause) return { approved: false, reason: cause, cause, sibling: true };
+  return { approved: false };
+}
+
+function reduceRecoveredPairingOutcome(state: WorkspaceState, outcome: ConnectPairingOutcomeDto): WorkspaceState {
+  if (!outcome.attention_id || !outcome.device_id || outcome.status === 'pending') return state;
+  return reduceDevicePairingResolution(state, {
+    attentionId: outcome.attention_id,
+    sessionId: outcome.session_id,
+    deviceId: outcome.device_id,
+    payload: pairingOutcomePayload(outcome),
+  });
 }
 
 function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceState {
@@ -762,70 +866,17 @@ function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceSt
     case 'attention_raised':
       return workspaceReducer(state, { type: 'upsert-attention', item: event.item });
     case 'attention_resolved': {
-      let next = removeAttention(state, event.attention_id);
+      const next = removeAttention(state, event.attention_id);
       const item = event.item;
       if (!item || item.kind !== 'DEVICE_PAIRING') return next;
       const context = parseDevicePairingContext(item.context);
       if (!context) return next;
-      const payload = item.resolution_payload;
-      const preliminary = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
-      // Enrollment success is dominant even if a failure/sibling event already ended the QR.
-      // Preserve the recovered device id here; the trusted-row check upgrades the end state when
-      // that row is already present, or later when the device poll/upsert observes it.
-      const ended = next.pairingEnd;
-      if (!next.activePairing && ended && ended.sessionId === context.pairing_session_id && preliminary.enrolled === true) {
-        const recovered = {
-          ...next,
-          pairingEnd: {
-            reason: ended.reason,
-            endedAt: ended.endedAt,
-            expiresAt: ended.expiresAt,
-            deviceId: ended.deviceId,
-            sessionId: ended.sessionId,
-            enrolledDeviceId: context.device_id,
-            approvedAttentionId: item.id,
-          },
-        };
-        return upgradeEndedPairingIfTrusted(recovered, recovered.connectDevices);
-      }
-      const active = next.activePairing;
-      if (!active || context.pairing_session_id !== active.offer.session_id) return next;
-      const record = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
-      const cause = typeof record.cause === 'string' ? record.cause : typeof record.reason === 'string' ? record.reason : null;
-      const sibling = record.sibling === true || record.reason === 'this pairing session already ended';
-      if (active.approvedAttentionId && item.id !== active.approvedAttentionId && (sibling || record.enrolled === false)) {
-        return next;
-      }
-      if (sibling) {
-        // Sibling rows are consequences, not causes. In particular, `paired_elsewhere` means
-        // enrollment is completing elsewhere: keep the existing poller running and never let
-        // the sibling substitute for the causal item's terminal `enrolled: true` outcome.
-        if (cause === 'paired_elsewhere') {
-          return next;
-        }
-        if (cause === 'rejected') {
-          return workspaceReducer(next, { type: 'end-pairing', reason: 'rejected', deviceId: context.device_id });
-        }
-        if (cause === 'enrollment_failed') {
-          return workspaceReducer(next, { type: 'end-pairing', reason: 'failed', deviceId: context.device_id });
-        }
-        if (cause === 'disconnected') {
-          return workspaceReducer(next, { type: 'end-pairing', reason: 'disconnected', deviceId: context.device_id });
-        }
-        return workspaceReducer(next, { type: 'end-pairing', reason: 'expired', deviceId: context.device_id });
-      }
-      if (record.enrolled === false) {
-        const reason = record.reason === 'the phone disconnected before pairing finished' ? 'disconnected' : 'failed';
-        return workspaceReducer(next, { type: 'end-pairing', reason, deviceId: context.device_id });
-      }
-      // A bare approval is only a handshake decision. Polling starts after the daemon commits
-      // the terminal `enrolled: true` outcome for this exact attention item.
-      if (record.choice === 'Approve pairing' && record.enrolled === true) {
-        return workspaceReducer(next, { type: 'pairing-device-approved', deviceId: context.device_id, attentionId: item.id });
-      }
-      if (record.choice === 'Approve pairing') return next;
-      const daemonEnded = record.expired === true;
-      return workspaceReducer(next, { type: 'end-pairing', reason: daemonEnded ? 'expired' : 'rejected', deviceId: context.device_id });
+      return reduceDevicePairingResolution(state, {
+        attentionId: event.attention_id,
+        sessionId: context.pairing_session_id,
+        deviceId: context.device_id,
+        payload: item.resolution_payload,
+      });
     }
     case 'mission_updated': {
       const incoming = normalizeMissionSummary(event.mission);
