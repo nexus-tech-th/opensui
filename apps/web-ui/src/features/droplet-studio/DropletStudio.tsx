@@ -7,6 +7,7 @@ import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { useSelectedInView } from '../../hooks/useSelectedInView';
 import { api } from '../../lib/api';
 import { defaultDroplet } from '../../lib/demo-data';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { cx, isActiveStatus } from '../../lib/utils';
 import { ACCESS_POLICIES, ACCESS_POLICY_LABELS, firstAvailableProvider, isAbsoluteWorkspacePath } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
@@ -528,16 +529,7 @@ function StudioDialog() {
   };
 
   const onStudioTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
-    if (!keys.includes(event.key)) return;
-    event.preventDefault();
-    const currentIndex = STUDIO_TABS.findIndex((item) => item.key === studioTab);
-    const nextIndex = event.key === 'Home'
-      ? 0
-      : event.key === 'End'
-        ? STUDIO_TABS.length - 1
-        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + STUDIO_TABS.length) % STUDIO_TABS.length;
-    selectStudioTab(STUDIO_TABS[nextIndex].key, true);
+    handleHorizontalTabKeys(event, STUDIO_TABS.map((item) => item.key), studioTab, (next) => selectStudioTab(next, true));
   };
 
   return (
@@ -558,7 +550,7 @@ function StudioDialog() {
         aria-modal="true"
         aria-labelledby="studio-title"
         tabIndex={-1}
-        className="studio-dialog flex h-full w-full max-w-[1080px] flex-col overflow-hidden bg-surface text-ink shadow-pop max-md:pt-[env(safe-area-inset-top)] md:h-auto md:max-h-[86vh] md:rounded-2xl md:border md:border-line-strong"
+        className="studio-dialog flex h-full w-full max-w-[1080px] flex-col overflow-hidden bg-surface text-ink shadow-pop max-md:pt-[env(safe-area-inset-top)] max-md:pr-[env(safe-area-inset-right)] max-md:pl-[env(safe-area-inset-left)] md:h-auto md:max-h-[86vh] md:rounded-2xl md:border md:border-line-strong"
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line py-2.5 pr-2.5 pl-4 md:pl-5">
           <div className="min-w-0">

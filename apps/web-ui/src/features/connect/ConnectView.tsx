@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { useSelectedInView } from '../../hooks/useSelectedInView';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { cx, hexToRgba, timeAgo } from '../../lib/utils';
@@ -332,16 +333,7 @@ export function ConnectView() {
   };
 
   const onConnectTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
-    if (!keys.includes(event.key)) return;
-    event.preventDefault();
-    const currentIndex = CONNECT_TABS.findIndex((item) => item.key === connectTab);
-    const nextIndex = event.key === 'Home'
-      ? 0
-      : event.key === 'End'
-        ? CONNECT_TABS.length - 1
-        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + CONNECT_TABS.length) % CONNECT_TABS.length;
-    selectConnectTab(CONNECT_TABS[nextIndex].key, true);
+    handleHorizontalTabKeys(event, CONNECT_TABS.map((item) => item.key), connectTab, (next) => selectConnectTab(next, true));
   };
 
   return (

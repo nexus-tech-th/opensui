@@ -3,6 +3,7 @@ import { CheckCircle2, CircleAlert, CloudCog, FlaskConical, KeyRound, Loader2, L
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { useDismissable } from '../../hooks/useDismissable';
 import { useSelectedInView } from '../../hooks/useSelectedInView';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { useDropletOccluder } from '../../components/sui-droplet-3d';
 import { api } from '../../lib/api';
 import { cx, timeAgo } from '../../lib/utils';
@@ -522,16 +523,7 @@ export function ProvidersHubCard() {
   };
 
   const onProviderTabKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
-    if (!keys.includes(event.key)) return;
-    event.preventDefault();
-    const currentIndex = PROVIDER_TABS.findIndex((item) => item.key === tab);
-    const nextIndex = event.key === 'Home'
-      ? 0
-      : event.key === 'End'
-        ? PROVIDER_TABS.length - 1
-        : (currentIndex + (event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1) + PROVIDER_TABS.length) % PROVIDER_TABS.length;
-    selectProviderTab(PROVIDER_TABS[nextIndex].key, true);
+    handleHorizontalTabKeys(event, PROVIDER_TABS.map((item) => item.key), tab, (next) => selectProviderTab(next, true), { vertical: true });
   };
 
   const refreshProviders = () => {

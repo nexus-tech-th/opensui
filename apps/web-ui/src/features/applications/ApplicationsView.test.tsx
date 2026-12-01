@@ -73,6 +73,21 @@ describe('Applications Hub', () => {
     open.mockRestore();
   });
 
+  it('moves application tabs to the edges with Home and End', async () => {
+    await renderApplications();
+    const tablist = screen.getByRole('tablist', { name: 'Application sections' });
+
+    fireEvent.keyDown(tablist, { key: 'End' });
+    const directory = screen.getByRole('tab', { name: /App directory/ });
+    expect(directory.getAttribute('aria-selected')).toBe('true');
+    await waitFor(() => expect(document.activeElement).toBe(directory));
+
+    fireEvent.keyDown(tablist, { key: 'Home' });
+    const installed = screen.getByRole('tab', { name: /Installed apps/ });
+    expect(installed.getAttribute('aria-selected')).toBe('true');
+    await waitFor(() => expect(document.activeElement).toBe(installed));
+  });
+
   it('installs a catalog app with write-only Vault credentials, clears the DOM secret, then saves and probes it', async () => {
     await renderApplications();
     openDirectory();

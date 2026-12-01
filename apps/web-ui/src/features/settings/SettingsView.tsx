@@ -5,6 +5,7 @@ import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader } from '../../components/ui/primitives';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
 import { useSelectedInView } from '../../hooks/useSelectedInView';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { currentRuntimeConfig, type ApiConfigSource } from '../../lib/runtime-config';
 import { hashForRoute, parseHashRoute, type SettingsCategory } from '../../lib/router';
 import { cx } from '../../lib/utils';
@@ -211,16 +212,7 @@ export function SettingsView() {
   };
 
   const onTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
-    if (!keys.includes(event.key)) return;
-    event.preventDefault();
-    const currentIndex = SETTINGS_CATEGORIES.findIndex((item) => item.key === category);
-    const nextIndex = event.key === 'Home'
-      ? 0
-      : event.key === 'End'
-        ? SETTINGS_CATEGORIES.length - 1
-        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + SETTINGS_CATEGORIES.length) % SETTINGS_CATEGORIES.length;
-    selectCategory(SETTINGS_CATEGORIES[nextIndex].key, true);
+    handleHorizontalTabKeys(event, SETTINGS_CATEGORIES.map((item) => item.key), category, (next) => selectCategory(next, true));
   };
 
   return (

@@ -6,6 +6,7 @@ import { useDropletOccluder } from '../../components/sui-droplet-3d';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { isExplicitlyLocked } from '../../lib/runtime-config';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
@@ -413,11 +414,10 @@ function ApplicationsPanel() {
     void openExternalUrl(url).catch(() => notify('OpenSUI only opens secure HTTPS documentation links externally.', 'error'));
   };
   const tabKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-    event.preventDefault();
-    const next = tab === 'installed' ? 'directory' : 'installed';
-    setTab(next);
-    window.setTimeout(() => document.getElementById(`applications-tab-${next}`)?.focus(), 0);
+    handleHorizontalTabKeys(event, ['installed', 'directory'] as const, tab, (next) => {
+      setTab(next);
+      window.setTimeout(() => document.getElementById(`applications-tab-${next}`)?.focus(), 0);
+    });
   };
 
   return (
