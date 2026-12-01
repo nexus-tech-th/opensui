@@ -148,6 +148,15 @@ describe('pull request decision craft', () => {
 });
 
 describe('60-second guide craft', () => {
+  it('renders heatmap risk labels in sentence case without CSS capitalization', () => {
+    render(<PrGuide guide={inlineDiffGuide({
+      risk_heatmap: [{ area: 'parser core', risk: 'medium risk', why: 'ordering affects every parse', files: ['src/parser.ts'] }],
+    })} />);
+
+    const chip = screen.getByText('Medium risk');
+    expect(chip.className).not.toContain('capitalize');
+  });
+
   it('does not claim citations when a ready guide only has inline diff hunks', () => {
     render(<PrGuide guide={inlineDiffGuide()} />);
     expect(screen.getByText('ready · real git diff')).toBeTruthy();

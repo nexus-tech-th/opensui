@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { riskTone, type Tone } from '../../lib/status';
-import { cx } from '../../lib/utils';
+import { cx, sentenceCase } from '../../lib/utils';
 import type { ForgePrGuideDto } from '../../types/protocol';
 import { Markdown } from '../ui/Markdown';
 import { RiskBadge } from '../ui/primitives';
@@ -508,7 +508,7 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
           <div className="mt-1.5 grid gap-1.5">
             {view.riskHeatmap.map((entry) => (
               <div key={`${entry.area}:${entry.risk}`} className="inset px-2.5 py-2 text-xs">
-                <span className="chip capitalize" data-tone={riskTone(entry.risk)}>{entry.risk}</span>{' '}
+                <span className="chip" data-tone={riskTone(entry.risk)}>{sentenceCase(entry.risk)}</span>{' '}
                 <b className="font-semibold text-ink">{entry.area}</b>
                 {entry.why && <span className="text-ink-2"> — {entry.why}</span>}
                 {entry.files.length > 0 && <div className="mt-1 font-mono text-[11px] break-all text-ink-3">{entry.files.join(', ')}</div>}

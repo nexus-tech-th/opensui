@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { CheckCircle2, CircleAlert, CloudCog, FlaskConical, KeyRound, Loader2, LogIn, LogOut, MoreHorizontal, Package2, Plus, RefreshCw, Settings2, Trash2, X } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { useDismissable } from '../../hooks/useDismissable';
+import { useSelectedInView } from '../../hooks/useSelectedInView';
 import { useDropletOccluder } from '../../components/sui-droplet-3d';
 import { api } from '../../lib/api';
 import { cx, timeAgo } from '../../lib/utils';
@@ -487,6 +488,8 @@ export function ProvidersHubCard() {
   const [editor, setEditor] = useState<EditorTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const providerTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const providerTabListRef = useRef<HTMLDivElement>(null);
+  useSelectedInView(providerTabListRef, tab);
 
   useEffect(() => {
     if (live && !state.acpRegistry) void loadAcpRegistry();
@@ -606,7 +609,7 @@ export function ProvidersHubCard() {
         </div>
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-1 rounded-xl bg-sunken p-1 sm:grid-cols-2" role="tablist" aria-label="Provider settings tabs" onKeyDown={onProviderTabKeyDown}>
+      <div ref={providerTabListRef} className="tab-bar mt-4" role="tablist" aria-label="Provider settings tabs" onKeyDown={onProviderTabKeyDown}>
         {PROVIDER_TABS.map((item, index) => {
           const selected = tab === item.key;
           return (
@@ -620,10 +623,7 @@ export function ProvidersHubCard() {
               aria-controls={`providers-panel-${item.key}`}
               tabIndex={selected ? 0 : -1}
               onClick={() => selectProviderTab(item.key)}
-              className={cx(
-                'min-h-11 min-w-0 rounded-[10px] px-3 py-1.5 text-center text-[13px] leading-tight font-semibold whitespace-normal transition-colors',
-                selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-2 hover:bg-hover hover:text-ink',
-              )}
+              className="flex-1"
             >
               {item.label}
             </button>
