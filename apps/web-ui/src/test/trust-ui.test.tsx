@@ -67,7 +67,19 @@ describe('in-chat review card binding', () => {
 
   it('approves a PR named by pr_id through the forge review endpoint', async () => {
     daemon.data.messages = { live_thread: [reviewMessage({ pr_id: 'pr_live_7' })] };
-    daemon.on('POST /api/forge/prs/pr_live_7/review', () => json({ pr_id: 'pr_live_7', decision: 'approve', status: 'approved' }));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
+      daemon.data.forgePrs = daemon.data.forgePrs.map((pr) => pr.id === 'pr_live_7'
+        ? { ...pr, owner_review_decision: 'approved', owner_reviewed_head_sha: 'head-live-7', owner_reviewed_at: '2026-11-28T10:00:00.000Z' }
+        : pr);
+      return json({
+        pr_id: 'pr_live_7',
+        decision: 'approve',
+        status: 'approved',
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: 'head-live-7',
+        owner_reviewed_at: '2026-11-28T10:00:00.000Z',
+      });
+    });
     await renderLive(<ChatStream />);
     await act(async () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Approve PR #7' }));

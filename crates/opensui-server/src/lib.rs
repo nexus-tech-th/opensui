@@ -17,7 +17,7 @@ use opensui_engine::provider_control::{
     CreateProviderInstanceInput, CreateThreadExecutionOptions, ProviderLoginSubmitInput,
     UpdateProviderInstanceInput,
 };
-use opensui_engine::OrchestratorEngine;
+use opensui_engine::{EngineError, OrchestratorEngine, ReviewHeadExpectation};
 use opensui_mcp::{JsonRpcRequest, McpServer};
 use opensui_protocol::{
     AcpAgentConfigUpdateRequest, AgentStatus, AttentionKind, CreateAgentRequest,
@@ -1401,12 +1401,43 @@ async fn review_forge_pr(
 ) -> ApiResult<impl IntoResponse> {
     let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
     let comment = body.get("comment").and_then(Value::as_str);
-    state
+    let expected_head = match body.get("expected_head_sha") {
+        None => ReviewHeadExpectation::Unspecified,
+        Some(Value::Null) => ReviewHeadExpectation::Observed(None),
+        Some(value) => {
+            let Some(head) = value.as_str() else {
+                return Err(api_err(
+                    &state,
+                    EngineError::InvalidState("expected_head_sha must be a string or null".into()),
+                ));
+            };
+            ReviewHeadExpectation::Observed(Some(head.to_string()))
+        }
+    };
+    match state
         .engine
-        .review_forge_pr(&id, decision, comment)
+        .review_forge_pr(&id, decision, comment, expected_head)
         .await
-        .map(Json)
-        .map_err(|e| api_err(&state, e))
+    {
+        Ok(value) => Ok(Json(value).into_response()),
+        Err(EngineError::ForgePrHeadConflict {
+            expected_head_sha,
+            current_head_sha,
+        }) => {
+            let current = current_head_sha.as_deref().unwrap_or("unknown");
+            Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "forge_pr_head_conflict",
+                    "message": format!("Pull request head moved while the review was being recorded. The daemon is now at {current}; refresh the card before deciding."),
+                    "expected_head_sha": expected_head_sha,
+                    "current_head_sha": current_head_sha,
+                })),
+            )
+                .into_response())
+        }
+        Err(err) => Err(api_err(&state, err)),
+    }
 }
 
 async fn cancel_delegation(

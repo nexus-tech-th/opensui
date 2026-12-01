@@ -209,23 +209,33 @@ describe('honest approvals', () => {
   it('reviews a PR through the forge endpoint and never fuzzy-matches an inbox card', async () => {
     // The attention title shares long words with the PR title, which used to be enough to approve it.
     daemon.data.attention = [attention({ title: 'Harden retry middleware middleware approval' })];
-    daemon.on('POST /api/forge/prs/pr_live_7/review', () => json({
-      pr_id: 'pr_live_7',
-      decision: 'approve',
-      status: 'approved',
-      owner_review_decision: 'approved',
-      owner_reviewed_head_sha: 'head-live-7',
-      owner_reviewed_at: '2026-11-28T10:00:00.000Z',
-    }));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
+      daemon.data.forgePrs = daemon.data.forgePrs.map((pr) => pr.id === 'pr_live_7'
+        ? {
+            ...pr,
+            owner_review_decision: 'approved',
+            owner_reviewed_head_sha: 'head-live-7',
+            owner_reviewed_at: '2026-11-28T10:00:00.000Z',
+          }
+        : pr);
+      return json({
+        pr_id: 'pr_live_7',
+        decision: 'approve',
+        status: 'approved',
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: 'head-live-7',
+        owner_reviewed_at: '2026-11-28T10:00:00.000Z',
+      });
+    });
     const harness = await liveWorkspace();
     await act(async () => {
       await harness.value().reviewPullRequest('pr_live_7', 'approve');
     });
-    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({ decision: 'approve' });
+    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({ decision: 'approve', expected_head_sha: 'head-live-7' });
     expect(daemon.calls.filter((call) => call.path.includes('/resolve'))).toEqual([]);
     expect(harness.value().state.attention).toHaveLength(1);
     expect(harness.value().state.forgePrs[0].status).toBe('open');
-    expect(harness.value().state.forgePrs[0].owner_review_decision).toBe('approved');
+    await waitFor(() => expect(harness.value().state.forgePrs[0].owner_review_decision).toBe('approved'));
     expect(harness.value().state.forgePrs[0].owner_reviewed_head_sha).toBe('head-live-7');
   });
 

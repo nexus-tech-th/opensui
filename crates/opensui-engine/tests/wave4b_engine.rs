@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use opensui_acp::{MockProviderAdapter, ProviderRegistry, ProviderTurnResponse, TokenUsage};
 use opensui_db::Database;
-use opensui_engine::OrchestratorEngine;
+use opensui_engine::{EngineError, OrchestratorEngine, ReviewHeadExpectation};
 use opensui_forge::{ForgeRepository, Mergeability, PullRequestDetail, PullRequestState, ReviewDecision};
 use opensui_protocol::*;
 use opensui_quota::{ProbeEvidence, QuotaSnapshot, QuotaUnit, QuotaWindow, QuotaWindowKind};
@@ -445,7 +445,12 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
     );
 
     let review = engine
-        .review_forge_pr(&pr.id, "request_changes", Some("Please cover the edge case."))
+        .review_forge_pr(
+            &pr.id,
+            "request_changes",
+            Some("Please cover the edge case."),
+            ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -478,7 +483,15 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
         Some("head-before-owner-review")
     );
 
-    engine.review_forge_pr(&pr.id, "approve", None).await.unwrap();
+    engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
+        )
+        .await
+        .unwrap();
     let listed = engine.list_forge_prs().await.unwrap();
     assert_eq!(listed[0].status, "open");
     assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
@@ -506,7 +519,15 @@ async fn owner_review_survives_same_head_provider_resync_and_remain_scoped_to_th
         }))
         .await
         .unwrap();
-    engine.review_forge_pr(&pr.id, "approve", None).await.unwrap();
+    engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Observed(Some("head-a".into())),
+        )
+        .await
+        .unwrap();
 
     let forge = ForgeRepository::new(engine.db());
     forge
@@ -527,6 +548,141 @@ async fn owner_review_survives_same_head_provider_resync_and_remain_scoped_to_th
     assert_eq!(listed[0].head_sha.as_deref(), Some("head-b"));
     assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
     assert_eq!(listed[0].owner_reviewed_head_sha.as_deref(), Some("head-a"));
+}
+
+#[tokio::test]
+async fn review_conflicts_when_provider_moved_before_click_and_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"head-a",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+    ForgeRepository::new(engine.db())
+        .upsert_pull_request(&provider_pr_detail("head-b", ReviewDecision::Unknown))
+        .await
+        .unwrap();
+
+    let err = engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Observed(Some("head-a".into())),
+        )
+        .await
+        .unwrap_err();
+    match err {
+        EngineError::ForgePrHeadConflict {
+            expected_head_sha,
+            current_head_sha,
+        } => {
+            assert_eq!(expected_head_sha.as_deref(), Some("head-a"));
+            assert_eq!(current_head_sha.as_deref(), Some("head-b"));
+        }
+        other => panic!("expected head conflict, got {other:?}"),
+    }
+    let owner_state: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT owner_review_decision, owner_reviewed_head_sha, owner_reviewed_at FROM pull_requests WHERE id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(owner_state, (None, None, None));
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'forge.pr.review' AND target_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 0);
+}
+
+#[tokio::test]
+async fn review_caller_without_observed_head_is_recorded_unscoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"head-a",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+
+    let review = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified)
+        .await
+        .unwrap();
+    assert_eq!(review.get("owner_review_decision").and_then(|v| v.as_str()), Some("approved"));
+    assert!(review.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null()));
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
+    assert_eq!(listed[0].owner_reviewed_head_sha, None);
+}
+
+#[tokio::test]
+async fn review_of_unknown_placeholder_head_is_recorded_unscoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"unknown",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+
+    let review = engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Observed(Some("unknown".into())),
+        )
+        .await
+        .unwrap();
+    assert!(review.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null()));
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].owner_reviewed_head_sha, None);
 }
 
 #[tokio::test]

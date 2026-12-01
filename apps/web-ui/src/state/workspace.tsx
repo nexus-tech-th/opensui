@@ -87,6 +87,7 @@ import {
   loadWorkspaceSnapshotWithFallback,
   PANEL_LOADERS,
   type PanelKey,
+  type PanelMutationEpochs,
 } from './workspace-data';
 import {
   BACKDROP_PREF_KEY,
@@ -311,6 +312,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const seenPairingApprovalsRef = useRef<Set<string> | null>(null);
   const announcedPairingExpiryRef = useRef<string | null>(null);
   const announcedPairedDeviceRef = useRef<string | null>(null);
+  const panelMutationEpochsRef = useRef<PanelMutationEpochs>({});
   stateRef.current = state;
 
   useEffect(() => {
@@ -769,10 +771,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'set-thread-draft', threadId, draft });
   }, []);
 
+  const allocatePanelMutationEpoch = useCallback((panel: PanelKey): number => {
+    const current = Math.max(
+      panelMutationEpochsRef.current[panel] ?? 0,
+      stateRef.current.panelMutationEpochs[panel] ?? 0,
+    );
+    const next = current + 1;
+    panelMutationEpochsRef.current = { ...panelMutationEpochsRef.current, [panel]: next };
+    return next;
+  }, []);
+
   const retryPanel = useCallback(
-    async (panel: PanelKey) => {
+    async (panel: PanelKey, expectedMutationEpoch?: number) => {
       const authEpoch = authEpochRef.current;
-      const mutationEpoch = stateRef.current.panelMutationEpochs[panel] ?? 0;
+      const mutationEpoch = expectedMutationEpoch ?? stateRef.current.panelMutationEpochs[panel] ?? 0;
       const current = () => authEpoch === authEpochRef.current;
       dispatch({ type: 'panel-retrying', panel, retrying: true });
       try {
@@ -1746,31 +1758,38 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         const live = isLive();
         if (live) {
           try {
-            const reply = await api.reviewForgePr(prId, { decision, comment: comment?.trim() || undefined });
+            const reply = await api.reviewForgePr(prId, {
+              decision,
+              comment: comment?.trim() || undefined,
+              expected_head_sha: pr.head_sha ?? null,
+            });
             if (reply?.status === 'approved' || reply?.status === 'changes_requested') reviewDecision = reply.status;
             ownerReviewedHeadSha = reply?.owner_reviewed_head_sha;
             ownerReviewedAt = reply?.owner_reviewed_at;
           } catch (error) {
+            if (error instanceof ApiError && error.status === 409) void retryPanel('forge');
             fail(`Review of #${pr.number} was not recorded`, error);
             return false;
           }
         }
+        const mutationEpoch = allocatePanelMutationEpoch('forge');
         dispatch({
           type: 'update-pr-review-decision',
           prId,
           reviewDecision,
           ownerReviewedHeadSha,
           ownerReviewedAt,
+          mutationEpoch,
         });
-        // Reconcile the panel after invalidating overlapping reads, without making the owner wait
-        // for another round trip before the card leaves the inbox.
-        if (live) void retryPanel('forge');
+        // Reconcile with the exact epoch committed by that dispatch; React has not necessarily
+        // published the reducer state to stateRef yet.
+        if (live) void retryPanel('forge', mutationEpoch);
         const verb = decision === 'approve' ? 'Approved' : 'Requested changes on';
         notify(`${live ? '' : 'Demo: '}${verb} #${pr.number} · ${pr.title}`, 'success');
         return true;
       });
     },
-    [fail, notify, retryPanel, runExclusive],
+    [allocatePanelMutationEpoch, fail, notify, retryPanel, runExclusive],
   );
 
   const previewRoute = useCallback(

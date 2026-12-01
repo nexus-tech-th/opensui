@@ -63,6 +63,11 @@ pub enum EngineError {
     InvalidState(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("pull request head moved while the review was being recorded; current head is {}", .current_head_sha.as_deref().unwrap_or("unknown"))]
+    ForgePrHeadConflict {
+        expected_head_sha: Option<String>,
+        current_head_sha: Option<String>,
+    },
     #[error("not found: {0}")]
     NotFound(String),
     #[error("provider auth error: {0}")]

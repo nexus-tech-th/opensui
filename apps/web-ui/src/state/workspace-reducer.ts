@@ -220,7 +220,7 @@ export type Action =
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
   | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
-  | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null }
+  | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; mutationEpoch?: number }
   | { type: 'ws-event'; event: WsServerEvent }
   | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
 
@@ -744,7 +744,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'set-pr-guide':
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
     case 'update-pr-review-decision': {
-      const forgeEpoch = (state.panelMutationEpochs.forge ?? 0) + 1;
+      const forgeEpoch = action.mutationEpoch ?? ((state.panelMutationEpochs.forge ?? 0) + 1);
       return {
         ...state,
         forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId

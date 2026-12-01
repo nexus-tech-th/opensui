@@ -44,6 +44,25 @@ fn parse_ts(s: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+/// What the reviewer saw when they submitted a pull-request decision. `Unspecified` is for
+/// legacy/API callers that cannot prove which head was rendered; it is recorded unscoped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewHeadExpectation {
+    Unspecified,
+    Observed(Option<String>),
+}
+
+fn normalized_observed_head(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+        .map(str::to_string)
+}
+
+fn verifiable_reviewed_head(value: Option<String>) -> Option<String> {
+    value.filter(|head| !head.eq_ignore_ascii_case("unknown"))
+}
+
 fn lower_enum(value: &str) -> String {
     value.to_ascii_lowercase()
 }
@@ -1742,6 +1761,7 @@ impl OrchestratorEngine {
         pr_id: &str,
         decision: &str,
         comment: Option<&str>,
+        expected_head: ReviewHeadExpectation,
     ) -> EngineResult<Value> {
         if !matches!(decision, "approve" | "request_changes") {
             return Err(EngineError::InvalidState(
@@ -1766,7 +1786,22 @@ impl OrchestratorEngine {
                     "pull request {pr_id} not found"
                 )));
             };
-            let head_sha = row.get::<Option<String>, _>("head_sha");
+            let stored_head = row.get::<Option<String>, _>("head_sha");
+            let current_head = normalized_observed_head(stored_head.as_deref());
+            let owner_reviewed_head = match &expected_head {
+                ReviewHeadExpectation::Unspecified => None,
+                ReviewHeadExpectation::Observed(expected) => {
+                    let expected_head = normalized_observed_head(expected.as_deref());
+                    if expected_head != current_head {
+                        return Err(EngineError::ForgePrHeadConflict {
+                            expected_head_sha: expected_head,
+                            current_head_sha: current_head,
+                        });
+                    }
+                    verifiable_reviewed_head(current_head.clone())
+                }
+            };
+            let head_sha = owner_reviewed_head.clone();
             let reviewed_at = Utc::now().to_rfc3339();
             sqlx::query(
                 "UPDATE pull_requests SET owner_review_decision = ?, owner_reviewed_head_sha = ?, owner_reviewed_at = ?, updated_at = ? WHERE id = ?",

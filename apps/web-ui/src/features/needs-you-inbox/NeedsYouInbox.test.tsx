@@ -450,7 +450,7 @@ describe('pull request decision hierarchy', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Request changes' }));
       fireEvent.click(screen.getByRole('button', { name: 'Send change request' }));
       await flushReviewMutation();
-      expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({ decision: 'request_changes' });
+      expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({ decision: 'request_changes', expected_head_sha: 'head-live-7' });
 
       const settled = screen.getByRole('article', { name: 'Pull request #7' });
       expect(within(settled).getByText('Change request recorded. This card is leaving Needs You.')).toBeTruthy();
@@ -500,6 +500,69 @@ describe('pull request decision hierarchy', () => {
     }
   });
 
+  it('accepts the post-review forge reconciliation even when the canonical head has moved', async () => {
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
+      daemon.data.forgePrs = [pullRequest({
+        head_sha: 'head-live-8',
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: 'head-live-7',
+        owner_reviewed_at: NOW,
+      })];
+      return json({
+        pr_id: 'pr_live_7',
+        decision: 'approve',
+        status: 'approved',
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: 'head-live-7',
+        owner_reviewed_at: NOW,
+      });
+    });
+
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    let submitted = false;
+    await act(async () => {
+      submitted = await harness.value().reviewPullRequest('pr_live_7', 'approve');
+    });
+
+    expect(submitted).toBe(true);
+    await waitFor(() => expect(harness.value().state.forgePrs[0].head_sha).toBe('head-live-8'));
+    expect(harness.value().state.forgePrs[0].owner_reviewed_head_sha).toBe('head-live-7');
+    expect(daemon.callsTo('GET', '/api/forge/prs').length).toBeGreaterThan(1);
+  });
+
+  it('refreshes the moved head and explains the conflict instead of recording a review', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
+      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+      return json({
+        error: 'forge_pr_head_conflict',
+        message: 'Pull request head moved while the review was being recorded. The daemon is now at head-live-8; refresh the card before deciding.',
+        expected_head_sha: 'head-live-7',
+        current_head_sha: 'head-live-8',
+      }, 409);
+    });
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve PR #7' }));
+
+    await waitFor(() => expect(harness.value().state.forgePrs[0].head_sha).toBe('head-live-8'));
+    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({
+      decision: 'approve',
+      expected_head_sha: 'head-live-7',
+    });
+    expect(harness.value().state.forgePrs[0].owner_review_decision).toBeNull();
+    expect(harness.value().state.notices.some((notice) => (
+      notice.tone === 'error'
+      && notice.message.includes('head moved')
+      && notice.message.includes('head-live-8')
+    ))).toBe(true);
+    expect(await screen.findByRole('button', { name: 'Approve PR #7' })).toBeTruthy();
+  });
+
   it('keeps a legacy owner decision without a reviewed head visible and honest', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest({
@@ -511,7 +574,7 @@ describe('pull request decision hierarchy', () => {
     await renderInbox();
 
     const card = screen.getByRole('article', { name: 'Pull request #7' });
-    expect(within(card).getByText('Your earlier decision predates head tracking — review the current head.')).toBeTruthy();
+    expect(within(card).getByText('This decision was recorded before a verifiable head was available — review the current head.')).toBeTruthy();
     expect(within(card).getByRole('button', { name: 'Approve PR #7' })).toBeTruthy();
   });
 

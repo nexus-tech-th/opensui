@@ -890,6 +890,8 @@ export type ForgeReviewDecision = 'approve' | 'request_changes';
 export interface ForgeReviewRequest {
   decision: ForgeReviewDecision;
   comment?: string;
+  /** Head rendered to the reviewer; null when the card itself had no verifiable head. */
+  expected_head_sha?: string | null;
 }
 
 export interface ForgeReviewResponse {

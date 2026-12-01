@@ -183,7 +183,7 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
   const ownerHeadHint = ownerHeadState === 'stale'
     ? `New commits since your ${ownerDecision === 'approved' ? 'approval' : 'change request'}.`
     : ownerHeadState === 'unscoped'
-      ? 'Your earlier decision predates head tracking — review the current head.'
+      ? 'This decision was recorded before a verifiable head was available — review the current head.'
       : ownerHeadState === 'unknown-current'
         ? 'The current head is unknown — review the latest commits before deciding.'
         : null;
