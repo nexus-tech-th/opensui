@@ -1715,6 +1715,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           notify(result.message ?? 'That pairing session already expired.', 'info');
           return true;
         }
+        if (result.status === 'rejected' || result.status === 'failed' || result.status === 'disconnected') {
+          dispatch({ type: 'end-pairing', reason: result.status });
+          notify(result.message ?? `That pairing session already ended as ${result.status}.`, 'info');
+          return true;
+        }
         dispatch({ type: 'end-pairing', reason: 'cancelled' });
         notify('Pairing cancelled. That QR and short code can no longer be used.', 'success');
         return true;

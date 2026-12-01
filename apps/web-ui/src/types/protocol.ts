@@ -872,6 +872,7 @@ export interface ConnectPairingCancelDto {
   already_cancelled?: boolean | null;
   status: 'cancelled' | 'expired' | 'enrolled' | string;
   enrollment_committed?: boolean | null;
+  preexisting_terminal?: boolean | null;
   device_id?: string | null;
   cancelled_at?: string | null;
   resolved_attention_ids?: string[] | null;

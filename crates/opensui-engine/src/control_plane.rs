@@ -1991,9 +1991,18 @@ impl OrchestratorEngine {
                 "pairing session id must be 1..128 characters".into(),
             ));
         }
+        // Hold the ordering lock across the durable terminal write as well as the websocket
+        // emissions. A scan's final recheck + raise uses the same lock, so cancellation cannot
+        // commit in the narrow gap between that recheck and AttentionRaised.
+        let _ordering = self.pairing_attention_broadcast_lock.lock().await;
         match self.pairing_engine.cancel_session(session_id) {
             Ok(_) | Err(opensui_connect::ConnectError::PairingNotFound) => {}
             Err(err) => return Err(EngineError::Connect(err)),
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.pairing_cancel_test_hook(session_id) {
+            hook.after_memory_enter.wait().await;
+            hook.after_memory_resume.wait().await;
         }
         let outcome = self.connect_repo.cancel_pairing_session(session_id).await?;
         for item in &outcome.attention_items {
@@ -2002,6 +2011,7 @@ impl OrchestratorEngine {
                 item: Some(item.clone()),
             });
         }
+        drop(_ordering);
         let already_cancelled =
             outcome.status == ConnectPairingCancellationStatus::AlreadyCancelled;
         let cancelled = matches!(
@@ -2015,6 +2025,11 @@ impl OrchestratorEngine {
                 "pairing session was already cancelled"
             }
             ConnectPairingCancellationStatus::Expired => "pairing session already expired",
+            ConnectPairingCancellationStatus::Rejected => "pairing was already rejected",
+            ConnectPairingCancellationStatus::Failed => "pairing already failed",
+            ConnectPairingCancellationStatus::Disconnected => {
+                "the phone disconnected before pairing finished"
+            }
             ConnectPairingCancellationStatus::EnrollmentCommitted => {
                 "device enrollment already committed; revoke the device instead"
             }
@@ -2025,6 +2040,7 @@ impl OrchestratorEngine {
             "already_cancelled": already_cancelled,
             "status": outcome.status.as_str(),
             "enrollment_committed": outcome.enrollment_committed,
+            "preexisting_terminal": outcome.preexisting_terminal,
             "device_id": outcome.device_id,
             "cancelled_at": outcome.cancelled_at.map(|dt| dt.to_rfc3339()),
             "resolved_attention_ids": outcome.attention_items.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),

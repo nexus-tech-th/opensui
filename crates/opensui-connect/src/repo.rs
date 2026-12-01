@@ -25,6 +25,9 @@ pub enum ConnectPairingCancellationStatus {
     Cancelled,
     AlreadyCancelled,
     Expired,
+    Rejected,
+    Failed,
+    Disconnected,
     EnrollmentCommitted,
 }
 
@@ -33,6 +36,9 @@ impl ConnectPairingCancellationStatus {
         match self {
             Self::Cancelled | Self::AlreadyCancelled => "cancelled",
             Self::Expired => "expired",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+            Self::Disconnected => "disconnected",
             Self::EnrollmentCommitted => "enrolled",
         }
     }
@@ -43,6 +49,9 @@ pub struct ConnectPairingCancellation {
     pub status: ConnectPairingCancellationStatus,
     pub cancelled_at: Option<DateTime<Utc>>,
     pub enrollment_committed: bool,
+    /// True when cancellation did not write a new terminal state because cancellation, expiry,
+    /// rejection, failure, disconnection, or enrollment had already won.
+    pub preexisting_terminal: bool,
     pub device_id: Option<String>,
     /// Attention rows newly terminated by this cancellation. Already-cancelled retries return
     /// an empty list so websocket clients do not see duplicate resolution events.
@@ -512,7 +521,9 @@ impl ConnectRepository {
     /// Durably cancel a pairing offer and race enrollment terminal claims in one immediate
     /// transaction. Open approvals become cancelled; an approved but not-yet-enrolled row is
     /// terminally claimed with the same shape guard used by enrollment persistence, so exactly
-    /// one of cancellation and enrollment can win.
+    /// one of cancellation and enrollment can win. A pre-existing terminal outcome keeps
+    /// precedence over the cancel request: cancellation must never rewrite an expired, rejected,
+    /// disconnected, failed, or enrolled history into a contradictory cancelled history.
     pub async fn cancel_pairing_session(
         &self,
         pairing_session_id: &str,
@@ -540,6 +551,7 @@ impl ConnectRepository {
                 status: ConnectPairingCancellationStatus::AlreadyCancelled,
                 cancelled_at: Some(parsed),
                 enrollment_committed: false,
+                preexisting_terminal: true,
                 device_id: None,
                 attention_items: Vec::new(),
             });
@@ -568,18 +580,168 @@ impl ConnectRepository {
                 status: ConnectPairingCancellationStatus::EnrollmentCommitted,
                 cancelled_at: None,
                 enrollment_committed: true,
+                preexisting_terminal: true,
                 device_id,
                 attention_items: Vec::new(),
             });
         }
-        if expires_at <= now {
+
+        // Inspect already-terminal attention outcomes inside the same immediate transaction. Exact
+        // `{choice: Approve pairing}` rows are deliberately excluded: they are claims in progress,
+        // not terminal outcomes, and cancellation may still race their enrollment commit below.
+        let terminal_rows = sqlx::query(
+            r#"
+            SELECT * FROM attention_items
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+            ORDER BY resolved_at DESC
+            LIMIT 32
+            "#,
+        )
+        .bind(pairing_session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let terminal_items = terminal_rows
+            .into_iter()
+            .map(opensui_db::attention_item_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let terminal_status = |item: &opensui_protocol::AttentionItem| {
+            let payload = item.resolution_payload.as_ref()?;
+            let bool_key = |key: &str| payload.get(key).and_then(|value| value.as_bool()) == Some(true);
+            let str_key = |key: &str| payload.get(key).and_then(|value| value.as_str());
+            if bool_key("cancelled") || str_key("cause") == Some("cancelled") {
+                return Some(ConnectPairingCancellationStatus::AlreadyCancelled);
+            }
+            if bool_key("enrolled") {
+                return Some(ConnectPairingCancellationStatus::EnrollmentCommitted);
+            }
+            if bool_key("expired") || str_key("cause") == Some("expired") {
+                return Some(ConnectPairingCancellationStatus::Expired);
+            }
+            if str_key("choice") == Some("Reject pairing") || str_key("cause") == Some("rejected") {
+                return Some(ConnectPairingCancellationStatus::Rejected);
+            }
+            if payload.get("enrolled").and_then(|value| value.as_bool()) == Some(false) {
+                if str_key("cause") == Some("disconnected")
+                    || str_key("reason") == Some("the phone disconnected before pairing finished")
+                {
+                    return Some(ConnectPairingCancellationStatus::Disconnected);
+                }
+                return Some(ConnectPairingCancellationStatus::Failed);
+            }
+            None
+        };
+        let is_sibling = |item: &opensui_protocol::AttentionItem| {
+            item.resolution_payload
+                .as_ref()
+                .and_then(|payload| payload.get("sibling"))
+                .and_then(|value| value.as_bool())
+                == Some(true)
+        };
+        let existing_terminal = terminal_items
+            .iter()
+            .filter_map(|item| terminal_status(item).map(|status| (item, status)))
+            .filter(|(_, status)| *status != ConnectPairingCancellationStatus::EnrollmentCommitted)
+            .find(|(item, _)| !is_sibling(item))
+            .or_else(|| {
+                terminal_items
+                    .iter()
+                    .filter_map(|item| terminal_status(item).map(|status| (item, status)))
+                    .find(|(_, status)| *status != ConnectPairingCancellationStatus::EnrollmentCommitted)
+            });
+        if let Some((item, status)) = existing_terminal {
+            let outcome_device_id = item
+                .context
+                .as_ref()
+                .and_then(|context| context.get("device_id"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            tx.commit().await?;
+            return Ok(ConnectPairingCancellation {
+                status,
+                cancelled_at: None,
+                enrollment_committed: false,
+                preexisting_terminal: true,
+                device_id: outcome_device_id,
+                attention_items: Vec::new(),
+            });
+        }
+
+        let session_expired: bool = sqlx::query_scalar(
+            "SELECT julianday(?) <= julianday(?)",
+        )
+        .bind(&expires_at)
+        .bind(&now)
+        .fetch_one(&mut *tx)
+        .await?;
+        if session_expired {
+            // A daemon/session expiry is already the terminal truth. Cancellation must report that
+            // truth, but it still owns cleanup of rows that were open when the operator pressed
+            // cancel: leaving them actionable would allow a late approval after expiry.
+            let open_payload = serde_json::json!({
+                "expired": true,
+                "approved": false,
+                "reason": "pairing session expired",
+                "cause": "expired",
+            })
+            .to_string();
+            let open_rows = sqlx::query(
+                r#"
+                UPDATE attention_items
+                SET resolved_at = ?, resolution_payload = ?
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NULL
+                  AND json_extract(context_json, '$.pairing_session_id') = ?
+                RETURNING *
+                "#,
+            )
+            .bind(&now)
+            .bind(&open_payload)
+            .bind(pairing_session_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let approved_payload = serde_json::json!({
+                "choice": "Approve pairing",
+                "approved": true,
+                "expired": true,
+                "enrolled": false,
+                "reason": "pairing session expired before enrollment completed",
+                "cause": "expired",
+            })
+            .to_string();
+            let approved_rows = sqlx::query(
+                r#"
+                UPDATE attention_items
+                SET resolution_payload = ?
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NOT NULL
+                  AND json_extract(context_json, '$.pairing_session_id') = ?
+                  AND json_extract(resolution_payload, '$.choice') = 'Approve pairing'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM json_each(attention_items.resolution_payload)
+                    WHERE json_each.key <> 'choice'
+                  )
+                  AND json_extract(resolution_payload, '$.enrolled') IS NULL
+                RETURNING *
+                "#,
+            )
+            .bind(&approved_payload)
+            .bind(pairing_session_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut attention_items = Vec::new();
+            for row in open_rows.into_iter().chain(approved_rows) {
+                attention_items.push(opensui_db::attention_item_from_row(row)?);
+            }
             tx.commit().await?;
             return Ok(ConnectPairingCancellation {
                 status: ConnectPairingCancellationStatus::Expired,
                 cancelled_at: None,
                 enrollment_committed: false,
+                preexisting_terminal: true,
                 device_id: None,
-                attention_items: Vec::new(),
+                attention_items,
             });
         }
 
@@ -587,7 +749,7 @@ impl ConnectRepository {
             r#"
             UPDATE connect_pairing_sessions
             SET cancelled_at = ?, remaining_uses = 0, consumed_at = COALESCE(consumed_at, ?)
-            WHERE id = ? AND cancelled_at IS NULL AND expires_at > ?
+            WHERE id = ? AND cancelled_at IS NULL AND julianday(expires_at) > julianday(?)
             "#,
         )
         .bind(&now)
@@ -661,6 +823,7 @@ impl ConnectRepository {
             status: ConnectPairingCancellationStatus::Cancelled,
             cancelled_at: Some(cancelled_at),
             enrollment_committed: false,
+            preexisting_terminal: false,
             device_id: None,
             attention_items,
         })

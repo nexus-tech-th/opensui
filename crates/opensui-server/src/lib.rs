@@ -3921,6 +3921,10 @@ async fn get_connect_pairing_outcome(
         "cancelled"
     } else if get("enrolled").and_then(Value::as_bool) == Some(true) {
         "enrolled"
+    } else if get("expired").and_then(Value::as_bool) == Some(true)
+        || get("cause").and_then(Value::as_str) == Some("expired")
+    {
+        "expired"
     } else if get("enrolled").and_then(Value::as_bool) == Some(false) {
         if get("reason").and_then(Value::as_str)
             == Some("the phone disconnected before pairing finished")
@@ -3932,8 +3936,6 @@ async fn get_connect_pairing_outcome(
         }
     } else if get("choice").and_then(Value::as_str) == Some("Reject pairing") {
         "rejected"
-    } else if get("expired").and_then(Value::as_bool) == Some(true) {
-        "expired"
     } else if get("choice").and_then(Value::as_str) == Some("Approve pairing") {
         "approved"
     } else {
