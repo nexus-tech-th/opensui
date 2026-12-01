@@ -16,6 +16,17 @@ export function isOpenPrStatus(status: string): boolean {
   return !CLOSED_PR_STATUSES.includes(status.toLowerCase());
 }
 
+/** A stored owner decision means this head no longer needs the owner's first review pass. */
+export function hasRecordedOwnerDecision(pr: ForgePrSummaryDto): boolean {
+  const decision = pr.review_decision?.toLowerCase()
+    ?? (['approved', 'changes_requested'].includes(pr.status.toLowerCase()) ? pr.status.toLowerCase() : null);
+  return decision === 'approved' || decision === 'changes_requested';
+}
+
+export function isPrAwaitingOwnerDecision(pr: ForgePrSummaryDto): boolean {
+  return isOpenPrStatus(pr.status) && !hasRecordedOwnerDecision(pr);
+}
+
 function explicitId(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
@@ -35,9 +46,11 @@ export function resolveReviewBinding(
   if (prId) {
     const pr = forgePrs.find((candidate) => candidate.id === prId);
     if (!pr) return { kind: 'settled', label: 'The linked pull request is not tracked in this workspace. Track it in Needs You before deciding.' };
-    return isOpenPrStatus(pr.status)
-      ? { kind: 'pr', pr }
-      : { kind: 'settled', label: `PR #${pr.number} is already ${pr.status.replaceAll('_', ' ')}.` };
+    if (isPrAwaitingOwnerDecision(pr)) return { kind: 'pr', pr };
+    const settledState = hasRecordedOwnerDecision(pr)
+      ? (pr.review_decision ?? pr.status).replaceAll('_', ' ')
+      : pr.status.replaceAll('_', ' ');
+    return { kind: 'settled', label: `PR #${pr.number} is already ${settledState}.` };
   }
   if (attentionId) return { kind: 'settled', label: 'The linked request is no longer open.' };
   return { kind: 'unbound' };

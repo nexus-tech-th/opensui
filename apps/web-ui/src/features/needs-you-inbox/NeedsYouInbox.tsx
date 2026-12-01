@@ -22,7 +22,7 @@ import {
 import { DropletView } from '../../components/sui-droplet-3d';
 import { PrDecision } from '../../components/review/PrDecision';
 import { PrGuide } from '../../components/review/PrGuide';
-import { isOpenPrStatus } from '../../components/chat/review-binding';
+import { isPrAwaitingOwnerDecision } from '../../components/chat/review-binding';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { Markdown } from '../../components/ui/Markdown';
 import { PanelError } from '../../components/ui/PanelError';
@@ -239,7 +239,7 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {settledDecision ? (
-            <div role="status" className="flex min-h-11 w-full items-center gap-2 rounded-xl bg-good-soft px-3 py-2 text-[13px] font-medium text-good">
+            <div className="flex min-h-11 w-full items-center gap-2 rounded-xl bg-good-soft px-3 py-2 text-[13px] font-medium text-good">
               <CheckCircle2 className="size-4 shrink-0" />
               <span>{settledDecision === 'approve' ? 'Approval recorded.' : 'Change request recorded.'} This card is leaving Needs You.</span>
             </div>
@@ -733,9 +733,9 @@ export function NeedsYouInbox() {
   const filteredAttention = dedupedOpenItems.filter((item) => filter === 'all' || attentionFilterKind(item) === filter);
   const filteredLineActions = lineActions.actions.filter(() => filter === 'all' || filter === 'approvals');
   const filteredSecrets = visibleSecretCards.filter(() => filter === 'all' || filter === 'secrets');
-  const openPrs = state.forgePrs.filter((pr) => isOpenPrStatus(pr.status));
+  const openPrs = state.forgePrs.filter((pr) => isPrAwaitingOwnerDecision(pr));
   const visiblePrs = state.forgePrs
-    .filter((pr) => isOpenPrStatus(pr.status) || settledPrs[pr.id])
+    .filter((pr) => isPrAwaitingOwnerDecision(pr) || settledPrs[pr.id])
     .map((pr, index) => ({ pr, index }))
     .sort((a, b) => prUrgencyRank(a.pr) - prUrgencyRank(b.pr) || a.index - b.index)
     .map((entry) => entry.pr);

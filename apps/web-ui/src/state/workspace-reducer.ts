@@ -217,7 +217,7 @@ export type Action =
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
   | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
-  | { type: 'update-pr-status'; prId: string; status: string }
+  | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string }
   | { type: 'ws-event'; event: WsServerEvent }
   | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
 
@@ -724,10 +724,10 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       };
     case 'set-pr-guide':
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
-    case 'update-pr-status':
+    case 'update-pr-review-decision':
       return {
         ...state,
-        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId ? { ...pr, status: action.status } : pr)),
+        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId ? { ...pr, review_decision: action.reviewDecision } : pr)),
       };
     case 'pairing-outcome':
       return reduceRecoveredPairingOutcome(state, action.outcome);

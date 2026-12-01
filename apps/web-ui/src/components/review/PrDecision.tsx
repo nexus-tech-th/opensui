@@ -114,7 +114,7 @@ export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled
           </button>
         </div>
         {feedback && (
-          <p role={feedback.tone === 'error' ? 'alert' : 'status'} className={`mt-2 rounded-lg px-2.5 py-2 text-xs ${feedback.tone === 'error' ? 'bg-bad-soft text-bad' : 'bg-good-soft text-good'}`}>
+          <p role={feedback.tone === 'error' ? 'alert' : undefined} className={`mt-2 rounded-lg px-2.5 py-2 text-xs ${feedback.tone === 'error' ? 'bg-bad-soft text-bad' : 'bg-good-soft text-good'}`}>
             {feedback.message}
           </p>
         )}
@@ -156,7 +156,7 @@ export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled
       {feedback && (
         <p
           id={feedbackId}
-          role={feedback.tone === 'error' ? 'alert' : 'status'}
+          role={feedback.tone === 'error' ? 'alert' : undefined}
           className={`rounded-lg px-2.5 py-2 text-xs ${feedback.tone === 'error' ? 'bg-bad-soft text-bad' : 'bg-good-soft text-good'}`}
         >
           {feedback.message}

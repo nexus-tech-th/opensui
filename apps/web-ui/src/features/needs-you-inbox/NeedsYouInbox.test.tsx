@@ -381,29 +381,82 @@ describe('honest 60-second PR guide', () => {
 });
 
 describe('pull request decision hierarchy', () => {
-  it('keeps a settled PR visible with its success before removing it', async () => {
+  async function flushReviewMutation() {
+    await act(async () => {
+      for (let index = 0; index < 8; index += 1) await Promise.resolve();
+    });
+  }
+
+  function recordReviewDecision(decision: 'approved' | 'changes_requested') {
+    daemon.data.forgePrs = daemon.data.forgePrs.map((pr) => ({
+      ...pr,
+      status: 'open',
+      review_decision: decision,
+    }));
+    return json({ status: decision });
+  }
+
+  it('keeps approval settled through the timer and a live refresh', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('POST /api/forge/prs/pr_live_7/review', () => json({ status: 'approved' }));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => recordReviewDecision('approved'));
 
-    await renderInbox();
+    const harness = await renderInbox();
     vi.useFakeTimers();
     try {
       fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
-      await act(async () => {
-        for (let index = 0; index < 8; index += 1) await Promise.resolve();
-      });
+      await flushReviewMutation();
 
       const settled = screen.getByRole('article', { name: 'Pull request #7' });
       expect(settled.dataset.settled).toBe('true');
-      expect(screen.getByRole('status').textContent).toContain('Approval recorded. This card is leaving Needs You.');
+      expect(within(settled).getByText('Approval recorded. This card is leaving Needs You.')).toBeTruthy();
+      expect(within(settled).queryByRole('status')).toBeNull();
       expect(screen.queryByRole('button', { name: 'Approve PR #7' })).toBeNull();
 
       act(() => vi.advanceTimersByTime(1_799));
       expect(screen.getByRole('article', { name: 'Pull request #7' })).toBeTruthy();
       act(() => vi.advanceTimersByTime(1));
       expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
+
+      await act(async () => harness.value().refreshWorkspace());
+      expect(harness.value().state.forgePrs[0]).toMatchObject({ status: 'open', review_decision: 'approved' });
+      expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
+      expect(screen.queryByText(/Approval recorded\. This card/)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Approve PR #7' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Request changes' })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a requested-change decision settled through the timer and a live refresh', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => recordReviewDecision('changes_requested'));
+
+    const harness = await renderInbox();
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Request changes' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send change request' }));
+      await flushReviewMutation();
+      expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({ decision: 'request_changes' });
+
+      const settled = screen.getByRole('article', { name: 'Pull request #7' });
+      expect(within(settled).getByText('Change request recorded. This card is leaving Needs You.')).toBeTruthy();
+      expect(within(settled).queryByRole('status')).toBeNull();
+
+      act(() => vi.advanceTimersByTime(1_800));
+      expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
+
+      await act(async () => harness.value().refreshWorkspace());
+      expect(harness.value().state.forgePrs[0]).toMatchObject({ status: 'open', review_decision: 'changes_requested' });
+      expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
+      expect(screen.queryByText(/Change request recorded\. This card/)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Approve PR #7' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Request changes' })).toBeNull();
     } finally {
       vi.useRealTimers();
     }

@@ -781,6 +781,7 @@ export interface ForgePrSummaryDto {
   title: string;
   branch: string;
   status: string;
+  review_decision?: string | null;
   checks_state: string;
   risk_level: string;
   estimated_review_seconds: number;

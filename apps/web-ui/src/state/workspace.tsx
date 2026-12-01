@@ -1738,17 +1738,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return false;
       }
       return runExclusive(`pr:${prId}`, async () => {
-        let status = decision === 'approve' ? 'approved' : 'changes_requested';
+        let reviewDecision = decision === 'approve' ? 'approved' : 'changes_requested';
         if (isLive()) {
           try {
             const reply = await api.reviewForgePr(prId, { decision, comment: comment?.trim() || undefined });
-            status = reply?.status || status;
+            if (reply?.status === 'approved' || reply?.status === 'changes_requested') reviewDecision = reply.status;
           } catch (error) {
             fail(`Review of #${pr.number} was not recorded`, error);
             return false;
           }
         }
-        dispatch({ type: 'update-pr-status', prId, status });
+        dispatch({ type: 'update-pr-review-decision', prId, reviewDecision });
         const verb = decision === 'approve' ? 'Approved' : 'Requested changes on';
         notify(`${isLive() ? '' : 'Demo: '}${verb} #${pr.number} · ${pr.title}`, 'success');
         return true;

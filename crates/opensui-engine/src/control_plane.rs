@@ -110,6 +110,8 @@ pub struct ForgePrDto {
     pub title: String,
     pub branch: String,
     pub status: String,
+    #[ts(optional)]
+    pub review_decision: Option<String>,
     pub checks_state: String,
     pub risk_level: String,
     pub estimated_review_seconds: u32,
@@ -1282,6 +1284,7 @@ impl OrchestratorEngine {
             } else {
                 state.to_ascii_lowercase()
             },
+            review_decision: r.get::<Option<String>, _>("review_decision"),
             checks_state: checks.to_ascii_lowercase(),
             risk_level: risk.into(),
             estimated_review_seconds: secs,

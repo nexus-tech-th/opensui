@@ -379,6 +379,47 @@ async fn review_guide_risk_matches_real_file_evidence() {
 }
 
 #[tokio::test]
+async fn forge_pr_listing_exposes_stored_owner_review_decision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"head-before-owner-review",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+
+    engine
+        .review_forge_pr(&pr.id, "request_changes", Some("Please cover the edge case."))
+        .await
+        .unwrap();
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].status, "open");
+    assert_eq!(
+        listed[0].review_decision.as_deref(),
+        Some("changes_requested"),
+        "the owner decision must survive in the PR summary contract"
+    );
+
+    engine.review_forge_pr(&pr.id, "approve", None).await.unwrap();
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].status, "open");
+    assert_eq!(listed[0].review_decision.as_deref(), Some("approved"));
+}
+
+#[tokio::test]
 async fn takeover_locks_agent_writes_resume_injects_delta_and_checkpoint_restore_is_safe() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");

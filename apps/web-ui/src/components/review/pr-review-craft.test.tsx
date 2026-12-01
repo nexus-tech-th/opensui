@@ -119,6 +119,16 @@ describe('pull request decision craft', () => {
     expect(screen.queryByText(/before approving|safe to merge|not confirmed passing/)).toBeNull();
   });
 
+  it('keeps approval success visual-only so the workspace toast is the single live announcement', async () => {
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => json({ pr_id: 'pr_live_7', decision: 'approve', status: 'approved' }));
+    const harness = await renderLive(<PrDecision pr={pullRequest()} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+    expect(await screen.findByText('Approval recorded.')).toBeTruthy();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(harness.value().state.notices.at(-1)).toMatchObject({ tone: 'success' });
+  });
+
   it('shows a submitting state and inline failure feedback when approval cannot be recorded', async () => {
     let finish!: (response: Response) => void;
     daemon.on('POST /api/forge/prs/pr_live_7/review', () => new Promise<Response>((resolve) => {

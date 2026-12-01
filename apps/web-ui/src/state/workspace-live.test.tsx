@@ -217,7 +217,8 @@ describe('honest approvals', () => {
     expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({ decision: 'approve' });
     expect(daemon.calls.filter((call) => call.path.includes('/resolve'))).toEqual([]);
     expect(harness.value().state.attention).toHaveLength(1);
-    expect(harness.value().state.forgePrs[0].status).toBe('approved');
+    expect(harness.value().state.forgePrs[0].status).toBe('open');
+    expect(harness.value().state.forgePrs[0].review_decision).toBe('approved');
   });
 
   it('leaves a PR untouched when the review is not recorded', async () => {
