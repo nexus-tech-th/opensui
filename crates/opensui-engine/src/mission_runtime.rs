@@ -9,9 +9,10 @@ use opensui_missions::{
     drivers::greenfield::{GreenfieldMilestoneSpec, GreenfieldSliceSpec},
     CrossPlatformParityDriver, ExecutionTelemetry, GreenfieldBuildDriver, LockMode, Mission,
     MissionAttempt, MissionItemStatus, MissionKind, MissionPlan, MissionPlanStatus, MissionStatus,
-    ParityLayer, ParityModuleSpec, PlannedMissionItem, PlaybookIr, PlaybookNodeKind, PlaybookRun,
-    ProviderCapacitySnapshot, StructuredMissionPlan, StuckDetector, TakeoverDelta,
-    TakeoverLeaseStateMachine, TakeoverStatus, ZeroLlmGitWatcher,
+    ParityLayer, ParityModuleSpec, PlannedMissionItem, PlaybookIr, PlaybookNodeKind,
+    PlaybookNodeStatus, PlaybookRun, PlaybookRunStatus, ProviderCapacitySnapshot,
+    StructuredMissionPlan, StuckDetector, TakeoverDelta, TakeoverLeaseStateMachine, TakeoverStatus,
+    ZeroLlmGitWatcher,
 };
 use opensui_protocol::{
     AttentionKind, CreatedBy, DelegateTaskRequest, DelegationMode, DelegationRole, IsolationMode,
@@ -23,6 +24,8 @@ use sqlx::Row;
 
 use crate::error::{EngineError, EngineResult};
 use crate::orchestrator::OrchestratorEngine;
+
+const WAITING_HUMAN_RESUME_NOTE: &str = "WAITING_HUMAN nodes keep waiting; resume does not create another attention item or attempt. Applying a gate's resolution to the run is not implemented yet (pre-existing gap); resume returns such a run unchanged.";
 
 pub fn initial_plan_for_mission(
     mission: &Mission,
@@ -1156,12 +1159,41 @@ impl OrchestratorEngine {
             .await?
             .ok_or_else(|| EngineError::InvalidState("playbook not found".into()))?;
         let markdown: String = row.get("markdown");
-        let ir = if let Some(ir_value) = body.get("ir") {
-            serde_json::from_value::<PlaybookIr>(ir_value.clone())?
+        let redaction = self.redaction();
+        if body
+            .get("inputs")
+            .is_some_and(|inputs| opensui_vault::contains_raw_secret_field(inputs, redaction))
+            || body
+                .get("ir")
+                .is_some_and(|ir| opensui_vault::contains_raw_secret_field(ir, redaction))
+        {
+            return Err(EngineError::InvalidState(
+                "invalid playbook run payload: sensitive values must use vault secret references (opensui-secret://... or sec_...), never raw secrets".into(),
+            ));
+        }
+        let resume_run_id = body.get("run_id").and_then(Value::as_str);
+        let ir = if resume_run_id.is_some() {
+            None
         } else {
-            PlaybookIr::from_markdown(&markdown).map_err(EngineError::Mission)?
+            let ir = if let Some(ir_value) = body.get("ir") {
+                serde_path_to_error::deserialize::<_, PlaybookIr>(ir_value.clone()).map_err(|error| {
+                    let path = error.path().to_string();
+                    let path = if path.is_empty() {
+                        "ir".to_string()
+                    } else {
+                        format!("ir.{path}")
+                    };
+                    EngineError::InvalidState(format!(
+                        "invalid playbook IR at `{}`",
+                        redaction.redact_text(&path)
+                    ))
+                })?
+            } else {
+                PlaybookIr::from_markdown(&markdown).map_err(EngineError::Mission)?
+            };
+            ir.validate().map_err(EngineError::Mission)?;
+            Some(ir)
         };
-        ir.validate().map_err(EngineError::Mission)?;
         // Validate `thread_id` upfront BEFORE creating durable playbook state or running any
         // node so forged/nonexistent IDs (including `"system"`) always fail closed immediately.
         let validated_thread = match body.get("thread_id") {
@@ -1180,31 +1212,121 @@ impl OrchestratorEngine {
                 ));
             }
         };
-        let redaction = self.redaction();
         let inputs = body
             .get("inputs")
             .and_then(Value::as_object)
             .map(|obj| {
                 obj.iter()
-                    .map(|(k, v)| (k.clone(), redact_json_value(redaction, v)))
+                    .map(|(k, v)| (redaction.redact_text(k), redact_json_value(redaction, v)))
                     .collect::<BTreeMap<_, _>>()
             })
             .unwrap_or_default();
         let now = Utc::now();
-        let (mut run, initial_steps) = if let Some(run_id) =
-            body.get("run_id").and_then(Value::as_str)
-        {
+        let mut pending_human = Vec::new();
+        let mut waiting_resume_note = false;
+        let (mut run, initial_steps) = if let Some(run_id) = resume_run_id {
             let mut restored = self.mission_repo.get_playbook_run(run_id).await?;
-            let steps = restored
-                .emit_ready_steps(true, now)
-                .map_err(EngineError::Mission)?;
+            // Conservative resume recovery policy: only RUNNING and WAITING_HUMAN runs
+            // are resumable. Terminal or otherwise non-resumable runs return a
+            // non-echoing conflict and are unchanged. PENDING nodes are emitted
+            // normally. READY/RUNNING nodes are uncertain because they may have
+            // partially run; they are never re-executed. Each is failed with
+            // "interrupted before completion; it may have partially run — check its
+            // effects and start a new run", and the run is FAILED with that error. A
+            // legacy empty-command verify node instead fails closed with
+            // "verification not configured" because there is nothing to execute.
+            // WAITING_HUMAN nodes keep waiting; resume does not create another
+            // attention item or attempt. Applying a gate's resolution to the run is
+            // not implemented yet (pre-existing gap); resume returns such a run
+            // unchanged. No downstream steps are emitted for a failed run.
+            if !matches!(
+                restored.status,
+                PlaybookRunStatus::Running | PlaybookRunStatus::WaitingHuman
+            ) {
+                return Err(EngineError::Conflict(
+                    "playbook run is terminal or non-resumable and cannot be resumed".into(),
+                ));
+            }
+            let uncertain_nodes = restored
+                .ir
+                .nodes
+                .keys()
+                .filter(|node_id| {
+                    matches!(
+                        restored.node_states.get(*node_id).map(|state| state.status),
+                        Some(PlaybookNodeStatus::Ready | PlaybookNodeStatus::Running)
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let interrupted_error = "interrupted before completion; it may have partially run — check its effects and start a new run";
+            let failures = uncertain_nodes
+                .iter()
+                .map(|node_id| {
+                    let legacy_empty_verify = matches!(
+                        restored.ir.nodes.get(node_id).map(|node| &node.kind),
+                        Some(PlaybookNodeKind::ClosedLoopVerify(config))
+                            if config.commands.iter().all(|command| command.trim().is_empty())
+                    );
+                    (
+                        node_id.clone(),
+                        if legacy_empty_verify {
+                            "verification not configured"
+                        } else {
+                            interrupted_error
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !failures.is_empty() {
+                for (node_id, error) in &failures {
+                    restored
+                        .fail_node_terminal(node_id, *error, now)
+                        .map_err(EngineError::Mission)?;
+                }
+                let run_error = failures[0].1;
+                self.mission_repo
+                    .update_playbook_run(&restored, Some(run_error))
+                    .await?;
+                return Err(EngineError::InvalidState(run_error.into()));
+            }
+            pending_human.extend(
+                restored
+                    .ir
+                    .nodes
+                    .keys()
+                    .filter(|node_id| {
+                        matches!(
+                            restored.node_states.get(*node_id).map(|state| state.status),
+                            Some(PlaybookNodeStatus::WaitingHuman)
+                        )
+                    })
+                    .cloned(),
+            );
+            waiting_resume_note = !pending_human.is_empty();
+            let has_pending_nodes = restored
+                .node_states
+                .values()
+                .any(|state| state.status == PlaybookNodeStatus::Pending);
+            let steps = if has_pending_nodes {
+                restored
+                    .emit_ready_steps(true, now)
+                    .map_err(EngineError::Mission)?
+            } else {
+                Vec::new()
+            };
             (restored, steps)
         } else {
             let mission_id = body
                 .get("mission_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let (run, steps) = PlaybookRun::start(ir, inputs, now).map_err(EngineError::Mission)?;
+            let (run, steps) = PlaybookRun::start(
+                ir.expect("new playbook runs require validated IR"),
+                inputs,
+                now,
+            )
+            .map_err(EngineError::Mission)?;
             self.mission_repo
                 .insert_playbook_run(
                     mission_id.as_deref(),
@@ -1215,9 +1337,10 @@ impl OrchestratorEngine {
             (run, steps)
         };
         let mut executed = Vec::new();
-        let mut pending_human = Vec::new();
+        let mut processed_steps = false;
         let mut steps: VecDeque<_> = initial_steps.into_iter().collect();
         while let Some(step) = steps.pop_front() {
+            processed_steps = true;
             run.mark_started(&step.node_id, Utc::now())
                 .map_err(EngineError::Mission)?;
             let node = run
@@ -1270,10 +1393,8 @@ impl OrchestratorEngine {
                         .iter()
                         .chain(step.inputs.iter().map(|(k, pv)| (k, &pv.value)))
                     {
-                        if let Some(raw_ref) =
-                            v.as_str().and_then(|s| s.strip_prefix("opensui-secret://"))
+                        if let Some(secret_id) = v.as_str().and_then(opensui_vault::vault_secret_ref_id)
                         {
-                            let secret_id = raw_ref.trim();
                             if !secret_id.is_empty() {
                                 let resolved = self
                                     .vault()
@@ -1290,9 +1411,28 @@ impl OrchestratorEngine {
                             }
                         }
                     }
+                    let commands: Vec<&String> = config
+                        .commands
+                        .iter()
+                        .filter(|command| !command.trim().is_empty())
+                        .collect();
+                    if commands.is_empty() {
+                        run.fail_node_terminal(
+                            &step.node_id,
+                            "verification not configured",
+                            Utc::now(),
+                        )
+                        .map_err(EngineError::Mission)?;
+                        self.mission_repo
+                            .update_playbook_run(&run, Some("verification not configured"))
+                            .await?;
+                        return Err(EngineError::InvalidState(
+                            "verification not configured".into(),
+                        ));
+                    }
                     let mut all = true;
                     let mut summaries = Vec::new();
-                    for command in &config.commands {
+                    for command in commands {
                         let outcome = crate::verifier::ClosedLoopVerifier::run_with_env(
                             &workdir,
                             command,
@@ -1324,10 +1464,12 @@ impl OrchestratorEngine {
                             summaries.join("; ")
                         )));
                     }
-                    let outputs = port_outputs(
-                        &node,
-                        json!({"passed": true, "summary": summaries.join("; ")}),
-                    );
+                    let output_value = json!({
+                        "passed": true,
+                        "summary": summaries.join("; "),
+                        "verification_configured": true,
+                    });
+                    let outputs = port_outputs(&node, output_value);
                     steps.extend(
                         run.complete_node(&step.node_id, outputs, Utc::now())
                             .map_err(EngineError::Mission)?,
@@ -1384,15 +1526,21 @@ impl OrchestratorEngine {
             }
             self.mission_repo.update_playbook_run(&run, None).await?;
         }
-        self.mission_repo.update_playbook_run(&run, None).await?;
-        Ok(json!({
+        if processed_steps {
+            self.mission_repo.update_playbook_run(&run, None).await?;
+        }
+        let mut response = json!({
             "run_id": run.id,
             "status": run.status.as_str(),
             "executed_nodes": executed,
             "waiting_human_nodes": pending_human,
             "outputs": run.outputs,
             "checkpoint": run.checkpoint(Utc::now()).map_err(EngineError::Mission)?,
-        }))
+        });
+        if waiting_resume_note {
+            response["note"] = json!(WAITING_HUMAN_RESUME_NOTE);
+        }
+        Ok(response)
     }
 }
 
@@ -1433,7 +1581,7 @@ fn redact_json_value(redaction: &opensui_vault::RedactionRegistry, value: &Value
         ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), redact_json_value(redaction, v)))
+                .map(|(k, v)| (redaction.redact_text(k), redact_json_value(redaction, v)))
                 .collect(),
         ),
         other => other.clone(),
@@ -1450,6 +1598,16 @@ mod tests {
         RelationshipToParent, RuntimeInstructionsProfile, SuiDropletConfig,
     };
     use opensui_vault::RedactionRegistry;
+
+    #[test]
+    fn redact_json_value_redacts_secret_shaped_object_keys() {
+        let redaction = RedactionRegistry::new();
+        let key = "\x78oxb-123456789012-123456789012-abcdefghijklmn";
+        let redacted = redact_json_value(&redaction, &json!({ key: { "nested": "ok" } }));
+        let object = redacted.as_object().unwrap();
+        assert!(!object.contains_key(key));
+        assert!(object.contains_key("[REDACTED_SECRET]"));
+    }
 
     /// P1 R3d regression: duplicate FAILED reconciliation after the retry increment must
     /// NEVER overwrite the READY item back to FAILED. First racer at retry_count = 2

@@ -354,6 +354,20 @@ describe('calm authoring disclosure', () => {
     expect(body.slug).toBe('custom-slug');
     expect(body.markdown).toContain('"id": "custom-slug"');
   });
+
+  it('surfaces the missing verification command when the starter playbook is saved unchanged', async () => {
+    daemon.on('GET /api/playbooks', () => json([]));
+    daemon.on('POST /api/playbooks', () => json(playbook({
+      is_valid: false,
+      validation_error: "playbook error: closed-loop verify node 'verify': verification not configured",
+    })));
+    const harness = await renderLive(<PlaybooksView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Start from the template' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Save playbook' }));
+
+    await waitFor(() => expect(harness.value().state.notices.some((notice) => notice.message.includes('Add at least one verification command.'))).toBe(true));
+    expect(harness.value().state.notices.some((notice) => /no valid PIR block was found/i.test(notice.message))).toBe(false);
+  });
 });
 
 describe('interactive playbook runner', () => {
@@ -438,19 +452,25 @@ describe('interactive playbook runner', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
     fireEvent.change(screen.getByLabelText(/JSON inputs/), {
-      target: { value: '{"token_budget":4096,"max_tokens":2048,"secretary_name":"Mizu","password_hint":"ask Kori","note":"Bearer authentication is disabled"}' },
+      // Credential words inside key names are ordinary. Bearer/Basic prose is not: intake is strict by
+      // policy (docs/testing/playbook-secret-guard-vectors.json), so it is covered by the rejection test.
+      target: { value: '{"token_budget":4096,"max_tokens":2048,"secretary_name":"Mizu","password_hint":"ask Kori","note":"rotate the deploy key weekly"}' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1));
   });
 
   it('keeps invalid playbooks disabled with an honest PIR graph hint', async () => {
-    daemon.on('GET /api/playbooks', () => json([playbook({ id: 'pb_invalid', is_valid: false })]));
+    daemon.on('GET /api/playbooks', () => json([playbook({
+      id: 'pb_invalid',
+      is_valid: false,
+      validation_error: "playbook error: closed-loop verify node 'verify': verification not configured",
+    })]));
     await renderLive(<PlaybooksView />);
 
     const button = await screen.findByRole('button', { name: 'Run playbook' });
     expect(button).toHaveProperty('disabled', true);
-    expect(screen.getByText(/Needs a valid PIR graph/)).toBeTruthy();
+    expect(screen.getByText('Add at least one verification command.')).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/playbooks/pb_invalid/run')).toHaveLength(0);
   });
 
@@ -467,15 +487,31 @@ describe('interactive playbook runner', () => {
     await renderLive(<PlaybooksView />);
     fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
     const inputs = screen.getByLabelText(/JSON inputs/);
-    fireEvent.change(inputs, { target: { value: '{"api_key":"opensui-secret://sec_123"}' } });
+    fireEvent.change(inputs, { target: { value: '{"deploy_token":"opensui-secret://sec_123","token_budget":5000,"max_tokens":8000,"secretary_name":"Ada","password_hint":"trail","note":"deployment notes"}' } });
     fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
     expect(await screen.findByText('Run run_first')).toBeTruthy();
 
     // Now supply a raw secret -> blocked client-side AND stale prior run report is cleared.
-    fireEvent.change(inputs, { target: { value: '{"api_key":"raw-secret-token-value"}' } });
+    fireEvent.change(inputs, { target: { value: '{"deploy_token":"raw-secret-token-value"}' } });
     fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.queryByText('Run run_first')).toBeNull();
+    expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
+
+    // Strict intake has no prose exceptions for authorization-shaped values.
+    fireEvent.change(inputs, { target: { value: '{"note":"Bearer authentication"}' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
+    const authAlert = await screen.findByRole('alert');
+    expect(authAlert.textContent).toContain('Authorization credential');
+    expect(authAlert.textContent).not.toContain('Bearer authentication');
+    expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
+
+    // A secret-shaped key is reported without echoing that key back into the DOM.
+    fireEvent.change(inputs, { target: { value: '{"sk-1234567890abcdef":"ordinary"}' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
+    const keyAlert = await screen.findByRole('alert');
+    expect(keyAlert.textContent).toContain('a secret-shaped key');
+    expect(keyAlert.textContent).not.toContain('sk-1234567890abcdef');
     expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
   });
 });

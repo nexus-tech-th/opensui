@@ -72,31 +72,82 @@ function RunReport({ result }: { result: PlaybookRunResponseDto }) {
   );
 }
 
-// A UX guard only: the daemon enforces the same rule. A key is sensitive when its last word (or last
-// two words) names a credential, in any casing or separator style: `deploy_token`, `client_secret`,
-// `githubToken`, `X-Api-Key` and `aws_secret_access_key` are caught, while `token_budget`,
-// `max_tokens`, `secretary_name` and `password_hint` are ordinary inputs.
+const SECRET_VALUE_SHAPE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})/i;
+const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/;
+const MCP_TOKEN_SHAPE = /\bmcp_tok_[0-9a-f]{32}\b/;
+const PSK_SHAPE = /\bpsk=[^\s&]+/i;
+const AUTH_CREDENTIAL = /\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})/gi;
 const SENSITIVE_LAST_WORDS = new Set(['secret', 'secrets', 'token', 'password', 'passwd', 'pwd', 'credential', 'credentials', 'authorization', 'cookie', 'bearer', 'apikey']);
-const SENSITIVE_LAST_PAIRS = new Set(['api key', 'access key', 'private key', 'secret key', 'session key']);
-const SENSITIVE_INPUT_KEY = {
-  test(key: string): boolean {
-    const words = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-    if (words.length === 0) return false;
-    const last = words[words.length - 1];
-    return SENSITIVE_LAST_WORDS.has(last) || (words.length > 1 && SENSITIVE_LAST_PAIRS.has(`${words[words.length - 2]} ${last}`));
-  },
-};
-// Bearer/Basic only counts when what follows looks like a credential (long, letters and digits), so
-// prose such as "Bearer authentication is disabled" is not mistaken for one.
-const SENSITIVE_INPUT_VALUE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|xoxe\.xox[a-z]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:bearer|basic)\s+(?=[A-Za-z0-9._~+/=-]*\d)(?=[A-Za-z0-9._~+/=-]*[A-Za-z])[A-Za-z0-9._~+/=-]{16,})/i;
+const SENSITIVE_LAST_PAIRS = new Set(['api key', 'access key', 'private key', 'secret key', 'session key', 'client secret', 'refresh token', 'access token']);
+const SENSITIVE_COMPACT_KEYS = new Set(['apikey', 'accesskey', 'privatekey', 'sessionkey', 'clientsecret', 'accesstoken', 'refreshtoken']);
 
-function isVaultRef(value: unknown): boolean {
-  return typeof value === 'string' && /^(?:opensui-secret:\/\/|sec_)/.test(value.trim());
+function keyWords(key: string): string[] {
+  return key
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+export function isSensitiveInputKey(key: string): boolean {
+  const words = keyWords(key);
+  const last = words.at(-1) ?? '';
+  const pair = words.slice(-2).join(' ');
+  const compact = key.replace(/[^a-z0-9]/gi, '').toLowerCase();
+  return SENSITIVE_LAST_WORDS.has(last) || SENSITIVE_LAST_PAIRS.has(pair) || SENSITIVE_COMPACT_KEYS.has(compact);
+}
+
+function stripTrailingSentencePunctuation(token: string): string {
+  return token.replace(/[.,;:!?)\]}'"]+$/u, '');
+}
+
+function isPlaceholderCredentialToken(token: string): boolean {
+  if (token.toLowerCase() === 'token') return true;
+  if (token.length >= 8 && new Set(token).size === 1) return true;
+  return (
+    (token.startsWith('${') && token.endsWith('}')) ||
+    (token.startsWith('<') && token.endsWith('>')) ||
+    (token.startsWith('{{') && token.endsWith('}}')) ||
+    (token.startsWith('%') && token.endsWith('%') && token.length > 2) ||
+    (token.startsWith('$') && token.length > 1 && /^[A-Za-z0-9_]+$/.test(token.slice(1)))
+  );
+}
+
+function usableAuthorizationToken(rawToken: string): boolean {
+  const token = stripTrailingSentencePunctuation(rawToken);
+  return token.length >= 8 && !isPlaceholderCredentialToken(token);
+}
+
+function hasAuthorizationCredentialShape(value: string): boolean {
+  AUTH_CREDENTIAL.lastIndex = 0;
+  for (let auth = AUTH_CREDENTIAL.exec(value); auth; auth = AUTH_CREDENTIAL.exec(value)) {
+    if (usableAuthorizationToken(auth[1])) return true;
+  }
+  return false;
+}
+
+// Intake is intentionally strict and has no prose exceptions: any Bearer/Basic token
+// of at least eight credential characters is rejected unless it is a placeholder.
+export function hasSecretShape(value: string): boolean {
+  return SECRET_VALUE_SHAPE.test(value) || JWT_SHAPE.test(value) || MCP_TOKEN_SHAPE.test(value) || PSK_SHAPE.test(value) || hasAuthorizationCredentialShape(value);
+}
+
+function vaultSecretRefId(value: string): string | null {
+  const trimmed = value.trim();
+  const id = trimmed.startsWith('opensui-secret://') ? trimmed.slice('opensui-secret://'.length) : trimmed.startsWith('sec_') ? trimmed : null;
+  if (id === null || id.length === 0 || id === 'sec_' || id.length > 128 || !/^[A-Za-z0-9_.-]+$/.test(id)) return null;
+  return id;
+}
+
+export function isVaultRef(value: unknown): boolean {
+  return typeof value === 'string' && vaultSecretRefId(value) !== null;
 }
 
 function findRawSecretInInputs(value: unknown): string | null {
   if (typeof value === 'string') {
-    if (!isVaultRef(value) && SENSITIVE_INPUT_VALUE.test(value)) return 'raw credential value';
+    if (!isVaultRef(value) && hasAuthorizationCredentialShape(value)) return 'looks like an Authorization credential; use a vault reference or rephrase';
+    if (!isVaultRef(value) && hasSecretShape(value)) return 'raw credential value; use a vault reference';
     return null;
   }
   if (Array.isArray(value)) {
@@ -108,9 +159,8 @@ function findRawSecretInInputs(value: unknown): string | null {
   }
   if (isRecord(value)) {
     for (const [key, entry] of Object.entries(value)) {
-      if (SENSITIVE_INPUT_KEY.test(key) && !isVaultRef(entry)) {
-        return `field "${key}"`;
-      }
+      if (hasSecretShape(key)) return 'a secret-shaped key';
+      if (isSensitiveInputKey(key) && !isVaultRef(entry)) return `field "${key}"`;
       const hit = findRawSecretInInputs(entry);
       if (hit) return hit;
     }
@@ -139,7 +189,11 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
             <CirclePlay className="size-4" />
             Run playbook
           </button>
-          <span id={runHintId} className="hint max-w-full">Needs a valid PIR graph before the daemon can run it.</span>
+          <span id={runHintId} className="hint max-w-full">
+            {playbook.validation_error?.includes('verification not configured')
+              ? 'Add at least one verification command.'
+              : 'Needs a valid PIR graph before the daemon can run it.'}
+          </span>
         </div>
       </div>
     );

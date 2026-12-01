@@ -37,8 +37,13 @@ function countdownReset(iso: string | null | undefined, now: number): string {
   return `Resets in ${s}s`;
 }
 
-/** The reserve the router actually enforces: an account reserve of 0 means "use the policy reserve". */
+/**
+ * The reserve the router actually enforces. Prefer the daemon's own effective value; older daemons
+ * only send the account reserve, where 0 means "use the policy reserve".
+ */
 function effectiveReservePct(quota: QuotaProviderLimitDto, globalReservePct: number | null): number {
+  const reported = quota.effective_human_reserve_pct;
+  if (typeof reported === 'number' && Number.isFinite(reported)) return clampPct(reported);
   const own = clampPct(quota.human_reserve_pct);
   return own > 0 ? own : clampPct(globalReservePct ?? 0);
 }

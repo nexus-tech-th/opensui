@@ -24,6 +24,7 @@ function quotaLimit(accountId: string, usedPct: number, overrides: Record<string
     used_pct: usedPct,
     remaining_pct: 100 - usedPct,
     human_reserve_pct: 20,
+    effective_human_reserve_pct: 20,
     burn_rate_pct_per_hour: 1,
     reset_at: null,
     status: 'ok',

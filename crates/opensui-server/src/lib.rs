@@ -2241,10 +2241,16 @@ async fn run_playbook(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
-    if contains_raw_secret_field(&body, state.engine.redaction()) {
+    if body
+        .get("inputs")
+        .is_some_and(|inputs| contains_raw_secret_field(inputs, state.engine.redaction()))
+        || body
+            .get("ir")
+            .is_some_and(|ir| contains_raw_secret_field(ir, state.engine.redaction()))
+    {
         return Err((
             StatusCode::BAD_REQUEST,
-            "playbook inputs must use vault secret references (opensui-secret://...), never raw secrets"
+            "playbook run payload must use vault secret references (opensui-secret://... or sec_...), never raw secrets"
                 .into(),
         ));
     }
@@ -3606,6 +3612,8 @@ fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String
     {
         StatusCode::CONFLICT
     } else if lower.contains("invalid")
+        || lower.contains("validation failed")
+        || lower.contains("playbook error:")
         || lower.contains("cannot")
         || lower.contains("requires")
         || lower.contains("denied")
@@ -3617,133 +3625,8 @@ fn api_err(state: &AppState, err: impl std::fmt::Display) -> (StatusCode, String
     (status, redacted)
 }
 
-fn normalize_secret_key(key: &str) -> String {
-    let chars: Vec<char> = key.chars().collect();
-    let mut out = String::with_capacity(key.len() + 4);
-    let mut prev_underscore = true;
-    for (i, &ch) in chars.iter().enumerate() {
-        if ch == '-' || ch == '_' || ch == '.' || ch.is_whitespace() {
-            if !prev_underscore {
-                out.push('_');
-                prev_underscore = true;
-            }
-            continue;
-        }
-        if ch.is_ascii_uppercase() && i > 0 {
-            let prev = chars[i - 1];
-            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
-            if (prev.is_ascii_lowercase()
-                || prev.is_ascii_digit()
-                || (prev.is_ascii_uppercase() && next_lower))
-                && !prev_underscore
-            {
-                out.push('_');
-            }
-        }
-        out.push(ch.to_ascii_lowercase());
-        prev_underscore = false;
-    }
-    out.trim_matches('_').to_string()
-}
-
-fn is_sensitive_secret_key(key: &str) -> bool {
-    let normalized = normalize_secret_key(key);
-    let compact: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    matches!(
-        normalized.as_str(),
-        "secret"
-            | "api_key"
-            | "apikey"
-            | "password"
-            | "passwd"
-            | "pwd"
-            | "token"
-            | "access_token"
-            | "refresh_token"
-            | "id_token"
-            | "auth_token"
-            | "client_secret"
-            | "private_key"
-            | "authorization"
-            | "cookie"
-            | "set_cookie"
-            | "bearer"
-            | "credential"
-            | "credentials"
-    ) || matches!(
-        compact.as_str(),
-        "secret"
-            | "apikey"
-            | "password"
-            | "passwd"
-            | "pwd"
-            | "token"
-            | "accesstoken"
-            | "refreshtoken"
-            | "idtoken"
-            | "authtoken"
-            | "clientsecret"
-            | "privatekey"
-            | "authorization"
-            | "cookie"
-            | "setcookie"
-            | "bearer"
-            | "credential"
-            | "credentials"
-    ) || normalized.ends_with("_secret")
-        || normalized.ends_with("_token")
-        || normalized.ends_with("_password")
-        || normalized.ends_with("_passwd")
-        || normalized.ends_with("_api_key")
-        || normalized.ends_with("_apikey")
-        || normalized.ends_with("_private_key")
-        || normalized.ends_with("_cookie")
-        || normalized.ends_with("_bearer")
-        || compact.ends_with("secret")
-        || compact.ends_with("token")
-        || compact.ends_with("password")
-        || compact.ends_with("passwd")
-        || compact.ends_with("apikey")
-        || compact.ends_with("privatekey")
-        || compact.ends_with("cookie")
-        || compact.ends_with("bearer")
-}
-
-fn is_vault_secret_ref(s: &str) -> bool {
-    let trimmed = s.trim();
-    let id = trimmed
-        .strip_prefix("opensui-secret://")
-        .or_else(|| trimmed.strip_prefix("sec_"));
-    let Some(id) = id else {
-        return false;
-    };
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-}
-
 fn contains_raw_secret_field(value: &Value, redaction: &opensui_vault::RedactionRegistry) -> bool {
-    match value {
-        Value::String(s) => redaction.contains_secret_shape(s),
-        Value::Object(map) => map.iter().any(|(key, val)| {
-            let sensitive = is_sensitive_secret_key(key);
-            let exempt = val
-                .as_str()
-                .map(|s| is_vault_secret_ref(s) && !redaction.contains_secret_shape(s))
-                .unwrap_or(false);
-            (sensitive && !exempt) || contains_raw_secret_field(val, redaction)
-        }),
-        Value::Array(items) => items
-            .iter()
-            .any(|item| contains_raw_secret_field(item, redaction)),
-        _ => false,
-    }
+    opensui_vault::contains_raw_secret_field(value, redaction)
 }
 
 async fn list_missions(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {

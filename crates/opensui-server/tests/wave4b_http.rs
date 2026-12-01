@@ -1036,6 +1036,63 @@ async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
     let pb: Value = serde_json::from_str(&pb_text).unwrap();
     let pb_id = pb["id"].as_str().unwrap();
 
+    for reference in [format!("opensui-secret://{secret_id}"), secret_id.to_string()] {
+        let (status, run_text, _) = request(
+            &fixture.router,
+            Method::POST,
+            &format!("/api/playbooks/{pb_id}/run"),
+            &bearer(),
+            Some(json!({
+                "repo_path": fixture.repo_path,
+                "inputs": { "deploy_token": reference },
+                "ir": {
+                    "id": pb_id,
+                    "version": "1",
+                    "inputs": [],
+                    "nodes": {
+                        "verify": {
+                            "id": "verify",
+                            "kind": {
+                                "type": "closed_loop_verify",
+                                "config": {
+                                    "commands": ["test -n \"$OPENSUI_SECRET_DEPLOY_TOKEN\" && test \"${#OPENSUI_SECRET_DEPLOY_TOKEN}\" -eq 33 && echo \"seen=$OPENSUI_SECRET_DEPLOY_TOKEN\""]
+                                }
+                            }
+                        }
+                    },
+                    "edges": []
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "playbook run failed: {run_text}");
+        assert!(
+            !run_text.contains(secret_val),
+            "raw secret leaked in playbook response: {run_text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn playbook_run_rejects_raw_secret_inputs_over_http_without_echo() {
+    let fixture = fixture().await;
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "raw-input-rejection",
+            "title": "Raw Input Rejection",
+            "markdown": "# Raw Input Rejection\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+    let raw = "plain-http-secret-input-7788";
+
     let (status, run_text, _) = request(
         &fixture.router,
         Method::POST,
@@ -1043,20 +1100,16 @@ async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
         &bearer(),
         Some(json!({
             "repo_path": fixture.repo_path,
-            "inputs": { "deploy_token": format!("opensui-secret://{secret_id}") },
+            "inputs": { "nested": { "deployToken": raw } },
             "ir": {
                 "id": pb_id,
                 "version": "1",
                 "inputs": [],
+                "policies": { "secret_scopes": ["deploy"] },
                 "nodes": {
-                    "verify": {
-                        "id": "verify",
-                        "kind": {
-                            "type": "closed_loop_verify",
-                            "config": {
-                                "commands": ["test -n \"$OPENSUI_SECRET_DEPLOY_TOKEN\" && test \"${#OPENSUI_SECRET_DEPLOY_TOKEN}\" -eq 33 && echo \"seen=$OPENSUI_SECRET_DEPLOY_TOKEN\""]
-                            }
-                        }
+                    "work": {
+                        "id": "work",
+                        "kind": { "type": "delegated_agents", "config": {} }
                     }
                 },
                 "edges": []
@@ -1064,11 +1117,211 @@ async fn playbook_verify_redeems_opensui_secret_uri_into_redacted_env() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "playbook run failed: {run_text}");
-    assert!(
-        !run_text.contains(secret_val),
-        "raw secret leaked in playbook response: {run_text}"
+    assert_eq!(status, StatusCode::BAD_REQUEST, "raw input must fail: {run_text}");
+    assert!(run_text.contains("vault secret references"));
+    assert!(!run_text.contains(raw), "error echoed raw input: {run_text}");
+}
+
+#[tokio::test]
+async fn playbook_run_rejects_secret_shaped_inline_ir_over_http_without_echo() {
+    let fixture = fixture().await;
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "inline-ir-secret-rejection",
+            "title": "Inline IR Secret Rejection",
+            "markdown": "# Inline IR Secret Rejection\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+
+    for raw in [
+        "sk-1234567890abcdef",
+        "Bearer qzwfjrlpxvmc",
+        "basic QZWFJRLPXVMC",
+    ] {
+        for commands in [
+            json!([format!("true # {raw}")]),
+            json!(raw),
+        ] {
+            let (status, run_text, _) = request(
+                &fixture.router,
+                Method::POST,
+                &format!("/api/playbooks/{pb_id}/run"),
+                &bearer(),
+                Some(json!({
+                    "repo_path": fixture.repo_path,
+                    "ir": {
+                        "id": pb_id,
+                        "version": "1",
+                        "inputs": [],
+                        "nodes": {
+                            "verify": {
+                                "id": "verify",
+                                "kind": {
+                                    "type": "closed_loop_verify",
+                                    "config": { "commands": commands }
+                                }
+                            }
+                        },
+                        "edges": []
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "inline secret must fail: {run_text}");
+            assert!(run_text.contains("vault secret references"));
+            assert!(!run_text.contains(raw), "error echoed inline secret: {run_text}");
+        }
+    }
+    let run_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_runs")
+        .fetch_one(fixture.engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(run_count, 0, "rejected inline IR must never persist runs");
+}
+
+#[tokio::test]
+async fn terminal_playbook_run_resume_is_a_non_mutating_409() {
+    let fixture = fixture().await;
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "terminal-resume-conflict",
+            "title": "Terminal Resume Conflict",
+            "markdown": "# Terminal Resume Conflict
+        "
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create playbook failed: {pb_text}"
     );
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    let pb_id = pb["id"].as_str().unwrap();
+    let (status, run_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({
+            "repo_path": fixture.repo_path,
+            "ir": {
+                "id": pb_id,
+                "version": "1",
+                "inputs": [],
+                "nodes": {
+                    "verify": {
+                        "id": "verify",
+                        "kind": { "type": "closed_loop_verify", "config": { "commands": ["true"] } },
+                        "output_ports": [{ "name": "evidence", "port_type": "report" }]
+                    }
+                },
+                "edges": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "initial run failed: {run_text}");
+    let run: Value = serde_json::from_str(&run_text).unwrap();
+    assert_eq!(run["status"], "COMPLETED");
+    let run_id = run["run_id"].as_str().unwrap();
+    let before: (String, String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, checkpoint_json, outputs_json, error, finished_at FROM playbook_runs WHERE id = ?",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+
+    let (status, resume_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({ "run_id": run_id })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "terminal resume must conflict: {resume_text}"
+    );
+    assert!(resume_text.contains("terminal or non-resumable"));
+    let after: (String, String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, checkpoint_json, outputs_json, error, finished_at FROM playbook_runs WHERE id = ?",
+    )
+    .bind(run_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(after, before, "terminal resume must change nothing");
+}
+
+#[tokio::test]
+async fn invalid_stored_playbook_run_is_a_validation_400_with_actionable_detail() {
+    let fixture = fixture().await;
+    let ir = json!({
+        "id": "empty-verify-template",
+        "version": "1",
+        "inputs": [],
+        "nodes": {
+            "verify": {
+                "id": "verify",
+                "kind": {
+                    "type": "closed_loop_verify",
+                    "config": { "commands": [] }
+                }
+            }
+        },
+        "edges": []
+    });
+    let markdown = format!(
+        "# Empty Verify Template\n\n```json opensui-pir\n{}\n```\n",
+        serde_json::to_string_pretty(&ir).unwrap()
+    );
+    let (status, pb_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({
+            "slug": "empty-verify-template",
+            "title": "Empty Verify Template",
+            "markdown": markdown
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create playbook failed: {pb_text}");
+    let pb: Value = serde_json::from_str(&pb_text).unwrap();
+    assert_eq!(pb["is_valid"], false);
+    assert!(pb["validation_error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("verification not configured"));
+    let pb_id = pb["id"].as_str().unwrap();
+
+    let (status, run_text, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{pb_id}/run"),
+        &bearer(),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "validation failure must be a 400: {run_text}");
+    assert!(run_text.contains("verification not configured"), "unactionable error: {run_text}");
 }
 
 #[tokio::test]

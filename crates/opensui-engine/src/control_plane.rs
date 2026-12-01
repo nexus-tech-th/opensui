@@ -21,7 +21,10 @@ use opensui_quota::{
     AuthKind, BurnRateAnalyzer, PoolStrategy, ProviderAccount, ProviderHealthState, QuotaSnapshot,
     UsageLedgerEntry,
 };
-use opensui_router::{PriorityClass, RouteCandidate, RouteRequest, SmartModelRouter, TaskRole};
+use opensui_router::{
+    effective_interactive_reserve_percent, PriorityClass, RouteCandidate, RouteRequest,
+    SmartModelRouter, TaskRole,
+};
 use opensui_sandbox::{probe_container_runtime, probe_host_capabilities, ContainerRuntimeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -75,6 +78,7 @@ pub struct PlaybookSummaryDto {
     pub description: String,
     pub node_count: usize,
     pub is_valid: bool,
+    pub validation_error: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -89,6 +93,7 @@ pub struct QuotaProviderLimitDto {
     pub used_pct: f64,
     pub remaining_pct: f64,
     pub human_reserve_pct: f64,
+    pub effective_human_reserve_pct: f64,
     pub burn_rate_pct_per_hour: f64,
     #[ts(optional)]
     pub reset_at: Option<DateTime<Utc>>,
@@ -522,13 +527,19 @@ impl OrchestratorEngine {
         .await?;
         rows.into_iter()
             .map(|row| {
+                let markdown: String = row.get("markdown");
+                let validation_error = PlaybookIr::from_markdown(&markdown)
+                    .err()
+                    .map(|error| self.redaction().redact_text(&error.to_string()));
+                let is_valid = validation_error.is_none();
                 Ok(PlaybookSummaryDto {
                     id: row.get("id"),
                     slug: row.get("slug"),
                     title: row.get("title"),
                     description: row.get("description"),
                     node_count: row.get::<i64, _>("node_count") as usize,
-                    is_valid: row.get::<i64, _>("is_valid") != 0,
+                    is_valid,
+                    validation_error,
                     updated_at: parse_ts(&row.get::<String, _>("updated_at")),
                 })
             })
@@ -547,11 +558,13 @@ impl OrchestratorEngine {
             ));
         }
         let safe_markdown = self.redaction().redact_text(markdown);
-        let parsed = PlaybookIr::from_markdown(&safe_markdown).ok();
-        let is_valid = parsed
+        let parsed_result = PlaybookIr::from_markdown(&safe_markdown);
+        let validation_error = parsed_result
             .as_ref()
-            .map(|ir| ir.validate().is_ok())
-            .unwrap_or(false);
+            .err()
+            .map(|error| self.redaction().redact_text(&error.to_string()));
+        let parsed = parsed_result.ok();
+        let is_valid = validation_error.is_none();
         let _ir_value = if let Some(ir) = &parsed {
             serde_json::to_value(ir)?
         } else {
@@ -561,7 +574,7 @@ impl OrchestratorEngine {
         let id = opensui_missions::new_id("pbt");
         let description = first_description(&safe_markdown);
         let node_count = parsed.as_ref().map(|ir| ir.nodes.len()).unwrap_or(0) as i64;
-        sqlx::query(
+        let row = sqlx::query(
             r#"INSERT INTO playbook_templates (
                 id, slug, title, description, markdown, node_count, is_valid, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -571,7 +584,8 @@ impl OrchestratorEngine {
               markdown = excluded.markdown,
               node_count = excluded.node_count,
               is_valid = excluded.is_valid,
-              updated_at = excluded.updated_at"#,
+              updated_at = excluded.updated_at
+            RETURNING id, slug, title, description, node_count, is_valid, updated_at"#,
         )
         .bind(&id)
         .bind(slug)
@@ -582,16 +596,21 @@ impl OrchestratorEngine {
         .bind(is_valid as i64)
         .bind(ts(now))
         .bind(ts(now))
-        .execute(self.db().pool())
+        .fetch_one(self.db().pool())
         .await?;
         Ok(PlaybookSummaryDto {
-            id,
-            slug: slug.to_string(),
-            title: title.to_string(),
-            description: first_description(&safe_markdown),
-            node_count: parsed.as_ref().map(|ir| ir.nodes.len()).unwrap_or(0),
-            is_valid,
-            updated_at: now,
+            id: row.get("id"),
+            slug: row.get("slug"),
+            title: row.get("title"),
+            description: row.get("description"),
+            node_count: row.get::<i64, _>("node_count") as usize,
+            is_valid: row.get::<i64, _>("is_valid") != 0,
+            validation_error: if row.get::<i64, _>("is_valid") != 0 {
+                None
+            } else {
+                validation_error.clone()
+            },
+            updated_at: parse_ts(&row.get::<String, _>("updated_at")),
         })
     }
 
@@ -602,6 +621,7 @@ impl OrchestratorEngine {
     pub async fn quota_limits(&self) -> EngineResult<Value> {
         let accounts = self.quota_repo.list_provider_accounts(None, false).await?;
         let analyzer = BurnRateAnalyzer::default();
+        let policy = opensui_quota::BudgetPolicy::default();
         let mut providers = Vec::new();
         for account in accounts {
             let latest = self.quota_repo.latest_snapshot(&account.id).await?;
@@ -616,7 +636,8 @@ impl OrchestratorEngine {
                 .and_then(|w| analyzer.analyze(&w.id, &snapshots, Utc::now()))
                 .map(|p| p.burn_rate_percent_per_minute * 60.0)
                 .unwrap_or(0.0);
-            let reserve = account.interactive_reserve_percent.clamp(0.0, 95.0);
+            let account_reserve = account.interactive_reserve_percent.clamp(0.0, 95.0);
+            let reserve = effective_interactive_reserve_percent(&policy, &account);
             let status = if latest.is_none() {
                 "unknown"
             } else if used >= 100.0 {
@@ -650,7 +671,8 @@ impl OrchestratorEngine {
                 account_email: account.email.clone(),
                 used_pct: used,
                 remaining_pct: (100.0 - used).max(0.0),
-                human_reserve_pct: reserve,
+                human_reserve_pct: account_reserve,
+                effective_human_reserve_pct: reserve,
                 burn_rate_pct_per_hour: burn_per_hour,
                 reset_at: worst.and_then(|w| w.resets_at),
                 status: status.to_string(),
@@ -931,13 +953,19 @@ impl OrchestratorEngine {
             .map_err(|e| redacted_error(self.redaction(), e))?;
         let chosen = candidates
             .iter()
-            .find(|c| c.provider == decision.chosen_provider && c.model == decision.chosen_model);
+            .find(|c| {
+                c.provider == decision.chosen_provider
+                    && c.account.id == decision.chosen_provider_account_id
+                    && c.model == decision.chosen_model
+            });
         let used = chosen
             .and_then(|c| c.quota.as_ref())
             .and_then(|q| q.worst_window())
             .map(|w| w.used_percent)
             .unwrap_or(0.0);
-        let reserve = policy.interactive_reserve_percent;
+        let reserve = chosen
+            .map(|c| effective_interactive_reserve_percent(&policy, &c.account))
+            .unwrap_or(policy.interactive_reserve_percent);
         let reserve_headroom = (100.0 - used).min(reserve).max(0.0);
         Ok(json!({
             "provider_id": decision.chosen_provider,

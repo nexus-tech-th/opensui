@@ -351,6 +351,14 @@ impl PlaybookIr {
                 )));
             }
             validate_unique_ports(node)?;
+            if let PlaybookNodeKind::ClosedLoopVerify(config) = &node.kind {
+                if !config.commands.iter().any(|command| !command.trim().is_empty()) {
+                    return Err(MissionError::Playbook(format!(
+                        "closed-loop verify node '{}': verification not configured",
+                        node.id
+                    )));
+                }
+            }
             if let PlaybookNodeKind::Loop(config) = &node.kind {
                 if config.max_iterations == 0 || config.max_iterations > 100 {
                     return Err(MissionError::Playbook(format!(
@@ -916,6 +924,21 @@ impl PlaybookRun {
         Ok(())
     }
 
+    pub fn fail_node_terminal(
+        &mut self,
+        node_id: &str,
+        error: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> MissionResult<()> {
+        self.fail_node(node_id, error, now)?;
+        if let Some(state) = self.node_states.get_mut(node_id) {
+            state.status = PlaybookNodeStatus::Failed;
+        }
+        self.status = PlaybookRunStatus::Failed;
+        self.updated_at = now;
+        Ok(())
+    }
+
     pub fn checkpoint(&self, now: DateTime<Utc>) -> MissionResult<PlaybookCheckpoint> {
         Ok(PlaybookCheckpoint {
             run_id: self.id.clone(),
@@ -952,53 +975,12 @@ impl PlaybookRun {
             created_at: now,
             updated_at: now,
         };
-        let mut steps = run.replay_incomplete_steps();
-        steps.extend(run.emit_ready_steps(true, now)?);
+        // Checkpoint restore must never re-execute uncertain READY/RUNNING work or
+        // duplicate WAITING_HUMAN gates. Only still-PENDING nodes can become ready here;
+        // the engine-owned resume path applies the conservative failure policy for
+        // interrupted nodes before any execution.
+        let steps = run.emit_ready_steps(true, now)?;
         Ok((run, steps))
-    }
-
-    fn replay_incomplete_steps(&self) -> Vec<PlaybookStepIntent> {
-        self.ir
-            .topological_order()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|node_id| {
-                let state = self.node_states.get(&node_id)?;
-                if !matches!(
-                    state.status,
-                    PlaybookNodeStatus::Ready
-                        | PlaybookNodeStatus::Running
-                        | PlaybookNodeStatus::WaitingHuman
-                ) {
-                    return None;
-                }
-                let prefix = format!("{}:{}:", self.id, node_id);
-                let step_key = self
-                    .emitted_step_keys
-                    .iter()
-                    .filter(|key| key.starts_with(&prefix))
-                    .max_by_key(|key| {
-                        key.rsplit(':')
-                            .next()
-                            .and_then(|attempt| attempt.parse::<u32>().ok())
-                            .unwrap_or(0)
-                    })
-                    .cloned()?;
-                let node = self.ir.nodes.get(&node_id)?;
-                Some(PlaybookStepIntent {
-                    run_id: self.id.clone(),
-                    node_id: node_id.clone(),
-                    node_kind: node_kind_name(&node.kind).to_string(),
-                    step_key,
-                    inputs: self.inputs_for_node(&node_id),
-                    sandbox_tier: node
-                        .sandbox_tier
-                        .unwrap_or(self.ir.policies.minimum_sandbox_tier),
-                    secret_scopes: self.ir.policies.secret_scopes.clone(),
-                    replayed: true,
-                })
-            })
-            .collect()
     }
 
     fn ready_node_ids(&self) -> Vec<String> {
@@ -1200,15 +1182,31 @@ mod tests {
         let checkpoint = run.checkpoint(now).unwrap();
         let (restored, replayed) =
             PlaybookRun::restore(sample_ir(), inputs, &checkpoint, now).unwrap();
-        assert_eq!(replayed.len(), 1);
-        assert_eq!(replayed[0].node_id, "implement");
-        assert!(replayed[0].replayed);
-        assert!(replayed.iter().all(|step| step.node_id != "discover"));
+        assert!(
+            replayed.is_empty(),
+            "an already emitted READY step is uncertain and must never be replayed"
+        );
         assert_eq!(restored.replay_seq, 1);
         assert_eq!(
             restored.node_states["discover"].status,
             PlaybookNodeStatus::Completed
         );
+    }
+
+    #[test]
+    fn validator_rejects_closed_loop_verify_without_commands() {
+        let mut ir = PlaybookIr::new("empty-verification");
+        ir.add_node(PlaybookNode::new(
+            "verify",
+            PlaybookNodeKind::ClosedLoopVerify(ClosedLoopVerifyConfig {
+                commands: vec!["  ".to_string()],
+                devices: Vec::new(),
+                max_rounds: 3,
+            }),
+        ))
+        .unwrap();
+        let error = ir.validate().unwrap_err().to_string();
+        assert!(error.contains("verification not configured"));
     }
 
     #[test]

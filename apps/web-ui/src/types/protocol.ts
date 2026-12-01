@@ -678,6 +678,7 @@ export interface PlaybookSummaryDto {
   description: string;
   node_count: number;
   is_valid: boolean;
+  validation_error?: string | null;
   updated_at: string;
 }
 
@@ -696,6 +697,7 @@ export interface QuotaProviderLimitDto {
   used_pct: number;
   remaining_pct: number;
   human_reserve_pct: number;
+  effective_human_reserve_pct: number;
   burn_rate_pct_per_hour: number;
   reset_at?: string | null;
   status: string;

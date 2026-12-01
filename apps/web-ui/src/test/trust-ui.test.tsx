@@ -410,7 +410,7 @@ describe('clean live mode', () => {
   it('shows rounded quota figures and one card per pooled account', async () => {
     const limit = (account_id: string, used_pct: number) => ({
       provider_id: 'claude-code', account_id, label: account_id, used_pct, remaining_pct: 100 - used_pct,
-      human_reserve_pct: 20, burn_rate_pct_per_hour: 3.14159, reset_at: null, status: 'ok', active_model: 'm',
+      human_reserve_pct: 20, effective_human_reserve_pct: 20, burn_rate_pct_per_hour: 3.14159, reset_at: null, status: 'ok', active_model: 'm',
     });
     daemon.on('GET /api/quota/limits', () => json({ providers: [limit('acct-a', 12.500000001), limit('acct-b', 33.333333)], global_human_reserve_pct: 20 }));
     daemon.on('GET /api/quota/costs', () => json({ total_usd_today: 1.4199999, total_usd_month: 10, by_provider: [] }));
