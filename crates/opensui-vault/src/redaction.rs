@@ -1054,7 +1054,7 @@ impl StreamingRedactor {
         }
         let end = self.pending.len();
         let safe_end = self.safe_cut(end, end);
-        push_output_counted(&mut out, &self.redact_pending_prefix(safe_end));
+        push_output_counted(&mut out, &self.redact_pending_prefix(safe_end, end));
         out
     }
 
@@ -1517,7 +1517,7 @@ impl StreamingRedactor {
             self.safe_cut_with_active_literal(deferred.begin, deferred.line_end, false)
         };
         let suppress_marker = self.seam_component_covers(deferred.begin, scan_end);
-        let mut emission = self.redact_pending_prefix(safe_begin);
+        let mut emission = self.redact_pending_prefix(safe_begin, scan_end);
         if !suppress_marker && !emission.ends_with("[REDACTED_SECRET]") {
             push_output_counted(&mut emission, "[REDACTED_SECRET]");
         }
@@ -1749,7 +1749,7 @@ impl StreamingRedactor {
         }
         let safe_begin = self.safe_cut(begin, line_end);
         let suppress_marker = self.seam_component_covers(begin, line_end);
-        let mut emission = self.redact_pending_prefix(safe_begin);
+        let mut emission = self.redact_pending_prefix(safe_begin, line_end);
         if !suppress_marker && !emission.ends_with("[REDACTED_SECRET]") {
             push_output_counted(&mut emission, "[REDACTED_SECRET]");
         }
@@ -1806,6 +1806,7 @@ impl StreamingRedactor {
         loop {
             let mut replacement = None;
             for &(start, end) in &spans {
+                record_test_span_processing_operations(1);
                 if start < cut && end > cut {
                     replacement = Some(replacement.map_or(start, |old: usize| old.min(start)));
                 }
@@ -1923,7 +1924,7 @@ impl StreamingRedactor {
             return;
         }
         let emission = if triggered {
-            self.redact_pending_prefix(emit_len)
+            self.redact_pending_prefix(emit_len, end)
         } else {
             self.emit_pending_raw(emit_len)
         };
@@ -2119,7 +2120,7 @@ impl StreamingRedactor {
     fn activate_permanent_cap(&mut self, line_start: usize, out: &mut String) {
         let safe_start = self.safe_cut(line_start, self.pending.len());
         let mut emission = if safe_start > 0 {
-            self.redact_pending_prefix(safe_start)
+            self.redact_pending_prefix(safe_start, self.pending.len())
         } else {
             String::new()
         };
@@ -2225,16 +2226,21 @@ impl StreamingRedactor {
         spans
     }
 
-    /// Redact a pending prefix with the raw current-line prefix as classification
-    /// context. Spans crossing into emitted context fail closed rather than clipping.
-    fn redact_pending_prefix(&mut self, emit_len: usize) -> String {
+    /// Redact a pending prefix while classifying boundary-sensitive shapes against
+    /// already-arrived lookahead through `scan_len`. Lookahead is never emitted; spans
+    /// crossing into emitted context fail closed rather than clipping.
+    fn redact_pending_prefix(&mut self, emit_len: usize, scan_len: usize) -> String {
         let emit_len = floor_char_boundary(&self.pending, emit_len.min(self.pending.len()));
         if emit_len == 0 {
             return String::new();
         }
+        let scan_len = floor_char_boundary(
+            &self.pending,
+            scan_len.min(self.pending.len()).max(emit_len),
+        );
         let prefix = self.pending[..emit_len].to_string();
         let context_len = self.line_context.len();
-        let combined = format!("{}{}", self.line_context, prefix);
+        let combined = format!("{}{}", self.line_context, &self.pending[..scan_len]);
         let absolute_end = context_len + emit_len;
         let merged = merge_redaction_spans(self.streaming_redaction_spans(&combined));
         let seam_component = if self.output_seam_redacted {
@@ -2928,6 +2934,20 @@ mod tests {
                     "invalid key shape was over-redacted at chunk size {chunk}: {invalid:?}"
                 );
             }
+        }
+
+        let pem_continuation = format!("Z\n{key}-----BEGIN PRIVATE KEY-----\n");
+        let expected = reg.redact_text(&pem_continuation);
+        assert!(
+            expected.starts_with(&format!("Z\n{key}")),
+            "one-shot redaction incorrectly treated the PEM-adjacent overlong run as a key: {expected:?}"
+        );
+        for chunk in [1usize, 2, 3, 7, 31, 1024, usize::MAX] {
+            assert_eq!(
+                streamed_char_output(&reg, &pem_continuation, chunk),
+                expected,
+                "streaming truncated-prefix boundary validation differed at chunk size {chunk}"
+            );
         }
     }
 
@@ -5142,7 +5162,7 @@ SECRETKEYMATERIAL123456
             )
         }
 
-        fn measure(chain: usize, len: usize) -> (usize, usize) {
+        fn measure(chain: usize, len: usize) -> (redaction_work::RedactionWorkSnapshot, usize) {
             let (reg, input) = make(chain, len);
             let expected = reg.redact_text(&input);
             let mut redactor = StreamingRedactor::new(reg.clone());
@@ -5150,14 +5170,19 @@ SECRETKEYMATERIAL123456
             let mut out = redactor.push(&input);
             out.push_str(&redactor.finish());
             assert_eq!(out, expected);
-            (redaction_work::snapshot().total(), input.len())
+            (redaction_work::snapshot(), input.len())
         }
 
         let (small_work, small_len) = measure(5_000, 6);
         let (large_work, large_len) = measure(10_000, 6);
-        assert!(small_work > 0);
+        assert!(small_work.total() > 0);
+        assert!(
+            small_work.span_processing_operations <= 5_000 * 4
+                && large_work.span_processing_operations <= 10_000 * 4,
+            "safe_cut span scans were not linear in overlapping-span count: small={small_work:?} large={large_work:?}"
+        );
         let size_ratio = large_len as f64 / small_len as f64;
-        let work_ratio = large_work as f64 / small_work as f64;
+        let work_ratio = large_work.total() as f64 / small_work.total() as f64;
         assert!(
             work_ratio <= size_ratio * 1.3,
             "overlapping-span safe_cut work scaled {work_ratio:.2}x while input scaled {size_ratio:.2}x"
@@ -5247,6 +5272,18 @@ SECRETKEYMATERIAL123456
                     "PEM case {case} seed {seed}"
                 );
             }
+        }
+
+        let google_suffix = "_-12345678ABCDEFGHIJKLMNOPQRSTUVWXY";
+        assert_eq!(google_suffix.len(), 35);
+        let pem_boundary_case = format!("Z\nAIza{google_suffix}-----BEGIN PRIVATE KEY-----\n");
+        let expected = reg.redact_text(&pem_boundary_case);
+        for seed in 1..=200u64 {
+            assert_eq!(
+                random_chunked_output(&reg, &pem_boundary_case, seed + 45_000),
+                expected,
+                "PEM-adjacent Google boundary case seed {seed}"
+            );
         }
 
         let trigger_cases = [
