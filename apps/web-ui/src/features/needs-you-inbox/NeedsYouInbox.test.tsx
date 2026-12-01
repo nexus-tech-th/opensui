@@ -391,9 +391,17 @@ describe('pull request decision hierarchy', () => {
     daemon.data.forgePrs = daemon.data.forgePrs.map((pr) => ({
       ...pr,
       status: 'open',
-      review_decision: decision,
+      review_decision: 'review_required',
+      owner_review_decision: decision,
+      owner_reviewed_head_sha: pr.head_sha ?? null,
+      owner_reviewed_at: NOW,
     }));
-    return json({ status: decision });
+    return json({
+      status: decision,
+      owner_review_decision: decision,
+      owner_reviewed_head_sha: 'head-live-7',
+      owner_reviewed_at: NOW,
+    });
   }
 
   it('keeps approval settled through the timer and a live refresh', async () => {
@@ -420,7 +428,7 @@ describe('pull request decision hierarchy', () => {
       expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
 
       await act(async () => harness.value().refreshWorkspace());
-      expect(harness.value().state.forgePrs[0]).toMatchObject({ status: 'open', review_decision: 'approved' });
+      expect(harness.value().state.forgePrs[0]).toMatchObject({ status: 'open', review_decision: 'review_required', owner_review_decision: 'approved', owner_reviewed_head_sha: 'head-live-7' });
       expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
       expect(screen.queryByText(/Approval recorded\. This card/)).toBeNull();
       expect(screen.queryByRole('button', { name: 'Approve PR #7' })).toBeNull();
@@ -452,11 +460,110 @@ describe('pull request decision hierarchy', () => {
       expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
 
       await act(async () => harness.value().refreshWorkspace());
-      expect(harness.value().state.forgePrs[0]).toMatchObject({ status: 'open', review_decision: 'changes_requested' });
+      expect(harness.value().state.forgePrs[0]).toMatchObject({ status: 'open', review_decision: 'review_required', owner_review_decision: 'changes_requested', owner_reviewed_head_sha: 'head-live-7' });
       expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
       expect(screen.queryByText(/Change request recorded\. This card/)).toBeNull();
       expect(screen.queryByRole('button', { name: 'Approve PR #7' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Request changes' })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('brings an approved PR back when new commits move its head', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => recordReviewDecision('approved'));
+
+    const harness = await renderInbox();
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+      await flushReviewMutation();
+      act(() => vi.advanceTimersByTime(1_800));
+      expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
+
+      daemon.data.forgePrs = daemon.data.forgePrs.map((pr) => ({
+        ...pr,
+        head_sha: 'head-live-8',
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: 'head-live-7',
+      }));
+      await act(async () => harness.value().refreshWorkspace());
+
+      const card = screen.getByRole('article', { name: 'Pull request #7' });
+      expect(within(card).getByText('New commits since your approval.')).toBeTruthy();
+      expect(within(card).getByRole('button', { name: 'Approve PR #7' })).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a legacy owner decision without a reviewed head visible and honest', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest({
+      owner_review_decision: 'approved',
+      owner_reviewed_head_sha: null,
+    })];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+
+    await renderInbox();
+
+    const card = screen.getByRole('article', { name: 'Pull request #7' });
+    expect(within(card).getByText('Your earlier decision predates head tracking — review the current head.')).toBeTruthy();
+    expect(within(card).getByRole('button', { name: 'Approve PR #7' })).toBeTruthy();
+  });
+
+  it('does not let an overlapping forge hydration erase a confirmed review', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => recordReviewDecision('approved'));
+
+    const harness = await renderInbox();
+    vi.useFakeTimers();
+    try {
+      const stalePrs = daemon.data.forgePrs.map((pr) => ({ ...pr }));
+      let releaseStale: () => void = () => undefined;
+      const staleResponse = new Promise<Response>((resolve) => {
+        releaseStale = () => resolve(json(stalePrs));
+      });
+      let forgeReads = 0;
+      daemon.on('GET /api/forge/prs', () => {
+        forgeReads += 1;
+        return forgeReads === 1 ? staleResponse : json(daemon.data.forgePrs);
+      });
+
+      let refreshPromise: Promise<void> = Promise.resolve();
+      await act(async () => {
+        refreshPromise = harness.value().refreshWorkspace();
+        for (let index = 0; index < 8; index += 1) await Promise.resolve();
+      });
+      expect(forgeReads).toBe(1);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+      await flushReviewMutation();
+      expect(harness.value().state.forgePrs[0]).toMatchObject({
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: 'head-live-7',
+      });
+
+      await act(async () => {
+        releaseStale();
+        await refreshPromise;
+      });
+      await flushReviewMutation();
+
+      expect(forgeReads).toBeGreaterThanOrEqual(2);
+      expect(harness.value().state.forgePrs[0]).toMatchObject({
+        status: 'open',
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: 'head-live-7',
+      });
+      act(() => vi.advanceTimersByTime(1_800));
+      expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Approve PR #7' })).toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -608,6 +715,22 @@ describe('inbox safety and keyboard recovery', () => {
 
 
 describe('LINE project confirmations', () => {
+  it('keeps the inbox focus-ring class on programmatically focusable LINE cards', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.data.projects = structuredClone(createDemoProjects());
+    daemon.data.pendingChannelActions = structuredClone(createDemoPendingChannelActions())
+      .filter((action) => action.kind === 'pick_project');
+
+    await renderInbox();
+
+    const card = document.querySelector('[data-inbox-card="line:line_action_pick"]') as HTMLElement | null;
+    expect(card).not.toBeNull();
+    expect(card?.classList.contains('inbox-card')).toBe(true);
+    expect(card?.tabIndex).toBe(-1);
+  });
+
   it('deduplicates the generic attention card when the interactive LINE action owns it', async () => {
     daemon.data.forgePrs = [];
     daemon.data.attention = [

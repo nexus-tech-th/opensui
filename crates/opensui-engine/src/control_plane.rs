@@ -110,8 +110,21 @@ pub struct ForgePrDto {
     pub title: String,
     pub branch: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub review_decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owner_review_decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owner_reviewed_head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owner_reviewed_at: Option<String>,
     pub checks_state: String,
     pub risk_level: String,
     pub estimated_review_seconds: u32,
@@ -1284,7 +1297,11 @@ impl OrchestratorEngine {
             } else {
                 state.to_ascii_lowercase()
             },
+            head_sha: r.get::<Option<String>, _>("head_sha"),
             review_decision: r.get::<Option<String>, _>("review_decision"),
+            owner_review_decision: r.get::<Option<String>, _>("owner_review_decision"),
+            owner_reviewed_head_sha: r.get::<Option<String>, _>("owner_reviewed_head_sha"),
+            owner_reviewed_at: r.get::<Option<String>, _>("owner_reviewed_at"),
             checks_state: checks.to_ascii_lowercase(),
             risk_level: risk.into(),
             estimated_review_seconds: secs,
@@ -1741,45 +1758,69 @@ impl OrchestratorEngine {
                 "review decision must be approve or request_changes".into(),
             ));
         }
-        let exists =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(1) FROM pull_requests WHERE id = ?")
-                .bind(pr_id)
-                .fetch_one(self.db().pool())
-                .await?;
-        if exists == 0 {
-            return Err(EngineError::InvalidState(format!(
-                "pull request {pr_id} not found"
-            )));
-        }
         let safe_comment = comment.map(|c| self.redaction().redact_text(c));
         let review_state = if decision == "approve" {
             "approved"
         } else {
             "changes_requested"
         };
-        sqlx::query(
-            "UPDATE pull_requests SET review_decision = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
-        )
-        .bind(review_state)
-        .bind(pr_id)
-        .execute(self.db().pool())
-        .await?;
-        self.audit()
-            .record(
-                "user",
-                "owner",
-                "forge.pr.review",
-                Some("pull_request"),
-                Some(pr_id),
-                None,
-                None,
-                json!({"decision": decision, "comment": safe_comment}),
+        let mut conn = self.db().pool().acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result: EngineResult<(Option<String>, String)> = async {
+            let row = sqlx::query("SELECT head_sha FROM pull_requests WHERE id = ?")
+                .bind(pr_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            let Some(row) = row else {
+                return Err(EngineError::InvalidState(format!(
+                    "pull request {pr_id} not found"
+                )));
+            };
+            let head_sha = row.get::<Option<String>, _>("head_sha");
+            let reviewed_at = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE pull_requests SET owner_review_decision = ?, owner_reviewed_head_sha = ?, owner_reviewed_at = ?, updated_at = ? WHERE id = ?",
             )
+            .bind(review_state)
+            .bind(head_sha.as_deref())
+            .bind(&reviewed_at)
+            .bind(&reviewed_at)
+            .bind(pr_id)
+            .execute(&mut *conn)
             .await?;
+            self.audit()
+                .record_in_transaction(
+                    &mut conn,
+                    "user",
+                    "owner",
+                    "forge.pr.review",
+                    Some("pull_request"),
+                    Some(pr_id),
+                    None,
+                    None,
+                    json!({"decision": decision, "comment": safe_comment, "head_sha": head_sha.as_deref()}),
+                )
+                .await?;
+            Ok((head_sha, reviewed_at))
+        }
+        .await;
+        let (head_sha, reviewed_at) = match result {
+            Ok(value) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                value
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(err);
+            }
+        };
         Ok(json!({
             "pr_id": pr_id,
             "decision": decision,
             "status": review_state,
+            "owner_review_decision": review_state,
+            "owner_reviewed_head_sha": head_sha,
+            "owner_reviewed_at": reviewed_at,
         }))
     }
 

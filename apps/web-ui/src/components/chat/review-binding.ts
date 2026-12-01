@@ -10,21 +10,48 @@ export type ReviewBinding =
   | { kind: 'settled'; label: string }
   | { kind: 'unbound' };
 
-const CLOSED_PR_STATUSES = ['merged', 'closed', 'approved'];
+const CLOSED_PR_STATUSES = ['merged', 'closed'];
 
 export function isOpenPrStatus(status: string): boolean {
   return !CLOSED_PR_STATUSES.includes(status.toLowerCase());
 }
 
-/** A stored owner decision means this head no longer needs the owner's first review pass. */
-export function hasRecordedOwnerDecision(pr: ForgePrSummaryDto): boolean {
-  const decision = pr.review_decision?.toLowerCase()
-    ?? (['approved', 'changes_requested'].includes(pr.status.toLowerCase()) ? pr.status.toLowerCase() : null);
-  return decision === 'approved' || decision === 'changes_requested';
+export type OwnerReviewDecision = 'approved' | 'changes_requested';
+export type OwnerDecisionHeadState = 'current' | 'stale' | 'unscoped' | 'unknown-current' | 'none';
+
+function normalizedOwnerDecision(value: string | null | undefined): OwnerReviewDecision | null {
+  const decision = value?.toLowerCase();
+  return decision === 'approved' || decision === 'changes_requested' ? decision : null;
+}
+
+function normalizedSha(value: string | null | undefined): string | null {
+  const sha = value?.trim();
+  // Manual tracking can use the backend's placeholder before the first provider sync; it is
+  // not a verifiable head and therefore cannot scope an owner decision.
+  return sha && sha.toLowerCase() !== 'unknown' ? sha : null;
+}
+
+export function ownerDecisionFor(pr: ForgePrSummaryDto): OwnerReviewDecision | null {
+  return normalizedOwnerDecision(pr.owner_review_decision);
+}
+
+/** Whether the owner decision was recorded for the exact provider head currently summarized. */
+export function ownerDecisionHeadState(pr: ForgePrSummaryDto): OwnerDecisionHeadState {
+  if (!ownerDecisionFor(pr)) return 'none';
+  const reviewedHead = normalizedSha(pr.owner_reviewed_head_sha);
+  if (!reviewedHead) return 'unscoped';
+  const currentHead = normalizedSha(pr.head_sha);
+  if (!currentHead) return 'unknown-current';
+  return reviewedHead === currentHead ? 'current' : 'stale';
+}
+
+/** A stored owner decision hides the PR only while it applies to the current head. */
+export function hasOwnerDecisionForCurrentHead(pr: ForgePrSummaryDto): boolean {
+  return ownerDecisionHeadState(pr) === 'current';
 }
 
 export function isPrAwaitingOwnerDecision(pr: ForgePrSummaryDto): boolean {
-  return isOpenPrStatus(pr.status) && !hasRecordedOwnerDecision(pr);
+  return isOpenPrStatus(pr.status) && !hasOwnerDecisionForCurrentHead(pr);
 }
 
 function explicitId(value: unknown): string | null {
@@ -47,9 +74,8 @@ export function resolveReviewBinding(
     const pr = forgePrs.find((candidate) => candidate.id === prId);
     if (!pr) return { kind: 'settled', label: 'The linked pull request is not tracked in this workspace. Track it in Needs You before deciding.' };
     if (isPrAwaitingOwnerDecision(pr)) return { kind: 'pr', pr };
-    const settledState = hasRecordedOwnerDecision(pr)
-      ? (pr.review_decision ?? pr.status).replaceAll('_', ' ')
-      : pr.status.replaceAll('_', ' ');
+    const settledState = (hasOwnerDecisionForCurrentHead(pr) ? ownerDecisionFor(pr) : null)
+      ?.replaceAll('_', ' ') ?? pr.status.replaceAll('_', ' ');
     return { kind: 'settled', label: `PR #${pr.number} is already ${settledState}.` };
   }
   if (attentionId) return { kind: 'settled', label: 'The linked request is no longer open.' };

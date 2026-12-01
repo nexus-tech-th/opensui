@@ -37,54 +37,23 @@ impl AuditLogger {
         agent_id: Option<&str>,
         payload: serde_json::Value,
     ) -> DbResult<i64> {
-        let redacted = self.redaction.redact_json(&payload);
-        let payload_json = serde_json::to_string(&redacted)?;
-        let now = Utc::now();
-
         // Hash-chain read + append must be one immediate SQLite write transaction.
         // Otherwise two concurrent writers can read the same tip and fork the chain.
         let mut conn = self.db.pool().acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        let result = async {
-            let prev: Option<String> =
-                sqlx::query_scalar("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1")
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            let event_hash = compute_event_hash(
-                prev.as_deref(),
+        let result = self
+            .record_in_transaction(
+                &mut conn,
                 actor_type,
                 actor_id,
                 action,
                 target_type,
                 target_id,
-                &payload_json,
-                now,
-            );
-            let inserted = sqlx::query(
-                r#"
-                INSERT INTO audit_events (
-                    actor_type, actor_id, action, target_type, target_id, thread_id, agent_id,
-                    environment_id, payload_json, previous_hash, event_hash, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
+                thread_id,
+                agent_id,
+                payload,
             )
-            .bind(actor_type)
-            .bind(actor_id)
-            .bind(action)
-            .bind(target_type)
-            .bind(target_id)
-            .bind(thread_id)
-            .bind(agent_id)
-            .bind(&self.environment_id)
-            .bind(&payload_json)
-            .bind(prev.as_deref())
-            .bind(&event_hash)
-            .bind(now.to_rfc3339())
-            .execute(&mut *conn)
-            .await?;
-            Ok::<i64, sqlx::Error>(inserted.last_insert_rowid())
-        }
-        .await;
+            .await;
         match result {
             Ok(rowid) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
@@ -92,9 +61,66 @@ impl AuditLogger {
             }
             Err(err) => {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(err.into())
+                Err(err)
             }
         }
+    }
+
+    /// Append one audit row inside a caller-owned immediate transaction. The caller is
+    /// responsible for committing or rolling back every state change atomically with it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_in_transaction(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        actor_type: &str,
+        actor_id: &str,
+        action: &str,
+        target_type: Option<&str>,
+        target_id: Option<&str>,
+        thread_id: Option<&str>,
+        agent_id: Option<&str>,
+        payload: serde_json::Value,
+    ) -> DbResult<i64> {
+        let redacted = self.redaction.redact_json(&payload);
+        let payload_json = serde_json::to_string(&redacted)?;
+        let now = Utc::now();
+        let prev: Option<String> =
+            sqlx::query_scalar("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1")
+                .fetch_optional(&mut *conn)
+                .await?;
+        let event_hash = compute_event_hash(
+            prev.as_deref(),
+            actor_type,
+            actor_id,
+            action,
+            target_type,
+            target_id,
+            &payload_json,
+            now,
+        );
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO audit_events (
+                actor_type, actor_id, action, target_type, target_id, thread_id, agent_id,
+                environment_id, payload_json, previous_hash, event_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(actor_type)
+        .bind(actor_id)
+        .bind(action)
+        .bind(target_type)
+        .bind(target_id)
+        .bind(thread_id)
+        .bind(agent_id)
+        .bind(&self.environment_id)
+        .bind(&payload_json)
+        .bind(prev.as_deref())
+        .bind(&event_hash)
+        .bind(now.to_rfc3339())
+        .execute(&mut *conn)
+        .await?;
+        Ok(inserted.last_insert_rowid())
     }
 
     /// Verify the integrity of every row in the local BLAKE3 audit hash chain.

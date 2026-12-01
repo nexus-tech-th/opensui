@@ -465,6 +465,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     const before = stateRef.current;
     const result = await loadWorkspaceSnapshotWithFallback(api, {
       previous: before.connectionMode === 'live' ? snapshotFromState(before) : undefined,
+      mutationEpochs: before.panelMutationEpochs,
       focusAgentId: before.selectedAgentId,
       focusThreadId: before.selectedThreadId,
     });
@@ -771,11 +772,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const retryPanel = useCallback(
     async (panel: PanelKey) => {
       const authEpoch = authEpochRef.current;
+      const mutationEpoch = stateRef.current.panelMutationEpochs[panel] ?? 0;
       const current = () => authEpoch === authEpochRef.current;
       dispatch({ type: 'panel-retrying', panel, retrying: true });
       try {
         const data = await PANEL_LOADERS[panel](api);
-        if (current()) dispatch({ type: 'panel-loaded', panel, data });
+        if (current()) dispatch({ type: 'panel-loaded', panel, data, mutationEpoch });
         return current();
       } catch (error) {
         if (current()) dispatch({ type: 'panel-failed', panel, error: describeError(error) });
@@ -1739,22 +1741,36 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       return runExclusive(`pr:${prId}`, async () => {
         let reviewDecision = decision === 'approve' ? 'approved' : 'changes_requested';
-        if (isLive()) {
+        let ownerReviewedHeadSha: string | null | undefined;
+        let ownerReviewedAt: string | null | undefined;
+        const live = isLive();
+        if (live) {
           try {
             const reply = await api.reviewForgePr(prId, { decision, comment: comment?.trim() || undefined });
             if (reply?.status === 'approved' || reply?.status === 'changes_requested') reviewDecision = reply.status;
+            ownerReviewedHeadSha = reply?.owner_reviewed_head_sha;
+            ownerReviewedAt = reply?.owner_reviewed_at;
           } catch (error) {
             fail(`Review of #${pr.number} was not recorded`, error);
             return false;
           }
         }
-        dispatch({ type: 'update-pr-review-decision', prId, reviewDecision });
+        dispatch({
+          type: 'update-pr-review-decision',
+          prId,
+          reviewDecision,
+          ownerReviewedHeadSha,
+          ownerReviewedAt,
+        });
+        // Reconcile the panel after invalidating overlapping reads, without making the owner wait
+        // for another round trip before the card leaves the inbox.
+        if (live) void retryPanel('forge');
         const verb = decision === 'approve' ? 'Approved' : 'Requested changes on';
-        notify(`${isLive() ? '' : 'Demo: '}${verb} #${pr.number} · ${pr.title}`, 'success');
+        notify(`${live ? '' : 'Demo: '}${verb} #${pr.number} · ${pr.title}`, 'success');
         return true;
       });
     },
-    [fail, notify, runExclusive],
+    [fail, notify, retryPanel, runExclusive],
   );
 
   const previewRoute = useCallback(

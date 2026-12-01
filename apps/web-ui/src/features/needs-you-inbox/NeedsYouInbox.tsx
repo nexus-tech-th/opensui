@@ -22,7 +22,7 @@ import {
 import { DropletView } from '../../components/sui-droplet-3d';
 import { PrDecision } from '../../components/review/PrDecision';
 import { PrGuide } from '../../components/review/PrGuide';
-import { isPrAwaitingOwnerDecision } from '../../components/chat/review-binding';
+import { isPrAwaitingOwnerDecision, ownerDecisionFor, ownerDecisionHeadState } from '../../components/chat/review-binding';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { Markdown } from '../../components/ui/Markdown';
 import { PanelError } from '../../components/ui/PanelError';
@@ -178,6 +178,15 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
   const guide = state.prGuidesById[pr.id];
   const guidePanelId = `pr-guide-panel-${pr.id}`;
   const canOpenExternally = Boolean(pr.url && isExternalUrlAllowed(pr.url));
+  const ownerHeadState = ownerDecisionHeadState(pr);
+  const ownerDecision = ownerDecisionFor(pr);
+  const ownerHeadHint = ownerHeadState === 'stale'
+    ? `New commits since your ${ownerDecision === 'approved' ? 'approval' : 'change request'}.`
+    : ownerHeadState === 'unscoped'
+      ? 'Your earlier decision predates head tracking — review the current head.'
+      : ownerHeadState === 'unknown-current'
+        ? 'The current head is unknown — review the latest commits before deciding.'
+        : null;
 
   const toggleGuide = async () => {
     const opening = !open;
@@ -223,6 +232,11 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
         <p className="mt-1 font-mono text-xs leading-relaxed break-all text-ink-3">
           {pr.repo} · {pr.branch}
         </p>
+        {ownerHeadHint && (
+          <p className="mt-2 flex items-start gap-1.5 rounded-xl bg-warn-soft px-2.5 py-2 text-xs font-medium text-warn">
+            <CircleAlert className="mt-0.5 size-3.5 shrink-0" /> {ownerHeadHint}
+          </p>
+        )}
 
         {open && (
           <div id={guidePanelId} className="inset mt-3 p-3">

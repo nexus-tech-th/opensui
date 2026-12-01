@@ -29,6 +29,7 @@ import {
   pickSelection,
   type PanelErrors,
   type PanelKey,
+  type PanelMutationEpochs,
   type WorkspaceHydrationResult,
   type WorkspaceSnapshot,
 } from './workspace-data';
@@ -115,6 +116,8 @@ export interface WorkspaceState {
   quotaCosts: WorkspaceSnapshot['quotaCosts'];
   knowledgeDirectives: WorkspaceSnapshot['knowledgeDirectives'];
   forgePrs: WorkspaceSnapshot['forgePrs'];
+  /** Local mutation generations used to keep older overlapping panel reads from winning. */
+  panelMutationEpochs: PanelMutationEpochs;
   prGuidesById: Record<string, ForgePrGuideDto>;
   sandboxCapabilities: WorkspaceSnapshot['sandboxCapabilities'];
   connectDevices: ConnectDeviceDto[];
@@ -161,7 +164,7 @@ export type Action =
   | { type: 'set-refreshing'; refreshing: boolean }
   | { type: 'live-socket'; status: LiveSocketState }
   | { type: 'panel-retrying'; panel: PanelKey; retrying: boolean }
-  | { type: 'panel-loaded'; panel: PanelKey; data: Partial<WorkspaceSnapshot> }
+  | { type: 'panel-loaded'; panel: PanelKey; data: Partial<WorkspaceSnapshot>; mutationEpoch?: number }
   | { type: 'panel-failed'; panel: PanelKey; error: string }
   | { type: 'thread-loading'; threadId: string }
   | { type: 'thread-loaded'; threadId: string; messages: ThreadMessage[]; delegations: DelegatedTask[] | null }
@@ -217,7 +220,7 @@ export type Action =
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
   | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
-  | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string }
+  | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null }
   | { type: 'ws-event'; event: WsServerEvent }
   | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
 
@@ -248,6 +251,7 @@ export function createInitialWorkspaceState(): WorkspaceState {
     quotaCosts: null,
     knowledgeDirectives: [],
     forgePrs: [],
+    panelMutationEpochs: {},
     prGuidesById: {},
     sandboxCapabilities: null,
     connectDevices: [],
@@ -384,9 +388,19 @@ function removeAttention(state: WorkspaceState, attentionId: string): WorkspaceS
 }
 
 function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): WorkspaceState {
-  const { snapshot, mode } = result;
-  const selection = pickSelection(snapshot, state.selectedAgentId, state.selectedThreadId);
+  const { snapshot: fetchedSnapshot, mode } = result;
   const sameWorld = state.connectionMode === mode;
+  const snapshot = { ...fetchedSnapshot };
+  const canReconcileMutations = sameWorld || state.connectionMode === 'connecting';
+  if (
+    canReconcileMutations
+    && (state.panelMutationEpochs.forge ?? 0) !== (result.mutationEpochs.forge ?? 0)
+  ) {
+    // This read began before a successful local review mutation. Keep the newer local
+    // decision instead of letting the overlapping pre-mutation response restore it.
+    snapshot.forgePrs = state.forgePrs;
+  }
+  const selection = pickSelection(snapshot, state.selectedAgentId, state.selectedThreadId);
   const threadStatus: Record<string, ThreadLoadState> = {};
   const messagesByThread = { ...snapshot.messagesByThread };
   let pendingSends = sameWorld ? state.pendingSends : [];
@@ -429,6 +443,7 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     studioDirty: studioOpen ? state.studioDirty : false,
     studioCloseGuardOpen: studioOpen ? state.studioCloseGuardOpen : false,
     pendingStudioCloseHash: studioOpen ? state.pendingStudioCloseHash : null,
+    panelMutationEpochs: sameWorld ? state.panelMutationEpochs : {},
   };
 }
 
@@ -462,6 +477,10 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       return { ...state, retryingPanels: { ...state.retryingPanels, [action.panel]: action.retrying } };
     case 'panel-loaded': {
       if (state.connectionMode === 'locked') return state;
+      if (
+        action.mutationEpoch !== undefined
+        && action.mutationEpoch !== (state.panelMutationEpochs[action.panel] ?? 0)
+      ) return state;
       const { [action.panel]: _cleared, ...panelErrors } = state.panelErrors;
       const next = { ...state, ...action.data, panelErrors };
       if (action.panel !== 'agents' && action.panel !== 'threads') return next;
@@ -724,11 +743,23 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       };
     case 'set-pr-guide':
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
-    case 'update-pr-review-decision':
+    case 'update-pr-review-decision': {
+      const forgeEpoch = (state.panelMutationEpochs.forge ?? 0) + 1;
       return {
         ...state,
-        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId ? { ...pr, review_decision: action.reviewDecision } : pr)),
+        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId
+          ? {
+              ...pr,
+              owner_review_decision: action.reviewDecision,
+              owner_reviewed_head_sha: action.ownerReviewedHeadSha === undefined
+                ? pr.head_sha ?? null
+                : action.ownerReviewedHeadSha,
+              owner_reviewed_at: action.ownerReviewedAt ?? null,
+            }
+          : pr)),
+        panelMutationEpochs: { ...state.panelMutationEpochs, forge: forgeEpoch },
       };
+    }
     case 'pairing-outcome':
       return reduceRecoveredPairingOutcome(state, action.outcome);
     case 'ws-event':

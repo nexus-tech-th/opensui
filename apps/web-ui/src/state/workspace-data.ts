@@ -52,6 +52,7 @@ export type PanelKey =
   | 'devices';
 
 export type PanelErrors = Partial<Record<PanelKey, string>>;
+export type PanelMutationEpochs = Partial<Record<PanelKey, number>>;
 
 export const PANEL_LABELS: Record<PanelKey, string> = {
   agents: 'your droplets',
@@ -195,6 +196,8 @@ export async function isDaemonHealthy(client: WorkspaceApiClient): Promise<boole
 export interface LoadOptions {
   /** Last known live data. A panel that fails to reload keeps showing it. */
   previous?: WorkspaceSnapshot;
+  /** Mutation generations captured when this load started, used to reject stale panel data. */
+  mutationEpochs?: PanelMutationEpochs;
   focusAgentId?: string | null;
   focusThreadId?: string | null;
 }
@@ -204,6 +207,7 @@ export interface LiveSnapshotResult {
   panelErrors: PanelErrors;
   loadedThreadIds: string[];
   threadErrors: Record<string, string>;
+  mutationEpochs: PanelMutationEpochs;
 }
 
 /**
@@ -245,7 +249,13 @@ export async function fetchLiveWorkspaceSnapshot(
     }
   }
 
-  return { snapshot, panelErrors, loadedThreadIds, threadErrors };
+  return {
+    snapshot,
+    panelErrors,
+    loadedThreadIds,
+    threadErrors,
+    mutationEpochs: options.mutationEpochs ?? {},
+  };
 }
 
 export function createDemoWorkspaceSnapshot(): WorkspaceSnapshot {
@@ -272,6 +282,7 @@ export async function loadWorkspaceSnapshotWithFallback(
         panelErrors: {},
         loadedThreadIds: [],
         threadErrors: {},
+        mutationEpochs: {},
         note: 'The daemon needs its access token',
       };
     }
@@ -282,6 +293,7 @@ export async function loadWorkspaceSnapshotWithFallback(
       panelErrors: {},
       loadedThreadIds: snapshot.threads.map((thread) => thread.id),
       threadErrors: {},
+      mutationEpochs: {},
       note: 'Daemon offline — interactive demo workspace seeded locally',
     };
   }

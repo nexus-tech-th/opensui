@@ -781,7 +781,11 @@ export interface ForgePrSummaryDto {
   title: string;
   branch: string;
   status: string;
+  head_sha?: string | null;
   review_decision?: string | null;
+  owner_review_decision?: string | null;
+  owner_reviewed_head_sha?: string | null;
+  owner_reviewed_at?: string | null;
   checks_state: string;
   risk_level: string;
   estimated_review_seconds: number;
@@ -892,6 +896,9 @@ export interface ForgeReviewResponse {
   pr_id: string;
   decision: ForgeReviewDecision;
   status: string;
+  owner_review_decision?: string | null;
+  owner_reviewed_head_sha?: string | null;
+  owner_reviewed_at?: string | null;
 }
 
 export interface UpdateAgentRequest {

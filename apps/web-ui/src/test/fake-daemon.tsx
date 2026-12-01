@@ -139,6 +139,7 @@ export function pullRequest(overrides: Partial<ForgePrSummaryDto> = {}): ForgePr
     title: 'Harden retry middleware',
     branch: 'feat/retry',
     status: 'open',
+    head_sha: 'head-live-7',
     checks_state: 'passing',
     risk_level: 'high',
     estimated_review_seconds: 50,
