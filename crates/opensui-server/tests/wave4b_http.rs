@@ -1409,3 +1409,166 @@ async fn short_secret_rejected_and_forged_system_thread_cannot_redeem_webhook_se
         "forged thread_id=system must never redeem internal webhook secret: {run_text}"
     );
 }
+
+fn playbook_gate_ir(playbook_id: &str) -> Value {
+    json!({
+        "id": playbook_id,
+        "version": "1",
+        "inputs": [],
+        "nodes": {
+            "gate": {
+                "id": "gate",
+                "kind": { "type": "human_gate", "config": { "card": "review" } },
+                "output_ports": [{ "name": "decision", "port_type": "json" }]
+            },
+            "finish": {
+                "id": "finish",
+                "kind": { "type": "delegated_agents", "config": {} },
+                "input_ports": [{ "name": "decision", "port_type": "json" }]
+            }
+        },
+        "edges": [{ "from_node": "gate", "from_port": "decision", "to_node": "finish", "to_port": "decision" }]
+    })
+}
+
+async fn create_http_gate_run(fixture: &Fixture, slug: &str) -> (String, String) {
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        "/api/playbooks",
+        &bearer(),
+        Some(json!({"slug": slug, "title": slug, "markdown": "# gate\n"})),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let playbook: Value = serde_json::from_str(&body).unwrap();
+    let playbook_id = playbook["id"].as_str().unwrap();
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/playbooks/{playbook_id}/run"),
+        &bearer(),
+        Some(json!({
+            "ir": playbook_gate_ir(playbook_id),
+            "agent_id": fixture.agent_id,
+            "repo_path": fixture.repo_path,
+        })),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let run: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(run["status"], "WAITING_HUMAN");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    let attention_id: String = sqlx::query_scalar(
+        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id = ?",
+    )
+    .bind(&run_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    (run_id, attention_id)
+}
+
+async fn run_playbook_gate_continuation(fixture: &Fixture) {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind = 'PLAYBOOK_ADVANCE' AND status = 'PENDING'",
+    )
+    .fetch_all(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 1);
+    for id in ids {
+        sqlx::query("UPDATE outbox_effects SET run_after = '2000-01-01T00:00:00Z' WHERE id = ?")
+            .bind(&id)
+            .execute(fixture.engine.db().pool())
+            .await
+            .unwrap();
+        let claim = fixture
+            .engine
+            .db()
+            .claim_due_outbox_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        fixture.engine.run_claimed_outbox_effect(&claim).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn http_playbook_gate_approve_continues_and_duplicate_resolution_conflicts() {
+    let fixture = fixture().await;
+    let (run_id, attention_id) = create_http_gate_run(&fixture, "http-gate-approve").await;
+    let path = format!("/api/attention/{attention_id}/resolve");
+    let payload = json!({"choice": "Approve"});
+    let first_headers = bearer();
+    let second_headers = bearer();
+    let (first, second) = tokio::join!(
+        request(&fixture.router, Method::POST, &path, &first_headers, Some(payload.clone())),
+        request(&fixture.router, Method::POST, &path, &second_headers, Some(payload)),
+    );
+    let statuses = [first.0, second.0];
+    assert!(statuses.contains(&StatusCode::OK), "first={first:?} second={second:?}");
+    assert!(statuses.contains(&StatusCode::CONFLICT), "first={first:?} second={second:?}");
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM playbook_gate_instances WHERE run_id = ? AND status = 'APPLIED'",
+    )
+    .bind(&run_id)
+    .fetch_one(fixture.engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(applied, 1, "duplicate HTTP resolution must not double-apply the gate");
+
+    run_playbook_gate_continuation(&fixture).await;
+    let status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id = ?")
+        .bind(&run_id)
+        .fetch_one(fixture.engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "COMPLETED");
+}
+
+#[tokio::test]
+async fn http_playbook_gate_reject_fails_run() {
+    let fixture = fixture().await;
+    let (run_id, attention_id) = create_http_gate_run(&fixture, "http-gate-reject").await;
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/attention/{attention_id}/resolve"),
+        &bearer(),
+        Some(json!({"choice": "Reject"})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["playbook_gate"]["decision"], "rejected");
+    let run_status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id = ?")
+        .bind(&run_id)
+        .fetch_one(fixture.engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(run_status, "FAILED");
+}
+
+#[tokio::test]
+async fn http_playbook_gate_resolution_on_cancelled_run_conflicts() {
+    let fixture = fixture().await;
+    let (run_id, attention_id) = create_http_gate_run(&fixture, "http-gate-cancelled").await;
+    sqlx::query("UPDATE playbook_runs SET status = 'CANCELLED', error = 'cancelled by operator' WHERE id = ?")
+        .bind(&run_id)
+        .execute(fixture.engine.db().pool())
+        .await
+        .unwrap();
+    let (status, body, _) = request(
+        &fixture.router,
+        Method::POST,
+        &format!("/api/attention/{attention_id}/resolve"),
+        &bearer(),
+        Some(json!({"choice": "Approve"})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("terminal"));
+    let run_status: String = sqlx::query_scalar("SELECT status FROM playbook_runs WHERE id = ?")
+        .bind(&run_id)
+        .fetch_one(fixture.engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(run_status, "CANCELLED");
+}

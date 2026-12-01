@@ -106,7 +106,10 @@ impl OrchestratorEngine {
         if !push_targets.is_empty() {
             let mut coordinator = self.push_notifications.lock().await;
             let kind = match engine_item.kind {
-                AttentionKind::CommandApproval | AttentionKind::DiffApproval | AttentionKind::DevicePairing => {
+                AttentionKind::CommandApproval
+                | AttentionKind::DiffApproval
+                | AttentionKind::DevicePairing
+                | AttentionKind::PlaybookGate => {
                     opensui_connect::NotificationKind::ApprovalRequired
                 }
                 AttentionKind::SecretRequest | AttentionKind::ArchitectureQuestion => {

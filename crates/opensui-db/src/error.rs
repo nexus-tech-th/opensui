@@ -16,6 +16,8 @@ pub enum DbError {
     InvalidInput(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("outbox exact claim lost")]
+    ClaimLost,
 }
 
 pub type DbResult<T> = Result<T, DbError>;

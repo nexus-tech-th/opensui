@@ -15,7 +15,7 @@ use crate::mission::{
     MissionItemKind, MissionItemStatus, MissionKind, MissionPlan, MissionStatus, ReviewStatus,
     VerificationStatus,
 };
-use crate::playbook::{PlaybookRun, PlaybookRunStatus};
+use crate::playbook::{PlaybookInvocationContext, PlaybookRun, PlaybookRunStatus};
 use crate::stuck::{StuckSignal, StuckSignalKind};
 use crate::takeover::{HumanTakeover, TakeoverStatus};
 
@@ -1031,14 +1031,31 @@ impl MissionRepository {
         mission_id: Option<&str>,
         thread_id: Option<&str>,
         run: &PlaybookRun,
+        invocation_context: Option<&PlaybookInvocationContext>,
+    ) -> MissionResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.insert_playbook_run_in_tx(&mut tx, mission_id, thread_id, run, invocation_context)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn insert_playbook_run_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        mission_id: Option<&str>,
+        thread_id: Option<&str>,
+        run: &PlaybookRun,
+        invocation_context: Option<&PlaybookInvocationContext>,
     ) -> MissionResult<()> {
         let checkpoint = run.checkpoint(Utc::now())?;
         sqlx::query(
             r#"
             INSERT INTO playbook_runs (
                 id, mission_id, thread_id, playbook_id, playbook_version, ir_json, inputs_json,
-                status, checkpoint_json, outputs_json, error, started_at, finished_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
+                status, checkpoint_json, outputs_json, error, started_at, finished_at, created_at, updated_at,
+                invocation_context_json, checkpoint_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?)
             "#,
         )
         .bind(&run.id)
@@ -1054,39 +1071,102 @@ impl MissionRepository {
         .bind(fmt_dt(run.created_at))
         .bind(fmt_dt(run.created_at))
         .bind(fmt_dt(run.updated_at))
-        .execute(&self.pool)
+        .bind(optional_json_string(invocation_context)?)
+        .bind(run.checkpoint_version as i64)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
 
-    pub async fn update_playbook_run(
+    /// Compare-and-set a playbook checkpoint previously read at `run.checkpoint_version`.
+    /// Returns the new durable version. Every engine state transition must use this
+    /// fencing write rather than replacing the checkpoint unconditionally.
+    pub async fn update_playbook_run_if_not_terminal(
         &self,
         run: &PlaybookRun,
         error: Option<&str>,
-    ) -> MissionResult<()> {
+    ) -> MissionResult<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let version = self
+            .update_playbook_run_tx_inner(&mut tx, run, error)
+            .await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    pub async fn update_playbook_run_if_not_terminal_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run: &PlaybookRun,
+        error: Option<&str>,
+    ) -> MissionResult<u64> {
+        self.update_playbook_run_tx_inner(tx, run, error)
+            .await
+    }
+
+    async fn update_playbook_run_tx_inner(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run: &PlaybookRun,
+        error: Option<&str>,
+    ) -> MissionResult<u64> {
         let checkpoint = run.checkpoint(Utc::now())?;
         let finished = matches!(
             run.status,
             PlaybookRunStatus::Completed | PlaybookRunStatus::Failed | PlaybookRunStatus::Cancelled
         )
         .then(|| fmt_dt(Utc::now()));
-        sqlx::query(
+        let result = sqlx::query(
             r#"
             UPDATE playbook_runs SET
-                status = ?, checkpoint_json = ?, outputs_json = ?, error = ?, finished_at = COALESCE(?, finished_at), updated_at = ?
-            WHERE id = ?
+                status = ?, checkpoint_json = ?, outputs_json = ?, error = ?, finished_at = COALESCE(?, finished_at), updated_at = ?,
+                checkpoint_version = checkpoint_version + 1
+            WHERE id = ? AND checkpoint_version = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
             "#,
         )
-        .bind(run.status.as_str())
-        .bind(json_string(&checkpoint)?)
-        .bind(json_string(&run.outputs)?)
-        .bind(error)
-        .bind(finished)
-        .bind(fmt_dt(run.updated_at))
-        .bind(&run.id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+            .bind(run.status.as_str())
+            .bind(json_string(&checkpoint)?)
+            .bind(json_string(&run.outputs)?)
+            .bind(error)
+            .bind(finished)
+            .bind(fmt_dt(run.updated_at))
+            .bind(&run.id)
+            .bind(run.checkpoint_version as i64)
+            .execute(&mut **tx)
+            .await?;
+        if result.rows_affected() != 1 {
+            return Err(MissionError::InvalidTransition(format!(
+                "playbook run {} checkpoint version {} is stale, terminal, missing, or changed underneath the transition",
+                run.id, run.checkpoint_version
+            )));
+        }
+        Ok(run.checkpoint_version + 1)
+    }
+
+    pub async fn get_playbook_run_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run_id: &str,
+    ) -> MissionResult<PlaybookRun> {
+        let row = sqlx::query("SELECT * FROM playbook_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| MissionError::NotFound(format!("playbook run {run_id}")))?;
+        row_to_playbook_run(row)
+    }
+
+    pub async fn playbook_invocation_context(
+        &self,
+        run_id: &str,
+    ) -> MissionResult<Option<PlaybookInvocationContext>> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT invocation_context_json FROM playbook_runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or_else(|| MissionError::NotFound(format!("playbook run {run_id}")))?;
+        raw.map(|value| parse_json(&value)).transpose()
     }
 
     pub async fn get_playbook_run(&self, run_id: &str) -> MissionResult<PlaybookRun> {
@@ -1289,6 +1369,7 @@ fn row_to_playbook_run(row: sqlx::sqlite::SqliteRow) -> MissionResult<PlaybookRu
         emitted_step_keys: checkpoint.emitted_step_keys,
         outputs: parse_json(&row.get::<String, _>("outputs_json"))?,
         replay_seq: checkpoint.replay_seq,
+        checkpoint_version: row.get::<i64, _>("checkpoint_version") as u64,
         created_at: parse_dt(&row.get::<String, _>("created_at"))?,
         updated_at: parse_dt(&row.get::<String, _>("updated_at"))?,
     })

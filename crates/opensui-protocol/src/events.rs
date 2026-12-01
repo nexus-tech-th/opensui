@@ -22,6 +22,8 @@ pub enum OutboxKind {
     RunVerify,
     SendNotify,
     RetryRateLimit,
+    PlaybookGateReconcile,
+    PlaybookAdvance,
 }
 
 impl OutboxKind {
@@ -33,6 +35,8 @@ impl OutboxKind {
             Self::RunVerify => "RUN_VERIFY",
             Self::SendNotify => "SEND_NOTIFY",
             Self::RetryRateLimit => "RETRY_RATE_LIMIT",
+            Self::PlaybookGateReconcile => "PLAYBOOK_GATE_RECONCILE",
+            Self::PlaybookAdvance => "PLAYBOOK_ADVANCE",
         }
     }
 
@@ -43,6 +47,8 @@ impl OutboxKind {
             "RUN_VERIFY" => Self::RunVerify,
             "SEND_NOTIFY" => Self::SendNotify,
             "RETRY_RATE_LIMIT" => Self::RetryRateLimit,
+            "PLAYBOOK_GATE_RECONCILE" => Self::PlaybookGateReconcile,
+            "PLAYBOOK_ADVANCE" => Self::PlaybookAdvance,
             _ => Self::StartTurn,
         }
     }

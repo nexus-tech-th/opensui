@@ -1857,6 +1857,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "ts-rs",
  "url",
  "uuid",

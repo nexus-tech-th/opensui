@@ -178,6 +178,7 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
   const [localError, setLocalError] = useState<string | null>(null);
   const [result, setResult] = useState<PlaybookRunResponseDto | null>(null);
   const live = state.connectionMode === 'live';
+  const repoPathRequired = playbook.has_verification === true;
   const inputsPanelId = useId();
   const runHintId = useId();
 
@@ -222,6 +223,11 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
       }
     }
 
+    if (repoPathRequired && !repoPath.trim()) {
+      setLocalError('Repository path is required because this playbook runs verification commands. Choose the repository explicitly; the daemon will not use its own working directory.');
+      return;
+    }
+
     const payload: RunPlaybookRequest = {};
     if (repoPath.trim()) payload.repo_path = repoPath.trim();
     if (inputs) payload.inputs = inputs;
@@ -259,9 +265,9 @@ export function PlaybookRunner({ playbook }: { playbook: PlaybookSummaryDto }) {
       {open && (
         <div id={inputsPanelId} className="inset mt-3 grid gap-3 p-3" aria-label={`Run inputs for ${playbook.title}`}>
           <label className="field-label">
-            <span>Repo path{' '}<span className="font-normal text-ink-3">(optional)</span></span>
-            <input value={repoPath} onChange={(event) => setRepoPath(event.target.value)} placeholder="/absolute/path/to/repo" className="field font-mono md:text-[12.5px]!" />
-            {/* The daemon decides what it accepts; relative paths resolve against its working directory. */}
+            <span>Repo path{' '}<span className="font-normal text-ink-3">{repoPathRequired ? '(required for verification)' : '(optional)'}</span></span>
+            <input value={repoPath} onChange={(event) => setRepoPath(event.target.value)} placeholder="/absolute/path/to/repo" required={repoPathRequired} aria-required={repoPathRequired} className="field font-mono md:text-[12.5px]!" />
+            {repoPathRequired && <span className="hint">Required because this playbook runs verification commands; the daemon never uses its own working directory for them.</span>}
             {repoPath.trim() && !isAbsoluteWorkspacePath(repoPath) && (
               <span className="hint text-warn">A relative path resolves against the daemon's working directory. An absolute path is safer.</span>
             )}

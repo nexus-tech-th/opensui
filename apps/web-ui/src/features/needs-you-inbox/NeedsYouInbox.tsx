@@ -46,6 +46,7 @@ const kindMeta: Record<AttentionKind, { icon: typeof Bell; label: string; tone: 
   BUILD_BLOCKER: { icon: Wrench, label: 'Build blocker', tone: 'bad' },
   COMMAND_APPROVAL: { icon: Terminal, label: 'Command approval', tone: 'warn' },
   DEVICE_PAIRING: { icon: Smartphone, label: 'Device pairing', tone: 'warn' },
+  PLAYBOOK_GATE: { icon: ShieldCheck, label: 'Playbook gate', tone: 'warn' },
 };
 
 const REVIEW_GUIDE_LABEL = '60s review guide';

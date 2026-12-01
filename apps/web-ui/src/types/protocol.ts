@@ -271,7 +271,8 @@ export type AttentionKind =
   | 'BUILD_BLOCKER'
   /** Raised when a verify command needs explicit human approval before it may run. */
   | 'COMMAND_APPROVAL'
-  | 'DEVICE_PAIRING';
+  | 'DEVICE_PAIRING'
+  | 'PLAYBOOK_GATE';
 
 export interface AttentionItem {
   id: string;
@@ -677,6 +678,7 @@ export interface PlaybookSummaryDto {
   title: string;
   description: string;
   node_count: number;
+  has_verification?: boolean;
   is_valid: boolean;
   validation_error?: string | null;
   updated_at: string;

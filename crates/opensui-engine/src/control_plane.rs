@@ -77,6 +77,7 @@ pub struct PlaybookSummaryDto {
     pub title: String,
     pub description: String,
     pub node_count: usize,
+    pub has_verification: bool,
     pub is_valid: bool,
     pub validation_error: Option<String>,
     pub updated_at: DateTime<Utc>,
@@ -528,16 +529,27 @@ impl OrchestratorEngine {
         rows.into_iter()
             .map(|row| {
                 let markdown: String = row.get("markdown");
-                let validation_error = PlaybookIr::from_markdown(&markdown)
-                    .err()
-                    .map(|error| self.redaction().redact_text(&error.to_string()));
+                let parsed = PlaybookIr::from_markdown(&markdown).ok();
+                let validation_error = if parsed.is_none() {
+                    PlaybookIr::from_markdown(&markdown)
+                        .err()
+                        .map(|error| self.redaction().redact_text(&error.to_string()))
+                } else {
+                    None
+                };
                 let is_valid = validation_error.is_none();
+                let has_verification = parsed.as_ref().is_some_and(|ir| {
+                    ir.nodes
+                        .values()
+                        .any(|node| matches!(node.kind, opensui_missions::PlaybookNodeKind::ClosedLoopVerify(_)))
+                });
                 Ok(PlaybookSummaryDto {
                     id: row.get("id"),
                     slug: row.get("slug"),
                     title: row.get("title"),
                     description: row.get("description"),
                     node_count: row.get::<i64, _>("node_count") as usize,
+                    has_verification,
                     is_valid,
                     validation_error,
                     updated_at: parse_ts(&row.get::<String, _>("updated_at")),
@@ -574,6 +586,11 @@ impl OrchestratorEngine {
         let id = opensui_missions::new_id("pbt");
         let description = first_description(&safe_markdown);
         let node_count = parsed.as_ref().map(|ir| ir.nodes.len()).unwrap_or(0) as i64;
+        let has_verification = parsed.as_ref().is_some_and(|ir| {
+            ir.nodes
+                .values()
+                .any(|node| matches!(node.kind, opensui_missions::PlaybookNodeKind::ClosedLoopVerify(_)))
+        });
         let row = sqlx::query(
             r#"INSERT INTO playbook_templates (
                 id, slug, title, description, markdown, node_count, is_valid, created_at, updated_at
@@ -604,6 +621,7 @@ impl OrchestratorEngine {
             title: row.get("title"),
             description: row.get("description"),
             node_count: row.get::<i64, _>("node_count") as usize,
+            has_verification,
             is_valid: row.get::<i64, _>("is_valid") != 0,
             validation_error: if row.get::<i64, _>("is_valid") != 0 {
                 None

@@ -55,6 +55,8 @@ pub enum EngineError {
     Json(#[from] serde_json::Error),
     #[error("permission ceiling exceeded: {0}")]
     PermissionDenied(String),
+    #[error("playbook driver lease lost to a newer owner")]
+    DriverLeaseLost,
     #[error("concurrency limit reached: {0}")]
     ConcurrencyLimit(String),
     #[error("command denied by risk classifier: {0}")]

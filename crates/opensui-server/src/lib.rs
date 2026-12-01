@@ -1830,6 +1830,44 @@ async fn resolve_attention(
             ));
         }
     }
+    if existing_kind == Some(AttentionKind::PlaybookGate) {
+        let outcome = state
+            .engine
+            .clone()
+            .resolve_playbook_gate_attention(&attention_id, &redacted, "opensui-owner")
+            .await
+            .map_err(|e| api_err(&state, e))?;
+        let item = outcome.item.clone();
+        let audit_thread_id = item.thread_id.clone();
+        let _ = state
+            .engine
+            .audit()
+            .record(
+                "user",
+                "owner",
+                "attention.resolve",
+                Some("attention_item"),
+                Some(&attention_id),
+                audit_thread_id.as_deref(),
+                Some(&item.agent_id),
+                redacted,
+            )
+            .await;
+        state.engine.broadcast_ws(WsServerEvent::AttentionResolved {
+            attention_id: attention_id.clone(),
+            item: Some(item.clone()),
+        });
+        state
+            .engine
+            .attention_answered_elsewhere(&attention_id)
+            .await;
+        return Ok(Json(json!({
+            "resolved": true,
+            "attention_id": attention_id,
+            "item": item,
+            "playbook_gate": outcome,
+        })));
+    }
     let linked_action = state
         .engine
         .db()

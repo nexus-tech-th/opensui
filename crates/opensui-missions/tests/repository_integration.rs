@@ -588,7 +588,7 @@ async fn repository_persists_confidence_stuck_takeover_and_playbook_runs() {
     let (mut run, steps) = PlaybookRun::start(ir, inputs, now).unwrap();
     assert_eq!(steps.len(), 1);
     repository
-        .insert_playbook_run(Some(&mission.id), Some(&thread_id), &run)
+        .insert_playbook_run(Some(&mission.id), Some(&thread_id), &run, None)
         .await
         .unwrap();
     run.mark_started("research", now).unwrap();
@@ -602,9 +602,35 @@ async fn repository_persists_confidence_stuck_takeover_and_playbook_runs() {
     );
     let next = run.complete_node("research", outputs, now).unwrap();
     assert_eq!(next.len(), 1);
-    repository.update_playbook_run(&run, None).await.unwrap();
+    let running_version = repository
+        .update_playbook_run_if_not_terminal(&run, None)
+        .await
+        .unwrap();
     let stored_run = repository.get_playbook_run(&run.id).await.unwrap();
     assert_eq!(stored_run.status, PlaybookRunStatus::Running);
+    assert_eq!(stored_run.checkpoint_version, running_version);
+
+    let mut terminal_run = stored_run.clone();
+    terminal_run.status = PlaybookRunStatus::Failed;
+    let terminal_version = repository
+        .update_playbook_run_if_not_terminal(&terminal_run, Some("terminal failure"))
+        .await
+        .unwrap();
+    assert!(terminal_version > running_version);
+    let mut resurrection_attempt = terminal_run;
+    resurrection_attempt.status = PlaybookRunStatus::Running;
+    resurrection_attempt.checkpoint_version = terminal_version;
+    assert!(
+        repository
+            .update_playbook_run_if_not_terminal(&resurrection_attempt, None)
+            .await
+            .is_err(),
+        "a checkpoint writer must never resurrect a terminal playbook run"
+    );
+    assert_eq!(
+        repository.get_playbook_run(&run.id).await.unwrap().status,
+        PlaybookRunStatus::Failed
+    );
     assert!(stored_run.node_states["research"]
         .outputs
         .contains_key("report"));

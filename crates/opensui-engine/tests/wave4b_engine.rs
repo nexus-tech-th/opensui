@@ -1290,19 +1290,27 @@ async fn verification_error_finalizer_fails_task_releases_locks_and_wakes_parent
 
     // Parent woken: either the inline wake already appended the wakeup prompt or the
     // durable idempotent outbox effect guarantees it.
-    let woken_messages: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND content LIKE '%Delegated Subagent Completion Wakeup%'",
-    )
-    .bind(&thread.id)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    let wake_effects: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outbox_effects WHERE payload_json LIKE '%Delegated Subagent Completion Wakeup%'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    let mut woken_messages = 0;
+    let mut wake_effects = 0;
+    for _ in 0..100 {
+        woken_messages = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thread_messages WHERE thread_id = ? AND content LIKE '%Delegated Subagent Completion Wakeup%'",
+        )
+        .bind(&thread.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        wake_effects = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM outbox_effects WHERE payload_json LIKE '%Delegated Subagent Completion Wakeup%'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        if woken_messages + wake_effects > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(
         woken_messages + wake_effects > 0,
         "parent was never woken after terminal failure"
@@ -4116,6 +4124,7 @@ async fn quota_deferred_legacy_wakes_recover_the_exact_batch_and_existing_receip
                     None,
                     "mock",
                     "mock-model",
+                    None,
                 )
                 .await
                 .unwrap();
@@ -4187,6 +4196,7 @@ async fn quota_deferred_legacy_wakes_recover_the_exact_batch_and_existing_receip
                     None,
                     "mock",
                     "mock-model",
+                    None,
                 )
                 .await
                 .unwrap(),
