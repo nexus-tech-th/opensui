@@ -1903,12 +1903,15 @@ async fn resolve_attention(
         )
     } else {
         if existing_kind == Some(AttentionKind::DevicePairing) {
-            state
-                .engine
-                .db()
-                .resolve_device_pairing_attention_item(&attention_id, redacted.clone())
-                .await
-                .map_err(|e| api_err(&state, e))?
+            let db = state.engine.db().clone();
+            let claim_engine = Arc::clone(&state.engine);
+            db.resolve_device_pairing_attention_item_with_claim_hook(
+                &attention_id,
+                redacted.clone(),
+                move |item| claim_engine.record_pairing_approval_winner(item).map_err(|error| error.to_string()),
+            )
+            .await
+            .map_err(|e| api_err(&state, e))?
         } else {
             (
                 state

@@ -228,10 +228,7 @@ async fn raise_pairing_attention(
     let Some(agent_id) = agent_id else {
         return Ok(None);
     };
-    if !matches!(
-        engine.pairing_engine.status(&request.pairing_session_id),
-        Ok(opensui_connect::PairingSessionStatus::Pending)
-    ) {
+    if !engine.pairing_session_is_usable_for_approval(&request.pairing_session_id) {
         return Err(opensui_connect::ConnectError::InvalidInput(
             "pairing session is no longer usable".into(),
         ));
@@ -262,6 +259,21 @@ async fn raise_pairing_attention(
         )
         .await
         .map_err(|e| opensui_connect::ConnectError::InvalidInput(e.to_string()))?;
+    if !engine.pairing_session_is_usable_for_approval(&request.pairing_session_id) {
+        // The usability check before insertion cannot serialize with the atomic winner claim.
+        // If that claim won while this row was being inserted, close only this late row as a
+        // sibling consequence instead of raising a second live approval for the one-time session.
+        let _ = engine
+            .db
+            .resolve_attention_item(
+                &item.id,
+                json!({"approved":false,"reason":"another request for this session was approved","cause":"paired_elsewhere","sibling":true}),
+            )
+            .await;
+        return Err(opensui_connect::ConnectError::InvalidInput(
+            "pairing session is no longer usable".into(),
+        ));
+    }
     engine.emit_ws(WsServerEvent::AttentionRaised { item: item.clone() });
     Ok(Some(item))
 }
@@ -307,7 +319,14 @@ async fn pairing_waiter_decision(
 ) -> opensui_connect::PairingApprovalDecision {
     let approved = !pairing_resolution_is_sibling(item) && pairing_resolution_is_approved(item);
     if approved {
-        engine.begin_pairing_enrollment_compensation(&item.id);
+        if engine.record_pairing_approval_winner(item).is_ok() {
+            engine.begin_pairing_enrollment_compensation(&item.id);
+        } else {
+            return opensui_connect::PairingApprovalDecision {
+                approved: false,
+                attempt_id: Some(item.id.clone()),
+            };
+        }
     } else if pairing_resolution_is_causal_rejection(item) || pairing_resolution_is_causal_expiry(item) {
         engine.pairing_engine.invalidate_session(pairing_session_id);
         let cause = if pairing_resolution_is_causal_expiry(item) { "expired" } else { "rejected" };
@@ -339,9 +358,15 @@ async fn reconcile_pairing_waiter_drop(
     ws_tx: broadcast::Sender<WsServerEvent>,
     attention_id: String,
     pairing_session_id: String,
+    causal_drop: bool,
 ) {
+    let own_resolution = if causal_drop {
+        json!({"expired": true, "approved": false})
+    } else {
+        json!({"approved": false, "reason": "another request for this session was approved", "cause": "paired_elsewhere", "sibling": true})
+    };
     let expired = db
-        .resolve_attention_item(&attention_id, json!({"expired": true, "approved": false}))
+        .resolve_attention_item(&attention_id, own_resolution)
         .await;
     match expired {
         Ok(item) => {
@@ -349,13 +374,15 @@ async fn reconcile_pairing_waiter_drop(
                 attention_id: attention_id.clone(),
                 item: Some(item),
             });
-            if let Ok(siblings) = db.resolve_open_device_pairing_siblings(
-                &pairing_session_id,
-                Some(&attention_id),
-                json!({"approved": false, "reason": "expired", "cause": "expired", "sibling": true}),
-            ).await {
-                for sibling in siblings {
-                    let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id: sibling.id.clone(), item: Some(sibling) });
+            if causal_drop {
+                if let Ok(siblings) = db.resolve_open_device_pairing_siblings(
+                    &pairing_session_id,
+                    Some(&attention_id),
+                    json!({"approved": false, "reason": "expired", "cause": "expired", "sibling": true}),
+                ).await {
+                    for sibling in siblings {
+                        let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id: sibling.id.clone(), item: Some(sibling) });
+                    }
                 }
             }
         }
@@ -368,13 +395,15 @@ async fn reconcile_pairing_waiter_drop(
                     attention_id: attention_id.clone(),
                     item: Some(item),
                 });
-                if let Ok(siblings) = db.resolve_open_device_pairing_siblings(
-                    &pairing_session_id,
-                    Some(&attention_id),
-                    json!({"approved": false, "reason": "disconnected", "cause": "disconnected", "sibling": true}),
-                ).await {
-                    for sibling in siblings {
-                        let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id: sibling.id.clone(), item: Some(sibling) });
+                if causal_drop {
+                    if let Ok(siblings) = db.resolve_open_device_pairing_siblings(
+                        &pairing_session_id,
+                        Some(&attention_id),
+                        json!({"approved": false, "reason": "disconnected", "cause": "disconnected", "sibling": true}),
+                    ).await {
+                        for sibling in siblings {
+                            let _ = ws_tx.send(WsServerEvent::AttentionResolved { attention_id: sibling.id.clone(), item: Some(sibling) });
+                        }
                     }
                 }
             }
@@ -418,8 +447,8 @@ impl Drop for PairingEnrollmentCompensationGuard {
 }
 
 /// Fail-closed cleanup for an approval waiter owned by a relay stream. Aborting the stream
-/// drops this guard; it then resolves the row exactly once instead of leaving a live-looking
-/// approval whose Noise handshake can no longer complete.
+/// drops this guard; the causal winner invalidates its one-time session, while sibling or
+/// non-winner waiters settle only their own row and cannot burn the winning enrollment.
 struct PairingWaiterDropGuard {
     db: Database,
     ws_tx: broadcast::Sender<WsServerEvent>,
@@ -472,10 +501,16 @@ impl Drop for PairingWaiterDropGuard {
             .lock()
             .expect("pairing waiters lock")
             .remove(&self.attention_id);
-        // Session invalidation is synchronous: a copied PSK becomes worthless before the
-        // asynchronous database reconciliation below can race a human resolution.
-        self.pairing_engine
-            .invalidate_session(&self.pairing_session_id);
+        // Session invalidation is synchronous only for the causal attempt: a copied PSK becomes
+        // worthless before asynchronous reconciliation can race a human resolution, while a
+        // sibling/non-winner stream abort cannot burn the exact winning enrollment attempt.
+        let causal_drop = self
+            .pairing_engine
+            .waiter_drop_invalidates_session(&self.pairing_session_id, &self.attention_id);
+        if causal_drop {
+            self.pairing_engine
+                .invalidate_session(&self.pairing_session_id);
+        }
         let db = self.db.clone();
         let ws_tx = self.ws_tx.clone();
         let attention_id = self.attention_id.clone();
@@ -486,6 +521,7 @@ impl Drop for PairingWaiterDropGuard {
                 ws_tx,
                 attention_id,
                 pairing_session_id,
+                causal_drop,
             ));
         }
     }
@@ -1721,7 +1757,28 @@ impl OrchestratorEngine {
         matches!(
             self.pairing_engine.status(session_id),
             Ok(opensui_connect::PairingSessionStatus::Pending)
-        )
+        ) && self.pairing_engine.pairing_winner(session_id).is_none()
+    }
+
+    /// Record the exact causal winner observed by the atomic HTTP approval claim. This is kept
+    /// in the pairing engine's synchronous session state so a sibling waiter abort immediately
+    /// after the claim cannot be mistaken for the causal stream disappearing.
+    pub fn record_pairing_approval_winner(&self, item: &AttentionItem) -> opensui_connect::ConnectResult<()> {
+        if item.kind != AttentionKind::DevicePairing || !pairing_resolution_is_approved(item) {
+            return Ok(());
+        }
+        let Some(session_id) = item
+            .context
+            .as_ref()
+            .and_then(|context| context.get("pairing_session_id"))
+            .and_then(|value| value.as_str())
+        else {
+            return Err(opensui_connect::ConnectError::InvalidInput(
+                "pairing approval lacks its session correlation".into(),
+            ));
+        };
+        self.pairing_engine
+            .record_pairing_winner(session_id, &item.id)
     }
 
     /// Resolve all still-open sibling approvals for an ended pairing session and emit their
@@ -8015,6 +8072,7 @@ mod turn_guard_tests {
             engine.ws_tx.clone(),
             c.id.clone(),
             offer2.session_id.clone(),
+            true,
         )
         .await;
         let corrected = db.get_attention_item(&c.id).await.unwrap();
@@ -8082,6 +8140,221 @@ mod turn_guard_tests {
             engine.pairing_engine.status(&offer.session_id).unwrap(),
             opensui_connect::PairingSessionStatus::Consumed
         );
+    }
+
+    #[tokio::test]
+    async fn losing_sibling_waiter_drop_does_not_invalidate_winning_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-sibling-drop",
+            ))
+            .unwrap();
+        async fn item(db: &Database, agent: &str, session: &str, device: &str) -> AttentionItem {
+            db.create_attention_item_with_context(agent,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(),"Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":session,"device_id":device,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap()
+        }
+        let winner = item(&db, &thread.agent_id, &offer.session_id, "dev_winner").await;
+        let loser = item(&db, &thread.agent_id, &offer.session_id, "dev_loser").await;
+        let claim_engine = Arc::clone(&engine);
+        let (_, siblings) = db
+            .resolve_device_pairing_attention_item_with_claim_hook(
+                &winner.id,
+                json!({"choice":"Approve pairing"}),
+                move |item| claim_engine.record_pairing_approval_winner(item).map_err(|error| error.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(siblings.len(), 1);
+        assert_eq!(siblings[0].id, loser.id);
+        assert_eq!(
+            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            Some(winner.id.as_str())
+        );
+
+        drop(PairingWaiterDropGuard::new(
+            db.clone(),
+            engine.ws_tx.clone(),
+            Arc::clone(&engine.live_pairing_waiters),
+            Arc::clone(&engine.pairing_engine),
+            loser.id.clone(),
+            offer.session_id.clone(),
+        ));
+
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Pending
+        );
+        engine.pairing_engine.approve_on_host(&offer.session_id).unwrap();
+        engine.pairing_engine.consume(&offer.session_id).unwrap();
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed
+        );
+        assert!(db
+            .commit_device_pairing_enrollment_outcome(&winner.id, true, "device enrollment committed")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn winning_waiter_drop_invalidates_session_and_records_honest_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-winner-drop",
+            ))
+            .unwrap();
+        let winner = db.create_attention_item_with_context(
+            &thread.agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_winner","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+        let loser = db.create_attention_item_with_context(
+            &thread.agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_loser","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+        let claim_engine = Arc::clone(&engine);
+        db.resolve_device_pairing_attention_item_with_claim_hook(
+            &winner.id,
+            json!({"choice":"Approve pairing"}),
+            move |item| claim_engine.record_pairing_approval_winner(item).map_err(|error| error.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            Some(winner.id.as_str())
+        );
+
+        drop(PairingWaiterDropGuard::new(
+            db.clone(),
+            engine.ws_tx.clone(),
+            Arc::clone(&engine.live_pairing_waiters),
+            Arc::clone(&engine.pairing_engine),
+            loser.id.clone(),
+            offer.session_id.clone(),
+        ));
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Pending,
+            "sibling guard drop must not invalidate before the winner drop"
+        );
+
+        drop(PairingWaiterDropGuard::new(
+            db.clone(),
+            engine.ws_tx.clone(),
+            Arc::clone(&engine.live_pairing_waiters),
+            Arc::clone(&engine.pairing_engine),
+            winner.id.clone(),
+            offer.session_id.clone(),
+        ));
+
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed
+        );
+        let mut honest = false;
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let row = db.get_attention_item(&winner.id).await.unwrap();
+            if row
+                .resolution_payload
+                .as_ref()
+                .and_then(|payload| payload.get("enrolled"))
+                .and_then(|value| value.as_bool())
+                == Some(false)
+            {
+                honest = true;
+                break;
+            }
+        }
+        assert!(honest, "dropped winning waiter did not record disconnected enrollment");
+        assert!(engine.pairing_engine.consume(&offer.session_id).is_err());
+    }
+
+    #[tokio::test]
+    async fn new_pairing_attention_is_refused_after_winner_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-post-winner",
+            ))
+            .unwrap();
+        let winner = db.create_attention_item_with_context(
+            &thread.agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_winner","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+        let claim_engine = Arc::clone(&engine);
+        db.resolve_device_pairing_attention_item_with_claim_hook(
+            &winner.id,
+            json!({"choice":"Approve pairing"}),
+            move |item| claim_engine.record_pairing_approval_winner(item).map_err(|error| error.to_string()),
+        )
+        .await
+        .unwrap();
+        let request = opensui_connect::RemotePairingApprovalRequest {
+            pairing_session_id: offer.session_id.clone(),
+            environment_id: engine.environment_id.clone(),
+            client_instance_id: "client".into(),
+            device: opensui_connect::DeviceIdentityV1 {
+                device_id: "dev_late".into(),
+                label: "Phone".into(),
+                platform: opensui_connect::DevicePlatform::Android,
+                app_version: "1".into(),
+                noise_public_key: "noise".into(),
+                signing_public_key: "sign".into(),
+            },
+            requested_scopes: vec!["task-delegate".into()],
+            sas: "SAS".into(),
+            transcript_hash: [9; 32],
+        };
+        let before: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM attention_items WHERE kind = 'DEVICE_PAIRING' AND json_extract(context_json, '$.pairing_session_id') = ?",
+        )
+        .bind(&offer.session_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        let error = raise_pairing_attention(&engine, &request).await.unwrap_err();
+        assert!(error.to_string().contains("pairing session is no longer usable"));
+        let after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM attention_items WHERE kind = 'DEVICE_PAIRING' AND json_extract(context_json, '$.pairing_session_id') = ?",
+        )
+        .bind(&offer.session_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(after, before);
     }
 
     #[tokio::test]

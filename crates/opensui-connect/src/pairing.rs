@@ -266,6 +266,7 @@ struct PairingSessionRecord {
     expires_at: DateTime<Utc>,
     requires_approval: bool,
     host_approved: bool,
+    winning_attention_id: Option<String>,
     remaining_uses: u32,
     attempt_count: u32,
     consumed_at: Option<DateTime<Utc>>,
@@ -280,6 +281,7 @@ impl fmt::Debug for PairingSessionRecord {
             .field("expires_at", &self.expires_at)
             .field("requires_approval", &self.requires_approval)
             .field("host_approved", &self.host_approved)
+            .field("winning_attention_id", &self.winning_attention_id)
             .field("remaining_uses", &self.remaining_uses)
             .field("attempt_count", &self.attempt_count)
             .field("consumed_at", &self.consumed_at)
@@ -370,6 +372,7 @@ impl PairingEngine {
             expires_at,
             requires_approval: config.requires_approval,
             host_approved: false,
+            winning_attention_id: None,
             remaining_uses: 1,
             attempt_count: 0,
             consumed_at: None,
@@ -396,6 +399,51 @@ impl PairingEngine {
         let guard = self.sessions.lock().expect("pairing sessions lock");
         let session = guard.get(session_id).ok_or(ConnectError::PairingNotFound)?;
         Ok(session.expires_at)
+    }
+
+    /// Record the exact attention item that won the atomic pairing approval claim. The winner
+    /// is correlation metadata, not secret material, and is deliberately idempotent for the same
+    /// item because the HTTP claim path and the waiter both observe the approval boundary.
+    pub fn record_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<()> {
+        if attention_id.trim().is_empty() {
+            return Err(ConnectError::InvalidInput(
+                "pairing winner attention id is empty".to_string(),
+            ));
+        }
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        if let Some(existing) = session.winning_attention_id.as_deref() {
+            if existing == attention_id {
+                return Ok(());
+            }
+            return Err(ConnectError::PairingConsumed);
+        }
+        session.winning_attention_id = Some(attention_id.to_string());
+        Ok(())
+    }
+
+    pub fn pairing_winner(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .expect("pairing sessions lock")
+            .get(session_id)
+            .and_then(|session| session.winning_attention_id.clone())
+    }
+
+    /// A waiter drop is causal only when its row is the recorded winner. Before any winner
+    /// exists there is no sibling evidence, so failing closed remains the safe behavior; once a
+    /// winner exists, every other waiter is a consequence and must not burn the winning attempt.
+    pub fn waiter_drop_invalidates_session(&self, session_id: &str, attention_id: &str) -> bool {
+        let guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get(session_id) else {
+            return false;
+        };
+        match session.winning_attention_id.as_deref() {
+            Some(winner) => winner == attention_id,
+            None => true,
+        }
     }
 
     /// Invalidate a one-time pairing session when its approval is rejected, expires, or its

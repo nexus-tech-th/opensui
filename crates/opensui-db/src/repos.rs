@@ -3012,6 +3012,23 @@ impl Database {
         attention_id: &str,
         resolution: serde_json::Value,
     ) -> DbResult<(AttentionItem, Vec<AttentionItem>)> {
+        self.resolve_device_pairing_attention_item_with_claim_hook(attention_id, resolution, |_| Ok(()))
+            .await
+    }
+
+    /// Atomic device-pairing resolution with a synchronous claim hook. The hook runs after the
+    /// winning row and sibling consequences are written but before the transaction commits, so
+    /// callers can synchronize in-memory one-time-session winner state without a post-commit
+    /// visibility race. The hook must be small, synchronous, and must not perform I/O.
+    pub async fn resolve_device_pairing_attention_item_with_claim_hook<F>(
+        &self,
+        attention_id: &str,
+        resolution: serde_json::Value,
+        on_approval_claim: F,
+    ) -> DbResult<(AttentionItem, Vec<AttentionItem>)>
+    where
+        F: FnOnce(&AttentionItem) -> Result<(), String>,
+    {
         let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
         let mut tx = self.pool().begin().await?;
@@ -3070,6 +3087,9 @@ impl Database {
             .fetch_all(&mut *tx)
             .await?;
             siblings = rows.into_iter().map(row_to_attention).collect::<DbResult<Vec<_>>>()?;
+        }
+        if resolution.get("choice").and_then(|v| v.as_str()) == Some("Approve pairing") {
+            on_approval_claim(&item).map_err(DbError::InvalidInput)?;
         }
         tx.commit().await?;
         Ok((item, siblings))
