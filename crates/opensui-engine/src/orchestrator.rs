@@ -270,6 +270,57 @@ fn pairing_resolution_is_approved(item: &AttentionItem) -> bool {
     opensui_protocol::device_pairing_resolution_is_approved(item)
 }
 
+fn pairing_resolution_is_sibling(item: &AttentionItem) -> bool {
+    item.resolution_payload
+        .as_ref()
+        .and_then(|payload| payload.get("sibling"))
+        .and_then(|value| value.as_bool())
+        == Some(true)
+}
+
+fn pairing_resolution_is_causal_expiry(item: &AttentionItem) -> bool {
+    !pairing_resolution_is_sibling(item)
+        && item
+            .resolution_payload
+            .as_ref()
+            .and_then(|payload| payload.get("expired"))
+            .and_then(|value| value.as_bool())
+            == Some(true)
+}
+
+fn pairing_resolution_is_causal_rejection(item: &AttentionItem) -> bool {
+    !pairing_resolution_is_sibling(item)
+        && item
+            .resolution_payload
+            .as_ref()
+            .and_then(opensui_protocol::canonical_device_pairing_choice)
+            == Some("Reject pairing")
+}
+
+/// Translate one resolved waiter row into the Noise approval decision. Sibling rows are
+/// consequences of another row's causal outcome and must never invalidate the one-time session:
+/// in particular `paired_elsewhere` can wake the loser before the winner consumes its enrollment.
+async fn pairing_waiter_decision(
+    engine: &Arc<OrchestratorEngine>,
+    item: &AttentionItem,
+    pairing_session_id: &str,
+) -> opensui_connect::PairingApprovalDecision {
+    let approved = !pairing_resolution_is_sibling(item) && pairing_resolution_is_approved(item);
+    if approved {
+        engine.begin_pairing_enrollment_compensation(&item.id);
+    } else if pairing_resolution_is_causal_rejection(item) || pairing_resolution_is_causal_expiry(item) {
+        engine.pairing_engine.invalidate_session(pairing_session_id);
+        let cause = if pairing_resolution_is_causal_expiry(item) { "expired" } else { "rejected" };
+        engine
+            .end_open_pairing_siblings(pairing_session_id, Some(&item.id), cause)
+            .await;
+    }
+    opensui_connect::PairingApprovalDecision {
+        approved,
+        attempt_id: Some(item.id.clone()),
+    }
+}
+
 fn pairing_attention_deadline(item: &AttentionItem) -> Option<DateTime<Utc>> {
     item.context
         .as_ref()
@@ -2222,25 +2273,12 @@ impl OrchestratorEngine {
                                         )?;
                                     if current.resolved_at.is_some() {
                                         waiter_guard.disarm();
-                                        let approved = pairing_resolution_is_approved(&current);
-                                        if approved {
-                                            engine.begin_pairing_enrollment_compensation(&item.id);
-                                        } else {
-                                            engine
-                                                .pairing_engine
-                                                .invalidate_session(&request.pairing_session_id);
-                                            engine
-                                                .end_open_pairing_siblings(
-                                                    &request.pairing_session_id,
-                                                    Some(&item.id),
-                                                    "rejected",
-                                                )
-                                                .await;
-                                        }
-                                        return Ok(opensui_connect::PairingApprovalDecision {
-                                            approved,
-                                            attempt_id: Some(item.id.clone()),
-                                        });
+                                        return Ok(pairing_waiter_decision(
+                                            &engine,
+                                            &current,
+                                            &request.pairing_session_id,
+                                        )
+                                        .await);
                                     }
                                 }
                                 let expired_here =
@@ -2257,25 +2295,12 @@ impl OrchestratorEngine {
                                         opensui_connect::ConnectError::InvalidInput(e.to_string())
                                     })?;
                                 waiter_guard.disarm();
-                                let approved = pairing_resolution_is_approved(&current);
-                                if approved {
-                                    engine.begin_pairing_enrollment_compensation(&item.id);
-                                } else {
-                                    engine
-                                        .pairing_engine
-                                        .invalidate_session(&request.pairing_session_id);
-                                    engine
-                                        .end_open_pairing_siblings(
-                                            &request.pairing_session_id,
-                                            Some(&item.id),
-                                            "rejected",
-                                        )
-                                        .await;
-                                }
-                                Ok(opensui_connect::PairingApprovalDecision {
-                                    approved,
-                                    attempt_id: Some(item.id.clone()),
-                                })
+                                Ok(pairing_waiter_decision(
+                                    &engine,
+                                    &current,
+                                    &request.pairing_session_id,
+                                )
+                                .await)
                             })
                         });
                     let outcome_engine = Arc::clone(&relay_engine);
@@ -8017,6 +8042,45 @@ mod turn_guard_tests {
         assert_eq!(
             d_row.resolution_payload.unwrap()["reason"],
             "pairing could not be completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn losing_paired_elsewhere_waiter_does_not_invalidate_winning_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-sibling-waiter",
+            ))
+            .unwrap();
+        async fn item(db: &Database, agent: &str, session: &str, device: &str) -> AttentionItem {
+            db.create_attention_item_with_context(agent,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(),"Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":session,"device_id":device,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap()
+        }
+        let winner = item(&db, &thread.agent_id, &offer.session_id, "dev_winner").await;
+        let loser = item(&db, &thread.agent_id, &offer.session_id, "dev_loser").await;
+        let (_, siblings) = db
+            .resolve_device_pairing_attention_item(&winner.id, json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap();
+        assert_eq!(siblings.len(), 1);
+        assert_eq!(siblings[0].id, loser.id);
+        assert_eq!(siblings[0].resolution_payload.as_ref().unwrap()["cause"], "paired_elsewhere");
+
+        let decision = pairing_waiter_decision(&engine, &siblings[0], &offer.session_id).await;
+        assert!(!decision.approved);
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Pending
+        );
+        engine.pairing_engine.approve_on_host(&offer.session_id).unwrap();
+        engine.pairing_engine.consume(&offer.session_id).unwrap();
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed
         );
     }
 

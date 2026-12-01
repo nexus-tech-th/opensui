@@ -794,16 +794,18 @@ export function createFakeDaemon() {
             : payload?.choice === 'Reject pairing' ? 'rejected'
               : payload?.expired === true ? 'expired'
                 : payload?.choice === 'Approve pairing' ? 'approved' : 'failed';
-      const publicItem = item ? {
-        ...item,
-        context: item.context && typeof item.context === 'object' ? { ...(item.context as Record<string, unknown>), sas: '[redacted]' } : item.context,
-      } : null;
+      const context = item?.context as Record<string, unknown> | null | undefined;
       return json({
         session_id: sessionId,
-        state,
+        status: state,
         reason: payload?.reason ?? null,
-        device_id: (item?.context as Record<string, unknown> | null)?.device_id ?? null,
-        item: publicItem,
+        cause: payload?.cause ?? null,
+        sibling: payload?.sibling === true,
+        device_id: context?.device_id ?? null,
+        attention_id: item?.id ?? null,
+        created_at: item?.created_at ?? null,
+        resolved_at: item?.resolved_at ?? null,
+        expires_at: context?.expires_at ?? null,
       });
     }
 

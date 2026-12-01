@@ -849,10 +849,15 @@ export interface ConnectDeviceDto {
 
 export interface ConnectPairingOutcomeDto {
   session_id: string;
-  state: 'pending' | 'approved' | 'enrolled' | 'rejected' | 'expired' | 'failed' | 'disconnected' | string;
+  status: 'pending' | 'approved' | 'enrolled' | 'rejected' | 'expired' | 'failed' | 'disconnected' | string;
   reason?: string | null;
+  cause?: string | null;
+  sibling?: boolean | null;
   device_id?: string | null;
-  item?: AttentionItem | null;
+  attention_id?: string | null;
+  created_at?: string | null;
+  resolved_at?: string | null;
+  expires_at?: string | null;
 }
 
 export interface ConnectRevokeDeviceResponse {
