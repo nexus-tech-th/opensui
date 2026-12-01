@@ -11,7 +11,9 @@ use opensui_acp::{
     ProviderRegistry, ProviderTurnRequest,
 };
 use opensui_connect::{ConnectRepository, IdentityKeypair, OAuthTunnelManager, PairingEngine};
-use opensui_db::{Database, StreamBatcher};
+use opensui_db::{
+    Database, DevicePairingClaimCommitState, DevicePairingClaimRecovery, StreamBatcher,
+};
 use opensui_index::IndexRepository;
 use opensui_knowledge::{
     CognitionTurnInjector, CognitionTurnInput, ConsumerRole, KnowledgeRepository, RetrievalContext,
@@ -506,11 +508,7 @@ impl Drop for PairingWaiterDropGuard {
         // sibling/non-winner stream abort cannot burn the exact winning enrollment attempt.
         let causal_drop = self
             .pairing_engine
-            .waiter_drop_invalidates_session(&self.pairing_session_id, &self.attention_id);
-        if causal_drop {
-            self.pairing_engine
-                .invalidate_session(&self.pairing_session_id);
-        }
+            .invalidate_session_for_waiter_drop(&self.pairing_session_id, &self.attention_id);
         let db = self.db.clone();
         let ws_tx = self.ws_tx.clone();
         let attention_id = self.attention_id.clone();
@@ -1779,6 +1777,58 @@ impl OrchestratorEngine {
         };
         self.pairing_engine
             .record_pairing_winner(session_id, &item.id)
+    }
+
+    /// Build the synchronous pre-commit claim hook used by the atomic approval transaction. The
+    /// hook records the winner before commit and returns compensation for the three possible
+    /// commit outcomes: keep a committed winner, clear exactly an uncommitted winner, or fail the
+    /// one-time session closed when the commit outcome is indeterminate.
+    pub fn pairing_approval_claim_hook(
+        self: &Arc<Self>,
+    ) -> impl FnOnce(&AttentionItem) -> Result<DevicePairingClaimRecovery, String> {
+        let claim_engine = Arc::clone(self);
+        move |item| {
+            claim_engine
+                .record_pairing_approval_winner(item)
+                .map_err(|error| error.to_string())?;
+            let Some(session_id) = item
+                .context
+                .as_ref()
+                .and_then(|context| context.get("pairing_session_id"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+            else {
+                return Err("pairing approval lacks its session correlation".to_string());
+            };
+            let attention_id = item.id.clone();
+            let recovery_engine = Arc::clone(&claim_engine);
+            let recovery: DevicePairingClaimRecovery = Box::new(move |commit_state| {
+                match commit_state {
+                    DevicePairingClaimCommitState::Committed => {}
+                    DevicePairingClaimCommitState::NotCommitted => {
+                        recovery_engine.clear_pairing_winner_if_exact(&session_id, &attention_id);
+                    }
+                    DevicePairingClaimCommitState::Indeterminate => {
+                        recovery_engine.invalidate_pairing_session(&session_id);
+                    }
+                }
+            });
+            Ok(recovery)
+        }
+    }
+
+    /// Clear only the exact winner whose approval transaction is known not to have committed.
+    /// Ambiguous commit outcomes use `invalidate_pairing_session` instead because clearing on an
+    /// uncertain outcome could revive a claim whose durable state is unknown.
+    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str) -> bool {
+        self.pairing_engine
+            .clear_pairing_winner_if_exact(session_id, attention_id)
+    }
+
+    /// Fail closed when an approval transaction's commit outcome cannot be determined. The
+    /// one-time pairing session must not remain usable while its durable claim state is unknown.
+    pub fn invalidate_pairing_session(&self, session_id: &str) {
+        self.pairing_engine.invalidate_session(session_id);
     }
 
     /// Resolve all still-open sibling approvals for an ended pairing session and emit their
@@ -8164,7 +8214,7 @@ mod turn_guard_tests {
             .resolve_device_pairing_attention_item_with_claim_hook(
                 &winner.id,
                 json!({"choice":"Approve pairing"}),
-                move |item| claim_engine.record_pairing_approval_winner(item).map_err(|error| error.to_string()),
+                claim_engine.pairing_approval_claim_hook(),
             )
             .await
             .unwrap();
@@ -8199,6 +8249,278 @@ mod turn_guard_tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn waiter_drop_before_approval_hook_rejects_claim_without_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-drop-before-hook",
+            ))
+            .unwrap();
+        let winner = db.create_attention_item_with_context(
+            &thread.agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_winner","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+        let loser = db.create_attention_item_with_context(
+            &thread.agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_loser","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+
+        let guard = PairingWaiterDropGuard::new(
+            db.clone(),
+            engine.ws_tx.clone(),
+            Arc::clone(&engine.live_pairing_waiters),
+            Arc::clone(&engine.pairing_engine),
+            loser.id.clone(),
+            offer.session_id.clone(),
+        );
+        // Drop outside the Tokio runtime so the asynchronous row reconciliation cannot race the
+        // exact synchronous drop-then-claim interleaving under test.
+        std::thread::spawn(move || drop(guard)).join().unwrap();
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed
+        );
+
+        let claim_engine = Arc::clone(&engine);
+        let result = db
+            .resolve_device_pairing_attention_item_with_claim_hook(
+                &winner.id,
+                json!({"choice":"Approve pairing"}),
+                claim_engine.pairing_approval_claim_hook(),
+            )
+            .await;
+        let error = result.expect_err("approval claim must not commit after the causal drop");
+        assert!(
+            matches!(error, opensui_db::DbError::Conflict(_)),
+            "claim rollback should surface as a conflict, got {error:?}"
+        );
+        assert!(error.to_string().contains("already consumed"));
+        let row = db.get_attention_item(&winner.id).await.unwrap();
+        assert!(row.resolved_at.is_none(), "rejected claim must not commit its resolution");
+        assert_eq!(engine.pairing_engine.pairing_winner(&offer.session_id), None);
+    }
+
+    #[tokio::test]
+    async fn uncommitted_approval_claim_clears_exact_phantom_winner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-phantom-winner",
+            ))
+            .unwrap();
+        let winner = db.create_attention_item_with_context(
+            &thread.agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_winner","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+
+        let claim_engine = Arc::clone(&engine);
+        let result = db
+            .resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault(
+                &winner.id,
+                json!({"choice":"Approve pairing"}),
+                claim_engine.pairing_approval_claim_hook(),
+                opensui_db::DevicePairingCommitFault::Rollback,
+            )
+            .await;
+        let error = result.expect_err("injected commit rollback must surface as an error");
+        assert!(error.to_string().contains("injected pairing commit rollback"));
+        assert_eq!(
+            engine.pairing_engine.pairing_winner(&offer.session_id),
+            None,
+            "a winner whose transaction did not commit must be cleared exactly"
+        );
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Pending
+        );
+        let row = db.get_attention_item(&winner.id).await.unwrap();
+        assert!(row.resolved_at.is_none());
+
+        let retry_engine = Arc::clone(&engine);
+        db.resolve_device_pairing_attention_item_with_claim_hook(
+            &winner.id,
+            json!({"choice":"Approve pairing"}),
+            retry_engine.pairing_approval_claim_hook(),
+        )
+        .await
+        .expect("same unresolved approval item remains retryable after exact phantom cleanup");
+        assert_eq!(
+            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            Some(winner.id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_approval_claim_error_keeps_winner_and_enrollment_usable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-commit-error-committed",
+            ))
+            .unwrap();
+        let winner = db.create_attention_item_with_context(
+            &thread.agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev_winner","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+
+        let claim_engine = Arc::clone(&engine);
+        let result = db
+            .resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault(
+                &winner.id,
+                json!({"choice":"Approve pairing"}),
+                claim_engine.pairing_approval_claim_hook(),
+                opensui_db::DevicePairingCommitFault::CommittedThenError,
+            )
+            .await;
+        let error = result.expect_err("injected post-commit error must surface as an error");
+        assert!(error.to_string().contains("injected committed pairing commit error"));
+        assert_eq!(
+            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            Some(winner.id.as_str()),
+            "a winner whose transaction is committed must be kept"
+        );
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Pending
+        );
+        let row = db.get_attention_item(&winner.id).await.unwrap();
+        assert_eq!(row.resolution_payload.unwrap()["choice"], "Approve pairing");
+        engine.pairing_engine.approve_on_host(&offer.session_id).unwrap();
+        engine.pairing_engine.consume(&offer.session_id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_approval_claim_commit_invalidates_and_settles_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-ambiguous-commit",
+            ))
+            .unwrap();
+        async fn item(db: &Database, agent: &str, session: &str, device: &str) -> AttentionItem {
+            db.create_attention_item_with_context(agent,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(),"Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":session,"device_id":device,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap()
+        }
+        let winner = item(&db, &thread.agent_id, &offer.session_id, "dev_winner").await;
+        let loser = item(&db, &thread.agent_id, &offer.session_id, "dev_loser").await;
+
+        let claim_engine = Arc::clone(&engine);
+        let result = db
+            .resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault(
+                &winner.id,
+                json!({"choice":"Approve pairing"}),
+                claim_engine.pairing_approval_claim_hook(),
+                opensui_db::DevicePairingCommitFault::AmbiguousRollback,
+            )
+            .await;
+        let error = result.expect_err("injected ambiguous commit must surface as an error");
+        assert!(error.to_string().contains("injected ambiguous pairing commit"));
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed,
+            "an indeterminate commit must invalidate the one-time session"
+        );
+        assert_eq!(
+            engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
+            Some(winner.id.as_str()),
+            "ambiguous commit recovery must not blindly clear winner state"
+        );
+        for row_id in [&winner.id, &loser.id] {
+            let row = db.get_attention_item(row_id).await.unwrap();
+            let payload = row.resolution_payload.expect("affected row should be settled");
+            assert_eq!(payload["expired"], true);
+            assert_eq!(payload["approved"], false);
+            assert_eq!(payload["reason"], "pairing outcome could not be confirmed");
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_committed_approval_claim_is_terminally_failed_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-ambiguous-committed",
+            ))
+            .unwrap();
+        async fn item(db: &Database, agent: &str, session: &str, device: &str) -> AttentionItem {
+            db.create_attention_item_with_context(agent,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(),"Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":session,"device_id":device,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap()
+        }
+        let winner = item(&db, &thread.agent_id, &offer.session_id, "dev_winner").await;
+        let loser = item(&db, &thread.agent_id, &offer.session_id, "dev_loser").await;
+
+        let claim_engine = Arc::clone(&engine);
+        let result = db
+            .resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault(
+                &winner.id,
+                json!({"choice":"Approve pairing"}),
+                claim_engine.pairing_approval_claim_hook(),
+                opensui_db::DevicePairingCommitFault::AmbiguousCommitted,
+            )
+            .await;
+        let error = result.expect_err("injected ambiguous commit must surface as an error");
+        assert!(error.to_string().contains("injected ambiguous pairing commit"));
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed,
+            "even a possibly committed ambiguous claim must invalidate the one-time session"
+        );
+        let winner_row = db.get_attention_item(&winner.id).await.unwrap();
+        let winner_payload = winner_row.resolution_payload.unwrap();
+        assert_eq!(winner_payload["choice"], "Approve pairing");
+        assert_eq!(winner_payload["enrolled"], false);
+        assert_eq!(winner_payload["reason"], "pairing outcome could not be confirmed");
+        let loser_row = db.get_attention_item(&loser.id).await.unwrap();
+        assert_eq!(
+            loser_row.resolution_payload.unwrap()["cause"],
+            "paired_elsewhere",
+            "the atomically committed sibling consequence remains settled rather than being rewritten"
+        );
     }
 
     #[tokio::test]
@@ -8237,7 +8559,7 @@ mod turn_guard_tests {
         db.resolve_device_pairing_attention_item_with_claim_hook(
             &winner.id,
             json!({"choice":"Approve pairing"}),
-            move |item| claim_engine.record_pairing_approval_winner(item).map_err(|error| error.to_string()),
+            claim_engine.pairing_approval_claim_hook(),
         )
         .await
         .unwrap();
@@ -8318,7 +8640,7 @@ mod turn_guard_tests {
         db.resolve_device_pairing_attention_item_with_claim_hook(
             &winner.id,
             json!({"choice":"Approve pairing"}),
-            move |item| claim_engine.record_pairing_approval_winner(item).map_err(|error| error.to_string()),
+            claim_engine.pairing_approval_claim_hook(),
         )
         .await
         .unwrap();

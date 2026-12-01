@@ -420,6 +420,10 @@ impl PairingEngine {
             }
             return Err(ConnectError::PairingConsumed);
         }
+        ensure_attempt_allowed(session, Utc::now())?;
+        if session.host_approved {
+            return Err(ConnectError::PairingConsumed);
+        }
         session.winning_attention_id = Some(attention_id.to_string());
         Ok(())
     }
@@ -432,9 +436,9 @@ impl PairingEngine {
             .and_then(|session| session.winning_attention_id.clone())
     }
 
-    /// A waiter drop is causal only when its row is the recorded winner. Before any winner
-    /// exists there is no sibling evidence, so failing closed remains the safe behavior; once a
-    /// winner exists, every other waiter is a consequence and must not burn the winning attempt.
+    /// Read-only causality introspection retained for diagnostics. Writers must use
+    /// `invalidate_session_for_waiter_drop`; using this check followed by a separate invalidation
+    /// would reopen the race the atomic method exists to close.
     pub fn waiter_drop_invalidates_session(&self, session_id: &str, attention_id: &str) -> bool {
         let guard = self.sessions.lock().expect("pairing sessions lock");
         let Some(session) = guard.get(session_id) else {
@@ -444,6 +448,40 @@ impl PairingEngine {
             Some(winner) => winner == attention_id,
             None => true,
         }
+    }
+
+    /// Atomically decide waiter-drop causality and invalidate while holding the session mutex.
+    /// Recording a winner uses the same mutex, so a drop cannot observe "no winner" and then burn
+    /// the session after the winning claim has already been recorded. Returns whether this drop
+    /// was causal and therefore invalidated the session.
+    pub fn invalidate_session_for_waiter_drop(&self, session_id: &str, attention_id: &str) -> bool {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get_mut(session_id) else {
+            return false;
+        };
+        let causal = match session.winning_attention_id.as_deref() {
+            Some(winner) => winner == attention_id,
+            None => true,
+        };
+        if causal {
+            session.consumed_at.get_or_insert_with(Utc::now);
+            session.remaining_uses = 0;
+        }
+        causal
+    }
+
+    /// Clear only the exact winner recorded by an approval claim whose database commit is known
+    /// not to have landed. Ambiguous commit outcomes must invalidate instead of calling this.
+    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str) -> bool {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get_mut(session_id) else {
+            return false;
+        };
+        if session.winning_attention_id.as_deref() != Some(attention_id) {
+            return false;
+        }
+        session.winning_attention_id = None;
+        true
     }
 
     /// Invalidate a one-time pairing session when its approval is rejected, expires, or its

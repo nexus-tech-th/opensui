@@ -21,4 +21,7 @@ pub use projects_channels::{
 };
 pub use stream_batcher::{FlushedChunk, StreamBatcher};
 
-pub use repos::attention_item_from_row;
+pub use repos::{
+    attention_item_from_row, DevicePairingClaimCommitState, DevicePairingClaimRecovery,
+    DevicePairingCommitFault,
+};
