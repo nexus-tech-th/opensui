@@ -26,6 +26,7 @@ use crate::relay_frames::{
     RelayCloseReason, RelayErrorCode, RelayFrame, DEFAULT_MAX_CHUNK_BYTES, MAX_RELAY_FRAME_BYTES,
     RELAY_FRAME_VERSION,
 };
+use crate::relay_url::validate_relay_url;
 use crate::repo::{ConnectDeviceRecord, ConnectRepository, NewConnectSession};
 
 pub const RELAY_CONTROL_VERSION: u8 = 1;
@@ -1075,26 +1076,6 @@ async fn send_relay_frame(
         .send(Message::Binary(encoded.into()))
         .await
         .map_err(|_| ConnectError::RelayProtocol("relay websocket writer closed".to_string()))
-}
-
-fn validate_relay_url(relay_url: &str) -> ConnectResult<()> {
-    let url = url::Url::parse(relay_url)?;
-    if url.username() != "" || url.password().is_some() {
-        return Err(ConnectError::InvalidInput(
-            "relay URL must not embed credentials".to_string(),
-        ));
-    }
-    let loopback = match url.host() {
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    if url.scheme() == "wss" || (url.scheme() == "ws" && loopback) {
-        Ok(())
-    } else {
-        Err(ConnectError::RouteDowngrade)
-    }
 }
 
 /// Pairing session plus the exact outbound relay frame bytes used for test-only

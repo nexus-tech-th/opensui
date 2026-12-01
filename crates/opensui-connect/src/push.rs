@@ -578,6 +578,7 @@ mod tests {
                 signing_key_fingerprint: "sig:test".to_string(),
                 scopes: vec!["attention:respond".to_string()],
                 paired_via: "test".to_string(),
+                pairing_session_id: None,
                 expires_at: None,
             },
         )

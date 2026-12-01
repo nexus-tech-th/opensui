@@ -502,6 +502,7 @@ async fn wave2_http_api_smoke_and_zero_secret_leakage_canary() {
             signing_key_fingerprint: device_identity.signing_fingerprint(),
             scopes: vec!["task-delegate".into()],
             paired_via: "test".into(),
+            pairing_session_id: None,
             expires_at: None,
         })
         .await

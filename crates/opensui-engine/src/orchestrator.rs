@@ -10051,6 +10051,7 @@ mod turn_guard_tests {
                     signing_key_fingerprint: "sig-committed".into(),
                     scopes: vec!["task-delegate".into()],
                     paired_via: "remote-noise-xxpsk3".into(),
+                    pairing_session_id: None,
                     expires_at: None,
                 },
             )
