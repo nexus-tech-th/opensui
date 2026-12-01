@@ -603,6 +603,54 @@ pub fn contains_raw_secret_field(value: &serde_json::Value, redaction: &Redactio
 /// (collapsed into a redaction marker) — never a reason to grow memory without bound.
 pub(crate) const MAX_PENDING_BYTES: usize = 64 * 1024;
 
+// URL encoding can triple every byte of a maximum-length secret. Retaining that
+// many bytes beyond the 64 KiB pending frontier covers every encoded pattern form
+// plus the furthest-back PEM checkpoint that can still be classification-relevant.
+const MAX_ENCODED_SECRET_BYTES: usize = MAX_SECRET_BYTES * 3;
+const INPUT_HISTORY_BYTES: usize = MAX_PENDING_BYTES + MAX_ENCODED_SECRET_BYTES;
+
+#[derive(Debug, Clone)]
+struct InputHistory {
+    start_pos: usize,
+    bytes: VecDeque<u8>,
+}
+
+impl InputHistory {
+    fn new() -> Self {
+        Self {
+            start_pos: 0,
+            bytes: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.bytes.len() == INPUT_HISTORY_BYTES {
+            self.bytes.pop_front();
+            self.start_pos += 1;
+        }
+        self.bytes.push_back(byte);
+    }
+
+    // An Aho state is a suffix of the input whose length is at most the longest
+    // pattern, so the last `max_pattern_len` bytes determine it exactly.
+    fn scan_state_at(&self, machine: &LiteralAutomaton, end_pos: usize) -> Option<usize> {
+        if machine.max_pattern_len == 0 {
+            return Some(0);
+        }
+        let needed = machine.max_pattern_len.min(end_pos);
+        let start = end_pos - needed;
+        let history_end = self.start_pos + self.bytes.len();
+        if start < self.start_pos || end_pos > history_end {
+            return None;
+        }
+        let mut state = 0usize;
+        for pos in start..end_pos {
+            state = machine.scan_byte(state, self.bytes[pos - self.start_pos]);
+        }
+        Some(state)
+    }
+}
+
 /// Builtin key-shape prefixes whose presence in an overlarge buffer marks the content
 /// as suspect even before the full regex shape completes.
 const KEY_PREFIXES: &[&str] = &[
@@ -756,6 +804,18 @@ impl BoundaryPrefixState {
     }
 }
 
+/// A versioned literal-automaton checkpoint captured at the logical line start of
+/// an exact private-key BEGIN header.
+#[derive(Debug, Clone)]
+struct PemBeginCheckpoint {
+    end_abs: usize,
+    line_start_abs: usize,
+    breaks_at_begin: usize,
+    literal_state: usize,
+    literal_version: u64,
+    literal_uncertain: bool,
+}
+
 /// A private-key BEGIN line whose left edge is still ambiguous because a registered
 /// literal prefix crosses into it. The line remains in `pending` unchanged while the
 /// bounded literal candidate resolves; only then is the PEM transition replayed.
@@ -768,6 +828,8 @@ struct DeferredPemBegin {
     begin_abs: usize,
     scan_pos: usize,
     literal_state: usize,
+    literal_version: u64,
+    literal_uncertain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -798,10 +860,16 @@ pub struct StreamingRedactor {
     permanent_redaction: bool,
     literal_automaton: Arc<LiteralAutomaton>,
     literal_state: usize,
+    literal_state_version: u64,
+    literal_state_uncertain: bool,
+    literal_state_exact_pos: usize,
     /// Live registered-literal automaton state at the start of the current logical
     /// input line. Unlike a state rebuilt from retained context, this checkpoint has
     /// seen every earlier byte, including PEM body bytes that were later discarded.
     literal_line_start_state: usize,
+    literal_line_start_version: u64,
+    literal_line_start_uncertain: bool,
+    input_history: InputHistory,
     /// Absolute input positions of complete registered-literal occurrences observed
     /// exactly once by the incremental automaton. These let emission safety see
     /// spans crossing a candidate boundary without rescanning the immutable prefix.
@@ -812,11 +880,10 @@ pub struct StreamingRedactor {
     pending_start_pos: usize,
     trigger_state: usize,
     builtin_prefix_state: usize,
-    /// Queue of exact private-key BEGIN header completions as absolute input
-    /// positions: `(header end, line start, input line-break count at completion,
-    /// live literal-automaton state at the logical line start, automaton version)`.
+    /// Queue of exact private-key BEGIN header completions and their versioned
+    /// live literal-automaton checkpoints at logical line starts.
     pem_begin_matcher: NestedPemBeginMatcher,
-    pem_begin_positions: VecDeque<(usize, usize, usize, usize, u64)>,
+    pem_begin_positions: VecDeque<PemBeginCheckpoint>,
     current_line_triggered: bool,
     /// The current raw line contains U+017F or U+212A, whose folded form is narrower
     /// than its UTF-8 form. This is only an ambiguity holdback, not proof of a trigger.
@@ -880,9 +947,15 @@ impl StreamingRedactor {
             pem_begin_deferral: None,
             output_seam_redacted: false,
             permanent_redaction: false,
+            literal_state_version: literal_automaton.version,
+            literal_state_uncertain: false,
+            literal_state_exact_pos: 0,
+            literal_line_start_state: 0,
+            literal_line_start_version: literal_automaton.version,
+            literal_line_start_uncertain: false,
+            input_history: InputHistory::new(),
             literal_automaton,
             literal_state: 0,
-            literal_line_start_state: 0,
             literal_spans: VecDeque::new(),
             input_pos: 0,
             input_break_count: 0,
@@ -942,6 +1015,7 @@ impl StreamingRedactor {
     }
 
     pub fn finish(&mut self) -> String {
+        self.refresh_literal_automaton();
         let mut out = String::new();
         loop {
             if self.pem_begin_deferral.is_some() {
@@ -966,6 +1040,14 @@ impl StreamingRedactor {
                 continue;
             }
             break;
+        }
+        if self.literal_state_uncertain && !self.pending.is_empty() {
+            self.clear_pending();
+            if !self.output_seam_redacted && !out.ends_with("[REDACTED_SECRET]") {
+                out.push_str("[REDACTED_SECRET]");
+            }
+            self.output_seam_redacted = true;
+            return out;
         }
         let end = self.pending.len();
         let safe_end = self.safe_cut(end, end);
@@ -1053,7 +1135,7 @@ impl StreamingRedactor {
         while self
             .pem_begin_positions
             .front()
-            .is_some_and(|(end, _, _, _, _)| *end <= self.pending_start_pos)
+            .is_some_and(|checkpoint| checkpoint.end_abs <= self.pending_start_pos)
         {
             self.pem_begin_positions.pop_front();
         }
@@ -1076,25 +1158,65 @@ impl StreamingRedactor {
         self.boundary_prefix_state = None;
     }
 
+    fn rebuild_literal_state(
+        machine: &LiteralAutomaton,
+        history: &InputHistory,
+        end_pos: usize,
+    ) -> (usize, bool) {
+        match history.scan_state_at(machine, end_pos) {
+            Some(state) => (state, false),
+            None => (0, true),
+        }
+    }
+
+    fn live_literal_proper_prefix_len(&self) -> usize {
+        if self.literal_state_uncertain {
+            self.literal_automaton.max_pattern_len
+        } else {
+            self.literal_automaton.proper_prefix_len(self.literal_state)
+        }
+    }
+
     fn refresh_literal_automaton(&mut self) {
         let machine = self.registry.literal_automaton();
         if machine.version == self.literal_automaton.version {
             return;
         }
         self.literal_automaton = machine;
-        self.literal_state = 0;
         self.cap_checked_end = None;
         self.boundary_prefix_state = None;
-        let max = self.literal_automaton.max_pattern_len;
-        if max > 0 && !self.pending.is_empty() {
-            let start = floor_char_boundary(
-                &self.pending,
-                self.pending.len().saturating_sub(max.saturating_sub(1)),
+        let machine = self.literal_automaton.clone();
+        let version = machine.version;
+
+        let (state, uncertain) =
+            Self::rebuild_literal_state(&machine, &self.input_history, self.input_pos);
+        self.literal_state = state;
+        self.literal_state_version = version;
+        self.literal_state_uncertain = uncertain;
+        self.literal_state_exact_pos = self.input_pos + machine.max_pattern_len;
+
+        let (line_state, line_uncertain) =
+            Self::rebuild_literal_state(&machine, &self.input_history, self.input_line_start_pos);
+        self.literal_line_start_state = line_state;
+        self.literal_line_start_version = version;
+        self.literal_line_start_uncertain = line_uncertain;
+
+        for checkpoint in &mut self.pem_begin_positions {
+            let (state, uncertain) = Self::rebuild_literal_state(
+                &machine,
+                &self.input_history,
+                checkpoint.line_start_abs,
             );
-            let machine = self.literal_automaton.clone();
-            for &byte in &self.pending.as_bytes()[start..] {
-                self.literal_state = machine.scan_byte(self.literal_state, byte);
-            }
+            checkpoint.literal_state = state;
+            checkpoint.literal_version = version;
+            checkpoint.literal_uncertain = uncertain;
+        }
+        if let Some(deferred) = &mut self.pem_begin_deferral {
+            let (state, uncertain) =
+                Self::rebuild_literal_state(&machine, &self.input_history, deferred.scan_pos);
+            deferred.literal_state = state;
+            deferred.literal_version = version;
+            deferred.literal_uncertain = uncertain;
         }
     }
 
@@ -1126,6 +1248,7 @@ impl StreamingRedactor {
             for &byte in ch_bytes {
                 let byte_pos = self.input_pos;
                 self.input_pos += 1;
+                self.input_history.push(byte);
                 if self.pem_expected_end_line.is_some() {
                     self.feed_pem_body_byte(byte);
                 }
@@ -1135,6 +1258,9 @@ impl StreamingRedactor {
                     self.current_line_triggered = true;
                 }
                 self.literal_state = literal.scan_byte(self.literal_state, byte);
+                if self.literal_state_uncertain && self.input_pos >= self.literal_state_exact_pos {
+                    self.literal_state_uncertain = false;
+                }
                 let literal_len = literal.nodes[self.literal_state].output_len;
                 if literal_len > 0 {
                     self.literal_spans
@@ -1142,13 +1268,14 @@ impl StreamingRedactor {
                     self.current_line_triggered = true;
                 }
                 if self.pem_begin_matcher.feed(byte) {
-                    self.pem_begin_positions.push_back((
-                        byte_pos + 1,
-                        self.input_line_start_pos,
-                        self.input_break_count,
-                        self.literal_line_start_state,
-                        self.literal_automaton.version,
-                    ));
+                    self.pem_begin_positions.push_back(PemBeginCheckpoint {
+                        end_abs: byte_pos + 1,
+                        line_start_abs: self.input_line_start_pos,
+                        breaks_at_begin: self.input_break_count,
+                        literal_state: self.literal_line_start_state,
+                        literal_version: self.literal_line_start_version,
+                        literal_uncertain: self.literal_line_start_uncertain,
+                    });
                     self.pem_begin_matcher = NestedPemBeginMatcher::default();
                 }
                 if matches!(byte, b'\n' | b'\r') {
@@ -1156,6 +1283,8 @@ impl StreamingRedactor {
                     self.input_break_count += 1;
                     self.input_line_start_pos = byte_pos + 1;
                     self.literal_line_start_state = self.literal_state;
+                    self.literal_line_start_version = literal.version;
+                    self.literal_line_start_uncertain = self.literal_state_uncertain;
                 }
             }
             let (folded, folded_len) = if ch.is_ascii() {
@@ -1320,6 +1449,13 @@ impl StreamingRedactor {
             return;
         };
         let machine = self.literal_automaton.clone();
+        if deferred.literal_version != machine.version {
+            let (state, uncertain) =
+                Self::rebuild_literal_state(&machine, &self.input_history, deferred.scan_pos);
+            deferred.literal_state = state;
+            deferred.literal_version = machine.version;
+            deferred.literal_uncertain = uncertain;
+        }
         let mut resolved = end_of_input;
         while !resolved && deferred.scan_pos < self.input_pos {
             let idx = deferred.scan_pos.saturating_sub(self.pending_start_pos);
@@ -1330,7 +1466,11 @@ impl StreamingRedactor {
             deferred.scan_pos += 1;
             deferred.literal_state = machine.scan_byte(deferred.literal_state, byte);
             let pos = deferred.scan_pos;
-            let active_len = machine.proper_prefix_len(deferred.literal_state);
+            let active_len = if deferred.literal_uncertain {
+                machine.max_pattern_len
+            } else {
+                machine.proper_prefix_len(deferred.literal_state)
+            };
             if active_len == 0 || pos - active_len >= deferred.begin_abs {
                 resolved = true;
                 break;
@@ -1365,7 +1505,9 @@ impl StreamingRedactor {
         let component_start = spans.iter().find_map(|(start, end)| {
             (*start <= begin_combined && *end >= begin_combined).then_some(*start)
         });
-        let safe_begin = if let Some(start) = component_start {
+        let safe_begin = if deferred.literal_uncertain {
+            0
+        } else if let Some(start) = component_start {
             floor_char_boundary(&self.pending, start.saturating_sub(context_len))
         } else {
             self.safe_cut_with_active_literal(deferred.begin, deferred.line_end, false)
@@ -1464,28 +1606,23 @@ impl StreamingRedactor {
         // Exact private-key BEGIN completions are queued when their final hyphen
         // arrives. Non-private headers never arm this path, and immutable backlog is
         // never rescanned while the header is still incomplete.
-        let Some(&(
-            end_abs,
-            line_start_abs,
-            breaks_at_begin,
-            line_literal_state,
-            line_literal_version,
-        )) = self.pem_begin_positions.front()
-        else {
+        let Some(checkpoint) = self.pem_begin_positions.front().cloned() else {
             return false;
         };
-        if self.input_break_count == breaks_at_begin {
+        if self.input_break_count == checkpoint.breaks_at_begin {
             return false;
         }
-        if end_abs < self.pending_start_pos {
+        if checkpoint.end_abs < self.pending_start_pos {
             self.pem_begin_positions.pop_front();
             return false;
         }
-        let header_end = end_abs - self.pending_start_pos;
+        let header_end = checkpoint.end_abs - self.pending_start_pos;
         // Text before the BEGIN may already have been emitted progressively. In that
         // case the logical line start is behind `pending`; the unemitted held part
         // starts at pending byte zero and `line_context` carries the emitted prefix.
-        let line_start = line_start_abs.saturating_sub(self.pending_start_pos);
+        let line_start = checkpoint
+            .line_start_abs
+            .saturating_sub(self.pending_start_pos);
         if header_end > self.pending.len() || line_start > header_end {
             self.pem_begin_positions.pop_front();
             return false;
@@ -1501,7 +1638,7 @@ impl StreamingRedactor {
         let mut selected = None;
         for captures in pem_begin_regex().captures_iter(content) {
             let whole = captures.get(0).expect("pem begin match");
-            if self.pending_start_pos + line_start + whole.end() == end_abs {
+            if self.pending_start_pos + line_start + whole.end() == checkpoint.end_abs {
                 selected = Some((
                     line_start + whole.start(),
                     line_start + whole.end(),
@@ -1529,19 +1666,28 @@ impl StreamingRedactor {
         // already seen every byte before the line start. The bounded context is also
         // large enough to flush any unavailable middle bytes for the maximum-length
         // registered pattern.
-        let mut initial_literal_state = if line_literal_version == self.literal_automaton.version {
-            line_literal_state
-        } else {
-            // A registry mutation invalidates checkpoints for the old automaton. A
-            // zero start is conservative for this dynamic-registration edge; normal
-            // immutable-registry streaming always takes the exact checkpoint path.
-            0
-        };
-        if line_start_abs >= self.pending_start_pos {
+        let (mut initial_literal_state, mut initial_literal_uncertain) =
+            if checkpoint.literal_version == self.literal_automaton.version {
+                (checkpoint.literal_state, checkpoint.literal_uncertain)
+            } else {
+                Self::rebuild_literal_state(
+                    &self.literal_automaton,
+                    &self.input_history,
+                    checkpoint.line_start_abs,
+                )
+            };
+        let mut scanned_line_bytes = 0usize;
+        if checkpoint.line_start_abs >= self.pending_start_pos {
             for &byte in &self.pending.as_bytes()[line_start..line_end] {
                 initial_literal_state = self
                     .literal_automaton
                     .scan_byte(initial_literal_state, byte);
+                scanned_line_bytes += 1;
+            }
+            if initial_literal_uncertain
+                && scanned_line_bytes >= self.literal_automaton.max_pattern_len
+            {
+                initial_literal_uncertain = false;
             }
         } else {
             for &byte in self.line_context.as_bytes() {
@@ -1557,17 +1703,25 @@ impl StreamingRedactor {
         }
         let scan_absolute_end = self.line_context.len() + line_end;
         let begin_combined = self.line_context.len() + begin;
-        let active_literal_len = self
-            .literal_automaton
-            .proper_prefix_len(initial_literal_state);
+        let active_literal_len = if initial_literal_uncertain {
+            self.literal_automaton.max_pattern_len
+        } else {
+            self.literal_automaton
+                .proper_prefix_len(initial_literal_state)
+        };
         let active_literal_start = scan_absolute_end.saturating_sub(active_literal_len);
-        let complete_literal_len = self.literal_automaton.nodes[initial_literal_state].output_len;
+        let complete_literal_len = if initial_literal_uncertain {
+            0
+        } else {
+            self.literal_automaton.nodes[initial_literal_state].output_len
+        };
         let complete_literal_start = scan_absolute_end.saturating_sub(complete_literal_len);
         let complete_crossing = complete_literal_len > 0 && complete_literal_start < begin_combined;
-        let unresolved_crossing = !complete_crossing
-            && active_literal_len > 0
-            && active_literal_start < begin_combined
-            && (self.output_seam_redacted || active_literal_start >= self.line_context.len());
+        let unresolved_crossing = initial_literal_uncertain
+            || (!complete_crossing
+                && active_literal_len > 0
+                && active_literal_start < begin_combined
+                && (self.output_seam_redacted || active_literal_start >= self.line_context.len()));
         if unresolved_crossing {
             self.pem_begin_deferral = Some(DeferredPemBegin {
                 begin,
@@ -1577,6 +1731,8 @@ impl StreamingRedactor {
                 begin_abs: self.pending_start_pos + begin,
                 scan_pos: self.pending_start_pos + line_end,
                 literal_state: initial_literal_state,
+                literal_version: self.literal_automaton.version,
+                literal_uncertain: initial_literal_uncertain,
             });
             return true;
         }
@@ -1722,7 +1878,7 @@ impl StreamingRedactor {
             self.cap_checked_end = Some(end);
         }
         let tail_len = self.pending.len() - end;
-        let active_literal_prefix = self.literal_automaton.proper_prefix_len(self.literal_state);
+        let active_literal_prefix = self.live_literal_proper_prefix_len();
         let boundary_hold = active_literal_prefix.saturating_sub(tail_len).min(end);
         let mut emit_len = end;
         if boundary_hold > 0 {
@@ -1976,7 +2132,7 @@ impl StreamingRedactor {
         // Incremental state is authoritative on the hot path; immediately before the
         // permanent transition, revalidate the held text with the same Unicode-aware
         // reference trigger semantics used by whole-input redaction.
-        let registered_candidate = self.literal_automaton.proper_prefix_len(self.literal_state) > 0;
+        let registered_candidate = self.live_literal_proper_prefix_len() > 0;
         let pem_candidate = proper_prefix_suffix_len(current.as_bytes(), b"-----BEGIN") > 0;
         if !self.current_line_triggered
             && !registered_candidate
@@ -2017,7 +2173,7 @@ impl StreamingRedactor {
     }
 
     fn ambiguity_holdback_len(&self) -> usize {
-        let literal_hold = self.literal_automaton.proper_prefix_len(self.literal_state);
+        let literal_hold = self.live_literal_proper_prefix_len();
         let trigger_machine = trigger_prefix_automaton();
         let mut trigger_hold = trigger_machine
             .proper_prefix_len(self.trigger_state)
@@ -2122,11 +2278,13 @@ impl StreamingRedactor {
         } else {
             self.line_context.push_str(emitted);
         }
-        const LINE_CONTEXT_BYTES: usize = MAX_SECRET_BYTES;
+        // Encoded registered forms can exceed the raw secret byte limit, so the
+        // classification context follows the automaton's actual maximum pattern length.
+        let line_context_bytes = self.literal_automaton.max_pattern_len.max(8 * 1024);
         // Reallocate the bounded tail only after the buffer has doubled. This keeps
         // long progressive lines amortized-linear instead of copying the bounded tail per byte.
-        if self.line_context.len() > LINE_CONTEXT_BYTES * 2 {
-            self.line_context = utf8_safe_tail(&self.line_context, LINE_CONTEXT_BYTES);
+        if self.line_context.len() > line_context_bytes * 2 {
+            self.line_context = utf8_safe_tail(&self.line_context, line_context_bytes);
         }
     }
 }
@@ -4419,6 +4577,152 @@ SECRETKEYMATERIAL123456
                     "divergent discarded-body candidate eol {eol:?} chunk {chunk}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn registry_mutation_preserves_inflight_literal_across_discarded_pem_body() {
+        fn stream_with_mutation(
+            reg: &RedactionRegistry,
+            input: &str,
+            mutation_pos: usize,
+            chunk_size: usize,
+        ) -> String {
+            let mut redactor = StreamingRedactor::new(reg.clone());
+            let split = mutation_pos.min(input.len());
+            let mut out = redactor.push(&input[..split]);
+            reg.register_secret("UNRELATED-REGISTRY-MUTATION-SECRET-999");
+            let mut pos = split;
+            while pos < input.len() {
+                let end = pos.saturating_add(chunk_size).min(input.len());
+                out.push_str(&redactor.push(&input[pos..end]));
+                pos = end;
+            }
+            out.push_str(&redactor.finish());
+            out
+        }
+
+        fn stream_random_with_mutation(
+            reg: &RedactionRegistry,
+            input: &str,
+            mutation_pos: usize,
+            seed: u64,
+        ) -> String {
+            let mut redactor = StreamingRedactor::new(reg.clone());
+            let split = mutation_pos.min(input.len());
+            let mut out = redactor.push(&input[..split]);
+            reg.register_secret("UNRELATED-REGISTRY-MUTATION-SECRET-999");
+            let mut pos = split;
+            let mut state = seed.max(1);
+            while pos < input.len() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let end = (pos + 1 + (state as usize % 9)).min(input.len());
+                out.push_str(&redactor.push(&input[pos..end]));
+                pos = end;
+            }
+            out.push_str(&redactor.finish());
+            out
+        }
+
+        let ba = "-----BEGIN A PRIVATE KEY-----";
+        let ea = "-----END A PRIVATE KEY-----";
+        let bb = "-----BEGIN B PRIVATE KEY-----";
+        let eb = "-----END B PRIVATE KEY-----";
+        let unrelated = "UNRELATED-REGISTRY-MUTATION-SECRET-999";
+        for eol in ["\n", "\r\n", "\r"] {
+            let input = format!(
+                "{ba}{eol}insideBODY{eol}{ea}{eol}plainpost123{eol}{bb}{eol}secondBODY{eol}{eb}{eol}TAILAFTEREND{eol}tail{eol}"
+            );
+            let secret = format!(
+                "insideBODY{eol}{ea}{eol}plainpost123{eol}{bb}{eol}secondBODY{eol}{eb}{eol}TAILAFTEREND"
+            );
+            let reference_reg = RedactionRegistry::new();
+            reference_reg.register_secret(&secret);
+            reference_reg.register_secret(unrelated);
+            let expected = reference_reg.redact_text(&input);
+            assert_eq!(expected, format!("[REDACTED_SECRET]{eol}tail{eol}"));
+
+            let begin_pos = input.find(bb).expect("second begin");
+            let begin_end = begin_pos + bb.len();
+            for (label, mutation_pos) in [
+                (
+                    "open-first-body",
+                    input.find("insideBODY").expect("body") + 2,
+                ),
+                ("before-begin-line", begin_pos),
+                ("mid-begin", begin_pos + 5),
+                ("after-header-before-eol", begin_end),
+                ("after-begin-eol", begin_end + eol.len()),
+            ] {
+                for (mode, actual) in [
+                    (
+                        "two-push",
+                        stream_with_mutation(
+                            &{
+                                let reg = RedactionRegistry::new();
+                                reg.register_secret(&secret);
+                                reg
+                            },
+                            &input,
+                            mutation_pos,
+                            usize::MAX,
+                        ),
+                    ),
+                    (
+                        "one-byte",
+                        stream_with_mutation(
+                            &{
+                                let reg = RedactionRegistry::new();
+                                reg.register_secret(&secret);
+                                reg
+                            },
+                            &input,
+                            mutation_pos,
+                            1,
+                        ),
+                    ),
+                    (
+                        "seven-byte",
+                        stream_with_mutation(
+                            &{
+                                let reg = RedactionRegistry::new();
+                                reg.register_secret(&secret);
+                                reg
+                            },
+                            &input,
+                            mutation_pos,
+                            7,
+                        ),
+                    ),
+                ] {
+                    assert_eq!(
+                        actual, expected,
+                        "registry mutation {label}/{mode} eol {eol:?}"
+                    );
+                }
+                for seed in [11u64, 47] {
+                    let reg = RedactionRegistry::new();
+                    reg.register_secret(&secret);
+                    let actual = stream_random_with_mutation(&reg, &input, mutation_pos, seed);
+                    assert_eq!(
+                        actual, expected,
+                        "registry mutation {label}/random-{seed} eol {eol:?}"
+                    );
+                }
+            }
+
+            let control_input = format!("{input}post{eol}{unrelated}{eol}");
+            let control_reference = reference_reg.redact_text(&control_input);
+            assert!(!control_reference.contains(unrelated));
+            let reg = RedactionRegistry::new();
+            reg.register_secret(&secret);
+            let actual = stream_with_mutation(&reg, &control_input, begin_pos, 1);
+            assert_eq!(
+                actual, control_reference,
+                "secret registered by the mutation was not redacted eol {eol:?}"
+            );
         }
     }
 
