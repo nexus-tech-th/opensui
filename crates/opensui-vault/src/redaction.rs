@@ -784,11 +784,15 @@ pub struct StreamingRedactor {
     /// spans crossing a candidate boundary without rescanning the immutable prefix.
     literal_spans: VecDeque<(usize, usize)>,
     input_pos: usize,
+    input_break_count: usize,
+    input_line_start_pos: usize,
     pending_start_pos: usize,
     trigger_state: usize,
-    pem_begin_state: usize,
     builtin_prefix_state: usize,
-    pem_begin_count: usize,
+    /// Queue of exact private-key BEGIN header completions as absolute input
+    /// positions: `(header end, line start, input line-break count at completion)`.
+    pem_begin_matcher: NestedPemBeginMatcher,
+    pem_begin_positions: VecDeque<(usize, usize, usize)>,
     current_line_triggered: bool,
     trigger_tail: Vec<u8>,
     /// Conservative count of CR/LF bytes currently in `pending`; used only to avoid
@@ -825,11 +829,13 @@ impl StreamingRedactor {
             literal_state: 0,
             literal_spans: VecDeque::new(),
             input_pos: 0,
+            input_break_count: 0,
+            input_line_start_pos: 0,
             pending_start_pos: 0,
             trigger_state: 0,
-            pem_begin_state: 0,
             builtin_prefix_state: 0,
-            pem_begin_count: 0,
+            pem_begin_matcher: NestedPemBeginMatcher::default(),
+            pem_begin_positions: VecDeque::new(),
             current_line_triggered: false,
             trigger_tail: Vec::new(),
             pending_break_bytes: 0,
@@ -957,6 +963,13 @@ impl StreamingRedactor {
         {
             self.literal_spans.pop_front();
         }
+        while self
+            .pem_begin_positions
+            .front()
+            .is_some_and(|(end, _, _)| *end <= self.pending_start_pos)
+        {
+            self.pem_begin_positions.pop_front();
+        }
         self.line_end_cache = None;
         self.cap_checked_end = None;
         self.boundary_prefix_state = None;
@@ -968,6 +981,8 @@ impl StreamingRedactor {
         self.pending_break_bytes = 0;
         self.pending_start_pos = self.input_pos;
         self.literal_spans.clear();
+        self.pem_begin_positions.clear();
+        self.pem_begin_matcher = NestedPemBeginMatcher::default();
         self.line_end_cache = None;
         self.cap_checked_end = None;
         self.boundary_prefix_state = None;
@@ -1001,46 +1016,61 @@ impl StreamingRedactor {
     fn note_input_bytes(&mut self, chunk: &str) {
         let literal = self.literal_automaton.clone();
         let triggers = trigger_prefix_automaton();
-        let pem_begin = pem_begin_detector();
         let builtin_prefixes = builtin_prefix_detector();
-        for &byte in chunk.as_bytes() {
-            let byte_pos = self.input_pos;
-            self.input_pos += 1;
-            if self.pem_expected_end_line.is_some() {
-                self.feed_pem_body_byte(byte);
+        for ch in chunk.chars() {
+            // Word boundaries are properties of decoded Unicode scalar values, never
+            // of individual UTF-8 continuation bytes.
+            self.validate_word_trigger_before_char(ch);
+            let mut utf8 = [0u8; 4];
+            let ch_bytes = ch.encode_utf8(&mut utf8).as_bytes();
+            for &byte in ch_bytes {
+                let byte_pos = self.input_pos;
+                self.input_pos += 1;
+                if self.pem_expected_end_line.is_some() {
+                    self.feed_pem_body_byte(byte);
+                }
+                if byte == b'='
+                    && self.trigger_tail.len() >= 3
+                    && self.trigger_tail[self.trigger_tail.len() - 3..]
+                        .iter()
+                        .zip(b"psk".iter())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                {
+                    self.current_line_triggered = true;
+                }
+                self.builtin_prefix_state =
+                    builtin_prefixes.scan_byte(self.builtin_prefix_state, byte);
+                if builtin_prefixes.nodes[self.builtin_prefix_state].output_len > 0 {
+                    self.current_line_triggered = true;
+                }
+                self.literal_state = literal.scan_byte(self.literal_state, byte);
+                let literal_len = literal.nodes[self.literal_state].output_len;
+                if literal_len > 0 {
+                    self.literal_spans
+                        .push_back((byte_pos + 1 - literal_len, byte_pos + 1));
+                    self.current_line_triggered = true;
+                }
+                self.trigger_state =
+                    triggers.scan_byte(self.trigger_state, byte.to_ascii_lowercase());
+                if self.pem_begin_matcher.feed(byte) {
+                    self.pem_begin_positions.push_back((
+                        byte_pos + 1,
+                        self.input_line_start_pos,
+                        self.input_break_count,
+                    ));
+                    self.pem_begin_matcher = NestedPemBeginMatcher::default();
+                }
+                if matches!(byte, b'\n' | b'\r') {
+                    self.pending_break_bytes += 1;
+                    self.input_break_count += 1;
+                    self.input_line_start_pos = byte_pos + 1;
+                }
             }
-            self.validate_word_trigger_before(byte);
-            if byte == b'='
-                && self.trigger_tail.len() >= 3
-                && self.trigger_tail[self.trigger_tail.len() - 3..]
-                    .iter()
-                    .zip(b"psk".iter())
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-            {
-                self.current_line_triggered = true;
-            }
-            self.builtin_prefix_state = builtin_prefixes.scan_byte(self.builtin_prefix_state, byte);
-            if builtin_prefixes.nodes[self.builtin_prefix_state].output_len > 0 {
-                self.current_line_triggered = true;
-            }
-            self.literal_state = literal.scan_byte(self.literal_state, byte);
-            let literal_len = literal.nodes[self.literal_state].output_len;
-            if literal_len > 0 {
-                self.literal_spans
-                    .push_back((byte_pos + 1 - literal_len, byte_pos + 1));
-                self.current_line_triggered = true;
-            }
-            self.trigger_state = triggers.scan_byte(self.trigger_state, byte.to_ascii_lowercase());
-            self.pem_begin_state = pem_begin.scan_byte(self.pem_begin_state, byte);
-            if pem_begin.nodes[self.pem_begin_state].output_len == b"-----BEGIN".len() {
-                self.pem_begin_count += 1;
-            }
-            if matches!(byte, b'\n' | b'\r') {
-                self.pending_break_bytes += 1;
+            if matches!(ch, '\n' | '\r') {
                 self.trigger_tail.clear();
                 self.current_line_triggered = false;
             } else {
-                self.trigger_tail.push(byte);
+                self.trigger_tail.extend_from_slice(ch_bytes);
                 if self.trigger_tail.len() > 32 {
                     let excess = self.trigger_tail.len() - 32;
                     self.trigger_tail.drain(..excess);
@@ -1049,11 +1079,17 @@ impl StreamingRedactor {
         }
     }
 
-    fn validate_word_trigger_before(&mut self, right_byte: u8) {
-        fn word_byte(byte: u8) -> bool {
-            byte.is_ascii_alphanumeric() || byte == b'_'
+    fn regex_word_char(ch: char) -> bool {
+        if ch.is_ascii() {
+            return ch.is_ascii_alphanumeric() || ch == '_';
         }
-        if word_byte(right_byte) {
+        static WORD: OnceLock<Regex> = OnceLock::new();
+        let regex = WORD.get_or_init(|| Regex::new(r"^\w$").expect("unicode word regex"));
+        regex.is_match(ch.encode_utf8(&mut [0u8; 4]))
+    }
+
+    fn validate_word_trigger_before_char(&mut self, right: char) {
+        if Self::regex_word_char(right) {
             return;
         }
         for word in [b"authorization".as_slice(), b"bearer", b"basic"] {
@@ -1068,7 +1104,15 @@ impl StreamingRedactor {
             {
                 continue;
             }
-            let left_ok = start == 0 || !word_byte(self.trigger_tail[start - 1]);
+            let left_ok = if start == 0 {
+                true
+            } else {
+                let before = String::from_utf8_lossy(&self.trigger_tail[..start]);
+                before
+                    .chars()
+                    .next_back()
+                    .is_none_or(|left| !Self::regex_word_char(left))
+            };
             if left_ok {
                 self.current_line_triggered = true;
                 return;
@@ -1213,41 +1257,68 @@ impl StreamingRedactor {
     }
 
     fn consume_pem_begin(&mut self, out: &mut String) -> bool {
-        // BEGIN headers are line-level. Deferring recognition until their line ending
-        // avoids rescanning a growing incomplete header on every one-byte push and
-        // lets the 64 KiB triggered-line cap win for overlong headers.
-        if self.pem_begin_count == 0 || self.pending_break_bytes == 0 {
+        // Exact private-key BEGIN completions are queued when their final hyphen
+        // arrives. Non-private headers never arm this path, and immutable backlog is
+        // never rescanned while the header is still incomplete.
+        let Some(&(end_abs, line_start_abs, breaks_at_begin)) = self.pem_begin_positions.front()
+        else {
+            return false;
+        };
+        if self.input_break_count == breaks_at_begin {
             return false;
         }
-        let Some(complete_end) = self.last_complete_line_end_cached() else {
+        if end_abs < self.pending_start_pos {
+            self.pem_begin_positions.pop_front();
+            return false;
+        }
+        let header_end = end_abs - self.pending_start_pos;
+        // Text before the BEGIN may already have been emitted progressively. In that
+        // case the logical line start is behind `pending`; the unemitted held part
+        // starts at pending byte zero and `line_context` carries the emitted prefix.
+        let line_start = line_start_abs.saturating_sub(self.pending_start_pos);
+        if header_end > self.pending.len() || line_start > header_end {
+            self.pem_begin_positions.pop_front();
+            return false;
+        }
+        let Some((content_end_rel, line_end_rel)) =
+            Self::first_stream_line_end(&self.pending[header_end..])
+        else {
             return false;
         };
-        let Some(captures) = pem_begin_regex().captures(&self.pending[..complete_end]) else {
+        let content_end = header_end + content_end_rel;
+        let line_end = header_end + line_end_rel;
+        let content = &self.pending[line_start..content_end];
+        let mut selected = None;
+        for captures in pem_begin_regex().captures_iter(content) {
+            let whole = captures.get(0).expect("pem begin match");
+            if self.pending_start_pos + line_start + whole.end() == end_abs {
+                selected = Some((
+                    line_start + whole.start(),
+                    line_start + whole.end(),
+                    captures.get(1).expect("pem label").as_str().to_string(),
+                ));
+                break;
+            }
+        }
+        let Some((begin, after_begin, label)) = selected else {
+            // Defensive consistency fallback: a queued position that cannot be tied
+            // back to its exact regex match is stale and must not cause rescans.
+            self.pem_begin_positions.pop_front();
             return false;
         };
-        let whole = captures.get(0).expect("pem begin match");
-        let begin = whole.start();
-        let label = captures.get(1).expect("pem label").as_str().to_string();
-        let after_begin = whole.end();
-        let tail = &self.pending[begin..];
-        let line_len = Self::first_stream_line_end(tail)
-            .map(|(_, end)| end)
-            .unwrap_or(tail.len());
-        let line_start = logical_line_start(&self.pending[..begin]);
-        if begin + line_len - line_start > MAX_PENDING_BYTES {
+        self.pem_begin_positions.pop_front();
+        if line_end - line_start > MAX_PENDING_BYTES {
             self.activate_permanent_cap(line_start, out);
             return true;
         }
-        let nested_in_same_line =
-            pem_begin_regex().is_match(&self.pending[after_begin..begin + line_len]);
+        let nested_in_same_line = pem_begin_regex().is_match(&self.pending[after_begin..line_end]);
         let mut emission = self.redact_pending_prefix(begin);
         if !emission.ends_with("[REDACTED_SECRET]") {
             emission.push_str("[REDACTED_SECRET]");
         }
         // `redact_pending_prefix(begin)` has already removed the prefix, so the
         // BEGIN-relative line length is now measured from pending byte zero.
-        self.drain_pending(line_len.min(self.pending.len()));
-        self.pem_begin_count = self.pem_begin_count.saturating_sub(1);
+        self.drain_pending((line_end - begin).min(self.pending.len()));
         if nested_in_same_line {
             self.pem_permanent = true;
             self.clear_pending();
@@ -1345,6 +1416,7 @@ impl StreamingRedactor {
         trigger: &LiteralAutomaton,
         bytes: &[u8],
     ) {
+        const WORD_TRIGGER_MASK: u64 = 0b111;
         for &byte in bytes {
             if !probe.literal_dead && !probe.literal_full {
                 if let Some(next) = literal.direct_child(probe.literal_state, byte) {
@@ -1356,30 +1428,47 @@ impl StreamingRedactor {
                     probe.literal_dead = true;
                 }
             }
-            let lower = byte.to_ascii_lowercase();
-            if !probe.trigger_dead && !probe.trigger_full {
-                let current_terminal = trigger.nodes[probe.trigger_state].terminal_len;
-                let word_terminal = matches!(current_terminal, 5 | 6 | 13);
-                if word_terminal {
-                    // bearer/basic/authorization are triggers only once a non-word
-                    // right boundary is observed. A word byte cancels the candidate;
-                    // before either byte arrives the candidate remains a proper hold.
-                    if lower.is_ascii_alphanumeric() || lower == b'_' {
-                        probe.trigger_dead = true;
-                    } else {
-                        probe.trigger_full = true;
-                    }
-                } else if let Some(next) = trigger.direct_child(probe.trigger_state, lower) {
-                    probe.trigger_state = next;
-                    let terminal = trigger.nodes[next].terminal_len;
-                    if terminal > 0 && !matches!(terminal, 5 | 6 | 13) {
-                        probe.trigger_full = true;
-                    }
-                } else {
-                    probe.trigger_dead = true;
-                }
-            }
             probe.probe_len += 1;
+        }
+
+        // Trigger patterns are ASCII, but their right boundaries are Unicode scalar
+        // values. New scan slices begin and end on UTF-8 boundaries because every
+        // push is a valid &str; classify one decoded char rather than continuation bytes.
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            probe.trigger_dead = true;
+            return;
+        };
+        for ch in text.chars() {
+            if probe.trigger_dead || probe.trigger_full {
+                break;
+            }
+            let current_terminal = trigger.nodes[probe.trigger_state].terminal_len;
+            let current_is_word = current_terminal > 0
+                && trigger.nodes[probe.trigger_state].output_mask & WORD_TRIGGER_MASK != 0;
+            if current_is_word {
+                if Self::regex_word_char(ch) {
+                    probe.trigger_dead = true;
+                } else {
+                    probe.trigger_full = true;
+                }
+                continue;
+            }
+            if !ch.is_ascii() {
+                probe.trigger_dead = true;
+                continue;
+            }
+            let lower = (ch as u8).to_ascii_lowercase();
+            if let Some(next) = trigger.direct_child(probe.trigger_state, lower) {
+                probe.trigger_state = next;
+                let terminal = trigger.nodes[next].terminal_len;
+                let is_word =
+                    terminal > 0 && trigger.nodes[next].output_mask & WORD_TRIGGER_MASK != 0;
+                if terminal > 0 && !is_word {
+                    probe.trigger_full = true;
+                }
+            } else {
+                probe.trigger_dead = true;
+            }
         }
     }
 
@@ -1528,8 +1617,9 @@ impl StreamingRedactor {
             return false;
         }
         // The cap applies to full triggers and to unresolved trigger/literal prefixes.
-        // The incremental states make this O(1) on the one-byte-push hot path; the
-        // textual scan is only a robustness fallback on the single crossing push.
+        // Incremental state is authoritative on the hot path; immediately before the
+        // permanent transition, revalidate the held text with the same Unicode-aware
+        // reference trigger semantics used by whole-input redaction.
         let registered_candidate = self.literal_automaton.proper_prefix_len(self.literal_state) > 0;
         let pem_candidate = proper_prefix_suffix_len(current.as_bytes(), b"-----BEGIN") > 0;
         if !self.current_line_triggered
@@ -1537,6 +1627,9 @@ impl StreamingRedactor {
             && !pem_candidate
             && !self.text_has_trigger(current)
         {
+            return false;
+        }
+        if self.current_line_triggered && !self.text_has_cap_trigger(current) {
             return false;
         }
         self.activate_permanent_cap(line_start, out);
@@ -1687,11 +1780,6 @@ fn builtin_prefix_detector() -> &'static LiteralAutomaton {
         patterns.push("-----BEGIN");
         LiteralAutomaton::build(&patterns, 0)
     })
-}
-
-fn pem_begin_detector() -> &'static LiteralAutomaton {
-    static MACHINE: OnceLock<LiteralAutomaton> = OnceLock::new();
-    MACHINE.get_or_init(|| LiteralAutomaton::build(&["-----BEGIN"], 0))
 }
 
 fn trigger_prefix_automaton() -> &'static LiteralAutomaton {
@@ -3494,6 +3582,109 @@ SECRETKEYMATERIAL123456
             elapsed < std::time::Duration::from_millis(500),
             "bearerxxxx one-byte streaming took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn unicode_trigger_boundaries_match_reference_without_cap() {
+        fn streamed_chars(reg: &RedactionRegistry, input: &str, chunk_chars: usize) -> String {
+            let chars = input.chars().collect::<Vec<_>>();
+            let mut redactor = StreamingRedactor::new(reg.clone());
+            let mut out = String::new();
+            if chunk_chars == usize::MAX {
+                out.push_str(&redactor.push(input));
+            } else {
+                for chunk in chars.chunks(chunk_chars) {
+                    let piece = chunk.iter().collect::<String>();
+                    out.push_str(&redactor.push(&piece));
+                }
+            }
+            out.push_str(&redactor.finish());
+            out
+        }
+
+        for word in ["beareré", "ébearer"] {
+            let input = format!("{word} {}\npost\n", "x".repeat(66_000));
+            let reg = RedactionRegistry::new();
+            let expected = reg.redact_text(&input);
+            assert!(!expected.contains("[REDACTED_SECRET]"), "{word} reference");
+            for chunk in [1usize, 2, 7, 1000, 1024, usize::MAX] {
+                let actual = streamed_chars(&reg, &input, chunk);
+                assert_eq!(actual, expected, "{word} char chunk {chunk}");
+                assert!(
+                    !actual.contains("[REDACTED_SECRET]"),
+                    "{word} char chunk {chunk} entered the permanent cap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nonprivate_pem_begin_does_not_make_backlog_boundary_scans_quadratic() {
+        for (backlog_bytes, bearer_bytes) in [(20_000usize, 2_000usize), (64_000, 16_000)] {
+            let reg = RedactionRegistry::new();
+            let mut prefix = String::new();
+            while prefix.len() < backlog_bytes {
+                prefix.push_str("safe backlog line\n");
+            }
+            prefix.push_str("Bearer abcdef123456");
+            let input = format!("{}{}", prefix, "x".repeat(bearer_bytes));
+            let expected = reg.redact_text(&format!(
+                "-----BEGIN CERTIFICATE-----\nnot a private key\n{input}"
+            ));
+            let mut redactor = StreamingRedactor::new(reg);
+            let mut out = redactor.push("-----BEGIN CERTIFICATE-----\nnot a private key\n");
+            out.push_str(&redactor.push(&prefix));
+            let started = std::time::Instant::now();
+            for byte in &input.as_bytes()[prefix.len()..] {
+                out.push_str(&redactor.push(std::str::from_utf8(&[*byte]).expect("ascii")));
+            }
+            let elapsed = started.elapsed();
+            out.push_str(&redactor.finish());
+            assert_eq!(out, expected, "backlog {backlog_bytes}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "stale PEM backlog {backlog_bytes} with {bearer_bytes} one-byte pushes took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trigger_boundary_probe_uses_pattern_identity_not_length() {
+        let reg = RedactionRegistry::new();
+        let redactor = StreamingRedactor::new(reg);
+        let literal = redactor.literal_automaton.clone();
+        let trigger = trigger_prefix_automaton();
+
+        let mut xox_probe = BoundaryPrefixState::new(0, 0);
+        StreamingRedactor::feed_boundary_prefix_state_bytes(
+            &mut xox_probe,
+            &literal,
+            trigger,
+            b"xoxa-",
+        );
+        assert!(
+            xox_probe.trigger_full,
+            "five-byte xoxa- prefix was mistaken for a word trigger by length"
+        );
+
+        let mut bearer_probe = BoundaryPrefixState::new(0, 0);
+        StreamingRedactor::feed_boundary_prefix_state_bytes(
+            &mut bearer_probe,
+            &literal,
+            trigger,
+            b"bearer",
+        );
+        assert!(
+            !bearer_probe.trigger_full && !bearer_probe.trigger_dead,
+            "word-bounded bearer must wait for its right boundary"
+        );
+        StreamingRedactor::feed_boundary_prefix_state_bytes(
+            &mut bearer_probe,
+            &literal,
+            trigger,
+            b" ",
+        );
+        assert!(bearer_probe.trigger_full);
     }
 
     #[test]
