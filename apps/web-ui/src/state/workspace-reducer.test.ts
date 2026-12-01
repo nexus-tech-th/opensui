@@ -73,6 +73,32 @@ describe('device pairing causal reducer ordering', () => {
     expect(state.pairingEnd?.reason).toBe('failed');
   });
 
+  it('keeps an expired approved row expired when the websocket arrives before cancel recovery', () => {
+    const expiredPayload = {
+      choice: 'Approve pairing',
+      approved: true,
+      expired: true,
+      enrolled: false,
+      reason: 'pairing session expired before enrollment completed',
+      cause: 'expired',
+    };
+    let state = resolve(started(), 'att_causal', expiredPayload);
+    expect(state.activePairing).toBeNull();
+    expect(state.pairingEnd?.reason).toBe('expired');
+    state = workspaceReducer(state, {
+      type: 'pairing-outcome',
+      outcome: {
+        session_id: 'sess_pair',
+        status: 'expired',
+        reason: 'pairing session expired before enrollment completed',
+        cause: 'expired',
+        device_id: 'dev_approved',
+        attention_id: 'att_causal',
+      },
+    });
+    expect(state.pairingEnd?.reason).toBe('expired');
+  });
+
   it.each([
     ['causal first', [{ choice: 'Reject pairing' }, { approved: false, reason: 'rejected', cause: 'rejected', sibling: true }]],
     ['sibling first', [{ approved: false, reason: 'rejected', cause: 'rejected', sibling: true }, { choice: 'Reject pairing' }]],

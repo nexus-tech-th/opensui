@@ -797,6 +797,9 @@ function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePa
   if (record.cancelled === true || record.cause === 'cancelled') {
     return workspaceReducer(next, { type: 'end-pairing', reason: 'cancelled', deviceId: evidence.deviceId });
   }
+  if (record.expired === true || cause === 'expired') {
+    return workspaceReducer(next, { type: 'end-pairing', reason: 'expired', deviceId: evidence.deviceId });
+  }
   if (record.enrolled === false) {
     const reason = record.reason === 'the phone disconnected before pairing finished' ? 'disconnected' : 'failed';
     return workspaceReducer(next, { type: 'end-pairing', reason, deviceId: evidence.deviceId });
@@ -807,8 +810,7 @@ function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePa
     return workspaceReducer(next, { type: 'pairing-device-approved', deviceId: evidence.deviceId, attentionId: evidence.attentionId });
   }
   if (record.choice === 'Approve pairing') return next;
-  const daemonEnded = record.expired === true;
-  return workspaceReducer(next, { type: 'end-pairing', reason: daemonEnded ? 'expired' : 'rejected', deviceId: evidence.deviceId });
+  return workspaceReducer(next, { type: 'end-pairing', reason: 'rejected', deviceId: evidence.deviceId });
 }
 
 function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string, unknown> {
