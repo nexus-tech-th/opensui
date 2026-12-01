@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use base64::Engine;
@@ -23,9 +23,16 @@ pub fn has_minimum_secret_entropy(secret: &str) -> bool {
 /// Centralized redaction registry. Registered secret literals (plus common encodings)
 /// and built-in high-confidence credential shapes are always scrubbed before data is
 /// persisted, broadcast, logged, or fed back to a model.
+#[derive(Debug, Default)]
+struct RegistryInner {
+    patterns: HashSet<String>,
+    version: u64,
+    literal_automaton: Option<Arc<LiteralAutomaton>>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RedactionRegistry {
-    patterns: Arc<RwLock<HashSet<String>>>,
+    inner: Arc<RwLock<RegistryInner>>,
 }
 
 impl RedactionRegistry {
@@ -37,9 +44,16 @@ impl RedactionRegistry {
     /// per-turn ephemeral secrets (e.g. session tokens) can be registered without growing
     /// the long-lived daemon registry unboundedly across turns.
     pub fn fork_ephemeral(&self) -> Self {
-        let snapshot = self.patterns.read().expect("redaction lock").clone();
+        let guard = self.inner.read().expect("redaction lock");
+        let snapshot = guard.patterns.clone();
+        let version = guard.version;
+        let literal_automaton = guard.literal_automaton.clone();
         Self {
-            patterns: Arc::new(RwLock::new(snapshot)),
+            inner: Arc::new(RwLock::new(RegistryInner {
+                patterns: snapshot,
+                version,
+                literal_automaton,
+            })),
         }
     }
 
@@ -48,21 +62,23 @@ impl RedactionRegistry {
             return;
         }
         let trimmed = secret.trim();
-        let mut guard = self.patterns.write().expect("redaction lock");
+        let mut guard = self.inner.write().expect("redaction lock");
         for candidate in [secret, trimmed] {
             if candidate.len() < 6 {
                 continue;
             }
-            guard.insert(candidate.to_string());
+            guard.patterns.insert(candidate.to_string());
             let b64 = base64::engine::general_purpose::STANDARD.encode(candidate.as_bytes());
             if b64.len() >= 8 {
-                guard.insert(b64);
+                guard.patterns.insert(b64);
             }
             let url_encoded = url_encode_minimal(candidate);
             if url_encoded != candidate && url_encoded.len() >= 6 {
-                guard.insert(url_encoded);
+                guard.patterns.insert(url_encoded);
             }
         }
+        guard.version += 1;
+        guard.literal_automaton = None;
     }
 
     fn redaction_spans(&self, input: &str) -> Vec<(usize, usize)> {
@@ -75,19 +91,44 @@ impl RedactionRegistry {
             }
         }
         spans.extend(transcript_auth_credential_spans(input));
-        {
-            let guard = self.patterns.read().expect("redaction lock");
-            let patterns = guard
-                .iter()
-                .filter(|pat| !pat.is_empty())
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            if !patterns.is_empty() {
-                spans.extend(longest_registered_literal_spans(input, &patterns));
-            }
-        }
+        spans.extend(self.literal_automaton().spans(input));
         spans.sort_unstable();
         spans
+    }
+
+    fn registered_patterns_snapshot(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .expect("redaction lock")
+            .patterns
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn literal_automaton(&self) -> Arc<LiteralAutomaton> {
+        if let Some(machine) = self
+            .inner
+            .read()
+            .expect("redaction lock")
+            .literal_automaton
+            .clone()
+        {
+            return machine;
+        }
+        let mut guard = self.inner.write().expect("redaction lock");
+        if let Some(machine) = &guard.literal_automaton {
+            return machine.clone();
+        }
+        let patterns = guard
+            .patterns
+            .iter()
+            .filter(|pat| !pat.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let machine = Arc::new(LiteralAutomaton::build(&patterns, guard.version));
+        guard.literal_automaton = Some(machine.clone());
+        machine
     }
 
     fn redact_text_atomic(&self, input: &str) -> String {
@@ -602,9 +643,10 @@ const KEY_PREFIXES: &[&str] = &[
 /// the remainder of that line is held atomically until its ending and the complete raw
 /// line is redacted with the reference rules. Classification context comes only from
 /// the raw input's line structure, never from redacted output line positions. A held
-/// line of any trigger type longer than 64 KiB emits one marker and the rest of that
-/// line through its ending is redacted; that documented residual over-redacts very
-/// long lines but never under-redacts them. PEM is a line-level exact-label state
+/// line of any trigger type longer than 64 KiB emits one marker and redacts the rest
+/// of that stream through `finish()`; a new stream starts clean. That documented
+/// residual over-redacts the remainder of a stream after one very long triggered line
+/// but never under-redacts it. PEM is a line-level exact-label state
 /// machine: body lines are discarded as they arrive, retaining only the expected END
 /// line and the small tail/state needed to recognize END or nested BEGIN lines; a
 /// nested private-key BEGIN never releases, and an open or nested block is redacted
@@ -621,11 +663,24 @@ pub struct StreamingRedactor {
     /// already have been discarded from the bounded PEM recognition tail.
     pem_nested_candidate_open: bool,
     pem_nested_candidate_invalid: bool,
-    swallowing_capped_line: bool,
+    /// Permanent fail-closed state entered by the 64 KiB triggered-line cap.
+    permanent_redaction: bool,
+    literal_automaton: Arc<LiteralAutomaton>,
+    literal_state: usize,
+    trigger_state: usize,
+    pem_begin_state: usize,
+    builtin_prefix_state: usize,
+    pem_begin_pending: bool,
+    current_line_triggered: bool,
+    trigger_tail: Vec<u8>,
+    /// Conservative count of CR/LF bytes currently in `pending`; used only to avoid
+    /// rescanning a growing incomplete line on every one-byte push.
+    pending_break_bytes: usize,
 }
 
 impl StreamingRedactor {
     pub fn new(registry: RedactionRegistry) -> Self {
+        let literal_automaton = registry.literal_automaton();
         Self {
             registry,
             pending: String::new(),
@@ -634,23 +689,31 @@ impl StreamingRedactor {
             pem_permanent: false,
             pem_nested_candidate_open: false,
             pem_nested_candidate_invalid: false,
-            swallowing_capped_line: false,
+            permanent_redaction: false,
+            literal_automaton,
+            literal_state: 0,
+            trigger_state: 0,
+            pem_begin_state: 0,
+            builtin_prefix_state: 0,
+            pem_begin_pending: false,
+            current_line_triggered: false,
+            trigger_tail: Vec::new(),
+            pending_break_bytes: 0,
         }
     }
 
     pub fn push(&mut self, chunk: &str) -> String {
-        if chunk.is_empty() || self.pem_permanent {
+        if chunk.is_empty() {
             return String::new();
         }
+        if self.pem_permanent || self.permanent_redaction {
+            return String::new();
+        }
+        self.refresh_literal_automaton();
         self.pending.push_str(chunk);
+        self.note_input_bytes(chunk);
         let mut out = String::new();
         loop {
-            if self.swallowing_capped_line {
-                if self.consume_capped_line(&mut out) {
-                    continue;
-                }
-                break;
-            }
             if self.pem_expected_end_line.is_some() {
                 if self.consume_pem_line(&mut out) {
                     continue;
@@ -672,9 +735,8 @@ impl StreamingRedactor {
     }
 
     pub fn finish(&mut self) -> String {
-        if self.pem_permanent || self.pem_expected_end_line.is_some() || self.swallowing_capped_line
-        {
-            self.pending.clear();
+        if self.pem_permanent || self.pem_expected_end_line.is_some() || self.permanent_redaction {
+            self.clear_pending();
             return String::new();
         }
         let end = self.pending.len();
@@ -728,20 +790,130 @@ impl StreamingRedactor {
         last
     }
 
-    fn consume_capped_line(&mut self, out: &mut String) -> bool {
-        if let Some((content_end, end)) = Self::first_stream_line_end(&self.pending) {
-            let ending = self.pending[content_end..end].to_string();
-            self.pending.drain(..end);
-            self.swallowing_capped_line = false;
-            if !ending.is_empty() {
-                self.note_line_emission(&ending);
-                out.push_str(&ending);
-            }
-            true
-        } else {
-            self.pending.clear();
-            false
+    fn break_byte_count(buf: &str) -> usize {
+        buf.bytes()
+            .filter(|byte| matches!(byte, b'\n' | b'\r'))
+            .count()
+    }
+
+    fn drain_pending(&mut self, len: usize) -> String {
+        let drained: String = self.pending.drain(..len).collect();
+        self.pending_break_bytes = self
+            .pending_break_bytes
+            .saturating_sub(Self::break_byte_count(&drained));
+        drained
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.pending_break_bytes = 0;
+    }
+
+    fn refresh_literal_automaton(&mut self) {
+        let machine = self.registry.literal_automaton();
+        if machine.version == self.literal_automaton.version {
+            return;
         }
+        self.literal_automaton = machine;
+        self.literal_state = 0;
+        let max = self.literal_automaton.max_pattern_len;
+        if max > 0 && !self.pending.is_empty() {
+            let start = floor_char_boundary(
+                &self.pending,
+                self.pending.len().saturating_sub(max.saturating_sub(1)),
+            );
+            let machine = self.literal_automaton.clone();
+            for &byte in &self.pending.as_bytes()[start..] {
+                self.literal_state = machine.scan_byte(self.literal_state, byte);
+            }
+        }
+    }
+
+    /// Feed newly arrived bytes to the incremental literal/trigger matchers exactly
+    /// once. Word-bounded Bearer/Basic/Authorization candidates are validated with a
+    /// fixed 32-byte window; all other trigger prefixes use the cached automaton.
+    fn note_input_bytes(&mut self, chunk: &str) {
+        let literal = self.literal_automaton.clone();
+        let triggers = trigger_prefix_automaton();
+        let pem_begin = pem_begin_detector();
+        let builtin_prefixes = builtin_prefix_detector();
+        for &byte in chunk.as_bytes() {
+            self.validate_word_trigger_before(byte);
+            if byte == b'='
+                && self.trigger_tail.len() >= 3
+                && self.trigger_tail[self.trigger_tail.len() - 3..]
+                    .iter()
+                    .zip(b"psk".iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                self.current_line_triggered = true;
+            }
+            self.builtin_prefix_state = builtin_prefixes.scan_byte(self.builtin_prefix_state, byte);
+            if builtin_prefixes.nodes[self.builtin_prefix_state].output_len > 0 {
+                self.current_line_triggered = true;
+            }
+            self.literal_state = literal.scan_byte(self.literal_state, byte);
+            if literal.nodes[self.literal_state].output_len > 0 {
+                self.current_line_triggered = true;
+            }
+            self.trigger_state = triggers.scan_byte(self.trigger_state, byte.to_ascii_lowercase());
+            self.pem_begin_state = pem_begin.scan_byte(self.pem_begin_state, byte);
+            if pem_begin.nodes[self.pem_begin_state].output_len == b"-----BEGIN".len() {
+                self.pem_begin_pending = true;
+            }
+            if matches!(byte, b'\n' | b'\r') {
+                self.pending_break_bytes += 1;
+                self.trigger_tail.clear();
+                self.current_line_triggered = false;
+            } else {
+                self.trigger_tail.push(byte);
+                if self.trigger_tail.len() > 32 {
+                    let excess = self.trigger_tail.len() - 32;
+                    self.trigger_tail.drain(..excess);
+                }
+            }
+        }
+    }
+
+    fn validate_word_trigger_before(&mut self, right_byte: u8) {
+        fn word_byte(byte: u8) -> bool {
+            byte.is_ascii_alphanumeric() || byte == b'_'
+        }
+        if word_byte(right_byte) {
+            return;
+        }
+        for word in [b"authorization".as_slice(), b"bearer", b"basic"] {
+            if self.trigger_tail.len() < word.len() {
+                continue;
+            }
+            let start = self.trigger_tail.len() - word.len();
+            if !self.trigger_tail[start..]
+                .iter()
+                .zip(word.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                continue;
+            }
+            let left_ok = start == 0 || !word_byte(self.trigger_tail[start - 1]);
+            if left_ok {
+                self.current_line_triggered = true;
+                return;
+            }
+        }
+    }
+
+    /// Linear trigger check used once per completed emission unit. If this returns
+    /// false, no built-in, transcript, PEM, or registered-literal span can exist in
+    /// that unit, so it can be emitted raw without the span pipeline.
+    fn text_has_trigger(&self, text: &str) -> bool {
+        if transcript_trigger_regex().is_match(text) || text.contains("-----BEGIN") {
+            return true;
+        }
+        let lower = text.to_ascii_lowercase();
+        if KEY_PREFIXES.iter().any(|prefix| text.contains(prefix)) || lower.contains("psk=") {
+            return true;
+        }
+        self.literal_automaton.has_match(text)
     }
 
     fn consume_pem_line(&mut self, out: &mut String) -> bool {
@@ -750,7 +922,7 @@ impl StreamingRedactor {
         };
         let content = self.pending[..content_end].to_string();
         let ending = self.pending[content_end..end].to_string();
-        self.pending.drain(..end);
+        self.drain_pending(end);
         let expected = self
             .pem_expected_end_line
             .as_ref()
@@ -765,7 +937,7 @@ impl StreamingRedactor {
         } else if pem_begin_regex().is_match(&content) {
             self.pem_permanent = true;
             self.pem_expected_end_line = None;
-            self.pending.clear();
+            self.clear_pending();
         } else {
             // BEGIN candidates cannot cross a logical-line ending.
             self.pem_nested_candidate_open = false;
@@ -782,7 +954,7 @@ impl StreamingRedactor {
         if pem_begin_regex().is_match(&self.pending) {
             self.pem_permanent = true;
             self.pem_expected_end_line = None;
-            self.pending.clear();
+            self.clear_pending();
             return;
         }
         if let Some(begin) = self.pending.find("-----BEGIN ") {
@@ -807,18 +979,27 @@ impl StreamingRedactor {
         {
             self.pem_permanent = true;
             self.pem_expected_end_line = None;
-            self.pending.clear();
+            self.clear_pending();
             return;
         }
         if self.pending.len() > PEM_RECOGNITION_TAIL {
             let drain =
                 floor_char_boundary(&self.pending, self.pending.len() - PEM_RECOGNITION_TAIL);
-            self.pending.drain(..drain);
+            self.drain_pending(drain);
         }
     }
 
     fn consume_pem_begin(&mut self, out: &mut String) -> bool {
-        let Some(captures) = pem_begin_regex().captures(&self.pending) else {
+        // BEGIN headers are line-level. Deferring recognition until their line ending
+        // avoids rescanning a growing incomplete header on every one-byte push and
+        // lets the 64 KiB triggered-line cap win for overlong headers.
+        if !self.pem_begin_pending || self.pending_break_bytes == 0 {
+            return false;
+        }
+        let Some(complete_end) = Self::last_complete_line_end(&self.pending) else {
+            return false;
+        };
+        let Some(captures) = pem_begin_regex().captures(&self.pending[..complete_end]) else {
             return false;
         };
         let whole = captures.get(0).expect("pem begin match");
@@ -829,17 +1010,24 @@ impl StreamingRedactor {
         let line_len = Self::first_stream_line_end(tail)
             .map(|(_, end)| end)
             .unwrap_or(tail.len());
+        let line_start = logical_line_start(&self.pending[..begin]);
+        if begin + line_len - line_start > MAX_PENDING_BYTES {
+            self.activate_permanent_cap(line_start, out);
+            return true;
+        }
         let nested_in_same_line =
             pem_begin_regex().is_match(&self.pending[after_begin..begin + line_len]);
         let mut emission = self.redact_pending_prefix(begin);
         if !emission.ends_with("[REDACTED_SECRET]") {
             emission.push_str("[REDACTED_SECRET]");
         }
-        self.pending
-            .drain(..(begin + line_len).min(self.pending.len()));
+        // `redact_pending_prefix(begin)` has already removed the prefix, so the
+        // BEGIN-relative line length is now measured from pending byte zero.
+        self.drain_pending(line_len.min(self.pending.len()));
+        self.pem_begin_pending = false;
         if nested_in_same_line {
             self.pem_permanent = true;
-            self.pending.clear();
+            self.clear_pending();
         } else {
             self.pem_expected_end_line = Some(format!("-----END {label}-----"));
             self.pem_nested_candidate_open = false;
@@ -850,27 +1038,57 @@ impl StreamingRedactor {
         true
     }
 
-    /// Emit complete logical lines as one reference-redacted unit, unless a registered
-    /// literal proper prefix may continue across the final ending.
+    /// Emit complete logical lines as reference-redacted units, retaining only the
+    /// bounded suffix that is an active proper prefix of a registered literal.
     fn emit_completed_lines(&mut self, out: &mut String) {
+        if self.pending_break_bytes == 0 || self.current_line_triggered {
+            return;
+        }
         let Some(end) = Self::last_complete_line_end(&self.pending) else {
             return;
         };
-        let complete = &self.pending[..end];
-        if self.registered_prefix_holdback(complete.as_bytes()) > 0 {
+        if let Some(line_start) = self.overlong_triggered_complete_line(end) {
+            self.activate_permanent_cap(line_start, out);
             return;
         }
-        if self.redaction_reaches_boundary(end) {
+        let tail_len = self.pending.len() - end;
+        let active_literal_prefix = self.literal_automaton.proper_prefix_len(self.literal_state);
+        let boundary_hold = active_literal_prefix.saturating_sub(tail_len).min(end);
+        let mut emit_len = end;
+        if boundary_hold > 0 {
+            let hold_start = end - boundary_hold;
+            let line_start = logical_line_start(&self.pending[..hold_start]);
+            let line_end = Self::first_stream_line_end(&self.pending[line_start..])
+                .map(|(_, line_end)| line_start + line_end)
+                .unwrap_or(end);
+            // A triggered line remains atomic. An untriggered line cannot contain a
+            // span, so everything before the bounded literal-prefix suffix is final.
+            emit_len = if self.text_has_trigger(&self.pending[line_start..line_end]) {
+                line_start
+            } else {
+                hold_start
+            };
+        }
+        if emit_len == 0 {
             return;
         }
-        let emission = self.redact_pending_prefix(end);
+        let triggered = self.text_has_trigger(&self.pending[..emit_len]);
+        if triggered && self.redaction_reaches_boundary(emit_len) {
+            return;
+        }
+        let emission = if triggered {
+            self.redact_pending_prefix(emit_len)
+        } else {
+            self.emit_pending_raw(emit_len)
+        };
         out.push_str(&emission);
     }
 
     fn redaction_reaches_boundary(&self, emit_len: usize) -> bool {
         let context_len = self.line_context.len();
-        let combined = format!("{}{}", self.line_context, self.pending);
-        let boundary = context_len + emit_len;
+        let prefix_end = floor_char_boundary(&self.pending, emit_len.min(self.pending.len()));
+        let combined = format!("{}{}", self.line_context, &self.pending[..prefix_end]);
+        let boundary = context_len + prefix_end;
         let spans = self.registry.redaction_spans(&combined);
         if !spans.iter().any(|(_, end)| *end == boundary) {
             return false;
@@ -888,10 +1106,12 @@ impl StreamingRedactor {
             return true;
         }
         let after = &self.pending[emit_len..];
-        if Self::first_stream_line_end(after).is_some() {
-            return false;
-        }
-        self.prefix_could_start_secret(after)
+        // Adjacency is decided by the first logical line after the boundary. Passing
+        // later lines as well would incorrectly disprove a secret that starts there.
+        let probe = Self::first_stream_line_end(after)
+            .map(|(_, end)| &after[..end])
+            .unwrap_or(after);
+        self.prefix_could_start_secret(probe)
     }
 
     fn prefix_could_start_secret(&self, prefix: &str) -> bool {
@@ -905,79 +1125,104 @@ impl StreamingRedactor {
                 return true;
             }
         }
-        let guard = self.registry.patterns.read().expect("redaction lock");
-        guard
+        self.registry
+            .registered_patterns_snapshot()
             .iter()
             .any(|pat| !pat.is_empty() && (pat.starts_with(prefix) || prefix.starts_with(pat)))
     }
 
-    fn cap_triggered_line(&mut self, out: &mut String) -> bool {
-        let line_start = logical_line_start(&self.pending);
-        let current = &self.pending[line_start..];
-        if current.len() <= MAX_PENDING_BYTES || !self.line_has_trigger(current) {
-            return false;
+    fn overlong_triggered_complete_line(&self, complete_end: usize) -> Option<usize> {
+        for line in logical_lines(&self.pending[..complete_end]) {
+            if line.content_end.saturating_sub(line.start) > MAX_PENDING_BYTES
+                && self.text_has_cap_trigger(&self.pending[line.start..line.content_end])
+            {
+                return Some(line.start);
+            }
         }
+        None
+    }
+
+    fn text_has_cap_trigger(&self, text: &str) -> bool {
+        if self.text_has_trigger(text) {
+            return true;
+        }
+        if proper_prefix_suffix_len(text.as_bytes(), b"-----BEGIN") > 0 {
+            return true;
+        }
+        let mut state = 0usize;
+        for &byte in text.as_bytes() {
+            state = self.literal_automaton.scan_byte(state, byte);
+        }
+        self.literal_automaton.proper_prefix_len(state) > 0
+    }
+
+    fn activate_permanent_cap(&mut self, line_start: usize, out: &mut String) {
         let mut emission = if line_start > 0 {
             self.redact_pending_prefix(line_start)
         } else {
             String::new()
         };
-        self.pending.clear();
-        self.swallowing_capped_line = true;
+        self.clear_pending();
+        self.permanent_redaction = true;
         emission.push_str("[REDACTED_SECRET]");
         self.line_context.clear();
         out.push_str(&emission);
+    }
+
+    fn cap_triggered_line(&mut self, out: &mut String) -> bool {
+        if self.pending.len() <= MAX_PENDING_BYTES {
+            return false;
+        }
+        let line_start = logical_line_start(&self.pending);
+        let current = &self.pending[line_start..];
+        if current.len() <= MAX_PENDING_BYTES {
+            return false;
+        }
+        // The cap applies to full triggers and to unresolved trigger/literal prefixes.
+        // The incremental states make this O(1) on the one-byte-push hot path; the
+        // textual scan is only a robustness fallback on the single crossing push.
+        let registered_candidate = self.literal_automaton.proper_prefix_len(self.literal_state) > 0;
+        let pem_candidate = proper_prefix_suffix_len(current.as_bytes(), b"-----BEGIN") > 0;
+        if !self.current_line_triggered
+            && !registered_candidate
+            && !pem_candidate
+            && !self.text_has_trigger(current)
+        {
+            return false;
+        }
+        self.activate_permanent_cap(line_start, out);
         true
     }
 
     fn emit_untriggered_prefix(&mut self, out: &mut String) {
-        if self.pending.is_empty() || Self::first_stream_line_end(&self.pending).is_some() {
-            return;
-        }
-        if self.line_has_trigger(&self.pending) {
+        if self.pending.is_empty() || self.pending_break_bytes > 0 || self.current_line_triggered {
             return;
         }
         let hold = self.ambiguity_holdback_len();
         let end = floor_char_boundary(&self.pending, self.pending.len().saturating_sub(hold));
         if end > 0 {
-            let emission = self.redact_pending_prefix(end);
+            let emission = self.emit_pending_raw(end);
             out.push_str(&emission);
         }
     }
 
-    fn line_has_trigger(&self, line: &str) -> bool {
-        if transcript_trigger_regex().is_match(line) || line.contains("-----BEGIN") {
-            return true;
+    fn emit_pending_raw(&mut self, emit_len: usize) -> String {
+        let emit_len = floor_char_boundary(&self.pending, emit_len.min(self.pending.len()));
+        if emit_len == 0 {
+            return String::new();
         }
-        let lower = line.to_ascii_lowercase();
-        if KEY_PREFIXES.iter().any(|prefix| line.contains(prefix))
-            || lower.contains("psk=")
-            || line.contains("mcp_tok_")
-        {
-            return true;
-        }
-        let guard = self.registry.patterns.read().expect("redaction lock");
-        guard
-            .iter()
-            .any(|pat| !pat.is_empty() && line.contains(pat))
+        let prefix = self.drain_pending(emit_len);
+        self.note_line_emission(&prefix);
+        prefix
     }
 
     fn ambiguity_holdback_len(&self) -> usize {
-        let bytes = self.pending.as_bytes();
-        let mut hold = self.registered_prefix_holdback(bytes);
-        for trigger in STREAM_TRIGGER_PREFIXES {
-            hold = hold.max(prefix_suffix_suffix_len_ci(bytes, trigger.as_bytes()));
-        }
-        hold.min(self.pending.len())
-    }
-
-    fn registered_prefix_holdback(&self, bytes: &[u8]) -> usize {
-        let guard = self.registry.patterns.read().expect("redaction lock");
-        guard
-            .iter()
-            .map(|pat| proper_prefix_suffix_len(bytes, pat.as_bytes()))
-            .max()
-            .unwrap_or(0)
+        let literal_hold = self.literal_automaton.proper_prefix_len(self.literal_state);
+        let trigger_machine = trigger_prefix_automaton();
+        let trigger_hold = trigger_machine
+            .proper_prefix_len(self.trigger_state)
+            .max(trigger_machine.nodes[self.trigger_state].output_len);
+        literal_hold.max(trigger_hold).min(self.pending.len())
     }
 
     /// Redact a pending prefix with the raw current-line prefix as classification
@@ -987,8 +1232,9 @@ impl StreamingRedactor {
         if emit_len == 0 {
             return String::new();
         }
+        let prefix = self.pending[..emit_len].to_string();
         let context_len = self.line_context.len();
-        let combined = format!("{}{}", self.line_context, self.pending);
+        let combined = format!("{}{}", self.line_context, prefix);
         let absolute_end = context_len + emit_len;
         let mut spans = Vec::new();
         let mut intersects_context = false;
@@ -1016,8 +1262,7 @@ impl StreamingRedactor {
             }
             merged.push((start, end));
         }
-        let prefix = self.pending[..emit_len].to_string();
-        self.pending.drain(..emit_len);
+        self.drain_pending(emit_len);
         if intersects_context {
             self.note_line_emission(&prefix);
             return "[REDACTED_SECRET]".to_string();
@@ -1035,15 +1280,21 @@ impl StreamingRedactor {
     }
 
     fn note_line_emission(&mut self, emitted: &str) {
-        for ch in emitted.chars() {
-            if ch == '\n' || ch == '\r' {
-                self.line_context.clear();
-            } else {
-                self.line_context.push(ch);
+        let last_break = emitted
+            .bytes()
+            .rposition(|byte| matches!(byte, b'\n' | b'\r'));
+        if let Some(idx) = last_break {
+            self.line_context.clear();
+            if idx + 1 < emitted.len() {
+                self.line_context.push_str(&emitted[idx + 1..]);
             }
+        } else {
+            self.line_context.push_str(emitted);
         }
         const LINE_CONTEXT_BYTES: usize = 8 * 1024;
-        if self.line_context.len() > LINE_CONTEXT_BYTES {
+        // Reallocate the bounded tail only after the buffer has doubled. This keeps
+        // long progressive lines amortized-linear instead of copying 8 KiB per byte.
+        if self.line_context.len() > LINE_CONTEXT_BYTES * 2 {
             self.line_context = utf8_safe_tail(&self.line_context, LINE_CONTEXT_BYTES);
         }
     }
@@ -1079,6 +1330,32 @@ const STREAM_TRIGGER_PREFIXES: &[&str] = &[
     "psk=",
 ];
 
+fn builtin_prefix_detector() -> &'static LiteralAutomaton {
+    static MACHINE: OnceLock<LiteralAutomaton> = OnceLock::new();
+    MACHINE.get_or_init(|| {
+        let mut patterns = KEY_PREFIXES.to_vec();
+        patterns.push("-----BEGIN");
+        LiteralAutomaton::build(&patterns, 0)
+    })
+}
+
+fn pem_begin_detector() -> &'static LiteralAutomaton {
+    static MACHINE: OnceLock<LiteralAutomaton> = OnceLock::new();
+    MACHINE.get_or_init(|| LiteralAutomaton::build(&["-----BEGIN"], 0))
+}
+
+fn trigger_prefix_automaton() -> &'static LiteralAutomaton {
+    static MACHINE: OnceLock<LiteralAutomaton> = OnceLock::new();
+    MACHINE.get_or_init(|| {
+        let patterns = STREAM_TRIGGER_PREFIXES
+            .iter()
+            .map(|pattern| pattern.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let refs = patterns.iter().map(String::as_str).collect::<Vec<_>>();
+        LiteralAutomaton::build(&refs, 0)
+    })
+}
+
 fn transcript_trigger_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -1104,28 +1381,6 @@ fn utf8_safe_tail(s: &str, max: usize) -> String {
         start += 1;
     }
     s[start..].to_string()
-}
-
-/// Length of the longest suffix of `buf` that is a prefix of `pat` — INCLUDING the
-/// full pattern length — matched case-insensitively. Unlike `proper_prefix_suffix_len`
-/// this holds back an exact trailing introducer (`"Bearer "`) so it is never emitted
-/// ahead of the token it introduces.
-fn prefix_suffix_suffix_len_ci(buf: &[u8], pat: &[u8]) -> usize {
-    if pat.len() < 2 {
-        return 0;
-    }
-    let max_k = pat.len().min(buf.len());
-    for k in (1..=max_k).rev() {
-        if buf.len() >= k
-            && buf[buf.len() - k..]
-                .iter()
-                .zip(pat[..k].iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        {
-            return k;
-        }
-    }
-    0
 }
 
 /// Length of the longest suffix of `buf` that is a proper prefix of `pat`. Byte-exact,
@@ -1170,82 +1425,173 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct LiteralAhoNode {
-    next: HashMap<u8, usize>,
+    next: Vec<(u8, usize)>,
     fail: usize,
-    /// Longest registered pattern ending exactly at this automaton state.
+    /// Longest registered pattern ending exactly at, or through a failure suffix of,
+    /// this automaton state.
     output_len: usize,
+    /// Exact pattern length ending at this node before failure-output propagation.
+    terminal_len: usize,
+    /// Pattern identities ending here, used by the small static trigger automaton.
+    output_mask: u64,
+    /// Length of the string represented by this trie node.
+    depth: usize,
+    /// Longest suffix represented here that is a PROPER prefix of some pattern.
+    proper_prefix_len: usize,
 }
 
-/// Registered-literal spans in one Aho-Corasick-style multi-pattern pass. For matches
-/// ending at the same byte, the longest match contains every shorter match, so reporting
-/// only the longest preserves the exact union while keeping scanning linear even when
-/// many multiline literals overlap.
-fn longest_registered_literal_spans(input: &str, patterns: &[&str]) -> Vec<(usize, usize)> {
-    let mut nodes = vec![LiteralAhoNode::default()];
-    for pattern in patterns {
-        let bytes = pattern.as_bytes();
-        if bytes.is_empty() {
-            continue;
-        }
-        let mut state = 0usize;
-        for &byte in bytes {
-            let next = if let Some(&existing) = nodes[state].next.get(&byte) {
-                existing
-            } else {
-                nodes.push(LiteralAhoNode::default());
-                let created = nodes.len() - 1;
-                nodes[state].next.insert(byte, created);
-                created
-            };
-            state = next;
-        }
-        nodes[state].output_len = nodes[state].output_len.max(bytes.len());
-    }
+/// Immutable multi-pattern automaton. It is built once per registry pattern version
+/// and shared by one-shot redaction and every streaming redactor using that registry.
+#[derive(Debug, Clone)]
+struct LiteralAutomaton {
+    nodes: Vec<LiteralAhoNode>,
+    max_pattern_len: usize,
+    version: u64,
+}
 
-    let root_children = nodes[0].next.values().copied().collect::<Vec<_>>();
-    let mut queue = VecDeque::from(root_children);
-    while let Some(state) = queue.pop_front() {
-        let edges = nodes[state]
+impl LiteralAutomaton {
+    fn build(patterns: &[&str], version: u64) -> Self {
+        let mut nodes = vec![LiteralAhoNode::default()];
+        let mut max_pattern_len = 0usize;
+        for (pattern_index, pattern) in patterns.iter().enumerate() {
+            let bytes = pattern.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            max_pattern_len = max_pattern_len.max(bytes.len());
+            let mut state = 0usize;
+            for &byte in bytes {
+                let next = if let Some((_, existing)) =
+                    nodes[state].next.iter().find(|(edge, _)| *edge == byte)
+                {
+                    *existing
+                } else {
+                    let depth = nodes[state].depth + 1;
+                    nodes.push(LiteralAhoNode {
+                        depth,
+                        ..LiteralAhoNode::default()
+                    });
+                    let created = nodes.len() - 1;
+                    nodes[state].next.push((byte, created));
+                    created
+                };
+                state = next;
+            }
+            nodes[state].terminal_len = nodes[state].terminal_len.max(bytes.len());
+            nodes[state].output_len = nodes[state].output_len.max(bytes.len());
+            if pattern_index < 64 {
+                nodes[state].output_mask |= 1u64 << pattern_index;
+            }
+        }
+
+        let root_children = nodes[0]
             .next
             .iter()
-            .map(|(&byte, &next)| (byte, next))
+            .map(|(_, state)| *state)
             .collect::<Vec<_>>();
-        for (byte, next) in edges {
-            let mut fail = nodes[state].fail;
-            let resolved = loop {
-                if let Some(&target) = nodes[fail].next.get(&byte) {
-                    if target != next {
-                        break target;
-                    }
-                }
-                if fail == 0 {
-                    break 0;
-                }
-                fail = nodes[fail].fail;
+        for &child in &root_children {
+            let self_proper = if nodes[child].terminal_len == 0 || !nodes[child].next.is_empty() {
+                nodes[child].depth
+            } else {
+                0
             };
-            nodes[next].fail = resolved;
-            if nodes[next].output_len == 0 {
-                nodes[next].output_len = nodes[resolved].output_len;
+            nodes[child].proper_prefix_len = self_proper;
+        }
+        let mut queue = VecDeque::from(root_children);
+        while let Some(state) = queue.pop_front() {
+            let edges = nodes[state]
+                .next
+                .iter()
+                .map(|(byte, next)| (*byte, *next))
+                .collect::<Vec<_>>();
+            for (byte, next) in edges {
+                let mut fail = nodes[state].fail;
+                let resolved = loop {
+                    if let Some((_, target)) =
+                        nodes[fail].next.iter().find(|(edge, _)| *edge == byte)
+                    {
+                        if *target != next {
+                            break *target;
+                        }
+                    }
+                    if fail == 0 {
+                        break 0;
+                    }
+                    fail = nodes[fail].fail;
+                };
+                nodes[next].fail = resolved;
+                nodes[next].output_len = nodes[next].output_len.max(nodes[resolved].output_len);
+                let self_proper = if nodes[next].terminal_len == 0 || !nodes[next].next.is_empty() {
+                    nodes[next].depth
+                } else {
+                    0
+                };
+                nodes[next].proper_prefix_len = self_proper.max(nodes[resolved].proper_prefix_len);
+                queue.push_back(next);
             }
-            queue.push_back(next);
+        }
+        Self {
+            nodes,
+            max_pattern_len,
+            version,
         }
     }
 
-    let mut spans = Vec::new();
-    let mut state = 0usize;
-    for (pos, &byte) in input.as_bytes().iter().enumerate() {
-        while state != 0 && !nodes[state].next.contains_key(&byte) {
-            state = nodes[state].fail;
+    fn scan_byte(&self, mut state: usize, byte: u8) -> usize {
+        while state != 0 && !self.nodes[state].next.iter().any(|(edge, _)| *edge == byte) {
+            state = self.nodes[state].fail;
         }
-        state = nodes[state].next.get(&byte).copied().unwrap_or(0);
-        let len = nodes[state].output_len;
-        if len > 0 {
-            spans.push((pos + 1 - len, pos + 1));
-        }
+        self.nodes[state]
+            .next
+            .iter()
+            .find(|(edge, _)| *edge == byte)
+            .map(|(_, next)| *next)
+            .unwrap_or(0)
     }
-    spans
+
+    fn spans(&self, input: &str) -> Vec<(usize, usize)> {
+        if self.max_pattern_len == 0 {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        let mut state = 0usize;
+        for (pos, &byte) in input.as_bytes().iter().enumerate() {
+            state = self.scan_byte(state, byte);
+            let len = self.nodes[state].output_len;
+            if len > 0 {
+                spans.push((pos + 1 - len, pos + 1));
+            }
+        }
+        spans
+    }
+
+    fn has_match(&self, input: &str) -> bool {
+        let mut state = 0usize;
+        for &byte in input.as_bytes() {
+            state = self.scan_byte(state, byte);
+            if self.nodes[state].output_len > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn proper_prefix_len(&self, state: usize) -> usize {
+        self.nodes
+            .get(state)
+            .map(|node| node.proper_prefix_len)
+            .unwrap_or(0)
+    }
+}
+
+/// Registered-literal spans in one multi-pattern pass. This standalone form is kept
+/// as an independently testable oracle implementation; production registries cache
+/// the automaton by pattern version.
+#[cfg(test)]
+fn longest_registered_literal_spans(input: &str, patterns: &[&str]) -> Vec<(usize, usize)> {
+    LiteralAutomaton::build(patterns, 0).spans(input)
 }
 
 fn builtin_regexes() -> &'static [Regex] {
@@ -2403,9 +2749,13 @@ SECRETKEYMATERIAL123456
             "sk-{}\nAuthorization: Bearer abcdef123456\n",
             "A".repeat(66_000)
         );
-        let expected = "[REDACTED_SECRET]\nAuthorization: [REDACTED_SECRET]\n";
-        assert_eq!(reg.redact_text(&input), expected);
-        assert_eq!(streamed_output(&reg, &input, 4096), expected);
+        assert_eq!(
+            reg.redact_text(&input),
+            "[REDACTED_SECRET]\nAuthorization: [REDACTED_SECRET]\n"
+        );
+        for chunk in [1usize, 1024, 8192, usize::MAX] {
+            assert_eq!(streamed_output(&reg, &input, chunk), "[REDACTED_SECRET]");
+        }
     }
 
     #[test]
@@ -2496,6 +2846,47 @@ SECRETKEYMATERIAL123456
         reg.register_secret("cdefab");
         assert_eq!(reg.redact_text("abcdefab"), "[REDACTED_SECRET]");
         assert_eq!(reg.redact_text("zzabcdefab"), "zz[REDACTED_SECRET]");
+    }
+
+    #[test]
+    fn literal_automaton_proper_prefix_state_matches_naive_oracle() {
+        let alphabet = *b"abc";
+        let mut seed = 0x8421_7249_31ab_cdefu64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _case in 0..200u64 {
+            let patterns = (0..4)
+                .map(|_| {
+                    let len = 2 + (random() as usize % 6);
+                    (0..len)
+                        .map(|_| alphabet[random() as usize % alphabet.len()] as char)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            let input = (0..40)
+                .map(|_| alphabet[random() as usize % alphabet.len()] as char)
+                .collect::<String>();
+            let refs = patterns.iter().map(String::as_str).collect::<Vec<_>>();
+            let machine = LiteralAutomaton::build(&refs, 0);
+            let mut state = 0usize;
+            for &byte in input.as_bytes() {
+                state = machine.scan_byte(state, byte);
+            }
+            let expected = patterns
+                .iter()
+                .map(|pattern| proper_prefix_suffix_len(input.as_bytes(), pattern.as_bytes()))
+                .max()
+                .unwrap_or(0);
+            assert_eq!(
+                machine.proper_prefix_len(state),
+                expected,
+                "proper-prefix state mismatch for patterns {patterns:?}, input {input:?}"
+            );
+        }
     }
 
     #[test]
@@ -2601,6 +2992,96 @@ SECRETKEYMATERIAL123456
     }
 
     #[test]
+    fn reviewer_cap_repros_are_permanently_fail_closed_at_all_chunk_sizes() {
+        let pem_input = format!(
+            "-----BEGIN {}PRIVATE KEY-----\nPEM_BODY_CANARY1234567890\nmore body\n",
+            "A".repeat(70_000)
+        );
+        for chunk in [1usize, 1024, 8192, usize::MAX] {
+            let reg = RedactionRegistry::new();
+            let streamed = streamed_output(&reg, &pem_input, chunk);
+            assert_eq!(streamed, "[REDACTED_SECRET]", "PEM chunk {chunk}");
+            assert!(!streamed.contains("PEM_BODY_CANARY1234567890"));
+        }
+
+        let reg = RedactionRegistry::new();
+        reg.register_secret("alpha\nTAILSECRET123456");
+        let input = format!(
+            "Bearer {}alpha\nTAILSECRET123456\nafter\n",
+            "x".repeat(70_000)
+        );
+        for chunk in [1usize, 1024, 8192, usize::MAX] {
+            let streamed = streamed_output(&reg, &input, chunk);
+            assert_eq!(streamed, "[REDACTED_SECRET]", "literal chunk {chunk}");
+            assert!(!streamed.contains("TAILSECRET123456"));
+            assert!(!streamed.contains("after"));
+        }
+    }
+
+    #[test]
+    fn repeated_multiline_literal_prefix_holdback_is_bounded_and_progressive() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("abcdef\nabcdefX");
+        let max_pattern = reg
+            .registered_patterns_snapshot()
+            .iter()
+            .map(String::len)
+            .max()
+            .expect("registered literal");
+        let unit = "abcdef\n";
+        let iterations = 2_000usize;
+        let mut redactor = StreamingRedactor::new(reg);
+        let mut emitted = String::new();
+        let mut nonempty = 0usize;
+        let mut max_pending = 0usize;
+        for _ in 0..iterations {
+            let out = redactor.push(unit);
+            nonempty += usize::from(!out.is_empty());
+            emitted.push_str(&out);
+            max_pending = max_pending.max(redactor.pending_len());
+        }
+        assert!(
+            emitted.len() > unit.len() * iterations / 2,
+            "periodic input made no progressive output before finish"
+        );
+        assert!(nonempty > iterations / 2);
+        assert!(
+            max_pending <= max_pattern + unit.len() + 1,
+            "pending {max_pending} exceeded pattern+line bound {}",
+            max_pattern + unit.len() + 1
+        );
+        let finish = redactor.finish();
+        assert_eq!(format!("{emitted}{finish}"), unit.repeat(iterations));
+    }
+
+    #[test]
+    fn one_byte_triggered_and_untriggered_lines_complete_in_linear_time() {
+        for (label, input, expect_identity) in [
+            ("untriggered", "x".repeat(64 * 1024), true),
+            ("bearer", format!("Bearer {}", "x".repeat(64 * 1024)), false),
+        ] {
+            let reg = RedactionRegistry::new();
+            let mut redactor = StreamingRedactor::new(reg);
+            let started = std::time::Instant::now();
+            let mut out = String::new();
+            for byte in input.as_bytes() {
+                out.push_str(&redactor.push(std::str::from_utf8(&[*byte]).expect("ascii")));
+            }
+            out.push_str(&redactor.finish());
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(300),
+                "{label} one-byte streaming took {elapsed:?}"
+            );
+            if expect_identity {
+                assert_eq!(out, input);
+            } else {
+                assert_eq!(out, "[REDACTED_SECRET]");
+            }
+        }
+    }
+
+    #[test]
     fn triggered_lines_emit_at_line_end_and_cap_fails_closed() {
         let reg = RedactionRegistry::new();
         let mut redactor = StreamingRedactor::new(reg.clone());
@@ -2622,7 +3103,7 @@ SECRETKEYMATERIAL123456
         let mut out = redactor.push(&long);
         out.push_str(&redactor.push("\nsuffix"));
         out.push_str(&redactor.finish());
-        assert_eq!(out, "[REDACTED_SECRET]\nsuffix");
+        assert_eq!(out, "[REDACTED_SECRET]");
     }
 
     #[test]
