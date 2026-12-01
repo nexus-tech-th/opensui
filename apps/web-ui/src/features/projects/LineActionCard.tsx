@@ -51,7 +51,7 @@ export function LineActionCard({
 
   return (
     <article
-      className={cx('card min-w-0 overflow-hidden', compact ? 'p-3' : 'p-3.5 md:p-4')}
+      className={cx('card min-w-0 overflow-hidden', inbox && 'inbox-card', compact ? 'p-3' : 'p-3.5 md:p-4')}
       aria-label={`LINE ${label} request`}
       aria-busy={resolving}
       data-line-action-card={action.id}
