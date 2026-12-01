@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use base64::Engine;
@@ -77,13 +77,13 @@ impl RedactionRegistry {
         spans.extend(transcript_auth_credential_spans(input));
         {
             let guard = self.patterns.read().expect("redaction lock");
-            for pat in guard.iter() {
-                if pat.is_empty() {
-                    continue;
-                }
-                for (start, matched) in input.match_indices(pat.as_str()) {
-                    spans.push((start, start + matched.len()));
-                }
+            let patterns = guard
+                .iter()
+                .filter(|pat| !pat.is_empty())
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if !patterns.is_empty() {
+                spans.extend(longest_registered_literal_spans(input, &patterns));
             }
         }
         spans.sort_unstable();
@@ -124,10 +124,7 @@ impl RedactionRegistry {
     }
 
     pub fn redact_text(&self, input: &str) -> String {
-        let mut streaming = StreamingRedactor::new(self.clone());
-        let mut out = streaming.push(input);
-        out.push_str(&streaming.finish());
-        out
+        self.redact_text_atomic(input)
     }
 
     pub fn redact_json(&self, value: &serde_json::Value) -> serde_json::Value {
@@ -176,61 +173,85 @@ fn pem_begin_regex() -> &'static Regex {
     })
 }
 
-/// Byte spans of PEM private-key material. A block is complete only when the END label
-/// exactly matches its BEGIN label. An unterminated or mismatched block is secret through
-/// the end of the input: malformed key material must fail closed rather than leak.
-fn pem_private_key_spans(input: &str) -> Vec<(usize, usize)> {
-    pem_begin_regex()
-        .captures_iter(input)
-        .map(|captures| {
-            let whole = captures.get(0).expect("pem begin match");
-            let label = captures.get(1).expect("pem label").as_str();
-            let end_marker = format!("-----END {label}-----");
-            let search_from = whole.end();
-            let end = input[search_from..]
-                .find(&end_marker)
-                .map(|idx| search_from + idx + end_marker.len())
-                .unwrap_or(input.len());
-            (whole.start(), end)
-        })
-        .collect()
+#[derive(Debug, Clone, Copy)]
+struct LogicalLine {
+    start: usize,
+    content_end: usize,
 }
 
-fn unclosed_pem_begin_index(input: &str) -> Option<usize> {
-    for captures in pem_begin_regex().captures_iter(input) {
-        let whole = captures.get(0).expect("pem begin match");
-        let label = captures.get(1).expect("pem label").as_str();
-        let end_marker = format!("-----END {label}-----");
-        if !input[whole.end()..].contains(&end_marker) {
-            return Some(whole.start());
+/// Shared logical-line splitter: `\n`, `\r\n`, or a lone `\r` terminates a line.
+fn logical_lines(input: &str) -> Vec<LogicalLine> {
+    let bytes = input.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\n' {
+            lines.push(LogicalLine {
+                start,
+                content_end: idx,
+            });
+            idx += 1;
+            start = idx;
+        } else if bytes[idx] == b'\r' {
+            let content_end = idx;
+            idx += 1;
+            if idx < bytes.len() && bytes[idx] == b'\n' {
+                idx += 1;
+            }
+            lines.push(LogicalLine { start, content_end });
+            start = idx;
+        } else {
+            idx += 1;
         }
     }
-    None
+    if start < input.len() || lines.is_empty() {
+        lines.push(LogicalLine {
+            start,
+            content_end: input.len(),
+        });
+    }
+    lines
 }
 
-/// Whether a fragment starting at `-----BEGIN ` can still lexically complete into a
-/// valid `-----BEGIN ... PRIVATE KEY-----` header. Non-private-key blocks such as
-/// certificates become impossible as soon as their closing hyphens start and must not
-/// stall streaming redaction.
-fn private_key_header_can_still_complete(fragment: &str) -> bool {
-    let Some(rest) = fragment.strip_prefix("-----BEGIN ") else {
-        return false;
-    };
-    if rest.contains('\n') || rest.contains('\r') {
-        return false;
+/// Byte spans of PEM private-key material using the line-level reference state machine.
+/// A private-key BEGIN line starts a block. Only a complete logical line exactly equal
+/// to the same-label END marker closes it; a nested private-key BEGIN or end-of-input
+/// redacts through the end of input. Non-private-key PEM blocks are ignored.
+fn pem_private_key_spans(input: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut open: Option<(usize, String)> = None;
+    for line in logical_lines(input) {
+        let content = &input[line.start..line.content_end];
+        if let Some((block_start, label)) = open.take() {
+            let expected = format!("-----END {label}-----");
+            if content == expected {
+                spans.push((block_start, line.content_end));
+                continue;
+            }
+            if pem_begin_regex().is_match(content) {
+                spans.push((block_start, input.len()));
+                return spans;
+            }
+            open = Some((block_start, label));
+            continue;
+        }
+        let mut matches = pem_begin_regex().captures_iter(content);
+        if let Some(first) = matches.next() {
+            let whole = first.get(0).expect("pem begin match");
+            let begin_start = line.start + whole.start();
+            if matches.next().is_some() {
+                spans.push((begin_start, input.len()));
+                return spans;
+            }
+            let label = first.get(1).expect("pem label").as_str().to_string();
+            open = Some((begin_start, label));
+        }
     }
-    if let Some(dash) = rest.find('-') {
-        let label = &rest[..dash];
-        let closing = &rest[dash..];
-        return !label.is_empty()
-            && label
-                .chars()
-                .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == ' ')
-            && label.ends_with("PRIVATE KEY")
-            && "-----".starts_with(closing);
+    if let Some((block_start, _)) = open {
+        spans.push((block_start, input.len()));
     }
-    rest.chars()
-        .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == ' ')
+    spans
 }
 
 fn auth_credential_regex() -> &'static Regex {
@@ -238,6 +259,14 @@ fn auth_credential_regex() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(?i)\b(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})")
             .expect("authorization credential regex")
+    })
+}
+
+fn strict_intake_auth_credential_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})")
+            .expect("strict intake authorization credential regex")
     })
 }
 
@@ -288,7 +317,7 @@ fn usable_auth_token(raw_token: &str) -> Option<&str> {
 }
 
 fn strict_intake_auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
-    auth_credential_regex()
+    strict_intake_auth_credential_regex()
         .captures_iter(input)
         .filter_map(|captures| {
             let token = captures.get(1)?;
@@ -343,30 +372,11 @@ struct TranscriptLine {
 /// single time; credential matches then only check whether they start exactly where a
 /// recognized context ended.
 fn line_ranges(input: &str) -> Vec<TranscriptLine> {
-    let mut raw_ranges = Vec::new();
-    let mut start = 0;
-    let bytes = input.as_bytes();
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'\n' {
-            raw_ranges.push((start, idx));
-            idx += 1;
-            start = idx;
-        } else if bytes[idx] == b'\r' {
-            raw_ranges.push((start, idx));
-            idx += 1;
-            if idx < bytes.len() && bytes[idx] == b'\n' {
-                idx += 1;
-            }
-            start = idx;
-        } else {
-            idx += 1;
-        }
-    }
-    raw_ranges.push((start, input.len()));
-    raw_ranges
+    logical_lines(input)
         .into_iter()
-        .map(|(line_start, line_end)| {
+        .map(|logical| {
+            let line_start = logical.start;
+            let line_end = logical.content_end;
             let line = &input[line_start..line_end];
             let trim_start = line_start + (line.len() - line.trim_start().len());
             let trim_end = line_end - (line.len() - line.trim_end().len());
@@ -574,59 +584,44 @@ const KEY_PREFIXES: &[&str] = &[
     "xoxd-",
     "xoxe-",
     "xoxe.",
+    "mcp_tok_",
+    "psk=",
 ];
 
 /// Incremental redactor for streamed text. Token deltas can split a secret across
 /// chunk boundaries (`sk-ab` then `cdef`), so redacting each chunk independently leaks
 /// secret material.
 ///
-/// Streaming line-context design: logical lines end at `\n`, `\r\n`, or a lone `\r`,
-/// using one shared line definition for one-shot and streaming. Transcript credential
-/// contexts use horizontal whitespace only, so line endings are hard boundaries.
-/// One-shot `redact_text` is defined as one streaming push plus `finish()`. Untriggered
-/// lines stream progressively behind only text that can still become a secret trigger.
-/// Once a word-bounded Bearer/Basic/Authorization trigger, `-----BEGIN`, a built-in
-/// credential prefix, or a registered-literal prefix is present, the rest of that line
-/// is atomic: nothing more emits until the line ending, when complete-line redaction is
-/// applied to context plus held bytes. If a redaction span intersects already-emitted
-/// context, the held part fails closed. No partial flushes of triggered lines occur.
-/// If a triggered line's held part exceeds 64 KiB before its ending, one redaction
-/// marker replaces it and the rest of the line is swallowed; this documented residual
-/// over-redacts long triggered lines but never under-redacts them. PEM remains a
-/// line-level exact-label state machine, and a nested private-key BEGIN never releases.
-///
-/// In addition, the longest suffix that is a proper prefix of any registered secret
-/// pattern and the trailing contiguous run of non-whitespace characters stay buffered
-/// because they could still complete a registered or built-in credential shape.
-/// `finish()` redacts and flushes any remaining holdback at end-of-stream.
+/// Streaming reference design: one-shot redaction is an independent whole-input
+/// reference implementation over logical lines ending at `\n`, `\r\n`, or a lone `\r`.
+/// The streaming redactor is only a line-atomic wrapper around those reference rules.
+/// Untriggered text is emitted progressively except for a trailing fragment that could
+/// still grow into a word-bounded Bearer/Basic/Authorization trigger, `-----BEGIN`, a
+/// built-in credential prefix, or a registered literal (including a multiline literal
+/// crossing a line ending). Once any trigger occurs in the current raw logical line,
+/// the remainder of that line is held atomically until its ending and the complete raw
+/// line is redacted with the reference rules. Classification context comes only from
+/// the raw input's line structure, never from redacted output line positions. A held
+/// line of any trigger type longer than 64 KiB emits one marker and the rest of that
+/// line through its ending is redacted; that documented residual over-redacts very
+/// long lines but never under-redacts them. PEM is a line-level exact-label state
+/// machine: body lines are discarded as they arrive, retaining only the expected END
+/// line and the small tail/state needed to recognize END or nested BEGIN lines; a
+/// nested private-key BEGIN never releases, and an open or nested block is redacted
+/// through end-of-input. `finish()` applies the reference
+/// rules to all remaining non-PEM input.
 #[derive(Debug, Clone)]
 pub struct StreamingRedactor {
     registry: RedactionRegistry,
     pending: String,
-    /// P0 R3g: after a suspect overflow drain, continuation bytes of the same secret
-    /// token must never be emitted raw. While set, leading non-whitespace characters of
-    /// each incoming chunk are discarded (they are conceptually inside the redacted
-    /// token) until a whitespace terminator arrives.
-    swallowing_secret_token: bool,
-    /// P0 R3h: after an unclosed PEM block hits the size cap, every subsequent byte is
-    /// conceptually inside the redacted key block and must be swallowed until a complete
-    /// `-----END ...-----` marker arrives. Without this, continuation base64 lines after
-    /// the cap leaked raw as plaintext.
-    swallowing_pem: bool,
-    /// Bounded (<=128 UTF-8-safe bytes) tail of the discarded PEM text, kept ONLY so a
-    /// `-----END ` marker split across the cap/chunk boundary is still detected. Never
-    /// emitted, never logged.
-    pem_end_tail: String,
-    /// Exact END marker matching the BEGIN label of the capped block. A mismatched
-    /// `END ... PRIVATE KEY` marker is key material, never a release boundary.
-    swallowing_pem_end_marker: String,
-    /// Classification-only copy of the current logical line's already-emitted text.
-    /// Bounded to the most recent 8 KiB and never re-emitted.
     line_context: String,
-    /// Once a nested private-key BEGIN is observed inside capped PEM material, no END
-    /// marker can prove the stream safe again; swallow permanently.
-    pem_swallow_permanent: bool,
-    swallowing_credential_line: bool,
+    pem_expected_end_line: Option<String>,
+    pem_permanent: bool,
+    /// Summary of a possibly long nested BEGIN header whose prefix/label bytes may
+    /// already have been discarded from the bounded PEM recognition tail.
+    pem_nested_candidate_open: bool,
+    pem_nested_candidate_invalid: bool,
+    swallowing_capped_line: bool,
 }
 
 impl StreamingRedactor {
@@ -634,379 +629,359 @@ impl StreamingRedactor {
         Self {
             registry,
             pending: String::new(),
-            swallowing_secret_token: false,
-            swallowing_pem: false,
-            pem_end_tail: String::new(),
-            swallowing_pem_end_marker: String::new(),
             line_context: String::new(),
-            pem_swallow_permanent: false,
-            swallowing_credential_line: false,
+            pem_expected_end_line: None,
+            pem_permanent: false,
+            pem_nested_candidate_open: false,
+            pem_nested_candidate_invalid: false,
+            swallowing_capped_line: false,
         }
     }
 
-    /// Append one streamed chunk and return the redacted text that is provably safe to
-    /// emit now. May return an empty string when everything is still held back.
-    ///
-    /// Airtight ordering (P0 R3e): `emit_end` is computed on the RAW pending buffer
-    /// BEFORE any redaction, and only the drained emit-prefix is redacted. Redacting the
-    /// whole buffer first was unsound: a greedy credential regex could match an
-    /// INCOMPLETE trailing token (`Bearer  abcdef123456` satisfies `{12,}` before the
-    /// final `7890` arrives), burning the introducer context so the remainder leaked
-    /// raw. Because the holdback keeps every potentially-incomplete secret fragment
-    /// inside `pending`, the emit-prefix never contains a partial secret, and any
-    /// COMPLETE secret inside it is redacted at emit time.
     pub fn push(&mut self, chunk: &str) -> String {
-        if chunk.is_empty() {
+        if chunk.is_empty() || self.pem_permanent {
             return String::new();
-        }
-        // P0 R3h PEM swallow state machine: while a redacted key block is open, every
-        // byte is swallowed until the COMPLETE end marker arrives. The bounded tail
-        // carries at most 128 bytes forward so a marker split across chunk boundaries
-        // (or right at the 64 KiB cap) is always detected.
-        let mut pem_remainder: Option<String> = None;
-        if self.swallowing_pem {
-            if self.pem_swallow_permanent {
-                return String::new();
-            }
-            let combined = format!("{}{chunk}", self.pem_end_tail);
-            if pem_begin_regex().is_match(&combined) {
-                self.pem_swallow_permanent = true;
-                return String::new();
-            }
-            let marker = self.swallowing_pem_end_marker.clone();
-            if marker.is_empty() {
-                // Invariant violation: fail closed rather than treating an empty marker
-                // as an immediate release boundary.
-                return String::new();
-            }
-            match combined.find(&marker).map(|idx| idx + marker.len()) {
-                Some(marker_end) => {
-                    self.swallowing_pem = false;
-                    self.pem_swallow_permanent = false;
-                    self.swallowing_pem_end_marker.clear();
-                    self.pem_end_tail.clear();
-                    let rest = &combined[marker_end..];
-                    if rest.is_empty() {
-                        return String::new();
-                    }
-                    pem_remainder = Some(rest.to_string());
-                }
-                None => {
-                    let tail_bytes = MAX_PEM_END_TAIL_BYTES.max(marker.len() + 1);
-                    self.pem_end_tail = utf8_safe_tail(&combined, tail_bytes);
-                    return String::new();
-                }
-            }
-        }
-        // P0 R3g swallow state machine: after a suspect overflow drain, the token's
-        // continuation bytes are conceptually inside the redaction marker. Discard
-        // leading non-whitespace until the whitespace terminator proves the token ended.
-        let mut chunk = pem_remainder.as_deref().unwrap_or(chunk);
-        let mut line_end_out = String::new();
-        if self.swallowing_credential_line {
-            let bytes = chunk.as_bytes();
-            let end_pos = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
-            let Some(pos) = end_pos else {
-                return line_end_out;
-            };
-            let mut end = pos + 1;
-            if bytes[pos] == b'\r' && bytes.get(end) == Some(&b'\n') {
-                end += 1;
-            }
-            line_end_out.push_str(&chunk[pos..end]);
-            self.note_line_emission(&line_end_out);
-            self.swallowing_credential_line = false;
-            chunk = &chunk[end..];
-            if chunk.is_empty() {
-                return line_end_out;
-            }
-        }
-        if self.swallowing_secret_token {
-            let skip: usize = chunk
-                .chars()
-                .take_while(|c| !c.is_whitespace())
-                .map(char::len_utf8)
-                .sum();
-            if skip == chunk.len() {
-                // Entire chunk is token continuation: swallow it completely and stay
-                // in the swallowing state for the next chunk.
-                return String::new();
-            }
-            self.swallowing_secret_token = false;
-            chunk = &chunk[skip..];
-            if chunk.is_empty() {
-                return String::new();
-            }
         }
         self.pending.push_str(chunk);
         let mut out = String::new();
-        if let Some(pem_emission) = self.contain_unclosed_pem() {
-            out.push_str(&pem_emission);
-        }
-        if let Some(auth_emission) = self.contain_overlong_credential_line() {
-            out.push_str(&auth_emission);
-        }
-        let emit_end = self.emit_end();
-        if emit_end > 0 {
-            out.push_str(&self.redact_pending_prefix(emit_end));
-        }
-        // P1 R3g: UNCONDITIONAL post-drain memory bound. The overflow drain runs after
-        // normal emission regardless of whether anything was emitted — a small benign
-        // prefix can otherwise ride out while a giant held-back tail overgrows the
-        // buffer (e.g. `safe ` + 100k token chars emits `safe ` then must still drain).
-        while self.pending.len() > MAX_PENDING_BYTES {
-            let before_len = self.pending.len();
-            let drained = self.overflow_drain();
-            out.push_str(&drained);
-            if self.pending.len() >= before_len {
-                // Progress guarantee: never spin if a future drain path fails to shrink.
-                break;
-            }
-        }
-        format!("{line_end_out}{out}")
-    }
-
-    /// Bounded fail-safe drain for an overlarge pending buffer (P0/P1 R3g). Three cases:
-    ///
-    /// 1. The ENTIRE buffer is exactly `<introducer><whitespace>` (no token chars yet):
-    ///    excess whitespace — never secret material — is emitted raw while a compressed
-    ///    introducer sentinel (stem + one whitespace char) stays buffered, so a
-    ///    subsequent token still completes the regex shape and redacts whole.
-    /// 2. Suspect content (unclosed PEM, active introducer at end-of-buffer or before
-    ///    the trailing non-whitespace run, builtin match, key-prefix, registered
-    ///    literal): ALL of pending is drained — zero raw suspect bytes retained, because
-    ///    a retained tail would later emit raw once its introducer context is gone. One
-    ///    `[REDACTED_SECRET]` marker is emitted, and when the buffer ended mid-token the
-    ///    `swallowing_secret_token` state machine discards continuation bytes.
-    /// 3. Benign content (no secret-like context anywhere): the overflow prefix is
-    ///    emitted through `redact_text` exactly like a normal emission, keeping only the
-    ///    trailing `MAX_PENDING_BYTES / 2` bytes buffered for completion.
-    fn overflow_drain(&mut self) -> String {
-        const TAIL_BYTES: usize = MAX_PENDING_BYTES / 2;
-
-        // Case 1: the ENTIRE buffer is exactly `<introducer><whitespace>` — no token
-        // characters have arrived yet. Whitespace itself is never secret material, so
-        // the excess whitespace is emitted raw while the compressed introducer sentinel
-        // (stem + exactly one whitespace char) stays buffered: a subsequent token still
-        // completes the regex shape and redacts whole. Any content before the
-        // introducer disqualifies this case — collateral compression of user text is
-        // only acceptable when the content is provably pure whitespace.
-        let introducer_span = whitespace_tolerant_introducer_holdback(&self.pending);
-        if introducer_span > 0 {
-            let introducer_start = self.pending.len() - introducer_span;
-            let before_introducer = &self.pending[..introducer_start];
-            if before_introducer.trim().is_empty() {
-                let core_len = self.pending.trim_end().len();
-                if core_len < self.pending.len() {
-                    let first_ws_len = self.pending[core_len..]
-                        .chars()
-                        .next()
-                        .map(char::len_utf8)
-                        .unwrap_or(0);
-                    let sentinel_len = core_len + first_ws_len;
-                    if self.pending.len() > sentinel_len {
-                        let excess: String = self.pending.drain(sentinel_len..).collect();
-                        let emission = self.registry.redact_text_atomic(&excess);
-                        self.note_line_emission(&emission);
-                        return emission;
-                    }
-                }
-            }
-        }
-
-        // Unclosed PEM inside an overlarge buffer truncates exactly like the cap path:
-        // redacted before-block text + one marker, zero raw bytes retained, and the PEM
-        // swallowing state machine takes over until the end marker arrives.
-        if let Some(begin) = self.unclosed_pem_clamp() {
-            return self.enter_pem_swallowing(begin);
-        }
-
-        // Suspect detection mirrors the holdback analysis: unclosed PEM, introducer at
-        // end-of-buffer or immediately before the trailing non-whitespace run (covers
-        // Unicode-token continuations the regex charset cannot see), any builtin regex
-        // match, builtin key-prefix, or registered literal presence.
-        let nonws_run = trailing_non_whitespace_run(&self.pending);
-        let introducer_before_run = nonws_run > 0
-            && nonws_run < self.pending.len()
-            && whitespace_tolerant_introducer_holdback(
-                &self.pending[..self.pending.len() - nonws_run],
-            ) > 0;
-        let suspect = self.unclosed_pem_clamp().is_some()
-            || introducer_span > 0
-            || introducer_before_run
-            || builtin_regexes()
-                .iter()
-                .any(|re| re.is_match(&self.pending))
-            || KEY_PREFIXES
-                .iter()
-                .any(|prefix| self.pending.contains(prefix))
-            || {
-                let guard = self.registry.patterns.read().expect("redaction lock");
-                guard
-                    .iter()
-                    .any(|pat| !pat.is_empty() && self.pending.contains(pat.as_str()))
-            };
-
-        if suspect {
-            // P0 R3g: drain ALL of pending — retaining even a 32 KiB tail would keep raw
-            // suspect bytes whose introducer context was in the drained prefix, and they
-            // would later emit raw. The entire buffer collapses into ONE marker. If the
-            // drained buffer ended mid-token (non-whitespace tail), the swallowing state
-            // machine discards the token's continuation bytes in subsequent chunks.
-            let ended_mid_token = self
-                .pending
-                .chars()
-                .last()
-                .map(|c| !c.is_whitespace())
-                .unwrap_or(false);
-            self.pending.clear();
-            if ended_mid_token {
-                self.swallowing_secret_token = true;
-            }
-            let emission = "[REDACTED_SECRET]".to_string();
-            self.note_line_emission(&emission);
-            return emission;
-        }
-
-        // Benign content: no secret-like context anywhere, so the overflow prefix is
-        // emitted through redact_text exactly like a normal emission. The trailing
-        // TAIL_BYTES stay buffered so the trailing non-whitespace run can still
-        // complete — benign text is never destroyed.
-        let registered_prefix_retain = {
-            let guard = self.registry.patterns.read().expect("redaction lock");
-            guard
-                .iter()
-                .map(|pat| proper_prefix_suffix_len(self.pending.as_bytes(), pat.as_bytes()))
-                .max()
-                .unwrap_or(0)
-        };
-        let tail_len = TAIL_BYTES
-            .max(registered_prefix_retain)
-            .min(self.pending.len());
-        let mut drain_end = self.pending.len() - tail_len;
-        drain_end = floor_char_boundary(&self.pending, drain_end);
-        if drain_end == 0 {
-            return String::new();
-        }
-        let drained: String = self.pending.drain(..drain_end).collect();
-        let emission = self.registry.redact_text_atomic(&drained);
-        self.note_line_emission(&emission);
-        emission
-    }
-
-    /// Byte index up to which the raw pending buffer is provably safe to emit: every
-    /// byte at or after this index could still grow into (or sit inside) an incomplete
-    /// secret and therefore stays buffered.
-    fn emit_end(&self) -> usize {
-        let hold = self.holdback_len();
-        let pem_clamp = self.unclosed_pem_clamp();
-        let mut end = self.pending.len().saturating_sub(hold);
-        if let Some(clamp) = pem_clamp {
-            end = end.min(clamp);
-        }
-        // Critical straddle guard: a COMPLETE secret occurrence straddling the emit
-        // boundary would be split — its prefix emitted raw, its remainder contextless.
-        // Punctuation/Unicode secrets (`abc!def`) are exactly the cases the
-        // non-whitespace holdback cannot see, so clamp the boundary before the secret.
-        // The guard covers BOTH registered literal patterns and every built-in regex
-        // shape, iterated to a FIXED POINT (P0 R3f): clamping `end` backward for a
-        // built-in match can move it inside an EARLIER registered-literal occurrence
-        // (or vice versa), so both scans repeat until `end` stops moving. Termination
-        // is guaranteed because `end` decreases strictly monotonically and is bounded
-        // below by zero.
         loop {
-            let prev = end;
-            {
-                let guard = self.registry.patterns.read().expect("redaction lock");
-                for pat in guard.iter() {
-                    if pat.is_empty() {
-                        continue;
-                    }
-                    for (start, matched) in self.pending.match_indices(pat.as_str()) {
-                        let secret_end = start + matched.len();
-                        if start < end && secret_end > end {
-                            end = end.min(start);
-                        }
-                    }
+            if self.swallowing_capped_line {
+                if self.consume_capped_line(&mut out) {
+                    continue;
                 }
-            }
-            for (start, secret_end) in pem_private_key_spans(&self.pending) {
-                if start < end && secret_end > end {
-                    end = end.min(start);
-                }
-            }
-            for regex in builtin_regexes() {
-                for m in regex.find_iter(&self.pending) {
-                    if m.start() < end && m.end() > end {
-                        end = end.min(m.start());
-                    }
-                }
-            }
-            if end == prev {
                 break;
             }
+            if self.pem_expected_end_line.is_some() {
+                if self.consume_pem_line(&mut out) {
+                    continue;
+                }
+                self.trim_pem_incomplete_line();
+                break;
+            }
+            if self.consume_pem_begin(&mut out) {
+                continue;
+            }
+            self.emit_completed_lines(&mut out);
+            if self.cap_triggered_line(&mut out) {
+                continue;
+            }
+            self.emit_untriggered_prefix(&mut out);
+            break;
         }
-        floor_char_boundary(&self.pending, end)
+        out
     }
 
-    /// Redact and flush all remaining held-back bytes at end-of-stream. Everything still
-    /// buffered is by definition the tail of the stream: it cannot grow further, so a
-    /// single whole-buffer redaction pass is exactly correct here.
     pub fn finish(&mut self) -> String {
-        // P0 R3h: end-of-stream resets both swallowing states. The discarded PEM tail is
-        // detection-only context — it is NEVER emitted, even here.
-        self.swallowing_pem = false;
-        self.swallowing_secret_token = false;
-        self.pem_end_tail.clear();
-        self.swallowing_pem_end_marker.clear();
-        self.pem_swallow_permanent = false;
-        self.swallowing_credential_line = false;
-        if let Some(begin) = unclosed_pem_begin_index(&self.pending) {
-            let mut emission = self.redact_pending_prefix(begin);
+        if self.pem_permanent || self.pem_expected_end_line.is_some() || self.swallowing_capped_line
+        {
             self.pending.clear();
-            emission.push_str("[REDACTED_SECRET]");
-            return emission;
+            return String::new();
         }
         let end = self.pending.len();
         self.redact_pending_prefix(end)
     }
 
-    /// Enter exact-label PEM swallowing after truncating an unclosed block. This is
-    /// shared by the PEM-tail cap and the total-pending overflow path so neither can
-    /// enter the state without the expected END marker.
-    fn enter_pem_swallowing(&mut self, begin: usize) -> String {
-        let label = pem_begin_regex()
-            .captures_iter(&self.pending)
-            .find_map(|captures| {
-                let whole = captures.get(0)?;
-                (whole.start() == begin)
-                    .then(|| captures.get(1).expect("pem label").as_str().to_string())
-            })
-            .expect("unclosed pem clamp must have a begin label");
-        let end_marker = format!("-----END {label}-----");
-        assert!(!end_marker.is_empty(), "PEM end marker must never be empty");
-        self.swallowing_pem_end_marker = end_marker;
-        let mut emission = self.redact_pending_prefix(begin);
-        let discarded = std::mem::take(&mut self.pending);
-        let outer_header_len = pem_begin_regex()
-            .find(&discarded)
-            .expect("discarded PEM text starts with its BEGIN header")
-            .end();
-        let discarded_body = &discarded[outer_header_len..];
-        if pem_begin_regex().is_match(discarded_body) {
-            self.pem_swallow_permanent = true;
-        }
-        let tail_bytes = MAX_PEM_END_TAIL_BYTES.max(self.swallowing_pem_end_marker.len() + 1);
-        self.pem_end_tail = utf8_safe_tail(discarded_body, tail_bytes);
-        self.swallowing_pem = true;
-        emission.push_str("[REDACTED_SECRET]");
-        emission
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
-    /// Redact the pending prefix using the complete current logical line as
-    /// classification context. Redaction spans are computed on
-    /// `line_context + pending`; only intersections with the pending prefix being
-    /// drained are emitted. The already-emitted context is never repeated.
+    /// First streaming logical-line ending using the shared CRLF/lone-CR/LF rule.
+    fn first_stream_line_end(buf: &str) -> Option<(usize, usize)> {
+        let bytes = buf.as_bytes();
+        for idx in 0..bytes.len() {
+            match bytes[idx] {
+                b'\n' => return Some((idx, idx + 1)),
+                b'\r' => {
+                    let end = if idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+                        idx + 2
+                    } else {
+                        idx + 1
+                    };
+                    return Some((idx, end));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn last_complete_line_end(buf: &str) -> Option<usize> {
+        let bytes = buf.as_bytes();
+        let mut idx = 0usize;
+        let mut last = None;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\n' {
+                idx += 1;
+                last = Some(idx);
+            } else if bytes[idx] == b'\r' {
+                idx += if idx + 1 < bytes.len() && bytes[idx + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                last = Some(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        last
+    }
+
+    fn consume_capped_line(&mut self, out: &mut String) -> bool {
+        if let Some((content_end, end)) = Self::first_stream_line_end(&self.pending) {
+            let ending = self.pending[content_end..end].to_string();
+            self.pending.drain(..end);
+            self.swallowing_capped_line = false;
+            if !ending.is_empty() {
+                self.note_line_emission(&ending);
+                out.push_str(&ending);
+            }
+            true
+        } else {
+            self.pending.clear();
+            false
+        }
+    }
+
+    fn consume_pem_line(&mut self, out: &mut String) -> bool {
+        let Some((content_end, end)) = Self::first_stream_line_end(&self.pending) else {
+            return false;
+        };
+        let content = self.pending[..content_end].to_string();
+        let ending = self.pending[content_end..end].to_string();
+        self.pending.drain(..end);
+        let expected = self
+            .pem_expected_end_line
+            .as_ref()
+            .expect("open pem")
+            .clone();
+        if content == expected {
+            self.pem_expected_end_line = None;
+            self.pem_nested_candidate_open = false;
+            self.pem_nested_candidate_invalid = false;
+            self.note_line_emission(&ending);
+            out.push_str(&ending);
+        } else if pem_begin_regex().is_match(&content) {
+            self.pem_permanent = true;
+            self.pem_expected_end_line = None;
+            self.pending.clear();
+        } else {
+            // BEGIN candidates cannot cross a logical-line ending.
+            self.pem_nested_candidate_open = false;
+            self.pem_nested_candidate_invalid = false;
+        }
+        true
+    }
+
+    /// Keep only a small recognition tail for an incomplete PEM body line. Complete
+    /// nested BEGIN headers are checked before truncation; ordinary base64 bytes are
+    /// not retained merely because a line-ending has not arrived yet.
+    fn trim_pem_incomplete_line(&mut self) {
+        const PEM_RECOGNITION_TAIL: usize = 512;
+        if pem_begin_regex().is_match(&self.pending) {
+            self.pem_permanent = true;
+            self.pem_expected_end_line = None;
+            self.pending.clear();
+            return;
+        }
+        if let Some(begin) = self.pending.find("-----BEGIN ") {
+            self.pem_nested_candidate_open = true;
+            if self.pending[begin..].bytes().any(|byte| {
+                !byte.is_ascii_uppercase() && !byte.is_ascii_digit() && byte != b' ' && byte != b'-'
+            }) {
+                self.pem_nested_candidate_invalid = true;
+            }
+        } else if self.pem_nested_candidate_open {
+            // The begin prefix may already have been discarded from the bounded tail;
+            // continue validating the bytes that remain visible before dropping them.
+            if self.pending.bytes().any(|byte| {
+                !byte.is_ascii_uppercase() && !byte.is_ascii_digit() && byte != b' ' && byte != b'-'
+            }) {
+                self.pem_nested_candidate_invalid = true;
+            }
+        }
+        if self.pem_nested_candidate_open
+            && !self.pem_nested_candidate_invalid
+            && self.pending.contains("PRIVATE KEY-----")
+        {
+            self.pem_permanent = true;
+            self.pem_expected_end_line = None;
+            self.pending.clear();
+            return;
+        }
+        if self.pending.len() > PEM_RECOGNITION_TAIL {
+            let drain =
+                floor_char_boundary(&self.pending, self.pending.len() - PEM_RECOGNITION_TAIL);
+            self.pending.drain(..drain);
+        }
+    }
+
+    fn consume_pem_begin(&mut self, out: &mut String) -> bool {
+        let Some(captures) = pem_begin_regex().captures(&self.pending) else {
+            return false;
+        };
+        let whole = captures.get(0).expect("pem begin match");
+        let begin = whole.start();
+        let label = captures.get(1).expect("pem label").as_str().to_string();
+        let after_begin = whole.end();
+        let tail = &self.pending[begin..];
+        let line_len = Self::first_stream_line_end(tail)
+            .map(|(_, end)| end)
+            .unwrap_or(tail.len());
+        let nested_in_same_line =
+            pem_begin_regex().is_match(&self.pending[after_begin..begin + line_len]);
+        let mut emission = self.redact_pending_prefix(begin);
+        if !emission.ends_with("[REDACTED_SECRET]") {
+            emission.push_str("[REDACTED_SECRET]");
+        }
+        self.pending
+            .drain(..(begin + line_len).min(self.pending.len()));
+        if nested_in_same_line {
+            self.pem_permanent = true;
+            self.pending.clear();
+        } else {
+            self.pem_expected_end_line = Some(format!("-----END {label}-----"));
+            self.pem_nested_candidate_open = false;
+            self.pem_nested_candidate_invalid = false;
+        }
+        self.line_context.clear();
+        out.push_str(&emission);
+        true
+    }
+
+    /// Emit complete logical lines as one reference-redacted unit, unless a registered
+    /// literal proper prefix may continue across the final ending.
+    fn emit_completed_lines(&mut self, out: &mut String) {
+        let Some(end) = Self::last_complete_line_end(&self.pending) else {
+            return;
+        };
+        let complete = &self.pending[..end];
+        if self.registered_prefix_holdback(complete.as_bytes()) > 0 {
+            return;
+        }
+        if self.redaction_reaches_boundary(end) {
+            return;
+        }
+        let emission = self.redact_pending_prefix(end);
+        out.push_str(&emission);
+    }
+
+    fn redaction_reaches_boundary(&self, emit_len: usize) -> bool {
+        let context_len = self.line_context.len();
+        let combined = format!("{}{}", self.line_context, self.pending);
+        let boundary = context_len + emit_len;
+        let spans = self.registry.redaction_spans(&combined);
+        if !spans.iter().any(|(_, end)| *end == boundary) {
+            return false;
+        }
+        if emit_len == self.pending.len() {
+            return true;
+        }
+        // A span ending exactly at the boundary is final as soon as the following bytes
+        // prove that no adjacent span starts there. While the next line is incomplete,
+        // hold only if its start can still grow into a trigger or registered literal.
+        if spans
+            .iter()
+            .any(|(start, end)| *start == boundary || (*start < boundary && *end > boundary))
+        {
+            return true;
+        }
+        let after = &self.pending[emit_len..];
+        if Self::first_stream_line_end(after).is_some() {
+            return false;
+        }
+        self.prefix_could_start_secret(after)
+    }
+
+    fn prefix_could_start_secret(&self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return true;
+        }
+        let lower = prefix.to_ascii_lowercase();
+        for trigger in STREAM_TRIGGER_PREFIXES {
+            let trigger_lower = trigger.to_ascii_lowercase();
+            if trigger_lower.starts_with(&lower) || lower.starts_with(&trigger_lower) {
+                return true;
+            }
+        }
+        let guard = self.registry.patterns.read().expect("redaction lock");
+        guard
+            .iter()
+            .any(|pat| !pat.is_empty() && (pat.starts_with(prefix) || prefix.starts_with(pat)))
+    }
+
+    fn cap_triggered_line(&mut self, out: &mut String) -> bool {
+        let line_start = logical_line_start(&self.pending);
+        let current = &self.pending[line_start..];
+        if current.len() <= MAX_PENDING_BYTES || !self.line_has_trigger(current) {
+            return false;
+        }
+        let mut emission = if line_start > 0 {
+            self.redact_pending_prefix(line_start)
+        } else {
+            String::new()
+        };
+        self.pending.clear();
+        self.swallowing_capped_line = true;
+        emission.push_str("[REDACTED_SECRET]");
+        self.line_context.clear();
+        out.push_str(&emission);
+        true
+    }
+
+    fn emit_untriggered_prefix(&mut self, out: &mut String) {
+        if self.pending.is_empty() || Self::first_stream_line_end(&self.pending).is_some() {
+            return;
+        }
+        if self.line_has_trigger(&self.pending) {
+            return;
+        }
+        let hold = self.ambiguity_holdback_len();
+        let end = floor_char_boundary(&self.pending, self.pending.len().saturating_sub(hold));
+        if end > 0 {
+            let emission = self.redact_pending_prefix(end);
+            out.push_str(&emission);
+        }
+    }
+
+    fn line_has_trigger(&self, line: &str) -> bool {
+        if transcript_trigger_regex().is_match(line) || line.contains("-----BEGIN") {
+            return true;
+        }
+        let lower = line.to_ascii_lowercase();
+        if KEY_PREFIXES.iter().any(|prefix| line.contains(prefix))
+            || lower.contains("psk=")
+            || line.contains("mcp_tok_")
+        {
+            return true;
+        }
+        let guard = self.registry.patterns.read().expect("redaction lock");
+        guard
+            .iter()
+            .any(|pat| !pat.is_empty() && line.contains(pat))
+    }
+
+    fn ambiguity_holdback_len(&self) -> usize {
+        let bytes = self.pending.as_bytes();
+        let mut hold = self.registered_prefix_holdback(bytes);
+        for trigger in STREAM_TRIGGER_PREFIXES {
+            hold = hold.max(prefix_suffix_suffix_len_ci(bytes, trigger.as_bytes()));
+        }
+        hold.min(self.pending.len())
+    }
+
+    fn registered_prefix_holdback(&self, bytes: &[u8]) -> usize {
+        let guard = self.registry.patterns.read().expect("redaction lock");
+        guard
+            .iter()
+            .map(|pat| proper_prefix_suffix_len(bytes, pat.as_bytes()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Redact a pending prefix with the raw current-line prefix as classification
+    /// context. Spans crossing into emitted context fail closed rather than clipping.
     fn redact_pending_prefix(&mut self, emit_len: usize) -> String {
         let emit_len = floor_char_boundary(&self.pending, emit_len.min(self.pending.len()));
         if emit_len == 0 {
@@ -1041,12 +1016,11 @@ impl StreamingRedactor {
             }
             merged.push((start, end));
         }
-        let prefix = &self.pending[..emit_len];
+        let prefix = self.pending[..emit_len].to_string();
+        self.pending.drain(..emit_len);
         if intersects_context {
-            self.pending.drain(..emit_len);
-            let out = "[REDACTED_SECRET]".to_string();
-            self.note_line_emission(&out);
-            return out;
+            self.note_line_emission(&prefix);
+            return "[REDACTED_SECRET]".to_string();
         }
         let mut out = String::with_capacity(prefix.len());
         let mut cursor = 0usize;
@@ -1056,14 +1030,10 @@ impl StreamingRedactor {
             cursor = end;
         }
         out.push_str(&prefix[cursor..]);
-        self.pending.drain(..emit_len);
-        self.note_line_emission(&out);
+        self.note_line_emission(&prefix);
         out
     }
 
-    /// Track emitted text as classification-only context for the current logical line.
-    /// Newline and carriage-return characters reset it; only the most recent 8 KiB are
-    /// retained and the bytes are never emitted again.
     fn note_line_emission(&mut self, emitted: &str) {
         for ch in emitted.chars() {
             if ch == '\n' || ch == '\r' {
@@ -1077,148 +1047,37 @@ impl StreamingRedactor {
             self.line_context = utf8_safe_tail(&self.line_context, LINE_CONTEXT_BYTES);
         }
     }
-
-    /// Triggered lines are atomic. If the held part crosses the hard 64 KiB memory
-    /// bound before a line ending, fail closed with one marker and swallow the rest of
-    /// that line. This is over-redaction, never partial credential release.
-    fn contain_overlong_credential_line(&mut self) -> Option<String> {
-        if self.unclosed_pem_clamp().is_some() {
-            return None;
-        }
-        let line_start = logical_line_start(&self.pending);
-        let line = &self.pending[line_start..];
-        if !transcript_trigger_regex().is_match(line) || line.len() <= MAX_PENDING_BYTES {
-            return None;
-        }
-        let mut emission = self.redact_pending_prefix(line_start);
-        self.pending.clear();
-        self.swallowing_credential_line = true;
-        emission.push_str("[REDACTED_SECRET]");
-        Some(emission)
-    }
-
-    /// If an unclosed PEM block grows beyond the safety cap, truncate it fail-safe:
-    /// emit the redacted text strictly BEFORE the block plus one marker, clear the
-    /// buffer, and enter the PEM swallowing state so continuation body lines can never
-    /// leak raw. Returns the emission when truncation fired.
-    fn contain_unclosed_pem(&mut self) -> Option<String> {
-        const PEM_CAP: usize = 64 * 1024;
-        let begin = self.unclosed_pem_clamp()?;
-        if self.pending.len() - begin <= PEM_CAP {
-            return None;
-        }
-        Some(self.enter_pem_swallowing(begin))
-    }
-
-    /// Byte index of an unclosed `-----BEGIN ` marker: a BEGIN with no subsequent END.
-    /// Everything from that index onward is suspect key material and must not be emitted
-    /// until the END marker arrives (at which point the built-in PEM regex has already
-    /// redacted the complete block).
-    fn unclosed_pem_clamp(&self) -> Option<usize> {
-        unclosed_pem_begin_index(&self.pending)
-    }
-
-    /// Bytes currently held back for potential secret completion. Exposed for tests.
-    #[cfg(test)]
-    pub(crate) fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
-    fn holdback_len(&self) -> usize {
-        let buf = self.pending.as_bytes();
-        // P0 R3f: the trailing holdback run is trailing NON-WHITESPACE, not a fixed
-        // credential alphabet. Built-in shapes like `psk=[^\s&]+` accept punctuation
-        // and Unicode, so an alphabet-only run split `psk=abc!` at the `!` and emitted
-        // it raw before the remainder arrived. Non-whitespace is also exactly the
-        // complement of what the credential regexes accept as terminators, so a token
-        // is only ever emitted once a whitespace boundary proves it complete.
-        let mut hold = trailing_non_whitespace_run(&self.pending);
-
-        // Word-bounded Authorization/Bearer/Basic triggers are line-scoped. A complete
-        // trigger holds the pending line until a logical line ending; the bounded
-        // already-emitted line context supplies any prefix emitted before the trigger.
-        let line_start = logical_line_start(&self.pending);
-        let current_line = &self.pending[line_start..];
-        let registered_or_builtin_trigger = current_line.contains("-----BEGIN")
-            || KEY_PREFIXES
-                .iter()
-                .any(|prefix| current_line.contains(prefix))
-            || {
-                let guard = self.registry.patterns.read().expect("redaction lock");
-                guard.iter().any(|pat| {
-                    !pat.is_empty()
-                        && (current_line.contains(pat.as_str())
-                            || proper_prefix_suffix_len(current_line.as_bytes(), pat.as_bytes()) > 0)
-                })
-            };
-        if transcript_trigger_regex().is_match(current_line) || registered_or_builtin_trigger {
-            hold = hold.max(current_line.len());
-        }
-
-        // A trailing fragment of a PEM BEGIN marker or header can still grow into a key
-        // block. Hold the whole fragment, including the exact whitespace-terminated
-        // `-----BEGIN ` prefix; emitting that prefix would strip the context needed by
-        // the unclosed-block clamp when the label arrives in a later chunk.
-        hold = hold.max(prefix_suffix_suffix_len_ci(buf, b"-----BEGIN "));
-        if let Some(begin) = self.pending.rfind("-----BEGIN ") {
-            let fragment = &self.pending[begin..];
-            if !pem_begin_regex().is_match(fragment)
-                && private_key_header_can_still_complete(fragment)
-            {
-                hold = hold.max(self.pending.len() - begin);
-            }
-        }
-        // Trailing credential introducers can precede a built-in bearer/psk match. The
-        // introducer is held back even at FULL length (`1..=len`, not just proper
-        // prefixes): emitting `"Bearer "` before the token chunk arrives would strip the
-        // very context the redaction regex needs, so the token would then leak raw.
-        for introducer in CREDENTIAL_INTRODUCERS {
-            let introducer_hold = prefix_suffix_suffix_len_ci(buf, introducer);
-            if introducer_hold > 0 && suffix_has_left_word_boundary(buf, introducer_hold) {
-                hold = hold.max(introducer_hold);
-            }
-        }
-        // P0 R3d: whitespace-tolerant introducer-at-end holdback. `Bearer\s+` in the
-        // credential regex matches MULTIPLE spaces/tabs, so an exact trailing
-        // `"Bearer  "` (introducer + extra whitespace) must be held back whole —
-        // emitting it before the token chunk arrives strips the regex context and the
-        // token leaks raw. This covers the introducer stem, any `=`/`:` separator, and
-        // all intervening trailing ASCII whitespace.
-        hold = hold.max(whitespace_tolerant_introducer_holdback(&self.pending));
-        // `<introducer><ws><trailing_secret_alphabet_run>`: when the buffer ends with
-        // secret alphabet characters immediately preceded by a credential introducer
-        // (with any amount of intervening whitespace), the introducer itself must be
-        // inside the holdback window too — otherwise the alphabet run is held but the
-        // introducer is emitted, and when the rest of the token arrives the regex can
-        // no longer match the introducer-less fragment.
-        let nonws_run = trailing_non_whitespace_run(&self.pending);
-        if nonws_run > 0 && nonws_run < buf.len() {
-            // `nonws_run` is summed from char lengths, so this boundary is always a
-            // valid UTF-8 char boundary.
-            let before = &self.pending[..self.pending.len() - nonws_run];
-            let introducer_span = whitespace_tolerant_introducer_holdback(before);
-            if introducer_span > 0 {
-                hold = hold.max(nonws_run + introducer_span);
-            }
-            for introducer in CREDENTIAL_INTRODUCERS {
-                if ends_with_ci(before.as_bytes(), introducer)
-                    && suffix_has_left_word_boundary(before.as_bytes(), introducer.len())
-                {
-                    hold = hold.max(nonws_run + introducer.len());
-                }
-            }
-        }
-
-        // Registered secrets may contain characters outside the token alphabet
-        // (punctuation, spaces, Unicode — anything), so scan every registered pattern for
-        // a proper-prefix suffix match as the strongest layer.
-        let guard = self.registry.patterns.read().expect("redaction lock");
-        for pat in guard.iter() {
-            hold = hold.max(proper_prefix_suffix_len(buf, pat.as_bytes()));
-        }
-        hold.min(buf.len())
-    }
 }
+
+/// ASCII trigger prefixes used only for progressive-emission ambiguity holdback.
+const STREAM_TRIGGER_PREFIXES: &[&str] = &[
+    "bearer",
+    "basic",
+    "authorization",
+    "-----BEGIN",
+    "eyJ",
+    "sk-ant-",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "xoxa-",
+    "xoxb-",
+    "xoxp-",
+    "xoxo-",
+    "xoxs-",
+    "xoxr-",
+    "xoxc-",
+    "xoxd-",
+    "xoxe-",
+    "xoxe.",
+    "mcp_tok_",
+    "psk=",
+];
 
 fn transcript_trigger_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1233,61 +1092,6 @@ fn logical_line_start(s: &str) -> usize {
     nl.max(cr)
 }
 
-/// Byte length of the trailing contiguous run of NON-WHITESPACE characters. Uses
-/// Unicode `char::is_whitespace` (matching the regex `\s` family, including vertical
-/// tab and NBSP): any trailing fragment not yet terminated by whitespace can still
-/// grow into a complete secret when the next delta arrives, so it stays buffered.
-fn trailing_non_whitespace_run(s: &str) -> usize {
-    let mut run = 0usize;
-    for c in s.chars() {
-        if c.is_whitespace() {
-            run = 0;
-        } else {
-            run += c.len_utf8();
-        }
-    }
-    run
-}
-
-/// Built-in credential introducers whose presence immediately before token material is
-/// what the credential regexes key on. Matched case-insensitively.
-const CREDENTIAL_INTRODUCERS: &[&[u8]] = &[
-    b"bearer ",
-    b"basic ",
-    b"token=",
-    b"api_key=",
-    b"apikey=",
-    b"secret=",
-    b"password=",
-    b"authorization: ",
-    b"psk=",
-];
-
-fn suffix_has_left_word_boundary(buf: &[u8], suffix_len: usize) -> bool {
-    if suffix_len == 0 || suffix_len > buf.len() {
-        return false;
-    }
-    let start = buf.len() - suffix_len;
-    if start == 0 {
-        return true;
-    }
-    let before = char::from(buf[start - 1]);
-    !(before.is_ascii_alphanumeric() || before == '_')
-}
-
-/// Case-insensitive suffix check for ASCII introducers.
-fn ends_with_ci(buf: &[u8], pat: &[u8]) -> bool {
-    buf.len() >= pat.len()
-        && buf[buf.len() - pat.len()..]
-            .iter()
-            .zip(pat.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-}
-
-/// Maximum tail retained for detecting a split exact END marker. Longer markers
-/// dynamically extend this bound by their own length plus one byte.
-const MAX_PEM_END_TAIL_BYTES: usize = 512;
-
 /// The last at-most-`max` bytes of `s`, floored UP to a UTF-8 char boundary so the
 /// result is always valid UTF-8. Used exclusively for the bounded PEM end-detection
 /// tail — never for emission.
@@ -1300,63 +1104,6 @@ fn utf8_safe_tail(s: &str, max: usize) -> String {
         start += 1;
     }
     s[start..].to_string()
-}
-
-/// Credential introducer stems (without their trailing separator). The separator —
-/// whitespace for `bearer`/`authorization`, `=` for `token`/`api_key`/`apikey`/`secret`/
-/// `password`/`psk`, `:` for `authorization` — plus any amount of trailing ASCII
-/// whitespace is handled generically by `whitespace_tolerant_introducer_holdback`.
-const INTRODUCER_STEMS: &[&[u8]] = &[
-    b"bearer",
-    b"basic",
-    b"authorization",
-    b"token",
-    b"api_key",
-    b"apikey",
-    b"secret",
-    b"password",
-    b"psk",
-];
-
-/// Length of the trailing `<stem>[=:whitespace separators]<trailing whitespace>` span
-/// at the end of `buf` — zero if the buffer does not end with a credential introducer.
-/// Trailing ASCII whitespace (capped at 64 bytes) is stripped first, then an optional
-/// single `=`/`:` separator, then the stem itself is matched case-insensitively. The
-/// returned span covers stem + separator + ALL intervening whitespace so none of the
-/// introducer context can be emitted ahead of the token it introduces. Overholding
-/// (e.g. ordinary prose ending in the word "token") is safe: emission is merely
-/// delayed, never wrong.
-fn whitespace_tolerant_introducer_holdback(s: &str) -> usize {
-    // P0 R3e Bug B: NO fixed whitespace cutoff. `Bearer\s+` accepts any run of
-    // whitespace, so every contiguous trailing whitespace byte back to the introducer
-    // must be included in the holdback — the only bound is the buffer itself (and the
-    // hard 64 KiB pending memory bound on total unbounded growth).
-    // P0 R3f: whitespace classification uses Unicode `char::is_whitespace` (matching
-    // the regex `\s` family — vertical tab U+000B and NBSP U+00A0 included), so a
-    // token can never slip through an exotic whitespace the regex would accept.
-    let core = s.trim_end();
-    // Strip at most one explicit `=`/`:` separator sitting between stem and whitespace,
-    // plus any whitespace before that separator (`token = `).
-    let stem_region = if core.ends_with('=') || core.ends_with(':') {
-        core[..core.len() - 1].trim_end()
-    } else {
-        core
-    };
-    let stem_bytes = stem_region.as_bytes();
-    for stem in INTRODUCER_STEMS {
-        if ends_with_ci(stem_bytes, stem) {
-            let stem_start = stem_region.len() - stem.len();
-            let word_bounded = stem_region[..stem_start]
-                .chars()
-                .last()
-                .map(|ch| !(ch.is_alphanumeric() || ch == '_'))
-                .unwrap_or(true);
-            if word_bounded {
-                return s.len() - (stem_region.len() - stem.len());
-            }
-        }
-    }
-    0
 }
 
 /// Length of the longest suffix of `buf` that is a prefix of `pat` — INCLUDING the
@@ -1387,13 +1134,33 @@ fn proper_prefix_suffix_len(buf: &[u8], pat: &[u8]) -> usize {
     if pat.len() < 2 {
         return 0;
     }
-    let max_k = pat.len().min(buf.len()).min(pat.len() - 1);
-    for k in (1..=max_k).rev() {
-        if buf.len() >= k && buf[buf.len() - k..] == pat[..k] {
-            return k;
+    // KMP automaton state after scanning `buf`: the longest suffix that is also a
+    // prefix of `pat`. This keeps multiline/URL-encoded literal tracking linear even
+    // for registered secrets tens of KiB long.
+    let mut prefix = vec![0usize; pat.len()];
+    let mut matched = 0usize;
+    for idx in 1..pat.len() {
+        while matched > 0 && pat[idx] != pat[matched] {
+            matched = prefix[matched - 1];
+        }
+        if pat[idx] == pat[matched] {
+            matched += 1;
+        }
+        prefix[idx] = matched;
+    }
+    let mut state = 0usize;
+    for &byte in buf {
+        while state > 0 && byte != pat[state] {
+            state = prefix[state - 1];
+        }
+        if byte == pat[state] {
+            state += 1;
+            if state == pat.len() {
+                state = prefix[state - 1];
+            }
         }
     }
-    0
+    state.min(pat.len() - 1)
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -1401,6 +1168,84 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+#[derive(Debug, Default)]
+struct LiteralAhoNode {
+    next: HashMap<u8, usize>,
+    fail: usize,
+    /// Longest registered pattern ending exactly at this automaton state.
+    output_len: usize,
+}
+
+/// Registered-literal spans in one Aho-Corasick-style multi-pattern pass. For matches
+/// ending at the same byte, the longest match contains every shorter match, so reporting
+/// only the longest preserves the exact union while keeping scanning linear even when
+/// many multiline literals overlap.
+fn longest_registered_literal_spans(input: &str, patterns: &[&str]) -> Vec<(usize, usize)> {
+    let mut nodes = vec![LiteralAhoNode::default()];
+    for pattern in patterns {
+        let bytes = pattern.as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        let mut state = 0usize;
+        for &byte in bytes {
+            let next = if let Some(&existing) = nodes[state].next.get(&byte) {
+                existing
+            } else {
+                nodes.push(LiteralAhoNode::default());
+                let created = nodes.len() - 1;
+                nodes[state].next.insert(byte, created);
+                created
+            };
+            state = next;
+        }
+        nodes[state].output_len = nodes[state].output_len.max(bytes.len());
+    }
+
+    let root_children = nodes[0].next.values().copied().collect::<Vec<_>>();
+    let mut queue = VecDeque::from(root_children);
+    while let Some(state) = queue.pop_front() {
+        let edges = nodes[state]
+            .next
+            .iter()
+            .map(|(&byte, &next)| (byte, next))
+            .collect::<Vec<_>>();
+        for (byte, next) in edges {
+            let mut fail = nodes[state].fail;
+            let resolved = loop {
+                if let Some(&target) = nodes[fail].next.get(&byte) {
+                    if target != next {
+                        break target;
+                    }
+                }
+                if fail == 0 {
+                    break 0;
+                }
+                fail = nodes[fail].fail;
+            };
+            nodes[next].fail = resolved;
+            if nodes[next].output_len == 0 {
+                nodes[next].output_len = nodes[resolved].output_len;
+            }
+            queue.push_back(next);
+        }
+    }
+
+    let mut spans = Vec::new();
+    let mut state = 0usize;
+    for (pos, &byte) in input.as_bytes().iter().enumerate() {
+        while state != 0 && !nodes[state].next.contains_key(&byte) {
+            state = nodes[state].fail;
+        }
+        state = nodes[state].next.get(&byte).copied().unwrap_or(0);
+        let len = nodes[state].output_len;
+        if len > 0 {
+            spans.push((pos + 1 - len, pos + 1));
+        }
+    }
+    spans
 }
 
 fn builtin_regexes() -> &'static [Regex] {
@@ -1552,7 +1397,10 @@ mod tests {
         let reg = RedactionRegistry::new();
         let mut redactor = StreamingRedactor::new(reg);
         let mut out = redactor.push("trailingtoken");
-        assert!(out.is_empty() || !out.contains("trailingtoken"));
+        assert_eq!(
+            out, "trailingtoken",
+            "untriggered text must stream progressively"
+        );
         out.push_str(&redactor.finish());
         assert_eq!(out, "trailingtoken");
     }
@@ -2437,6 +2285,25 @@ SECRETKEYMATERIAL123456
     }
 
     #[test]
+    fn pem_incomplete_body_retention_is_bounded_and_long_nested_begin_fails_closed() {
+        let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+        let mut out = redactor.push("-----BEGIN PRIVATE KEY-----\n");
+        let nested = format!("-----BEGIN {} PRIVATE KEY-----\n", "A".repeat(600));
+        for chunk in nested.as_bytes().chunks(97) {
+            out.push_str(&redactor.push(std::str::from_utf8(chunk).unwrap()));
+            assert!(
+                redactor.pending_len() <= 512,
+                "PEM recognition retained more than its bounded tail: {}",
+                redactor.pending_len()
+            );
+        }
+        out.push_str(&redactor.push("AFTER_NESTED_CANARY1234567890\n"));
+        out.push_str(&redactor.finish());
+        assert_eq!(out, "[REDACTED_SECRET]");
+        assert!(!out.contains("AFTER_NESTED_CANARY1234567890"));
+    }
+
+    #[test]
     fn benign_overflow_retains_long_url_encoded_registered_literal_prefix() {
         let reg = RedactionRegistry::new();
         let secret = "+".repeat(16_384);
@@ -2444,11 +2311,7 @@ SECRETKEYMATERIAL123456
         let encoded = url_encode_minimal(&secret);
         assert!(encoded.len() > 32 * 1024);
         let prefix_len = 48_000;
-        let first = format!(
-            "{}{}",
-            "x".repeat(20_000),
-            &encoded[..prefix_len]
-        );
+        let first = format!("{}{}", "x".repeat(20_000), &encoded[..prefix_len]);
         let mut redactor = StreamingRedactor::new(reg);
         let mut out = redactor.push(&first);
         assert!(
@@ -2464,6 +2327,201 @@ SECRETKEYMATERIAL123456
             "encoded registered literal leaked after overflow: {out:?}"
         );
         assert!(out.contains("[REDACTED_SECRET]"), "{out:?}");
+    }
+
+    fn streamed_with_split(
+        reg: &RedactionRegistry,
+        input: &str,
+        first: usize,
+        second: usize,
+    ) -> String {
+        let mut redactor = StreamingRedactor::new(reg.clone());
+        let mut out = redactor.push(&input[..first]);
+        out.push_str(&redactor.push(&input[first..first + second]));
+        out.push_str(&redactor.push(&input[first + second..]));
+        out.push_str(&redactor.finish());
+        out
+    }
+
+    #[test]
+    fn reviewer_repros_have_exact_independent_golden_outputs() {
+        let reg = RedactionRegistry::new();
+        let cases = [
+            ("basic password\n", "[REDACTED_SECRET]\n"),
+            ("basic password\r\n", "[REDACTED_SECRET]\r\n"),
+            ("basic Authorization\nsuffix", "[REDACTED_SECRET]\nsuffix"),
+            ("Bearer authorization\n", "[REDACTED_SECRET]\n"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                reg.redact_text(input),
+                expected,
+                "reference mismatch for {input:?}"
+            );
+            assert_eq!(
+                streamed_output(&reg, input, 1),
+                expected,
+                "1-byte streaming mismatch for {input:?}"
+            );
+            assert_eq!(
+                streamed_output(&reg, input, usize::MAX),
+                expected,
+                "whole streaming mismatch for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pem_embedded_end_and_uncapped_nested_have_exact_golden_outputs() {
+        let reg = RedactionRegistry::new();
+        let embedded = "-----BEGIN PRIVATE KEY-----\nabc-----END PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\nafter\n";
+        assert_eq!(reg.redact_text(embedded), "[REDACTED_SECRET]\nafter\n");
+        assert_eq!(
+            streamed_output(&reg, embedded, 1),
+            "[REDACTED_SECRET]\nafter\n"
+        );
+        let nested = "-----BEGIN PRIVATE KEY-----\nabc\n-----BEGIN RSA PRIVATE KEY-----\nxyz\n-----END RSA PRIVATE KEY-----\nafter\n";
+        assert_eq!(reg.redact_text(nested), "[REDACTED_SECRET]");
+        assert_eq!(streamed_output(&reg, nested, 1), "[REDACTED_SECRET]");
+    }
+
+    #[test]
+    fn multiline_literal_endings_and_boundaries_have_exact_golden_outputs() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("abcxyz\n");
+        assert_eq!(reg.redact_text("abcxyz\n"), "[REDACTED_SECRET]");
+        assert_eq!(streamed_output(&reg, "abcxyz\n", 1), "[REDACTED_SECRET]");
+        let adjacent = "abcxyz\nBearer qzwfjrlpxvmc";
+        assert_eq!(reg.redact_text(adjacent), "[REDACTED_SECRET]");
+        assert_eq!(streamed_output(&reg, adjacent, 1), "[REDACTED_SECRET]");
+    }
+
+    #[test]
+    fn overlong_builtin_trigger_line_has_exact_fail_closed_output() {
+        let reg = RedactionRegistry::new();
+        let input = format!(
+            "sk-{}\nAuthorization: Bearer abcdef123456\n",
+            "A".repeat(66_000)
+        );
+        let expected = "[REDACTED_SECRET]\nAuthorization: [REDACTED_SECRET]\n";
+        assert_eq!(reg.redact_text(&input), expected);
+        assert_eq!(streamed_output(&reg, &input, 4096), expected);
+    }
+
+    #[test]
+    fn all_one_and_two_byte_splits_match_reference_for_short_reviewer_cases() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("abcxyz\n");
+        let pem = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\ntail";
+        let cases = [
+            "basic password\nsuffix",
+            "basic Authorization\nsuffix",
+            "Bearer authorization\n",
+            "Authorization: Bearer qzwfjrlpxvmc suffix",
+            "abcxyz\nBearer qzwfjrlpxvmc",
+            pem,
+        ];
+        for input in cases {
+            let expected = reg.redact_text(input);
+            for first in 0..input.len() {
+                for second in 1..=(input.len() - first) {
+                    assert_eq!(
+                        streamed_with_split(&reg, input, first, second),
+                        expected,
+                        "split ({first},{second}) mismatch for {input:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linear_literal_automaton_matches_naive_overlapping_union_oracle() {
+        fn merged(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+            spans.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for (start, end) in spans {
+                if let Some(last) = out.last_mut() {
+                    if start <= last.1 {
+                        last.1 = last.1.max(end);
+                        continue;
+                    }
+                }
+                out.push((start, end));
+            }
+            out
+        }
+        let alphabet = *b"abc";
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..200u64 {
+            let patterns = (0..4)
+                .map(|_| {
+                    let len = 2 + (random() as usize % 5);
+                    (0..len)
+                        .map(|_| alphabet[random() as usize % alphabet.len()] as char)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            let input = (0..32)
+                .map(|_| alphabet[random() as usize % alphabet.len()] as char)
+                .collect::<String>();
+            let pattern_refs = patterns.iter().map(String::as_str).collect::<Vec<_>>();
+            let actual = merged(longest_registered_literal_spans(&input, &pattern_refs));
+            let mut naive = Vec::new();
+            for pattern in &patterns {
+                for start in 0..=input.len().saturating_sub(pattern.len()) {
+                    if input[start..].starts_with(pattern) {
+                        naive.push((start, start + pattern.len()));
+                    }
+                }
+            }
+            assert_eq!(
+                actual,
+                merged(naive),
+                "automaton union mismatch in case {case}: input={input:?} patterns={patterns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_registered_literals_preserve_the_exact_union_in_one_pass() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("abcdef");
+        reg.register_secret("cdefab");
+        assert_eq!(reg.redact_text("abcdefab"), "[REDACTED_SECRET]");
+        assert_eq!(reg.redact_text("zzabcdefab"), "zz[REDACTED_SECRET]");
+    }
+
+    #[test]
+    fn overlapping_multiline_literals_scan_100k_in_bounded_time() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("alpha\nbeta");
+        reg.register_secret("beta\ngamma");
+        let unit = "alpha\nbeta\ngamma\n";
+        let input = unit.repeat((100 * 1024 / unit.len()) + 1);
+        assert!(input.len() >= 100 * 1024);
+        let started = std::time::Instant::now();
+        let redacted = reg.redact_text(&input);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "overlapping multiline literal scan took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !redacted.contains("alpha\nbeta"),
+            "first overlapping literal survived"
+        );
+        assert!(
+            !redacted.contains("beta\ngamma"),
+            "second overlapping literal survived"
+        );
+        assert!(redacted.contains("[REDACTED_SECRET]"));
     }
 
     fn random_chunked_output(reg: &RedactionRegistry, input: &str, seed: u64) -> String {
@@ -2525,6 +2583,9 @@ SECRETKEYMATERIAL123456
             "Authorization: \rBearer qzwfjrlpxvmc suffix",
             "note: Bearer qzwfjrlpxvmc\rAuthorization: Bearer abcdef1234\rplain",
             pem,
+            "pre-----BEGIN PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\npost",
+            "-----BEGIN PRIVATE KEY-----\na\n-----END PRIVATE KEY-----\nmiddle\n-----BEGIN RSA PRIVATE KEY-----\nb\n-----END RSA PRIVATE KEY-----\nend",
+            "-----BEGIN CERTIFICATE-----\nnot secret\n-----END CERTIFICATE-----\n",
             multiline_literal,
         ];
         for input in cases {
@@ -2681,11 +2742,26 @@ SECRETKEYMATERIAL123456
             .expect("positive transcript redaction values")
         {
             let value = value.as_str().unwrap();
-            assert_ne!(
-                redaction.redact_text(value),
-                value,
-                "transcript policy must redact {value}"
-            );
+            let token = auth_credential_regex()
+                .captures(value)
+                .and_then(|captures| captures.get(1))
+                .map(|found| strip_trailing_sentence_punctuation(found.as_str()).to_string())
+                .expect("positive transcript vectors must contain a Bearer/Basic token");
+            for input in [
+                value.to_string(),
+                format!("{value}\n"),
+                format!("{value}\nsuffix"),
+            ] {
+                let redacted = redaction.redact_text(&input);
+                assert!(
+                    redacted.contains("[REDACTED_SECRET]"),
+                    "transcript policy must emit a marker for {input:?}: {redacted:?}"
+                );
+                assert!(
+                    !redacted.contains(&token),
+                    "credential bytes survived transcript redaction for {input:?}: {redacted:?}"
+                );
+            }
         }
         for value in vectors["transcript_redaction"]["negative"]
             .as_array()
