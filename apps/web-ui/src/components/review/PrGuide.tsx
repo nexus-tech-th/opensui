@@ -540,9 +540,9 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" disabled={regenerating} onClick={() => void regenerate()} className="outline-button min-h-11">
             {regenerating ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
-            {regenerating ? 'Regenerating…' : 'Regenerate guide'}
+            {regenerating ? 'Recomputing…' : 'Recompute guide'}
           </button>
-          <span className="hint min-w-0 flex-1">Rebuilds the guide for the current head, then reloads the displayed evidence.</span>
+          <span className="hint min-w-0 flex-1">Runs a fresh analysis for the current head; use this when the guide looks wrong or incomplete.</span>
         </div>
         {regenerateMessage && (
           <p role={regenerateFailed ? 'alert' : 'status'} className={cx('mt-2 rounded-lg px-2.5 py-2 text-xs', regenerateFailed ? 'bg-bad-soft text-bad' : 'bg-sunken text-ink-2')}>

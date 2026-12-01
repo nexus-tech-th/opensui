@@ -209,6 +209,7 @@ interface WorkspaceContextValue {
   stopPairing: () => void;
   revokeDevice: (deviceId: string) => Promise<boolean>;
   loadPrGuide: (prId: string, force?: boolean) => Promise<ForgePrGuideDto | null>;
+  refreshPrAndGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto) => void;
   reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidenceHeadSha?: string | null) => Promise<boolean>;
   previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
@@ -314,6 +315,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const announcedPairingExpiryRef = useRef<string | null>(null);
   const announcedPairedDeviceRef = useRef<string | null>(null);
   const panelMutationEpochsRef = useRef<PanelMutationEpochs>({});
+  const automaticPrGuideReconciliationsRef = useRef(new Set<string>());
   stateRef.current = state;
 
   useEffect(() => {
@@ -1725,15 +1727,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [fail, notify, runExclusive],
   );
 
-  const setPrGuide = useCallback((guide: ForgePrGuideDto) => {
-    dispatch({ type: 'set-pr-guide', guide });
-  }, []);
-
-  const loadPrGuide = useCallback(
-    async (prId: string, force = false): Promise<ForgePrGuideDto | null> => {
-      const cached = stateRef.current.prGuidesById[prId];
-      const currentHead = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.head_sha;
-      if (cached && !force && verifiableHeadsMatch(cached.head_sha, currentHead)) return cached;
+  const fetchPrGuide = useCallback(
+    async (prId: string): Promise<ForgePrGuideDto | null> => {
       try {
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
         dispatch({ type: 'set-pr-guide', guide });
@@ -1744,6 +1739,44 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
     },
     [fail],
+  );
+
+  const refreshPrAndGuide = useCallback(
+    async (prId: string): Promise<ForgePrGuideDto | null> => {
+      if (isLive()) await retryPanel('forge');
+      return fetchPrGuide(prId);
+    },
+    [fetchPrGuide, retryPanel],
+  );
+
+  const reconcilePrGuideHead = useCallback(
+    (prId: string, guide: ForgePrGuideDto) => {
+      if (!isLive()) return;
+      const currentHead = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.head_sha;
+      if (verifiableHeadsMatch(guide.head_sha, currentHead) || automaticPrGuideReconciliationsRef.current.has(prId)) return;
+      automaticPrGuideReconciliationsRef.current.add(prId);
+      void refreshPrAndGuide(prId).finally(() => {
+        automaticPrGuideReconciliationsRef.current.delete(prId);
+      });
+    },
+    [refreshPrAndGuide],
+  );
+
+  const setPrGuide = useCallback((guide: ForgePrGuideDto) => {
+    dispatch({ type: 'set-pr-guide', guide });
+    reconcilePrGuideHead(guide.pr_id, guide);
+  }, [reconcilePrGuideHead]);
+
+  const loadPrGuide = useCallback(
+    async (prId: string, force = false): Promise<ForgePrGuideDto | null> => {
+      const cached = stateRef.current.prGuidesById[prId];
+      const currentHead = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.head_sha;
+      if (cached && !force && verifiableHeadsMatch(cached.head_sha, currentHead)) return cached;
+      const guide = await fetchPrGuide(prId);
+      if (guide) reconcilePrGuideHead(prId, guide);
+      return guide;
+    },
+    [fetchPrGuide, reconcilePrGuideHead],
   );
 
   const reviewPullRequest = useCallback(
@@ -1773,8 +1806,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             if (error instanceof ApiError && error.status === 409) {
               const hadCachedGuide = Boolean(stateRef.current.prGuidesById[prId]);
               void (async () => {
-                await retryPanel('forge');
-                if (hadCachedGuide) await loadPrGuide(prId, true);
+                if (hadCachedGuide) await refreshPrAndGuide(prId);
+                else await retryPanel('forge');
               })();
             }
             fail(`Review of #${pr.number} was not recorded`, error);
@@ -1798,7 +1831,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return true;
       });
     },
-    [allocatePanelMutationEpoch, fail, loadPrGuide, notify, retryPanel, runExclusive],
+    [allocatePanelMutationEpoch, fail, notify, refreshPrAndGuide, retryPanel, runExclusive],
   );
 
   const previewRoute = useCallback(
@@ -1917,6 +1950,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       stopPairing,
       revokeDevice,
       loadPrGuide,
+      refreshPrAndGuide,
       setPrGuide,
       reviewPullRequest,
       previewRoute,
@@ -1989,6 +2023,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       stopPairing,
       revokeDevice,
       loadPrGuide,
+      refreshPrAndGuide,
       setPrGuide,
       reviewPullRequest,
       previewRoute,

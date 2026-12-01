@@ -172,7 +172,7 @@ function prChecksLabel(checks: string): string {
 
 
 function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: ForgePrSummaryDto; settledDecision?: ForgeReviewDecision; onDecisionSettled: (decision: ForgeReviewDecision) => void }) {
-  const { state, loadPrGuide, setPrGuide, notify } = useWorkspace();
+  const { state, loadPrGuide, refreshPrAndGuide, setPrGuide, notify } = useWorkspace();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const guide = state.prGuidesById[pr.id];
@@ -193,7 +193,7 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
   const reloadGuide = async () => {
     setLoading(true);
     try {
-      await loadPrGuide(pr.id, true);
+      await refreshPrAndGuide(pr.id);
     } finally {
       setLoading(false);
     }
@@ -202,7 +202,14 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
   const toggleGuide = async () => {
     const opening = !open;
     setOpen(opening);
-    if (opening && (!guide || !guideEvidenceMatchesPr(guide, pr))) await reloadGuide();
+    if (opening && (!guide || !guideEvidenceMatchesPr(guide, pr))) {
+      setLoading(true);
+      try {
+        await loadPrGuide(pr.id, Boolean(guide));
+      } finally {
+        setLoading(false);
+      }
+    }
   };
 
   return (

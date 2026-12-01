@@ -167,7 +167,7 @@ describe('honest 60-second PR guide', () => {
     status: 'ready',
     coverage_complete: true,
     evidence_state: 'diff_grounded',
-    head_sha: 'abcdef1234567890',
+    head_sha: 'head-live-7',
     diff_hunks: [
       {
         path: 'src/parser.ts',
@@ -329,7 +329,7 @@ describe('honest 60-second PR guide', () => {
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Initial stale summary')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Recompute guide/ }));
     expect(await screen.findByText('Persisted regenerated summary')).toBeTruthy();
 
     // Collapsing and re-opening (remounting PrGuide) must read the persisted regenerated guide from workspace state.
@@ -352,7 +352,7 @@ describe('honest 60-second PR guide', () => {
     }));
 
     render(<PrGuide guide={degradedGuide} />);
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Recompute guide/ }));
 
     expect(await screen.findByText('Embedded regenerated summary')).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(0);
@@ -371,7 +371,7 @@ describe('honest 60-second PR guide', () => {
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(regeneratedGuide));
 
     render(<PrGuide guide={degradedGuide} />);
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Recompute guide/ }));
 
     expect(await screen.findByText('Regenerated guide summary')).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/guide/regenerate')).toHaveLength(1);
@@ -450,13 +450,15 @@ describe('pull request decision hierarchy', () => {
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
     await act(async () => harness.value().refreshWorkspace());
 
-    expect(await screen.findByText('New commits since this guide was generated.')).toBeTruthy();
+    expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: 'Request changes' }) as HTMLButtonElement).disabled).toBe(true);
 
     currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight');
-    fireEvent.click(screen.getByRole('button', { name: 'Reload guide' }));
+    const forgeReadsBeforeRefresh = daemon.callsTo('GET', '/api/forge/prs').length;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh PR + guide' }));
     expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/forge/prs').length).toBeGreaterThan(forgeReadsBeforeRefresh);
     await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
@@ -465,6 +467,74 @@ describe('pull request decision hierarchy', () => {
       decision: 'approve',
       expected_head_sha: 'head-live-8',
     });
+  });
+
+  it('reconciles a freshly fetched newer guide with the canonical PR snapshot', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-8', 'Guide evidence for server head eight')));
+
+    const harness = await renderInbox();
+    await waitFor(() => expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-live-7'));
+    await act(async () => {
+      for (let index = 0; index < 10; index += 1) await Promise.resolve();
+    });
+    const initialForgeReads = daemon.callsTo('GET', '/api/forge/prs').length;
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for server head eight')).toBeTruthy();
+
+    await waitFor(() => expect(harness.value().state.forgePrs[0].head_sha).toBe('head-live-8'));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
+    expect(daemon.callsTo('GET', '/api/forge/prs').length).toBeGreaterThan(initialForgeReads);
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(2));
+  });
+
+  it('announces stale guide evidence once through the workspace notice channel', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    await act(async () => harness.value().refreshWorkspace());
+    expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
+
+    await waitFor(() => {
+      const announcements = harness.value().state.notices.filter((notice) => notice.message === "This guide doesn't match the PR head OpenSUI last loaded.");
+      expect(announcements).toHaveLength(1);
+      expect(announcements[0].tone).toBe('info');
+    });
+    await act(async () => harness.value().refreshWorkspace());
+    expect(harness.value().state.notices.filter((notice) => notice.message === "This guide doesn't match the PR head OpenSUI last loaded.")).toHaveLength(1);
+  });
+
+  it('describes the disabled change-request submit with the stale-guide explanation', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Request changes' }));
+
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    await act(async () => harness.value().refreshWorkspace());
+    const noticeText = await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.");
+    const noticeId = noticeText.closest('div[id]')?.id;
+    expect(noticeId).toBeTruthy();
+
+    const submit = screen.getByRole('button', { name: 'Send change request' }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    expect(submit.getAttribute('aria-describedby')?.split(/\s+/)).toContain(noticeId);
   });
 
   it('does not reuse a cached prior-head guide when the panel is reopened', async () => {
@@ -504,7 +574,7 @@ describe('pull request decision hierarchy', () => {
 
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
     await act(async () => harness.value().refreshWorkspace());
-    expect(screen.queryByText('New commits since this guide was generated.')).toBeNull();
+    expect(screen.queryByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
     await flushReviewMutation();

@@ -32,7 +32,7 @@ function DiffStats({ metadata, verdict }: { metadata: Record<string, unknown>; v
 }
 
 export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown> }) {
-  const { state, resolveAttention, loadPrGuide, setPrGuide, setActiveView, notify } = useWorkspace();
+  const { state, resolveAttention, loadPrGuide, refreshPrAndGuide, setPrGuide, setActiveView, notify } = useWorkspace();
   const [expanded, setExpanded] = useState(false);
   const [loadingGuide, setLoadingGuide] = useState(false);
   const [guideLoadFailed, setGuideLoadFailed] = useState(false);
@@ -71,7 +71,7 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
     setLoadingGuide(true);
     setGuideLoadFailed(false);
     try {
-      const loaded = await loadPrGuide(prId, true);
+      const loaded = await refreshPrAndGuide(prId);
       setGuideLoadFailed(!loaded);
     } finally {
       setLoadingGuide(false);

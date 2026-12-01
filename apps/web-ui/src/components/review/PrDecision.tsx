@@ -13,6 +13,8 @@ function passingChecks(checksState: string): boolean {
   return normalized.includes('pass') || normalized.includes('success');
 }
 
+const STALE_GUIDE_MESSAGE = "This guide doesn't match the PR head OpenSUI last loaded.";
+
 function highRisk(riskLevel: string): boolean {
   const normalized = riskLevel.toLowerCase();
   return normalized.includes('high') || normalized.includes('critical');
@@ -55,13 +57,14 @@ export function PrDecision({
   onReloadEvidence,
   evidenceReloading = false,
 }: PrDecisionProps) {
-  const { state, reviewPullRequest } = useWorkspace();
+  const { state, reviewPullRequest, notify } = useWorkspace();
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState('');
   const [pendingDecision, setPendingDecision] = useState<ForgeReviewDecision | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
   const requestButtonRef = useRef<HTMLButtonElement>(null);
   const wasCommenting = useRef(false);
+  const announcedStaleRef = useRef(false);
   const cautionId = useId();
   const feedbackId = useId();
   const staleEvidenceId = useId();
@@ -77,12 +80,12 @@ export function PrDecision({
     <div id={staleEvidenceId} className="flex w-full flex-col gap-2 rounded-xl bg-warn-soft px-2.5 py-2 text-xs font-medium text-warn">
       <div className="flex items-start gap-1.5">
         <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
-        <span>New commits since this guide was generated.</span>
+        <span>{STALE_GUIDE_MESSAGE}</span>
       </div>
       {onReloadEvidence && (
         <button type="button" disabled={evidenceReloading} onClick={onReloadEvidence} className="outline-button min-h-11 w-full bg-surface text-xs">
           {evidenceReloading ? <Loader2 className="size-4 animate-spin" /> : null}
-          {evidenceReloading ? 'Reloading guide…' : 'Reload guide'}
+          {evidenceReloading ? 'Refreshing PR + guide…' : 'Refresh PR + guide'}
         </button>
       )}
     </div>
@@ -92,6 +95,14 @@ export function PrDecision({
     if (!commenting && wasCommenting.current) requestButtonRef.current?.focus();
     wasCommenting.current = commenting;
   }, [commenting]);
+
+  useEffect(() => {
+    if (staleEvidence && !announcedStaleRef.current) {
+      notify(STALE_GUIDE_MESSAGE, 'info');
+      announcedStaleRef.current = true;
+    }
+    if (!staleEvidence) announcedStaleRef.current = false;
+  }, [notify, staleEvidence]);
 
   const submitDecision = async (decision: ForgeReviewDecision, note?: string): Promise<boolean> => {
     if (controlsDisabled) return false;
@@ -142,7 +153,7 @@ export function PrDecision({
         </label>
         {staleEvidenceNotice}
         <div className="mt-2 flex flex-wrap gap-2">
-          <button type="submit" disabled={controlsDisabled} className="danger-solid min-h-11">
+          <button type="submit" disabled={controlsDisabled} aria-describedby={describedBy} className="danger-solid min-h-11">
             {busy ? <Loader2 className="size-4 animate-spin" /> : null}
             {busy ? 'Sending…' : 'Send change request'}
           </button>
@@ -151,7 +162,7 @@ export function PrDecision({
           </button>
         </div>
         {feedback && (
-          <p role={feedback.tone === 'error' ? 'alert' : undefined} className={`mt-2 rounded-lg px-2.5 py-2 text-xs ${feedback.tone === 'error' ? 'bg-bad-soft text-bad' : 'bg-good-soft text-good'}`}>
+          <p id={feedbackId} role={feedback.tone === 'error' ? 'alert' : undefined} className={`mt-2 rounded-lg px-2.5 py-2 text-xs ${feedback.tone === 'error' ? 'bg-bad-soft text-bad' : 'bg-good-soft text-good'}`}>
             {feedback.message}
           </p>
         )}
