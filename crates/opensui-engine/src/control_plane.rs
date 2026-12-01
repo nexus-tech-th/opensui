@@ -110,20 +110,10 @@ pub struct ForgePrDto {
     pub title: String,
     pub branch: String,
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub head_sha: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub review_decision: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub owner_review_decision: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub owner_reviewed_head_sha: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub owner_reviewed_at: Option<String>,
     pub checks_state: String,
     pub risk_level: String,

@@ -438,10 +438,10 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
     let wire = serde_json::to_value(&pr).unwrap();
     assert_eq!(wire.get("head_sha").and_then(|v| v.as_str()), Some("head-before-owner-review"));
     assert!(
-        wire.get("owner_review_decision").is_none()
-            && wire.get("owner_reviewed_head_sha").is_none()
-            && wire.get("owner_reviewed_at").is_none(),
-        "absent owner fields must be omitted to match the optional TypeScript contract"
+        wire.get("owner_review_decision").is_some_and(|v| v.is_null())
+            && wire.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null())
+            && wire.get("owner_reviewed_at").is_some_and(|v| v.is_null()),
+        "absent owner fields must be explicit nulls to match the TypeScript contract"
     );
 
     let review = engine
