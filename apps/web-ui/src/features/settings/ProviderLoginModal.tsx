@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Clipboard, Copy, ExternalLink, KeyRound, Loader2, LogIn, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Clipboard, Copy, ExternalLink, KeyRound, Loader2, LogIn, ShieldCheck, X, XCircle } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { api } from '../../lib/api';
 import { openExternalUrl } from '../../lib/tauri';
@@ -116,6 +116,7 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
     setStarting(true);
     setError(null);
     try {
+      // The daemon registers the OAuth callback tunnel itself; the start body carries only the method.
       const reply = await api.startProviderLogin(instance.id);
       if (closeDuringStartRef.current) {
         closeDuringStartRef.current = false;
@@ -193,7 +194,7 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
         <div className="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
           <div className="min-w-0">
             <h2 id="provider-login-title" className="section-title flex items-center gap-2">
-              <LogIn className="size-4 text-accent" /> Sign in to {instance.display_name}
+              <LogIn className="size-4 shrink-0 text-accent" /> <span className="min-w-0 break-words [overflow-wrap:anywhere]">Sign in to {instance.display_name}</span>
             </h2>
             <p className="hint mt-0.5">Browser sign-in, device code, or a write-only vault key — never a terminal scavenger hunt.</p>
           </div>
@@ -204,10 +205,10 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
 
         <div className="chat-scroll min-h-0 flex-1 overflow-y-auto p-4">
           <div className="segmented w-full" role="group" aria-label="Sign-in method">
-            <button type="button" aria-pressed={mode === 'interactive'} onClick={() => setMode('interactive')} className="flex-1">
+            <button type="button" aria-pressed={mode === 'interactive'} onClick={() => setMode('interactive')} className="flex-1 pointer-coarse:min-h-11">
               Interactive login
             </button>
-            <button type="button" aria-pressed={mode === 'api_key'} onClick={() => setMode('api_key')} className="flex-1">
+            <button type="button" aria-pressed={mode === 'api_key'} onClick={() => setMode('api_key')} className="flex-1 pointer-coarse:min-h-11">
               API key
             </button>
           </div>
@@ -221,7 +222,7 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
                   <p className="text-[13px] leading-relaxed text-ink-2">Start a hosted sign-in flow. OpenSUI will show a device code or browser link when the provider asks for one.</p>
                   <button type="button" onClick={() => void startInteractive()} disabled={starting} className="cute-button mx-auto mt-3 min-h-11 px-4">
                     {starting ? <Loader2 className="size-4 animate-spin" /> : <LogIn className="size-4" />}
-                    {starting ? 'Starting…' : 'Start Interactive Login'}
+                    {starting ? 'Starting…' : 'Start interactive login'}
                   </button>
                 </div>
               ) : (
@@ -231,7 +232,7 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
                       {session.status === 'completed' ? <CheckCircle2 className="size-3" /> : session.status === 'failed' || session.status === 'expired' ? <XCircle className="size-3" /> : <Loader2 className={cx('size-3', active && 'animate-spin')} />}
                       {statusLabel(session.status)}
                     </span>
-                    {session.status === 'completed' && <span className="chip" data-tone="good">Signed in as {signedInLabel ?? 'provider account'}</span>}
+                    {session.status === 'completed' && <span className="chip whitespace-normal [overflow-wrap:anywhere]" data-tone="good">Signed in as {signedInLabel ?? 'provider account'}</span>}
                   </div>
 
                   {session.instructions && <p className="rounded-xl bg-accent-soft px-3 py-2 text-[13px] leading-relaxed text-ink-2">{session.instructions}</p>}
@@ -250,19 +251,30 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
                   {session.authorization_url && (
                     <div className="flex flex-wrap gap-2">
                       <button type="button" onClick={() => void openExternalUrl(session.authorization_url ?? '').catch(() => notify('This sign-in link is not a secure HTTPS or loopback URL.', 'error'))} className="cute-button min-h-11 px-4">
-                        <ExternalLink className="size-4" /> Open in Browser
+                        <ExternalLink className="size-4" /> Open in browser
                       </button>
                       <button type="button" onClick={() => void copyValue('link', session.authorization_url ?? '')} className="outline-button min-h-11 px-3">
                         {copied === 'link' ? <Clipboard className="size-4" /> : <Copy className="size-4" />}
-                        {copied === 'link' ? 'Copied Link' : 'Copy Login Link'}
+                        {copied === 'link' ? 'Copied link' : 'Copy login link'}
                       </button>
+                    </div>
+                  )}
+
+                  {(session.callback_port || session.oauth_tunnel_session_id) && (
+                    <div className="inset flex items-start gap-2 p-3 text-[13px] text-ink-2">
+                      <ShieldCheck className={cx('mt-0.5 size-4 shrink-0', session.oauth_tunnel_session_id ? 'text-good' : 'text-warn')} />
+                      <span className="min-w-0 break-words">
+                        {session.oauth_tunnel_session_id
+                          ? <>Loopback relay ready{session.callback_port ? ` for port ${session.callback_port}` : ''}. If this device cannot reach the daemon’s 127.0.0.1 callback, paste the full callback URL below; OpenSUI replays it on the daemon host.</>
+                          : <>This provider expects a loopback callback{session.callback_port ? ` on port ${session.callback_port}` : ''}. Paste the full callback URL or manual code below; the daemon validates the relay before completing sign-in.</>}
+                      </span>
                     </div>
                   )}
 
                   {active && (
                     <form onSubmit={(event) => void submitCallback(event)} className="rounded-xl border border-line bg-surface p-3">
                       <label className="field-label">Paste callback URL or manual code
-                        <input ref={callbackInputRef} autoComplete="off" spellCheck={false} placeholder="https://127.0.0.1:…/callback?code=… or paste the code" className="field font-mono text-[12.5px]" />
+                        <input ref={callbackInputRef} autoComplete="off" spellCheck={false} placeholder="https://127.0.0.1:…/callback?code=… or paste the code" className="field font-mono text-[12.5px] pointer-coarse:h-11" />
                       </label>
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         <button type="submit" disabled={submitting} className="cute-button h-9 px-3">
@@ -276,7 +288,7 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
                   {session.output_tail.length > 0 && (
                     <div>
                       <div className="eyebrow mb-1">Redacted provider output</div>
-                      <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-xl bg-sunken p-3 font-mono text-[11.5px] leading-relaxed text-ink-2">{session.output_tail.slice(-8).join('\n')}</pre>
+                      <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-xl bg-sunken p-3 font-mono text-[11.5px] leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{session.output_tail.slice(-8).join('\n')}</pre>
                     </div>
                   )}
 
@@ -288,18 +300,18 @@ export function ProviderLoginModal({ instance, onClose, onInstance }: ProviderLo
             <form onSubmit={(event) => void submitApiKey(event)} className="mt-4 rounded-xl border border-line bg-surface p-4">
               <label className="field-label">
                 <span className="flex items-center gap-1.5"><KeyRound className="size-3.5 text-accent" /> API key <span className="font-normal text-ink-3">write-only vault</span></span>
-                <input ref={secretInputRef} type="password" autoComplete="off" spellCheck={false} placeholder="Paste once — OpenSUI never shows it again" className="field font-mono" />
+                <input ref={secretInputRef} type="password" autoComplete="off" spellCheck={false} placeholder="Paste once — OpenSUI never shows it again" className="field font-mono pointer-coarse:h-11" />
               </label>
               {instance.has_api_key && <p className="hint mt-2">A key is already stored. Submitting a new one rotates it; this form cannot read the old value back.</p>}
               <button type="submit" disabled={submitting} className="cute-button mt-3 min-h-11 px-4">
-                {submitting ? 'Storing…' : 'Store in Vault'}
+                {submitting ? 'Storing…' : 'Store in vault'}
               </button>
             </form>
           )}
         </div>
 
         <footer className="flex items-center justify-between gap-2 border-t border-line px-4 py-3">
-          <span className="hint min-w-0 flex-1 truncate">{active ? 'Sign-in is active. Closing cancels it safely.' : terminal ? 'This sign-in session has finished.' : 'Choose a sign-in method above.'}</span>
+          <span className="hint min-w-0 flex-1 leading-snug">{active ? 'Sign-in is active. Closing cancels it safely.' : terminal ? 'This sign-in session has finished.' : 'Choose a sign-in method above.'}</span>
           <button type="button" onClick={requestClose} className="outline-button h-9 px-3">
             {active ? 'Cancel sign-in' : 'Close'}
           </button>

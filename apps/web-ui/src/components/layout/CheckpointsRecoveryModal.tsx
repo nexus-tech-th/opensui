@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, CheckCircle2, GitBranch, History, Loader2, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { api } from '../../lib/api';
@@ -119,34 +120,40 @@ export function CheckpointsRecoveryModal({ thread, open, onClose }: { thread: Th
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-[73] flex items-end justify-center bg-slate-950/45 p-3 backdrop-blur-[3px] sm:items-center" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="recovery-title" tabIndex={-1} className="card flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden p-0 shadow-pop">
+  return createPortal(
+    <div className="fixed inset-0 z-[80] flex items-end justify-center bg-slate-950/45 p-3 backdrop-blur-[3px] sm:items-center" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="recovery-title" aria-describedby="recovery-description" tabIndex={-1} className="card flex max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl flex-col overflow-hidden p-0 shadow-pop sm:max-h-[86vh]">
         <div className="flex items-start justify-between gap-3 border-b border-line px-4 py-3">
-          <div>
-            <h2 id="recovery-title" className="section-title flex items-center gap-2"><History className="size-4 text-accent" /> Checkpoints & Worktree Recovery</h2>
-            <p className="hint mt-0.5">Hidden refs preserve work before destructive cleanup. Restore is explicit, never automatic.</p>
+          <div className="min-w-0">
+            <h2 id="recovery-title" className="section-title flex items-center gap-2"><History className="size-4 shrink-0 text-accent" /> <span className="truncate">Checkpoints and worktree recovery</span></h2>
+            <p id="recovery-description" className="hint mt-0.5">Hidden refs preserve work before destructive cleanup. Restore is explicit, never automatic.</p>
           </div>
-          <button ref={closeRef} type="button" onClick={onClose} className="ghost-button size-9" aria-label="Close recovery drawer"><X className="size-4" /></button>
+          <button ref={closeRef} type="button" onClick={onClose} className="ghost-button size-9 shrink-0 max-md:size-11" aria-label="Close recovery dialog"><X className="size-4" /></button>
         </div>
 
-        <div className="chat-scroll min-h-0 flex-1 overflow-y-auto p-4">
-          {!live && <div className="inset p-3 text-[13px] text-ink-2">Recovery actions need a live daemon connection.</div>}
+        <div className="chat-scroll min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
+          {!live && <div className="inset mb-3 p-3 text-[13px] text-ink-2">Recovery actions need a live daemon connection. The demo shows the layout, but cannot inspect or change a real worktree.</div>}
           {error && <div role="alert" className="mb-3 rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{error}</div>}
           {notice && <div role="status" className="mb-3 rounded-xl bg-good-soft px-3 py-2 text-[13px] text-good">{notice}</div>}
 
           <section className="inset p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
+              <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-semibold text-ink">Current worktree</div>
-                <div className="mt-1 flex flex-wrap gap-1.5 text-[11.5px] text-ink-3">
-                  <span className="max-w-full truncate font-mono">{thread.worktree_path || thread.repo_path || 'No worktree path recorded'}</span>
-                  {thread.worktree_branch && <span className="chip"><GitBranch className="size-3" />{thread.worktree_branch}</span>}
+                <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[11.5px] text-ink-3">
+                  <span className="min-w-0 max-w-full font-mono [overflow-wrap:anywhere]">{thread.worktree_path || thread.repo_path || 'No worktree path recorded'}</span>
+                  {thread.worktree_branch && <span className="chip max-w-full" title={thread.worktree_branch}><GitBranch className="size-3 shrink-0" /><span className="truncate">{thread.worktree_branch}</span></span>}
                 </div>
               </div>
-              <button type="button" onClick={() => void cleanup()} disabled={!live || busy !== null || !(thread.repo_path || thread.worktree_path) || !thread.worktree_path || !thread.worktree_branch} className={cx('outline-button h-9 px-3 text-xs', confirmCleanup && 'border-warn text-warn')}>
+              <button
+                type="button"
+                onClick={() => void cleanup()}
+                disabled={!live || busy !== null || !(thread.repo_path || thread.worktree_path) || !thread.worktree_path || !thread.worktree_branch}
+                title={!live ? 'Needs a live daemon connection' : !(thread.worktree_path && thread.worktree_branch) ? 'No complete worktree branch is recorded for safe cleanup' : 'Dirty-check and checkpoint before removing this worktree'}
+                className={cx('outline-button h-9 shrink-0 px-3 text-xs max-sm:w-full', confirmCleanup && 'border-warn text-warn')}
+              >
                 {busy === 'cleanup' ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
-                {busy === 'cleanup' ? 'Cleaning…' : confirmCleanup ? 'Confirm safe cleanup' : 'Safe Worktree Cleanup'}
+                {busy === 'cleanup' ? 'Cleaning…' : confirmCleanup ? 'Confirm safe cleanup' : 'Safe worktree cleanup'}
               </button>
             </div>
             {confirmCleanup && (
@@ -157,11 +164,15 @@ export function CheckpointsRecoveryModal({ thread, open, onClose }: { thread: Th
           </section>
 
           <div className="mt-4 flex items-center justify-between gap-2">
-            <div className="eyebrow">Checkpoints</div>
-            <button type="button" onClick={() => void load()} disabled={!live || loading || busy !== null} className="ghost-button h-7 px-2 text-xs"><RefreshCw className={cx('size-3', loading && 'animate-spin')} /> Reload</button>
+            <div className="text-[11px] font-medium text-ink-3">Checkpoints</div>
+            <button type="button" onClick={() => void load()} disabled={!live || loading || busy !== null} className="ghost-button h-8 px-2 text-xs max-md:min-h-11"><RefreshCw className={cx('size-3', loading && 'animate-spin')} /> Reload</button>
           </div>
           {loading && checkpoints.length === 0 && <div className="inset mt-2 p-4 text-center text-sm text-ink-3">Loading checkpoints…</div>}
-          {!loading && checkpoints.length === 0 && <div className="inset mt-2 p-4 text-center text-sm text-ink-3">No checkpoints have been captured for this thread yet.</div>}
+          {!loading && checkpoints.length === 0 && (
+            <div className="inset mt-2 p-4 text-center text-sm text-ink-3">
+              {live ? 'No checkpoints have been captured for this thread yet.' : 'The offline demo cannot inspect this thread’s checkpoints. Connect a daemon to list and restore them.'}
+            </div>
+          )}
           <ul className="mt-2 grid gap-2">
             {checkpoints.map((checkpoint) => {
               const key = `restore:${checkpoint.id}`;
@@ -178,11 +189,11 @@ export function CheckpointsRecoveryModal({ thread, open, onClose }: { thread: Th
                         {checkpoint.base_sha && <span className="font-mono">base {checkpoint.base_sha.slice(0, 10)}</span>}
                         {checkpoint.tree_sha && <span className="font-mono">tree {checkpoint.tree_sha.slice(0, 10)}</span>}
                       </div>
-                      {checkpoint.git_checkpoint_ref && <code className="mt-2 block max-w-full truncate rounded-lg bg-sunken px-2 py-1 font-mono text-[10.5px] text-ink-3">{checkpoint.git_checkpoint_ref}</code>}
+                      {checkpoint.git_checkpoint_ref && <code className="mt-2 block max-w-full rounded-lg bg-sunken px-2 py-1 font-mono text-[10.5px] text-ink-3 [overflow-wrap:anywhere]">{checkpoint.git_checkpoint_ref}</code>}
                     </div>
-                    <button type="button" onClick={() => void restore(checkpoint)} disabled={!live || busy !== null} className={cx('outline-button h-9 shrink-0 px-3 text-xs', confirmRestore === checkpoint.id && 'border-warn text-warn')}>
+                    <button type="button" onClick={() => void restore(checkpoint)} disabled={!live || busy !== null} className={cx('outline-button h-9 shrink-0 px-3 text-xs max-sm:w-full', confirmRestore === checkpoint.id && 'border-warn text-warn')}>
                       {busy === key ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
-                      {busy === key ? 'Restoring…' : confirmRestore === checkpoint.id ? 'Confirm restore' : 'Restore Checkpoint'}
+                      {busy === key ? 'Restoring…' : confirmRestore === checkpoint.id ? 'Confirm restore' : 'Restore checkpoint'}
                     </button>
                   </div>
                   {confirmRestore === checkpoint.id && <p className="mt-2 text-xs text-warn">Restoring rewrites files in this worktree. Confirm only if the visible thread state is what you expect.</p>}
@@ -192,6 +203,7 @@ export function CheckpointsRecoveryModal({ thread, open, onClose }: { thread: Th
           </ul>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

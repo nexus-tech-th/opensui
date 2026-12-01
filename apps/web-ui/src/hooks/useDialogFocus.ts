@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { pushLayer } from './layerStack';
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -19,11 +20,19 @@ export function useDialogFocus(
   useEffect(() => {
     if (!open) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusables = () => Array.from(dialog.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []);
+    const layer = pushLayer();
+    // Hidden controls (a `md:hidden` close button, a collapsed section) must not anchor the Tab loop.
+    const focusables = () =>
+      Array.from(dialog.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []).filter(
+        (element) => !element.closest('[hidden], [inert]') && (element.checkVisibility?.({ visibilityProperty: true }) ?? true),
+      );
     (initialFocus?.current ?? focusables()[0] ?? dialog.current)?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!layer.isTop()) return;
       if (event.key === 'Escape') {
+        // Another layer's listener sits on this same node, so stop it too.
+        event.stopImmediatePropagation();
         event.stopPropagation();
         close.current();
         return;
@@ -46,6 +55,7 @@ export function useDialogFocus(
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
+      layer.release();
       if (opener?.isConnected) opener.focus();
     };
   }, [open, dialog, initialFocus]);

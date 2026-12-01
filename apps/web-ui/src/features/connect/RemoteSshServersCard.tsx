@@ -98,6 +98,10 @@ export function validateCustomSshTarget(rawValue: string): CustomSshTargetValida
   if (!target) return { ok: false, error: 'Enter a host like user@example.com.' };
   if (target.startsWith('-')) return { ok: false, error: "Targets cannot start with '-' because SSH would read them as options." };
   if (/\s/.test(target)) return { ok: false, error: 'Spaces are not supported in SSH targets. Use a host alias or user@hostname.' };
+  if (target.length > 253) return { ok: false, error: 'SSH targets must be 253 characters or fewer.' };
+  if (!/^[A-Za-z0-9._:@\[\]-]+$/.test(target)) {
+    return { ok: false, error: "Use only letters, digits, '.', '_', ':', '@', brackets, and '-' in SSH targets." };
+  }
   return { ok: true, target };
 }
 
@@ -191,13 +195,13 @@ export function sshProbeSystemLabel(result: SshHostProbeResult): string {
 }
 
 export function sshProbeInstallLabel(result: SshHostProbeResult): string {
-  if (!result.opensui_installed) return 'Not installed yet';
+  if (!result.opensui_installed) return 'not installed yet';
   const rawVersion = result.opensui_version?.trim();
   const version = rawVersion ? (rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`) : '';
-  return `Installed${version ? ` ${version}` : ''} (${result.daemon_running ? 'Running' : 'not running'})`;
+  return `installed${version ? ` ${version}` : ''} (${result.daemon_running ? 'running' : 'not running'})`;
 }
 
-function CopyButton({ value, label, copiedLabel }: { value: string; label: string; copiedLabel: string }) {
+function CopyButton({ value, label, copiedLabel, className }: { value: string; label: string; copiedLabel: string; className?: string }) {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -214,7 +218,7 @@ function CopyButton({ value, label, copiedLabel }: { value: string; label: strin
           if (ok) setCopied(true);
         });
       }}
-      className="outline-button max-md:min-h-10"
+      className={cx('outline-button max-md:min-h-10', className)}
     >
       {copied ? <CheckCircle2 className="size-3.5 text-good" /> : <Copy className="size-3.5" />}
       {copied ? copiedLabel : label}
@@ -238,6 +242,20 @@ function BrowserFallback() {
           </p>
         </div>
       </div>
+      <div className="mt-3 grid gap-2 md:grid-cols-3">
+        <div className="rounded-[10px] bg-sunken p-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-ink"><ShieldCheck className="size-3.5 text-good" /> Verify once</div>
+          <p className="hint mt-1">Strict host-key checking stays on; trust a fingerprint only after verifying it.</p>
+        </div>
+        <div className="rounded-[10px] bg-sunken p-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-ink"><KeyRound className="size-3.5 text-iris" /> Keys stay local</div>
+          <p className="hint mt-1">The desktop app uses the system SSH configuration and never exposes private keys to the web UI.</p>
+        </div>
+        <div className="rounded-[10px] bg-sunken p-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-ink"><Network className="size-3.5 text-accent" /> Loopback only</div>
+          <p className="hint mt-1">Tunnels forward the remote daemon to a local 127.0.0.1 port you can close at any time.</p>
+        </div>
+      </div>
       <div className="terminal mt-3">
         <div className="terminal-bar">
           <Terminal className="size-3.5" />
@@ -247,7 +265,7 @@ function BrowserFallback() {
       </div>
       <div className="mt-2.5 flex flex-wrap items-center gap-2">
         <CopyButton value={SSH_SERVER_INSTALL_COMMAND} label="Copy install command" copiedLabel="Copied" />
-        <span className="hint">Run this on the server when you are not using the desktop app.</span>
+        <span className="hint">Inspect the script first, then run it on the server when you are not using the desktop app.</span>
       </div>
     </div>
   );
@@ -364,6 +382,7 @@ interface SshHostCardProps {
   onCloseInstallLog: (target: string) => void;
   onStartTunnel: (target: string) => void;
   onStopTunnel: (target: string) => void;
+  onEditCustomTarget: (previousTarget: string, nextTarget: string) => string | null;
 }
 
 function SshHostCard({
@@ -380,12 +399,31 @@ function SshHostCard({
   onCloseInstallLog,
   onStartTunnel,
   onStopTunnel,
+  onEditCustomTarget,
 }: SshHostCardProps) {
+  const [editing, setEditing] = useState(false);
+  const [editValue, setEditValue] = useState(row.target);
+  const [editError, setEditError] = useState<string | null>(null);
   const targetValidation = validateCustomSshTarget(row.target);
   const actionable = targetValidation.ok;
   const installRunning = installState.status === 'running';
   const probeError = probe?.status === 'error' ? probe.message : null;
   const probeGuidance = probe?.status === 'done' ? (probe.result.hint ?? probe.result.error ?? null) : null;
+  const hostKeyVerification = probe?.status === 'done'
+    && !probe.result.reachable
+    && `${probe.result.error ?? ''} ${probe.result.hint ?? ''}`.toLowerCase().includes('host key');
+  const customEditLocked = Boolean(tunnel) || tunnelBusy || installRunning || probe?.status === 'loading';
+
+  const saveCustomTarget = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const error = onEditCustomTarget(row.target, editValue);
+    if (error) {
+      setEditError(error);
+      return;
+    }
+    setEditing(false);
+    setEditError(null);
+  };
 
   return (
     <article aria-label={`SSH host ${row.target}`} className="min-w-0 rounded-xl border border-line bg-surface p-3.5 shadow-sm">
@@ -395,22 +433,22 @@ function SshHostCard({
         </div>
         <div className="min-w-0 flex-1 basis-52">
           <div className="flex flex-wrap items-center gap-1.5">
-            <h3 className="min-w-0 truncate text-[13.5px] font-semibold text-ink">{row.alias}</h3>
+            <h3 className="min-w-0 break-words text-[13.5px] font-semibold text-ink">{row.alias}</h3>
             <span className="chip" data-tone={row.source === 'custom' ? 'iris' : undefined}>{row.source === 'custom' ? 'custom' : 'ssh config'}</span>
           </div>
-          <div className="mt-0.5 break-all font-mono text-[11.5px] text-ink-3">{hostAddress(row)}</div>
+          {hostAddress(row) !== row.alias && <div className="mt-0.5 break-all font-mono text-[11.5px] text-ink-3">{hostAddress(row)}</div>}
           {(row.proxyJump || row.identityFile) && (
             <div className="mt-2 flex flex-wrap gap-1.5">
               {row.proxyJump && (
                 <span className="chip min-w-0" data-tone="iris">
                   <Network className="size-3 shrink-0" />
-                  <span className="truncate">ProxyJump {row.proxyJump}</span>
+                  <span className="max-w-52 truncate" title={`ProxyJump ${row.proxyJump}`}>ProxyJump {row.proxyJump}</span>
                 </span>
               )}
               {row.identityFile && (
                 <span className="chip min-w-0">
                   <KeyRound className="size-3 shrink-0" />
-                  <span className="truncate">key {identityFileName(row.identityFile)}</span>
+                  <span className="max-w-44 truncate">key {identityFileName(row.identityFile)}</span>
                 </span>
               )}
             </div>
@@ -428,7 +466,22 @@ function SshHostCard({
           <span className="min-w-0 break-words">{probeError}</span>
         </div>
       )}
-      {probeGuidance && (
+      {hostKeyVerification ? (
+        <div className="mt-2 rounded-[10px] border border-warn bg-warn-soft px-3 py-2.5 text-xs">
+          <div className="flex items-start gap-1.5 font-semibold text-warn">
+            <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
+            <span>Verify the host key before connecting</span>
+          </div>
+          <p className="mt-1.5 leading-relaxed text-ink-2">
+            OpenSUI uses strict host-key checking and never trusts a new or changed key silently. Verify the fingerprint with the server operator once, then check this server again.
+          </p>
+          {probeGuidance && <p className="mt-1.5 break-words text-ink-3">{probeGuidance}</p>}
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <code className="inset min-w-0 flex-1 basis-40 break-all px-2.5 py-1.5 font-mono text-[11.5px] text-ink">ssh {row.target}</code>
+            <CopyButton value={`ssh ${row.target}`} label="Copy ssh command" copiedLabel="Copied" className="h-8 px-2.5" />
+          </div>
+        </div>
+      ) : probeGuidance && (
         <div className={cx('mt-2 flex items-start gap-1.5 rounded-[10px] px-2.5 py-2 text-xs', probe?.status === 'done' && probe.result.reachable ? 'bg-warn-soft text-warn' : 'bg-bad-soft text-bad')}>
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
           <span className="min-w-0 break-words">{probeGuidance}</span>
@@ -438,11 +491,43 @@ function SshHostCard({
         <div role="alert" className="mt-2 rounded-[10px] bg-bad-soft px-2.5 py-2 text-xs text-bad">{targetValidation.error}</div>
       )}
 
-      <details className="mt-3 rounded-[10px] bg-sunken px-2.5 py-2">
-        <summary className="min-h-9 cursor-pointer list-none text-xs font-semibold text-ink-2 select-none">
-          Advanced install options
+      {editing && (
+        <form
+          className="mt-3 rounded-[10px] bg-sunken p-2.5"
+          onSubmit={saveCustomTarget}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') setEditing(false);
+          }}
+        >
+          <label className="field-label">Edit custom host
+            <input
+              value={editValue}
+              onChange={(event) => {
+                setEditValue(event.target.value);
+                if (editError) setEditError(null);
+              }}
+              autoFocus
+              autoComplete="off"
+              spellCheck={false}
+              aria-invalid={Boolean(editError)}
+              className="field font-mono"
+            />
+          </label>
+          {editError && <div role="alert" className="mt-2 text-xs font-medium text-bad">{editError}</div>}
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            <button type="submit" className="cute-button max-md:min-h-10">Save host</button>
+            <button type="button" onClick={() => setEditing(false)} className="outline-button max-md:min-h-10">Cancel</button>
+          </div>
+        </form>
+      )}
+
+      <details className="group mt-3 rounded-[10px] bg-sunken px-2.5 py-2">
+        <summary className="flex min-h-9 cursor-pointer list-none items-center gap-2 text-xs font-semibold text-ink-2 select-none">
+          <Plus className="size-3.5 shrink-0 transition-transform group-open:rotate-45" />
+          <span>Advanced install options</span>
+          <span className="ml-auto font-normal text-ink-3">service · dry run · source</span>
         </summary>
-        <div className="grid gap-2 pt-2 sm:grid-cols-3">
+        <div className="grid gap-2 pt-2">
           <InstallOptionCheckbox label="Install systemd service" checked={installOptions.installService} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'installService', value)} />
           <InstallOptionCheckbox label="Dry run" checked={installOptions.dryRun} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'dryRun', value)} />
           <InstallOptionCheckbox label="Build from source" checked={installOptions.fromSource} disabled={installRunning} onChange={(value) => onInstallOptionChange(row.target, 'fromSource', value)} />
@@ -465,7 +550,7 @@ function SshHostCard({
           </a>
         ) : probe?.status === 'done' && probe.result.reachable && probe.result.opensui_installed ? (
           <button type="button" disabled={!actionable || tunnelBusy} onClick={() => onStartTunnel(row.target)} className="cute-button max-md:min-h-10">
-            <ExternalLink className="size-3.5" /> {tunnelBusy ? 'Connecting…' : 'Connect Tunnel'}
+            <ExternalLink className="size-3.5" /> {tunnelBusy ? 'Connecting…' : 'Connect tunnel'}
           </button>
         ) : probe?.status === 'done' && probe.result.reachable ? (
           <button type="button" disabled={!actionable || installRunning} onClick={() => onInstall(row)} className="cute-button max-md:min-h-10">
@@ -473,12 +558,26 @@ function SshHostCard({
           </button>
         ) : (
           <button type="button" disabled={!actionable || probe?.status === 'loading'} onClick={() => onProbe(row.target)} className="cute-button max-md:min-h-10">
-            <ShieldCheck className="size-3.5" /> {probe?.status === 'loading' ? 'Checking…' : 'Check Server'}
+            <ShieldCheck className="size-3.5" /> {probe?.status === 'loading' ? 'Checking…' : 'Check server'}
           </button>
         )}
         {probe?.status === 'done' && probe.result.reachable && (
           <button type="button" disabled={!actionable} onClick={() => onProbe(row.target)} className="outline-button max-md:min-h-10">
-            <ShieldCheck className="size-3.5" /> Recheck Server
+            <ShieldCheck className="size-3.5" /> Recheck server
+          </button>
+        )}
+        {row.source === 'custom' && (
+          <button
+            type="button"
+            disabled={customEditLocked || editing}
+            onClick={() => {
+              setEditValue(row.target);
+              setEditError(null);
+              setEditing(true);
+            }}
+            className="outline-button max-md:min-h-10"
+          >
+            Edit host
           </button>
         )}
         {tunnel && (
@@ -498,7 +597,7 @@ function SshHostCard({
       {tunnel && (
         <div className="mt-3 rounded-[10px] border border-line bg-good-soft px-2.5 py-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="chip" data-tone="good">Tunnel active</span>
+            <span className="chip" data-tone="good">tunnel active</span>
             <code className="min-w-0 flex-1 basis-48 break-all font-mono text-[11.5px] font-semibold text-ink">{tunnel.local_url}</code>
           </div>
           <div className="mt-1 text-[11px] text-ink-3">local port {tunnel.local_port} forwards to remote port {tunnel.remote_port}</div>
@@ -527,6 +626,7 @@ export function RemoteSshServersCard() {
   const [tunnelErrors, setTunnelErrors] = useState<Record<string, string>>({});
   const loadGenerationRef = useRef(0);
   const latestLoadRequestRef = useRef(0);
+  const probeGenerationRef = useRef<Record<string, number>>({});
 
   const loadDesktopState = useCallback(async () => {
     if (!desktop) return;
@@ -601,13 +701,54 @@ export function RemoteSshServersCard() {
     setCustomTargetError(null);
   };
 
+  const editCustomTarget = useCallback((previousTarget: string, rawNextTarget: string): string | null => {
+    const validation = validateCustomSshTarget(rawNextTarget);
+    if (!validation.ok) return validation.error;
+    if (validation.target !== previousTarget && rows.some((row) => row.target === validation.target)) return 'That host is already listed.';
+    if (validation.target !== previousTarget) {
+      setCustomTargets((current) => current.map((target) => target === previousTarget ? validation.target : target));
+      setProbes((current) => {
+        const next = { ...current };
+        delete next[previousTarget];
+        return next;
+      });
+      setInstallOptions((current) => {
+        const next = { ...current };
+        delete next[previousTarget];
+        return next;
+      });
+      setInstallStates((current) => {
+        const next = { ...current };
+        delete next[previousTarget];
+        return next;
+      });
+      setTunnelBusy((current) => {
+        const next = { ...current };
+        delete next[previousTarget];
+        return next;
+      });
+      setTunnelErrors((current) => {
+        const next = { ...current };
+        delete next[previousTarget];
+        return next;
+      });
+    }
+    return null;
+  }, [rows]);
+
   const runProbe = useCallback(async (target: string) => {
+    const generation = (probeGenerationRef.current[target] ?? 0) + 1;
+    probeGenerationRef.current[target] = generation;
     setProbes((current) => ({ ...current, [target]: { status: 'loading' } }));
     try {
       const result = await probeSshHost(target);
-      setProbes((current) => ({ ...current, [target]: { status: 'done', result } }));
+      if (probeGenerationRef.current[target] === generation) {
+        setProbes((current) => ({ ...current, [target]: { status: 'done', result } }));
+      }
     } catch (error) {
-      setProbes((current) => ({ ...current, [target]: { status: 'error', message: errorMessage(error, 'Unable to check this server.') } }));
+      if (probeGenerationRef.current[target] === generation) {
+        setProbes((current) => ({ ...current, [target]: { status: 'error', message: errorMessage(error, 'Unable to check this server.') } }));
+      }
     }
   }, []);
 
@@ -721,7 +862,7 @@ export function RemoteSshServersCard() {
     <section className="card overflow-hidden" aria-labelledby="remote-ssh-servers-title">
       <div className="flex flex-wrap items-start justify-between gap-2 px-3.5 pt-3 pb-2.5">
         <div className="min-w-0">
-          <h2 id="remote-ssh-servers-title" className="section-title flex items-center gap-2"><Server className="size-4 text-accent" /> Remote Servers (SSH)</h2>
+          <h2 id="remote-ssh-servers-title" className="section-title flex items-center gap-2"><Server className="size-4 text-accent" /> Remote SSH servers</h2>
           <div className="hint mt-0.5">One-click headless OpenSUI servers and loopback SSH tunnels.</div>
         </div>
         {desktop && (
@@ -753,7 +894,7 @@ export function RemoteSshServersCard() {
                 />
               </label>
               <button type="submit" className="outline-button max-md:min-h-11">
-                <Plus className="size-3.5" /> Add Custom Host
+                <Plus className="size-3.5" /> Add custom host
               </button>
             </div>
             {customTargetError ? (
@@ -771,7 +912,7 @@ export function RemoteSshServersCard() {
           )}
 
           {rows.length > 0 && (
-            <div className="grid gap-3 px-3.5 py-3 lg:grid-cols-2">
+            <div className="grid gap-3 px-3.5 py-3 xl:grid-cols-2">
               {rows.map((row) => {
                 const tunnel = tunnels.find((item) => item.target === row.target && item.active);
                 return (
@@ -790,6 +931,7 @@ export function RemoteSshServersCard() {
                     onCloseInstallLog={closeInstallLog}
                     onStartTunnel={(target) => void startTunnel(target)}
                     onStopTunnel={(target) => void stopTunnel(target)}
+                    onEditCustomTarget={editCustomTarget}
                   />
                 );
               })}

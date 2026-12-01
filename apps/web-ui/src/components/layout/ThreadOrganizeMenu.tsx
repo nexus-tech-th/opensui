@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { Check, ChevronDown, ChevronRight, Clock3, GitBranch, History, ListChecks, MoreHorizontal, Pin, PinOff, X } from 'lucide-react';
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Clock3, GitBranch, History, ListChecks, Mail, MailOpen, MoreHorizontal, Pin, PinOff, Shrink, X } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
-import { cx } from '../../lib/utils';
+import { cx, percent } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
 import type { Thread, ThreadOrganizeRequest } from '../../types/protocol';
 import { useDropletOccluder } from '../sui-droplet-3d';
-import { threadUnread, useOrganizedThread, useThreadOrganizeActions } from './threadOrganization';
+import { threadUnread, useOrganizedThread, useOrganizedThreads, useThreadOrganizeActions } from './threadOrganization';
 import { CheckpointsRecoveryModal } from './CheckpointsRecoveryModal';
 
 export function PlanModeToggle({ thread, className }: { thread: Thread; className?: string }) {
@@ -65,7 +65,7 @@ function MenuRow({
   disabled?: boolean;
 }) {
   return (
-    <button type="button" role="menuitem" onClick={onClick} disabled={disabled} className="ghost-button h-auto min-h-9 w-full items-start justify-start gap-2 px-2 py-1.5 text-left text-[13px] text-ink max-md:min-h-11">
+    <button type="button" role="menuitem" onClick={onClick} disabled={disabled} title={detail ? `${label} — ${detail}` : label} className="ghost-button h-auto min-h-9 w-full items-start justify-start gap-2 px-2 py-1.5 text-left text-[13px] text-ink max-md:min-h-11">
       {icon}
       <span className="min-w-0 flex-1">
         <span className="block truncate">{label}</span>
@@ -77,7 +77,8 @@ function MenuRow({
 
 export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
   const organized = useOrganizedThread(thread);
-  const { state, notify, refreshWorkspace, createSideThread } = useWorkspace();
+  const { state, notify, refreshWorkspace, createSideThread, selectThread, compactThread } = useWorkspace();
+  const threads = useOrganizedThreads(state.threads);
   const { organize } = useThreadOrganizeActions();
   const [open, setOpen] = useState(false);
   const [forkOpen, setForkOpen] = useState(false);
@@ -86,11 +87,19 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  useDismissable(open, () => setOpen(false), panelRef, triggerRef);
+  // Set when the user dismisses the menu (outside press or Escape) while an action is in flight.
+  const dismissedDuringBusy = useRef(false);
+  useDismissable(open, () => {
+    dismissedDuringBusy.current = true;
+    setOpen(false);
+  }, panelRef, triggerRef);
   useDropletOccluder(panelRef, open);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setForkOpen(false);
+      return;
+    }
     panelRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
   }, [open]);
 
@@ -124,33 +133,98 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
   const settled = Boolean(organized.settled_at);
   const archived = Boolean(organized.archived);
   const pinned = Boolean(organized.pinned);
+  const utilization = percent(organized.context_tokens_used, organized.context_tokens_limit);
+  const archivedThreads = threads
+    .filter((item) => item.agent_id === organized.agent_id && item.relationship_to_parent !== 'subagent' && item.archived)
+    .sort((a, b) => a.title.localeCompare(b.title));
 
-  const run = async (key: string, request: ThreadOrganizeRequest, message: string) => {
+  const selectActiveFallback = () => {
+    const candidates = threads.filter((item) => item.agent_id === organized.agent_id && item.id !== organized.id && item.relationship_to_parent !== 'subagent' && !item.archived);
+    const fallback = candidates.find((item) => item.relationship_to_parent === 'root') ?? candidates[0];
+    if (fallback) selectThread(fallback.id);
+  };
+
+  // Read the selection after the request settles; the user may have picked another thread meanwhile.
+  const selectedThreadRef = useRef(state.selectedThreadId);
+  selectedThreadRef.current = state.selectedThreadId;
+
+  // A finished action closes the menu and unmounts the focused item, so focus returns to the trigger
+  // (menu-button pattern); a failed one leaves the menu open, so focus returns to the control that ran
+  // it. Runs after the commit, never takes focus the user already moved elsewhere meanwhile, and does
+  // nothing when the user dismissed the menu mid-request: they chose where focus goes.
+  const focusAfterBusy = useRef<HTMLElement | 'trigger' | null>(null);
+  useEffect(() => {
+    const target = focusAfterBusy.current;
+    if (busyAction !== null || !target) return;
+    focusAfterBusy.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    if (target === 'trigger') triggerRef.current?.focus();
+    else if (target.isConnected) target.focus();
+    else panelRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus();
+  }, [busyAction]);
+
+  const withBusy = async (key: string, action: () => Promise<boolean>) => {
+    const origin = document.activeElement;
+    let closed = false;
+    dismissedDuringBusy.current = false;
     setBusyAction(key);
     try {
-      const updated = await organize(organized, request, message);
-      if (updated) setOpen(false);
+      closed = await action();
     } finally {
+      focusAfterBusy.current = dismissedDuringBusy.current
+        ? null
+        : !closed && origin instanceof HTMLElement && origin !== document.body ? origin : 'trigger';
       setBusyAction(null);
     }
   };
 
-  const submitFork = async (event: FormEvent) => {
+  const run = (key: string, request: ThreadOrganizeRequest, message: string) => withBusy(key, async () => {
+    const updated = await organize(organized, request, message);
+    if (!updated) return false;
+    if (request.action === 'archive' && selectedThreadRef.current === organized.id) selectActiveFallback();
+    setOpen(false);
+    return true;
+  });
+
+  const reopen = (target: Thread) => withBusy(`reopen:${target.id}`, async () => {
+    const updated = await organize(target, { action: 'unarchive' }, `Reopened “${target.title || 'thread'}”.`);
+    if (!updated) return false;
+    selectThread(target.id);
+    setOpen(false);
+    return true;
+  });
+
+  const compact = () => withBusy('compact', async () => {
+    if (!(await compactThread())) return false;
+    setOpen(false);
+    return true;
+  });
+
+  const submitFork = (event: FormEvent) => {
     event.preventDefault();
-    const title = forkTitle.trim() || `Fork of ${organized.title || 'thread'}`;
-    setBusyAction('fork');
-    try {
+    const title = forkTitle.trim() || `Branch of ${organized.title || 'thread'}`;
+    return withBusy('fork', async () => {
       const created = await createSideThread(title);
-      if (!created) return;
+      if (!created) return false;
       if (state.connectionMode === 'live') await refreshWorkspace();
-      notify(`Forked into “${created.title}”.`, 'success');
+      notify(`Branched into “${created.title}”.`, 'success');
       setForkTitle('');
       setForkOpen(false);
       setOpen(false);
-    } finally {
-      setBusyAction(null);
-    }
+      return true;
+    });
   };
+
+  const closeRecovery = () => {
+    setRecoveryOpen(false);
+    window.setTimeout(() => triggerRef.current?.focus(), 0);
+  };
+
+  const snoozeDetail = (() => {
+    const time = Date.parse(organized.snoozed_until ?? '');
+    return Number.isFinite(time) ? `Snoozed until ${new Date(time).toLocaleString()}` : 'Snoozed';
+  })();
 
   return (
     <div className="relative shrink-0">
@@ -161,38 +235,45 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label="Organize thread"
-        title="Organize, snooze, fork, or archive this thread"
+        title="Organize, compact, branch, or recover this thread"
         className="ghost-button size-9 max-md:size-11"
       >
         <MoreHorizontal className="size-4" />
       </button>
       {open && (
-        <div ref={panelRef} role="menu" aria-label={`Organize ${organized.title || 'thread'}`} onKeyDown={menuKeyDown} className="popover-panel absolute top-9 right-0 z-50 w-[min(18rem,calc(100vw-1.5rem))] p-1.5">
-          <div className="eyebrow px-2 py-1">Thread organization</div>
+        <div ref={panelRef} role="menu" aria-label={`Actions for ${organized.title || 'thread'}`} onKeyDown={menuKeyDown} className="popover-panel chat-scroll absolute top-10 right-0 z-50 max-h-[calc(100dvh-4rem)] w-[min(18rem,calc(100vw-1.5rem))] overflow-y-auto p-1.5 max-md:fixed max-md:top-24 max-md:right-3 max-md:left-3 max-md:w-auto max-md:max-h-[calc(100dvh-8rem)]">
+          <div className="px-2 py-1 text-[11px] font-medium text-ink-3">Thread actions</div>
+          <MenuRow
+            label={busyAction === 'compact' ? 'Compacting context…' : 'Compact context'}
+            detail={`${utilization}% of the model context is in use`}
+            icon={<Shrink className="mt-0.5 size-4 shrink-0 text-ink-3" />}
+            disabled={busy || Boolean(state.busy.compact)}
+            onClick={() => void compact()}
+          />
           <MenuRow
             label={pinned ? 'Unpin thread' : 'Pin thread'}
-            detail={pinned ? 'Remove it from the pinned set' : 'Keep it close at hand'}
+            detail={pinned ? 'Remove it from the front of the tab row' : 'Keep it near the front of the thread tabs'}
             icon={pinned ? <PinOff className="mt-0.5 size-4 shrink-0 text-ink-3" /> : <Pin className="mt-0.5 size-4 shrink-0 text-ink-3" />}
             disabled={busy}
             onClick={() => void run(pinned ? 'unpin' : 'pin', { action: pinned ? 'unpin' : 'pin' }, pinned ? 'Thread unpinned' : 'Thread pinned')}
           />
 
           <div className="mt-1 border-t border-line px-2 pt-2 pb-1">
-            <div className="eyebrow flex items-center gap-1.5"><Clock3 className="size-3" /> Snooze</div>
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-3"><Clock3 className="size-3" /> Snooze</div>
             {snoozed ? (
               <MenuRow
                 label="Unsnooze"
-                detail={`Snoozed until ${new Date(organized.snoozed_until ?? '').toLocaleString()}`}
+                detail={snoozeDetail}
                 disabled={busy}
                 onClick={() => void run('unsnooze', { action: 'unsnooze' }, 'Thread unsnoozed')}
               />
             ) : (
               <div className="mt-1 grid grid-cols-2 gap-1">
-                <button type="button" role="menuitem" disabled={busy} onClick={() => void run('snooze-hour', { action: 'snooze', snoozed_until: inOneHour() }, 'Thread snoozed for 1 hour')} className="outline-button h-8 px-2 text-xs max-md:h-11">
-                  1h
+                <button type="button" role="menuitem" disabled={busy} onClick={() => void run('snooze-hour', { action: 'snooze', snoozed_until: inOneHour() }, 'Thread snoozed for 1 hour')} className="outline-button h-8 px-2 text-xs max-md:h-11" aria-label="1h">
+                  1 hour
                 </button>
-                <button type="button" role="menuitem" disabled={busy} onClick={() => void run('snooze-tomorrow', { action: 'snooze', snoozed_until: tomorrowAtNine() }, 'Thread snoozed until tomorrow 9am')} className="outline-button h-8 px-2 text-xs max-md:h-11">
-                  Tomorrow 9am
+                <button type="button" role="menuitem" disabled={busy} onClick={() => void run('snooze-tomorrow', { action: 'snooze', snoozed_until: tomorrowAtNine() }, 'Thread snoozed until tomorrow 9 am')} className="outline-button h-8 px-2 text-xs max-md:h-11">
+                  Tomorrow 9 am
                 </button>
               </div>
             )}
@@ -208,21 +289,39 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
             />
             <MenuRow
               label={archived ? 'Unarchive thread' : 'Archive thread'}
-              detail={archived ? 'Return it to the active thread list' : 'Tuck it away without deleting history'}
+              detail={archived ? 'Return it to the active thread list' : 'Close the tab without deleting history'}
+              icon={archived ? <ArchiveRestore className="mt-0.5 size-4 shrink-0 text-ink-3" /> : <Archive className="mt-0.5 size-4 shrink-0 text-ink-3" />}
               disabled={busy}
               onClick={() => void run(archived ? 'unarchive' : 'archive', { action: archived ? 'unarchive' : 'archive' }, archived ? 'Thread unarchived' : 'Thread archived')}
             />
             <MenuRow
               label={unread ? 'Mark read' : 'Mark unread'}
               detail={unread ? 'Clear the unread marker' : 'Leave yourself a reason to return'}
+              icon={unread ? <MailOpen className="mt-0.5 size-4 shrink-0 text-ink-3" /> : <Mail className="mt-0.5 size-4 shrink-0 text-ink-3" />}
               disabled={busy}
               onClick={() => void run(unread ? 'mark-read' : 'mark-unread', { action: unread ? 'mark_read' : 'mark_unread' }, unread ? 'Thread marked read' : 'Thread marked unread')}
             />
           </div>
 
+          {archivedThreads.length > 0 && (
+            <div className="mt-1 border-t border-line pt-1">
+              <div className="px-2 py-1 text-[11px] font-medium text-ink-3">Archived threads</div>
+              {archivedThreads.map((item) => (
+                <MenuRow
+                  key={item.id}
+                  label={`Reopen ${item.title.trim() || 'side thread'}`}
+                  detail={item.worktree_branch ?? 'Archived history is preserved'}
+                  icon={<ArchiveRestore className="mt-0.5 size-4 shrink-0 text-ink-3" />}
+                  disabled={busy}
+                  onClick={() => void reopen(item)}
+                />
+              ))}
+            </div>
+          )}
+
           <div className="mt-1 border-t border-line pt-1">
             <MenuRow
-              label="Checkpoints & recovery"
+              label="Checkpoints and recovery"
               detail="Restore hidden checkpoints or clean the worktree safely"
               icon={<History className="mt-0.5 size-4 shrink-0 text-ink-3" />}
               disabled={busy}
@@ -236,22 +335,23 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
               role="menuitem"
               onClick={() => setForkOpen((value) => !value)}
               aria-expanded={forkOpen}
+              aria-label="Fork thread — branch from here"
               disabled={busy}
               className="ghost-button h-9 w-full justify-start gap-2 px-2 text-[13px] text-ink max-md:h-11"
             >
               <GitBranch className="size-4 shrink-0 text-ink-3" />
-              <span className="flex-1 text-left">Fork thread</span>
+              <span className="flex-1 text-left">Branch from here</span>
               {forkOpen ? <ChevronDown className="size-3.5 text-ink-3" /> : <ChevronRight className="size-3.5 text-ink-3" />}
             </button>
             {forkOpen && (
               <form onSubmit={(event) => void submitFork(event)} className="px-2 pt-1 pb-2">
                 <label className="field-label text-[11.5px]">
-                  Fork title
-                  <input autoFocus value={forkTitle} onChange={(event) => setForkTitle(event.target.value)} placeholder={`Fork of ${organized.title || 'thread'}`} className="field h-9 text-xs" />
+                  Branch title
+                  <input autoFocus aria-label="Fork title" value={forkTitle} onChange={(event) => setForkTitle(event.target.value)} placeholder={`Branch of ${organized.title || 'thread'}`} className="field h-9 text-xs" />
                 </label>
                 <div className="mt-2 flex gap-1.5">
-                  <button type="submit" disabled={busy} className="cute-button h-8 px-2.5 text-xs max-md:h-11">
-                    {busyAction === 'fork' ? 'Forking…' : 'Create fork'}
+                  <button type="submit" aria-label="Create fork" disabled={busy} className="cute-button h-8 px-2.5 text-xs max-md:h-11">
+                    {busyAction === 'fork' ? 'Branching…' : 'Create branch'}
                   </button>
                   <button type="button" onClick={() => setForkOpen(false)} className="outline-button h-8 px-2.5 text-xs max-md:h-11">
                     <X className="size-3.5" /> Cancel
@@ -262,7 +362,7 @@ export function ThreadOrganizeMenu({ thread }: { thread: Thread }) {
           </div>
         </div>
       )}
-      <CheckpointsRecoveryModal thread={organized} open={recoveryOpen} onClose={() => setRecoveryOpen(false)} />
+      <CheckpointsRecoveryModal thread={organized} open={recoveryOpen} onClose={closeRecovery} />
     </div>
   );
 }

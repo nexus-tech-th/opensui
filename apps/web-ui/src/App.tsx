@@ -12,14 +12,14 @@ import { DeskPetView } from './features/desk-pet/DeskPetView';
 import { DropletStudio } from './features/droplet-studio/DropletStudio';
 import { hashForRoute, parseHashRoute, routeFromWorkspace } from './lib/router';
 import { applyDocumentTheme } from './lib/theme';
-import { useWorkspace, WorkspaceProvider } from './state/workspace';
+import { useWorkspace, WorkspaceProvider, type ConnectionMode, type ViewKey } from './state/workspace';
 
 export function isDeskPetMode(search: string = window.location.search, hash = ''): boolean {
   return new URLSearchParams(search).get('mode') === 'desk-pet' || parseHashRoute(hash).deskPet === true;
 }
 
 export function HashRouteSync() {
-  const { state, setActiveView, selectAgent, selectThread, selectMission, openStudio, closeStudio } = useWorkspace();
+  const { state, setActiveView, selectAgent, selectThread, selectMission, openStudio, requestCloseStudio, clearPendingStudioClose } = useWorkspace();
   const initialized = useRef(false);
   const applyingHash = useRef(false);
   const initialCanonicalWritePending = useRef(true);
@@ -32,7 +32,15 @@ export function HashRouteSync() {
   const applyRoute = useCallback((initialRoute?: ReturnType<typeof parseHashRoute>) => {
     const current = stateRef.current;
     const route = initialRoute ?? parseHashRoute();
+    const routeHash = hashForRoute(route);
+    const replacingStudio = current.studioOpen && (route.studioAgentId === undefined || current.studioAgentId !== route.studioAgentId);
+    if (replacingStudio && current.studioDirty) {
+      requestCloseStudio(routeHash);
+      return;
+    }
+
     let navigated = false;
+    const consumePendingStudioClose = !current.studioOpen && current.pendingStudioCloseHash === routeHash;
     if (current.activeView !== route.view) {
       setActiveView(route.view);
       navigated = true;
@@ -43,7 +51,7 @@ export function HashRouteSync() {
         navigated = true;
       }
     } else if (current.studioOpen) {
-      closeStudio();
+      requestCloseStudio();
       navigated = true;
     }
     if (route.agentId && route.agentId !== current.selectedAgentId && current.agents.some((agent) => agent.id === route.agentId)) {
@@ -62,6 +70,7 @@ export function HashRouteSync() {
       selectMission(null);
       navigated = true;
     }
+    if (consumePendingStudioClose) clearPendingStudioClose();
     // React flushes these effect-time updates before a zero timeout. Suppressing the writer only
     // when a dispatch really happened prevents echoing pre-route state back into the URL.
     if (navigated) {
@@ -70,7 +79,7 @@ export function HashRouteSync() {
         applyingHash.current = false;
       }, 0);
     }
-  }, [closeStudio, openStudio, selectAgent, selectMission, selectThread, setActiveView]);
+  }, [clearPendingStudioClose, openStudio, requestCloseStudio, selectAgent, selectMission, selectThread, setActiveView]);
 
   useEffect(() => {
     applyRoute();
@@ -102,7 +111,7 @@ export function HashRouteSync() {
         workspaceRoute.settingsAnchor = currentHashRoute.settingsAnchor;
       }
     }
-    const desired = hashForRoute(workspaceRoute);
+    const desired = !state.studioOpen && state.pendingStudioCloseHash ? state.pendingStudioCloseHash : hashForRoute(workspaceRoute);
     if (window.location.hash !== desired) {
       if (initialCanonicalWritePending.current) {
         // Boot/hydration normalization must not create a phantom pre-hydration history entry;
@@ -118,19 +127,45 @@ export function HashRouteSync() {
   return null;
 }
 
+const VIEW_TITLES: Record<ViewKey, string> = {
+  home: 'Chat',
+  attention: 'Needs You',
+  projects: 'Projects',
+  missions: 'Missions',
+  playbooks: 'Playbooks',
+  apps: 'Applications',
+  quota: 'Quota & cost',
+  connect: 'Connect & security',
+  settings: 'Settings',
+};
+
+/** Names the browser tab (and history entry) after where the viewer is, with the waiting count first. */
+export function documentTitle(view: ViewKey, agentName: string | undefined, waiting: number, connection: ConnectionMode = 'live'): string {
+  if (connection === 'locked') return 'Locked · OpenSUI 水';
+  if (connection === 'connecting') return 'OpenSUI 水';
+  const place = view === 'home' ? agentName ?? VIEW_TITLES.home : VIEW_TITLES[view];
+  return `${waiting > 0 ? `(${waiting}) ` : ''}${place} · OpenSUI 水`;
+}
+
 function Shell() {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const { state } = useWorkspace();
+  const { state, closeStudio } = useWorkspace();
 
   // The page itself follows the theme too: body colour, native controls, and the browser chrome.
   useEffect(() => applyDocumentTheme(state.theme), [state.theme]);
+
+  const agentName = state.agents.find((agent) => agent.id === state.selectedAgentId)?.name;
+  const waiting = state.attention.filter((item) => !item.resolved_at).length;
+  useEffect(() => {
+    document.title = documentTitle(state.activeView, agentName, waiting, state.connectionMode);
+  }, [state.activeView, agentName, waiting, state.connectionMode]);
 
   return (
     <DropletSuspendContext.Provider value={state.studioOpen}>
       <div ref={rootRef} className="app-shell" data-theme={state.theme}>
         <WaterBackdrop />
         <HashRouteSync />
-        <div className="relative z-10 flex h-full min-h-0 flex-col">
+        <div className="app-frame relative z-10 flex h-full min-h-0 flex-col">
           <div className="flex min-h-0 flex-1">
             <LeftRail />
             <Sidebar />
@@ -139,7 +174,7 @@ function Shell() {
           <MobileNav />
         </div>
         {/* At the shell level so the backdrop covers the rail and sidebar too. */}
-        <ErrorBoundary label="Droplet Studio"><DropletStudio /></ErrorBoundary>
+        <ErrorBoundary label="Droplet Studio" overlay onDismiss={closeStudio}><DropletStudio /></ErrorBoundary>
         <ToastStack />
         <CommandPalette />
         <SharedDropletCanvas eventSource={rootRef as unknown as RefObject<HTMLElement>} />

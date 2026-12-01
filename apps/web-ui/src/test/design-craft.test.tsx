@@ -120,7 +120,7 @@ describe('sidebar', () => {
     await act(async () => harness.value().togglePin('second'));
     expect(rows()).toEqual(['live_agent', 'second', 'third']);
     expect(screen.getAllByRole('img', { name: 'Mei droplet' })).toHaveLength(1);
-    expect(screen.getByText(/Pinned droplets that are working appear above/)).toBeTruthy();
+    expect(screen.getByText(/Pinned working droplets are marked above/)).toBeTruthy();
   });
 });
 
@@ -139,7 +139,7 @@ describe('phone tab bar', () => {
 
     fireEvent.click(within(bar).getByRole('button', { name: 'More' }));
     const menu = screen.getByRole('menu', { name: 'More navigation' });
-    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Apps', 'Quota', 'Connect', 'Settings', 'Search & Commands⌘K']);
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['Apps', 'Quota', 'Connect', 'Settings', 'Search or command⌘/Ctrl+K']);
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Apps' }));
     expect(harness.value().state.activeView).toBe('apps');
     expect(within(bar).getByRole('button', { name: 'More' }).getAttribute('aria-current')).toBe('page');
@@ -150,7 +150,7 @@ describe('phone tab bar', () => {
     expect(within(bar).getByRole('button', { name: 'More' }).getAttribute('aria-current')).toBe('page');
 
     fireEvent.click(within(bar).getByRole('button', { name: 'More' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /Search & Commands/ }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Search or command/ }));
     expect(await screen.findByRole('dialog', { name: 'Command palette' })).toBeTruthy();
   });
 });
@@ -208,8 +208,8 @@ describe('no raw backticks in prose', () => {
     expect(reconcileRisk('high', 'low').risk).toBe('high');
     expect(reconcileRisk('low', 'medium').note).toContain('Review it as medium risk');
     render(<PrGuide guide={{ ...createDemoForgePrGuide('pr_login_parity'), risk_level: 'low' }} prRisk="medium" />);
-    expect(screen.getByText('medium risk')).toBeTruthy();
-    expect(screen.queryByText('low risk')).toBeNull();
+    expect(screen.getByText('Medium risk')).toBeTruthy();
+    expect(screen.queryByText(/^low risk$/i)).toBeNull();
   });
 });
 
@@ -218,12 +218,13 @@ describe('droplet studio footer', () => {
     const harness = await renderLive(<DropletStudio />);
     await act(async () => harness.value().openStudio(null));
     const footer = screen.getByRole('button', { name: 'Cancel' }).closest('footer')!;
-    expect(within(footer).getByRole('button', { name: 'Summon Droplet' })).toBeTruthy();
+    expect(within(footer).getByRole('button', { name: 'Summon droplet' })).toBeTruthy();
     for (let node = footer.parentElement; node && node.getAttribute('role') !== 'dialog'; node = node.parentElement) {
       expect(node.className).not.toMatch(/overflow-(y-)?(auto|scroll)/);
     }
     expect(screen.getByRole('dialog').className).toContain('md:max-h-[86vh]');
-    expect(screen.getByRole('heading', { name: /Eye Expression & Props/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: 'Look' }));
+    expect(screen.getByRole('heading', { name: /Friendly face and props/ })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(harness.value().state.studioOpen).toBe(false));
   });

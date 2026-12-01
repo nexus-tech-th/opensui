@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { defaultDroplet } from '../../lib/demo-data';
 import { cx } from '../../lib/utils';
 import type { AgentStatus, SuiDropletConfig } from '../../types/protocol';
@@ -22,17 +22,16 @@ interface EmptyStateProps {
 
 /** A warm "nothing here yet" with a droplet cheering the viewer on. */
 export function EmptyState({ title, children, action, mascot = 'welcome', mood = 'IDLE', className }: EmptyStateProps) {
+  const look = MASCOTS[mascot];
   return (
     <div className={cx('card px-5 py-7 text-center', className)}>
-      <DropletView
-        size="hero"
-        config={MASCOTS[mascot]}
-        status={mood}
-        className="animate-floaty mx-auto size-24"
-        label="Friendly Sui Droplet"
-      />
-      <h2 className="mt-3 text-[15px] font-semibold tracking-[-0.01em] text-ink">{title}</h2>
-      <div className="mx-auto mt-1 max-w-md text-[13.5px] leading-relaxed text-ink-2">{children}</div>
+      {/* The droplet sits in a pool of its own colour, with a contact shadow to ground it. */}
+      <div className="empty-state-stage mx-auto" style={{ '--mascot': look.primary_color } as CSSProperties}>
+        <span className="droplet-floor" aria-hidden />
+        <DropletView size="hero" config={look} status={mood} className="animate-floaty absolute inset-0" label="Friendly Sui Droplet" />
+      </div>
+      <h2 className="mt-3 text-[15px] font-semibold tracking-[-0.01em] text-balance break-words text-ink">{title}</h2>
+      <div className="mx-auto mt-1 max-w-md text-[13.5px] leading-relaxed text-pretty break-words text-ink-2">{children}</div>
       {action && <div className="mt-4 flex flex-wrap justify-center gap-2">{action}</div>}
     </div>
   );

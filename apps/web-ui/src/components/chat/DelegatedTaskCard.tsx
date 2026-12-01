@@ -17,13 +17,36 @@ function workTone(state: DelegatedTask['work_state'], running: boolean): 'accent
 
 const RUNNING_STATES: DelegatedTask['work_state'][] = ['working', 'waiting_for_children', 'compacting', 'rate_limit_waiting'];
 
+export function sentenceLabel(value: string): string {
+  const spaced = value.replaceAll('_', ' ').trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : 'Not reported';
+}
+
+function TargetPathList({ paths, limit }: { paths: string[]; limit?: number }) {
+  if (!paths.length) return <span className="delegation-missing">No target paths</span>;
+  const visible = typeof limit === 'number' ? paths.slice(0, limit) : paths;
+  const hidden = paths.length - visible.length;
+  return (
+    <span className="delegation-path-list" title={paths.join(', ')}>
+      {visible.map((path) => (
+        <code key={path} className="delegation-path">{path}</code>
+      ))}
+      {hidden > 0 && <span className="delegation-more-paths">+{hidden} more</span>}
+    </span>
+  );
+}
+
+function InlineFormButtons({ children }: { children: React.ReactNode }) {
+  return <div className="delegation-inline-buttons">{children}</div>;
+}
+
 function SteerBar({ task, onDone }: { task: DelegatedTask; onDone: () => void }) {
   const { state, steerDelegation } = useWorkspace();
   const [note, setNote] = useState('');
   const busy = Boolean(state.busy[`delegation:${task.id}`]);
   return (
     <form
-      className="flex flex-wrap items-center gap-2 border-t border-line bg-sunken px-3 py-2"
+      className="delegation-inline-form delegation-steer-form"
       onSubmit={(event) => {
         event.preventDefault();
         void steerDelegation(task, note).then((sent) => {
@@ -39,15 +62,17 @@ function SteerBar({ task, onDone }: { task: DelegatedTask; onDone: () => void })
           if (event.key === 'Escape') onDone();
         }}
         aria-label={`Steer note for ${task.title}`}
-        placeholder="Steer this worker — e.g. focus on verification evidence first"
-        className="field h-8 min-w-40 flex-1"
+        placeholder="Steer this worker — e.g. verify first"
+        className="field delegation-inline-input"
       />
-      <button type="submit" disabled={busy || !note.trim()} className="cute-button">
-        <SendHorizonal className="size-3.5" /> {busy ? 'Sending…' : 'Send steer'}
-      </button>
-      <button type="button" onClick={onDone} className="ghost-button h-8 px-2.5">
-        Close
-      </button>
+      <InlineFormButtons>
+        <button type="submit" disabled={busy || !note.trim()} className="cute-button h-9 px-3 max-md:h-11">
+          <SendHorizonal className="size-3.5" aria-hidden /> {busy ? 'Sending…' : 'Send steer'}
+        </button>
+        <button type="button" onClick={onDone} className="ghost-button h-9 px-3 max-md:h-11">
+          Close
+        </button>
+      </InlineFormButtons>
     </form>
   );
 }
@@ -58,7 +83,7 @@ function CancelBar({ task, onDone }: { task: DelegatedTask; onDone: () => void }
   const busy = Boolean(state.busy[`delegation:${task.id}`]);
   return (
     <form
-      className="flex flex-wrap items-center gap-2 border-t border-line bg-bad-soft px-3 py-2"
+      className="delegation-inline-form delegation-cancel-form"
       onSubmit={(event) => {
         event.preventDefault();
         void cancelDelegation(task, reason).then((cancelled) => {
@@ -66,7 +91,7 @@ function CancelBar({ task, onDone }: { task: DelegatedTask; onDone: () => void }
         });
       }}
     >
-      <span className="text-[13px] font-semibold text-bad">Cancel this worker?</span>
+      <span className="delegation-cancel-copy">Cancel this worker?</span>
       <input
         autoFocus
         value={reason}
@@ -76,14 +101,16 @@ function CancelBar({ task, onDone }: { task: DelegatedTask; onDone: () => void }
         }}
         aria-label="Cancellation reason"
         placeholder="Reason (optional)"
-        className="field h-8 min-w-32 flex-1"
+        className="field delegation-inline-input"
       />
-      <button type="submit" disabled={busy} className="danger-solid">
-        {busy ? 'Cancelling…' : 'Yes, cancel'}
-      </button>
-      <button type="button" onClick={onDone} className="ghost-button h-8 px-2.5">
-        Keep running
-      </button>
+      <InlineFormButtons>
+        <button type="submit" disabled={busy} className="danger-solid h-9 px-3 max-md:h-11">
+          {busy ? 'Cancelling…' : 'Yes, cancel'}
+        </button>
+        <button type="button" onClick={onDone} className="ghost-button h-9 px-3 max-md:h-11">
+          Keep running
+        </button>
+      </InlineFormButtons>
     </form>
   );
 }
@@ -93,8 +120,10 @@ export function DelegatedTaskCard({ task, parentAgent }: { task: DelegatedTask; 
   const [expanded, setExpanded] = useState(false);
   const [bar, setBar] = useState<'steer' | 'cancel' | null>(null);
   const [transcript, setTranscript] = useState<ThreadMessage[]>([]);
-  const [transcriptError, setTranscriptError] = useState(false);
+  const [transcriptState, setTranscriptState] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle');
   const transcriptRequest = useRef(0);
+  const steerButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const [, setTick] = useState(0);
   const running = RUNNING_STATES.includes(task.work_state);
 
@@ -110,14 +139,16 @@ export function DelegatedTaskCard({ task, parentAgent }: { task: DelegatedTask; 
   const loadTranscript = useCallback(() => {
     transcriptRequest.current += 1;
     const request = transcriptRequest.current;
-    setTranscriptError(false);
+    setTranscriptState('loading');
     api
       .listMessages(task.child_thread_id)
       .then((messages) => {
-        if (request === transcriptRequest.current) setTranscript(Array.isArray(messages) ? messages : []);
+        if (request !== transcriptRequest.current) return;
+        setTranscript(Array.isArray(messages) ? messages : []);
+        setTranscriptState('loaded');
       })
       .catch(() => {
-        if (request === transcriptRequest.current) setTranscriptError(true);
+        if (request === transcriptRequest.current) setTranscriptState('error');
       });
   }, [task.child_thread_id]);
 
@@ -131,69 +162,95 @@ export function DelegatedTaskCard({ task, parentAgent }: { task: DelegatedTask; 
   const model = task.model || child?.model || null;
   const providerName = state.providers.find((item) => item.provider_id === provider)?.display_name ?? provider;
   const color = providerColor(provider);
-
   const tone = workTone(task.work_state, running);
 
+  const closeBar = (kind: 'steer' | 'cancel') => {
+    setBar(null);
+    const button = kind === 'steer' ? steerButtonRef.current : cancelButtonRef.current;
+    window.setTimeout(() => button?.focus(), 0);
+  };
+
   return (
-    <article>
-      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-2.5 py-2.5">
+    <article className="delegation-card">
+      <div className="delegation-row">
         <button
           type="button"
-          className="ghost-button size-7 shrink-0 self-start max-md:size-9"
+          className="ghost-button delegation-disclosure size-7 shrink-0 self-start max-md:size-11 pointer-coarse:size-11"
           onClick={() => setExpanded((value) => !value)}
           aria-expanded={expanded}
           aria-label={`${expanded ? 'Hide' : 'Show'} details for ${task.title}`}
         >
-          <ChevronRight className={cx('size-4 transition-transform', expanded && 'rotate-90')} />
+          <ChevronRight className={cx('size-4 transition-transform', expanded && 'rotate-90')} aria-hidden />
         </button>
-        {/* The basis makes the status and controls wrap on phones instead of crushing this column. */}
-        <div className="min-w-0 flex-1 basis-56">
-          <div className="flex items-center gap-2">
+        <div className="delegation-main">
+          <div className="delegation-title-row">
             <span className={cx('size-2 shrink-0 rounded-[3px]', running && 'animate-pulse-soft')} style={{ background: color }} aria-hidden />
-            <span className="min-w-0 text-[13px] leading-snug font-semibold break-words text-ink md:truncate">{task.title}</span>
+            <span className="delegation-title">{task.title}</span>
           </div>
-          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-ink-3">
-            <span className="chip font-mono text-[10.5px]!">
-              {providerName ?? 'provider not reported'}
-              {model ? ` · ${model}` : ''}
+          <div className="delegation-meta">
+            <span className="delegation-provider">
+              <span className="delegation-provider-dot" style={{ background: color }} aria-hidden />
+              <span>{providerName ?? 'Provider not reported'}</span>
             </span>
-            <span className="max-md:hidden">{task.role}</span>
-            <span className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums">
-              <Clock3 className="size-3" />
+            {model ? <code className="delegation-model" title={`Model ${model}`}>{model}</code> : <span className="delegation-missing">Model not reported</span>}
+            <span className="max-md:hidden">{sentenceLabel(task.role)}</span>
+            <span className="inline-flex items-center gap-1 tabular-nums">
+              <Clock3 className="size-3" aria-hidden />
               {running ? formatDurationSince(task.created_at) : timeAgo(task.delivered_at ?? task.updated_at)}
             </span>
             <span className="inline-flex items-center gap-1 max-md:hidden">
-              <GitBranch className="size-3" />
-              {task.isolation}
+              <GitBranch className="size-3" aria-hidden />
+              {sentenceLabel(task.isolation)}
             </span>
-            <span className="min-w-0 truncate font-mono text-[10.5px] max-md:hidden" title={task.target_paths.join(', ')}>
-              {task.target_paths.length ? task.target_paths.join(', ') : 'no target paths'}
+            <span className="min-w-0 max-md:hidden">
+              <TargetPathList paths={task.target_paths} limit={2} />
             </span>
           </div>
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1">
-          <span className="chip capitalize" data-tone={tone}>
-            {task.work_state.replaceAll('_', ' ')}
+        <div className="delegation-actions">
+          <span className="chip" data-tone={tone}>
+            {sentenceLabel(task.work_state)}
           </span>
           {running && (
-            <>
-              <button type="button" className="ghost-button h-7 px-2 max-md:h-9" aria-expanded={bar === 'steer'} onClick={() => setBar(bar === 'steer' ? null : 'steer')}>
+            <div className="delegation-action-buttons">
+              <button ref={steerButtonRef} type="button" className="ghost-button h-7 px-2 max-md:h-11 pointer-coarse:h-11" aria-expanded={bar === 'steer'} onClick={() => setBar(bar === 'steer' ? null : 'steer')}>
                 Steer
               </button>
-              <button type="button" className="ghost-button size-7 hover:text-bad! max-md:size-9" aria-expanded={bar === 'cancel'} onClick={() => setBar(bar === 'cancel' ? null : 'cancel')} aria-label={`Cancel ${task.title}`} title="Cancel subagent">
-                <X className="size-4" />
+              <button ref={cancelButtonRef} type="button" className="ghost-button size-7 hover:text-bad! max-md:size-11 pointer-coarse:size-11" aria-expanded={bar === 'cancel'} onClick={() => setBar(bar === 'cancel' ? null : 'cancel')} aria-label={`Cancel ${task.title}`} title="Cancel subagent">
+                <X className="size-4" aria-hidden />
               </button>
-            </>
+            </div>
           )}
         </div>
       </div>
-      {bar === 'steer' && <SteerBar task={task} onDone={() => setBar(null)} />}
-      {bar === 'cancel' && <CancelBar task={task} onDone={() => setBar(null)} />}
+      {bar === 'steer' && <SteerBar task={task} onDone={() => closeBar('steer')} />}
+      {bar === 'cancel' && <CancelBar task={task} onDone={() => closeBar('cancel')} />}
       {expanded && (
-        <div className="border-t border-line bg-sunken px-3 py-3 text-[13px] text-ink-2 md:pl-12">
-          <p className="mb-2.5 text-xs break-words text-ink-3 md:hidden">
-            {task.role} · {task.isolation} · {task.target_paths.length ? task.target_paths.join(', ') : 'no target paths'}
-          </p>
+        <div className="delegation-details">
+          <dl className="delegation-facts">
+            <div>
+              <dt>Role</dt>
+              <dd>{sentenceLabel(task.role)}</dd>
+            </div>
+            <div>
+              <dt>Isolation</dt>
+              <dd>{sentenceLabel(task.isolation)}</dd>
+            </div>
+            <div>
+              <dt>Retries</dt>
+              <dd>{task.retry_count}/{task.max_retries}</dd>
+            </div>
+            {parentAgent && (
+              <div>
+                <dt>Parent</dt>
+                <dd>{parentAgent.name}</dd>
+              </div>
+            )}
+            <div className="delegation-paths-fact">
+              <dt>Target paths</dt>
+              <dd><TargetPathList paths={task.target_paths} /></dd>
+            </div>
+          </dl>
           <div className="eyebrow mb-1">Clean child brief</div>
           <Markdown variant="chat" source={task.task_prompt} />
           {task.verify_command && (
@@ -206,20 +263,23 @@ export function DelegatedTaskCard({ task, parentAgent }: { task: DelegatedTask; 
               <Markdown variant="chat" source={task.summary} />
             </div>
           )}
-          {transcriptError && (
+          {transcriptState === 'loading' && <div role="status" className="hint mt-3">Loading worker transcript…</div>}
+          {transcriptState === 'error' && (
             <div role="alert" className="mt-3 flex flex-wrap items-center gap-2 rounded-lg bg-warn-soft px-3 py-2 text-warn">
               The worker transcript could not be loaded.
-              <button type="button" className="underline underline-offset-2" onClick={loadTranscript}>Retry</button>
+              <button type="button" className="outline-button h-8 px-3" onClick={loadTranscript}>Retry</button>
             </div>
           )}
+          {transcriptState === 'loaded' && transcript.length === 0 && <div className="hint mt-3">No transcript messages yet.</div>}
           {transcript.length > 0 && (
             <div className="mt-3 space-y-1 border-l-2 border-line pl-3 text-xs">
               {transcript.slice(-4).map((message) => (
-                <div key={message.id} className="line-clamp-2"><span className="font-mono text-[10.5px] text-ink-3">{message.role}:</span> {message.content}</div>
+                <div key={message.id} className="line-clamp-2 break-words" title={message.content}>
+                  <span className="delegation-transcript-role">{sentenceLabel(message.role)}:</span> {message.content}
+                </div>
               ))}
             </div>
           )}
-          {parentAgent && <div className="mt-2.5 text-[11px] text-ink-3">Parent: {parentAgent.name} · retries {task.retry_count}/{task.max_retries}</div>}
         </div>
       )}
     </article>

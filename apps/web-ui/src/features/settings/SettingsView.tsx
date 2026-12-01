@@ -27,7 +27,7 @@ function Fact({ term, detail }: { term: string; detail: string }) {
   return (
     <div className="flex gap-3 py-2 text-[13px]">
       <dt className="w-16 shrink-0 text-ink-3">{term}</dt>
-      <dd className="min-w-0 break-words text-ink">{detail}</dd>
+      <dd className="min-w-0 flex-1 break-words text-ink">{detail}</dd>
     </div>
   );
 }
@@ -49,7 +49,7 @@ function ConnectionCard() {
       ? 'Bearer token configured (hidden)'
       : 'No bearer token; uses a session cookie if the daemon set one';
   return (
-    <div className="card p-4">
+    <div className="card min-w-0 p-4">
       <CardTitle icon={Link2}>Daemon connection</CardTitle>
       <dl className="mt-2 divide-y divide-line">
         <Fact term="Status" detail={state.connectionNote ?? 'Unknown'} />
@@ -57,8 +57,8 @@ function ConnectionCard() {
         <Fact term="Address" detail={config.baseUrl || window.location.origin} />
         <Fact term="Auth" detail={auth} />
       </dl>
-      <button type="button" className="outline-button mt-3" onClick={() => void signOut()}>
-        Lock / Sign Out
+      <button type="button" className="outline-button mt-3 min-h-11 px-4" onClick={() => void signOut()}>
+        Lock / sign out
       </button>
     </div>
   );
@@ -68,12 +68,12 @@ function TrustCard() {
   const { state } = useWorkspace();
   const capabilities = state.sandboxCapabilities;
   return (
-    <div className="card p-4">
+    <div className="card min-w-0 p-4">
       <CardTitle icon={ShieldCheck}>Sandbox & access</CardTitle>
       <PanelError panel="sandbox" className="mt-2" />
       <div className="mt-3 flex flex-wrap gap-1.5">
         {capabilities?.tiers.map((tier) => (
-          <span key={tier.tier} data-tier={normalizeSandboxTier(tier.tier)} className="chip" data-tone={tier.available ? 'good' : undefined}>
+          <span key={tier.tier} data-tier={normalizeSandboxTier(tier.tier)} className="chip max-w-full whitespace-normal text-left" data-tone={tier.available ? 'good' : undefined}>
             {tier.label}
             {tier.available ? '' : ' — unavailable'}
           </span>
@@ -84,8 +84,8 @@ function TrustCard() {
       <ul className="mt-1 divide-y divide-line">
         {state.agents.map((agent) => (
           <li key={agent.id} className="flex items-center justify-between gap-2 py-1.5 text-[13px]">
-            <span className="truncate text-ink">{agent.name}</span>
-            <span className={cx('shrink-0 text-xs', agent.access_policy === 'FULL_AUTO_MERGE' ? 'font-semibold text-warn' : 'text-ink-2')}>{accessPolicyLabel(agent.access_policy)}</span>
+            <span className="min-w-0 flex-1 truncate text-ink" title={agent.name}>{agent.name}</span>
+            <span className={cx('shrink-0 text-right text-xs', agent.access_policy === 'FULL_AUTO_MERGE' ? 'font-semibold text-warn' : 'text-ink-2')}>{accessPolicyLabel(agent.access_policy)}</span>
           </li>
         ))}
         {state.agents.length === 0 && <li className="hint py-1.5">No droplets yet.</li>}
@@ -99,16 +99,16 @@ function AppearanceCard() {
   const { state, setTheme, setBackdrop } = useWorkspace();
   const reducedMotion = useReducedMotion();
   return (
-    <div className="card p-4">
+    <div className="card min-w-0 p-4">
       <CardTitle icon={Palette}>Appearance</CardTitle>
       <div className="mt-3 grid gap-3">
         <label className="field-label">Theme
-          <select value={state.theme} onChange={(event) => setTheme(event.target.value as typeof state.theme)} className="field">
+          <select value={state.theme} onChange={(event) => setTheme(event.target.value as typeof state.theme)} className="field pointer-coarse:h-11">
             {THEME_OPTIONS.map((theme) => <option key={theme.key} value={theme.key}>{theme.label}</option>)}
           </select>
         </label>
         <label className="field-label">Water backdrop
-          <select value={state.backdrop} onChange={(event) => setBackdrop(event.target.value as typeof state.backdrop)} className="field">
+          <select value={state.backdrop} onChange={(event) => setBackdrop(event.target.value as typeof state.backdrop)} className="field pointer-coarse:h-11">
             {BACKDROP_OPTIONS.map((backdrop) => <option key={backdrop.key} value={backdrop.key}>{backdrop.label}</option>)}
           </select>
         </label>
@@ -123,11 +123,11 @@ function AppearanceCard() {
 }
 
 const SETTINGS_CATEGORIES: Array<{ key: SettingsCategory; label: string }> = [
-  { key: 'providers', label: 'Providers & Accounts' },
-  { key: 'general', label: 'General & Appearance' },
-  { key: 'channels', label: 'Channels & Integrations' },
-  { key: 'workspace', label: 'Workspace & Memory' },
-  { key: 'security', label: 'Security & Sandbox' },
+  { key: 'providers', label: 'Providers & accounts' },
+  { key: 'general', label: 'General & appearance' },
+  { key: 'channels', label: 'Channels & integrations' },
+  { key: 'workspace', label: 'Workspace & memory' },
+  { key: 'security', label: 'Security & sandbox' },
 ];
 
 function settingsRouteFromHash(): { category: SettingsCategory; anchor?: string } {
@@ -142,7 +142,7 @@ function settingsRouteFromHash(): { category: SettingsCategory; anchor?: string 
 function SettingsCategoryPanel({ category }: { category: SettingsCategory }) {
   if (category === 'general') {
     return (
-      <div className="grid items-start gap-3 md:grid-cols-2">
+      <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-3 lg:grid-cols-2">
         <ConnectionCard />
         <AppearanceCard />
       </div>
@@ -151,7 +151,7 @@ function SettingsCategoryPanel({ category }: { category: SettingsCategory }) {
   if (category === 'channels') return <LineChannelsCard />;
   if (category === 'workspace') {
     return (
-      <div className="grid items-start gap-3">
+      <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-3">
         <MemoryManagerCard />
         <KnowledgeContextCard />
         <LivingWikiCard />
@@ -160,7 +160,7 @@ function SettingsCategoryPanel({ category }: { category: SettingsCategory }) {
   }
   if (category === 'security') return <TrustCard />;
   return (
-    <div className="grid items-start gap-3">
+    <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-3">
       <ProvidersHubCard />
       <MissionFitCard />
     </div>
@@ -224,14 +224,14 @@ export function SettingsView() {
     <Page width="max-w-[960px]">
       <PageHeader title="Settings" subtitle="How you’re connected, which providers are installed, and what your droplets are allowed to do." />
       {state.connectionMode === 'demo' && (
-        <div className="card flex items-start gap-3 p-4">
+        <div className="card flex min-w-0 items-start gap-3 p-4">
           <CloudOff className="mt-0.5 size-4 shrink-0 text-ink-3" />
-          <div className="text-[13px] text-ink-2"><b className="font-semibold text-ink">Offline demo mode is active.</b> Start <code className="md-inline-code">opensui serve</code> and refresh to use your real agents, threads, and approvals.</div>
+          <div className="min-w-0 text-[13px] text-ink-2"><b className="font-semibold text-ink">Offline demo mode is active.</b> Start <code className="md-inline-code">opensui serve</code> and refresh to use your real agents, threads, and approvals.</div>
         </div>
       )}
 
-      <div className="overflow-x-auto rounded-2xl bg-sunken p-1" role="tablist" aria-label="Settings categories" onKeyDown={onTabListKeyDown}>
-        <div className="flex min-w-max gap-1">
+      <div className="min-w-0 rounded-2xl bg-sunken p-1" role="tablist" aria-label="Settings categories" onKeyDown={onTabListKeyDown}>
+        <div className="grid grid-cols-2 gap-1 sm:flex sm:flex-wrap">
           {SETTINGS_CATEGORIES.map((item, index) => {
             const selected = category === item.key;
             return (
@@ -246,8 +246,9 @@ export function SettingsView() {
                 tabIndex={selected ? 0 : -1}
                 onClick={() => selectCategory(item.key)}
                 className={cx(
-                  'min-h-11 rounded-xl px-3.5 text-[13px] font-semibold whitespace-nowrap transition-colors md:min-h-10',
-                  selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:bg-hover hover:text-ink',
+                  'min-h-11 min-w-0 rounded-xl px-2.5 text-center text-[13px] leading-tight font-semibold whitespace-normal transition-colors md:min-h-10',
+                  index === SETTINGS_CATEGORIES.length - 1 && 'max-sm:col-span-2',
+                  selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-2 hover:bg-hover hover:text-ink',
                 )}
               >
                 {item.label}

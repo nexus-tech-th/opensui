@@ -6,11 +6,21 @@ export interface FolderNode {
   name: string;
   agentIds: string[];
   children: FolderNode[];
+  /** Viewer-created organisational folder, rather than a folder derived from a workspace path. */
+  custom?: boolean;
 }
 
 export interface FlatFolder {
   node: FolderNode;
   depth: number;
+  /** Folder names from the root down to this folder, used when sibling names are not unique. */
+  path: string[];
+}
+
+export interface CustomFolder {
+  id: string;
+  name: string;
+  parentId: string | null;
 }
 
 function sortFolderTree(nodes: FolderNode[]): FolderNode[] {
@@ -59,13 +69,35 @@ export function deriveWorkspaceFolders(agents: Agent[]): FolderNode[] {
   return sortFolderTree(roots);
 }
 
-export function flattenFolders(nodes: FolderNode[], depth = 0): FlatFolder[] {
-  return nodes.flatMap((node) => [{ node, depth }, ...flattenFolders(node.children, depth + 1)]);
+function flattenInto(nodes: FolderNode[], depth: number, parentPath: string[], output: FlatFolder[]): FlatFolder[] {
+  for (const node of nodes) {
+    const path = [...parentPath, node.name];
+    output.push({ node, depth, path });
+    flattenInto(node.children, depth + 1, path, output);
+  }
+  return output;
+}
+
+export function flattenFolders(nodes: FolderNode[]): FlatFolder[] {
+  return flattenInto(nodes, 0, [], []);
 }
 
 export function folderTreeDepth(nodes: FolderNode[]): number {
   if (nodes.length === 0) return 0;
   return Math.max(...nodes.map((node) => 1 + folderTreeDepth(node.children)));
+}
+
+export function findFolderById(nodes: FolderNode[], folderId: string): FolderNode | null {
+  for (const node of nodes) {
+    if (node.id === folderId) return node;
+    const child = findFolderById(node.children, folderId);
+    if (child) return child;
+  }
+  return null;
+}
+
+export function folderDepth(nodes: FolderNode[], folderId: string): number | null {
+  return flattenFolders(nodes).find(({ node }) => node.id === folderId)?.depth ?? null;
 }
 
 export function findFolderForAgent(nodes: FolderNode[], agentId: string): FolderNode | null {
@@ -75,6 +107,84 @@ export function findFolderForAgent(nodes: FolderNode[], agentId: string): Folder
     if (child) return child;
   }
   return null;
+}
+
+function cloneWithRenames(nodes: FolderNode[], renamedFolders: Record<string, string>): FolderNode[] {
+  return nodes.map((node) => ({
+    ...node,
+    name: renamedFolders[node.id]?.trim() || node.name,
+    agentIds: [...node.agentIds],
+    children: cloneWithRenames(node.children, renamedFolders),
+  }));
+}
+
+function indexFolderTree(nodes: FolderNode[], byId: Map<string, FolderNode>, depths: Map<string, number>, depth = 0): void {
+  for (const node of nodes) {
+    byId.set(node.id, node);
+    depths.set(node.id, depth);
+    indexFolderTree(node.children, byId, depths, depth + 1);
+  }
+}
+
+/**
+ * Apply viewer-owned organisational folders and display-name overrides without mutating the
+ * workspace-derived tree. Invalid or cyclic persisted customisation is ignored rather than
+ * allowed to break the roster; custom folders may occupy root, level two, or level three only.
+ */
+export function applyFolderCustomization(
+  nodes: FolderNode[],
+  customFolders: CustomFolder[],
+  renamedFolders: Record<string, string> = {},
+): FolderNode[] {
+  const roots = cloneWithRenames(nodes, renamedFolders);
+  const byId = new Map<string, FolderNode>();
+  const depths = new Map<string, number>();
+  indexFolderTree(roots, byId, depths);
+
+  const pending: CustomFolder[] = [];
+  const pendingIds = new Set<string>();
+  for (const folder of customFolders) {
+    if (!folder.id.trim() || !folder.name.trim() || byId.has(folder.id) || pendingIds.has(folder.id)) continue;
+    pendingIds.add(folder.id);
+    pending.push({ id: folder.id, name: folder.name.trim(), parentId: folder.parentId });
+  }
+
+  let progressed = true;
+  while (pending.length > 0 && progressed) {
+    progressed = false;
+    for (let index = 0; index < pending.length; index += 1) {
+      const folder = pending[index];
+      if (byId.has(folder.id)) {
+        pending.splice(index, 1);
+        index -= 1;
+        progressed = true;
+        continue;
+      }
+
+      const parent = folder.parentId ? byId.get(folder.parentId) : undefined;
+      if (folder.parentId && !parent) continue;
+      const parentDepth = parent ? depths.get(parent.id) ?? 0 : -1;
+      if (parentDepth >= 2) {
+        // A stale preference must never create a fourth nesting level.
+        pending.splice(index, 1);
+        index -= 1;
+        progressed = true;
+        continue;
+      }
+
+      const depth = parentDepth + 1;
+      const node: FolderNode = { id: folder.id, name: folder.name, agentIds: [], children: [], custom: true };
+      if (parent) parent.children.push(node);
+      else roots.push(node);
+      byId.set(node.id, node);
+      depths.set(node.id, depth);
+      pending.splice(index, 1);
+      index -= 1;
+      progressed = true;
+    }
+  }
+
+  return sortFolderTree(roots);
 }
 
 function cloneWithoutAgent(nodes: FolderNode[], agentId: string): { nodes: FolderNode[]; existed: boolean } {

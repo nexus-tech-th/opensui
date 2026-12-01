@@ -7,8 +7,8 @@ use opensui_connect::identity::{
 };
 use opensui_connect::pairing::{parse_pairing_qr_uri, PairingEngine, PairingSessionConfig};
 use opensui_connect::relay_client::{
-    BoxedConnectFuture, PairingApprovalHandler, RelayClient, RelayClientConfig, RelayPeerClient,
-    RelayRpcHandler,
+    BoxedConnectFuture, PairingApprovalDecision, PairingApprovalHandler, RelayClient,
+    RelayClientConfig, RelayPeerClient, RelayRpcHandler,
 };
 use opensui_connect::repo::ConnectRepository;
 use opensui_connect::ConnectError;
@@ -59,6 +59,7 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
     let relay_url = format!("ws://{addr}/ws");
 
     let database = Database::connect_in_memory().await.unwrap();
+    let control_plane_db = database.clone();
     let repository = ConnectRepository::new(database);
     let pairing_engine = Arc::new(PairingEngine::new());
     let host_identity = IdentityKeypair::generate();
@@ -80,17 +81,74 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
         Some(host_identity.noise_public_key_b64().as_str())
     );
 
+    let agent = control_plane_db
+        .create_agent(opensui_protocol::CreateAgentRequest {
+            name: "Live pairing test".into(),
+            role_title: "Orchestrator".into(),
+            execution_role: opensui_protocol::ExecutionRole::Orchestrator,
+            workspace_path: "/tmp/live-pairing-test".into(),
+            standing_instructions: String::new(),
+            droplet_config: opensui_protocol::SuiDropletConfig::default(),
+            primary_provider: "mock".into(),
+            primary_provider_instance_id: None,
+            primary_model: "mock-model".into(),
+            reasoning_effort: "medium".into(),
+            backup_models: vec![],
+            delegation_policy: opensui_protocol::DelegationPolicy::default(),
+            access_policy: opensui_protocol::AccessPolicy::AskFirst,
+            busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
+            handoff_token_cap: 8_000,
+            auto_compact_threshold_pct: 75,
+        })
+        .await
+        .unwrap();
+    let approval_item = control_plane_db
+        .create_attention_item_with_context(
+            &agent.id,
+            None,
+            None,
+            opensui_protocol::AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(serde_json::json!({
+                "type":"device_pairing",
+                "pairing_session_id":offer.session_id,
+                "device_id":"dev-live-companion",
+                "device_label":"Field Test iPhone",
+                "platform":"ios",
+                "requested_scopes":["rpc:read"],
+                "sas":"UNVERIFIED-PRE-HANDSHAKE"
+            })),
+        )
+        .await
+        .unwrap();
+
     let observed_host_sas = Arc::new(Mutex::new(None::<String>));
     let observed_device_ids = Arc::new(Mutex::new(Vec::<String>::new()));
     let approval_sas = Arc::clone(&observed_host_sas);
+    let approval_db = control_plane_db.clone();
+    let approval_attention_id = approval_item.id.clone();
     let pairing_approver: PairingApprovalHandler = Arc::new(move |request| {
         let approval_sas = Arc::clone(&approval_sas);
+        let approval_db = approval_db.clone();
+        let approval_attention_id = approval_attention_id.clone();
         Box::pin(async move {
             assert_eq!(request.requested_scopes, vec!["rpc:read".to_string()]);
             assert_eq!(request.sas.replace('-', "").len(), 8);
             *approval_sas.lock().unwrap() = Some(request.sas.clone());
-            Ok(true)
-        }) as BoxedConnectFuture<bool>
+            approval_db
+                .resolve_device_pairing_attention_item(
+                    &approval_attention_id,
+                    serde_json::json!({"choice":"Approve pairing"}),
+                )
+                .await
+                .unwrap();
+            Ok(PairingApprovalDecision {
+                approved: true,
+                attempt_id: Some(approval_attention_id),
+            })
+        }) as BoxedConnectFuture<PairingApprovalDecision>
     });
     let rpc_devices = Arc::clone(&observed_device_ids);
     let rpc_handler: RelayRpcHandler = Arc::new(move |device_id, plaintext| {
@@ -113,6 +171,7 @@ async fn relay_clients_complete_real_pairing_e2ee_rpc_and_reject_revoked_devices
         parent_scopes: parent_scopes.clone(),
         rpc_handler,
         pairing_approver,
+        pairing_enrollment_outcome: None,
         initial_reconnect_delay: Duration::from_millis(10),
         max_reconnect_delay: Duration::from_millis(50),
         max_reconnect_attempts: Some(3),

@@ -20,3 +20,7 @@ pub use projects_channels::{
     ResolvedPendingChannelActionTx, UpdateExternalChatGroupInput, UpsertExternalChatGroupInput,
 };
 pub use stream_batcher::{FlushedChunk, StreamBatcher};
+
+pub use repos::{attention_item_from_row, DevicePairingClaimCommitState, DevicePairingClaimRecovery};
+#[cfg(feature = "pairing-fault-injection")]
+pub use repos::DevicePairingCommitFault;

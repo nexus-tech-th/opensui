@@ -139,6 +139,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   const url = new URL(request.url);
+  // theme-boot.js is unversioned and runs before first paint: always prefer the network copy so a
+  // deploy that changes only this file is not masked by an older cached one.
+  if (url.origin === self.location.origin && url.pathname === '/theme-boot.js') {
+    event.respondWith(fetch(request).catch(async () => (await caches.match(request)) || Response.error()));
+    return;
+  }
   if (url.origin === self.location.origin && /\.(?:js|css|woff2?|png|svg|webp|ico|webmanifest)$/.test(url.pathname)) {
     event.respondWith(staticAsset(request));
   }

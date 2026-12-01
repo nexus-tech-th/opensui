@@ -113,6 +113,29 @@ function registryUpdatedAt(catalog: AcpRegistryCatalogDto): string | null {
   return textOrNull(catalog.last_synced_at) ?? textOrNull(catalog.fetched_at) ?? textOrNull(catalog.updated_at);
 }
 
+function verificationBadge(agent: RegistryAgentView): { text: string; tone: 'good' | 'warn'; title: string } | null {
+  if (!agent.installed) return null;
+  if (agent.checksumVerified) {
+    return {
+      text: 'SHA-256 verified',
+      tone: 'good',
+      title: 'The installed binary matched its upstream SHA-256 digest.',
+    };
+  }
+  if (agent.kinds.includes('binary')) {
+    return {
+      text: 'SHA-256 unverified',
+      tone: 'warn',
+      title: 'This installed binary does not have a verified upstream SHA-256 digest.',
+    };
+  }
+  return {
+    text: 'Launcher unverified',
+    tone: 'warn',
+    title: 'NPX and UVX entries are launcher packages, so no verified binary checksum is active.',
+  };
+}
+
 export function AcpRegistryPicker({ currentProvider, onUseAgent }: { currentProvider: string; onUseAgent: (providerId: string) => void }) {
   const { state, loadAcpRegistry, syncAcpRegistry, refreshWorkspace, notify } = useWorkspace();
   const [open, setOpen] = useState(false);
@@ -253,8 +276,8 @@ export function AcpRegistryPicker({ currentProvider, onUseAgent }: { currentProv
         <span className="flex min-w-0 items-center gap-2">
           <PackageSearch className="size-4 shrink-0 text-accent" aria-hidden />
           <span className="min-w-0">
-            <span className="block truncate text-[13px] font-semibold text-ink">Browse Official Zed ACP Registry (46+ Agents)</span>
-            <span className="block truncate text-[11px] text-ink-3">verified installs, upgrades, rollback, and one-click provider selection</span>
+            <span className="block truncate text-[13px] font-semibold text-ink">Browse the official Zed ACP registry</span>
+            <span className="block truncate text-[11px] text-ink-3">Verified installs, upgrades, rollback, and one-click provider selection</span>
           </span>
         </span>
         <ChevronDown className={cx('size-4 shrink-0 text-ink-3 transition-transform', open && 'rotate-180')} aria-hidden />
@@ -265,7 +288,7 @@ export function AcpRegistryPicker({ currentProvider, onUseAgent }: { currentProv
           {!live ? (
             <div className="inset p-3.5 text-sm text-ink-2" role="status">
               {state.connectionMode === 'demo'
-                ? 'Demo mode: the official registry is not downloaded here, and sync, install, auto-update, or rollback controls are inactive. Connect to the live daemon to browse the real 46+ agent catalog.'
+                ? 'Demo mode does not download the official registry. Sync, install, auto-update, and rollback controls stay inactive until you connect to the live daemon.'
                 : 'The official registry is available once this browser is connected to the live daemon.'}
             </div>
           ) : (
@@ -284,11 +307,11 @@ export function AcpRegistryPicker({ currentProvider, onUseAgent }: { currentProv
                 <div className="flex flex-wrap gap-1.5">
                   <button type="button" onClick={() => void runSync()} disabled={syncing || autoUpdating || actionBusy !== null} className="outline-button h-8 px-2.5 text-xs" aria-busy={syncing}>
                     <RefreshCw className={cx('size-3.5', syncing && 'animate-spin')} aria-hidden />
-                    {syncing ? 'Syncing…' : 'Sync Upstream Registry'}
+                    {syncing ? 'Syncing…' : 'Sync upstream registry'}
                   </button>
                   <button type="button" onClick={() => void runAutoUpdate()} disabled={syncing || autoUpdating || actionBusy !== null} className="outline-button h-8 px-2.5 text-xs" aria-busy={autoUpdating}>
                     <Download className={cx('size-3.5', autoUpdating && 'animate-bounce')} aria-hidden />
-                    {autoUpdating ? 'Updating…' : 'Auto-Update Installed'}
+                    {autoUpdating ? 'Updating…' : 'Auto-update installed'}
                   </button>
                 </div>
               </div>
@@ -382,6 +405,7 @@ export function AcpRegistryPicker({ currentProvider, onUseAgent }: { currentProv
                     const installBusy = actionBusy === `install:${agent.id}`;
                     const rollbackBusy = actionBusy === `rollback:${agent.id}`;
                     const selected = currentProvider === agent.providerId;
+                    const verification = verificationBadge(agent);
                     const installLabel = !agent.installed ? 'Install' : agent.updateAvailable ? 'Upgrade' : 'Reinstall';
                     const installBusyLabel = installLabel === 'Upgrade' ? 'Upgrading…' : installLabel === 'Reinstall' ? 'Reinstalling…' : 'Installing…';
                     return (
@@ -398,9 +422,11 @@ export function AcpRegistryPicker({ currentProvider, onUseAgent }: { currentProv
                               <span className="chip" data-tone={agent.installed ? 'good' : undefined}>
                                 {agent.installed ? `installed v${agent.installedVersion ?? 'unknown'}` : 'not installed'}
                               </span>
-                              <span className="chip" data-tone={agent.checksumVerified ? 'good' : 'warn'} title={agent.checksumVerified ? 'The installed binary matched its upstream SHA-256 digest.' : 'No verified binary checksum is active. NPX and UVX entries are launcher packages and remain honestly unverified.'}>
-                                {agent.checksumVerified ? 'SHA-256 verified' : 'unverified / npx-uvx'}
-                              </span>
+                              {verification && (
+                                <span className="chip" data-tone={verification.tone} title={verification.title}>
+                                  {verification.text}
+                                </span>
+                              )}
                               {agent.updateAvailable && <span className="chip" data-tone="accent">update available</span>}
                               {agent.overrideLabel && <span className="chip" data-tone="iris">{agent.overrideLabel}</span>}
                             </div>

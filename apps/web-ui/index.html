@@ -2,7 +2,8 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- resizes-content: the on-screen keyboard shrinks the layout, so the composer stays in view. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="theme-color" content="#f7f8fa" />
     <meta
       name="description"
@@ -12,6 +13,7 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <title>OpenSUI 水 — Sui Droplet Workspace</title>
+    <script vite-ignore src="/theme-boot.js"></script>
   </head>
   <body>
     <div id="root"></div>

@@ -56,13 +56,13 @@ describe('?mode=desk-pet', () => {
     const open = await screen.findByRole('button', { name: 'Open main window' });
     fireEvent.click(open);
     expect(vi.mocked(invokeTauri)).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(invokeTauri)).toHaveBeenLastCalledWith('open_main_window');
+    expect(vi.mocked(invokeTauri)).toHaveBeenLastCalledWith('open_main_window', { hash: '#/needs-you' });
 
     fireEvent.keyDown(open, { key: 'Enter' });
     expect(vi.mocked(invokeTauri)).toHaveBeenCalledTimes(2);
     fireEvent.keyUp(open, { key: ' ' });
     expect(vi.mocked(invokeTauri)).toHaveBeenCalledTimes(3);
-    expect(vi.mocked(invokeTauri)).toHaveBeenLastCalledWith('open_main_window');
+    expect(vi.mocked(invokeTauri)).toHaveBeenLastCalledWith('open_main_window', { hash: '#/needs-you' });
   });
 
   it('shows a counter pill, follows live events, and celebrates a cleared inbox', async () => {

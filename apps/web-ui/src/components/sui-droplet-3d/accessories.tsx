@@ -33,7 +33,7 @@ export function DropletHeadgearMesh({ shape, headgear, accentColor }: { shape: D
     const earY = spec.faceY + 0.24;
     const reach = radiusAt(shape, earY) + 0.045;
     // The band is a half ring stretched to clear the crown.
-    const rise = (top + 0.08 - earY) / reach;
+    const rise = (top + 0.05 - earY) / reach;
     return (
       <group position={[0, earY, 0]}>
         <mesh scale={[1, rise, 1]}>
@@ -92,8 +92,9 @@ export function DropletHeadgearMesh({ shape, headgear, accentColor }: { shape: D
     );
   }
 
+  // The antenna leans to one side: standing straight, its bulb was cut off by the avatar slot.
   return (
-    <group position={[0, top - 0.04, 0]}>
+    <group position={[0.03, top - 0.12, 0]} rotation={[0, 0, -0.88]}>
       <mesh position={[0, 0.11, 0]}>
         <capsuleGeometry args={[0.018, 0.18, 4, 10]} />
         <meshStandardMaterial transparent color="#64748b" metalness={0.55} roughness={0.28} />
@@ -106,11 +107,11 @@ export function DropletHeadgearMesh({ shape, headgear, accentColor }: { shape: D
   );
 }
 
-export function DropletEyewearMesh({ config, status }: { config: SuiDropletConfig; status: AgentStatus }) {
+export function DropletEyewearMesh({ config, status, compact = false }: { config: SuiDropletConfig; status: AgentStatus; compact?: boolean }) {
   const { shape, eyewear, accent_color: accent } = config;
   if (eyewear === 'none') return null;
   const spec = SHAPE_SPECS[shape];
-  const style = eyeStyle(config.resting_expression, status);
+  const style = eyeStyle(config.resting_expression, status, false, compact);
   const eyes = [getEyePlacement(shape, style, -1), getEyePlacement(shape, style, 1)];
   const height = spec.faceY + style.raise;
   const front = Math.max(eyes[0].patch.center.z, eyes[1].patch.center.z) + 0.13;
@@ -138,10 +139,12 @@ export function DropletEyewearMesh({ config, status }: { config: SuiDropletConfi
   // Shades and visors are curved bands that wrap the face at eye height.
   const wrap = Math.hypot(spread, front);
   const sweep = eyewear === 'pixel_shades' ? 1.14 : 1.42;
+  // Opaque shades hide the eyes completely: a sliver of eye under the rim looked like a glitch.
+  const shadeHeight = Math.max(0.2, Math.max(eyes[0].patch.center.y, eyes[1].patch.center.y) - height + style.height * spec.faceScale * 1.24);
   return (
     <group position={[0, height, 0]}>
       <mesh renderOrder={7}>
-        <cylinderGeometry args={[wrap, wrap, eyewear === 'pixel_shades' ? 0.2 : 0.25, 48, 1, true, -sweep / 2, sweep]} />
+        <cylinderGeometry args={[wrap, wrap, eyewear === 'pixel_shades' ? shadeHeight : 0.25, 48, 1, true, -sweep / 2, sweep]} />
         <meshPhysicalMaterial
           color={eyewear === 'pixel_shades' ? '#0b1220' : accent}
           emissive={eyewear === 'pixel_shades' ? '#000000' : accent}
@@ -155,7 +158,7 @@ export function DropletEyewearMesh({ config, status }: { config: SuiDropletConfi
           depthWrite={false}
         />
       </mesh>
-      <mesh position={[0, eyewear === 'pixel_shades' ? 0.1 : 0.125, 0]} renderOrder={8}>
+      <mesh position={[0, eyewear === 'pixel_shades' ? shadeHeight / 2 : 0.125, 0]} renderOrder={8}>
         <cylinderGeometry args={[wrap + 0.004, wrap + 0.004, 0.018, 48, 1, true, -sweep / 2, sweep]} />
         <meshBasicMaterial transparent color={eyewear === 'pixel_shades' ? '#7dd3fc' : '#ecfeff'} side={THREE.DoubleSide} />
       </mesh>
@@ -169,8 +172,8 @@ export function DragonFeatures({ accentColor }: { accentColor: string }) {
   return (
     <group>
       {[-1, 1].map((side) => (
-        <mesh key={side} position={[side * 0.36, top - 0.2, 0]} rotation={[0, 0, side * -0.46]}>
-          <capsuleGeometry args={[0.062, 0.2, 8, 18]} />
+        <mesh key={side} position={[side * 0.43, top - 0.17, 0]} rotation={[0, 0, side * -0.54]}>
+          <capsuleGeometry args={[0.078, 0.22, 8, 18]} />
           <meshPhysicalMaterial transparent color={accentColor} roughness={0.24} clearcoat={1} />
         </mesh>
       ))}

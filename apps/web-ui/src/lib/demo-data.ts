@@ -8,8 +8,6 @@ import type {
   InstalledApplication,
   ConnectDeviceDto,
   CreateAgentRequest,
-  ConnectPairCompleteRequest,
-  ConnectPairCompleteResponse,
   ConnectPairingSessionDto,
   ContextPackRequest,
   ContextPackResultDto,
@@ -1521,14 +1519,127 @@ export function createDemoForgePrGuide(prId: string): ForgePrGuideDto {
       {
         order: 3,
         title: 'Check evidence, then decide',
-        file_path: risky ? 'artifacts/ci/verification.md' : 'artifacts/auth/login-parity.md',
+        file_path: risky ? '.github/workflows/android-ci.yml' : 'feature/auth/src/test/java/LoginViewModelTest.kt',
         explanation: risky
           ? 'A clean-sandbox reproduction and bounded retry receipt are attached; no infinite self-healing loop ran.'
           : '42/42 unit tests, lint, screen recording, and hidden rollback checkpoint are attached. Approve if the hotspot looks right.',
       },
     ],
-  };
+    // The rich, diff-grounded projection a live daemon returns, so the demo guide shows the same
+    // evidence the daemon would: real hunks, full coverage, and the verification receipt.
+    ...(risky ? demoCiGuideEvidence : demoLoginGuideEvidence),
+  } as ForgePrGuideDto;
 }
+
+const demoLoginGuideEvidence = {
+  status: 'ready',
+  evidence_state: 'diff_grounded',
+  coverage_complete: true,
+  coverage: { changed_files: 4, covered_files: 4, generated_excluded: 0 },
+  head_sha: '7c1e9a4d2b',
+  diff_hunks: [
+    {
+      path: 'feature/auth/LoginViewModel.kt',
+      header: '@@ -18,6 +18,12 @@ class LoginViewModel',
+      lines: [
+        '     fun onSubmit(email: String, password: String) {',
+        '-        state = LoginState.Loading',
+        '+        if (state is LoginState.Loading) return',
+        '+        state = LoginState.Loading',
+        '         viewModelScope.launch {',
+        '-            state = repository.login(email, password).toState()',
+        '+            state = repository.login(email, password)',
+        '+                .fold(onSuccess = { LoginState.SignedIn(it) }, onFailure = { LoginState.Error(it.toMessage()) })',
+        '         }',
+        '     }',
+      ],
+    },
+    {
+      path: 'feature/auth/LoginScreen.kt',
+      header: '@@ -40,4 +40,9 @@ fun LoginScreen',
+      lines: [
+        '     PasswordField(value = password, onValueChange = onPassword)',
+        '+    if (state is LoginState.Error) {',
+        '+        ErrorBanner(message = state.message, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })',
+        '+    }',
+        '+    BiometricButton(enabled = canUseBiometrics, onClick = onBiometric)',
+        '     PrimaryButton(text = stringResource(R.string.sign_in), onClick = onSubmit)',
+      ],
+    },
+    {
+      path: 'feature/auth/src/main/res/values/strings.xml',
+      header: '@@ -4,3 +4,4 @@',
+      lines: [
+        '     <string name="sign_in">Sign in</string>',
+        '+    <string name="login_error_generic">We could not sign you in. Check your details and try again.</string>',
+        ' </resources>',
+      ],
+    },
+    {
+      path: 'feature/auth/src/test/java/LoginViewModelTest.kt',
+      header: '@@ -31,3 +31,12 @@ class LoginViewModelTest',
+      lines: [
+        '     @Test fun emitsLoadingThenSignedIn() = runTest { /* … */ }',
+        '+',
+        '+    @Test fun ignoresDoubleSubmitWhileLoading() = runTest {',
+        '+        viewModel.onSubmit("a@b.co", "pw")',
+        '+        viewModel.onSubmit("a@b.co", "pw")',
+        '+        assertEquals(1, repository.loginCalls)',
+        '+    }',
+        '+',
+        '+    @Test fun mapsFailureToErrorState() = runTest { /* … */ }',
+        ' }',
+      ],
+    },
+  ],
+  verification_proof: {
+    commands: [
+      { cmd: './gradlew testDebugUnitTest', status: 'passed', evidence: '42/42 tests passed in a clean worktree' },
+      { cmd: './gradlew lintDebug', status: 'passed', evidence: 'No new warnings' },
+    ],
+    ci_summary: { required_passing: 6, required_pending: 0, required_failed: 0 },
+    coverage_notes: 'Loading, error, biometric success and password fallback branches all have unit coverage.',
+    visual_evidence: [{ kind: 'screen recording', path: 'artifacts/auth/login-parity.mp4', caption: 'Login flow on a Pixel 8 emulator' }],
+  },
+};
+
+const demoCiGuideEvidence = {
+  status: 'ready',
+  evidence_state: 'diff_grounded',
+  coverage_complete: true,
+  coverage: { changed_files: 2, covered_files: 2, generated_excluded: 0 },
+  head_sha: 'b3d0f12e88',
+  diff_hunks: [
+    {
+      path: 'gradle/wrapper/gradle-wrapper.properties',
+      header: '@@ -1,5 +1,6 @@',
+      lines: [
+        ' distributionBase=GRADLE_USER_HOME',
+        '-distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-bin.zip',
+        '+distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10.2-bin.zip',
+        '+distributionSha256Sum=31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26',
+        ' zipStoreBase=GRADLE_USER_HOME',
+      ],
+    },
+    {
+      path: '.github/workflows/android-ci.yml',
+      header: '@@ -21,3 +21,4 @@ jobs:',
+      lines: [
+        '       - uses: gradle/actions/setup-gradle@v4',
+        '+        with: { validate-wrappers: true }',
+        '       - run: ./gradlew testDebugUnitTest --no-daemon',
+      ],
+    },
+  ],
+  verification_proof: {
+    commands: [
+      { cmd: './gradlew --version', status: 'passed', evidence: 'Gradle 8.10.2 from the pinned wrapper' },
+      { cmd: 'sha256sum gradle-8.10.2-bin.zip', status: 'passed', evidence: 'Matches distributionSha256Sum' },
+    ],
+    ci_summary: { required_passing: 4, required_pending: 0, required_failed: 1 },
+    coverage_notes: 'The instrumented emulator job still fails on the API 35 image; it looks unrelated to the wrapper pin but is not proven yet.',
+  },
+};
 
 export function createDemoSandboxCapabilities(): SandboxCapabilitiesDto {
   return {
@@ -1550,7 +1661,7 @@ export function createDemoConnectDevices(): ConnectDeviceDto[] {
       name: 'My Companion Phone',
       platform: 'ios',
       access_level: 'approve-and-review',
-      fingerprint: 'SAS 7F4A-9C2E-31D8',
+      fingerprint: 'demo-device-fingerprint-7F4A-9C2E-31D8',
       last_seen_at: minutesAgo(1),
       revoked: false,
     },
@@ -1559,7 +1670,7 @@ export function createDemoConnectDevices(): ConnectDeviceDto[] {
       name: 'MacBook Air',
       platform: 'macos',
       access_level: 'full-control-plane',
-      fingerprint: 'SAS B91E-04AF-D776',
+      fingerprint: 'demo-device-fingerprint-B91E-04AF-D776',
       last_seen_at: minutesAgo(18),
       revoked: false,
     },
@@ -1568,7 +1679,7 @@ export function createDemoConnectDevices(): ConnectDeviceDto[] {
       name: 'Old iPad',
       platform: 'ipados',
       access_level: 'read-only',
-      fingerprint: 'SAS 44C0-AA19-0E62',
+      fingerprint: 'demo-device-fingerprint-44C0-AA19-0E62',
       last_seen_at: minutesAgo(4320),
       revoked: true,
     },
@@ -1589,20 +1700,56 @@ export function createDemoPairingSession(deviceName = 'Companion device'): Conne
   };
 }
 
-export function createDemoPairingCompletion(request: ConnectPairCompleteRequest): ConnectPairCompleteResponse {
+export function demoDeviceIdForPairingSession(sessionId: string): string {
+  return `device_${sessionId.replace(/[^a-zA-Z0-9]+/g, '_')}`;
+}
+
+/** Offline demo copy of the daemon's pairing attention shape, clearly surfaced as a demo in the UI. */
+export function createDemoPairingAttention(sessionId: string, deviceName = 'My Companion Phone'): AttentionItem {
+  const label = deviceName.trim() || 'My Companion Phone';
+  const deviceId = demoDeviceIdForPairingSession(sessionId);
   const sas = groupPairingCode(crockfordBase32Code(PAIRING_CODE_LENGTH));
+  const createdAt = isoNow();
+  const expiresAt = new Date(Date.parse(createdAt) + 90_000).toISOString();
   return {
-    device: {
-      device_id: uid('device'),
-      name: request.device_name?.trim() || 'My Companion Phone',
-      platform: request.platform ?? 'ios',
-      access_level: 'task-delegate',
-      fingerprint: `DEMO ${sas}`,
-      last_seen_at: isoNow(),
-      revoked: false,
+    id: `att_pair_${sessionId}`,
+    agent_id: 'agent_kori',
+    thread_id: null,
+    delegated_task_id: null,
+    kind: 'DEVICE_PAIRING',
+    title: 'Approve remote device pairing',
+    summary: `Remote device \`${label}\` (${deviceId}) requests scopes task-delegate, read-only. Compare SAS \`${sas}\` on both devices before approving.`,
+    options: ['Approve pairing', 'Reject pairing'],
+    context: {
+      type: 'device_pairing',
+      pairing_session_id: sessionId,
+      device_id: deviceId,
+      device_label: label,
+      platform: 'ios',
+      requested_scopes: ['read-only', 'task-delegate'],
+      sas,
+      expires_at: expiresAt,
     },
-    sas_fingerprint: sas,
-    verified: true,
+    resolved_at: null,
+    resolution_payload: null,
+    created_at: createdAt,
+  };
+}
+
+/**
+ * Simulates the companion appearing only after the viewer approves the demo pairing request.
+ * It deliberately carries only the fields the real devices contract exposes.
+ */
+export function createDemoEnrolledConnectDevice(deviceId: string, deviceName = 'My Companion Phone'): ConnectDeviceDto {
+  return {
+    device_id: deviceId,
+    name: deviceName.trim() || 'My Companion Phone',
+    platform: 'ios',
+    access_level: 'task-delegate',
+    fingerprint: `demo-device-fingerprint-${crockfordBase32Code(12)}`,
+    last_seen_at: isoNow(),
+    trust_state: 'trusted',
+    revoked: false,
   };
 }
 

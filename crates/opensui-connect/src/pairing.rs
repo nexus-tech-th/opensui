@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -22,6 +23,79 @@ pub const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
 const CODE_LEN: usize = 12;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+
+/// Unicode format characters can reorder, hide, or visually splice remote-controlled display
+/// text even when a client technically renders it as a plain string.
+const VISUAL_FORMAT_CONTROL_RANGES: &[(char, char)] = &[
+    ('\u{00ad}', '\u{00ad}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061c}', '\u{061c}'),
+    ('\u{06dd}', '\u{06dd}'),
+    ('\u{070f}', '\u{070f}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08e2}', '\u{08e2}'),
+    ('\u{180e}', '\u{180e}'),
+    ('\u{200b}', '\u{200b}'),
+    ('\u{200e}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{fff9}', '\u{fffb}'),
+    ('\u{110bd}', '\u{110bd}'),
+    ('\u{110cd}', '\u{110cd}'),
+    ('\u{13430}', '\u{1343f}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0001}', '\u{e0001}'),
+    ('\u{e0020}', '\u{e007f}'),
+];
+
+fn canonical_pairing_metadata(value: &str) -> String {
+    value.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect()
+}
+
+fn contains_encoded_psk(fields: &[&str], encoded_psk: &str) -> bool {
+    let canonical = canonical_pairing_metadata(&fields.concat());
+    let mut variants = vec![encoded_psk.to_string()];
+    if let Ok(raw) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded_psk) {
+        variants.push(base64::engine::general_purpose::STANDARD.encode(raw));
+    }
+    variants.iter().map(|secret| canonical_pairing_metadata(secret)).any(|secret| canonical.contains(&secret))
+}
+
+fn is_visual_format_control(ch: char) -> bool {
+    VISUAL_FORMAT_CONTROL_RANGES
+        .iter()
+        .any(|(start, end)| ch >= *start && ch <= *end)
+}
+
+/// Human-readable device labels are remote-controlled input. Strip delimiters, Cc/Cf visual
+/// controls, bidi controls, and zero-width characters before approval display or durable
+/// enrollment; collapse whitespace and cap the result at `max_chars` Unicode scalar values. ZWJ/ZWNJ are preserved because they carry meaning in emoji and Thai/Indic text; callers enforce byte caps separately.
+pub fn sanitize_pairing_display_label(label: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in label.chars() {
+        if ch == '`' || ch.is_control() || is_visual_format_control(ch) {
+            pending_space = pending_space || ch.is_whitespace();
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRouteHint {
@@ -192,6 +266,9 @@ struct PairingSessionRecord {
     expires_at: DateTime<Utc>,
     requires_approval: bool,
     host_approved: bool,
+    winning_attention_id: Option<String>,
+    winning_claim_generation: Option<u64>,
+    next_claim_generation: u64,
     remaining_uses: u32,
     attempt_count: u32,
     consumed_at: Option<DateTime<Utc>>,
@@ -206,6 +283,7 @@ impl fmt::Debug for PairingSessionRecord {
             .field("expires_at", &self.expires_at)
             .field("requires_approval", &self.requires_approval)
             .field("host_approved", &self.host_approved)
+            .field("winning_attention_id", &self.winning_attention_id)
             .field("remaining_uses", &self.remaining_uses)
             .field("attempt_count", &self.attempt_count)
             .field("consumed_at", &self.consumed_at)
@@ -296,6 +374,9 @@ impl PairingEngine {
             expires_at,
             requires_approval: config.requires_approval,
             host_approved: false,
+            winning_attention_id: None,
+            winning_claim_generation: None,
+            next_claim_generation: 0,
             remaining_uses: 1,
             attempt_count: 0,
             consumed_at: None,
@@ -316,6 +397,117 @@ impl PairingEngine {
             expires_at,
             requires_approval: config.requires_approval,
         })
+    }
+
+    pub fn session_expires_at(&self, session_id: &str) -> ConnectResult<DateTime<Utc>> {
+        let guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get(session_id).ok_or(ConnectError::PairingNotFound)?;
+        Ok(session.expires_at)
+    }
+
+    /// Record the exact attention item that won the atomic pairing approval claim. The winner
+    /// is correlation metadata, not secret material, and is deliberately idempotent for the same
+    /// item because the HTTP claim path and the waiter both observe the approval boundary.
+    /// Record a pre-commit approval claim and return its unique generation. Unlike the
+    /// post-commit waiter confirmation, even a same-item overlapping claim validates usability
+    /// again and receives a new generation so stale rollback recovery cannot clear it.
+    pub fn claim_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<u64> {
+        if attention_id.trim().is_empty() {
+            return Err(ConnectError::InvalidInput("pairing winner attention id is empty".into()));
+        }
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get_mut(session_id).ok_or(ConnectError::PairingNotFound)?;
+        if session.winning_attention_id.as_deref().is_some_and(|existing| existing != attention_id) {
+            return Err(ConnectError::PairingConsumed);
+        }
+        ensure_attempt_allowed(session, Utc::now())?;
+        if session.host_approved {
+            return Err(ConnectError::PairingConsumed);
+        }
+        session.next_claim_generation += 1;
+        let generation = session.next_claim_generation;
+        session.winning_attention_id = Some(attention_id.to_string());
+        session.winning_claim_generation = Some(generation);
+        Ok(generation)
+    }
+
+    /// Confirm the durable winner observed by a post-commit waiter. Repetition is harmless here:
+    /// the database commit is already the authority, and this path only synchronizes causality.
+    pub fn record_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<()> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get_mut(session_id).ok_or(ConnectError::PairingNotFound)?;
+        if let Some(existing) = session.winning_attention_id.as_deref() {
+            if existing == attention_id { return Ok(()); }
+            return Err(ConnectError::PairingConsumed);
+        }
+        session.winning_attention_id = Some(attention_id.to_string());
+        Ok(())
+    }
+
+    pub fn pairing_winner(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .expect("pairing sessions lock")
+            .get(session_id)
+            .and_then(|session| session.winning_attention_id.clone())
+    }
+
+    /// Read-only causality introspection retained for diagnostics. Writers must use
+    /// `invalidate_session_for_waiter_drop`; using this check followed by a separate invalidation
+    /// would reopen the race the atomic method exists to close.
+    pub fn waiter_drop_invalidates_session(&self, session_id: &str, attention_id: &str) -> bool {
+        let guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get(session_id) else {
+            return false;
+        };
+        match session.winning_attention_id.as_deref() {
+            Some(winner) => winner == attention_id,
+            None => true,
+        }
+    }
+
+    /// Atomically decide waiter-drop causality and invalidate while holding the session mutex.
+    /// Recording a winner uses the same mutex, so a drop cannot observe "no winner" and then burn
+    /// the session after the winning claim has already been recorded. Returns whether this drop
+    /// was causal and therefore invalidated the session.
+    pub fn invalidate_session_for_waiter_drop(&self, session_id: &str, attention_id: &str) -> bool {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get_mut(session_id) else {
+            return false;
+        };
+        let causal = match session.winning_attention_id.as_deref() {
+            Some(winner) => winner == attention_id,
+            None => true,
+        };
+        if causal {
+            session.consumed_at.get_or_insert_with(Utc::now);
+            session.remaining_uses = 0;
+        }
+        causal
+    }
+
+    /// Clear only the exact winner recorded by an approval claim whose database commit is known
+    /// not to have landed. Ambiguous commit outcomes must invalidate instead of calling this.
+    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str, generation: u64) -> bool {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let Some(session) = guard.get_mut(session_id) else { return false; };
+        if session.winning_attention_id.as_deref() != Some(attention_id)
+            || session.winning_claim_generation != Some(generation)
+        {
+            return false;
+        }
+        session.winning_attention_id = None;
+        session.winning_claim_generation = None;
+        true
+    }
+
+    /// Invalidate a one-time pairing session when its approval is rejected, expires, or its
+    /// handshake waiter disappears. A copied PSK is therefore worthless after the first outcome.
+    pub fn invalidate_session(&self, session_id: &str) {
+        if let Some(session) = self.sessions.lock().expect("pairing sessions lock").get_mut(session_id) {
+            session.consumed_at.get_or_insert_with(Utc::now);
+            session.remaining_uses = 0;
+        }
     }
 
     pub fn status(&self, session_id: &str) -> ConnectResult<PairingSessionStatus> {
@@ -396,7 +588,8 @@ impl PairingEngine {
             || input.device.device_id.len() > 128
             || input.device.device_id.chars().any(char::is_control)
             || input.device.label.trim().is_empty()
-            || input.device.label.len() > 120
+            || input.device.label.len() > 480
+            || input.device.label.chars().count() > 120
             || input.device.app_version.trim().is_empty()
             || input.device.app_version.len() > 64
         {
@@ -463,12 +656,32 @@ impl PairingEngine {
         issuer: &IdentityKeypair,
         input: RemoteNoiseEnrollmentInput,
     ) -> ConnectResult<RemoteNoiseEnrollment> {
+        let mut input = input;
+        input.device.label = sanitize_pairing_display_label(&input.device.label, 120);
+        if !input.pairing_session_id.trim().is_empty() {
+            if let Ok(psk) = self.noise_psk_for_session(&input.pairing_session_id) {
+                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psk.as_bytes());
+                let scope_refs: Vec<&str> = input.requested_scopes.iter().map(String::as_str).collect();
+                let mut fields = vec![
+                    input.device.device_id.as_str(),
+                    input.device.label.as_str(),
+                    input.device.app_version.as_str(),
+                ];
+                fields.extend(scope_refs);
+                if contains_encoded_psk(&fields, &encoded) {
+                    return Err(ConnectError::InvalidInput(
+                        "remote enrollment metadata contains live pairing material".to_string(),
+                    ));
+                }
+            }
+        }
         if input.pairing_session_id.trim().is_empty()
             || input.device.device_id.trim().is_empty()
             || input.device.device_id.len() > 128
             || input.device.device_id.chars().any(char::is_control)
             || input.device.label.trim().is_empty()
-            || input.device.label.len() > 120
+            || input.device.label.len() > 480
+            || input.device.label.chars().count() > 120
             || input.device.app_version.trim().is_empty()
             || input.device.app_version.len() > 64
         {
@@ -821,6 +1034,29 @@ mod tests {
     }
 
     #[test]
+    fn remote_app_version_cannot_embed_exact_or_grouped_live_psk() {
+        let engine=PairingEngine::new();
+        let offer=engine.create_session(PairingSessionConfig::new("env","fp")).unwrap();
+        let encoded=URL_SAFE_NO_PAD.encode(offer.psk.as_bytes());
+        for version in [encoded.clone(), encoded.chars().collect::<Vec<_>>().chunks(4).map(|c|c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")] {
+            let input=RemoteNoiseEnrollmentInput{pairing_session_id:offer.session_id.clone(),environment_id:"env".into(),device:DeviceIdentityV1{device_id:"dev".into(),label:"Phone".into(),platform:DevicePlatform::Android,app_version:version,noise_public_key:"noise".into(),signing_public_key:"sign".into()},requested_scopes:vec!["read-only".into()],parent_scopes:vec!["read-only".into()],transcript_hash:[0;32],handshake_sas:"x".into(),host_approved_sas:"x".into(),device_expires_at:None};
+            assert!(engine.complete_remote_noise_enrollment(&IdentityKeypair::generate(),input).is_err());
+        }
+    }
+
+    #[test]
+    fn unicode16_format_controls_and_joiners_are_handled() {
+        for (start, end) in VISUAL_FORMAT_CONTROL_RANGES {
+            for ch in [*start, *end] {
+                assert_eq!(sanitize_pairing_display_label(&format!("a{ch}b"), 60), "ab", "format control U+{:04X} survived", ch as u32);
+            }
+        }
+        let family = sanitize_pairing_display_label("family phone 👨\u{200d}👩\u{200d}👧\u{200d}👦", 60);
+        assert!(family.contains('\u{200d}'));
+        assert_eq!(sanitize_pairing_display_label("a\u{200c}b", 60), "a\u{200c}b");
+    }
+
+    #[test]
     fn pairing_attempts_are_capped() {
         let engine = PairingEngine::new();
         let offer = engine.create_session(config()).unwrap();
@@ -874,13 +1110,16 @@ mod tests {
         let device_identity = IdentityKeypair::generate();
         let offer = engine.create_session(config()).unwrap();
         let transcript = [9u8; 32];
+        let mut input = remote_input(&offer, &device_identity, transcript);
+        input.device.label = format!("Rem\u{202e}o\u{200b}te `phone` {}", "x".repeat(140));
         let enrollment = engine
-            .complete_remote_noise_enrollment(
-                &issuer,
-                remote_input(&offer, &device_identity, transcript),
-            )
+            .complete_remote_noise_enrollment(&issuer, input)
             .unwrap();
         assert_eq!(enrollment.new_device.paired_via, "remote-noise-xxpsk3");
+        assert!(!enrollment.new_device.label.contains('\u{202e}'));
+        assert!(!enrollment.new_device.label.contains('\u{200b}'));
+        assert!(!enrollment.new_device.label.contains('`'));
+        assert!(enrollment.new_device.label.chars().count() <= 120);
         assert_eq!(
             enrollment.new_device.noise_public_key,
             device_identity.noise_public_key_b64()
@@ -933,4 +1172,26 @@ mod tests {
             PairingSessionStatus::Pending
         );
     }
+
+    #[test]
+    fn overlapping_same_item_claim_rollback_clears_only_own_generation() {
+        let engine = PairingEngine::new();
+        let offer = engine.create_session(config()).unwrap();
+        let first = engine
+            .claim_pairing_winner(&offer.session_id, "att_same")
+            .unwrap();
+        let second = engine
+            .claim_pairing_winner(&offer.session_id, "att_same")
+            .unwrap();
+        assert_ne!(first, second);
+        assert!(!engine.clear_pairing_winner_if_exact(&offer.session_id, "att_same", first));
+        assert_eq!(
+            engine.pairing_winner(&offer.session_id).as_deref(),
+            Some("att_same"),
+            "the overlapping retry generation must survive the stale rollback"
+        );
+        engine.approve_on_host(&offer.session_id).unwrap();
+        engine.consume(&offer.session_id).unwrap();
+    }
+
 }

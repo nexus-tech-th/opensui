@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { PrGuide } from '../../components/review/PrGuide';
 import { createDemoPendingChannelActions, createDemoProjects } from '../../lib/demo-data';
@@ -47,16 +47,14 @@ describe('interactive private secret request cards', () => {
     await renderInbox();
 
     expect(await screen.findByText('Deploy token')).toBeTruthy();
-    expect(screen.getByText(/Delivered straight to the encrypted daemon vault/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Deliver to Vault' }).classList.contains('min-h-11')).toBe(true);
-    expect(screen.getByRole('button', { name: 'Decline / Cancel' }).classList.contains('min-h-11')).toBe(true);
-    expect(screen.getByRole('button', { name: 'Show secret' }).classList.contains('size-11')).toBe(true);
+    expect(screen.getByText(/Write-only delivery to the encrypted daemon vault/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Deliver to vault' }).classList.contains('min-h-11')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Decline request' }).classList.contains('min-h-11')).toBe(true);
+    expect(screen.queryByRole('button', { name: /show secret|hide secret/i })).toBeNull();
     const input = screen.getByLabelText(/Secret value for Deploy token/);
     expect(input.getAttribute('type')).toBe('password');
-    fireEvent.click(screen.getByRole('button', { name: 'Show secret' }));
-    expect(input.getAttribute('type')).toBe('text');
-    fireEvent.click(screen.getByRole('button', { name: 'Hide secret' }));
-    expect(input.getAttribute('type')).toBe('password');
+    expect(input.getAttribute('placeholder')).toContain('Write-only');
+    expect(screen.getByText(/this page cannot show the value back/i)).toBeTruthy();
   });
 
   it('fulfills through the secret-request endpoint, clears immediately, and only shows the opaque receipt', async () => {
@@ -73,7 +71,7 @@ describe('interactive private secret request cards', () => {
     await renderInbox();
     const input = await screen.findByLabelText(/Secret value for Deploy token/);
     fireEvent.change(input, { target: { value: 'correct horse battery staple' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Deliver to Vault' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Deliver to vault' }));
 
     expect((input as HTMLInputElement).value).toBe('');
     await screen.findByText(/sec_vault_receipt/);
@@ -91,7 +89,7 @@ describe('interactive private secret request cards', () => {
     await renderInbox();
     const input = await screen.findByLabelText(/Secret value for Deploy token/);
     fireEvent.change(input, { target: { value: '  abc  ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Deliver to Vault' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Deliver to vault' }));
 
     expect((input as HTMLInputElement).value).toBe('');
     expect(await screen.findByText(/at least 6 non-whitespace bytes/)).toBeTruthy();
@@ -109,7 +107,7 @@ describe('interactive private secret request cards', () => {
     await renderInbox();
     const input = await screen.findByLabelText(/Secret value for Deploy token/);
     fireEvent.change(input, { target: { value: secret } });
-    fireEvent.click(screen.getByRole('button', { name: 'Deliver to Vault' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Deliver to vault' }));
 
     expect((await screen.findAllByText(/rejected the secret/i)).length).toBeGreaterThan(0);
     expect(document.body.textContent).not.toContain('BEGIN PRIVATE KEY');
@@ -127,7 +125,7 @@ describe('interactive private secret request cards', () => {
     });
 
     await renderInbox();
-    fireEvent.click(await screen.findByRole('button', { name: 'Decline / Cancel' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Decline request' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/secrets/requests/secret_req_1/cancel')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/secrets/requests/secret_req_1/cancel')[0].body).toEqual({});
@@ -226,7 +224,7 @@ describe('honest 60-second PR guide', () => {
   it('renders ready evidence and syntax-tinted diff lines in a horizontally contained viewer', () => {
     const { container } = render(<PrGuide guide={readyGuide} />);
 
-    expect(screen.getByText('ready · real git diff + citations')).toBeTruthy();
+    expect(screen.getByText('ready · real git diff')).toBeTruthy();
     expect(screen.getByText('@@ -10,3 +10,4 @@')).toBeTruthy();
     expect(container.querySelector('[data-diff-line="add"]')?.textContent).toContain('+return stableSort(items);');
     expect(container.querySelector('[data-diff-line="remove"]')?.textContent).toContain('-return items;');
@@ -284,13 +282,14 @@ describe('honest 60-second PR guide', () => {
     const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', diff_hunks: [] };
     const { rerender } = render(<PrGuide guide={degradedGuide} />);
 
-    expect(screen.getByText('degraded — real diff unavailable; inspect source before approving')).toBeTruthy();
+    expect(screen.getByText('degraded evidence')).toBeTruthy();
+    expect(screen.getByText(/Real diff or coverage evidence is incomplete\. Inspect the source diff before approving\./)).toBeTruthy();
     expect(screen.queryByText('ready · real git diff + citations')).toBeNull();
 
     // A daemon claiming status=ready with neither diff hunks nor line citations must degrade honestly.
     const emptyReady = { ...readyGuide, diff_hunks: [], stops: [] };
     rerender(<PrGuide guide={emptyReady} />);
-    expect(screen.getByText('degraded — real diff unavailable; inspect source before approving')).toBeTruthy();
+    expect(screen.getByText('degraded evidence')).toBeTruthy();
 
     // A daemon with citations only (no inline diff hunks) must label itself honestly without claiming inline hunks.
     const citationsOnly = {
@@ -327,15 +326,15 @@ describe('honest 60-second PR guide', () => {
     }));
 
     const harness = await renderInbox();
-    fireEvent.click(await screen.findByRole('button', { name: /ดู 60s Review Guide/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Initial stale summary')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
     expect(await screen.findByText('Persisted regenerated summary')).toBeTruthy();
 
     // Collapsing and re-opening (remounting PrGuide) must read the persisted regenerated guide from workspace state.
-    fireEvent.click(screen.getByRole('button', { name: /ดู 60s Review Guide/ }));
-    fireEvent.click(screen.getByRole('button', { name: /ดู 60s Review Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Persisted regenerated summary')).toBeTruthy();
     expect(harness.value().state.prGuidesById.pr_live_7?.summary).toBe('Persisted regenerated summary');
   });
@@ -353,7 +352,7 @@ describe('honest 60-second PR guide', () => {
     }));
 
     render(<PrGuide guide={degradedGuide} />);
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
 
     expect(await screen.findByText('Embedded regenerated summary')).toBeTruthy();
     expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(0);
@@ -372,7 +371,7 @@ describe('honest 60-second PR guide', () => {
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(regeneratedGuide));
 
     render(<PrGuide guide={degradedGuide} />);
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate guide/ }));
 
     expect(await screen.findByText('Regenerated guide summary')).toBeTruthy();
     expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/guide/regenerate')).toHaveLength(1);
@@ -440,6 +439,93 @@ describe('one-thumb inbox filtering', () => {
 });
 
 
+describe('inbox safety and keyboard recovery', () => {
+  it('keeps the guide as a client-side disclosure while sending the original approve wire choice', async () => {
+    daemon.data.forgePrs = [];
+    daemon.data.attention = [
+      attention({ id: 'att_diff', kind: 'DIFF_APPROVAL', title: 'Review the checkout diff', options: ['Approve & Open PR', 'ดู 60s Review Guide', 'Request Changes'] }),
+    ];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('POST /api/attention/att_diff/resolve', () => json({ resolved: true }));
+
+    await renderInbox();
+    const guideButtons = screen.getAllByRole('button', { name: '60s review guide' });
+    expect(guideButtons).toHaveLength(1);
+    expect(document.body.textContent).not.toContain('ดู 60s Review Guide');
+    expect(screen.getByRole('button', { name: 'Approve and open PR' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Request changes' })).toBeTruthy();
+
+    fireEvent.click(guideButtons[0]);
+    expect(daemon.callsTo('POST', '/api/attention/att_diff/resolve')).toHaveLength(0);
+    expect(screen.getByText('scan the diffstat and files touched')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve and open PR' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/attention/att_diff/resolve')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/attention/att_diff/resolve')[0].body).toEqual({ choice: 'Approve & Open PR' });
+  });
+
+  it('moves focus to the next card after the focused approval resolves', async () => {
+    daemon.data.forgePrs = [];
+    daemon.data.attention = [
+      attention({ id: 'att_first', title: 'First approval', options: ['Approve'] }),
+      attention({ id: 'att_second', kind: 'BUILD_BLOCKER', title: 'Second blocker', options: ['Retry'] }),
+    ];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('POST /api/attention/att_first/resolve', () => json({ resolved: true }));
+
+    await renderInbox();
+    const firstCard = document.querySelector('[data-attention-id="att_first"]') as HTMLElement;
+    const approve = within(firstCard).getByRole('button', { name: 'Approve' });
+    approve.focus();
+    fireEvent.click(approve);
+
+    await waitFor(() => expect(screen.queryByText('First approval')).toBeNull());
+    await waitFor(() => expect((document.activeElement as HTMLElement | null)?.dataset.inboxCard).toBe('attention:att_second'));
+  });
+
+  it('warns honestly when a tracked PR has failing checks without disabling approval', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest({ checks_state: 'failing' })];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+
+    await renderInbox();
+    // One caution, from the shared decision control, so chat and the inbox say the same thing.
+    expect(await screen.findByText(/checks are failing — approval does not make this safe to merge\./i)).toBeTruthy();
+    expect(screen.getAllByText(/checks are failing/i)).toHaveLength(1);
+    expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('normalizes command approval copy and keeps the risky action visually guarded', async () => {
+    daemon.data.forgePrs = [];
+    daemon.data.attention = [attention({ id: 'att_cmd', kind: 'COMMAND_APPROVAL', title: 'Run a privileged command?', options: ['Approve and run', 'Deny'] })];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+
+    await renderInbox();
+    const approve = await screen.findByRole('button', { name: 'Approve and run' });
+    expect(approve.dataset.tone).toBe('warn');
+    expect(approve.className).not.toContain('cute-button');
+    expect(screen.getByRole('button', { name: 'Reject' }).dataset.tone).toBe('bad');
+    expect(screen.getByText(/Read all of it before you approve it/)).toBeTruthy();
+  });
+
+  it('focuses the track PR input on open and returns focus to the disclosure on Escape', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    await renderInbox();
+
+    const disclosure = screen.getByRole('button', { name: 'Track PR' });
+    fireEvent.click(disclosure);
+    const input = await screen.findByLabelText(/Pull request URL or owner/);
+    expect(document.activeElement).toBe(input);
+
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByLabelText(/Pull request URL or owner/)).toBeNull();
+    expect(document.activeElement).toBe(disclosure);
+  });
+});
+
+
 describe('LINE project confirmations', () => {
   it('deduplicates the generic attention card when the interactive LINE action owns it', async () => {
     daemon.data.forgePrs = [];
@@ -460,7 +546,7 @@ describe('LINE project confirmations', () => {
     expect(screen.queryByText('Generic duplicate picker attention')).toBeNull();
   });
 
-  it('surfaces a pending LINE picker with project override and two-way Approve & Start resolution', async () => {
+  it('surfaces a pending LINE picker with project override and two-way Approve and start resolution', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [];
     daemon.on('GET /api/secrets/requests', () => json([]));
@@ -474,7 +560,7 @@ describe('LINE project confirmations', () => {
     const picker = screen.getByLabelText('Project for LINE action line_action_pick') as HTMLSelectElement;
     expect(picker.value).toBe('proj_ops');
     fireEvent.change(picker, { target: { value: 'proj_parity' } });
-    fireEvent.click(screen.getByRole('button', { name: /Approve & Start/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Approve and start/ }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_pick/resolve')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/channels/actions/line_action_pick/resolve')[0].body).toEqual({
@@ -483,6 +569,32 @@ describe('LINE project confirmations', () => {
     });
     await waitFor(() => expect(screen.queryByText(/@mizu please start the checkout investigation./)).toBeNull());
   });
+  it('disables every LINE approval while one is resolving, like the Projects banner', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.data.projects = structuredClone(createDemoProjects());
+    daemon.data.pendingChannelActions = structuredClone(createDemoPendingChannelActions());
+    let release: () => void = () => undefined;
+    daemon.on('POST /api/channels/actions/line_action_pick/resolve', () => new Promise<Response>((resolve) => {
+      release = () => resolve(json({ ok: true }));
+    }));
+
+    await renderInbox();
+    await screen.findByText(/@mizu please start the checkout investigation./);
+    const approves = screen.getAllByRole('button', { name: /Approve and start/ });
+    expect(approves.length).toBeGreaterThan(1);
+    fireEvent.click(approves[0]);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_pick/resolve')).toHaveLength(1));
+
+    // Only the resolving card says "Approving…", but no other LINE approval looks clickable meanwhile.
+    expect(screen.getAllByRole('button', { name: /Approving…/ })).toHaveLength(1);
+    for (const button of screen.getAllByRole('button', { name: /Approve and start|Approving…/ })) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+    }
+    release();
+  });
+
   it('tracks a pull request manually from either URL syntax through the forge API', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [];
@@ -490,9 +602,8 @@ describe('LINE project confirmations', () => {
     await renderInbox();
 
     fireEvent.click(screen.getByRole('button', { name: /Track PR/ }));
-    fireEvent.change(screen.getByLabelText(/Pull request URL or owner/), { target: { value: 'https://github.com/dev/service-api/pull/42' } });
-    const buttons = screen.getAllByRole('button', { name: /^Track PR$/ });
-    fireEvent.click(buttons[buttons.length - 1]);
+    fireEvent.change(screen.getByLabelText(/Pull request URL or owner/), { target: { value: 'https://user:token@github.com/dev/service-api/pull/42?utm_source=secret#fragment' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Start tracking' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/forge/prs')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/forge/prs')[0].body).toMatchObject({
@@ -500,6 +611,61 @@ describe('LINE project confirmations', () => {
       number: 42,
       url: 'https://github.com/dev/service-api/pull/42',
     });
+  });
+
+
+  it('renders daemon pairing approvals as guarded approval cards, never as secret requests', async () => {
+    daemon.data.attention = [attention({
+      id: 'att_pairing_inbox',
+      kind: 'DEVICE_PAIRING',
+      thread_id: null,
+      title: 'Approve remote device pairing',
+      summary: 'Remote device `Pocket Phone` (dev_pair) requests scopes task-delegate. Compare SAS `AAAA-BBBB-CCCC` on both devices before approving.',
+      context: { type: 'device_pairing', pairing_session_id: 'sess_pair', device_id: 'dev_pair', device_label: 'Pocket Phone', platform: 'android', requested_scopes: ['task-delegate'], sas: 'AAAA-BBBB-CCCC', expires_at: new Date(Date.now() + 90_000).toISOString() },
+      options: ['Approve pairing', 'Reject pairing'],
+      created_at: new Date().toISOString(),
+    })];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    await renderInbox();
+
+    const card = (await screen.findByText('Approve remote device pairing')).closest('article')!;
+    expect(within(card).getByText('Device pairing')).toBeTruthy();
+    expect(within(card).getByText('AAAA-BBBB-CCCC')).toBeTruthy();
+    expect(within(card).getByText(/About 1:30 left/)).toBeTruthy();
+    expect(within(card).queryByLabelText(/Secret value for/)).toBeNull();
+    expect(within(card).queryByText(/vault/i)).toBeNull();
+    expect(within(card).queryByText(/Never type or paste passwords, tokens, or keys here/)).toBeNull();
+
+    const approve = within(card).getByRole('button', { name: 'Approve pairing' });
+    const warning = document.getElementById(approve.getAttribute('aria-describedby')!);
+    expect(warning?.textContent).toContain('Approve only if the code on your phone matches exactly');
+    expect(approve.className).toContain('outline-button');
+    expect(approve.className).not.toContain('cute-button');
+    fireEvent.click(approve);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/attention/att_pairing_inbox/resolve')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/attention/att_pairing_inbox/resolve')[0].rawBody).toBe('{"choice":"Approve pairing"}');
+  });
+
+  it('shows expired inbox pairing requests with only a Dismiss action that rejects them', async () => {
+    daemon.data.attention = [attention({
+      id: 'att_pairing_expired',
+      kind: 'SECRET_REQUEST',
+      thread_id: null,
+      title: 'Approve remote device pairing',
+      summary: 'Remote device `Old Phone` (dev_old) requests scopes read-only. Compare SAS `DDDD-EEEE-FFFF` on both devices before approving.',
+      options: ['Approve pairing', 'Reject pairing'],
+      created_at: new Date(Date.now() - 91_000).toISOString(),
+    })];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    await renderInbox();
+
+    const card = (await screen.findByText('Approve remote device pairing')).closest('article')!;
+    expect(within(card).getByText('The daemon stopped waiting and rejected this pairing; start a new session to try again')).toBeTruthy();
+    expect(within(card).queryByRole('button', { name: 'Approve pairing' })).toBeNull();
+    expect(within(card).queryByRole('button', { name: 'Reject pairing' })).toBeNull();
+    fireEvent.click(within(card).getByRole('button', { name: 'Dismiss' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/attention/att_pairing_expired/resolve')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/attention/att_pairing_expired/resolve')[0].rawBody).toBe('{"choice":"Reject pairing"}');
   });
 
 

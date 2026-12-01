@@ -1,8 +1,10 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { useRef } from 'react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import { CommandPalette } from './CommandPalette';
 import { LeftRail } from './layout/LeftRail';
-import { installFakeDaemon, json, renderWithWorkspace, thread, type FakeDaemon } from '../test/fake-daemon';
+import { agent, installFakeDaemon, json, renderWithWorkspace, text, thread, type FakeDaemon } from '../test/fake-daemon';
 
 let daemon: FakeDaemon;
 
@@ -30,7 +32,7 @@ describe('CommandPalette', () => {
   it('opens from the desktop rail search button', async () => {
     const harness = renderWithWorkspace(<><LeftRail /><CommandPalette /></>);
     await harness.ready('live');
-    fireEvent.click(screen.getByRole('button', { name: 'Search or command (⌘K)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Search or command' }));
     expect(await screen.findByRole('dialog', { name: 'Command palette' })).toBeTruthy();
   });
 
@@ -56,7 +58,7 @@ describe('CommandPalette', () => {
 
     await openPalette();
     fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'line oa' } });
-    expect(await screen.findByText('LINE OA Channel Settings')).toBeTruthy();
+    expect(await screen.findByText('LINE OA channel settings')).toBeTruthy();
     fireEvent.keyDown(window, { key: 'Enter' });
     await waitFor(() => expect(harness.value().state.activeView).toBe('settings'));
   });
@@ -125,6 +127,157 @@ describe('CommandPalette', () => {
     expect(harness.value().state.selectedThreadId).toBe('thread_remote');
     expect(harness.value().state.selectedAgentId).toBe(remote.agent_id);
     expect(harness.value().state.threads.some((item) => item.id === remote.id)).toBe(true);
+  });
+
+  it('groups the empty state and remembers recent choices without duplicating them', async () => {
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    expect(screen.getByText('Go to')).toBeTruthy();
+    expect(screen.getByText('Droplets')).toBeTruthy();
+    expect(screen.getByText('Quick actions')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'rin' } });
+    fireEvent.keyDown(window, { key: 'Enter' });
+    expect(harness.value().state.selectedAgentId).toBe('live_agent');
+
+    await openPalette();
+    expect(screen.getByText('Recent')).toBeTruthy();
+    const recentHeading = document.getElementById('palette-group-recent');
+    expect(recentHeading).toBeTruthy();
+    const recentGroup = recentHeading?.parentElement;
+    expect(recentGroup).toBeTruthy();
+    expect(within(recentGroup as HTMLElement).getByText('Rin')).toBeTruthy();
+    expect(screen.getAllByText('Rin')).toHaveLength(1);
+  });
+
+  it('shows a warm empty state when nothing matches', async () => {
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'zzzzzz' } });
+    expect(await screen.findByText('No matches found')).toBeTruthy();
+    expect(screen.getByText('Try a droplet, thread, view, or action.')).toBeTruthy();
+  });
+
+  it('marks live-only actions disabled in demo mode instead of pretending they can run', async () => {
+    daemon.setOffline(true);
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('demo');
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'probe quota' } });
+
+    const title = await screen.findByText('Probe quota now');
+    const row = title.closest('button');
+    expect(row?.disabled).toBe(true);
+    expect(row?.getAttribute('aria-selected')).toBe('false');
+    expect(within(row as HTMLElement).getByText('Live only')).toBeTruthy();
+  });
+
+  it('surfaces backend search failure without hiding local results', async () => {
+    daemon.on('GET /api/threads/search', () => text('search unavailable', 500));
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'rin' } });
+
+    expect(await screen.findByText('Backend thread search is unavailable. Local results still work.')).toBeTruthy();
+    expect(screen.getByText('Rin')).toBeTruthy();
+  });
+
+  it('keeps very long droplet names fully visible with wrapping instead of truncation', async () => {
+    const longName = 'Rin the extraordinarily thorough verification droplet น้องหยดน้ำผู้ตรวจสอบทุกรายละเอียดก่อนส่งมอบ';
+    daemon.data.agents = [agent({ id: 'long_agent', name: longName })];
+    daemon.data.threads = [thread({ id: 'long_thread', agent_id: 'long_agent' })];
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'extraordinarily thorough' } });
+
+    const title = await screen.findByText(longName);
+    expect(title.className).toContain('break-words');
+    expect(title.className).not.toContain('truncate');
+  });
+
+  it('exposes the virtual selection through aria-activedescendant while rows stay out of Tab order', async () => {
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    const input = screen.getByLabelText('Search commands');
+    expect(input.getAttribute('aria-activedescendant')).toBe('palette-option-0');
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    await waitFor(() => expect(input.getAttribute('aria-activedescendant')).toBe('palette-option-1'));
+    const option = document.getElementById('palette-option-1');
+    expect(option?.getAttribute('tabindex')).toBe('-1');
+    expect(option?.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('closes from its explicit close button', async () => {
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.click(screen.getByRole('button', { name: 'Close command palette' }));
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+  });
+
+  it('keeps Tab inside the palette when it opens over a modal dialog', async () => {
+    function LowerDialog() {
+      const ref = useRef<HTMLDivElement>(null);
+      useDialogFocus(true, () => undefined, ref);
+      return <div ref={ref} role="dialog" aria-label="Lower dialog"><button type="button">Inside lower dialog</button></div>;
+    }
+    const harness = renderWithWorkspace(<><LowerDialog /><CommandPalette /></>);
+    await harness.ready('live');
+    const palette = await openPalette();
+    const search = screen.getByLabelText('Search commands');
+    search.focus();
+
+    fireEvent.keyDown(search, { key: 'Tab' });
+    expect(palette.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Inside lower dialog' }));
+  });
+
+  it('closes only the palette on Escape when it opens over a modal dialog', async () => {
+    const onLowerClose = vi.fn();
+    function LowerDialog() {
+      const ref = useRef<HTMLDivElement>(null);
+      useDialogFocus(true, onLowerClose, ref);
+      return <div ref={ref} role="dialog" aria-label="Lower dialog"><button type="button">Inside lower dialog</button></div>;
+    }
+    const harness = renderWithWorkspace(<><LowerDialog /><CommandPalette /></>);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.keyDown(screen.getByLabelText('Search commands'), { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    expect(onLowerClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: 'Lower dialog' })).toBeTruthy();
+  });
+
+  it('consumes Escape before lower dialogs or window handlers see it', async () => {
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    const lowerWindowEscape = vi.fn();
+    window.addEventListener('keydown', lowerWindowEscape);
+    try {
+      await openPalette();
+      lowerWindowEscape.mockClear();
+      fireEvent.keyDown(screen.getByLabelText('Search commands'), { key: 'Escape' });
+      expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+      expect(lowerWindowEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', lowerWindowEscape);
+    }
+  });
+
+  it('keeps sparse abbreviation noise out of long keyword haystacks', async () => {
+    const harness = renderWithWorkspace(<CommandPalette />);
+    await harness.ready('live');
+    await openPalette();
+    fireEvent.change(screen.getByLabelText('Search commands'), { target: { value: 'rin' } });
+    expect(await screen.findByText('Rin')).toBeTruthy();
+    expect(screen.queryByText('Lock / sign out')).toBeNull();
+    expect(screen.queryByText('Regenerate living wiki')).toBeNull();
   });
 
 

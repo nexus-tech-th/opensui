@@ -1968,6 +1968,7 @@ impl OrchestratorEngine {
                 "access_level": access,
                 "fingerprint": r.get::<String,_>("key_fingerprint"),
                 "last_seen_at": r.get::<Option<String>,_>("last_seen_at"),
+                "trust_state": r.get::<String,_>("trust_state"),
                 "revoked": r.get::<Option<String>,_>("revoked_at").is_some() || r.get::<String,_>("trust_state") == "revoked",
             })
         }).collect::<Vec<_>>();

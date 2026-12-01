@@ -270,7 +270,8 @@ export type AttentionKind =
   | 'SECRET_REQUEST'
   | 'BUILD_BLOCKER'
   /** Raised when a verify command needs explicit human approval before it may run. */
-  | 'COMMAND_APPROVAL';
+  | 'COMMAND_APPROVAL'
+  | 'DEVICE_PAIRING';
 
 export interface AttentionItem {
   id: string;
@@ -281,6 +282,7 @@ export interface AttentionItem {
   title: string;
   summary: string;
   options: string[];
+  context?: unknown | null;
   resolved_at: string | null;
   resolution_payload: unknown | null;
   created_at: string;
@@ -314,7 +316,7 @@ export type WsServerEvent =
   | { type: 'delegation_updated'; task: DelegatedTask }
   | { type: 'checkpoint_recorded'; checkpoint: TurnCheckpoint }
   | { type: 'attention_raised'; item: AttentionItem }
-  | { type: 'attention_resolved'; attention_id: string }
+  | { type: 'attention_resolved'; attention_id: string; item?: AttentionItem }
   /** Serialized by `opensui-missions`; the exact projection is forward-compatible. */
   | { type: 'mission_updated'; mission: unknown }
   /** Quota probe/routing projection. Usually a signal to refresh detailed quota panels. */
@@ -829,28 +831,33 @@ export interface ConnectPairingSessionDto {
   expires_at: string;
 }
 
-export interface ConnectPairCompleteRequest {
-  session_id: string;
-  short_code: string;
-  device_name?: string;
-  platform?: string;
-}
-
-export interface ConnectPairCompleteResponse {
-  device: ConnectDeviceDto;
-  /** SAS derived from the completed Noise transcript. */
-  sas_fingerprint: string;
-  verified: boolean;
-}
-
 export interface ConnectDeviceDto {
   device_id: string;
   name: string;
   platform: string;
   access_level: string;
   fingerprint: string;
+  /** How the daemon says the device was enrolled, when it reports it (for example `remote-noise-xxpsk3` or `local-tofu`). */
+  paired_via?: string | null;
+  /** Noise-transcript safety code, only when the daemon actually reports one. */
+  sas_fingerprint?: string | null;
   last_seen_at?: string | null;
+  /** Daemon-owned enrollment state. Pairing success is shown only for `trusted`. */
+  trust_state?: string | null;
   revoked: boolean;
+}
+
+export interface ConnectPairingOutcomeDto {
+  session_id: string;
+  status: 'pending' | 'approved' | 'enrolled' | 'rejected' | 'expired' | 'failed' | 'disconnected' | string;
+  reason?: string | null;
+  cause?: string | null;
+  sibling?: boolean | null;
+  device_id?: string | null;
+  attention_id?: string | null;
+  created_at?: string | null;
+  resolved_at?: string | null;
+  expires_at?: string | null;
 }
 
 export interface ConnectRevokeDeviceResponse {

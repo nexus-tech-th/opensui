@@ -1,65 +1,88 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CloudOff, FolderKanban, Plus, RefreshCw } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { useWorkspace } from '../../state/workspace';
 import { PendingLineActionsBanner, usePendingLineActions } from './line-actions';
-import { pendingActionCandidates } from './project-line';
 import { ProjectCard } from './ProjectCard';
-import { ProjectDetailPanel } from './ProjectDetailPanel';
+import { ProjectDetailSheet } from './ProjectDetailSheet';
 import { ProjectFormDialog } from './ProjectFormDialog';
 import { useProjectsData } from './useProjectsData';
+
+function ProjectCardsSkeleton() {
+  return (
+    <section className="grid min-w-0 content-start gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))]" aria-label="Loading team projects">
+      <span role="status" className="sr-only">Gathering project teams…</span>
+      {[0, 1, 2, 3].map((item) => (
+        <div key={item} aria-hidden className="card flex min-h-[218px] flex-col p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="grid w-full gap-2">
+              <div className="h-4 w-2/5 animate-pulse rounded bg-sunken" />
+              <div className="h-3 w-1/4 animate-pulse rounded bg-sunken" />
+            </div>
+            <div className="h-6 w-24 animate-pulse rounded-full bg-sunken" />
+          </div>
+          <div className="mt-4 h-3.5 w-4/5 animate-pulse rounded bg-sunken" />
+          <div className="mt-2 h-3.5 w-3/5 animate-pulse rounded bg-sunken" />
+          <div className="mt-5 flex items-center gap-2">
+            {[0, 1, 2].map((dot) => <div key={dot} className="size-7 animate-pulse rounded-full bg-sunken" />)}
+            <div className="h-3 w-28 animate-pulse rounded bg-sunken" />
+          </div>
+          <div className="mt-auto h-3 w-44 animate-pulse rounded bg-sunken" />
+        </div>
+      ))}
+    </section>
+  );
+}
 
 export function ProjectsView() {
   const { state } = useWorkspace();
   const controller = useProjectsData();
   const lineActions = usePendingLineActions();
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [detailOpen, setDetailOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
 
   useEffect(() => {
-    if (controller.projects.length === 0) {
+    if (selectedProjectId && !controller.projects.some((project) => project.id === selectedProjectId)) {
       setSelectedProjectId(null);
-      return;
-    }
-    if (!selectedProjectId || !controller.projects.some((project) => project.id === selectedProjectId)) {
-      setSelectedProjectId(controller.projects[0].id);
+      setDetailOpen(false);
     }
   }, [controller.projects, selectedProjectId]);
 
   const selectedProject = controller.projects.find((project) => project.id === selectedProjectId) ?? null;
-  const selectedDetail = useMemo(
-    () => controller.detailFor(selectedProject?.id),
-    [controller, selectedProject?.id],
-  );
-  const totalBoundGroups = controller.projects.reduce((sum, project) => sum + controller.detailFor(project.id).bound_groups.length, 0);
-  const detailActionIds = new Set(
-    selectedProject
-      ? lineActions.actions
-        .filter((action) => action.selected_project_id === selectedProject.id || pendingActionCandidates(action).includes(selectedProject.id))
-        .map((action) => action.id)
-      : [],
-  );
-  const overviewLineActions = {
-    ...lineActions,
-    actions: lineActions.actions.filter((action) => !detailActionIds.has(action.id)),
+  const selectedDetail = controller.detailFor(selectedProject?.id);
+  const projectCountLabel = controller.projects.length === 1 ? 'project' : 'projects';
+  const lineCountLabel = lineActions.actions.length === 1 ? 'LINE approval' : 'LINE approvals';
+
+  const openProject = (projectId: string) => {
+    setSelectedProjectId(projectId);
+    setDetailOpen(true);
+  };
+  const createAndOpenProject = async (input: Parameters<typeof controller.createProject>[0]) => {
+    const created = await controller.createProject(input);
+    if (created) {
+      setSelectedProjectId(created.id);
+      setDetailOpen(true);
+    }
+    return created;
   };
 
   return (
     <Page width="max-w-[1220px]">
       <PageHeader
-        title="Team Projects"
-        subtitle="One warm home for each repository, its droplet team, routing aliases, LINE group bindings, and start-confirmation policy."
+        title="Team projects"
+        subtitle="Give each repository a clear home, a droplet team, routing aliases, and a LINE start policy."
         actions={
           <>
-            <Stat value={controller.projects.length} label="projects" />
-            <Stat value={lineActions.actions.length} label="LINE waiting" tone={lineActions.actions.length ? 'warn' : undefined} />
-            <button type="button" onClick={() => setCreateOpen(true)} className="cute-button min-h-11"><Plus className="size-4" /> New Project</button>
+            <Stat value={controller.projects.length} label={projectCountLabel} />
+            <Stat value={lineActions.actions.length} label={lineCountLabel} tone={lineActions.actions.length ? 'warn' : undefined} />
+            <button type="button" onClick={() => setCreateOpen(true)} className="cute-button min-h-11"><Plus className="size-4" /> New project</button>
           </>
         }
       />
 
-      <PendingLineActionsBanner controller={overviewLineActions} />
+      <PendingLineActionsBanner controller={lineActions} />
 
       {controller.error && (
         <div role="alert" className="panel-error flex flex-wrap items-center gap-2 px-3 py-2 text-[13px] font-medium text-ink">
@@ -71,10 +94,14 @@ export function ProjectsView() {
       {controller.unsupported && (
         <div className="inset flex items-start gap-3 p-4 text-[13px] text-ink-2">
           <FolderKanban className="mt-0.5 size-4 shrink-0 text-ink-3" />
-          <span>This daemon does not expose the Team Projects API yet. Upgrade the daemon to manage team projects here.</span>
+          <span>This daemon does not expose the team projects API yet. Upgrade the daemon to manage team projects here.</span>
         </div>
       )}
-      {controller.loading && <div className="inset p-3 text-[13px] text-ink-2">Gathering project teams…</div>}
+      {controller.loading && controller.projects.length === 0 ? (
+        <ProjectCardsSkeleton />
+      ) : controller.loading ? (
+        <div className="inset flex items-center gap-2 p-3 text-[13px] text-ink-2"><RefreshCw className="size-3.5 motion-safe:animate-spin" /> Refreshing project teams…</div>
+      ) : null}
 
       {!controller.loading && controller.projects.length === 0 && !controller.unsupported && !controller.error ? (
         <EmptyState title="No team projects yet" mascot="welcome" mood="ROUTINE_CHECKING">
@@ -84,50 +111,32 @@ export function ProjectsView() {
           </div>
         </EmptyState>
       ) : controller.projects.length > 0 ? (
-        <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_410px]">
-          <section className="grid min-w-0 content-start gap-3 lg:grid-cols-2" aria-label="Project overview">
-            {controller.projects.map((project) => (
-              <ProjectCard
-                key={project.id}
-                project={project}
-                detail={controller.detailFor(project.id)}
-                agents={state.agents}
-                selected={project.id === selectedProjectId}
-                onSelect={() => setSelectedProjectId(project.id)}
-              />
-            ))}
-          </section>
-          <aside className="card min-w-0 p-3.5 md:p-4" aria-label="Selected project details">
-            {selectedProject ? (
-              <>
-                <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <h2 className="section-title truncate">{selectedProject.name}</h2>
-                    <p className="mt-0.5 font-mono text-[11.5px] break-all text-ink-3">{selectedProject.repo_path} · {selectedProject.default_branch}</p>
-                  </div>
-                  <span className="chip" data-tone="accent">{selectedDetail.threads.length} threads</span>
-                </div>
-                <PendingLineActionsBanner controller={lineActions} projectId={selectedProject.id} />
-                <div className="mt-3">
-                  <ProjectDetailPanel
-                    project={selectedProject}
-                    detail={selectedDetail}
-                    agents={state.agents}
-                    busy={controller.busy}
-                    onSaveAgents={controller.saveProjectAgents}
-                    onUpdate={controller.updateProject}
-                  />
-                </div>
-              </>
-            ) : (
-              <p className="hint">Choose a project card to edit its team and routing.</p>
-            )}
-          </aside>
-        </div>
+        <section className="grid min-w-0 content-start gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))]" aria-label="Project overview">
+          {controller.projects.map((project) => (
+            <ProjectCard
+              key={project.id}
+              project={project}
+              detail={controller.detailFor(project.id)}
+              agents={state.agents}
+              selected={project.id === selectedProjectId && detailOpen}
+              onSelect={() => openProject(project.id)}
+            />
+          ))}
+        </section>
       ) : null}
 
-      <ProjectFormDialog open={createOpen} busy={Boolean(controller.busy['create-project'])} onClose={() => setCreateOpen(false)} onCreate={controller.createProject} />
-      <span className="sr-only" aria-live="polite">{totalBoundGroups} LINE group bindings shown</span>
+      <ProjectDetailSheet
+        open={detailOpen}
+        project={selectedProject}
+        detail={selectedDetail}
+        agents={state.agents}
+        busy={controller.busy}
+        lineActions={lineActions}
+        onClose={() => setDetailOpen(false)}
+        onSaveAgents={controller.saveProjectAgents}
+        onUpdate={controller.updateProject}
+      />
+      <ProjectFormDialog open={createOpen} busy={Boolean(controller.busy['create-project'])} onClose={() => setCreateOpen(false)} onCreate={createAndOpenProject} />
     </Page>
   );
 }

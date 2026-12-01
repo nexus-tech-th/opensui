@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+pairing-fault-injection = []
+
 [dependencies]
 blake3.workspace = true
 chrono.workspace = true

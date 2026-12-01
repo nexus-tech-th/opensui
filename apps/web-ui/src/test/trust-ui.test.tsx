@@ -49,7 +49,7 @@ describe('in-chat review card binding', () => {
     await screen.findByText('Retry diff');
     expect(screen.queryByRole('button', { name: /approve/i })).toBeNull();
     expect(screen.getByText(/Not linked to a specific approval/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: /60s Review Guide/ }));
+    fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
     expect(screen.getByText(/No verification evidence is attached/)).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/42\/42|biometric|hidden checkpoint/);
   });
@@ -114,7 +114,8 @@ describe('chat honesty', () => {
     await renderLive(<ChatStream />);
     await screen.findByText('Wake up and check CI.');
     expect(screen.queryByText('You')).toBeNull();
-    expect(screen.getByText(/routine · not you/)).toBeTruthy();
+    expect(screen.getByText('Routine input')).toBeTruthy();
+    expect(screen.queryByText(/not you/)).toBeNull();
   });
 
   it('shows the delegated task’s real provider and model, and steers with an inline bar', async () => {
@@ -133,7 +134,8 @@ describe('chat honesty', () => {
       throw new Error('window.prompt must not be used');
     };
     await renderLive(<ChatStream />);
-    await screen.findByText('Gemini CLI · gemini-2.5-pro');
+    await screen.findByText('Gemini CLI');
+    expect(screen.getByText('gemini-2.5-pro')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Steer' }));
     fireEvent.change(screen.getByLabelText('Steer note for Ask codex nicely'), { target: { value: 'tests first' } });
     await act(async () => {
@@ -142,15 +144,15 @@ describe('chat honesty', () => {
     expect(daemon.callsTo('POST', '/api/threads/child_1/messages')[0].body).toEqual({ content: 'tests first', mode: 'steer', fresh_context: false });
   });
 
-  it('labels only the first root thread “Main Chat”', async () => {
+  it('labels only the first root thread “Main chat”', async () => {
     daemon.data.threads = [
       thread(),
       thread({ id: 'second_root', title: 'Release notes', created_at: '2026-11-28T10:01:00.000Z' }),
       thread({ id: 'fork_1', title: 'Side quest', relationship_to_parent: 'fork', parent_thread_id: 'live_thread', created_at: '2026-11-28T10:02:00.000Z' }),
     ];
     await renderLive(<ChatHeader />);
-    const tabs = within(screen.getByRole('navigation', { name: 'Rin threads' })).getAllByRole('button').map((tab) => tab.textContent);
-    expect(tabs).toEqual(['Main Chat', 'Release notes', 'Side quest']);
+    const tabs = within(screen.getByRole('tablist', { name: 'Rin threads' })).getAllByRole('tab').map((tab) => tab.textContent);
+    expect(tabs).toEqual(['Main chat', 'Release notes', 'Side quest']);
   });
 });
 
@@ -173,7 +175,8 @@ describe('composer', () => {
     await act(async () => {
       fireEvent.click(send);
     });
-    fireEvent.click(within(screen.getByRole('group', { name: 'Message mode' })).getByRole('button', { name: /steer/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Message mode: Queue' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /steer/i }));
     fireEvent.change(box, { target: { value: 'two' } });
     expect(send.disabled).toBe(false);
     await act(async () => {
@@ -186,11 +189,10 @@ describe('composer', () => {
 
   it('marks Restart as a fresh-session mode and keeps Send proportioned with a sm+ label', async () => {
     await renderLive(<Composer />);
-    const modes = within(screen.getByRole('group', { name: 'Message mode' }));
-    const restart = modes.getByRole('button', { name: 'Restart' });
-    fireEvent.click(restart);
-    expect(restart.getAttribute('aria-pressed')).toBe('true');
-    expect(restart.className).toContain('bg-warn-soft');
+    fireEvent.click(screen.getByRole('button', { name: 'Message mode: Queue' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /Restart/ }));
+    const restart = screen.getByRole('button', { name: 'Message mode: Restart' });
+    expect(restart.getAttribute('data-tone')).toBe('warn');
     expect(screen.getByText('Starts a fresh provider session')).toBeTruthy();
 
     const send = screen.getByRole('button', { name: 'Send message' });
@@ -204,13 +206,13 @@ describe('composer', () => {
     await renderLive(<Composer />);
     const trigger = screen.getByRole('button', { name: 'Mention a droplet' });
     fireEvent.click(trigger);
-    expect(screen.getByRole('menu')).toBeTruthy();
+    expect(screen.getByRole('listbox', { name: 'Droplet choices' })).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.queryByRole('listbox', { name: 'Droplet choices' })).toBeNull();
     expect(document.activeElement).toBe(trigger);
     fireEvent.click(trigger);
     fireEvent.pointerDown(document.body);
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.queryByRole('listbox', { name: 'Droplet choices' })).toBeNull();
   });
 });
 
@@ -221,7 +223,7 @@ describe('Needs You', () => {
       attention({ id: 'future', kind: 'SOMETHING_NEW' as never, title: 'A brand new card', options: ['OK'] }),
     ];
     await renderLive(<NeedsYouInbox />);
-    expect(screen.getByText('Command Approval')).toBeTruthy();
+    expect(screen.getByText('Command approval')).toBeTruthy();
     expect(screen.getByText('something new')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Approve' }).className).not.toContain('cute-button');
   });
@@ -261,34 +263,26 @@ describe('connect & pairing', () => {
   const offer = () =>
     json({ session_id: 'sess_1', qr_uri: 'opensui://pair?session=sess_1&psk=TOPSECRETPSK', short_code: '0123-4567-89AB', sas_fingerprint: 'PRE-HANDSHAKE-VALUE', sas_verified: false, expires_at: new Date(Date.now() + 300_000).toISOString() }, 201);
 
-  it('uses a neutral default name, shows a 12-character code, and never renders the pairing URI', async () => {
+  it('uses a neutral default name and never renders the pairing URI or short code', async () => {
     daemon.on('POST /api/connect/pair', offer);
-    daemon.on('POST /api/connect/pair/complete', () =>
-      json({ device: { device_id: 'dev_1', name: 'My Companion Phone', platform: 'ios', access_level: 'task-delegate', fingerprint: 'FP', revoked: false }, sas_fingerprint: 'AAAA-BBBB-CCCC', verified: true }),
-    );
     await renderLive(<ConnectView />);
     expect((screen.getByLabelText('Device name') as HTMLInputElement).value).toBe(DEFAULT_DEVICE_NAME);
     expect(DEFAULT_DEVICE_NAME).toBe('My Companion Phone');
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Pair Mobile / Companion Device' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Pair a companion device' }));
     });
-    expect(screen.getByTestId('pairing-code').textContent).toBe('0123-4567-89AB');
-    expect(screen.getByText('12-character pairing code')).toBeTruthy();
+    expect(screen.queryByTestId('pairing-code')).toBeNull();
+    expect(screen.queryByText(/Type this code in the companion app/)).toBeNull();
+    expect(document.body.innerHTML).not.toContain('0123-4567-89AB');
     expect(screen.getByRole('img', { name: /pairing QR code/ })).toBeTruthy();
     // Text, attributes, titles: the whole serialised DOM.
     expect(document.body.innerHTML).not.toMatch(/psk=|TOPSECRETPSK|opensui:\/\//);
-    expect(screen.getByText(/Compare SAS once paired device completes handshake/)).toBeTruthy();
+    expect(screen.getByText(/Waiting for your phone to connect/i)).toBeTruthy();
     expect(document.body.textContent).not.toContain('PRE-HANDSHAKE-VALUE');
-
-    const complete = screen.getByRole('button', { name: 'Complete / Verify Pairing' }) as HTMLButtonElement;
-    expect(complete.disabled).toBe(true);
-    fireEvent.change(screen.getByLabelText('Code on the paired device'), { target: { value: '0123456789ab' } });
-    await act(async () => {
-      fireEvent.click(complete);
-    });
-    await screen.findByText('AAAA-BBBB-CCCC');
-    expect(daemon.callsTo('POST', '/api/connect/pair/complete')).toHaveLength(1);
-    expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
+    expect(screen.queryByLabelText('Code on the paired device')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Complete pairing' })).toBeNull();
+    expect(screen.queryByText(/Codes match/)).toBeNull();
+    expect(daemon.callsTo('POST', '/api/connect/pair/complete')).toHaveLength(0);
   });
 
   it('renders a paired device even when the daemon sends its raw record', async () => {
@@ -327,9 +321,10 @@ describe('droplet studio', () => {
     expect((screen.getByRole('radio', { name: /Orchestrator/ }) as HTMLInputElement).checked).toBe(false);
     expect(field(/Workspace path/).value).toBe('');
 
-    const summon = screen.getByRole('button', { name: 'Summon Droplet' }) as HTMLButtonElement;
+    const summon = screen.getByRole('button', { name: 'Summon droplet' }) as HTMLButtonElement;
     fireEvent.change(field('Name'), { target: { value: 'Nami' } });
     fireEvent.change(field('Role title'), { target: { value: 'QA' } });
+    fireEvent.click(screen.getByRole('tab', { name: /^Policy & instructions/ }));
     fireEvent.change(field('Standing instructions'), { target: { value: 'Verify everything.' } });
     expect(summon.disabled).toBe(true);
     fireEvent.change(field(/Workspace path/), { target: { value: 'my-project' } });
@@ -362,12 +357,13 @@ describe('droplet studio', () => {
   it('saves only changed fields with PATCH, and previewing a pose changes nothing', async () => {
     daemon.on('PATCH /api/agents/live_agent', (call) => json(agent(call.body as object)));
     const harness = await openStudio('live_agent');
-    fireEvent.click(screen.getByRole('button', { name: 'Needs You' }));
+    fireEvent.change(screen.getByLabelText('Preview pose'), { target: { value: 'NEEDS_YOU' } });
     expect(harness.value().state.agents[0].status).toBe('IDLE');
     expect(field(/Workspace path/).disabled).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: /Cyber Mercury/ }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Look' }));
+    fireEvent.click(screen.getByRole('button', { name: /Cyber mercury/ }));
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     });
     const [patch] = daemon.callsTo('PATCH', '/api/agents/live_agent');
     expect(Object.keys(patch.body as object)).toEqual(['droplet_config']);
@@ -380,9 +376,9 @@ describe('clean live mode', () => {
 
   it('derives folders from real workspace paths, with no demo tree or pins', async () => {
     await renderLive(<Sidebar />);
-    expect(screen.getByRole('button', { name: /^code$/ })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /service-api/ })).toBeTruthy();
-    expect(screen.getByText(/tap the pin to keep it close/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Collapse folder code/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Collapse folder service-api/ })).toBeTruthy();
+    expect(screen.getByText(/Pin a teammate from any row to keep it close/)).toBeTruthy();
     expect(document.body.textContent).not.toMatch(DEMO_BLEED);
   });
 

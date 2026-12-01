@@ -17,7 +17,7 @@ export function isOpenPrStatus(status: string): boolean {
 }
 
 function explicitId(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
 
 export function resolveReviewBinding(
@@ -34,7 +34,7 @@ export function resolveReviewBinding(
   }
   if (prId) {
     const pr = forgePrs.find((candidate) => candidate.id === prId);
-    if (!pr) return { kind: 'settled', label: 'The linked pull request is not in the tracked list.' };
+    if (!pr) return { kind: 'settled', label: 'The linked pull request is not tracked in this workspace. Track it in Needs You before deciding.' };
     return isOpenPrStatus(pr.status)
       ? { kind: 'pr', pr }
       : { kind: 'settled', label: `PR #${pr.number} is already ${pr.status.replaceAll('_', ' ')}.` };

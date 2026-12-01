@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { installFakeDaemon, json, provider, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
 import type { MemoryNoteDto, WikiPageSummaryDto } from '../../types/protocol';
-import { AcpSettingsCard } from './AcpSettingsCard';
+import { AcpRegistryManager } from './AcpRegistryManager';
 import { MemoryManagerCard } from './MemoryManagerCard';
 import { MermaidDiagram, parseMermaidFlowchart } from './MermaidDiagram';
 import { MissionFitCard } from './MissionFitCard';
@@ -46,55 +46,55 @@ describe('settings category tabs', () => {
     await renderLive(<SettingsView />);
 
     const tablist = screen.getByRole('tablist', { name: 'Settings categories' });
-    expect(screen.getByRole('tab', { name: 'Providers & Accounts' }).getAttribute('aria-selected')).toBe('true');
-    expect(screen.getByRole('heading', { name: 'Providers & Accounts' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Providers & accounts' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('heading', { name: 'Providers & accounts' })).toBeTruthy();
     expect(screen.getByText('First-run mission fit')).toBeTruthy();
     expect(screen.queryByText('Daemon connection')).toBeNull();
 
     fireEvent.keyDown(tablist, { key: 'ArrowRight' });
-    expect(screen.getByRole('tab', { name: 'General & Appearance' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'General & appearance' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText('Daemon connection')).toBeTruthy();
     expect(screen.getByText('Appearance')).toBeTruthy();
 
     fireEvent.keyDown(tablist, { key: 'ArrowRight' });
-    expect(screen.getByRole('tab', { name: 'Channels & Integrations' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Channels & integrations' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText('LINE OA multi-agent channels')).toBeTruthy();
 
     fireEvent.keyDown(tablist, { key: 'ArrowRight' });
-    expect(screen.getByRole('tab', { name: 'Workspace & Memory' }).getAttribute('aria-selected')).toBe('true');
-    expect(screen.getByText('Git-backed Memory')).toBeTruthy();
-    expect(screen.getByText('Knowledge & Context Pack')).toBeTruthy();
-    expect(screen.getByText('Living Repo Wiki')).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Workspace & memory' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('Git-backed memory')).toBeTruthy();
+    expect(screen.getByText('Knowledge & context pack')).toBeTruthy();
+    expect(screen.getByText('Living repo wiki')).toBeTruthy();
 
     fireEvent.keyDown(tablist, { key: 'ArrowRight' });
-    expect(screen.getByRole('tab', { name: 'Security & Sandbox' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Security & sandbox' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText('Sandbox & access')).toBeTruthy();
     expect(screen.queryByText('Daemon connection')).toBeNull();
 
     fireEvent.keyDown(tablist, { key: 'ArrowRight' });
-    expect(screen.getByRole('tab', { name: 'Providers & Accounts' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Providers & accounts' }).getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(tablist, { key: 'End' });
-    expect(screen.getByRole('tab', { name: 'Security & Sandbox' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Security & sandbox' }).getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(tablist, { key: 'Home' });
-    expect(screen.getByRole('tab', { name: 'Providers & Accounts' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Providers & accounts' }).getAttribute('aria-selected')).toBe('true');
   });
 
   it('honors both legacy and canonical LINE OA channels hash deep links', async () => {
     window.history.replaceState(null, '', `${window.location.pathname}#line-oa-channels`);
     await renderLive(<SettingsView />);
 
-    expect(screen.getByRole('tab', { name: 'Channels & Integrations' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Channels & integrations' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText('LINE OA multi-agent channels')).toBeTruthy();
-    expect(screen.queryByRole('heading', { name: 'Providers & Accounts' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Providers & accounts' })).toBeNull();
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Providers & Accounts' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Providers & accounts' }));
     expect(window.location.hash).toBe('#/settings');
 
     act(() => {
       window.location.hash = '#/settings/channels/line-oa-channels';
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     });
-    expect(screen.getByRole('tab', { name: 'Channels & Integrations' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'Channels & integrations' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText('LINE OA multi-agent channels')).toBeTruthy();
   });
 });
@@ -147,7 +147,7 @@ describe('living repo wiki viewer', () => {
   it('loads pages, renders citations and Mermaid as safe SVG, and regenerates', async () => {
     installWiki();
     await renderLive(<SettingsView />);
-    fireEvent.click(screen.getByRole('tab', { name: 'Workspace & Memory' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Workspace & memory' }));
 
     await waitFor(() => expect(daemon.callsTo('GET', '/api/index/wiki').length).toBeGreaterThan(0));
     expect(daemon.callsTo('GET', '/api/index/wiki')[0].path).toContain('repo_path=%2Fhome%2Fdev%2Fcode%2Fservice-api');
@@ -172,15 +172,15 @@ describe('living repo wiki viewer', () => {
     await waitFor(() => expect(clipboardText).toContain('crates/server/src/lib.rs:12-20'));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Regenerate Wiki' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Regenerate wiki' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/index/wiki/regenerate')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/index/wiki/regenerate')[0].body).toEqual({ repo_path: '/home/dev/code/service-api' });
     await screen.findByRole('button', { name: /Fresh architecture/ });
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Regenerate Wiki' }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Regenerate wiki' }) as HTMLButtonElement).disabled).toBe(false));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Scan Repo Index' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Scan repo index' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/index/scan')).toHaveLength(1));
     expect(daemon.callsTo('POST', '/api/index/scan')[0].body).toEqual({ repo_path: '/home/dev/code/service-api' });
@@ -217,8 +217,17 @@ describe('living repo wiki viewer', () => {
     expect(deepGraph?.edges).toHaveLength(199);
 
     const { view } = renderWithWorkspace(<MermaidDiagram source={deepSource} />);
-    expect(view.container.querySelector('svg[aria-label="Mermaid architecture diagram"]')).toBeTruthy();
+    const deepSvg = view.container.querySelector('svg[aria-label="Mermaid architecture diagram"]');
+    expect(deepSvg).toBeTruthy();
+    expect(Number(deepSvg?.getAttribute('width'))).toBeGreaterThan(0);
+    expect(Number(deepSvg?.getAttribute('height'))).toBeGreaterThan(400);
     expect(view.container.textContent).toContain('Step 199');
+
+    const longLabel = 'A very long architecture label that must wrap instead of overlapping neighboring nodes';
+    const wrapped = renderWithWorkspace(<><MermaidDiagram source={`flowchart LR\n  A["${longLabel}"] --> B["Verifier"]`} /><MermaidDiagram source={`flowchart LR\n  A["${longLabel}"] --> B["Verifier"]`} /></>);
+    expect(wrapped.view.container.querySelectorAll('tspan').length).toBeGreaterThan(4);
+    const markerIds = Array.from(wrapped.view.container.querySelectorAll('marker')).map((marker) => marker.id);
+    expect(new Set(markerIds).size).toBe(markerIds.length);
 
     const oversizedLines = ['flowchart TB'];
     for (let i = 0; i < 520; i += 1) oversizedLines.push(`  n${i} --> n${i + 1}`);
@@ -320,7 +329,7 @@ describe('git-backed memory manager', () => {
     });
     expect(daemon.callsTo('PATCH', '/api/memory/mem_1').at(-1)?.body).toMatchObject({ content: 'Run cargo test and clippy before completion.' });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Forget / Delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Forget Verify with cargo test' }));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Confirm forget' }));
     });
@@ -330,32 +339,32 @@ describe('git-backed memory manager', () => {
 
 describe('ACP registry and first-run mission fit', () => {
   it('shows catalog readiness, real flattened installed agents, and the auto-update numeric summary', async () => {
-    await renderLive(<><MissionFitCard /><AcpSettingsCard /></>);
+    await renderLive(<><MissionFitCard /><AcpRegistryManager /></>);
     await screen.findByText('First-run mission fit');
     expect(screen.getByText(/CLI detected does not prove sign-in/)).toBeTruthy();
     expect(screen.getByText('catalog agents').parentElement?.textContent).toContain('2');
     expect(screen.getByText('installed agents').parentElement?.textContent).toContain('1');
     expect(screen.getByText('last sync').parentElement?.textContent).not.toContain('not reported');
     expect(screen.getByText('acp:claude-code')).toBeTruthy();
-    expect(screen.getByText('v1.0.0')).toBeTruthy();
+    expect(screen.getAllByText('v1.0.0').length).toBeGreaterThan(0);
     expect(screen.getByText('checksum verified')).toBeTruthy();
     expect(screen.getByText('previous v0.9.8')).toBeTruthy();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Check & Auto-Update Installed' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Auto-update' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/acp/registry/auto-update')).toHaveLength(1));
     const summary = await screen.findByRole('status', { name: 'ACP auto-update summary' });
-    expect(within(summary).getByText('checked').parentElement?.textContent).toContain('2');
-    expect(within(summary).getByText('updated').parentElement?.textContent).toContain('1');
-    expect(within(summary).getByText('skipped').parentElement?.textContent).toContain('1');
-    expect(within(summary).getByText('failed').parentElement?.textContent).toContain('0');
+    expect(summary.textContent).toMatch(/checked\s+2/);
+    expect(summary.textContent).toMatch(/updated\s+1/);
+    expect(summary.textContent).toMatch(/skipped\s+1/);
+    expect(summary.textContent).toMatch(/failed\s+0/);
     expect(within(summary).getByText('updated_agents')).toBeTruthy();
     expect(within(summary).getByText('claude-code')).toBeTruthy();
     expect(within(summary).getByText('failed_agents')).toBeTruthy();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Sync Registry' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Sync catalog' }));
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/acp/registry/sync')).toHaveLength(1));
   });

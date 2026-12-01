@@ -84,3 +84,27 @@ export function projectNameById(projects: ProjectSummary[], id: string | null | 
   if (!id) return 'Choose project';
   return projects.find((project) => project.id === id)?.name ?? id;
 }
+
+export function countLabel(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+export function lineActionKindLabel(kind: string): string {
+  if (kind === 'pick_project') return 'project picker';
+  if (kind === 'confirm_project_start') return 'start confirmation';
+  return kind.replaceAll('_', ' ');
+}
+
+export function actionExpiryLabel(expiresAt: string | null | undefined): string | null {
+  if (!expiresAt) return null;
+  const expiresMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expiresMs)) return null;
+  const seconds = Math.floor((expiresMs - Date.now()) / 1000);
+  if (seconds <= 0) return 'expired';
+  if (seconds < 60) return 'expires in <1m';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `expires in ${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `expires in ${hours}h`;
+  return `expires in ${Math.floor(hours / 24)}d`;
+}

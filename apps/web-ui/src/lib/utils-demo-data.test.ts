@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { AGENT_STATUSES, DROPLET_MATERIALS, DROPLET_SHAPES, RESTING_EXPRESSIONS } from '../types/protocol';
-import { createDemoForgePrGuide, createDemoPairingSession, createDemoWorkspace } from './demo-data';
+import { createDemoEnrolledConnectDevice, createDemoForgePrGuide, createDemoPairingSession, createDemoWorkspace } from './demo-data';
 import { crockfordBase32Code, cx, formatCompactNumber, formatUsd, hexToRgba, isActiveStatus, percent, statusLabel } from './utils';
 
 describe('utils', () => {
@@ -14,7 +14,7 @@ describe('utils', () => {
   it('converts colors and labels for warm agent UI', () => {
     expect(hexToRgba('#38bdf8', 0.5)).toBe('rgba(56, 189, 248, 0.5)');
     expect(hexToRgba('not-a-color', 0.25)).toBe('rgba(92, 200, 255, 0.25)');
-    expect(statusLabel('WAITING_FOR_CHILDREN')).toBe('Waiting For Children');
+    expect(statusLabel('WAITING_FOR_CHILDREN')).toBe('Waiting for children');
     expect(isActiveStatus('VERIFYING')).toBe(true);
     expect(isActiveStatus('PAUSED')).toBe(false);
   });
@@ -87,6 +87,13 @@ describe('rich offline demo workspace integrity', () => {
     expect(pairing.sas_fingerprint).toBe('');
     expect(pairing.sas_verified).toBe(false);
     expect(new Date(pairing.expires_at).getTime()).toBeGreaterThan(Date.now());
+
+    const enrolled = createDemoEnrolledConnectDevice(`device_${pairing.session_id}`, 'Test Phone');
+    expect(enrolled.device_id).toBe(`device_${pairing.session_id}`);
+    expect(enrolled.name).toBe('Test Phone');
+    expect(enrolled.paired_via).toBeUndefined();
+    expect(enrolled.sas_fingerprint).toBeUndefined();
+    expect(enrolled.fingerprint).toContain('demo-device-fingerprint-');
 
     const guide = createDemoForgePrGuide('pr_login_parity');
     expect(guide.pr_id).toBe('pr_login_parity');

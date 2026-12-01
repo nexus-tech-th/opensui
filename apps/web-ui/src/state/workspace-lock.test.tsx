@@ -56,6 +56,23 @@ describe('explicit lock / sign out', () => {
     expect(exchangeCount()).toBe(beforeWrongAttempt);
   });
 
+  it('never surfaces a bootstrap token that a failing daemon echoes back', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    daemon.on('GET /api/agents', () => daemon.callsTo('POST', '/api/auth/logout').length ? json({ error: 'unauthorized' }, 401) : json(daemon.data.agents));
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await act(async () => {
+      expect(await harness.value().signOut()).toBe(true);
+    });
+
+    daemon.on('POST /api/auth/session', () => json({ error: 'invalid bearer leaky-token-123' }, 500));
+    await act(async () => {
+      expect(await harness.value().unlockDaemon('leaky-token-123', false)).toBe(false);
+    });
+    expect(document.body.textContent ?? '').not.toContain('leaky-token-123');
+    expect(JSON.stringify(harness.value().state)).not.toContain('leaky-token-123');
+  });
+
   it('serializes an in-flight bootstrap exchange before sign-out revocation', async () => {
     window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
     const harness = renderWithWorkspace();

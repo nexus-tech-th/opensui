@@ -40,6 +40,32 @@ function firstNumber(record: RecordValue, keys: string[]): number | null {
   return null;
 }
 
+function firstNonNegativeNumber(record: RecordValue, keys: string[]): number | null {
+  const value = firstNumber(record, keys);
+  return value !== null && value >= 0 ? value : null;
+}
+
+/** Counts (files, lines, checks) are exact facts: only non-negative safe integers qualify. */
+function firstCount(record: RecordValue, keys: string[]): number | null {
+  const value = firstNumber(record, keys);
+  return value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** A review estimate must be a real, positive duration; zero or nonsense reads as unknown. */
+export function reviewSeconds(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  const rounded = Math.round(value);
+  return rounded > 0 && Number.isSafeInteger(rounded) ? rounded : null;
+}
+
+function firstReviewSeconds(record: RecordValue, keys: string[]): number | null {
+  for (const key of keys) {
+    const value = reviewSeconds(asNumber(record[key]));
+    if (value !== null) return value;
+  }
+  return null;
+}
+
 export interface GuideCoverageView {
   complete: boolean | null;
   changedFiles: number | null;
@@ -61,7 +87,7 @@ export interface GuideEvidenceView {
   summary: string;
   mergeRecommendation: string | null;
   confidence: string | null;
-  estimatedReviewSeconds: number;
+  estimatedReviewSeconds: number | null;
   riskLevel: string;
 }
 
@@ -312,7 +338,29 @@ export function parseUnifiedDiffHunks(diff: string): Map<string, GuideDiffHunkVi
     hunk = null;
   };
 
+  // Remaining old/new rows of the open hunk, from its "@@ -a,b +c,d @@" header.
+  let oldLeft = 0;
+  let newLeft = 0;
+
   for (const raw of diff.split(/\r?\n/)) {
+    const prefix = raw[0];
+    if (hunk && prefix === '\\') {
+      hunk.lines.push(lineFromPrefix(raw));
+      continue;
+    }
+    // Inside a hunk body every row is classified by its first column, so "---x" is a removed "--x"
+    // and "+++x" an added "++x" (decrements, increments, SQL comments), never a file header.
+    const bodyRow = prefix === ' ' || prefix === '+' || prefix === '-' || raw === '';
+    if (hunk && bodyRow && (oldLeft > 0 || newLeft > 0)) {
+      if (prefix === '-') oldLeft -= 1;
+      else if (prefix === '+') newLeft -= 1;
+      else {
+        oldLeft -= 1;
+        newLeft -= 1;
+      }
+      hunk.lines.push(lineFromPrefix(raw));
+      continue;
+    }
     if (raw.startsWith('diff --git ')) {
       flushHunk();
       currentPath = null;
@@ -320,21 +368,24 @@ export function parseUnifiedDiffHunks(diff: string): Map<string, GuideDiffHunkVi
       continue;
     }
     if (raw.startsWith('--- ')) {
+      flushHunk();
       oldPath = stripGitPath(raw.slice(4));
       continue;
     }
     if (raw.startsWith('+++ ')) {
+      flushHunk();
       currentPath = stripGitPath(raw.slice(4)) ?? oldPath;
       continue;
     }
     if (raw.startsWith('@@')) {
       flushHunk();
+      const counts = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(raw);
+      // A header without counts cannot bound its body; read until the next header instead.
+      oldLeft = counts ? (counts[1] === undefined ? 1 : Number(counts[1])) : Number.POSITIVE_INFINITY;
+      newLeft = counts ? (counts[2] === undefined ? 1 : Number(counts[2])) : Number.POSITIVE_INFINITY;
       if (currentPath) hunk = { id: `unified-${hunkIndex++}`, header: raw, lines: [] };
       continue;
     }
-    if (!hunk) continue;
-    if (raw.startsWith('+++') || raw.startsWith('---')) continue;
-    hunk.lines.push(lineFromPrefix(raw));
   }
   flushHunk();
   return out;
@@ -357,12 +408,46 @@ function riskFromText(text: string | null): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
+/**
+ * Rust guide stops compress per-file facts into notes such as
+ * "high risk parser core; status modified; +2/-1". Recover those measured facts instead of
+ * leaving the mobile file tour looking unmeasured even though the daemon supplied them.
+ */
+function fileFactsFromText(text: string | null): { status: string | null; additions: number | null; deletions: number | null } {
+  if (!text) return { status: null, additions: null, deletions: null };
+  const match = /\bstatus\s+([a-z0-9_ -]+?)\s*;\s*\+(\d+)\s*\/\s*[−-](\d+)\b/i.exec(text);
+  if (!match) return { status: null, additions: null, deletions: null };
+  const additions = Number(match[2]);
+  const deletions = Number(match[3]);
+  return {
+    status: match[1].trim() || null,
+    // Hundreds of digits parse to Infinity or lose precision; that is not a measured fact.
+    additions: Number.isSafeInteger(additions) ? additions : null,
+    deletions: Number.isSafeInteger(deletions) ? deletions : null,
+  };
+}
+
+function applyFileFacts(file: GuideFileView, text: string | null) {
+  const facts = fileFactsFromText(text);
+  file.status ??= facts.status;
+  file.additions ??= facts.additions;
+  file.deletions ??= facts.deletions;
+}
+
 function normalizeCitation(value: unknown): GuideCitationView | null {
   if (!isRecord(value)) return null;
+  // A citation is evidence only when it points at real lines on a real side of the diff. A bare
+  // path, an open-ended range or a side other than the guide engine's `old`/`new` must not count
+  // towards a "ready" guide.
+  const rawSide = firstString(value, ['side'])?.trim().toLowerCase();
+  const side = rawSide === 'old' || rawSide === 'new' ? rawSide : null;
+  const start = firstCount(value, ['start', 'start_line', 'startLine']);
+  const end = firstCount(value, ['end', 'end_line', 'endLine']) ?? start;
+  if (!side || start === null || start < 1 || end === null || end < start) return null;
   return {
-    side: firstString(value, ['side']),
-    start: firstNumber(value, ['start', 'start_line', 'startLine']),
-    end: firstNumber(value, ['end', 'end_line', 'endLine']),
+    side,
+    start,
+    end,
     caption: firstString(value, ['caption', 'title', 'note']) ?? 'Diff citation',
   };
 }
@@ -427,9 +512,9 @@ function normalizeVerification(value: unknown): VerificationView {
         evidence: firstString(entry, ['evidence', 'output', 'summary']) ?? '',
       }];
     }),
-    ciPassing: firstNumber(ci, ['required_passing', 'requiredPassing', 'passing']),
-    ciPending: firstNumber(ci, ['required_pending', 'requiredPending', 'pending']),
-    ciFailed: firstNumber(ci, ['required_failed', 'requiredFailed', 'failed']),
+    ciPassing: firstCount(ci, ['required_passing', 'requiredPassing', 'passing']),
+    ciPending: firstCount(ci, ['required_pending', 'requiredPending', 'pending']),
+    ciFailed: firstCount(ci, ['required_failed', 'requiredFailed', 'failed']),
     coverageNotes: firstString(proof, ['coverage_notes', 'coverageNotes']),
     visualEvidence: asArray(proof.visual_evidence ?? proof.visualEvidence).flatMap((entry) => {
       if (!isRecord(entry)) return [];
@@ -496,8 +581,9 @@ function normalizeFiles(container: RecordValue, heatmap: RiskHeatmapView[]): Gui
     file.risk ??= firstString(record, ['risk', 'risk_level']);
     file.riskWhy ??= firstString(record, ['risk_note', 'riskNote', 'why']);
     file.rationale ??= firstString(record, ['rationale', 'summary', 'explanation', 'note']);
-    file.additions ??= firstNumber(record, ['additions', 'added', 'added_lines']);
-    file.deletions ??= firstNumber(record, ['deletions', 'removed', 'removed_lines']);
+    file.additions ??= firstCount(record, ['additions', 'added', 'added_lines']);
+    file.deletions ??= firstCount(record, ['deletions', 'removed', 'removed_lines']);
+    applyFileFacts(file, firstString(record, ['rationale', 'summary', 'explanation', 'note']) ?? file.rationale);
     file.risk ??= riskFromText(file.rationale) ?? riskFromText(file.riskWhy);
     appendHunks(file, hunksFromContainer(record));
     fillRisk(file);
@@ -642,8 +728,8 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
   const riskHeatmap = normalizeRiskHeatmap(container.risk_heatmap ?? container.riskHeatmap);
   const decision = isRecord(container.decision_summary) ? container.decision_summary : isRecord(container.decisionSummary) ? container.decisionSummary : {};
   const coverageRecord = isRecord(container.coverage) ? container.coverage : {};
-  const changedFiles = firstNumber(coverageRecord, ['changed_files', 'changedFiles']);
-  const coveredFiles = firstNumber(coverageRecord, ['covered_files', 'coveredFiles']);
+  const changedFiles = firstCount(coverageRecord, ['changed_files', 'changedFiles']);
+  const coveredFiles = firstCount(coverageRecord, ['covered_files', 'coveredFiles']);
   const explicitCoverageComplete = asBoolean(container.coverage_complete ?? container.coverageComplete);
   const coverageComplete = explicitCoverageComplete ?? (
     changedFiles !== null && coveredFiles !== null ? coveredFiles === changedFiles : null
@@ -668,7 +754,7 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
         complete: coverageComplete,
         changedFiles,
         coveredFiles,
-        generatedExcluded: firstNumber(coverageRecord, ['generated_excluded', 'generatedExcluded']),
+        generatedExcluded: firstCount(coverageRecord, ['generated_excluded', 'generatedExcluded']),
         generatedExcludedFiles: asArray(coverageRecord.generated_excluded_files ?? coverageRecord.generatedExcludedFiles)
           .filter((file): file is string => typeof file === 'string'),
       },
@@ -680,7 +766,9 @@ export function normalizePrGuide(guide: ForgePrGuideDto): NormalizedPrGuide {
       summary: firstString(decision, ['one_liner', 'oneLiner']) ?? firstString(container, ['summary']) ?? guide.summary ?? '',
       mergeRecommendation: firstString(decision, ['merge_recommendation', 'mergeRecommendation']),
       confidence: firstString(decision, ['confidence']),
-      estimatedReviewSeconds: firstNumber(decision, ['estimated_review_seconds', 'estimatedReviewSeconds']) ?? firstNumber(container, ['estimated_review_seconds', 'estimatedReviewSeconds']) ?? guide.estimated_review_seconds ?? 60,
+      estimatedReviewSeconds: firstReviewSeconds(decision, ['estimated_review_seconds', 'estimatedReviewSeconds'])
+        ?? firstReviewSeconds(container, ['estimated_review_seconds', 'estimatedReviewSeconds'])
+        ?? reviewSeconds(guide.estimated_review_seconds),
       riskLevel: firstString(container, ['risk_level', 'riskLevel']) ?? firstHeatRisk ?? 'unknown',
     },
     files,

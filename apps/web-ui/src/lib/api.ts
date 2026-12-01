@@ -20,8 +20,7 @@ import type {
   ChannelSummaryDto,
   CleanupWorktreeRequest,
   ConnectDeviceDto,
-  ConnectPairCompleteRequest,
-  ConnectPairCompleteResponse,
+  ConnectPairingOutcomeDto,
   ConnectPairingSessionDto,
   ConnectPairRequest,
   ConnectRevokeDeviceResponse,
@@ -265,6 +264,8 @@ interface SendOptions {
   suppressErrorBody?: boolean;
   /** Scrub exact secrets from raw response error text before any truncation. */
   redactSecrets?: string[];
+  /** Background pollers can observe auth failure without triggering a workspace-wide hydration. */
+  suppressAuthFailure?: boolean;
 }
 
 async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, options: SendOptions = {}): Promise<Response> {
@@ -324,7 +325,7 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
       authMemory = null;
       preferCookieSession = false;
       setSessionToken(null);
-      emitUnauthorized();
+      if (!options.suppressAuthFailure) emitUnauthorized();
     }
     throw error;
   }
@@ -665,7 +666,9 @@ async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
       },
     },
     // Explicit bootstrap headers above replace, rather than duplicate, the ambient memory-only token.
-    { skipAuthorization: true },
+    // The error body is never surfaced here: a misbehaving daemon or proxy could echo the bearer
+    // token back, and the message ends up in a toast.
+    { skipAuthorization: true, suppressErrorBody: true, redactSecrets: [cleanToken] },
   );
   applySessionDto(reply);
 
@@ -1055,9 +1058,10 @@ export const api = {
   getSandboxCapabilities: () => request<SandboxCapabilitiesDto>('/api/sandbox/capabilities'),
 
   pairConnectDevice: (body: ConnectPairRequest) => post<ConnectPairingSessionDto>('/api/connect/pair', body),
-  completePairing: (body: ConnectPairCompleteRequest) =>
-    post<ConnectPairCompleteResponse>('/api/connect/pair/complete', body),
-  listConnectDevices: () => request<ConnectDeviceDto[]>('/api/connect/devices'),
+  getConnectPairingOutcome: (sessionId: string) =>
+    request<ConnectPairingOutcomeDto>(`/api/connect/pairing/${encodeId(sessionId)}/outcome`),
+  listConnectDevices: (options: { background?: boolean } = {}) =>
+    request<ConnectDeviceDto[]>('/api/connect/devices', undefined),
   revokeConnectDevice: (deviceId: string) =>
     post<ConnectRevokeDeviceResponse>(`/api/connect/devices/${encodeId(deviceId)}/revoke`),
 

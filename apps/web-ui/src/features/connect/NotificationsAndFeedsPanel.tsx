@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, CalendarClock, Check, Copy, Plus, RefreshCw, Rss, ShieldCheck, Trash2 } from 'lucide-react';
+import { Bell, CalendarClock, Check, CloudOff, Copy, Plus, RefreshCw, Rss, ShieldCheck, Trash2 } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { api } from '../../lib/api';
 import { currentRuntimeConfig } from '../../lib/runtime-config';
@@ -177,24 +177,29 @@ export function NotificationWebhooksCard() {
           <input ref={urlRef} type="password" required minLength={8} autoComplete="off" spellCheck={false} placeholder="https://…" className="field font-mono" />
         </label>
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-          <p className="hint flex items-start gap-1.5">
+          <p className="hint flex min-w-0 flex-1 items-start gap-1.5">
             <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-good" />
             <span>The URL is sent once to the Rust vault, cleared here immediately, and never held in React state or shown again.</span>
           </p>
-          <button type="submit" disabled={!live || creating || !label.trim()} className="cute-button max-md:min-h-10">
+          <button type="submit" disabled={!live || creating || !label.trim()} className="cute-button max-md:min-h-11">
             <Plus className="size-3.5" /> {creating ? 'Saving…' : 'Add webhook'}
           </button>
         </div>
+        {!live && (
+          <p className="hint mt-2 flex items-start gap-1.5">
+            <CloudOff className="mt-0.5 size-3.5 shrink-0 text-warn" />
+            <span>Offline demo — connect to a live daemon before adding webhooks.</span>
+          </p>
+        )}
       </form>
 
-      {error && <div className="mx-3.5 mt-3 inset px-3 py-2 text-[13px] text-bad">{error}</div>}
-      {!live && <p className="hint px-3.5 pt-3">Webhooks load after the daemon connection is live.</p>}
+      {error && <div role="alert" className="mx-3.5 mt-3 inset px-3 py-2 text-[13px] text-bad">{error}</div>}
       <div className="mt-3 divide-y divide-line border-t border-line">
         {webhooks.map((webhook) => (
           <article key={webhook.id} className="flex flex-wrap items-center gap-3 px-3.5 py-3">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
-                <h3 className="truncate text-[13.5px] font-semibold text-ink">{webhook.label}</h3>
+                <h3 className="min-w-0 break-words text-[13.5px] font-semibold text-ink">{webhook.label}</h3>
                 <span className="chip" data-tone={webhookTone(webhook.kind)}>{webhook.kind}</span>
                 <span className="chip" data-tone={webhook.enabled ? 'good' : undefined}>{webhook.enabled ? 'enabled' : 'disabled'}</span>
               </div>
@@ -202,7 +207,7 @@ export function NotificationWebhooksCard() {
                 created {timeAgo(webhook.created_at)} · vault reference hidden
               </div>
             </div>
-            <button type="button" disabled={deletingId === webhook.id} onClick={() => void deleteWebhook(webhook)} className="outline-button ml-auto max-md:min-h-10" data-tone="bad">
+            <button type="button" disabled={deletingId === webhook.id} onClick={() => void deleteWebhook(webhook)} className="outline-button ml-auto max-md:min-h-11" data-tone="bad">
               <Trash2 className="size-3.5" /> {deletingId === webhook.id ? 'Deleting…' : 'Delete'}
             </button>
           </article>
@@ -316,7 +321,7 @@ export function PrivateIcsFeedsCard() {
       </div>
 
       <div className="border-y border-line bg-sunken px-3.5 py-3">
-        <div className="grid gap-2.5 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+        <div className="grid gap-2.5 sm:grid-cols-2">
           <label className="field-label">Droplet
             <select value={agentId} onChange={(event) => setAgentId(event.target.value)} className="field" disabled={agents.length === 0}>
               {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
@@ -326,13 +331,19 @@ export function PrivateIcsFeedsCard() {
           <label className="field-label">Feed label
             <input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="Personal calendar" className="field" />
           </label>
-          <div className="flex items-end">
-            <button type="button" onClick={() => void mintToken()} disabled={!live || minting || agents.length === 0} className="cute-button h-9 max-md:min-h-10">
+          <div className="flex sm:col-span-2 sm:justify-end">
+            <button type="button" onClick={() => void mintToken()} disabled={!live || minting || agents.length === 0} className="cute-button h-9 w-full max-md:min-h-11 sm:w-auto">
               <Rss className="size-3.5" /> {minting ? 'Minting…' : 'Mint feed token'}
             </button>
           </div>
         </div>
         <p className="hint mt-2">The subscription URL contains its bearer token because calendar apps cannot send headers. Copy it once, store it only in your calendar app, then hide it.</p>
+        {!live && (
+          <p className="hint mt-2 flex items-start gap-1.5">
+            <CloudOff className="mt-0.5 size-3.5 shrink-0 text-warn" />
+            <span>Offline demo — connect to a live daemon before minting feed tokens.</span>
+          </p>
+        )}
       </div>
 
       {oneTime && (
@@ -343,17 +354,16 @@ export function PrivateIcsFeedsCard() {
               <div className="mt-2 inset break-all px-2.5 py-2 font-mono text-[11.5px] text-ink" data-testid="one-time-ics-url">{oneTime.url}</div>
             </div>
             <div className="flex shrink-0 gap-1.5">
-              <button type="button" onClick={() => void copyFeedUrl()} className="outline-button max-md:min-h-10" aria-label="Copy feed URL">
+              <button type="button" onClick={() => void copyFeedUrl()} className="outline-button max-md:min-h-11 max-md:flex-1" aria-label="Copy feed URL">
                 {copied ? <Check className="size-3.5 text-good" /> : <Copy className="size-3.5" />} Copy
               </button>
-              <button type="button" onClick={() => setOneTime(null)} className="cute-button max-md:min-h-10">Done — hide URL</button>
+              <button type="button" onClick={() => setOneTime(null)} className="cute-button max-md:min-h-11 max-md:flex-1">Done — hide URL</button>
             </div>
           </div>
         </div>
       )}
 
-      {error && <div className="mx-3.5 mt-3 inset px-3 py-2 text-[13px] text-bad">{error}</div>}
-      {!live && <p className="hint px-3.5 pt-3">Feed tokens load after the daemon connection is live.</p>}
+      {error && <div role="alert" className="mx-3.5 mt-3 inset px-3 py-2 text-[13px] text-bad">{error}</div>}
       <div className="mt-3 divide-y divide-line border-t border-line">
         {tokens.map((item) => {
           const revoked = item.revoked === true || Boolean(item.revoked_at);
@@ -365,19 +375,19 @@ export function PrivateIcsFeedsCard() {
             <article key={item.id} className={cx('flex flex-wrap items-center gap-3 px-3.5 py-3', (revoked || expired) && 'opacity-65')}>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <h3 className="truncate text-[13.5px] font-semibold text-ink">{item.label || 'calendar feed'}</h3>
+                  <h3 className="min-w-0 break-words text-[13.5px] font-semibold text-ink">{item.label || 'calendar feed'}</h3>
                   <span className="chip" data-tone={statusTone}>{statusLabel}</span>
-                  <span className="chip font-mono">{truncateFingerprint(item.id)}</span>
+                  <span className="chip font-mono" title={`Token reference ${item.id}`}>{truncateFingerprint(item.id)}</span>
                 </div>
                 <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11.5px] text-ink-3">
-                  <span>droplet {item.agent_id}</span>
+                  <span>droplet {agents.find((agent) => agent.id === item.agent_id)?.name ?? item.agent_id}</span>
                   <span>created {timeAgo(item.created_at)}</span>
                   {expiry && <span>{expiry.label}</span>}
                   {item.revoked_at && <span>revoked {timeAgo(item.revoked_at)}</span>}
                 </div>
               </div>
               {!revoked && (
-                <button type="button" disabled={revokingId === item.id} onClick={() => void revokeToken(item)} className="outline-button ml-auto max-md:min-h-10" data-tone="bad">
+                <button type="button" disabled={revokingId === item.id} onClick={() => void revokeToken(item)} className="outline-button ml-auto max-md:min-h-11" data-tone="bad">
                   {revokingId === item.id ? 'Revoking…' : 'Revoke'}
                 </button>
               )}
@@ -391,14 +401,5 @@ export function PrivateIcsFeedsCard() {
         </EmptyState>
       )}
     </section>
-  );
-}
-
-export function NotificationsAndFeedsPanel() {
-  return (
-    <div className="grid items-start gap-4 xl:grid-cols-2" aria-label="Notifications and private feeds">
-      <NotificationWebhooksCard />
-      <PrivateIcsFeedsCard />
-    </div>
   );
 }

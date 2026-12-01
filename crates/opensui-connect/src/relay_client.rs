@@ -40,8 +40,70 @@ const STABLE_CONNECTION_RESET: Duration = Duration::from_secs(30);
 pub type BoxedConnectFuture<T> = Pin<Box<dyn Future<Output = ConnectResult<T>> + Send + 'static>>;
 pub type RelayRpcHandler =
     Arc<dyn Fn(String, Vec<u8>) -> BoxedConnectFuture<Vec<u8>> + Send + Sync>;
-pub type PairingApprovalHandler =
-    Arc<dyn Fn(RemotePairingApprovalRequest) -> BoxedConnectFuture<bool> + Send + Sync>;
+#[derive(Clone, Debug)]
+pub struct PairingApprovalDecision {
+    pub approved: bool,
+    /// Opaque control-plane correlation id. OpenSUI uses the exact attention item id so the
+    /// enrollment outcome can never be attached to the wrong sibling approval.
+    pub attempt_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PairingEnrollmentOutcome {
+    pub session_id: String,
+    pub attempt_id: Option<String>,
+    pub enrolled: bool,
+    /// Snapshot of the row claimed inside the atomic enrollment transaction, when this is a
+    /// successful pairing enrollment. Failure compensation has no winning success snapshot.
+    pub item: Option<opensui_protocol::AttentionItem>,
+}
+
+pub type PairingApprovalHandler = Arc<
+    dyn Fn(RemotePairingApprovalRequest) -> BoxedConnectFuture<PairingApprovalDecision>
+        + Send
+        + Sync,
+>;
+pub type PairingEnrollmentOutcomeHandler =
+    Arc<dyn Fn(PairingEnrollmentOutcome) -> BoxedConnectFuture<()> + Send + Sync>;
+
+/// Last-resort in-process outcome reporter for the post-approval enrollment boundary.
+/// If the relay task is aborted while persistence is in flight, dropping the task still asks
+/// the control plane to record a failed terminal outcome. The conditional database transition
+/// makes a duplicate report harmless when the explicit outcome raced the abort and won.
+struct EnrollmentOutcomeDropGuard {
+    outcome: PairingEnrollmentOutcomeHandler,
+    session_id: String,
+    attempt_id: Option<String>,
+    armed: bool,
+}
+
+impl EnrollmentOutcomeDropGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for EnrollmentOutcomeDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let outcome = Arc::clone(&self.outcome);
+        let event = PairingEnrollmentOutcome {
+            session_id: self.session_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            enrolled: false,
+            item: None,
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = outcome(event).await {
+                    tracing::warn!(error = %error, "aborted pairing enrollment outcome could not be reported");
+                }
+            });
+        }
+    }
+}
 
 type ConnectWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -179,6 +241,7 @@ pub struct RelayClientConfig {
     pub parent_scopes: Vec<String>,
     pub rpc_handler: RelayRpcHandler,
     pub pairing_approver: PairingApprovalHandler,
+    pub pairing_enrollment_outcome: Option<PairingEnrollmentOutcomeHandler>,
     pub initial_reconnect_delay: Duration,
     pub max_reconnect_delay: Duration,
     pub max_reconnect_attempts: Option<u32>,
@@ -641,7 +704,7 @@ async fn host_stream_task_inner(
     let remote_static = *transport.remote_static_key();
 
     let client_hello: SecureClientHelloV1 = serde_json::from_slice(&client_hello_bytes)?;
-    let authenticated = match (pairing_session_id, client_hello) {
+    let mut authenticated = match (pairing_session_id, client_hello) {
         (
             Some(expected_session_id),
             SecureClientHelloV1::Pairing {
@@ -694,6 +757,19 @@ async fn host_stream_task_inner(
     let host_hello_bytes = serde_json::to_vec(&host_hello)?;
     let encrypted = transport.encrypt(&host_hello_bytes)?;
     io.send_data(encrypted).await?;
+    if let Some(mut guard) = authenticated.enrollment_outcome_guard.take() {
+        if let Err(error) = (guard.outcome)(PairingEnrollmentOutcome {
+            session_id: guard.session_id.clone(),
+            attempt_id: guard.attempt_id.clone(),
+            enrolled: true,
+            item: authenticated.enrollment_outcome_item.take(),
+        })
+        .await
+        {
+            tracing::warn!(error = %error, "pairing enrollment outcome could not be reported");
+        }
+        guard.disarm();
+    }
 
     loop {
         let ciphertext = io.recv_data().await?;
@@ -739,6 +815,8 @@ async fn host_stream_task_inner(
 struct AuthenticatedDevice {
     device_id: String,
     enrollment_grant: Option<DeviceGrantV1>,
+    enrollment_outcome_guard: Option<EnrollmentOutcomeDropGuard>,
+    enrollment_outcome_item: Option<opensui_protocol::AttentionItem>,
 }
 
 async fn authenticate_pairing_device(
@@ -777,9 +855,21 @@ async fn authenticate_pairing_device(
         transcript_hash,
     })
     .await?;
-    if !approval {
+    if !approval.approved {
         return Err(ConnectError::RemoteDeviceRejected);
     }
+    let pairing_session_id_for_outcome = hello.pairing_session_id.clone();
+    let pairing_attempt_id_for_outcome = approval.attempt_id.clone();
+    let outcome_drop_guard =
+        config
+            .pairing_enrollment_outcome
+            .as_ref()
+            .map(|outcome| EnrollmentOutcomeDropGuard {
+                outcome: Arc::clone(outcome),
+                session_id: pairing_session_id_for_outcome.clone(),
+                attempt_id: pairing_attempt_id_for_outcome.clone(),
+                armed: true,
+            });
     let enrollment = config.pairing_engine.complete_remote_noise_enrollment(
         &config.identity,
         RemoteNoiseEnrollmentInput {
@@ -797,17 +887,30 @@ async fn authenticate_pairing_device(
     if enrollment.sas != transport.sas() {
         return Err(ConnectError::PairingSasMismatch);
     }
-    let device = config
+    transport.verify_remote_fingerprint(&enrollment.new_device.key_fingerprint)?;
+    let persisted = config
         .repository
-        .insert_device_with_id(&enrollment.grant.device_id, enrollment.new_device.clone())
+        .persist_trusted_device_enrollment_with_outcome(
+            &enrollment.grant.device_id,
+            enrollment.new_device.clone(),
+            NewConnectSession {
+                device_id: enrollment.grant.device_id.clone(),
+                environment_id: config.environment_id.clone(),
+                noise_session_id: format!("noise_{}", Uuid::new_v4().simple()),
+                transcript_hash: enrollment.transcript_hash_b64.clone(),
+                route_kind: "relay-ws".to_string(),
+                remote_addr_hash: None,
+                protocol_version: CONNECT_PROTOCOL_VERSION,
+                expires_at: None,
+            },
+            pairing_attempt_id_for_outcome.as_deref(),
+        )
         .await?;
-    config.repository.mark_device_trusted(&device.id).await?;
-    let device = config.repository.device_by_id(&device.id).await?;
-    insert_connect_session(&config.repository, &device, &enrollment.transcript_hash_b64).await?;
-    transport.verify_remote_fingerprint(&device.key_fingerprint)?;
     Ok(AuthenticatedDevice {
-        device_id: device.id,
+        device_id: persisted.device.id,
         enrollment_grant: Some(enrollment.grant),
+        enrollment_outcome_guard: outcome_drop_guard,
+        enrollment_outcome_item: persisted.outcome_item,
     })
 }
 
@@ -871,6 +974,8 @@ async fn authenticate_reconnecting_device(
     Ok(AuthenticatedDevice {
         device_id: device.id,
         enrollment_grant: None,
+        enrollment_outcome_guard: None,
+        enrollment_outcome_item: None,
     })
 }
 
@@ -1434,6 +1539,34 @@ mod tests {
             assert!(delay <= Duration::from_secs(30));
             assert!(delay >= Duration::from_millis(250));
         }
+    }
+
+    #[tokio::test]
+    async fn dropped_enrollment_guard_reports_failed_terminal_outcome() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PairingEnrollmentOutcome>();
+        let outcome: PairingEnrollmentOutcomeHandler = Arc::new(move |event| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                tx.send(event)
+                    .map_err(|_| ConnectError::RelayProtocol("outcome receiver closed".into()))?;
+                Ok(())
+            })
+        });
+        {
+            let _guard = EnrollmentOutcomeDropGuard {
+                outcome,
+                session_id: "sess_abort".into(),
+                attempt_id: Some("att_exact".into()),
+                armed: true,
+            };
+        }
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.session_id, "sess_abort");
+        assert_eq!(event.attempt_id.as_deref(), Some("att_exact"));
+        assert!(!event.enrolled);
     }
 
     #[test]

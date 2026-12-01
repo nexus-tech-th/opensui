@@ -133,6 +133,12 @@ export function useOrganizedThread<T extends Thread | null | undefined>(thread: 
   }, [thread, version]);
 }
 
+/** Same preview bridge for a whole roster, so tab visibility and archived lists agree with the menu. */
+export function useOrganizedThreads(threads: Thread[]): Thread[] {
+  const version = useOverrideVersion();
+  return useMemo(() => threads.map((thread) => withOrganizationOverride(thread)), [threads, version]);
+}
+
 export function useThreadOrganizeActions() {
   const { state, notify, refreshWorkspace } = useWorkspace();
 

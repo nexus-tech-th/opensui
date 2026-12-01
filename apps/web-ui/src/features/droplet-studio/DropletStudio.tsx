@@ -1,14 +1,12 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { Archive, ArrowDown, ArrowUp, Copy, FolderKanban, Loader2, Plus, RotateCcw, Save, ShieldCheck, Trash2, X } from 'lucide-react';
 import { DropletView } from '../../components/sui-droplet-3d';
-import { EyePair } from '../../components/sui-droplet-3d/CssDroplet';
-import { EYE_STYLES } from '../../components/sui-droplet-3d/eyes';
-import { silhouettePath } from '../../components/sui-droplet-3d/profiles';
+import { CssDroplet } from '../../components/sui-droplet-3d/CssDroplet';
 import { PanelError } from '../../components/ui/PanelError';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { api } from '../../lib/api';
 import { defaultDroplet } from '../../lib/demo-data';
-import { cx, isActiveStatus, mixHex, statusLabel } from '../../lib/utils';
+import { cx, isActiveStatus } from '../../lib/utils';
 import { ACCESS_POLICIES, ACCESS_POLICY_LABELS, firstAvailableProvider, isAbsoluteWorkspacePath } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
 import {
@@ -34,18 +32,18 @@ import { useProjectsList } from '../projects/useProjectsList';
 import { useProviderInstances } from '../providers/useProviderInstances';
 
 const shapes: Array<{ key: DropletShape; label: string; hint: string }> = [
-  { key: 'classic_tear', label: 'Classic Tear', hint: 'soft timeless droplet' },
-  { key: 'chubby_mochi', label: 'Chubby Mochi', hint: 'round and squishy' },
-  { key: 'aqua_jellyfish', label: 'Aqua Jellyfish', hint: 'dreamy scalloped skirt' },
-  { key: 'rain_spirit', label: 'Rain Spirit', hint: 'slender gentle spirit' },
-  { key: 'sui_dragon_chibi', label: 'Sui Dragon Chibi', hint: 'tiny guardian dragon' },
+  { key: 'classic_tear', label: 'Classic tear', hint: 'Soft timeless droplet' },
+  { key: 'chubby_mochi', label: 'Chubby mochi', hint: 'Round and squishy' },
+  { key: 'aqua_jellyfish', label: 'Aqua jellyfish', hint: 'Dreamy scalloped skirt' },
+  { key: 'rain_spirit', label: 'Rain spirit', hint: 'Slender gentle spirit' },
+  { key: 'sui_dragon_chibi', label: 'Sui dragon chibi', hint: 'Tiny guardian dragon' },
 ];
 
 const materials: Array<{ key: DropletMaterial; label: string; hint: string }> = [
-  { key: 'aqua_glass', label: 'Aqua Glass', hint: 'clear water, glowing heart' },
-  { key: 'jelly_slime', label: 'Jelly Slime', hint: 'glossy, extra bounce' },
-  { key: 'plush_felt', label: 'Plush Felt', hint: 'soft matte velvet' },
-  { key: 'cyber_mercury', label: 'Cyber Mercury', hint: 'liquid chrome' },
+  { key: 'aqua_glass', label: 'Aqua glass', hint: 'Clear water, glowing heart' },
+  { key: 'jelly_slime', label: 'Jelly slime', hint: 'Glossy, extra bounce' },
+  { key: 'plush_felt', label: 'Plush felt', hint: 'Soft matte velvet' },
+  { key: 'cyber_mercury', label: 'Cyber mercury', hint: 'Liquid chrome' },
 ];
 
 const EXPRESSION_HINTS: Record<RestingExpression, string> = {
@@ -59,42 +57,38 @@ const EXPRESSION_HINTS: Record<RestingExpression, string> = {
   cool: 'level and narrow',
 };
 
-function swatch(material: DropletMaterial, color: string): string {
-  const deep = mixHex(color, '#0a2a52', 0.4);
-  const light = mixHex(color, '#ffffff', 0.7);
-  switch (material) {
-    case 'jelly_slime':
-      return `radial-gradient(circle at 36% 30%, ${light}, ${color} 46%, ${mixHex(color, '#0a2a52', 0.18)})`;
-    case 'plush_felt':
-      return `radial-gradient(circle at 36% 30%, ${mixHex(color, '#ffffff', 0.25)}, ${color} 70%, ${mixHex(color, '#0a2a52', 0.14)})`;
-    case 'cyber_mercury':
-      return `linear-gradient(150deg, ${light} 0%, ${color} 34%, ${deep} 60%, ${color} 78%, ${light} 100%)`;
-    default:
-      return `radial-gradient(circle at 34% 28%, #ffffff 0%, ${light} 14%, ${color} 52%, ${deep})`;
-  }
-}
-
-function ShapeGlyph({ shape, color }: { shape: DropletShape; color: string }) {
+function MiniDropletPreview({ config, className, live = false }: { config: SuiDropletConfig; className?: string; live?: boolean }) {
   return (
-    <svg viewBox="0 0 40 40" className="size-9 shrink-0" aria-hidden>
-      <path d={silhouettePath(shape, 20, 20, 14.2)} fill={color} />
-      <ellipse cx="15.5" cy="25" rx="1.7" ry="2.6" fill="#090d14" />
-      <ellipse cx="24.5" cy="25" rx="1.7" ry="2.6" fill="#090d14" />
-    </svg>
+    <span className={cx('relative block size-12 shrink-0 overflow-visible', className)} aria-hidden="true">
+      {live ? (
+        <DropletView size="sm" config={config} status="IDLE" scale={0.9} modal className="absolute inset-0" label="" />
+      ) : (
+        <CssDroplet config={config} status="IDLE" compact scale={0.9} />
+      )}
+    </span>
   );
 }
 
-function ExpressionGlyph({ expression, color }: { expression: RestingExpression; color: string }) {
-  return (
-    <svg viewBox="0 0 48 28" className="h-7 w-12 shrink-0 rounded-lg" style={{ background: mixHex(color, '#ffffff', 0.5) }} aria-hidden>
-      <EyePair style={EYE_STYLES[expression]} cx={24} cy={14} unit={46} />
-    </svg>
-  );
-}
-
-const headgear: DropletHeadgear[] = ['none', 'lotus_leaf', 'dev_headphones', 'builder_helmet', 'ice_crown', 'bot_antenna'];
-const eyewear: DropletEyewear[] = ['none', 'nerd_glasses', 'pixel_shades', 'cyber_visor'];
-const particles: DropletParticles[] = ['none', 'bubbles', 'sparkles', 'orbit_drops'];
+const headgear: Array<{ key: DropletHeadgear; label: string }> = [
+  { key: 'none', label: 'None' },
+  { key: 'lotus_leaf', label: 'Lily pad' },
+  { key: 'dev_headphones', label: 'Headphones' },
+  { key: 'builder_helmet', label: 'Builder helmet' },
+  { key: 'ice_crown', label: 'Ice crown' },
+  { key: 'bot_antenna', label: 'Bot antenna' },
+];
+const eyewear: Array<{ key: DropletEyewear; label: string }> = [
+  { key: 'none', label: 'None' },
+  { key: 'nerd_glasses', label: 'Glasses' },
+  { key: 'pixel_shades', label: 'Pixel shades' },
+  { key: 'cyber_visor', label: 'Cyber visor' },
+];
+const particles: Array<{ key: DropletParticles; label: string }> = [
+  { key: 'none', label: 'None' },
+  { key: 'bubbles', label: 'Bubbles' },
+  { key: 'sparkles', label: 'Sparkles' },
+  { key: 'orbit_drops', label: 'Orbiting drops' },
+];
 
 const ROLES: Array<{ key: ExecutionRole; label: string; hint: string }> = [
   { key: 'ORCHESTRATOR', label: 'Orchestrator', hint: 'Plans work and delegates to others' },
@@ -113,7 +107,16 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 function label(value: string): string {
-  return value.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+  const words = value.toLowerCase().replaceAll('_', ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function poseLabel(status: AgentStatus): string {
+  return status === 'NEEDS_YOU' ? 'Needs You' : label(status);
+}
+
+function RequiredTag() {
+  return <span className="rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent">required</span>;
 }
 
 /** The first installed provider. The test-only `mock` adapter is never a default. */
@@ -173,9 +176,9 @@ function OptionButton({ selected, children, onClick, hint, className }: { select
 
 function Step({ number, title, children }: { number: number; title: string; children: ReactNode }) {
   return (
-    <section>
+    <section className="rounded-2xl border border-line bg-raised p-3 shadow-card">
       <h3 className="section-title mb-2.5 flex items-center gap-2">
-        <span className="grid size-5 place-items-center rounded-full bg-sunken font-mono text-[10.5px] font-medium text-ink-3 ring-1 ring-line">{number}</span> {title}
+        <span className="grid size-5 place-items-center rounded-full bg-accent-soft font-mono text-[10.5px] font-semibold text-accent ring-1 ring-accent-line">{number}</span> {title}
       </h3>
       {children}
     </section>
@@ -185,10 +188,10 @@ function Step({ number, title, children }: { number: number; title: string; chil
 type StudioTab = 'core' | 'look' | 'advanced' | 'policy';
 
 const STUDIO_TABS: Array<{ key: StudioTab; label: string }> = [
-  { key: 'core', label: 'Core Setup' },
+  { key: 'core', label: 'Core setup' },
   { key: 'look', label: 'Look' },
   { key: 'advanced', label: 'Advanced' },
-  { key: 'policy', label: 'Policy & Instructions' },
+  { key: 'policy', label: 'Policy & instructions' },
 ];
 
 function StudioTabPanel({ tab, activeTab, children }: { tab: StudioTab; activeTab: StudioTab; children: ReactNode }) {
@@ -199,7 +202,8 @@ function StudioTabPanel({ tab, activeTab, children }: { tab: StudioTab; activeTa
       id={`studio-panel-${tab}`}
       aria-labelledby={`studio-tab-${tab}`}
       inert={!active}
-      className={cx('grid gap-5', !active && 'max-h-0 overflow-hidden opacity-0 pointer-events-none')}
+      hidden={!active}
+      className={active ? 'grid gap-5' : 'hidden'}
     >
       {children}
     </div>
@@ -213,17 +217,20 @@ function ArchivedDropletsSection() {
   const [open, setOpen] = useState(false);
   const [archived, setArchived] = useState<Agent[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState<string | null>(null);
   const live = state.connectionMode === 'live';
 
   const load = async () => {
     if (!live) return;
     setLoading(true);
+    setLoadError(null);
     try {
       const agents = await api.listAgents(true);
       setArchived(agents.filter((agent) => agent.hidden_at));
-    } catch {
+    } catch (error) {
       setArchived([]);
+      setLoadError(errorMessage(error, 'Archived droplets could not be loaded.'));
     } finally {
       setLoading(false);
     }
@@ -254,19 +261,24 @@ function ArchivedDropletsSection() {
           <span id="archived-droplets-title" className="block text-[13px] font-semibold text-ink">Archived droplets</span>
           <span className="block text-[11.5px] text-ink-3">Restore dormant teammates without losing their workspace history.</span>
         </span>
-        <span className="chip">{open ? 'Hide' : 'Show'}</span>
+        <span className="chip">{open ? 'Hide archived' : 'Show archived'}</span>
       </button>
       {open && (
         <div className="border-t border-line p-3">
           {!live && <p className="hint">Archived droplets are available when connected to a live daemon.</p>}
           {live && loading && <p className="hint">Loading archived droplets…</p>}
-          {live && !loading && archived.length === 0 && <p className="inset p-3 text-center text-xs text-ink-3">No archived droplets right now.</p>}
+          {live && loadError && (
+            <div role="alert" className="rounded-lg bg-bad-soft px-3 py-2 text-xs text-bad">
+              {loadError} <button type="button" onClick={() => void load()} className="font-semibold underline underline-offset-2">Retry</button>
+            </div>
+          )}
+          {live && !loading && !loadError && archived.length === 0 && <p className="inset p-3 text-center text-xs text-ink-3">No archived droplets right now.</p>}
           <ul className="grid gap-2">
             {archived.map((agent) => (
               <li key={agent.id} className="inset flex flex-wrap items-center gap-2 p-2.5">
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[13px] font-semibold text-ink">{agent.name}</span>
-                  <span className="block truncate text-[11.5px] text-ink-3">{agent.role_title} · archived {agent.hidden_at ? new Date(agent.hidden_at).toLocaleDateString() : 'recently'}</span>
+                  <span className="block break-words text-[13px] font-semibold text-ink">{agent.name}</span>
+                  <span className="block break-words text-[11.5px] text-ink-3">{agent.role_title} · archived {agent.hidden_at ? new Date(agent.hidden_at).toLocaleDateString() : 'recently'}</span>
                 </span>
                 <button type="button" onClick={() => void restore(agent)} disabled={restoring !== null} className="outline-button h-8 px-2.5 text-xs">
                   {restoring === agent.id ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
@@ -282,7 +294,7 @@ function ArchivedDropletsSection() {
 }
 
 function StudioDialog() {
-  const { state, closeStudio, openStudio, summonDroplet, updateAgent, refreshWorkspace, notify } = useWorkspace();
+  const { state, closeStudio, requestCloseStudio, cancelStudioCloseGuard, setStudioDirty, openStudio, summonDroplet, updateAgent, refreshWorkspace, notify } = useWorkspace();
   const editing = state.agents.find((agent) => agent.id === state.studioAgentId) ?? null;
   const preferred = defaultProvider(state.providers);
 
@@ -306,12 +318,13 @@ function StudioDialog() {
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [studioTab, setStudioTab] = useState<StudioTab>('core');
+  const [summonAnotherGuardOpen, setSummonAnotherGuardOpen] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const keepEditingRef = useRef<HTMLButtonElement>(null);
   const pressStartedOnBackdrop = useRef(false);
-  useDialogFocus(true, closeStudio, dialogRef, closeRef);
   const projects = useProjectsList(true);
   const providerInstances = useProviderInstances(state.connectionMode === 'live');
 
@@ -329,22 +342,67 @@ function StudioDialog() {
     setValidation(null);
   }, [workspacePath]);
 
-  const coreMissing = [
-    !name.trim() && 'a name',
-    !roleTitle.trim() && 'a role title',
-    !provider && 'a provider',
-    !model.trim() && 'a model',
-    !isAbsoluteWorkspacePath(workspacePath) && 'a workspace path',
-  ].filter((item): item is string => Boolean(item));
-  const policyMissing = [!prompt.trim() && 'standing instructions'].filter((item): item is string => Boolean(item));
-  const missing = [...coreMissing, ...policyMissing];
-  const firstMissingTab: StudioTab | null = coreMissing.length > 0 ? 'core' : policyMissing.length > 0 ? 'policy' : null;
+  const requirements: Array<{ tab: StudioTab; label: string; missing: boolean }> = [
+    { tab: 'core', label: 'name', missing: !name.trim() },
+    { tab: 'core', label: 'role title', missing: !roleTitle.trim() },
+    { tab: 'core', label: 'provider', missing: !provider },
+    { tab: 'core', label: 'model', missing: !model.trim() },
+    { tab: 'core', label: 'workspace path', missing: !isAbsoluteWorkspacePath(workspacePath) },
+    { tab: 'advanced', label: 'backup provider and model', missing: backupModels.some((target) => !target.provider.trim() || !target.model.trim()) },
+    { tab: 'policy', label: 'standing instructions', missing: !prompt.trim() },
+  ];
+  const missingRequirements = requirements.filter((item) => item.missing);
+  const missing = missingRequirements.map((item) => item.label);
+  const firstMissingTab = missingRequirements[0]?.tab ?? null;
   const tabMissingCount: Record<StudioTab, number> = {
-    core: coreMissing.length,
+    core: missingRequirements.filter((item) => item.tab === 'core').length,
     look: 0,
-    advanced: 0,
-    policy: policyMissing.length,
+    advanced: missingRequirements.filter((item) => item.tab === 'advanced').length,
+    policy: missingRequirements.filter((item) => item.tab === 'policy').length,
   };
+  const missingText = missing.join(', ');
+
+  const formSnapshot = {
+    name: name.trim(),
+    roleTitle: roleTitle.trim(),
+    prompt: prompt.trim(),
+    executionRole,
+    workspacePath: workspacePath.trim(),
+    accessPolicy,
+    provider,
+    model: model.trim(),
+    effort,
+    backupModels,
+    providerInstanceId,
+    config,
+  };
+  const [initialSnapshot, setInitialSnapshot] = useState(() => formSnapshot);
+  const dirty = JSON.stringify(initialSnapshot) !== JSON.stringify(formSnapshot);
+
+  useEffect(() => {
+    if (editing) return;
+    setInitialSnapshot((current) => {
+      let next = current;
+      if (chosenProvider === null && provider && next.provider !== provider) next = { ...next, provider };
+      const settledModel = model.trim();
+      if (chosenModel === null && !customModel && settledModel && next.model !== settledModel) next = { ...next, model: settledModel };
+      return next;
+    });
+  }, [chosenModel, chosenProvider, customModel, editing, model, provider]);
+
+  useEffect(() => {
+    setStudioDirty(dirty);
+  }, [dirty, setStudioDirty]);
+  useEffect(() => () => setStudioDirty(false), [setStudioDirty]);
+
+  const closeGuardOpen = state.studioCloseGuardOpen;
+  const requestClose = () => requestCloseStudio();
+
+  useDialogFocus(true, requestClose, dialogRef, closeRef);
+
+  useEffect(() => {
+    if (closeGuardOpen || summonAnotherGuardOpen) keepEditingRef.current?.focus();
+  }, [closeGuardOpen, summonAnotherGuardOpen]);
 
   const update = <K extends keyof SuiDropletConfig>(key: K, value: SuiDropletConfig[K]) => {
     setConfig((current) => ({ ...current, [key]: value }));
@@ -355,6 +413,7 @@ function StudioDialog() {
     setChosenModel('default');
     setCustomModel(false);
     setProviderInstanceId(null);
+    selectStudioTab('core');
   };
 
   const validateWorkspacePath = async () => {
@@ -455,6 +514,7 @@ function StudioDialog() {
   };
 
   const title = editing ? `Editing ${editing.name}` : 'Summon a new droplet';
+  const guardKind = closeGuardOpen ? 'close' : summonAnotherGuardOpen ? 'summon' : null;
 
   const selectStudioTab = (next: StudioTab, focus = false) => {
     setStudioTab(next);
@@ -485,7 +545,7 @@ function StudioDialog() {
       }}
       onClick={(event) => {
         // Only a press that began on the backdrop closes, so a drag out of a field does not.
-        if (event.target === event.currentTarget && pressStartedOnBackdrop.current) closeStudio();
+        if (event.target === event.currentTarget && pressStartedOnBackdrop.current) requestClose();
       }}
       data-testid="studio-backdrop"
     >
@@ -500,9 +560,9 @@ function StudioDialog() {
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line py-2.5 pr-2.5 pl-4 md:pl-5">
           <div className="min-w-0">
             <h2 id="studio-title" className="text-base leading-tight font-semibold tracking-[-0.02em]">3D Droplet Studio</h2>
-            <div className="mt-0.5 truncate text-xs text-ink-3">{title} · Core Setup → Look → Advanced → Policy</div>
+            <div className="mt-0.5 truncate text-xs text-ink-3" title={title}>{title}</div>
           </div>
-          <button ref={closeRef} type="button" onClick={closeStudio} className="ghost-button size-9 shrink-0 max-md:size-11" aria-label="Close droplet studio">
+          <button ref={closeRef} type="button" onClick={requestClose} className="ghost-button size-9 shrink-0 max-md:size-11" aria-label="Close droplet studio">
             <X className="size-5" />
           </button>
         </div>
@@ -514,40 +574,35 @@ function StudioDialog() {
           }}
         >
           <div className="chat-scroll min-h-0 flex-1 overflow-y-auto md:grid md:grid-cols-[300px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] md:overflow-hidden lg:grid-cols-[400px_minmax(0,1fr)]">
-            <section className="chat-scroll flex flex-col gap-3 border-b border-line p-4 md:min-h-0 md:overflow-y-auto md:border-r md:border-b-0" aria-label="Live preview">
-              <div className="studio-stage relative h-28 min-h-28 shrink-0 overflow-hidden rounded-xl border border-line md:h-[min(340px,36vh)] md:min-h-56">
-                <div className="droplet-floor" />
-                <DropletView size="hero" config={config} status={previewStatus} spin scale={0.9} className="absolute inset-0" label="Live swaying droplet preview" modal />
-                <div className="chip absolute bottom-2.5 left-2.5 bg-surface!">{statusLabel(previewStatus)}</div>
-              </div>
-              <div>
-                <div className="mb-1.5 flex items-baseline justify-between gap-2">
-                  <span className="eyebrow">Preview all 15 poses</span>
-                  <span className="text-[11px] text-ink-3">doesn’t change the agent</span>
+            <section className="chat-scroll flex flex-col gap-3 border-b border-line p-3 md:min-h-0 md:overflow-y-auto md:border-r md:border-b-0 md:p-4" aria-label="Live preview">
+              <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] items-center gap-3 md:grid-cols-1 md:items-stretch">
+                <div className="studio-stage relative h-24 min-h-24 shrink-0 overflow-hidden rounded-xl border border-line md:h-[min(340px,36vh)] md:min-h-56">
+                  <div className="droplet-floor" />
+                  <DropletView size="hero" config={config} status={previewStatus} spin scale={0.9} className="absolute inset-0" label="Live swaying droplet preview" modal />
+                  <div className="chip absolute bottom-2 left-2 bg-surface! max-md:hidden">{poseLabel(previewStatus)}</div>
                 </div>
-                <div className="grid grid-cols-3 gap-1 md:max-lg:grid-cols-2">
-                  {AGENT_STATUSES.map((status) => (
-                    <button
-                      key={status}
-                      type="button"
-                      onClick={() => setPreviewStatus(status)}
-                      aria-pressed={previewStatus === status}
-                      title={statusLabel(status)}
-                      className={cx(
-                        'h-7 truncate rounded-[7px] border px-1.5 text-[11px] transition-colors max-md:h-9',
-                        previewStatus === status ? 'border-transparent bg-primary font-semibold text-on-primary' : 'border-line bg-surface font-medium text-ink-2 hover:border-line-strong hover:text-ink',
-                      )}
+                <div className="min-w-0">
+                  <label className="field-label text-[11.5px]">
+                    <span>Preview pose</span>
+                    <select
+                      value={previewStatus}
+                      onChange={(event) => setPreviewStatus(event.target.value as AgentStatus)}
+                      aria-describedby="studio-pose-hint"
+                      className="field min-h-11"
                     >
-                      {statusLabel(status)}
-                    </button>
-                  ))}
+                      {AGENT_STATUSES.map((status) => (
+                        <option key={status} value={status}>{poseLabel(status)}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <p id="studio-pose-hint" className="mt-1 text-[11px] leading-snug text-ink-3">Only changes this preview, never the agent.</p>
                 </div>
               </div>
             </section>
 
             <div className="chat-scroll flex flex-col gap-5 p-4 md:min-h-0 md:overflow-y-auto md:p-5">
-              <div className="sticky top-0 z-10 -mx-1 overflow-x-auto bg-surface px-1 pb-2" role="tablist" aria-label="Droplet studio sections" onKeyDown={onStudioTabListKeyDown}>
-                <div className="flex min-w-max gap-1 rounded-xl bg-sunken p-1">
+              <div className="sticky top-0 z-10 -mx-4 bg-surface px-4 py-2 md:-mx-5 md:px-5" role="tablist" aria-label="Droplet studio sections" onKeyDown={onStudioTabListKeyDown}>
+                <div className="grid grid-cols-2 gap-1 rounded-xl bg-sunken p-1 lg:grid-cols-4">
                   {STUDIO_TABS.map((item, index) => {
                     const selected = studioTab === item.key;
                     const missingCount = tabMissingCount[item.key];
@@ -563,19 +618,22 @@ function StudioDialog() {
                         tabIndex={selected ? 0 : -1}
                         onClick={() => selectStudioTab(item.key)}
                         className={cx(
-                          'inline-flex min-h-11 items-center gap-1.5 rounded-[10px] px-3.5 text-[13px] font-semibold whitespace-nowrap transition-colors md:min-h-10',
+                          'inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[10px] px-2.5 text-center text-[13px] font-semibold transition-colors',
                           selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:bg-hover hover:text-ink',
                         )}
                       >
-                        {item.label}
+                        <span className="min-w-0">{item.label}</span>
                         {missingCount > 0 && (
-                          <span
-                            aria-hidden="true"
-                            className="inline-flex size-4 items-center justify-center rounded-full bg-warn-soft text-[10px] font-bold text-warn"
-                            title={`${missingCount} required field${missingCount === 1 ? '' : 's'} remaining`}
-                          >
-                            {missingCount}
-                          </span>
+                          <>
+                            <span
+                              aria-hidden="true"
+                              className="inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-warn-soft text-[10px] font-bold text-warn"
+                              title={`${missingCount} required field${missingCount === 1 ? '' : 's'} remaining`}
+                            >
+                              {missingCount}
+                            </span>
+                            <span className="sr-only">, {missingCount} required field{missingCount === 1 ? '' : 's'} remaining</span>
+                          </>
                         )}
                       </button>
                     );
@@ -588,17 +646,19 @@ function StudioDialog() {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="section-title">Core setup</h3>
                     {editing && (
-                      <button type="button" onClick={() => openStudio(null)} className="ghost-button h-9 px-2 text-xs max-md:min-h-11">
+                      <button type="button" onClick={() => (dirty ? setSummonAnotherGuardOpen(true) : openStudio(null))} className="ghost-button h-9 px-2 text-xs max-md:min-h-11">
                         <Copy className="size-3.5" /> Summon another
                       </button>
                     )}
                   </div>
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                    <label className="field-label">Name
-                      <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Nami" className="field" />
+                    <label className="field-label">
+                      <span className="flex items-center gap-1.5">Name <RequiredTag /></span>
+                      <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Nami" required aria-label="Name" className="field min-h-11" />
                     </label>
-                    <label className="field-label">Role title
-                      <input value={roleTitle} onChange={(event) => setRoleTitle(event.target.value)} placeholder="Mobile QA Specialist" className="field" />
+                    <label className="field-label">
+                      <span className="flex items-center gap-1.5">Role title <RequiredTag /></span>
+                      <input value={roleTitle} onChange={(event) => setRoleTitle(event.target.value)} placeholder="Mobile QA Specialist" required aria-label="Role title" className="field min-h-11" />
                     </label>
                   </div>
 
@@ -613,6 +673,7 @@ function StudioDialog() {
                         </label>
                       ))}
                     </div>
+                    {editing && <p className="hint mt-1.5">Fixed after summoning, so a droplet cannot widen its own security boundary.</p>}
                   </fieldset>
 
                   <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
@@ -624,41 +685,50 @@ function StudioDialog() {
                           const project = projects.projects.find((item) => item.id === event.target.value);
                           if (project) setWorkspacePath(project.repo_path);
                         }}
-                        className="field"
+                        aria-label="Project quick-fill"
+                        className="field min-h-11"
                       >
                         <option value="">Choose a project repository…</option>
                         {projects.projects.map((project) => <option key={project.id} value={project.id}>{project.name} · {project.repo_path}</option>)}
                       </select>
                     </label>
-                    <div className="hint flex items-center gap-1 pb-2"><FolderKanban className="size-3.5 text-accent" /> fills workspace path</div>
+                    <div className="hint flex items-center gap-1 pb-1 sm:pb-2">
+                      <FolderKanban className="size-3.5 shrink-0 text-accent" />
+                      {projects.loading ? 'Loading projects…' : projects.unsupported ? 'Project quick-fill needs a newer daemon.' : projects.projects.length === 0 ? 'No projects yet — enter the path below.' : 'Fills the workspace path.'}
+                    </div>
                   </div>
                   <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
                     <label className="field-label">
-                      <span>Workspace path <span className={optional}>on the daemon host</span></span>
+                      <span className="flex items-center gap-1.5">Workspace path <RequiredTag /> <span className={optional}>on the daemon host</span></span>
                       <input
                         value={workspacePath}
                         onChange={(event) => setWorkspacePath(event.target.value)}
                         list="studio-workspace-paths"
                         placeholder="/home/you/projects/my-repo"
                         spellCheck={false}
+                        required
+                        aria-label="Workspace path"
                         aria-invalid={Boolean(pathError)}
-                        className="field font-mono md:text-[12.5px]!"
+                        aria-describedby="workspace-path-help workspace-path-error workspace-path-validation"
+                        className="field min-h-11 font-mono md:text-[12.5px]!"
                       />
                     </label>
-                    <button type="button" onClick={() => void validateWorkspacePath()} disabled={validatingPath || !workspacePath.trim()} className="outline-button h-10 px-3 text-xs max-md:min-h-11">
+                    <button type="button" onClick={() => void validateWorkspacePath()} disabled={validatingPath || !workspacePath.trim()} className="outline-button h-10 px-3 text-xs max-md:min-h-11 max-sm:w-full">
                       {validatingPath ? <Loader2 className="size-3.5 animate-spin" /> : <ShieldCheck className="size-3.5" />}
-                      {validatingPath ? 'Validating…' : 'Validate Path'}
+                      {validatingPath ? 'Validating…' : 'Validate path'}
                     </button>
                   </div>
+                  <p id="workspace-path-help" className="mt-1 text-xs text-ink-3">Use the absolute path of a real folder on the machine running the daemon.</p>
                   <datalist id="studio-workspace-paths">
                     {knownPaths.map((path) => <option key={path} value={path} />)}
                   </datalist>
-                  {pathError && <p className="mt-1 text-xs text-bad">{pathError}</p>}
-                  {validation && <p role="status" className={cx('mt-1 rounded-lg px-2.5 py-1.5 text-xs', validation.tone === 'good' && 'bg-good-soft text-good', validation.tone === 'warn' && 'bg-warn-soft text-warn', validation.tone === 'bad' && 'bg-bad-soft text-bad')}>{validation.text}</p>}
+                  {pathError && <p id="workspace-path-error" className="mt-1 text-xs text-bad">{pathError}</p>}
+                  {validation && <p id="workspace-path-validation" role="status" className={cx('mt-1 rounded-lg px-2.5 py-1.5 text-xs break-words', validation.tone === 'good' && 'bg-good-soft text-good', validation.tone === 'warn' && 'bg-warn-soft text-warn', validation.tone === 'bad' && 'bg-bad-soft text-bad')}>{validation.text}</p>}
 
                   <PanelError panel="providers" className="mt-3" />
                   <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                    <label className="field-label">Provider
+                    <label className="field-label">
+                      <span className="flex items-center gap-1.5">Provider <RequiredTag /></span>
                       <select
                         value={provider}
                         onChange={(event) => {
@@ -667,7 +737,9 @@ function StudioDialog() {
                           setCustomModel(false);
                           setProviderInstanceId(null);
                         }}
-                        className="field"
+                        required
+                        aria-label="Provider"
+                        className="field min-h-11"
                       >
                         {!provider && <option value="">No installed provider</option>}
                         {provider && !capability && <option value={provider}>{provider} (current)</option>}
@@ -678,7 +750,8 @@ function StudioDialog() {
                         ))}
                       </select>
                     </label>
-                    <label className="field-label">Model
+                    <label className="field-label">
+                      <span className="flex items-center gap-1.5">Model <RequiredTag /></span>
                       {!typingModel ? (
                         <select
                           value={model}
@@ -688,14 +761,16 @@ function StudioDialog() {
                               setChosenModel('');
                             } else setChosenModel(event.target.value);
                           }}
-                          className="field"
+                          required
+                          aria-label="Model"
+                          className="field min-h-11"
                         >
                           {model && !models.includes(model) && <option value={model}>{model} (current)</option>}
                           {models.map((item) => <option key={item} value={item}>{item}</option>)}
                           <option value={CUSTOM_MODEL}>Type a model id…</option>
                         </select>
                       ) : (
-                        <input value={model} onChange={(event) => setChosenModel(event.target.value)} placeholder="model id" spellCheck={false} className="field" />
+                        <input value={model} onChange={(event) => setChosenModel(event.target.value)} placeholder="model id" spellCheck={false} required aria-label="Model" className="field min-h-11" />
                       )}
                     </label>
                   </div>
@@ -705,6 +780,7 @@ function StudioDialog() {
                     </p>
                   )}
                 </section>
+                <ArchivedDropletsSection />
               </StudioTabPanel>
 
               <StudioTabPanel tab="look" activeTab={studioTab}>
@@ -712,67 +788,91 @@ function StudioDialog() {
                   <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 xl:grid-cols-5">
                     {shapes.map((shape) => (
                       <OptionButton key={shape.key} selected={config.shape === shape.key} hint={shape.hint} onClick={() => update('shape', shape.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
-                        <ShapeGlyph shape={shape.key} color={config.primary_color} />
+                        <MiniDropletPreview config={{ ...config, shape: shape.key }} live={config.shape === shape.key} />
                         <span className="text-xs leading-tight">{shape.label}</span>
+                        <span className="text-[10.5px] leading-tight font-normal text-ink-3">{shape.hint}</span>
                       </OptionButton>
                     ))}
                   </div>
                 </Step>
-                <Step number={2} title="Material">
-                  <div className="grid grid-cols-2 gap-1.5">
+                <Step number={2} title="3D material">
+                  <div className="grid gap-1.5 sm:grid-cols-2">
                     {materials.map((material) => (
-                      <OptionButton key={material.key} selected={config.material === material.key} onClick={() => update('material', material.key)} className="flex items-center gap-2.5 p-2">
-                        <span className="size-8 shrink-0 rounded-full shadow-sm" style={{ background: swatch(material.key, config.primary_color) }} aria-hidden />
+                      <OptionButton key={material.key} selected={config.material === material.key} hint={material.hint} onClick={() => update('material', material.key)} className="flex items-center gap-2.5 p-2">
+                        <MiniDropletPreview config={{ ...config, material: material.key }} live={config.material === material.key} />
                         <span className="min-w-0">
                           <span className="block leading-tight">{material.label}</span>
-                          <span className="block truncate text-[11px] leading-snug font-normal text-ink-3">{material.hint}</span>
+                          <span className="block text-[11px] leading-snug font-normal text-ink-3">{material.hint}</span>
                         </span>
                       </OptionButton>
                     ))}
                   </div>
                 </Step>
-                <Step number={3} title="Color & Core Glow">
-                  <div className="grid grid-cols-3 gap-1.5">
+                <Step number={3} title="Body and core colors">
+                  <div className="grid gap-1.5 sm:grid-cols-3">
                     {([
                       ['primary_color', 'Body'],
-                      ['core_glow_color', 'Core Glow'],
+                      ['core_glow_color', 'Core glow'],
                       ['accent_color', 'Accent'],
                     ] as const).map(([key, text]) => (
                       <label key={key} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border border-line p-1.5 text-xs font-semibold text-ink hover:border-line-strong">
-                        <input type="color" value={config[key]} onChange={(event) => update(key, event.target.value)} className="size-8 shrink-0 cursor-pointer rounded-lg border-0 bg-transparent p-0" />
+                        <input type="color" value={config[key]} onChange={(event) => update(key, event.target.value)} aria-label={`${text} color`} className="size-11 shrink-0 cursor-pointer rounded-lg border-0 bg-transparent p-0" />
                         <span className="min-w-0">
-                          <span className="block truncate leading-tight">{text}</span>
-                          <span className="block truncate font-mono text-[10.5px] font-normal text-ink-3 uppercase">{config[key]}</span>
+                          <span className="block leading-tight">{text}</span>
+                          <span className="block font-mono text-[10.5px] font-normal text-ink-3 uppercase">{config[key]}</span>
                         </span>
                       </label>
                     ))}
                   </div>
+                  <p className="hint mt-2">The core glow shines inside the droplet; the accent tint also marks this teammate elsewhere in OpenSUI.</p>
                 </Step>
-                <Step number={4} title="Eye Expression & Props">
-                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-                    {RESTING_EXPRESSIONS.map((expression) => (
-                      <OptionButton key={expression} selected={config.resting_expression === expression} hint={EXPRESSION_HINTS[expression]} onClick={() => update('resting_expression', expression)} className="flex flex-col items-center gap-1.5 px-1.5 py-2">
-                        <ExpressionGlyph expression={expression} color={config.primary_color} />
-                        <span className="text-xs leading-tight">{label(expression)}</span>
-                      </OptionButton>
-                    ))}
+                <Step number={4} title="Friendly face and props">
+                  <div>
+                    <h4 className="mb-1.5 text-xs font-semibold text-ink-2">Resting face</h4>
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                      {RESTING_EXPRESSIONS.map((expression) => (
+                        <OptionButton key={expression} selected={config.resting_expression === expression} hint={EXPRESSION_HINTS[expression]} onClick={() => update('resting_expression', expression)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
+                          <MiniDropletPreview config={{ ...config, resting_expression: expression }} live={config.resting_expression === expression} />
+                          <span className="text-xs leading-tight">{label(expression)}</span>
+                        </OptionButton>
+                      ))}
+                    </div>
                   </div>
-                  <div className="mt-3 grid gap-2.5 sm:grid-cols-3">
-                    <label className="field-label">Headgear
-                      <select value={config.headgear} onChange={(event) => update('headgear', event.target.value as DropletHeadgear)} className="field">
-                        {headgear.map((item) => <option key={item} value={item}>{label(item)}</option>)}
-                      </select>
-                    </label>
-                    <label className="field-label">Eyewear
-                      <select value={config.eyewear} onChange={(event) => update('eyewear', event.target.value as DropletEyewear)} className="field">
-                        {eyewear.map((item) => <option key={item} value={item}>{label(item)}</option>)}
-                      </select>
-                    </label>
-                    <label className="field-label">Particles
-                      <select value={config.particles} onChange={(event) => update('particles', event.target.value as DropletParticles)} className="field">
-                        {particles.map((item) => <option key={item} value={item}>{label(item)}</option>)}
-                      </select>
-                    </label>
+
+                  <div className="mt-4 grid gap-4">
+                    <div>
+                      <h4 className="mb-1.5 text-xs font-semibold text-ink-2">Headgear</h4>
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                        {headgear.map((item) => (
+                          <OptionButton key={item.key} selected={config.headgear === item.key} onClick={() => update('headgear', item.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
+                            <MiniDropletPreview config={{ ...config, headgear: item.key }} live={config.headgear === item.key} />
+                            <span className="text-xs leading-tight">{item.label}</span>
+                          </OptionButton>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <h4 className="mb-1.5 text-xs font-semibold text-ink-2">Eyewear</h4>
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                        {eyewear.map((item) => (
+                          <OptionButton key={item.key} selected={config.eyewear === item.key} onClick={() => update('eyewear', item.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
+                            <MiniDropletPreview config={{ ...config, eyewear: item.key }} live={config.eyewear === item.key} />
+                            <span className="text-xs leading-tight">{item.label}</span>
+                          </OptionButton>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <h4 className="mb-1.5 text-xs font-semibold text-ink-2">Particles</h4>
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                        {particles.map((item) => (
+                          <OptionButton key={item.key} selected={config.particles === item.key} onClick={() => update('particles', item.key)} className="flex flex-col items-center gap-1 px-1.5 py-2 text-center">
+                            <MiniDropletPreview config={{ ...config, particles: item.key }} live={config.particles === item.key} />
+                            <span className="text-xs leading-tight">{item.label}</span>
+                          </OptionButton>
+                        ))}
+                      </div>
+                    </div>
                   </div>
                 </Step>
                 <div className="flex justify-end border-t border-line pt-3">
@@ -784,7 +884,8 @@ function StudioDialog() {
 
               <StudioTabPanel tab="advanced" activeTab={studioTab}>
                 <section>
-                  <h3 className="section-title mb-3">Advanced routing</h3>
+                  <h3 className="section-title mb-1.5">Advanced routing</h3>
+                  <p className="hint mb-3">Choose the signed-in provider account and how much thinking budget this droplet may use.</p>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="field-label">Primary provider instance
                       <select value={providerInstanceId ?? ''} onChange={(event) => {
@@ -796,8 +897,8 @@ function StudioDialog() {
                           if (next.default_model) setChosenModel(next.default_model);
                           if (next.default_reasoning_effort) setEffort(next.default_reasoning_effort);
                         }
-                      }} className="field">
-                        <option value="">Legacy provider CLI</option>
+                      }} aria-label="Primary provider instance" className="field min-h-11">
+                        <option value="">Daemon default CLI</option>
                         {providerInstances.instances.filter((item) => item.enabled).map((item) => (
                           <option key={item.id} value={item.id}>{item.display_name} · {item.provider_id}{item.account_label ? ` · ${item.account_label}` : ''}</option>
                         ))}
@@ -805,11 +906,19 @@ function StudioDialog() {
                       </select>
                     </label>
                     <label className="field-label">Reasoning effort
-                      <select value={effort} onChange={(event) => setEffort(event.target.value)} className="field">
+                      <select value={effort} onChange={(event) => setEffort(event.target.value)} aria-label="Reasoning effort" className="field min-h-11">
                         {REASONING_EFFORTS.map((item) => <option key={item} value={item}>{item}</option>)}
                       </select>
                     </label>
                   </div>
+                  {providerInstances.loading && <p className="hint mt-2">Loading provider accounts…</p>}
+                  {providerInstances.error && (
+                    <p role="alert" className="mt-2 rounded-lg bg-bad-soft px-3 py-2 text-xs text-bad">
+                      {providerInstances.error} <button type="button" onClick={() => void providerInstances.reload()} className="font-semibold underline underline-offset-2">Retry</button>
+                    </p>
+                  )}
+                  {providerInstances.unsupported && <p className="hint mt-2">This daemon only exposes legacy provider CLIs; account-specific routing needs a newer daemon.</p>}
+                  {!live && <p className="hint mt-2">Demo mode uses the daemon default CLI.</p>}
                 </section>
 
                 <section className="rounded-xl border border-line bg-surface p-3" aria-labelledby="backup-models-title">
@@ -821,17 +930,20 @@ function StudioDialog() {
                     <button type="button" onClick={addBackup} className="outline-button h-8 px-2.5 text-xs"><Plus className="size-3.5" /> Add backup</button>
                   </div>
                   {backupModels.length === 0 && <p className="inset mt-2 p-2.5 text-xs text-ink-3">No failover chain yet — the primary model is the only target.</p>}
+                  {backupModels.some((target) => !target.provider.trim() || !target.model.trim()) && (
+                    <p role="alert" className="mt-2 rounded-lg bg-warn-soft px-2.5 py-1.5 text-xs text-warn">Every backup needs both a provider and a model before saving.</p>
+                  )}
                   <div className="mt-2 grid gap-2">
                     {backupModels.map((target, index) => (
                       <div key={index} className="grid gap-2 rounded-lg bg-sunken p-2 md:grid-cols-[1fr_1fr_0.7fr_auto] md:items-end">
                         <label className="field-label text-[11px]">Provider
-                          <input value={target.provider} onChange={(event) => updateBackup(index, { provider: event.target.value })} spellCheck={false} className="field h-9 font-mono text-xs" />
+                          <input value={target.provider} onChange={(event) => updateBackup(index, { provider: event.target.value })} spellCheck={false} aria-label={`Backup ${index + 1} provider`} className="field min-h-11 font-mono text-xs" />
                         </label>
                         <label className="field-label text-[11px]">Model
-                          <input value={target.model} onChange={(event) => updateBackup(index, { model: event.target.value })} spellCheck={false} className="field h-9 font-mono text-xs" />
+                          <input value={target.model} onChange={(event) => updateBackup(index, { model: event.target.value })} spellCheck={false} aria-label={`Backup ${index + 1} model`} className="field min-h-11 font-mono text-xs" />
                         </label>
                         <label className="field-label text-[11px]">Effort
-                          <select value={target.reasoning_effort} onChange={(event) => updateBackup(index, { reasoning_effort: event.target.value })} className="field h-9 text-xs">
+                          <select value={target.reasoning_effort} onChange={(event) => updateBackup(index, { reasoning_effort: event.target.value })} aria-label={`Backup ${index + 1} effort`} className="field min-h-11 text-xs">
                             {REASONING_EFFORTS.map((item) => <option key={item} value={item}>{item}</option>)}
                           </select>
                         </label>
@@ -850,66 +962,130 @@ function StudioDialog() {
 
               <StudioTabPanel tab="policy" activeTab={studioTab}>
                 <section>
-                  <h3 className="section-title mb-3">Policy & instructions</h3>
+                  <h3 className="section-title mb-1.5">Policy & instructions</h3>
+                  <p className="hint mb-3">Set the widest action this droplet may take, then write the durable instructions it should carry into every turn.</p>
                   <label className="field-label">Access policy
-                    <select value={accessPolicy} onChange={(event) => setAccessPolicy(event.target.value as AccessPolicy)} className="field">
+                    <select value={accessPolicy} onChange={(event) => setAccessPolicy(event.target.value as AccessPolicy)} aria-label="Access policy" className="field min-h-11">
                       {ACCESS_POLICIES.map((item) => <option key={item} value={item}>{ACCESS_POLICY_LABELS[item].label}</option>)}
                     </select>
                   </label>
                   <p className={cx('mt-1 text-xs', accessPolicy === 'FULL_AUTO_MERGE' ? 'text-warn' : 'text-ink-3')}>{ACCESS_POLICY_LABELS[accessPolicy].hint}</p>
 
-                  <label className="field-label mt-4">Standing instructions
+                  <label className="field-label mt-4">
+                    <span className="flex items-center gap-1.5">Standing instructions <RequiredTag /></span>
                     <textarea
                       value={prompt}
                       onChange={(event) => setPrompt(event.target.value)}
                       placeholder="Verify mobile UI parity with browser and emulator evidence before asking me."
                       rows={4}
-                      className="field resize-none"
+                      required
+                      aria-label="Standing instructions"
+                      className="field min-h-28 resize-none"
                     />
                   </label>
-                  {editing && <p className="hint mt-2">Workspace, instructions, provider account, effort, and failover chain can be changed safely; execution role remains a summon-time security boundary.</p>}
+                  <p className="hint mt-2">Write the review evidence, boundaries, and handoff expectations this droplet should remember. Secrets do not belong here.</p>
                 </section>
               </StudioTabPanel>
-
-              <ArchivedDropletsSection />
             </div>
           </div>
 
           {/* Outside every scroll container, so the way out and the way forward never leave the screen. */}
           <footer className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-line bg-surface px-3 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] md:px-5 md:py-3">
-            {editing && (
-              <button type="button" onClick={() => void archiveEditing()} disabled={archiveBusy} className={cx('danger-solid h-9 px-3 max-md:h-11', confirmArchive && 'ring-2 ring-warn')} title="Archive this droplet without deleting its history">
-                {archiveBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Archive className="size-3.5" />}
-                {archiveBusy ? 'Archiving…' : confirmArchive ? 'Confirm archive' : 'Archive droplet'}
-              </button>
+            {guardKind ? (
+              <div role="alert" className="flex w-full flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-warn bg-warn-soft px-3 py-2">
+                <span className="min-w-0 flex-1 text-xs leading-snug text-ink-2 max-sm:basis-full">
+                  <span className="block font-semibold text-warn">{guardKind === 'summon' ? 'Discard these edits and summon another?' : 'Discard unsaved changes?'}</span>
+                  {editing ? `Your edits to ${editing.name} have not been saved.` : 'This new droplet has not been summoned.'}
+                </span>
+                <span className="ml-auto flex items-center gap-2 max-sm:ml-0 max-sm:grid max-sm:w-full max-sm:grid-cols-2">
+                  <button
+                    ref={keepEditingRef}
+                    type="button"
+                    onClick={() => (guardKind === 'summon' ? setSummonAnotherGuardOpen(false) : cancelStudioCloseGuard())}
+                    className="outline-button h-9 px-3 max-md:h-11"
+                  >
+                    Keep editing
+                  </button>
+                  <button type="button" onClick={() => (guardKind === 'summon' ? openStudio(null) : closeStudio())} className="danger-solid h-9 px-3 max-md:h-11">
+                    {guardKind === 'summon' ? 'Discard and summon another' : 'Discard changes'}
+                  </button>
+                </span>
+              </div>
+            ) : (
+              <>
+                {editing && (
+                  <button type="button" onClick={() => void archiveEditing()} disabled={archiveBusy} className={cx('danger-solid h-9 px-3 max-md:h-11', confirmArchive && 'ring-2 ring-warn')} title="Archive this droplet without deleting its history">
+                    {archiveBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Archive className="size-3.5" />}
+                    {archiveBusy ? 'Archiving…' : confirmArchive ? 'Confirm archive' : 'Archive droplet'}
+                  </button>
+                )}
+                <span className="flex min-w-0 items-center gap-2 text-xs leading-snug text-ink-3 max-md:order-first max-md:w-full md:ml-2 md:flex-1">
+                  {missing.length > 0 ? (
+                    <>
+                      <span id="studio-missing" className="min-w-0">Missing: {missingText}.</span>
+                      {firstMissingTab && studioTab !== firstMissingTab && (
+                        <button
+                          type="button"
+                          onClick={() => selectStudioTab(firstMissingTab, true)}
+                          className="shrink-0 font-semibold text-accent underline underline-offset-2 hover:text-ink"
+                        >
+                          Go to {STUDIO_TABS.find((item) => item.key === firstMissingTab)?.label}
+                        </button>
+                      )}
+                    </>
+                  ) : confirmArchive && !archiveBusy ? (
+                    <span className="text-warn">Archiving keeps threads and memory recoverable. Press “Confirm archive” once more to continue.</span>
+                  ) : null}
+                </span>
+                <div className="ml-auto flex items-center gap-2">
+                  <button type="button" onClick={requestClose} className="outline-button h-9 px-3.5 max-md:h-11">
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busy || missing.length > 0}
+                    aria-describedby={missing.length > 0 ? 'studio-missing' : undefined}
+                    title={missing.length > 0 ? `Missing: ${missingText}.` : undefined}
+                    className="cute-button h-9 px-4 max-md:h-11"
+                  >
+                    {editing ? <Save className="size-4" /> : <Plus className="size-4" />}
+                    {busy ? 'Working…' : editing ? 'Save changes' : 'Summon droplet'}
+                  </button>
+                </div>
+              </>
             )}
-            <span className="flex min-w-0 items-center gap-2 text-xs text-ink-3 max-md:order-first max-md:w-full md:ml-2 md:flex-1" title={missing.length > 0 ? `Still needs ${missing.join(', ')}.` : undefined}>
-              {missing.length > 0 && (
-                <>
-                  <span className="min-w-0 truncate">Still needs {missing.join(', ')}.</span>
-                  {firstMissingTab && studioTab !== firstMissingTab && (
-                    <button
-                      type="button"
-                      onClick={() => selectStudioTab(firstMissingTab, true)}
-                      className="shrink-0 font-semibold text-accent underline underline-offset-2 hover:text-ink"
-                    >
-                      Go to {firstMissingTab === 'core' ? 'Core Setup' : 'Policy & Instructions'}
-                    </button>
-                  )}
-                </>
-              )}
-            </span>
-            <div className="ml-auto flex items-center gap-2">
-              <button type="button" onClick={closeStudio} className="outline-button h-9 px-3.5 max-md:h-11">
-                Cancel
-              </button>
-              <button type="submit" disabled={busy || missing.length > 0} className="cute-button h-9 px-4 max-md:h-11">
-                {editing ? <Save className="size-4" /> : <Plus className="size-4" />}
-                {busy ? 'Working…' : editing ? 'Save Changes' : 'Summon Droplet'}
-              </button>
-            </div>
           </footer>
         </form>
+      </div>
+    </div>
+  );
+}
+
+function StudioMessageDialog({ title, message, loading = false, summonNew = false }: { title: string; message: string; loading?: boolean; summonNew?: boolean }) {
+  const { closeStudio, openStudio } = useWorkspace();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useDialogFocus(true, closeStudio, dialogRef, closeRef);
+  return (
+    <div className="fixed inset-0 z-[55] grid place-items-center bg-slate-950/45 p-4 backdrop-blur-[3px]" data-testid="studio-backdrop">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="studio-title" tabIndex={-1} className="studio-dialog w-[min(92vw,26rem)] rounded-2xl border border-line-strong bg-surface p-5 text-center text-ink shadow-pop">
+        <div className="flex justify-end">
+          <button ref={closeRef} type="button" onClick={closeStudio} className="ghost-button size-9" aria-label="Close droplet studio">
+            <X className="size-5" />
+          </button>
+        </div>
+        {loading && <Loader2 className="mx-auto size-7 animate-spin text-accent" aria-hidden />}
+        <h2 id="studio-title" className="mt-1 text-base font-semibold tracking-[-0.02em]">3D Droplet Studio</h2>
+        <p className="mt-2 text-sm font-semibold text-ink">{title}</p>
+        <p className="mt-1 text-sm leading-relaxed text-ink-2">{message}</p>
+        <div className="mt-4 flex flex-wrap justify-center gap-2">
+          {summonNew && (
+            <button type="button" onClick={() => openStudio(null)} className="cute-button h-9 px-4">
+              <Plus className="size-4" /> Summon a new droplet
+            </button>
+          )}
+          <button type="button" onClick={closeStudio} className="outline-button h-9 px-4">Close</button>
+        </div>
       </div>
     </div>
   );
@@ -918,6 +1094,19 @@ function StudioDialog() {
 export function DropletStudio() {
   const { state } = useWorkspace();
   if (!state.studioOpen) return null;
+  if (state.connectionMode === 'connecting') {
+    return <StudioMessageDialog loading title="Preparing the studio…" message="Loading droplets and provider defaults before the form opens." />;
+  }
+  if (state.studioAgentId && !state.agents.some((agent) => agent.id === state.studioAgentId)) {
+    const locked = state.connectionMode === 'locked';
+    return (
+      <StudioMessageDialog
+        title={locked ? 'OpenSUI is locked' : 'Droplet not found'}
+        message={locked ? 'Unlock OpenSUI before checking this droplet link.' : 'No active droplet with this id exists in the current workspace. The link may be stale, or the droplet may have been archived.'}
+        summonNew={!locked}
+      />
+    );
+  }
   // Closing unmounts the dialog and the key changes with the subject, so the form always starts fresh.
   return <StudioDialog key={state.studioAgentId ?? 'new'} />;
 }

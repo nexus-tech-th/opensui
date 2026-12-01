@@ -30,13 +30,13 @@ function openActions(card: HTMLElement, name = 'Claude Code') {
 describe('ProvidersHubCard and ProviderLoginModal', () => {
   it('adds a local endpoint provider with a write-only vault API key and redaction-safe client route', async () => {
     await renderHub();
-    fireEvent.click(screen.getByRole('button', { name: /Add Provider/ }));
-    const dialog = within(await screen.findByRole('dialog', { name: 'Add Provider' }));
+    fireEvent.click(screen.getByRole('button', { name: /Add provider/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Add provider' }));
     fireEvent.change(dialog.getByLabelText('Provider type'), { target: { value: 'ollama' } });
     fireEvent.change(dialog.getByLabelText('Display name'), { target: { value: 'Workstation Ollama' } });
     fireEvent.change(dialog.getByLabelText(/Base URL/), { target: { value: 'http://127.0.0.1:11434/v1' } });
     fireEvent.change(dialog.getByLabelText(/API key/), { target: { value: 'sk-local-secret' } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Add Provider' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Add provider' }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances')).toHaveLength(1));
     const body = daemon.callsTo('POST', '/api/provider-instances')[0].body as Record<string, unknown>;
@@ -44,21 +44,23 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     expect(body.display_name).toBe('Workstation Ollama');
     expect(body.base_url).toBe('http://127.0.0.1:11434/v1');
     expect(body.api_key).toBe('sk-local-secret');
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Add Provider' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Add provider' })).toBeNull());
   });
 
   it('starts device login, opens/copies links, submits a callback URL, and clears the secret input immediately', async () => {
     const open = vi.spyOn(window, 'open').mockImplementation(() => null);
     await renderHub();
     const card = screen.getByText('Claude Code').closest('[data-provider-instance]') as HTMLElement;
-    fireEvent.click(within(card).getByRole('button', { name: /Sign In/ }));
+    fireEvent.click(within(card).getByRole('button', { name: /Sign in/ }));
     const dialog = within(await screen.findByRole('dialog', { name: /Sign in to Claude Code/ }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Start Interactive Login' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Start interactive login' }));
 
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/start')).toHaveLength(1));
+    expect(daemon.callsTo('POST', '/api/provider-instances/pi_claude/login/start')[0].body).not.toHaveProperty('use_oauth_tunnel');
     expect(await dialog.findByText('ABCD-EFGH')).toBeTruthy();
-    fireEvent.click(dialog.getByRole('button', { name: /Open in Browser/ }));
+    fireEvent.click(dialog.getByRole('button', { name: /Open in browser/ }));
     expect(open).toHaveBeenCalledWith('https://provider.example/login', '_blank', 'noopener,noreferrer');
-    expect(dialog.getByRole('button', { name: /Copy Login Link/ })).toBeTruthy();
+    expect(dialog.getByRole('button', { name: /Copy login link/ })).toBeTruthy();
 
     const input = dialog.getByLabelText(/Paste callback URL or manual code/) as HTMLInputElement;
     fireEvent.change(input, { target: { value: 'https://127.0.0.1:4310/callback?code=secret-code' } });
@@ -74,9 +76,9 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
   it('cancels an active hosted login when the modal is closed', async () => {
     await renderHub();
     const card = screen.getByText('Claude Code').closest('[data-provider-instance]') as HTMLElement;
-    fireEvent.click(within(card).getByRole('button', { name: /Sign In/ }));
+    fireEvent.click(within(card).getByRole('button', { name: /Sign in/ }));
     const dialog = within(await screen.findByRole('dialog', { name: /Sign in to Claude Code/ }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Start Interactive Login' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Start interactive login' }));
     expect(await dialog.findByText('ABCD-EFGH')).toBeTruthy();
 
     fireEvent.click(dialog.getByRole('button', { name: 'Close provider sign-in' }));
@@ -110,9 +112,9 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     }));
     await renderHub();
     const card = screen.getByText('Claude Code').closest('[data-provider-instance]') as HTMLElement;
-    fireEvent.click(within(card).getByRole('button', { name: /Sign In/ }));
+    fireEvent.click(within(card).getByRole('button', { name: /Sign in/ }));
     const dialog = within(await screen.findByRole('dialog', { name: /Sign in to Claude Code/ }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Start Interactive Login' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Start interactive login' }));
     fireEvent.click(dialog.getByRole('button', { name: 'Close provider sign-in' }));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: /Sign in to Claude Code/ })).toBeNull());
 
@@ -127,10 +129,10 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     const card = cardForProvider('Claude Code');
 
     let menu = openActions(card);
-    fireEvent.click(within(menu).getByRole('menuitem', { name: /Configure \/ API Key/ }));
+    fireEvent.click(within(menu).getByRole('menuitem', { name: /Configure \/ API key/ }));
     const editor = within(await screen.findByRole('dialog', { name: /Configure Claude Code/ }));
     fireEvent.change(editor.getByLabelText(/API key/), { target: { value: 'sk-rotate-me' } });
-    fireEvent.click(editor.getByRole('button', { name: 'Save Provider' }));
+    fireEvent.click(editor.getByRole('button', { name: 'Save provider' }));
     await waitFor(() => expect(daemon.callsTo('PATCH', '/api/provider-instances/pi_claude')).toHaveLength(1));
     const patch = daemon.callsTo('PATCH', '/api/provider-instances/pi_claude')[0];
     expect((patch.body as Record<string, unknown>).api_key).toBe('sk-rotate-me');
@@ -162,14 +164,14 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     ];
     await renderHub();
 
-    expect(within(cardForProvider('Claude Code')).getByRole('button', { name: 'Sign In' })).toBeTruthy();
+    expect(within(cardForProvider('Claude Code')).getByRole('button', { name: 'Sign in' })).toBeTruthy();
     expect(within(cardForProvider('Expired Provider')).getByRole('button', { name: 'Re-auth' })).toBeTruthy();
     expect(within(cardForProvider('Error Provider')).getByRole('button', { name: 'Retest' })).toBeTruthy();
-    expect(within(cardForProvider('Pending Provider')).getByRole('button', { name: 'Continue Sign-In' })).toBeTruthy();
+    expect(within(cardForProvider('Pending Provider')).getByRole('button', { name: 'Continue sign-in' })).toBeTruthy();
     const healthyConfigure = within(cardForProvider('Healthy Provider')).getByRole('button', { name: 'Configure' }) as HTMLButtonElement;
     expect(healthyConfigure.className).toContain('outline-button');
     expect(healthyConfigure.className).not.toContain('cute-button');
-    expect(within(cardForProvider('Healthy Provider')).getByText('Signed In · owner@example.com')).toBeTruthy();
+    expect(within(cardForProvider('Healthy Provider')).getByText('Signed in · owner@example.com')).toBeTruthy();
   });
 
   it('closes the overflow menu with Escape and outside press without deleting the account', async () => {
@@ -189,10 +191,26 @@ describe('ProvidersHubCard and ProviderLoginModal', () => {
     expect(daemon.callsTo('DELETE', '/api/provider-instances/pi_claude')).toHaveLength(0);
   });
 
+  it('keeps provider section tabs keyboard navigable with roving focus', async () => {
+    await renderHub();
+    const tablist = screen.getByRole('tablist', { name: 'Provider settings tabs' });
+    expect(screen.getByRole('tab', { name: 'Connected accounts & providers' })).toHaveProperty('tabIndex', 0);
+
+    fireEvent.keyDown(tablist, { key: 'ArrowRight' });
+    const registryTab = screen.getByRole('tab', { name: 'ACP agent registry' });
+    expect(registryTab.getAttribute('aria-selected')).toBe('true');
+    expect(registryTab).toHaveProperty('tabIndex', 0);
+    expect(document.activeElement).toBe(registryTab);
+    expect(screen.getByRole('tabpanel', { name: 'ACP agent registry' })).toBeTruthy();
+
+    fireEvent.keyDown(tablist, { key: 'ArrowLeft' });
+    expect(screen.getByRole('tab', { name: 'Connected accounts & providers' }).getAttribute('aria-selected')).toBe('true');
+  });
+
   it('exposes registry uninstall, disable, pin, and reset controls through the daemon routes', async () => {
     await renderHub();
-    fireEvent.click(screen.getByRole('tab', { name: /ACP Agent Registry/ }));
-    expect(await screen.findByText('Official Zed ACP Registry')).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: /ACP agent registry/ }));
+    expect(await screen.findByText('Official Zed ACP registry')).toBeTruthy();
     const claudeCard = document.querySelector('[data-acp-agent="claude-code"]') as HTMLElement;
     fireEvent.click(within(claudeCard).getByRole('button', { name: /^Uninstall$/ }));
     fireEvent.click(within(claudeCard).getByRole('button', { name: /Confirm uninstall/ }));

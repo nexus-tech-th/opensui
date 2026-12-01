@@ -78,13 +78,13 @@ export function MainStage() {
   const { state } = useWorkspace();
   const gated = state.connectionMode === 'locked' || state.connectionMode === 'connecting';
   return (
-    <main className="relative z-10 flex h-full min-w-0 flex-1 flex-col">
+    <main className="relative z-10 flex h-full min-h-0 min-w-0 flex-1 flex-col">
       <OfflineBanner />
       {state.connectionMode === 'locked' ? (
         <ErrorBoundary label="Sign in"><UnlockCard /></ErrorBoundary>
       ) : gated ? (
         <div className="grid flex-1 place-items-center p-4">
-          <EmptyState title="Looking for your daemon…" mascot="welcome" mood="ROUTINE_CHECKING">
+          <EmptyState title="Looking for your daemon…" mascot="welcome" mood="ROUTINE_CHECKING" className="w-full max-w-md">
             Just a little ripple while we connect.
           </EmptyState>
         </div>

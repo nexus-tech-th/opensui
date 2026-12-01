@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronUp, ListOrdered, Save, X, Zap } from 'lucide-react';
 import { api } from '../../lib/api';
 import { timeAgo } from '../../lib/utils';
@@ -43,13 +43,32 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const demoTouchedRef = useRef(false);
+  const sectionRef = useRef<HTMLElement>(null);
+  // The edit form replaces the row's buttons, so closing it would drop keyboard focus to <body>.
+  // Remember which row was being edited and hand focus back to that row's Edit button.
+  const restoreEditFocusRef = useRef<string | null>(null);
+
+  const closeEditor = (id: string | null) => {
+    restoreEditFocusRef.current = id;
+    setEditingId(null);
+  };
+
+  useEffect(() => {
+    if (editingId !== null) return;
+    const id = restoreEditFocusRef.current;
+    if (!id) return;
+    restoreEditFocusRef.current = null;
+    const buttons = sectionRef.current?.querySelectorAll<HTMLButtonElement>('[data-queue-edit]') ?? [];
+    Array.from(buttons).find((button) => button.dataset.queueEdit === id)?.focus();
+  }, [editingId]);
 
   const loadQueue = useCallback(
     async (silent = true) => {
       setLoading(true);
       try {
         if (!live) {
-          setItems((current) => (current.length > 0 ? current : demoQueue(threadId)));
+          setItems((current) => (current.length > 0 || demoTouchedRef.current ? current : demoQueue(threadId)));
           setLoadError(null);
           return;
         }
@@ -76,7 +95,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
         if (!live) {
           const next = demoQueue(threadId);
           if (!cancelled) {
-            setItems((current) => (current.length > 0 ? current : next));
+            setItems((current) => (current.length > 0 || demoTouchedRef.current ? current : next));
             setLoadError(null);
           }
           return;
@@ -98,15 +117,12 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
     };
   }, [threadId, live, state.viewerSendCount, pendingSignature]);
 
-  useEffect(() => {
-    setOpen(false);
-    setEditingId(null);
-    setItems([]);
-  }, [threadId]);
-
   const queue = useMemo(() => orderedQueue(items), [items]);
   const count = queue.length;
   const busy = busyKey !== null;
+  const markDemoTouched = () => {
+    if (!live) demoTouchedRef.current = true;
+  };
 
   const replaceItem = (updated: QueuedMailboxMessageDto) => {
     setItems((current) => current.map((item) => (item.id === updated.id ? updated : item)));
@@ -123,11 +139,12 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
     const id = editingId;
     const before = items;
     const text = editText.trim();
+    markDemoTouched();
     setBusyKey(`edit:${id}`);
     setItems((current) => current.map((item) => (item.id === id ? { ...item, payload_text: text } : item)));
     try {
       if (live) replaceItem(await api.editQueueMessage(threadId, id, text));
-      setEditingId(null);
+      closeEditor(id);
       setEditText('');
       notify(live ? 'Queued message updated.' : 'Demo queued message updated locally.', 'success');
     } catch (error) {
@@ -147,6 +164,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
     next.splice(target, 0, item);
     const optimistic = withPositions(next);
     const before = items;
+    markDemoTouched();
     setBusyKey(`reorder:${item.id}`);
     setItems(optimistic);
     try {
@@ -165,6 +183,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
 
   const promote = async (item: QueuedMailboxMessageDto) => {
     const before = items;
+    markDemoTouched();
     setBusyKey(`promote:${item.id}`);
     setItems((current) => current.filter((entry) => entry.id !== item.id));
     try {
@@ -174,7 +193,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
         void refreshWorkspace().catch(() => undefined);
         void loadQueue();
       } else {
-        notify('Demo queued message promoted locally.', 'success');
+        notify('Demo only — a live queue would steer the active turn now.', 'success');
       }
     } catch (error) {
       setItems(before);
@@ -186,6 +205,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
 
   const cancel = async (item: QueuedMailboxMessageDto) => {
     const before = items;
+    markDemoTouched();
     setBusyKey(`cancel:${item.id}`);
     setItems((current) => current.filter((entry) => entry.id !== item.id));
     try {
@@ -201,13 +221,16 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
 
   if (count === 0 && !loadError && !open) return null;
 
+  const drawerId = `queue-drawer-${threadId}`;
+
   return (
-    <section className="mx-auto mb-1 w-full max-w-[780px]" aria-label="Queued message controls">
+    <section ref={sectionRef} className="mx-auto mb-1 w-full max-w-[780px]" aria-label="Queued message controls">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        className="chip min-h-7 cursor-pointer whitespace-nowrap px-2.5 text-ink max-md:min-h-11"
+        aria-controls={open ? drawerId : undefined}
+        className="chip min-h-7 cursor-pointer whitespace-nowrap px-2.5 text-ink max-md:min-h-11 pointer-coarse:min-h-11"
         data-tone={loadError && count === 0 ? 'warn' : 'accent'}
       >
         <ListOrdered className="size-3.5" />
@@ -215,18 +238,18 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
         {open ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
       </button>
       {open && (
-        <div className="card mt-1 overflow-hidden rounded-xl">
+        <div id={drawerId} className="card mt-1 overflow-hidden rounded-xl">
           <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
             <div className="min-w-0">
               <h2 className="section-title text-[13px]">Queued messages</h2>
-              <p className="hint truncate">{live ? 'Edits are optimistic; the daemon remains the source of truth.' : 'Demo preview — changes stay local to this browser.'}</p>
+              <p className="hint">{live ? 'Optimistic edits; the daemon stays the source of truth.' : 'Demo — changes stay local in this browser.'}</p>
             </div>
             <button type="button" onClick={() => void loadQueue(false)} disabled={loading} className="ghost-button h-8 px-2 text-xs max-md:h-11">
-              Refresh
+              {loading ? 'Refreshing…' : 'Refresh'}
             </button>
           </div>
           {loadError && <div className="px-3 py-2 text-xs text-warn" role="status">Queue refresh is unavailable: {loadError}</div>}
-          <ol className="divide-y divide-line" aria-label="Queued messages">
+          <ol className="max-h-[min(22rem,48dvh)] divide-y divide-line overflow-y-auto" aria-label="Queued messages">
             {queue.map((item, index) => {
               const editing = editingId === item.id;
               return (
@@ -235,7 +258,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
                     <span className="chip mt-0.5 shrink-0 tabular-nums" title={`Queue position ${index + 1}`}>#{index + 1}</span>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-3">
-                        <span className="font-semibold text-ink-2 uppercase">{item.mode}</span>
+                        <span className="font-semibold text-ink-2">{item.mode.charAt(0) + item.mode.slice(1).toLowerCase()}</span>
                         <span aria-hidden>·</span>
                         <span>{timeAgo(item.created_at)}</span>
                       </div>
@@ -244,7 +267,14 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
                           <textarea
                             value={editText}
                             onChange={(event) => setEditText(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+                                event.preventDefault();
+                                closeEditor(item.id);
+                              }
+                            }}
                             rows={2}
+                            autoFocus
                             aria-label={`Edit queued message ${index + 1}`}
                             className="field min-h-16 resize-y text-[13px]"
                           />
@@ -252,7 +282,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
                             <button type="submit" disabled={busy || !editText.trim()} className="cute-button h-8 px-2.5 text-xs max-md:min-h-11">
                               <Save className="size-3.5" /> Save edit
                             </button>
-                            <button type="button" onClick={() => setEditingId(null)} className="outline-button h-8 px-2.5 text-xs max-md:min-h-11">
+                            <button type="button" onClick={() => closeEditor(item.id)} className="outline-button h-8 px-2.5 text-xs max-md:min-h-11">
                               Cancel edit
                             </button>
                           </div>
@@ -263,8 +293,8 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
                     </div>
                   </div>
                   {!editing && (
-                    <div className="mt-2 flex flex-wrap items-center gap-1 pl-9">
-                      <button type="button" onClick={() => startEdit(item)} disabled={busy} aria-label={`Edit queued message ${index + 1}`} className="icon-button h-7 px-2 text-[11.5px] max-md:min-h-11">
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 sm:pl-9">
+                      <button type="button" onClick={() => startEdit(item)} disabled={busy} data-queue-edit={item.id} aria-label={`Edit queued message ${index + 1}`} className="icon-button h-7 px-2 text-[11.5px] max-md:min-h-11">
                         Edit
                       </button>
                       <button type="button" onClick={() => void reorder(item, 'up')} disabled={busy || index === 0} aria-label={`Move queued message ${index + 1} up`} className="icon-button size-7 max-md:size-11">
@@ -276,7 +306,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
                       <button type="button" onClick={() => void promote(item)} disabled={busy} aria-label={`Promote queued message ${index + 1} to steer`} className="icon-button h-7 px-2 text-[11.5px] text-accent max-md:min-h-11">
                         <Zap className="size-3.5" /> Steer now
                       </button>
-                      <button type="button" onClick={() => void cancel(item)} disabled={busy} aria-label={`Cancel queued message ${index + 1}`} className="icon-button ml-auto h-7 px-2 text-[11.5px] text-bad max-md:min-h-11">
+                      <button type="button" onClick={() => void cancel(item)} disabled={busy} aria-label={`Cancel queued message ${index + 1}`} className="icon-button h-7 px-2 text-[11.5px] text-bad max-md:min-h-11 sm:ml-auto">
                         <X className="size-3.5" /> Cancel
                       </button>
                     </div>
@@ -285,9 +315,9 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
               );
             })}
           </ol>
-          {count === 0 && (
+          {count === 0 && !loadError && (
             <div className="px-3 py-4 text-center text-xs text-ink-3">
-              <Check className="mr-1 inline size-3.5 text-good" /> Nothing is waiting in the queue.
+              {loading ? 'Checking the queue…' : <><Check className="mr-1 inline size-3.5 text-good" /> Nothing is waiting in the queue.</>}
             </div>
           )}
         </div>

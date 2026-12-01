@@ -3642,7 +3642,7 @@ async fn restore_v22_delegation_schema(db: &Database) {
         "DROP TABLE legacy_quota_wakes;
                    DROP TABLE delegated_wake_members;
                    DROP INDEX idx_outbox_active_delegation;
-                   DELETE FROM _sqlx_migrations WHERE version>=23;",
+                   DELETE FROM _sqlx_migrations WHERE version>=23 AND version<25;",
     )
     .execute(db.pool())
     .await

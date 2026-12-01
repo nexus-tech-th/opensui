@@ -763,6 +763,51 @@ export function createFakeDaemon() {
       const q = (new URL(call.path, 'http://daemon.test').searchParams.get('q') ?? '').toLowerCase();
       return json({ results: data.threads.filter((item) => item.title.toLowerCase().includes(q)).map((item) => ({ thread: item, snippet: `Snippet for ${item.title}`, matched_in: 'title' })) });
     }
+    const attentionResolveRoute = /^\/api\/attention\/([^/]+)\/resolve$/.exec(path);
+    if (attentionResolveRoute && call.method === 'POST') {
+      const item = data.attention.find((candidate) => candidate.id === decodeURIComponent(attentionResolveRoute[1]));
+      if (!item) return json({ error: 'not_found' }, 404);
+      const pairingContext = typeof item.context === 'object' && item.context !== null ? item.context as Record<string, unknown> : null;
+      const expiresAt = typeof pairingContext?.expires_at === 'string' ? Date.parse(pairingContext.expires_at) : Number.NaN;
+      if (!item.resolved_at && pairingContext?.type === 'device_pairing' && Number.isFinite(expiresAt) && Date.now() > expiresAt) {
+        item.resolved_at = now();
+        item.resolution_payload = { expired: true, approved: false };
+      }
+      if (item.resolved_at) return json({ error: 'already resolved' }, 409);
+      item.resolved_at = now();
+      item.resolution_payload = call.body ?? {};
+      return json({ resolved: true, attention_id: item.id });
+    }
+
+    const pairingOutcomeRoute = /^\/api\/connect\/pairing\/([^/]+)\/outcome$/.exec(path);
+    if (pairingOutcomeRoute && call.method === 'GET') {
+      const sessionId = decodeURIComponent(pairingOutcomeRoute[1]);
+      const rows = data.attention.filter((item) => item.kind === 'DEVICE_PAIRING' && item.resolved_at && (item.context as Record<string, unknown> | null)?.pairing_session_id === sessionId);
+      const item = rows.find((candidate) => (candidate.resolution_payload as Record<string, unknown> | null)?.enrolled !== undefined)
+        ?? rows.find((candidate) => (candidate.resolution_payload as Record<string, unknown> | null)?.sibling !== true)
+        ?? rows[0]
+        ?? null;
+      const payload = item?.resolution_payload as Record<string, unknown> | null;
+      const state = !item ? 'pending'
+        : payload?.enrolled === true ? 'enrolled'
+          : payload?.enrolled === false ? (payload?.reason === 'the phone disconnected before pairing finished' || payload?.cause === 'disconnected' ? 'disconnected' : 'failed')
+            : payload?.choice === 'Reject pairing' ? 'rejected'
+              : payload?.expired === true ? 'expired'
+                : payload?.choice === 'Approve pairing' ? 'approved' : 'failed';
+      const context = item?.context as Record<string, unknown> | null | undefined;
+      return json({
+        session_id: sessionId,
+        status: state,
+        reason: payload?.reason ?? null,
+        cause: payload?.cause ?? null,
+        sibling: payload?.sibling === true,
+        device_id: context?.device_id ?? null,
+        attention_id: item?.id ?? null,
+        created_at: item?.created_at ?? null,
+        resolved_at: item?.resolved_at ?? null,
+        expires_at: context?.expires_at ?? null,
+      });
+    }
 
     switch (key) {
       case 'GET /health':

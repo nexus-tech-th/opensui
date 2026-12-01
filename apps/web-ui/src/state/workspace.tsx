@@ -11,12 +11,14 @@ import {
 import { api, ApiError, isOfflineQueueReceipt, isUnauthorizedError, websocketUrl } from '../lib/api';
 import { ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from '../lib/runtime-config';
 import { flushOfflineOutbox } from '../lib/offline-outbox';
-import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, useTauriEvent } from '../lib/tauri';
+import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, TAURI_EVENT_OPEN_ROUTE, useTauriEvent } from '../lib/tauri';
+import { isInternalHashRoute } from '../lib/router';
 import {
   createDemoContextPack,
   createDemoForgePrGuide,
   createDemoKnowledgeScanResult,
-  createDemoPairingCompletion,
+  createDemoEnrolledConnectDevice,
+  createDemoPairingAttention,
   createDemoPairingSession,
   createDemoRouteDecision,
   createOfflineAgent,
@@ -27,8 +29,14 @@ import {
 import { writePref } from '../lib/prefs';
 import { isoNow, slugify, uid } from '../lib/utils';
 import {
+  isPairingApprovalItem,
+  PAIRING_APPROVE_CHOICE,
+  parsePairingApprovalSummary,
+  pairingContext,
+  pairingDeviceId,
+} from '../lib/pairing';
+import {
   firstAvailableProvider,
-  groupPairingCode,
   isAbsoluteWorkspacePath,
   isQueuedReply,
   isThreadMessage,
@@ -39,6 +47,8 @@ import type {
   AccessPolicy,
   Agent,
   AttentionItem,
+  ConnectDeviceDto,
+  ConnectPairingOutcomeDto,
   ConnectPairingSessionDto,
   ConnectPairRequest,
   ContextPackRequest,
@@ -121,12 +131,6 @@ export interface SummonInput {
   primaryProviderInstanceId?: string | null;
 }
 
-export interface PairingCompletionInput {
-  shortCode: string;
-  deviceName: string;
-  platform: string;
-}
-
 export interface CreateSideThreadOptions {
   projectId?: string | null;
   repoPath?: string | null;
@@ -145,6 +149,10 @@ interface WorkspaceContextValue {
   /** `null` summons a new droplet; an id edits that droplet. */
   openStudio: (agentId: string | null) => void;
   closeStudio: () => void;
+  requestCloseStudio: (hash?: string | null) => void;
+  cancelStudioCloseGuard: () => void;
+  clearPendingStudioClose: () => void;
+  setStudioDirty: (dirty: boolean) => void;
   togglePin: (agentId: string) => void;
   seedComposer: (text: string) => void;
   notify: (message: string, tone?: NoticeTone) => void;
@@ -193,9 +201,10 @@ interface WorkspaceContextValue {
   createIcsToken: (input: CreateIcsTokenRequest) => Promise<boolean>;
   revokeIcsToken: (token: string) => Promise<boolean>;
   pairDevice: (input?: ConnectPairRequest) => Promise<ConnectPairingSessionDto | null>;
-  completePairing: (input: PairingCompletionInput) => Promise<boolean>;
-  clearPairing: () => void;
-  clearPairingResult: () => void;
+  /** Direct small devices read used by pairing polling; it never hydrates unrelated panels. */
+  refreshConnectDevices: (options?: { background?: boolean }) => Promise<ConnectDeviceDto[]>;
+  retryPairingPolling: () => void;
+  stopPairing: () => void;
   revokeDevice: (deviceId: string) => Promise<boolean>;
   loadPrGuide: (prId: string, force?: boolean) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto) => void;
@@ -271,6 +280,22 @@ export function effectivePinnedIds(state: Pick<WorkspaceState, 'pinnedAgentIds' 
   return state.pinnedAgentIds ?? (state.connectionMode === 'demo' ? demoPinnedAgentIds : []);
 }
 
+async function readPairingRecovery(sessionId: string): Promise<{ devices: ConnectDeviceDto[]; outcome: ConnectPairingOutcomeDto }> {
+  // Read the outcome first and devices second: enrollment commits both atomically, so this order
+  // cannot observe the terminal outcome before the device row it was committed with.
+  const outcome = await api.getConnectPairingOutcome(sessionId);
+  const rawDevices = await api.listConnectDevices({ background: true });
+  if (!Array.isArray(rawDevices)) throw new Error('The daemon returned an unexpected shape for devices');
+  return {
+    devices: rawDevices.map(normalizeConnectDevice).filter((device): device is ConnectDeviceDto => device !== null),
+    outcome,
+  };
+}
+
+function isTerminalPairingOutcome(outcome: { status: string; resolved_at?: string | null }): boolean {
+  return Boolean(outcome.resolved_at) && outcome.status !== 'pending' && outcome.status !== 'approved';
+}
+
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(workspaceReducer, undefined, createInitialWorkspaceState);
   const stateRef = useRef(state);
@@ -283,6 +308,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   /** Opaque vault references awaiting a successful resolve. Deliberately outside React state. */
   const vaultRefsRef = useRef(new Map<string, unknown>());
   const demoTimersRef = useRef(new Set<number>());
+  const seenPairingApprovalsRef = useRef<Set<string> | null>(null);
+  const announcedPairingExpiryRef = useRef<string | null>(null);
+  const announcedPairedDeviceRef = useRef<string | null>(null);
   stateRef.current = state;
 
   useEffect(() => {
@@ -299,6 +327,108 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     noticeIdRef.current += 1;
     dispatch({ type: 'push-notice', notice: { id: noticeIdRef.current, tone, message } });
   }, []);
+
+
+  const reconcilePairingOutcome = useCallback(async (sessionId: string): Promise<boolean> => {
+    const { devices, outcome } = await readPairingRecovery(sessionId);
+    if (!mountedRef.current) return false;
+    dispatch({ type: 'set-connect-devices', devices });
+    if (outcome.resolved_at) {
+      dispatch({ type: 'pairing-outcome', outcome });
+    }
+    const enrolledDeviceVisible = outcome.status !== 'enrolled'
+      || devices.some((device) => device.device_id === outcome.device_id && device.trust_state === 'trusted' && !device.revoked);
+    return isTerminalPairingOutcome(outcome) && enrolledDeviceVisible;
+  }, []);
+
+  // Pairing approval arrival is a security-relevant event, not card chrome. Announce it once here;
+  // the persistent approval cards themselves remain ordinary content.
+  useEffect(() => {
+    const openPairingApprovals = state.attention.filter((item) => !item.resolved_at && isPairingApprovalItem(item));
+    if (!seenPairingApprovalsRef.current) {
+      seenPairingApprovalsRef.current = new Set(openPairingApprovals.map((item) => item.id));
+      return;
+    }
+    for (const item of openPairingApprovals) {
+      if (seenPairingApprovalsRef.current.has(item.id)) continue;
+      seenPairingApprovalsRef.current.add(item.id);
+      const parsed = parsePairingApprovalSummary(item.summary);
+      const subject = parsed ? ` for “${parsed.label}” (${parsed.deviceId})` : ` “${item.title}” (${item.id})`;
+      notify(`Device pairing approval waiting${subject}. Compare the safety code before approving.`, 'info');
+    }
+  }, [state.attention, notify]);
+
+  // Expiry belongs to the workspace, not the Connect route: the one-time QR/PSK material leaves
+  // memory on time even when the viewer is looking at another page.
+  useEffect(() => {
+    const active = state.activePairing;
+    if (!active) return;
+    const sessionId = active.offer.session_id;
+    const expiresAtMs = Date.parse(active.offer.expires_at);
+    const expire = () => {
+      const current = stateRef.current.activePairing;
+      if (!current || current.offer.session_id !== sessionId) return;
+      dispatch({ type: 'end-pairing', reason: 'expired' });
+      // A commit can win just before local expiry while its broadcast is lost. Do one final
+      // outcome+device read immediately; the bounded recovery effect below covers late visibility.
+      void reconcilePairingOutcome(sessionId).catch(() => undefined);
+      if (announcedPairingExpiryRef.current !== sessionId) {
+        announcedPairingExpiryRef.current = sessionId;
+        notify('Pairing session expired. The QR and pairing material were discarded; start a new session to try again.', 'info');
+      }
+    };
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) {
+      expire();
+      return;
+    }
+    const timer = window.setTimeout(expire, expiresAtMs - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [state.activePairing?.offer.session_id, state.activePairing?.offer.expires_at, notify, reconcilePairingOutcome]);
+
+  // Expiry is when a narrowly committed enrollment is most likely to lose its broadcast. Keep a
+  // short bounded recovery poll for locally expired sessions; terminal outcomes stop it.
+  useEffect(() => {
+    const end = state.pairingEnd;
+    if (!end || state.connectionMode !== 'live' || end.reason !== 'expired') return;
+    const endedAt = Date.parse(end.endedAt);
+    if (!Number.isFinite(endedAt)) return;
+    const deadline = endedAt + 30_000;
+    if (Date.now() >= deadline) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      if (stopped || Date.now() >= deadline) return;
+      try {
+        const terminal = await reconcilePairingOutcome(end.sessionId);
+        if (terminal) return;
+      } catch {
+        // The ordinary live reconnect/hydration path retries recovery after transient outages.
+      }
+      if (!stopped && Date.now() < deadline) {
+        timer = window.setTimeout(() => void poll(), 1_000);
+      }
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [state.pairingEnd?.sessionId, state.pairingEnd?.reason, state.pairingEnd?.endedAt, state.connectionMode, reconcilePairingOutcome]);
+
+  // Only the approved device id can settle the session. A merely new or unrelated row never does.
+  useEffect(() => {
+    const active = state.activePairing;
+    const approvedDeviceId = active?.approvedDeviceId;
+    if (!active || !approvedDeviceId || active.baselineDeviceIds.includes(approvedDeviceId)) return;
+    const device = state.connectDevices.find((candidate) => candidate.device_id === approvedDeviceId && candidate.trust_state === 'trusted' && !candidate.revoked);
+    if (!device) return;
+    dispatch({ type: 'end-pairing', reason: 'paired', deviceId: approvedDeviceId });
+    const announcementKey = `${active.offer.session_id}:${approvedDeviceId}`;
+    if (announcedPairedDeviceRef.current !== announcementKey) {
+      announcedPairedDeviceRef.current = announcementKey;
+      notify(`Device paired: ${device.name} now appears in Paired devices. Its fingerprint is shown for audit.`, 'success');
+    }
+  }, [state.activePairing, state.connectDevices, notify]);
 
   const fail = useCallback(
     (what: string, error: unknown) => {
@@ -349,8 +479,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       return;
     }
     dispatch({ type: 'hydrate', result });
+    const endedPairing = before.pairingEnd;
+    if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
+      void reconcilePairingOutcome(endedPairing.sessionId).catch(() => undefined);
+    }
     if (result.mode === 'live') void flushOfflineOutbox().catch(() => undefined);
-  }, []);
+  }, [reconcilePairingOutcome]);
 
   useEffect(() => {
     void hydrateWorkspace();
@@ -470,6 +604,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const setSidebarOpen = useCallback((open: boolean) => dispatch({ type: 'set-sidebar-open', open }), []);
   const openStudio = useCallback((agentId: string | null) => dispatch({ type: 'open-studio', agentId }), []);
   const closeStudio = useCallback(() => dispatch({ type: 'close-studio' }), []);
+  const requestCloseStudio = useCallback((hash: string | null = null) => dispatch({ type: 'request-close-studio', hash }), []);
+  const cancelStudioCloseGuard = useCallback(() => dispatch({ type: 'cancel-close-studio' }), []);
+  const clearPendingStudioClose = useCallback(() => dispatch({ type: 'clear-pending-studio-close' }), []);
+  const setStudioDirty = useCallback((dirty: boolean) => dispatch({ type: 'set-studio-dirty', dirty }), []);
   const dismissNotice = useCallback((id: number) => dispatch({ type: 'dismiss-notice', id }), []);
   const seedComposer = useCallback((text: string) => dispatch({ type: 'seed-composer', text, nonce: Date.now() }), []);
 
@@ -970,6 +1108,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     async (item: AttentionItem, payload: Record<string, unknown>, successMessage: string): Promise<boolean> => {
       if (!isLive()) {
         dispatch({ type: 'remove-attention', attentionId: item.id });
+        if (isPairingApprovalItem(item) && payload.choice === PAIRING_APPROVE_CHOICE) {
+          const deviceId = pairingDeviceId(item);
+          const structured = pairingContext(item);
+          const contextLabel = structured?.device_label;
+          const active = stateRef.current.activePairing;
+          const sessionMatches = !structured || (active !== null && structured.pairing_session_id === active.offer.session_id);
+          if (deviceId && active && sessionMatches) {
+            // Offline demo-only preview state for the honest enrollment failure path. Live mode
+            // always derives this outcome from the daemon's resolved attention item instead.
+            if (new URLSearchParams(window.location.search).get('demo_pairing_outcome') === 'disconnected') {
+              dispatch({ type: 'end-pairing', reason: 'disconnected', deviceId });
+              notify('Approved, but the phone disconnected before pairing finished. Start a new pairing session.', 'error');
+              return true;
+            }
+            dispatch({ type: 'upsert-connect-device', device: createDemoEnrolledConnectDevice(deviceId, contextLabel ?? 'Demo companion') });
+            dispatch({ type: 'pairing-device-approved', deviceId });
+          }
+        }
         notify(successMessage, 'success');
         return true;
       }
@@ -978,7 +1134,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (reply?.resolved === false) throw new Error('The daemon did not mark this request resolved');
       } catch (error) {
         if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
-          notify(`“${item.title}” was already resolved or no longer exists. Reloading the inbox.`, 'error');
+          notify(isPairingApprovalItem(item) ? 'Too late: OpenSUI already stopped waiting for this pairing' : `“${item.title}” was already resolved or no longer exists. Reloading the inbox.`, 'error');
           await retryPanel('attention');
         } else {
           fail(`Could not resolve “${item.title}” — the card is still open`, error);
@@ -1428,55 +1584,110 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [fail, notify],
   );
 
+  const refreshConnectDevices = useCallback(
+    async (options: { background?: boolean } = {}): Promise<ConnectDeviceDto[]> => {
+      if (stateRef.current.connectionMode !== 'live') return stateRef.current.connectDevices;
+      const raw = await api.listConnectDevices({ background: options.background === true });
+      if (!Array.isArray(raw)) throw new Error('The daemon returned an unexpected shape for devices');
+      const devices = raw
+        .map(normalizeConnectDevice)
+        .filter((device): device is ConnectDeviceDto => device !== null);
+      dispatch({ type: 'set-connect-devices', devices });
+      return devices;
+    },
+    [],
+  );
+
+  // One workspace-owned pairing poller. Connect may unmount after an inbox approval, but settling
+  // the active session is application state rather than view state, so this owner stays mounted.
+  useEffect(() => {
+    const active = state.activePairing;
+    if (!active || state.connectionMode !== 'live') return;
+    const expiresAt = Date.parse(active.offer.expires_at);
+    if (!Number.isFinite(expiresAt)) return;
+    let stopped = false;
+    let inFlight = false;
+    let failures = 0;
+    let timer: number | undefined;
+    const delays = [3_000, 6_000, 12_000, 30_000];
+
+    const schedule = (delay: number) => {
+      timer = window.setTimeout(() => void poll(), delay);
+    };
+    const poll = async () => {
+      if (stopped || inFlight || Date.now() >= expiresAt) return;
+      inFlight = true;
+      try {
+        await reconcilePairingOutcome(active.offer.session_id);
+        if (stopped) return;
+        failures = 0;
+        if (stateRef.current.pairingPollError) dispatch({ type: 'set-pairing-poll-error', error: null });
+        if (Date.now() < expiresAt) schedule(1500);
+      } catch (error) {
+        if (stopped) return;
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          dispatch({ type: 'set-pairing-poll-error', error: 'auth' });
+          return;
+        }
+        failures += 1;
+        if (failures >= 5) {
+          dispatch({ type: 'set-pairing-poll-error', error: 'failed' });
+          return;
+        }
+        if (Date.now() < expiresAt) schedule(delays[failures - 1] ?? 30_000);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [state.activePairing?.offer.session_id, state.activePairing?.offer.expires_at, state.connectionMode, state.pairingPollRetryNonce, reconcilePairingOutcome]);
+
+  const retryPairingPolling = useCallback(() => {
+    dispatch({ type: 'retry-pairing-poll' });
+  }, []);
+
   const pairDevice = useCallback(
     async (input: ConnectPairRequest = {}): Promise<ConnectPairingSessionDto | null> => {
+      const demo = stateRef.current.connectionMode === 'demo';
+      let baselineDeviceIds: string[];
+      if (demo) {
+        baselineDeviceIds = stateRef.current.connectDevices.map((device) => device.device_id);
+      } else {
+        try {
+          // Binding is impossible without knowing exactly which devices predated this offer.
+          baselineDeviceIds = (await refreshConnectDevices()).map((device) => device.device_id);
+        } catch (error) {
+          fail('Paired devices could not be read before pairing — the session was not created', error);
+          return null;
+        }
+      }
+
       try {
-        const pairing = isLive()
-          ? await api.pairConnectDevice(input)
-          : createDemoPairingSession(input.device_name ?? 'Companion device');
-        dispatch({ type: 'set-active-pairing', pairing });
+        const requestedDeviceName = input.device_name?.trim() || null;
+        const pairing = demo
+          ? createDemoPairingSession(requestedDeviceName ?? 'Companion device')
+          : await api.pairConnectDevice(input);
+        dispatch({ type: 'start-pairing', pairing, baselineDeviceIds });
+        if (demo) {
+          // The offline demo cannot scan or run Noise. It therefore shows the same approval shape
+          // immediately and enrols its sample device only after the viewer approves it.
+          dispatch({ type: 'upsert-attention', item: createDemoPairingAttention(pairing.session_id, requestedDeviceName ?? 'My Companion Phone') });
+        }
         return pairing;
       } catch (error) {
         fail('Unable to create a pairing session', error);
         return null;
       }
     },
-    [fail],
+    [fail, refreshConnectDevices],
   );
 
-  const completePairing = useCallback(
-    async (input: PairingCompletionInput) => {
-      const pairing = stateRef.current.activePairing;
-      if (!pairing) return false;
-      return runExclusive('pairing', async () => {
-        const request = {
-          session_id: pairing.session_id,
-          short_code: groupPairingCode(input.shortCode),
-          device_name: input.deviceName.trim() || undefined,
-          platform: input.platform,
-        };
-        try {
-          if (!isLive() && request.short_code !== groupPairingCode(pairing.short_code)) {
-            throw new Error('That code does not match this pairing session');
-          }
-          const reply = isLive() ? await api.completePairing(request) : createDemoPairingCompletion(request);
-          const device = normalizeConnectDevice(reply?.device);
-          if (reply?.verified !== true || !device) throw new Error('The daemon did not verify the handshake');
-          dispatch({ type: 'pairing-completed', result: { ...reply, device } });
-          dispatch({ type: 'upsert-connect-device', device });
-          notify('Handshake complete. Now compare the SAS on both screens.', 'info');
-          return true;
-        } catch (error) {
-          fail('Pairing was not completed', error);
-          return false;
-        }
-      });
-    },
-    [fail, notify, runExclusive],
-  );
-
-  const clearPairing = useCallback(() => dispatch({ type: 'set-active-pairing', pairing: null }), []);
-  const clearPairingResult = useCallback(() => dispatch({ type: 'clear-pairing-result' }), []);
+  const stopPairing = useCallback(() => dispatch({ type: 'end-pairing', reason: 'stopped' }), []);
 
   const revokeDevice = useCallback(
     async (deviceId: string) =>
@@ -1580,6 +1791,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   useTauriEvent(TAURI_EVENT_OPEN_NEEDS_YOU, () => setActiveView('attention'));
+  useTauriEvent(TAURI_EVENT_OPEN_ROUTE, (payload) => {
+    if (isInternalHashRoute(payload)) window.location.hash = payload;
+  });
   useTauriEvent(TAURI_EVENT_AGENTS_PAUSED, () => {
     // The tray already called the daemon; we only trust what the daemon now reports.
     if (!isLive()) return;
@@ -1599,6 +1813,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSidebarOpen,
       openStudio,
       closeStudio,
+      requestCloseStudio,
+      cancelStudioCloseGuard,
+      clearPendingStudioClose,
+      setStudioDirty,
       togglePin,
       seedComposer,
       notify,
@@ -1645,9 +1863,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       createIcsToken,
       revokeIcsToken,
       pairDevice,
-      completePairing,
-      clearPairing,
-      clearPairingResult,
+      refreshConnectDevices,
+      retryPairingPolling,
+      stopPairing,
       revokeDevice,
       loadPrGuide,
       setPrGuide,
@@ -1667,6 +1885,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSidebarOpen,
       openStudio,
       closeStudio,
+      requestCloseStudio,
+      cancelStudioCloseGuard,
+      clearPendingStudioClose,
+      setStudioDirty,
       togglePin,
       seedComposer,
       notify,
@@ -1713,9 +1935,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       createIcsToken,
       revokeIcsToken,
       pairDevice,
-      completePairing,
-      clearPairing,
-      clearPairingResult,
+      refreshConnectDevices,
+      retryPairingPolling,
+      stopPairing,
       revokeDevice,
       loadPrGuide,
       setPrGuide,

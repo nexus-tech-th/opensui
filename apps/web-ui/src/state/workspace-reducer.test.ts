@@ -1,0 +1,119 @@
+import { describe, expect, it } from 'vitest';
+import { createInitialWorkspaceState, workspaceReducer, type WorkspaceState } from './workspace-reducer';
+import type { AttentionItem } from '../types/protocol';
+
+const offer = {
+  session_id: 'sess_pair',
+  qr_uri: 'opensui://pair?session=sess_pair&psk=secret',
+  short_code: '0123-4567-89AB',
+  sas_fingerprint: 'UNVERIFIED',
+  sas_verified: false,
+  expires_at: new Date(Date.now() + 90_000).toISOString(),
+};
+
+function pairingItem(id: string, resolution_payload: Record<string, unknown>): AttentionItem {
+  return {
+    id,
+    agent_id: 'agent',
+    thread_id: null,
+    delegated_task_id: null,
+    kind: 'DEVICE_PAIRING',
+    title: 'Approve remote device pairing',
+    summary: 'summary',
+    options: ['Approve pairing', 'Reject pairing'],
+    context: {
+      type: 'device_pairing',
+      pairing_session_id: 'sess_pair',
+      device_id: 'dev_approved',
+      device_label: 'Pocket Phone',
+      platform: 'android',
+      requested_scopes: ['task-delegate'],
+      sas: 'AAAA-BBBB-CCCC',
+      expires_at: offer.expires_at,
+    },
+    resolved_at: new Date().toISOString(),
+    resolution_payload,
+    created_at: new Date().toISOString(),
+  };
+}
+
+function started(): WorkspaceState {
+  return workspaceReducer(createInitialWorkspaceState(), { type: 'start-pairing', pairing: offer, baselineDeviceIds: [] });
+}
+
+function resolve(state: WorkspaceState, id: string, payload: Record<string, unknown>): WorkspaceState {
+  const item = pairingItem(id, payload);
+  return workspaceReducer(state, { type: 'ws-event', event: { type: 'attention_resolved', attention_id: id, item } });
+}
+
+describe('device pairing causal reducer ordering', () => {
+  const causal = { choice: 'Approve pairing', approved: true, enrolled: true, reason: 'device enrollment committed' };
+  const sibling = { approved: false, reason: 'paired_elsewhere', cause: 'paired_elsewhere', sibling: true };
+
+  it.each([
+    ['causal first', [causal, sibling]],
+    ['sibling first', [sibling, causal]],
+  ])('keeps polling after paired-elsewhere closure: %s', (_name, payloads) => {
+    let state = started();
+    state = resolve(state, payloads[0] === causal ? 'att_causal' : 'att_sibling', payloads[0]);
+    state = resolve(state, payloads[1] === causal ? 'att_causal' : 'att_sibling', payloads[1]);
+    expect(state.activePairing?.approvedDeviceId).toBe('dev_approved');
+    expect(state.pairingEnd).toBeNull();
+  });
+
+  it('does not treat a bare approval as an enrolled device', () => {
+    const state = resolve(started(), 'att_causal', { choice: 'Approve pairing' });
+    expect(state.activePairing?.approvedDeviceId).toBeNull();
+    expect(state.pairingEnd).toBeNull();
+  });
+
+
+  it('distinguishes enrollment failure from phone disconnection', () => {
+    const state = resolve(started(), 'att_causal', { choice: 'Approve pairing', approved: true, enrolled: false, reason: 'pairing could not be completed' });
+    expect(state.pairingEnd?.reason).toBe('failed');
+  });
+
+  it.each([
+    ['causal first', [{ choice: 'Reject pairing' }, { approved: false, reason: 'rejected', cause: 'rejected', sibling: true }]],
+    ['sibling first', [{ approved: false, reason: 'rejected', cause: 'rejected', sibling: true }, { choice: 'Reject pairing' }]],
+  ])('preserves rejection as the causal outcome: %s', (_name, payloads) => {
+    let state = started();
+    for (const [index, payload] of payloads.entries()) state = resolve(state, `att_${index}`, payload);
+    expect(state.activePairing).toBeNull();
+    expect(state.pairingEnd?.reason).toBe('rejected');
+  });
+
+  it('keeps terminal enrolled success dominant when another attempt fails first', () => {
+    let state = started();
+    state = resolve(state, 'att_failure', { choice: 'Approve pairing', approved: true, enrolled: false, reason: 'pairing could not be completed' });
+    expect(state.activePairing).toBeNull();
+    expect(state.pairingEnd?.reason).toBe('failed');
+    state = resolve(state, 'att_success', causal);
+    expect(state.pairingEnd?.enrolledDeviceId).toBe('dev_approved');
+    expect(state.pairingEnd?.reason).toBe('failed');
+    state = workspaceReducer(state, {
+      type: 'set-connect-devices',
+      devices: [{
+        device_id: 'dev_approved',
+        name: 'Pocket Phone',
+        platform: 'android',
+        access_level: 'task-delegate',
+        fingerprint: 'noise:key-fingerprint',
+        last_seen_at: new Date().toISOString(),
+        trust_state: 'trusted',
+        revoked: false,
+      }],
+    });
+    expect(state.pairingEnd?.reason).toBe('paired');
+    expect(state.pairingEnd?.deviceId).toBe('dev_approved');
+  });
+
+  it('ignores a later failure from another attempt after enrolled success claimed the session', () => {
+    let state = started();
+    state = resolve(state, 'att_success', causal);
+    expect(state.activePairing?.approvedAttentionId).toBe('att_success');
+    state = resolve(state, 'att_failure', { choice: 'Approve pairing', approved: true, enrolled: false, reason: 'pairing could not be completed' });
+    expect(state.activePairing?.approvedDeviceId).toBe('dev_approved');
+    expect(state.pairingEnd).toBeNull();
+  });
+});
