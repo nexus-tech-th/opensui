@@ -469,21 +469,26 @@ mod tests {
 
     #[test]
     fn plain_node_shebang_launches_the_canonical_interpreter_with_script_arguments() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("server.js");
         let entry = dir.path().join("catalog-bin");
-        std::fs::write(&script, "#!/usr/bin/env -S node --no-warnings\n").unwrap();
+        crate::test_support::write_executable_file(
+            &script,
+            "#!/usr/bin/env -S node --no-warnings\n",
+            0o755,
+        )
+        .unwrap();
         assert_eq!(
             read_shebang_interpreter(&script),
             Some(("node".into(), false))
         );
-        std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+        crate::test_support::write_executable_file(&script, "#!/usr/bin/env node\n", 0o755)
+            .unwrap();
         assert_eq!(
             read_shebang_interpreter(&script),
             Some(("node".into(), true))
         );
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         symlink(&script, &entry).unwrap();
         let Ok(node) = resolve_executable("node") else {
             return;

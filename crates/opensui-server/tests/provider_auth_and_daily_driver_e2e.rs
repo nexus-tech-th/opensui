@@ -768,6 +768,44 @@ async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<Strin
     (port, rx)
 }
 
+fn write_executable_file(path: &Path, contents: &str, mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_TEMP_EXECUTABLE: AtomicUsize = AtomicUsize::new(0);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "executable".into());
+    let temp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP_EXECUTABLE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 fn write_fake_claude_cli(path: &Path, callback_port: u16, home_log: &Path) {
     let home_log = home_log.to_string_lossy();
     let script = format!(
@@ -803,12 +841,7 @@ printf 'unexpected args: %s\n' "$*" >&2
 exit 64
 "#
     );
-    std::fs::write(path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_executable_file(path, &script, 0o755).unwrap();
 }
 
 #[tokio::test]

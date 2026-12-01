@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -965,9 +968,7 @@ done
         sentinel.display(),
         host_home
     );
-    std::fs::write(&script_path, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    test_support::write_executable_file(&script_path, &script, 0o700).unwrap();
     let mut app = stdio_app(&script_path.to_string_lossy(), "FAKE_MCP_TOKEN");
     let credentials =
         BTreeMap::from([("FAKE_MCP_TOKEN".to_string(), "sandbox-secret".to_string())]);
@@ -1018,9 +1019,8 @@ while IFS= read -r line; do
   esac
 done
 "#;
-    std::fs::write(&script, template.replace("__SECRET__", secret)).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    test_support::write_executable_file(&script, &template.replace("__SECRET__", secret), 0o700)
+        .unwrap();
     (dir, script)
 }
 
@@ -1072,9 +1072,7 @@ fn write_executable_script(
     contents: &str,
 ) -> std::path::PathBuf {
     let path = dir.path().join(name);
-    std::fs::write(&path, contents).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    test_support::write_executable_file(&path, contents, 0o700).unwrap();
     path
 }
 

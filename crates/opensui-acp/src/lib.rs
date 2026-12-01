@@ -12,6 +12,9 @@ mod mcp_stdio_sandbox;
 pub mod providers;
 pub mod registry;
 
+#[cfg(test)]
+mod test_support;
+
 pub use acp_protocol::{AcpCommandSpec, AcpProtocolClient};
 pub use acp_registry::{
     auto_update_mode_from_env, AcpAgentLaunch, AcpAgentOverride, AcpAutoUpdateMode,

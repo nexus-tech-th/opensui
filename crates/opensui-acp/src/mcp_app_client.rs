@@ -2161,9 +2161,12 @@ mod tests {
     async fn stdio_public_deadline_includes_response_wait_and_process_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("silent-mcp.sh");
-        std::fs::write(&script, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_executable_file(
+            &script,
+            "#!/bin/sh\nwhile IFS= read -r line; do :; done\n",
+            0o700,
+        )
+        .unwrap();
         let app = deadline_test_stdio_app(&script.to_string_lossy());
         let injection = CredentialInjection {
             headers: BTreeMap::new(),
@@ -2208,7 +2211,7 @@ while :; do sleep 1; done
 ",
             pid_path.display()
         );
-        std::fs::write(&script_path, script).unwrap();
+        crate::test_support::write_executable_file(&script_path, &script, 0o700).unwrap();
         let mut command = Command::new("/bin/sh");
         command
             .arg(&script_path)

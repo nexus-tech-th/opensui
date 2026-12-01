@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use opensui_acp::{
     ClaudeCliAdapter, CodexCliAdapter, DevinCliAdapter, GeminiCliAdapter, OpenCodeAcpAdapter,
     ProviderAdapter, ProviderTurnRequest,
@@ -16,12 +19,7 @@ fn sq(v: &str) -> String {
 }
 fn write_fake(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_support::write_executable_file(&path, body, 0o755).unwrap();
 }
 struct FakePath(Option<String>);
 impl FakePath {

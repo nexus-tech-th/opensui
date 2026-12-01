@@ -1701,16 +1701,12 @@ mod tests {
     async fn terminal_completion_zeroes_stdin_secrets_and_clears_reused_pid_token() {
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("claude");
-        std::fs::write(
+        crate::test_support::write_executable_file(
             &script,
             "#!/bin/sh\nprintf 'Open https://auth.example.com/login\\n'\nIFS= read -r token\nprintf 'echoed %s\\n' \"$token\"\n",
+            0o755,
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let manager = ProviderAuthManager::new()
             .with_command_override("claude-code", script.to_string_lossy().to_string());
         let session = manager
@@ -1751,12 +1747,8 @@ mod tests {
     async fn concurrent_login_starts_never_exceed_active_session_cap() {
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("claude");
-        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_support::write_executable_file(&script, "#!/bin/sh\nsleep 30\n", 0o755)
+            .unwrap();
         let manager = ProviderAuthManager::new()
             .with_command_override("claude-code", script.to_string_lossy().to_string());
         let mut tasks = Vec::new();
@@ -1839,10 +1831,8 @@ mod tests {
         let login_log = tmp.path().join("login-env.txt");
         let probe_log = tmp.path().join("probe-env.txt");
         let logout_log = tmp.path().join("logout-env.txt");
-        std::fs::write(
-            &script,
-            format!(
-                r#"#!/bin/sh
+        let script_contents = format!(
+            r#"#!/bin/sh
 case "$*" in
   "auth login")
     env > '{}'
@@ -1866,17 +1856,11 @@ case "$*" in
 esac
 exit 64
 "#,
-                login_log.display(),
-                probe_log.display(),
-                logout_log.display()
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            login_log.display(),
+            probe_log.display(),
+            logout_log.display()
+        );
+        crate::test_support::write_executable_file(&script, &script_contents, 0o755).unwrap();
         let canaries = [
             (
                 "OPENSUI_TEST_AMBIENT_PROVIDER_KEY",

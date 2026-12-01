@@ -783,9 +783,20 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn fake_binary(dir: &Path, name: &str, output: &str) {
+        use std::io::Write;
+
         let path = dir.join(name);
         let staging = dir.join(format!(".{name}.tmp.{}", Uuid::new_v4().simple()));
-        fs::write(&staging, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging)
+                .unwrap();
+            file.write_all(format!("#!/bin/sh\necho '{output}'\n").as_bytes())
+                .unwrap();
+            file.sync_all().unwrap();
+        }
         let mut perms = fs::metadata(&staging).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&staging, perms).unwrap();

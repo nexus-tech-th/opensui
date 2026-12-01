@@ -1,3 +1,6 @@
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
@@ -305,12 +308,7 @@ fn package_distribution_registry(_server: &str, distribution: Value) -> String {
 }
 
 fn write_executable(path: &Path, content: &str) {
-    std::fs::write(path, content).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_support::write_executable_file(path, content, 0o755).unwrap();
 }
 
 fn installable_registry_fixture(version: &str) -> (String, Vec<u8>, String) {
@@ -800,12 +798,7 @@ for line in sys.stdin:
     elif method == 'session/cancel':
         log({'cancelled': params})
 "##;
-    std::fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_support::write_executable_file(&path, script, 0o755).unwrap();
     path
 }
 
