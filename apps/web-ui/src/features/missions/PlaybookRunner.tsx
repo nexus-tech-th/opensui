@@ -73,7 +73,7 @@ function RunReport({ result }: { result: PlaybookRunResponseDto }) {
 }
 
 const SECRET_VALUE_SHAPE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})/i;
-const GOOGLE_API_KEY_SHAPE = /\bAIza[0-9A-Za-z_-]{35}\b/;
+const GOOGLE_API_KEY_SHAPE = /(?<![0-9A-Za-z_-])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/;
 const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/;
 const MCP_TOKEN_SHAPE = /\bmcp_tok_[0-9a-f]{32}\b/;
 const PSK_SHAPE = /\bpsk=[^\s&]+/i;

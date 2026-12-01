@@ -768,6 +768,7 @@ async fn spawn_loopback_listener() -> (u16, tokio::sync::oneshot::Receiver<Strin
     (port, rx)
 }
 
+/// Install test executables atomically so a parallel fork cannot exec a still-open writer (ETXTBSY).
 fn write_executable_file(path: &Path, contents: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};

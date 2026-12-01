@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT_TEMP_EXECUTABLE: AtomicUsize = AtomicUsize::new(0);
 
+/// Install test executables atomically so a parallel fork cannot exec a still-open writer (ETXTBSY).
 pub(crate) fn write_executable_file(path: &Path, contents: &str, mode: u32) -> std::io::Result<()> {
     let file_name = path
         .file_name()

@@ -82,15 +82,16 @@ impl RedactionRegistry {
     }
 
     fn redaction_spans(&self, input: &str) -> Vec<(usize, usize)> {
-        record_test_reference_scan_bytes(input.len());
         let mut spans: Vec<(usize, usize)> = pem_private_key_spans(input);
         for regex in builtin_regexes() {
+            record_test_reference_scan_bytes(input.len());
             for m in regex.find_iter(input) {
                 if m.start() < m.end() {
                     spans.push((m.start(), m.end()));
                 }
             }
         }
+        spans.extend(google_api_key_spans(input));
         spans.extend(transcript_auth_credential_spans(input));
         spans.extend(self.literal_automaton().spans(input));
         spans.sort_unstable();
@@ -143,26 +144,19 @@ impl RedactionRegistry {
         // adjacent spans unify into one), and each merged span is replaced exactly once.
         let spans = self.redaction_spans(input);
         if spans.is_empty() {
+            record_test_output_copy_bytes(input.len());
             return input.to_string();
         }
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-        for (start, end) in spans {
-            if let Some(last) = merged.last_mut() {
-                if start <= last.1 {
-                    last.1 = last.1.max(end);
-                    continue;
-                }
-            }
-            merged.push((start, end));
-        }
+        let merged = merge_redaction_spans(spans);
         let mut out = String::with_capacity(input.len());
         let mut cursor = 0usize;
         for (start, end) in merged {
-            out.push_str(&input[cursor..start]);
-            out.push_str("[REDACTED_SECRET]");
+            record_test_span_processing_operations(1);
+            push_output_counted(&mut out, &input[cursor..start]);
+            push_output_counted(&mut out, "[REDACTED_SECRET]");
             cursor = end;
         }
-        out.push_str(&input[cursor..]);
+        push_output_counted(&mut out, &input[cursor..]);
         out
     }
 
@@ -195,6 +189,7 @@ impl RedactionRegistry {
             return true;
         }
         strict_input_secret_regex().is_match(input)
+            || !google_api_key_spans(input).is_empty()
             || !strict_intake_auth_credential_spans(input).is_empty()
     }
 }
@@ -203,7 +198,7 @@ fn strict_input_secret_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|(?-i:\bAIza[0-9A-Za-z_-]{35}\b)|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})",
+            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})",
         )
         .expect("strict input secret regex")
     })
@@ -262,6 +257,7 @@ fn logical_lines(input: &str) -> Vec<LogicalLine> {
 /// to the same-label END marker closes it; a nested private-key BEGIN or end-of-input
 /// redacts through the end of input. Non-private-key PEM blocks are ignored.
 fn pem_private_key_spans(input: &str) -> Vec<(usize, usize)> {
+    record_test_reference_scan_bytes(input.len());
     let mut spans = Vec::new();
     let mut open: Option<(usize, String)> = None;
     for line in logical_lines(input) {
@@ -272,6 +268,7 @@ fn pem_private_key_spans(input: &str) -> Vec<(usize, usize)> {
                 spans.push((block_start, line.content_end));
                 continue;
             }
+            record_test_reference_scan_bytes(content.len());
             if pem_begin_regex().is_match(content) {
                 spans.push((block_start, input.len()));
                 return spans;
@@ -279,6 +276,7 @@ fn pem_private_key_spans(input: &str) -> Vec<(usize, usize)> {
             open = Some((block_start, label));
             continue;
         }
+        record_test_reference_scan_bytes(content.len());
         let mut matches = pem_begin_regex().captures_iter(content);
         if let Some(first) = matches.next() {
             let whole = first.get(0).expect("pem begin match");
@@ -415,6 +413,7 @@ struct TranscriptLine {
 /// single time; credential matches then only check whether they start exactly where a
 /// recognized context ended.
 fn line_ranges(input: &str) -> Vec<TranscriptLine> {
+    record_test_reference_scan_bytes(input.len());
     logical_lines(input)
         .into_iter()
         .map(|logical| {
@@ -429,6 +428,7 @@ fn line_ranges(input: &str) -> Vec<TranscriptLine> {
                     authorization_assignment_context_regex(),
                     authorization_method_context_regex(),
                 ] {
+                    record_test_reference_scan_bytes(line.len());
                     for found in regex.find_iter(line) {
                         authorization_context_starts.insert(line_start + found.end());
                     }
@@ -446,6 +446,7 @@ fn line_ranges(input: &str) -> Vec<TranscriptLine> {
 
 fn transcript_auth_credential_spans(input: &str) -> Vec<(usize, usize)> {
     let lines = line_ranges(input);
+    record_test_reference_scan_bytes(input.len());
     auth_credential_regex()
         .captures_iter(input)
         .filter_map(|captures| {
@@ -1046,14 +1047,14 @@ impl StreamingRedactor {
         if self.literal_state_uncertain && !self.pending.is_empty() {
             self.clear_pending();
             if !self.output_seam_redacted && !out.ends_with("[REDACTED_SECRET]") {
-                out.push_str("[REDACTED_SECRET]");
+                push_output_counted(&mut out, "[REDACTED_SECRET]");
             }
             self.output_seam_redacted = true;
             return out;
         }
         let end = self.pending.len();
         let safe_end = self.safe_cut(end, end);
-        out.push_str(&self.redact_pending_prefix(safe_end));
+        push_output_counted(&mut out, &self.redact_pending_prefix(safe_end));
         out
     }
 
@@ -1518,7 +1519,7 @@ impl StreamingRedactor {
         let suppress_marker = self.seam_component_covers(deferred.begin, scan_end);
         let mut emission = self.redact_pending_prefix(safe_begin);
         if !suppress_marker && !emission.ends_with("[REDACTED_SECRET]") {
-            emission.push_str("[REDACTED_SECRET]");
+            push_output_counted(&mut emission, "[REDACTED_SECRET]");
         }
         self.drain_pending((deferred.line_end - safe_begin).min(self.pending.len()));
         if deferred.nested_in_same_line {
@@ -1532,7 +1533,7 @@ impl StreamingRedactor {
         }
         self.line_context.clear();
         self.output_seam_redacted = true;
-        out.push_str(&emission);
+        push_output_counted(out, &emission);
     }
 
     fn consume_pem_line(&mut self) -> bool {
@@ -1750,7 +1751,7 @@ impl StreamingRedactor {
         let suppress_marker = self.seam_component_covers(begin, line_end);
         let mut emission = self.redact_pending_prefix(safe_begin);
         if !suppress_marker && !emission.ends_with("[REDACTED_SECRET]") {
-            emission.push_str("[REDACTED_SECRET]");
+            push_output_counted(&mut emission, "[REDACTED_SECRET]");
         }
         // `redact_pending_prefix(begin)` has already removed the prefix, so the
         // BEGIN-relative line length is now measured from pending byte zero.
@@ -1766,7 +1767,7 @@ impl StreamingRedactor {
         }
         self.line_context.clear();
         self.output_seam_redacted = true;
-        out.push_str(&emission);
+        push_output_counted(out, &emission);
         true
     }
 
@@ -1926,7 +1927,7 @@ impl StreamingRedactor {
         } else {
             self.emit_pending_raw(emit_len)
         };
-        out.push_str(&emission);
+        push_output_counted(out, &emission);
     }
 
     fn feed_boundary_prefix_state_bytes(
@@ -2124,10 +2125,10 @@ impl StreamingRedactor {
         };
         self.clear_pending();
         self.permanent_redaction = true;
-        emission.push_str("[REDACTED_SECRET]");
+        push_output_counted(&mut emission, "[REDACTED_SECRET]");
         self.output_seam_redacted = true;
         self.line_context.clear();
-        out.push_str(&emission);
+        push_output_counted(out, &emission);
     }
 
     fn cap_triggered_line(&mut self, out: &mut String) -> bool {
@@ -2168,7 +2169,7 @@ impl StreamingRedactor {
         let end = self.clip_literal_spans_crossing(end);
         if end > 0 {
             let emission = self.emit_pending_raw(end);
-            out.push_str(&emission);
+            push_output_counted(out, &emission);
         }
     }
 
@@ -2208,6 +2209,7 @@ impl StreamingRedactor {
         let context_len = self.line_context.len();
         let boundary = self.pending_start_pos;
         for &(start, end) in &self.literal_spans {
+            record_test_span_processing_operations(1);
             if end <= boundary {
                 continue;
             }
@@ -2236,15 +2238,18 @@ impl StreamingRedactor {
         let absolute_end = context_len + emit_len;
         let merged = merge_redaction_spans(self.streaming_redaction_spans(&combined));
         let seam_component = if self.output_seam_redacted {
+            record_test_span_processing_operations(merged.len());
             merged
                 .iter()
                 .position(|(start, end)| *start <= context_len && *end >= context_len)
         } else {
             None
         };
+        record_test_span_processing_operations(merged.len());
         let intersects_context = merged.iter().enumerate().any(|(idx, (start, end))| {
             Some(idx) != seam_component && *start < context_len && *end > context_len
         });
+        record_test_span_processing_operations(merged.len());
         let ends_redacted = intersects_context
             || merged
                 .iter()
@@ -2253,11 +2258,13 @@ impl StreamingRedactor {
         self.output_seam_redacted = ends_redacted;
         if intersects_context {
             self.note_line_emission(&prefix);
+            record_test_output_copy_bytes("[REDACTED_SECRET]".len());
             return "[REDACTED_SECRET]".to_string();
         }
         let mut out = String::with_capacity(prefix.len());
         let mut cursor = 0usize;
         for (idx, (start, end)) in merged.iter().enumerate() {
+            record_test_span_processing_operations(1);
             if *end <= context_len || *start >= absolute_end {
                 continue;
             }
@@ -2266,13 +2273,13 @@ impl StreamingRedactor {
             if clipped_start >= clipped_end {
                 continue;
             }
-            out.push_str(&prefix[cursor..clipped_start]);
+            push_output_counted(&mut out, &prefix[cursor..clipped_start]);
             if Some(idx) != seam_component {
-                out.push_str("[REDACTED_SECRET]");
+                push_output_counted(&mut out, "[REDACTED_SECRET]");
             }
             cursor = clipped_end;
         }
-        out.push_str(&prefix[cursor..]);
+        push_output_counted(&mut out, &prefix[cursor..]);
         self.note_line_emission(&prefix);
         out
     }
@@ -2432,6 +2439,9 @@ mod redaction_work {
         pub(super) trigger_scan_bytes: usize,
         pub(super) boundary_probe_bytes: usize,
         pub(super) merge_span_entries: usize,
+        pub(super) merge_operations: usize,
+        pub(super) span_processing_operations: usize,
+        pub(super) output_copy_bytes: usize,
     }
 
     impl RedactionWorkSnapshot {
@@ -2441,6 +2451,9 @@ mod redaction_work {
                 + self.trigger_scan_bytes
                 + self.boundary_probe_bytes
                 + self.merge_span_entries
+                + self.merge_operations
+                + self.span_processing_operations
+                + self.output_copy_bytes
         }
 
         pub(super) fn since(self, before: Self) -> Self {
@@ -2450,6 +2463,10 @@ mod redaction_work {
                 trigger_scan_bytes: self.trigger_scan_bytes - before.trigger_scan_bytes,
                 boundary_probe_bytes: self.boundary_probe_bytes - before.boundary_probe_bytes,
                 merge_span_entries: self.merge_span_entries - before.merge_span_entries,
+                merge_operations: self.merge_operations - before.merge_operations,
+                span_processing_operations: self.span_processing_operations
+                    - before.span_processing_operations,
+                output_copy_bytes: self.output_copy_bytes - before.output_copy_bytes,
             }
         }
     }
@@ -2466,44 +2483,44 @@ mod redaction_work {
         WORK.with(Cell::get)
     }
 
-    pub(super) fn add_automaton_steps(count: usize) {
+    fn add_work(update: impl Fn(&mut RedactionWorkSnapshot)) {
         WORK.with(|work| {
             let mut current = work.get();
-            current.automaton_steps += count;
+            update(&mut current);
             work.set(current);
         });
+    }
+
+    pub(super) fn add_automaton_steps(count: usize) {
+        add_work(|work| work.automaton_steps += count);
     }
 
     pub(super) fn add_reference_scan_bytes(count: usize) {
-        WORK.with(|work| {
-            let mut current = work.get();
-            current.reference_scan_bytes += count;
-            work.set(current);
-        });
+        add_work(|work| work.reference_scan_bytes += count);
     }
 
     pub(super) fn add_trigger_scan_bytes(count: usize) {
-        WORK.with(|work| {
-            let mut current = work.get();
-            current.trigger_scan_bytes += count;
-            work.set(current);
-        });
+        add_work(|work| work.trigger_scan_bytes += count);
     }
 
     pub(super) fn add_boundary_probe_bytes(count: usize) {
-        WORK.with(|work| {
-            let mut current = work.get();
-            current.boundary_probe_bytes += count;
-            work.set(current);
-        });
+        add_work(|work| work.boundary_probe_bytes += count);
     }
 
     pub(super) fn add_merge_span_entries(count: usize) {
-        WORK.with(|work| {
-            let mut current = work.get();
-            current.merge_span_entries += count;
-            work.set(current);
-        });
+        add_work(|work| work.merge_span_entries += count);
+    }
+
+    pub(super) fn add_merge_operations(count: usize) {
+        add_work(|work| work.merge_operations += count);
+    }
+
+    pub(super) fn add_span_processing_operations(count: usize) {
+        add_work(|work| work.span_processing_operations += count);
+    }
+
+    pub(super) fn add_output_copy_bytes(count: usize) {
+        add_work(|work| work.output_copy_bytes += count);
     }
 }
 
@@ -2537,6 +2554,29 @@ fn record_test_merge_span_entries(_count: usize) {
     redaction_work::add_merge_span_entries(_count);
 }
 
+#[inline(always)]
+fn record_test_merge_operations(_count: usize) {
+    #[cfg(test)]
+    redaction_work::add_merge_operations(_count);
+}
+
+#[inline(always)]
+fn record_test_span_processing_operations(_count: usize) {
+    #[cfg(test)]
+    redaction_work::add_span_processing_operations(_count);
+}
+
+#[inline(always)]
+fn record_test_output_copy_bytes(_count: usize) {
+    #[cfg(test)]
+    redaction_work::add_output_copy_bytes(_count);
+}
+
+fn push_output_counted(out: &mut String, text: &str) {
+    record_test_output_copy_bytes(text.len());
+    out.push_str(text);
+}
+
 /// Merge redaction spans using reference replacement semantics: overlapping and
 /// adjacent byte ranges are a single component replaced by one marker.
 fn merge_redaction_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -2544,8 +2584,11 @@ fn merge_redaction_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> 
     spans.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
     for (start, end) in spans {
+        record_test_merge_operations(1);
         if let Some(last) = merged.last_mut() {
+            record_test_merge_operations(1);
             if start <= last.1 {
+                record_test_merge_operations(1);
                 last.1 = last.1.max(end);
                 continue;
             }
@@ -2736,6 +2779,36 @@ fn longest_registered_literal_spans(input: &str, patterns: &[&str]) -> Vec<(usiz
     LiteralAutomaton::build(patterns, 0).spans(input)
 }
 
+fn is_google_api_key_charset(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+fn google_api_key_candidate_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"AIza[0-9A-Za-z_-]{35}").expect("google api key candidate regex")
+    })
+}
+
+/// Exact Google API key spans with credential-charset boundaries. Rust's `\b` is
+/// Unicode-word based and treats `-` as a boundary even though `-` is valid key
+/// material, so candidates are post-validated bytewise instead. Bytes outside the
+/// ASCII credential charset (including non-ASCII letters) are safe boundaries.
+fn google_api_key_spans(input: &str) -> Vec<(usize, usize)> {
+    let bytes = input.as_bytes();
+    record_test_reference_scan_bytes(input.len());
+    google_api_key_candidate_regex()
+        .find_iter(input)
+        .filter_map(|found| {
+            let start = found.start();
+            let end = found.end();
+            let left_continues = start > 0 && is_google_api_key_charset(bytes[start - 1]);
+            let right_continues = end < bytes.len() && is_google_api_key_charset(bytes[end]);
+            (!left_continues && !right_continues).then_some((start, end))
+        })
+        .collect()
+}
+
 fn builtin_regexes() -> &'static [Regex] {
     static RE: OnceLock<Vec<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
@@ -2748,9 +2821,8 @@ fn builtin_regexes() -> &'static [Regex] {
             // GitHub token families.
             r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b",
             r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
-            // AWS access key ids and Google API keys.
+            // AWS access key ids.
             r"\bAKIA[0-9A-Z]{16}\b",
-            r"\bAIza[0-9A-Za-z_-]{35}\b",
             r"\bxox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,}\b",
             // Explicit bearer credentials, OpenSUI per-turn MCP tokens, and pairing psk parameters.
             r"\bmcp_tok_[0-9a-f]{32}\b",
@@ -2797,11 +2869,14 @@ mod tests {
         let google_suffix = "_-12345678ABCDEFGHIJKLMNOPQRSTUVWXY";
         assert_eq!(google_suffix.len(), 35);
         let google_key = format!("AIza{google_suffix}");
-        let text = format!("sk-ant-api03-abcdef1234567890 ghp_12345678901234567890 AKIAABCDEFGHIJKLMNOP {google_key} Bearer abcdef1234567890 psk=deadbeef eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature");
+        let anthropic_key = concat!("sk-ant-", "api03-abcdef1234567890");
+        let github_key = concat!("ghp_", "12345678901234567890");
+        let aws_key = concat!("AKIA", "ABCDEFGHIJKLMNOP");
+        let text = format!("{anthropic_key} {github_key} {aws_key} {google_key} Bearer abcdef1234567890 psk=deadbeef eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature");
         let redacted = reg.redact_text(&text);
-        assert!(!redacted.contains("sk-ant-api03"));
-        assert!(!redacted.contains("ghp_"));
-        assert!(!redacted.contains("AKIA"));
+        assert!(!redacted.contains(anthropic_key));
+        assert!(!redacted.contains(github_key));
+        assert!(!redacted.contains(aws_key));
         assert!(!redacted.contains(&google_key));
         assert!(!redacted.contains("abcdef1234567890"));
         assert!(!redacted.contains("deadbeef"));
@@ -2814,21 +2889,45 @@ mod tests {
         let suffix = "_-12345678ABCDEFGHIJKLMNOPQRSTUVWXY";
         assert_eq!(suffix.len(), 35);
         let key = format!("AIza{suffix}");
-        let input = format!("prefix {key} suffix ");
-        let expected = reg.redact_text(&input);
-        assert!(!expected.contains(&key));
-        assert!(expected.contains("[REDACTED_SECRET]"));
-        for chunk in [1usize, 2, 7, usize::MAX] {
-            assert_eq!(streamed_output(&reg, &input, chunk), expected);
+        for input in [
+            format!("prefix {key} suffix "),
+            format!("?key={key}&x=1"),
+            format!("{{\"google_api_key\":\"{key}\"}}"),
+            format!("é{key}"),
+            format!("{key}é"),
+        ] {
+            let expected = reg.redact_text(&input);
+            assert!(!expected.contains(&key), "{input:?} was not redacted");
+            assert!(expected.contains("[REDACTED_SECRET]"), "{input:?}");
+            assert!(reg.contains_secret_shape(&input), "{input:?}");
+            for chunk in [1usize, 2, 7, usize::MAX] {
+                assert_eq!(
+                    streamed_char_output(&reg, &input, chunk),
+                    expected,
+                    "streaming differed at chunk size {chunk} for {input:?}"
+                );
+            }
         }
 
         for invalid in [
             format!("AIza{}", &suffix[..34]),
             format!("{key}Z"),
             format!("{}!", &key[..key.len() - 1]),
+            format!("-{key}"),
+            format!("{key}-"),
+            format!("_{key}"),
+            format!("{key}_"),
+            format!("aiza{suffix}"),
         ] {
             assert_eq!(reg.redact_text(&invalid), invalid);
             assert!(!reg.contains_secret_shape(&invalid));
+            for chunk in [1usize, usize::MAX] {
+                assert_eq!(
+                    streamed_char_output(&reg, &invalid, chunk),
+                    invalid,
+                    "invalid key shape was over-redacted at chunk size {chunk}: {invalid:?}"
+                );
+            }
         }
     }
 
@@ -4095,10 +4194,11 @@ SECRETKEYMATERIAL123456
             "second overlapping literal survived"
         );
         assert!(redacted.contains("[REDACTED_SECRET]"));
-        assert_eq!(
-            work.reference_scan_bytes,
-            input.len(),
-            "reference redaction scanned the input more than once: {work:?}"
+        assert!(
+            work.reference_scan_bytes >= input.len()
+                && work.reference_scan_bytes <= input.len() * 20,
+            "reference redaction scan passes were not linear: {work:?} for {} bytes",
+            input.len()
         );
         assert!(
             work.automaton_steps <= input.len() * 2,
@@ -5263,7 +5363,7 @@ SECRETKEYMATERIAL123456
                 assert_eq!(out, "[REDACTED_SECRET]");
             }
             assert!(
-                work.total() <= input.len() * 12,
+                work.total() <= input.len() * 32,
                 "{label} one-byte streaming work was not linear: {work:?} for {} bytes",
                 input.len()
             );
@@ -5371,17 +5471,74 @@ SECRETKEYMATERIAL123456
     }
 
     #[test]
-    fn dense_transcript_credentials_scan_in_one_reference_pass() {
+    fn dense_transcript_credentials_redaction_work_is_linear() {
         let input = "Bearer abcdef1234 ".repeat(20_000);
         let redaction = RedactionRegistry::new();
         redaction_work::reset();
         let redacted = redaction.redact_text(&input);
         let work = redaction_work::snapshot();
         assert!(!redacted.contains("abcdef1234"));
+        assert!(
+            work.reference_scan_bytes >= input.len()
+                && work.reference_scan_bytes <= input.len() * 20,
+            "dense transcript reference scans were not linear: {work:?}"
+        );
         assert_eq!(
-            work.reference_scan_bytes,
-            input.len(),
-            "dense transcript input was scanned more than once: {work:?}"
+            work.merge_span_entries, 20_000,
+            "dense transcript unexpectedly changed span discovery: {work:?}"
+        );
+        assert!(
+            work.merge_operations <= work.merge_span_entries * 3,
+            "dense transcript merge loop was not linear in span count: {work:?}"
+        );
+        assert!(
+            work.span_processing_operations <= work.merge_span_entries * 4,
+            "dense transcript span processing was not linear in span count: {work:?}"
+        );
+        assert!(
+            work.output_copy_bytes <= input.len() * 2,
+            "dense transcript output copying was not linear in input bytes: {work:?}"
+        );
+        assert!(
+            work.total() <= input.len() * 24,
+            "dense transcript total redaction work was not linear: {work:?}"
+        );
+    }
+
+    #[test]
+    fn dense_transcript_credentials_streaming_work_is_linear() {
+        let input = "Bearer abcdef1234\n".repeat(5_000);
+        let redaction = RedactionRegistry::new();
+        let mut streaming = StreamingRedactor::new(redaction);
+        let mut out = String::new();
+        redaction_work::reset();
+        for byte in input.as_bytes() {
+            out.push_str(&streaming.push(std::str::from_utf8(&[*byte]).expect("ascii")));
+        }
+        out.push_str(&streaming.finish());
+        let work = redaction_work::snapshot();
+        assert!(!out.contains("abcdef1234"));
+        assert_eq!(
+            work.merge_span_entries, 5_000,
+            "streaming dense transcript unexpectedly changed span discovery: {work:?}"
+        );
+        assert!(
+            work.merge_operations <= work.merge_span_entries * 3,
+            "streaming dense transcript merge loop was not linear in span count: {work:?}"
+        );
+        assert!(
+            work.span_processing_operations <= work.merge_span_entries * 8,
+            "streaming dense transcript span processing was not linear in span count: {work:?}"
+        );
+        assert!(
+            work.output_copy_bytes <= input.len() * 4,
+            "streaming dense transcript output copying was not linear in input bytes: {work:?}"
+        );
+        assert!(
+            work.reference_scan_bytes <= input.len() * 32
+                && work.total() <= input.len() * 48,
+            "streaming dense transcript total work was not linear: {work:?} for {} bytes",
+            input.len()
         );
     }
 
