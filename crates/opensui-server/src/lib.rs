@@ -1908,7 +1908,7 @@ async fn resolve_attention(
             db.resolve_device_pairing_attention_item_with_claim_hook(
                 &attention_id,
                 redacted.clone(),
-                move |item| claim_engine.record_pairing_approval_winner(item).map_err(|error| error.to_string()),
+                claim_engine.pairing_approval_claim_hook(),
             )
             .await
             .map_err(|e| api_err(&state, e))?

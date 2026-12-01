@@ -28,6 +28,31 @@ pub(crate) fn parse_opt_dt(s: Option<String>) -> DbResult<Option<DateTime<Utc>>>
     }
 }
 
+/// Best-effort determination of an approval claim after a transaction commit error. Recovery
+/// must distinguish these states: only `NotCommitted` may clear an in-memory winner; ambiguous
+/// outcomes must fail closed instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePairingClaimCommitState {
+    Committed,
+    NotCommitted,
+    Indeterminate,
+}
+
+pub type DevicePairingClaimRecovery = Box<dyn FnOnce(DevicePairingClaimCommitState) + Send>;
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePairingCommitFault {
+    Rollback,
+    CommittedThenError,
+    AmbiguousRollback,
+    AmbiguousCommitted,
+}
+
+fn no_pairing_claim_recovery() -> DevicePairingClaimRecovery {
+    Box::new(|_| {})
+}
+
 impl Database {
     // =========================== AGENTS ===========================
 
@@ -3012,8 +3037,12 @@ impl Database {
         attention_id: &str,
         resolution: serde_json::Value,
     ) -> DbResult<(AttentionItem, Vec<AttentionItem>)> {
-        self.resolve_device_pairing_attention_item_with_claim_hook(attention_id, resolution, |_| Ok(()))
-            .await
+        self.resolve_device_pairing_attention_item_with_claim_hook(
+            attention_id,
+            resolution,
+            |_| Ok(no_pairing_claim_recovery()),
+        )
+        .await
     }
 
     /// Atomic device-pairing resolution with a synchronous claim hook. The hook runs after the
@@ -3027,7 +3056,46 @@ impl Database {
         on_approval_claim: F,
     ) -> DbResult<(AttentionItem, Vec<AttentionItem>)>
     where
-        F: FnOnce(&AttentionItem) -> Result<(), String>,
+        F: FnOnce(&AttentionItem) -> Result<DevicePairingClaimRecovery, String>,
+    {
+        self.resolve_device_pairing_attention_item_with_claim_hook_inner(
+            attention_id,
+            resolution,
+            on_approval_claim,
+            None,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault<F>(
+        &self,
+        attention_id: &str,
+        resolution: serde_json::Value,
+        on_approval_claim: F,
+        commit_fault: DevicePairingCommitFault,
+    ) -> DbResult<(AttentionItem, Vec<AttentionItem>)>
+    where
+        F: FnOnce(&AttentionItem) -> Result<DevicePairingClaimRecovery, String>,
+    {
+        self.resolve_device_pairing_attention_item_with_claim_hook_inner(
+            attention_id,
+            resolution,
+            on_approval_claim,
+            Some(commit_fault),
+        )
+        .await
+    }
+
+    async fn resolve_device_pairing_attention_item_with_claim_hook_inner<F>(
+        &self,
+        attention_id: &str,
+        resolution: serde_json::Value,
+        on_approval_claim: F,
+        commit_fault: Option<DevicePairingCommitFault>,
+    ) -> DbResult<(AttentionItem, Vec<AttentionItem>)>
+    where
+        F: FnOnce(&AttentionItem) -> Result<DevicePairingClaimRecovery, String>,
     {
         let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
@@ -3088,11 +3156,122 @@ impl Database {
             .await?;
             siblings = rows.into_iter().map(row_to_attention).collect::<DbResult<Vec<_>>>()?;
         }
+        let mut claim_recovery = None;
         if resolution.get("choice").and_then(|v| v.as_str()) == Some("Approve pairing") {
-            on_approval_claim(&item).map_err(DbError::InvalidInput)?;
+            claim_recovery = Some(on_approval_claim(&item).map_err(DbError::Conflict)?);
         }
-        tx.commit().await?;
+        let commit_result = match commit_fault {
+            None => tx.commit().await,
+            Some(DevicePairingCommitFault::Rollback) => {
+                drop(tx);
+                Err(sqlx::Error::Protocol("injected pairing commit rollback".into()))
+            }
+            Some(DevicePairingCommitFault::AmbiguousRollback) => {
+                drop(tx);
+                Err(sqlx::Error::Protocol("injected ambiguous pairing commit".into()))
+            }
+            Some(DevicePairingCommitFault::CommittedThenError) => {
+                let result = tx.commit().await;
+                if result.is_ok() {
+                    Err(sqlx::Error::Protocol("injected committed pairing commit error".into()))
+                } else {
+                    result
+                }
+            }
+            Some(DevicePairingCommitFault::AmbiguousCommitted) => {
+                let result = tx.commit().await;
+                if result.is_ok() {
+                    Err(sqlx::Error::Protocol("injected ambiguous pairing commit".into()))
+                } else {
+                    result
+                }
+            }
+        };
+        if let Err(error) = commit_result {
+            if let Some(recover) = claim_recovery {
+                let ambiguous_fault = matches!(
+                    commit_fault,
+                    Some(DevicePairingCommitFault::AmbiguousRollback)
+                        | Some(DevicePairingCommitFault::AmbiguousCommitted)
+                );
+                let commit_state = if ambiguous_fault {
+                    DevicePairingClaimCommitState::Indeterminate
+                } else {
+                    self.device_pairing_claim_commit_state(attention_id).await
+                };
+                let indeterminate = commit_state == DevicePairingClaimCommitState::Indeterminate;
+                recover(commit_state);
+                if indeterminate {
+                    self.settle_device_pairing_claim_rows_after_ambiguous_commit(&item, &siblings)
+                        .await;
+                }
+            }
+            return Err(error.into());
+        }
         Ok((item, siblings))
+    }
+
+    async fn device_pairing_claim_commit_state(
+        &self,
+        attention_id: &str,
+    ) -> DevicePairingClaimCommitState {
+        match self.get_attention_item(attention_id).await {
+            Ok(item) => {
+                let approved = item
+                    .resolution_payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("choice"))
+                    .and_then(|choice| choice.as_str())
+                    == Some("Approve pairing");
+                if approved {
+                    DevicePairingClaimCommitState::Committed
+                } else {
+                    DevicePairingClaimCommitState::NotCommitted
+                }
+            }
+            Err(_) => DevicePairingClaimCommitState::Indeterminate,
+        }
+    }
+
+    /// Best-effort fail-closed row settlement after an ambiguous commit. A committed primary
+    /// approval is terminally marked as failed; if the transaction rolled back, still-open rows
+    /// are expired so no live-looking approval remains usable after session invalidation.
+    async fn settle_device_pairing_claim_rows_after_ambiguous_commit(
+        &self,
+        item: &AttentionItem,
+        siblings: &[AttentionItem],
+    ) {
+        let terminal_failure = self
+            .commit_device_pairing_enrollment_outcome(
+                &item.id,
+                false,
+                "pairing outcome could not be confirmed",
+            )
+            .await;
+        if !matches!(terminal_failure, Ok(Some(_))) {
+            let _ = self
+                .resolve_attention_item(
+                    &item.id,
+                    serde_json::json!({
+                        "expired": true,
+                        "approved": false,
+                        "reason": "pairing outcome could not be confirmed"
+                    }),
+                )
+                .await;
+        }
+        for row in siblings {
+            let _ = self
+                .resolve_attention_item(
+                    &row.id,
+                    serde_json::json!({
+                        "expired": true,
+                        "approved": false,
+                        "reason": "pairing outcome could not be confirmed"
+                    }),
+                )
+                .await;
+        }
     }
 
     /// Conditionally commit the terminal enrollment outcome for the exact approved attention
