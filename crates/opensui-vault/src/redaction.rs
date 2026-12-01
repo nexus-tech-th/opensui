@@ -203,7 +203,7 @@ fn strict_input_secret_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})",
+            r"(?i)(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|(?-i:\bAIza[0-9A-Za-z_-]{35}\b)|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})",
         )
         .expect("strict input secret regex")
     })
@@ -659,6 +659,7 @@ const KEY_PREFIXES: &[&str] = &[
     "sk-",
     "eyJ",
     "AKIA",
+    "AIza",
     "ghp_",
     "gho_",
     "ghu_",
@@ -2315,6 +2316,7 @@ const STREAM_TRIGGER_PREFIXES: &[&str] = &[
     "ghr_",
     "github_pat_",
     "AKIA",
+    "AIza",
     "xoxa-",
     "xoxb-",
     "xoxp-",
@@ -2746,8 +2748,9 @@ fn builtin_regexes() -> &'static [Regex] {
             // GitHub token families.
             r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b",
             r"\bgithub_pat_[A-Za-z0-9_]{16,}\b",
-            // AWS access key ids.
+            // AWS access key ids and Google API keys.
             r"\bAKIA[0-9A-Z]{16}\b",
+            r"\bAIza[0-9A-Za-z_-]{35}\b",
             r"\bxox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,}\b",
             // Explicit bearer credentials, OpenSUI per-turn MCP tokens, and pairing psk parameters.
             r"\bmcp_tok_[0-9a-f]{32}\b",
@@ -2791,14 +2794,42 @@ mod tests {
     #[test]
     fn built_in_secret_shapes_are_active_by_default() {
         let reg = RedactionRegistry::new();
-        let text = "sk-ant-api03-abcdef1234567890 ghp_12345678901234567890 AKIAABCDEFGHIJKLMNOP Bearer abcdef1234567890 psk=deadbeef eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature";
-        let redacted = reg.redact_text(text);
+        let google_suffix = "_-12345678ABCDEFGHIJKLMNOPQRSTUVWXY";
+        assert_eq!(google_suffix.len(), 35);
+        let google_key = format!("AIza{google_suffix}");
+        let text = format!("sk-ant-api03-abcdef1234567890 ghp_12345678901234567890 AKIAABCDEFGHIJKLMNOP {google_key} Bearer abcdef1234567890 psk=deadbeef eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature");
+        let redacted = reg.redact_text(&text);
         assert!(!redacted.contains("sk-ant-api03"));
         assert!(!redacted.contains("ghp_"));
         assert!(!redacted.contains("AKIA"));
+        assert!(!redacted.contains(&google_key));
         assert!(!redacted.contains("abcdef1234567890"));
         assert!(!redacted.contains("deadbeef"));
         assert!(!redacted.contains("eyJhbGci"));
+    }
+
+    #[test]
+    fn google_api_keys_have_exact_shape_boundaries_and_stream_atomically() {
+        let reg = RedactionRegistry::new();
+        let suffix = "_-12345678ABCDEFGHIJKLMNOPQRSTUVWXY";
+        assert_eq!(suffix.len(), 35);
+        let key = format!("AIza{suffix}");
+        let input = format!("prefix {key} suffix ");
+        let expected = reg.redact_text(&input);
+        assert!(!expected.contains(&key));
+        assert!(expected.contains("[REDACTED_SECRET]"));
+        for chunk in [1usize, 2, 7, usize::MAX] {
+            assert_eq!(streamed_output(&reg, &input, chunk), expected);
+        }
+
+        for invalid in [
+            format!("AIza{}", &suffix[..34]),
+            format!("{key}Z"),
+            format!("{}!", &key[..key.len() - 1]),
+        ] {
+            assert_eq!(reg.redact_text(&invalid), invalid);
+            assert!(!reg.contains_secret_shape(&invalid));
+        }
     }
 
     fn streamed_output(reg: &RedactionRegistry, input: &str, chunk_size: usize) -> String {
@@ -5478,6 +5509,9 @@ SECRETKEYMATERIAL123456
     #[test]
     fn raw_secret_field_guard_matches_nested_keys_shapes_and_vault_refs() {
         let redaction = RedactionRegistry::new();
+        let google_suffix = "_-12345678ABCDEFGHIJKLMNOPQRSTUVWXY";
+        assert_eq!(google_suffix.len(), 35);
+        let google_key = format!("AIza{google_suffix}");
         for bad in [
             serde_json::json!({"nested": {"deploy": {"clientSecret": "plain"}}}),
             serde_json::json!({"deploy_api_key": "plain"}),
@@ -5493,6 +5527,7 @@ SECRETKEYMATERIAL123456
             serde_json::json!({"note": "xoxe-123456789012-abcdefghijklmn"}),
             serde_json::json!({"note": "xoxe.xoxp-123456789012-abcdefghijklmn"}),
             serde_json::json!({"\x78oxb-123456789012-123456789012-abcdefghijklmn": "ordinary"}),
+            serde_json::json!({"note": google_key}),
             serde_json::json!({"note": "Bearer authentication"}),
             serde_json::json!({"ordinary": "Basic configuration"}),
         ] {

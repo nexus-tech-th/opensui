@@ -73,6 +73,7 @@ function RunReport({ result }: { result: PlaybookRunResponseDto }) {
 }
 
 const SECRET_VALUE_SHAPE = /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abposrcde](?:\.xox[abposrcde])?-[A-Za-z0-9-]{8,})/i;
+const GOOGLE_API_KEY_SHAPE = /\bAIza[0-9A-Za-z_-]{35}\b/;
 const JWT_SHAPE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/;
 const MCP_TOKEN_SHAPE = /\bmcp_tok_[0-9a-f]{32}\b/;
 const PSK_SHAPE = /\bpsk=[^\s&]+/i;
@@ -130,7 +131,7 @@ function hasAuthorizationCredentialShape(value: string): boolean {
 // Intake is intentionally strict and has no prose exceptions: any Bearer/Basic token
 // of at least eight credential characters is rejected unless it is a placeholder.
 export function hasSecretShape(value: string): boolean {
-  return SECRET_VALUE_SHAPE.test(value) || JWT_SHAPE.test(value) || MCP_TOKEN_SHAPE.test(value) || PSK_SHAPE.test(value) || hasAuthorizationCredentialShape(value);
+  return SECRET_VALUE_SHAPE.test(value) || GOOGLE_API_KEY_SHAPE.test(value) || JWT_SHAPE.test(value) || MCP_TOKEN_SHAPE.test(value) || PSK_SHAPE.test(value) || hasAuthorizationCredentialShape(value);
 }
 
 function vaultSecretRefId(value: string): string | null {

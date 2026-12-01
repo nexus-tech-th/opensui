@@ -4160,6 +4160,9 @@ mod idempotency_tests {
     fn raw_secret_guard_rejects_camel_case_keys_and_secret_shaped_values_but_allows_vault_refs() {
         let redaction = opensui_vault::RedactionRegistry::new();
         redaction.register_secret("registered-canary-value-987654");
+        let google_suffix = "_-12345678ABCDEFGHIJKLMNOPQRSTUVWXY";
+        assert_eq!(google_suffix.len(), 35);
+        let google_key = format!("AIza{google_suffix}");
 
         // CamelCase, kebab-case, separatorless, mixed-case, and additional sensitive key names must be rejected.
         for bad in [
@@ -4181,6 +4184,7 @@ mod idempotency_tests {
             json!({"inputs": {"note": "GHP_1234567890abcdefghij123456"}}),
             json!({"inputs": {"note": "SK-1234567890abcdefghij"}}),
             json!({"inputs": {"note": "akia1234567890abcdef"}}),
+            json!({"inputs": {"note": google_key}}),
             json!({"inputs": {"header": "Basic dXNlcjpwYXNz"}}),
             json!({"inputs": {"header": "Bearer tok_12345678"}}),
             json!({"inputs": {"pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIE..."}}),
