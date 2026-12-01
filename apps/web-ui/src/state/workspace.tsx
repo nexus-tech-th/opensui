@@ -204,7 +204,8 @@ interface WorkspaceContextValue {
   /** Direct small devices read used by pairing polling; it never hydrates unrelated panels. */
   refreshConnectDevices: (options?: { background?: boolean }) => Promise<ConnectDeviceDto[]>;
   retryPairingPolling: () => void;
-  stopPairing: () => void;
+  /** Returns true when the QR/polling were ended locally or cancelled durably. */
+  stopPairing: () => Promise<boolean>;
   revokeDevice: (deviceId: string) => Promise<boolean>;
   loadPrGuide: (prId: string, force?: boolean) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto) => void;
@@ -1692,7 +1693,37 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [fail, refreshConnectDevices],
   );
 
-  const stopPairing = useCallback(() => dispatch({ type: 'end-pairing', reason: 'stopped' }), []);
+  const stopPairing = useCallback(async (): Promise<boolean> => {
+    const active = stateRef.current.activePairing;
+    if (!active) return false;
+    const sessionId = active.offer.session_id;
+    return runExclusive(`pairing:${sessionId}:stop`, async () => {
+      if (!isLive()) {
+        dispatch({ type: 'end-pairing', reason: 'stopped' });
+        notify('Offline demo pairing stopped locally. No daemon session or real key material exists.', 'info');
+        return true;
+      }
+      try {
+        const result = await api.cancelConnectPairing(sessionId);
+        if (result.enrollment_committed === true || result.status === 'enrolled') {
+          notify(result.message ?? 'Device enrollment already committed; revoke the device instead.', 'error');
+          await refreshConnectDevices({ background: true }).catch(() => stateRef.current.connectDevices);
+          return false;
+        }
+        if (result.status === 'expired') {
+          dispatch({ type: 'end-pairing', reason: 'expired' });
+          notify(result.message ?? 'That pairing session already expired.', 'info');
+          return true;
+        }
+        dispatch({ type: 'end-pairing', reason: 'cancelled' });
+        notify('Pairing cancelled. That QR and short code can no longer be used.', 'success');
+        return true;
+      } catch (error) {
+        fail('Unable to cancel pairing — the QR is still active', error);
+        return false;
+      }
+    });
+  }, [fail, notify, refreshConnectDevices, runExclusive]);
 
   const revokeDevice = useCallback(
     async (deviceId: string) =>

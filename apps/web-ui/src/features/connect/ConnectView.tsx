@@ -19,10 +19,7 @@ import { EmptyState } from '../../components/ui/EmptyState';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { cx, hexToRgba, timeAgo } from '../../lib/utils';
-import {
-  formatHourMinute,
-  isPairingApprovalItem,
-} from '../../lib/pairing';
+import { isPairingApprovalItem } from '../../lib/pairing';
 import {
   activeSandboxTierLabel,
   normalizeSandboxTier,
@@ -65,6 +62,15 @@ function platformLabel(platform: string): string {
 
 function accessLevelLabel(accessLevel: string): string {
   return accessLevel.replace(/[-_]+/g, ' ');
+}
+
+function pairingOriginLabel(device: ConnectDeviceDto): string {
+  const via = device.paired_via?.trim().toLowerCase();
+  if (via === 'remote-noise-xxpsk3') return 'via relay QR';
+  if (via === 'local-tofu') return 'via local approval';
+  if (via === 'qr') return 'via QR pairing';
+  if (via) return `via ${via.replace(/[-_]+/g, ' ')}`;
+  return 'pairing origin unknown';
 }
 
 function tierGuidance(tier: string): string {
@@ -219,6 +225,8 @@ function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto;
             <span>{platformLabel(device.platform)}</span>
             <span className="chip">{accessLevelLabel(device.access_level)}</span>
             <span>{device.last_seen_at ? `seen ${timeAgo(device.last_seen_at)}` : 'never seen'}</span>
+            <span title={device.pairing_session_id ? `pairing session ${device.pairing_session_id}` : 'legacy pairing provenance is not recorded'}>{pairingOriginLabel(device)}</span>
+            {device.enrolled_at && <span>paired {timeAgo(device.enrolled_at)}</span>}
             {device.revoked && <span className="font-medium text-bad">access disabled</span>}
           </div>
           <div className="mt-2 flex items-start gap-1.5 font-mono text-[11px] leading-relaxed text-ink-2">
@@ -267,7 +275,7 @@ function DeviceCard({ device, highlighted = false }: { device: ConnectDeviceDto;
 }
 
 export function ConnectView() {
-  const { state, pairDevice, stopPairing, retryPanel, retryPairingPolling, notify } = useWorkspace();
+  const { state, pairDevice, stopPairing, retryPanel, retryPairingPolling } = useWorkspace();
   const [deviceName, setDeviceName] = useState(DEFAULT_DEVICE_NAME);
   const [relayUrl, setRelayUrl] = useState('');
   const [relayTouched, setRelayTouched] = useState(false);
@@ -313,9 +321,7 @@ export function ConnectView() {
 
   const stopPairingSession = () => {
     if (!pairing) return;
-    const until = formatHourMinute(pairing.expires_at);
-    stopPairing();
-    notify(`Anyone who already scanned this code would still need your approval until ${until}.`, 'info');
+    void stopPairing();
   };
 
   const activeDevices = state.connectDevices.filter((device) => !device.revoked);
@@ -447,9 +453,11 @@ export function ConnectView() {
                   <div className="mt-3 text-[13.5px] font-semibold text-ink">
                     {state.pairingEnd?.reason === 'expired'
                       ? 'That pairing session expired'
-                      : state.pairingEnd?.reason === 'stopped'
-                        ? 'Pairing stopped locally'
-                        : state.pairingEnd?.reason === 'disconnected' || state.pairingEnd?.reason === 'failed'
+                      : state.pairingEnd?.reason === 'cancelled'
+                        ? 'Pairing cancelled'
+                        : state.pairingEnd?.reason === 'stopped'
+                          ? 'Pairing stopped locally'
+                          : state.pairingEnd?.reason === 'disconnected' || state.pairingEnd?.reason === 'failed'
                           ? 'Approved, but not paired'
                           : state.pairingEnd?.reason === 'rejected'
                             ? 'Pairing rejected'
@@ -460,9 +468,11 @@ export function ConnectView() {
                   <p className="hint mx-auto mt-1 max-w-sm">
                     {state.pairingEnd?.reason === 'expired'
                       ? 'The QR and pairing material were discarded. Start a new session when you are ready.'
-                      : state.pairingEnd?.reason === 'stopped'
-                        ? 'The QR was cleared here. OpenSUI cannot revoke a scan that already happened, but every device still needs your approval.'
-                        : state.pairingEnd?.reason === 'disconnected'
+                      : state.pairingEnd?.reason === 'cancelled'
+                        ? 'The daemon invalidated this session. That QR and short code can no longer be used.'
+                        : state.pairingEnd?.reason === 'stopped'
+                          ? 'Offline demo pairing was cleared locally. No daemon session or real key material existed.'
+                          : state.pairingEnd?.reason === 'disconnected'
                           ? 'Approved, but the phone disconnected before pairing finished. Start a new pairing session.'
                           : state.pairingEnd?.reason === 'failed'
                             ? 'Approved, but pairing could not be completed. Start a new pairing session.'

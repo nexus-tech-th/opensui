@@ -288,6 +288,7 @@ export function createFakeDaemon() {
   const overrides = new Map<string, Handler>();
   let offline = false;
   let sessionActive = false;
+  const cancelledPairingSessions = new Set<string>();
 
   const builtIn = (call: RecordedCall): Response => {
     const path = call.path.split('?')[0];
@@ -779,9 +780,41 @@ export function createFakeDaemon() {
       return json({ resolved: true, attention_id: item.id });
     }
 
+    const pairingCancelRoute = /^\/api\/connect\/pairing\/([^/]+)\/cancel$/.exec(path);
+    if (pairingCancelRoute && call.method === 'POST') {
+      const sessionId = decodeURIComponent(pairingCancelRoute[1]);
+      const already = cancelledPairingSessions.has(sessionId);
+      cancelledPairingSessions.add(sessionId);
+      return json({
+        session_id: sessionId,
+        cancelled: true,
+        already_cancelled: already,
+        status: 'cancelled',
+        enrollment_committed: false,
+        device_id: null,
+        cancelled_at: now(),
+        resolved_attention_ids: [],
+        message: already ? 'pairing session was already cancelled' : 'pairing session cancelled',
+      });
+    }
+
     const pairingOutcomeRoute = /^\/api\/connect\/pairing\/([^/]+)\/outcome$/.exec(path);
     if (pairingOutcomeRoute && call.method === 'GET') {
       const sessionId = decodeURIComponent(pairingOutcomeRoute[1]);
+      if (cancelledPairingSessions.has(sessionId)) {
+        return json({
+          session_id: sessionId,
+          status: 'cancelled',
+          reason: 'pairing cancelled by owner',
+          cause: 'cancelled',
+          sibling: false,
+          device_id: null,
+          attention_id: null,
+          created_at: null,
+          resolved_at: now(),
+          expires_at: null,
+        });
+      }
       const rows = data.attention.filter((item) => item.kind === 'DEVICE_PAIRING' && item.resolved_at && (item.context as Record<string, unknown> | null)?.pairing_session_id === sessionId);
       const item = rows.find((candidate) => (candidate.resolution_payload as Record<string, unknown> | null)?.enrolled !== undefined)
         ?? rows.find((candidate) => (candidate.resolution_payload as Record<string, unknown> | null)?.sibling !== true)

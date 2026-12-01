@@ -75,7 +75,7 @@ export interface ActivePairingSession {
   approvedAttentionId: string | null;
 }
 
-export type PairingEndReason = 'expired' | 'stopped' | 'paired' | 'disconnected' | 'failed' | 'rejected';
+export type PairingEndReason = 'expired' | 'stopped' | 'cancelled' | 'paired' | 'disconnected' | 'failed' | 'rejected';
 
 export interface PairingSessionEnd {
   reason: PairingEndReason;
@@ -794,6 +794,9 @@ function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePa
     }
     return workspaceReducer(next, { type: 'end-pairing', reason: 'expired', deviceId: evidence.deviceId });
   }
+  if (record.cancelled === true || record.cause === 'cancelled') {
+    return workspaceReducer(next, { type: 'end-pairing', reason: 'cancelled', deviceId: evidence.deviceId });
+  }
   if (record.enrolled === false) {
     const reason = record.reason === 'the phone disconnected before pairing finished' ? 'disconnected' : 'failed';
     return workspaceReducer(next, { type: 'end-pairing', reason, deviceId: evidence.deviceId });
@@ -821,6 +824,9 @@ function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string
   if (outcome.status === 'failed') {
     return { choice: 'Approve pairing', approved: true, enrolled: false, reason: reason ?? 'pairing could not be completed', ...(cause ? { cause } : {}), ...sibling };
   }
+  if (outcome.status === 'cancelled') {
+    return { approved: false, cancelled: true, reason: reason ?? 'pairing cancelled by owner', cause: cause ?? 'cancelled', ...sibling };
+  }
   if (outcome.status === 'rejected') return { choice: 'Reject pairing', ...sibling };
   if (outcome.status === 'expired') return { expired: true, approved: false, ...sibling };
   if (outcome.status === 'approved') return { choice: 'Approve pairing', ...sibling };
@@ -829,6 +835,12 @@ function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string
 }
 
 function reduceRecoveredPairingOutcome(state: WorkspaceState, outcome: ConnectPairingOutcomeDto): WorkspaceState {
+  if (outcome.status === 'cancelled' && state.activePairing?.offer.session_id === outcome.session_id) {
+    return workspaceReducer(state, { type: 'end-pairing', reason: 'cancelled', deviceId: outcome.device_id ?? null });
+  }
+  if (outcome.status === 'expired' && state.activePairing?.offer.session_id === outcome.session_id) {
+    return workspaceReducer(state, { type: 'end-pairing', reason: 'expired', deviceId: outcome.device_id ?? null });
+  }
   if (!outcome.attention_id || !outcome.device_id || outcome.status === 'pending') return state;
   return reduceDevicePairingResolution(state, {
     attentionId: outcome.attention_id,

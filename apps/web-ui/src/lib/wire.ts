@@ -269,6 +269,8 @@ export function normalizeConnectDevice(raw: unknown): ConnectDeviceDto | null {
     access_level: text(raw.access_level) ?? scoped,
     fingerprint: text(raw.fingerprint) ?? text(raw.key_fingerprint) ?? 'not reported',
     ...(pairedVia ? { paired_via: pairedVia } : {}),
+    ...(Object.prototype.hasOwnProperty.call(raw, 'enrolled_at') ? { enrolled_at: text(raw.enrolled_at) } : {}),
+    ...(Object.prototype.hasOwnProperty.call(raw, 'pairing_session_id') ? { pairing_session_id: text(raw.pairing_session_id) } : {}),
     ...(sasFingerprint ? { sas_fingerprint: sasFingerprint } : {}),
     last_seen_at: text(raw.last_seen_at),
     trust_state: text(raw.trust_state) ?? 'pending',
