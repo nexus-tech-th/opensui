@@ -807,6 +807,32 @@ pub struct StreamingRedactor {
     boundary_prefix_state: Option<BoundaryPrefixState>,
 }
 
+fn simple_casefold_bytes(ch: char) -> ([u8; 4], usize) {
+    let mut out = [0u8; 4];
+    if ch.is_ascii() {
+        out[0] = (ch as u8).to_ascii_lowercase();
+        (out, 1)
+    } else if ch == '\u{017f}' {
+        out[0] = b's';
+        (out, 1)
+    } else if ch == '\u{212a}' {
+        out[0] = b'k';
+        (out, 1)
+    } else {
+        let len = ch.encode_utf8(&mut out).len();
+        (out, len)
+    }
+}
+
+fn simple_casefold_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let (bytes, len) = simple_casefold_bytes(ch);
+        out.push_str(std::str::from_utf8(&bytes[..len]).expect("casefolded utf8"));
+    }
+    out
+}
+
 impl StreamingRedactor {
     pub fn new(registry: RedactionRegistry) -> Self {
         let literal_automaton = registry.literal_automaton();
@@ -883,7 +909,8 @@ impl StreamingRedactor {
             return String::new();
         }
         let end = self.pending.len();
-        self.redact_pending_prefix(end)
+        let safe_end = self.safe_cut(end, end);
+        self.redact_pending_prefix(safe_end)
     }
 
     #[cfg(test)]
@@ -1018,25 +1045,28 @@ impl StreamingRedactor {
         let triggers = trigger_prefix_automaton();
         let builtin_prefixes = builtin_prefix_detector();
         for ch in chunk.chars() {
+            // U+017F and U+212A fold onto ASCII letters. Their folded width differs
+            // from their UTF-8 width, so keep the whole raw line atomic until the
+            // reference line rules can classify the folded trigger exactly.
+            if matches!(ch, '\u{017f}' | '\u{212a}') {
+                self.current_line_triggered = true;
+            }
             // Word boundaries are properties of decoded Unicode scalar values, never
             // of individual UTF-8 continuation bytes.
             self.validate_word_trigger_before_char(ch);
             let mut utf8 = [0u8; 4];
             let ch_bytes = ch.encode_utf8(&mut utf8).as_bytes();
+            if ch == '='
+                && self.trigger_tail.len() >= 3
+                && self.trigger_tail[self.trigger_tail.len() - 3..] == *b"psk"
+            {
+                self.current_line_triggered = true;
+            }
             for &byte in ch_bytes {
                 let byte_pos = self.input_pos;
                 self.input_pos += 1;
                 if self.pem_expected_end_line.is_some() {
                     self.feed_pem_body_byte(byte);
-                }
-                if byte == b'='
-                    && self.trigger_tail.len() >= 3
-                    && self.trigger_tail[self.trigger_tail.len() - 3..]
-                        .iter()
-                        .zip(b"psk".iter())
-                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                {
-                    self.current_line_triggered = true;
                 }
                 self.builtin_prefix_state =
                     builtin_prefixes.scan_byte(self.builtin_prefix_state, byte);
@@ -1050,8 +1080,6 @@ impl StreamingRedactor {
                         .push_back((byte_pos + 1 - literal_len, byte_pos + 1));
                     self.current_line_triggered = true;
                 }
-                self.trigger_state =
-                    triggers.scan_byte(self.trigger_state, byte.to_ascii_lowercase());
                 if self.pem_begin_matcher.feed(byte) {
                     self.pem_begin_positions.push_back((
                         byte_pos + 1,
@@ -1066,11 +1094,19 @@ impl StreamingRedactor {
                     self.input_line_start_pos = byte_pos + 1;
                 }
             }
+            let (folded, folded_len) = if ch.is_ascii() {
+                ([(ch as u8).to_ascii_lowercase(), 0, 0, 0], 1)
+            } else {
+                simple_casefold_bytes(ch)
+            };
+            for &byte in &folded[..folded_len] {
+                self.trigger_state = triggers.scan_byte(self.trigger_state, byte);
+            }
             if matches!(ch, '\n' | '\r') {
                 self.trigger_tail.clear();
                 self.current_line_triggered = false;
             } else {
-                self.trigger_tail.extend_from_slice(ch_bytes);
+                self.trigger_tail.extend_from_slice(&folded[..folded_len]);
                 if self.trigger_tail.len() > 32 {
                     let excess = self.trigger_tail.len() - 32;
                     self.trigger_tail.drain(..excess);
@@ -1127,8 +1163,8 @@ impl StreamingRedactor {
         if transcript_trigger_regex().is_match(text) || text.contains("-----BEGIN") {
             return true;
         }
-        let lower = text.to_ascii_lowercase();
-        if KEY_PREFIXES.iter().any(|prefix| text.contains(prefix)) || lower.contains("psk=") {
+        let lower = simple_casefold_text(text);
+        if KEY_PREFIXES.iter().any(|prefix| lower.contains(prefix)) || lower.contains("psk=") {
             return true;
         }
         self.literal_automaton.has_match(text)
@@ -1312,13 +1348,14 @@ impl StreamingRedactor {
             return true;
         }
         let nested_in_same_line = pem_begin_regex().is_match(&self.pending[after_begin..line_end]);
-        let mut emission = self.redact_pending_prefix(begin);
+        let safe_begin = self.safe_cut(begin, line_end);
+        let mut emission = self.redact_pending_prefix(safe_begin);
         if !emission.ends_with("[REDACTED_SECRET]") {
             emission.push_str("[REDACTED_SECRET]");
         }
         // `redact_pending_prefix(begin)` has already removed the prefix, so the
         // BEGIN-relative line length is now measured from pending byte zero.
-        self.drain_pending((line_end - begin).min(self.pending.len()));
+        self.drain_pending((line_end - safe_begin).min(self.pending.len()));
         if nested_in_same_line {
             self.pem_permanent = true;
             self.clear_pending();
@@ -1331,6 +1368,45 @@ impl StreamingRedactor {
         self.line_context.clear();
         out.push_str(&emission);
         true
+    }
+
+    /// Move a proposed pending cut left until no reference span or active registered
+    /// literal prefix crosses it. `scan_end` must cover the logical context needed to
+    /// recognize those spans (the current line, or the complete PEM BEGIN header).
+    fn safe_cut(&self, proposed: usize, scan_end: usize) -> usize {
+        let scan_end = floor_char_boundary(&self.pending, scan_end.min(self.pending.len()));
+        let mut cut = self.line_context.len() + proposed.min(scan_end);
+        let context_len = self.line_context.len();
+        let combined = format!("{}{}", self.line_context, &self.pending[..scan_end]);
+        let spans = self.registry.redaction_spans(&combined);
+        let mut literal_state = 0usize;
+        for &byte in combined.as_bytes() {
+            literal_state = self.literal_automaton.scan_byte(literal_state, byte);
+        }
+        let active_literal_len = self.literal_automaton.proper_prefix_len(literal_state);
+        let scan_absolute_end = context_len + scan_end;
+        loop {
+            let mut replacement = None;
+            for &(start, end) in &spans {
+                if start < cut && end > cut {
+                    replacement = Some(replacement.map_or(start, |old: usize| old.min(start)));
+                }
+            }
+            if active_literal_len > 0 {
+                let start = scan_absolute_end.saturating_sub(active_literal_len);
+                if start < cut && cut < scan_absolute_end {
+                    replacement = Some(replacement.map_or(start, |old: usize| old.min(start)));
+                }
+            }
+            let Some(next) = replacement else {
+                break;
+            };
+            if next >= cut {
+                break;
+            }
+            cut = next;
+        }
+        floor_char_boundary(&self.pending, cut.saturating_sub(context_len))
     }
 
     /// Move an emission point before any complete registered-literal occurrence that
@@ -1595,8 +1671,9 @@ impl StreamingRedactor {
     }
 
     fn activate_permanent_cap(&mut self, line_start: usize, out: &mut String) {
-        let mut emission = if line_start > 0 {
-            self.redact_pending_prefix(line_start)
+        let safe_start = self.safe_cut(line_start, self.pending.len());
+        let mut emission = if safe_start > 0 {
+            self.redact_pending_prefix(safe_start)
         } else {
             String::new()
         };
@@ -3685,6 +3762,90 @@ SECRETKEYMATERIAL123456
             b" ",
         );
         assert!(bearer_probe.trigger_full);
+    }
+
+    #[test]
+    fn unicode_casefolded_triggers_match_reference_at_reviewer_chunks() {
+        for input in [
+            "baſic abcdef1234\n",
+            "note psK=abc123def456 tail\n",
+            "note pſk=abc123def456 tail\n",
+        ] {
+            let reg = RedactionRegistry::new();
+            let expected = reg.redact_text(input);
+            for chunk in [1usize, 2, 7, usize::MAX] {
+                let actual = if chunk == usize::MAX {
+                    streamed_output(&reg, input, input.len())
+                } else {
+                    let chars = input.chars().collect::<Vec<_>>();
+                    let mut redactor = StreamingRedactor::new(reg.clone());
+                    let mut out = String::new();
+                    for piece in chars.chunks(chunk) {
+                        out.push_str(&redactor.push(&piece.iter().collect::<String>()));
+                    }
+                    out.push_str(&redactor.finish());
+                    out
+                };
+                assert_eq!(actual, expected, "{input:?} chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn pem_begin_uses_safe_cut_for_spans_crossing_into_header() {
+        for (secret, input) in [
+            (
+                "xx-----BEGIN A PRIVATE KEY-----\nSECRETBODY",
+                "xx-----BEGIN A PRIVATE KEY-----\nSECRETBODY\n-----END A PRIVATE KEY-----\ntail\n",
+            ),
+            (
+                "abc-----BEGIN RSA PRIVATE KEY-----\nBODYSECRET",
+                "abc-----BEGIN RSA PRIVATE KEY-----\nBODYSECRET\nmore\n",
+            ),
+        ] {
+            let reg = RedactionRegistry::new();
+            reg.register_secret(secret);
+            let expected = reg.redact_text(input);
+            for chunk in [1usize, 2, 7, usize::MAX] {
+                assert_eq!(
+                    streamed_output(&reg, input, chunk),
+                    expected,
+                    "chunk {chunk}"
+                );
+            }
+        }
+        let reg = RedactionRegistry::new();
+        let input =
+            "xoxb-abc-----BEGIN A PRIVATE KEY-----\nbody\n-----END A PRIVATE KEY-----\ntail\n";
+        let expected = reg.redact_text(input);
+        for chunk in [1usize, 2, 7, usize::MAX] {
+            assert_eq!(
+                streamed_output(&reg, input, chunk),
+                expected,
+                "builtin chunk {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn permanent_cap_safe_cut_never_emits_crossing_multiline_literal_prefix() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("abc\nTAILSECRET123456");
+        let input = format!(
+            "abc\nTAILSECRET123456 Bearer {}\nafter\n",
+            "abc1234567890def".repeat(4_200)
+        );
+        for chunk in [1usize, 2, 7, usize::MAX] {
+            let out = streamed_output(&reg, &input, chunk);
+            assert!(
+                !out.starts_with("abc"),
+                "chunk {chunk} leaked crossing literal prefix"
+            );
+            assert!(
+                out.starts_with("[REDACTED_SECRET]"),
+                "chunk {chunk}: {out:?}"
+            );
+        }
     }
 
     #[test]
