@@ -756,6 +756,32 @@ impl BoundaryPrefixState {
     }
 }
 
+/// A private-key BEGIN line whose left edge is still ambiguous because a registered
+/// literal prefix crosses into it. The line remains in `pending` unchanged while the
+/// bounded literal candidate resolves; only then is the PEM transition replayed.
+#[derive(Debug, Clone)]
+struct DeferredPemBegin {
+    begin: usize,
+    line_end: usize,
+    label: String,
+    nested_in_same_line: bool,
+    begin_abs: usize,
+    scan_pos: usize,
+    initial_literal_state: usize,
+    literal_state: usize,
+}
+
+/// Resolution state for registered literals adjacent to, or crossing out of, an
+/// exact PEM END line. `component_end` is the absolute end of the redaction component
+/// already represented by the PEM marker.
+#[derive(Debug, Clone)]
+struct PemEndLiteralGuard {
+    boundary_pos: usize,
+    scan_pos: usize,
+    component_end: usize,
+    literal_state: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamingRedactor {
     registry: RedactionRegistry,
@@ -775,6 +801,16 @@ pub struct StreamingRedactor {
     pem_body_consumed_bytes: usize,
     pem_end_pos: usize,
     pem_end_invalid: bool,
+    /// Independent registered-literal automaton state fed with every PEM body byte,
+    /// initialized at the end of the BEGIN line. Unlike the bounded body tail, this
+    /// state is never truncated, so a literal crossing the exact END line can be
+    /// resolved without retaining the whole key body.
+    pem_literal_state: usize,
+    /// Literal state immediately before the first line-ending byte of the exact END
+    /// line. That position is the reference PEM span end.
+    pem_end_literal_state: Option<usize>,
+    pem_begin_deferral: Option<DeferredPemBegin>,
+    pem_end_literal_guard: Option<PemEndLiteralGuard>,
     /// Permanent fail-closed state entered by the 64 KiB triggered-line cap.
     permanent_redaction: bool,
     literal_automaton: Arc<LiteralAutomaton>,
@@ -794,6 +830,9 @@ pub struct StreamingRedactor {
     pem_begin_matcher: NestedPemBeginMatcher,
     pem_begin_positions: VecDeque<(usize, usize, usize)>,
     current_line_triggered: bool,
+    /// The current raw line contains U+017F or U+212A, whose folded form is narrower
+    /// than its UTF-8 form. This is only an ambiguity holdback, not proof of a trigger.
+    current_line_casefold_hold: bool,
     trigger_tail: Vec<u8>,
     /// Conservative count of CR/LF bytes currently in `pending`; used only to avoid
     /// rescanning a growing incomplete line on every one-byte push.
@@ -850,6 +889,10 @@ impl StreamingRedactor {
             pem_body_consumed_bytes: 0,
             pem_end_pos: 0,
             pem_end_invalid: false,
+            pem_literal_state: 0,
+            pem_end_literal_state: None,
+            pem_begin_deferral: None,
+            pem_end_literal_guard: None,
             permanent_redaction: false,
             literal_automaton,
             literal_state: 0,
@@ -863,6 +906,7 @@ impl StreamingRedactor {
             pem_begin_matcher: NestedPemBeginMatcher::default(),
             pem_begin_positions: VecDeque::new(),
             current_line_triggered: false,
+            current_line_casefold_hold: false,
             trigger_tail: Vec::new(),
             pending_break_bytes: 0,
             line_end_cache: None,
@@ -884,11 +928,25 @@ impl StreamingRedactor {
         let mut out = String::new();
         loop {
             if self.pem_expected_end_line.is_some() {
-                if self.consume_pem_line(&mut out) {
+                if self.consume_pem_line() {
                     continue;
                 }
                 self.trim_pem_incomplete_line();
                 break;
+            }
+            if self.pem_begin_deferral.is_some() {
+                self.advance_pem_begin_deferral(&mut out, false);
+                if self.pem_begin_deferral.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if self.pem_end_literal_guard.is_some() {
+                self.advance_pem_end_literal_guard(false);
+                if self.pem_end_literal_guard.is_some() {
+                    break;
+                }
+                continue;
             }
             if self.consume_pem_begin(&mut out) {
                 continue;
@@ -904,13 +962,21 @@ impl StreamingRedactor {
     }
 
     pub fn finish(&mut self) -> String {
+        let mut out = String::new();
+        if self.pem_begin_deferral.is_some() {
+            self.advance_pem_begin_deferral(&mut out, true);
+        }
         if self.pem_permanent || self.pem_expected_end_line.is_some() || self.permanent_redaction {
             self.clear_pending();
-            return String::new();
+            return out;
+        }
+        if self.pem_end_literal_guard.is_some() {
+            self.advance_pem_end_literal_guard(true);
         }
         let end = self.pending.len();
         let safe_end = self.safe_cut(end, end);
-        self.redact_pending_prefix(safe_end)
+        out.push_str(&self.redact_pending_prefix(safe_end));
+        out
     }
 
     #[cfg(test)]
@@ -1010,6 +1076,8 @@ impl StreamingRedactor {
         self.literal_spans.clear();
         self.pem_begin_positions.clear();
         self.pem_begin_matcher = NestedPemBeginMatcher::default();
+        self.pem_begin_deferral = None;
+        self.pem_end_literal_guard = None;
         self.line_end_cache = None;
         self.cap_checked_end = None;
         self.boundary_prefix_state = None;
@@ -1046,10 +1114,10 @@ impl StreamingRedactor {
         let builtin_prefixes = builtin_prefix_detector();
         for ch in chunk.chars() {
             // U+017F and U+212A fold onto ASCII letters. Their folded width differs
-            // from their UTF-8 width, so keep the whole raw line atomic until the
-            // reference line rules can classify the folded trigger exactly.
+            // from their UTF-8 width, so widen the trailing ambiguity holdback without
+            // treating an otherwise benign line as a proven secret trigger.
             if matches!(ch, '\u{017f}' | '\u{212a}') {
-                self.current_line_triggered = true;
+                self.current_line_casefold_hold = true;
             }
             // Word boundaries are properties of decoded Unicode scalar values, never
             // of individual UTF-8 continuation bytes.
@@ -1105,6 +1173,7 @@ impl StreamingRedactor {
             if matches!(ch, '\n' | '\r') {
                 self.trigger_tail.clear();
                 self.current_line_triggered = false;
+                self.current_line_casefold_hold = false;
             } else {
                 self.trigger_tail.extend_from_slice(&folded[..folded_len]);
                 if self.trigger_tail.len() > 32 {
@@ -1163,8 +1232,9 @@ impl StreamingRedactor {
         if transcript_trigger_regex().is_match(text) || text.contains("-----BEGIN") {
             return true;
         }
-        let lower = simple_casefold_text(text);
-        if KEY_PREFIXES.iter().any(|prefix| lower.contains(prefix)) || lower.contains("psk=") {
+        if KEY_PREFIXES.iter().any(|prefix| text.contains(prefix))
+            || simple_casefold_text(text).contains("psk=")
+        {
             return true;
         }
         self.literal_automaton.has_match(text)
@@ -1179,6 +1249,8 @@ impl StreamingRedactor {
         self.pem_body_consumed_bytes = 0;
         self.pem_end_pos = 0;
         self.pem_end_invalid = false;
+        self.pem_literal_state = 0;
+        self.pem_end_literal_state = None;
     }
 
     fn start_pem_body_recognizer(&mut self) {
@@ -1194,6 +1266,7 @@ impl StreamingRedactor {
         if !self.pem_body_recognizer_open || self.pem_expected_end_line.is_none() {
             return;
         }
+        let literal = self.literal_automaton.clone();
         if matches!(byte, b'\n' | b'\r') {
             let expected_len = self
                 .pem_expected_end_line
@@ -1202,8 +1275,13 @@ impl StreamingRedactor {
                 .len();
             if !self.pem_end_invalid && self.pem_end_pos == expected_len {
                 self.pem_exact_end_content_end = Some(self.pem_body_fed_bytes);
+                // The reference PEM span ends before this CR/LF byte. Snapshot the
+                // independent literal state there so bytes after the block can be
+                // classified without retaining any of the PEM body.
+                self.pem_end_literal_state = Some(self.pem_literal_state);
                 self.pem_body_recognizer_open = false;
             }
+            self.pem_literal_state = literal.scan_byte(self.pem_literal_state, byte);
             self.pem_body_fed_bytes += 1;
             self.pem_end_pos = 0;
             self.pem_end_invalid = false;
@@ -1228,6 +1306,7 @@ impl StreamingRedactor {
                 self.pem_end_invalid = true;
             }
         }
+        self.pem_literal_state = literal.scan_byte(self.pem_literal_state, byte);
         self.pem_body_fed_bytes += 1;
     }
 
@@ -1244,30 +1323,190 @@ impl StreamingRedactor {
         }
     }
 
-    fn consume_pem_line(&mut self, out: &mut String) -> bool {
+    /// Reconstruct the registered-literal automaton state at a byte boundary in the
+    /// current raw logical context. Registered patterns are bounded, so scanning the
+    /// available raw context is sufficient for every prefix that can still complete.
+    fn literal_state_through_pending(&self, scan_end: usize) -> usize {
+        let scan_end = floor_char_boundary(&self.pending, scan_end.min(self.pending.len()));
+        let combined = format!("{}{}", self.line_context, &self.pending[..scan_end]);
+        let mut state = 0usize;
+        for &byte in combined.as_bytes() {
+            state = self.literal_automaton.scan_byte(state, byte);
+        }
+        state
+    }
+
+    /// Advance the bounded registered-literal candidates that crossed a deferred PEM
+    /// BEGIN. The transition is replayed only once no still-incomplete literal prefix
+    /// crosses the BEGIN position. At that point the retained bytes contain enough
+    /// information to compute the exact merged reference component: every complete
+    /// candidate is visible, and every incomplete candidate is impossible.
+    fn advance_pem_begin_deferral(&mut self, out: &mut String, end_of_input: bool) {
+        let Some(mut deferred) = self.pem_begin_deferral.take() else {
+            return;
+        };
+        let machine = self.literal_automaton.clone();
+        let mut resolved = end_of_input;
+        while !resolved && deferred.scan_pos < self.input_pos {
+            let idx = deferred.scan_pos.saturating_sub(self.pending_start_pos);
+            if idx >= self.pending.len() {
+                break;
+            }
+            let byte = self.pending.as_bytes()[idx];
+            deferred.scan_pos += 1;
+            deferred.literal_state = machine.scan_byte(deferred.literal_state, byte);
+            let pos = deferred.scan_pos;
+            let active_len = machine.proper_prefix_len(deferred.literal_state);
+            if active_len == 0 || pos - active_len >= deferred.begin_abs {
+                resolved = true;
+                break;
+            }
+            if machine.max_pattern_len > 0
+                && pos.saturating_sub(deferred.begin_abs) >= machine.max_pattern_len
+            {
+                resolved = true;
+                break;
+            }
+        }
+        if resolved {
+            self.resolve_pem_begin_deferral(deferred, out);
+        } else {
+            self.pem_begin_deferral = Some(deferred);
+        }
+    }
+
+    /// Replay the delayed PEM BEGIN transition once its left edge is known. Complete
+    /// reference spans over the retained bytes decide whether pre-BEGIN text merges
+    /// into the marker; a disproven candidate is emitted by the ordinary span pipeline.
+    fn resolve_pem_begin_deferral(&mut self, deferred: DeferredPemBegin, out: &mut String) {
+        let scan_end = deferred
+            .scan_pos
+            .saturating_sub(self.pending_start_pos)
+            .min(self.pending.len());
+        let scan_end = floor_char_boundary(&self.pending, scan_end);
+        let context_len = self.line_context.len();
+        let combined = format!("{}{}", self.line_context, &self.pending[..scan_end]);
+        let spans = merge_redaction_spans(self.registry.redaction_spans(&combined));
+        let begin_combined = context_len + deferred.begin;
+        let component_start = spans.iter().find_map(|(start, end)| {
+            (*start <= begin_combined && *end >= begin_combined).then_some(*start)
+        });
+        let safe_begin = if let Some(start) = component_start {
+            floor_char_boundary(&self.pending, start.saturating_sub(context_len))
+        } else {
+            self.safe_cut_with_active_literal(deferred.begin, deferred.line_end, false)
+        };
+        let mut emission = self.redact_pending_prefix(safe_begin);
+        if !emission.ends_with("[REDACTED_SECRET]") {
+            emission.push_str("[REDACTED_SECRET]");
+        }
+        self.drain_pending((deferred.line_end - safe_begin).min(self.pending.len()));
+        if deferred.nested_in_same_line {
+            self.pem_permanent = true;
+            self.clear_pending();
+            self.reset_pem_body_recognizer();
+        } else {
+            self.pem_expected_end_line = Some(format!("-----END {}-----", deferred.label));
+            self.start_pem_body_recognizer();
+            self.pem_literal_state = deferred.initial_literal_state;
+            self.feed_pending_pem_body_bytes();
+        }
+        self.line_context.clear();
+        out.push_str(&emission);
+    }
+
+    /// Scan post-END bytes against the literal state captured at the reference PEM
+    /// span end. Connected complete literals extend the already emitted PEM marker
+    /// and are dropped; unrelated or disproven bytes remain pending for the ordinary
+    /// streaming pipeline.
+    fn advance_pem_end_literal_guard(&mut self, end_of_input: bool) {
+        let Some(mut guard) = self.pem_end_literal_guard.take() else {
+            return;
+        };
+        let machine = self.literal_automaton.clone();
+        while guard.scan_pos < self.input_pos {
+            let idx = guard.scan_pos.saturating_sub(self.pending_start_pos);
+            if idx >= self.pending.len() {
+                break;
+            }
+            let byte = self.pending.as_bytes()[idx];
+            guard.scan_pos += 1;
+            guard.literal_state = machine.scan_byte(guard.literal_state, byte);
+            let pos = guard.scan_pos;
+            let complete_len = machine.nodes[guard.literal_state].output_len;
+            if complete_len > 0 {
+                let start = pos - complete_len;
+                if start <= guard.component_end && pos > guard.component_end {
+                    guard.component_end = pos;
+                }
+            }
+        }
+
+        // Proven bytes are part of the PEM marker even when a later overlapping
+        // literal is still unresolved. Drop them incrementally so a chain of
+        // overlapping secrets cannot grow `pending` without bound.
+        let proven_len = guard
+            .component_end
+            .saturating_sub(self.pending_start_pos)
+            .min(self.pending.len());
+        if proven_len > 0 {
+            let drained = self.drain_pending(proven_len);
+            self.note_line_emission(&drained);
+        }
+
+        let active_len = machine.proper_prefix_len(guard.literal_state);
+        let active_start = guard.scan_pos.saturating_sub(active_len);
+        let connected_active = active_len > 0 && active_start <= guard.component_end;
+        let probed_post_boundary_byte = guard.scan_pos > guard.boundary_pos;
+        if end_of_input || (probed_post_boundary_byte && !connected_active) {
+            self.pem_end_literal_guard = None;
+        } else {
+            self.pem_end_literal_guard = Some(guard);
+        }
+    }
+
+    fn consume_pem_line(&mut self) -> bool {
         let Some((content_end, end)) = Self::first_stream_line_end(&self.pending) else {
             return false;
         };
         let content = self.pending[..content_end].to_string();
-        let ending = self.pending[content_end..end].to_string();
         let content_end_offset = self.pem_body_consumed_bytes + content_end;
         let exact_end = self.pem_exact_end_content_end == Some(content_end_offset);
         // The regex is only a same-line fallback for state constructed before this
         // byte-wise recognizer existed; the recognizer itself has already seen every
         // byte in order, including bytes later truncated from the bounded tail.
         let nested = self.pem_nested_complete || pem_begin_regex().is_match(&content);
-        self.drain_pending(end);
-        self.pem_body_consumed_bytes += end;
+        let consumed = if exact_end && !nested {
+            content_end
+        } else {
+            end
+        };
+        self.drain_pending(consumed);
+        self.pem_body_consumed_bytes += consumed;
         if nested {
             self.pem_permanent = true;
             self.pem_expected_end_line = None;
             self.clear_pending();
             self.reset_pem_body_recognizer();
         } else if exact_end {
+            let boundary_pos = self.pending_start_pos;
+            let literal_state = self
+                .pem_end_literal_state
+                .expect("exact PEM end must snapshot its literal state");
             self.pem_expected_end_line = None;
             self.reset_pem_body_recognizer();
-            self.note_line_emission(&ending);
-            out.push_str(&ending);
+            // The END line ending is outside the reference PEM span and may itself
+            // start or continue a registered literal. Leave it in `pending` and let
+            // the crossing guard decide whether it merges into the already emitted
+            // PEM marker or should be processed as ordinary post-PEM text.
+            if self.literal_automaton.max_pattern_len > 0 {
+                self.pem_end_literal_guard = Some(PemEndLiteralGuard {
+                    boundary_pos,
+                    scan_pos: boundary_pos,
+                    component_end: boundary_pos,
+                    literal_state,
+                });
+            }
         }
         true
     }
@@ -1348,6 +1587,33 @@ impl StreamingRedactor {
             return true;
         }
         let nested_in_same_line = pem_begin_regex().is_match(&self.pending[after_begin..line_end]);
+        let initial_literal_state = self.literal_state_through_pending(line_end);
+        let scan_absolute_end = self.line_context.len() + line_end;
+        let begin_combined = self.line_context.len() + begin;
+        let active_literal_len = self
+            .literal_automaton
+            .proper_prefix_len(initial_literal_state);
+        let active_literal_start = scan_absolute_end.saturating_sub(active_literal_len);
+        let complete_literal_len = self.literal_automaton.nodes[initial_literal_state].output_len;
+        let complete_literal_start = scan_absolute_end.saturating_sub(complete_literal_len);
+        let complete_crossing = complete_literal_len > 0 && complete_literal_start < begin_combined;
+        let unresolved_crossing = !complete_crossing
+            && active_literal_len > 0
+            && active_literal_start < begin_combined
+            && active_literal_start >= self.line_context.len();
+        if unresolved_crossing {
+            self.pem_begin_deferral = Some(DeferredPemBegin {
+                begin,
+                line_end,
+                label,
+                nested_in_same_line,
+                begin_abs: self.pending_start_pos + begin,
+                scan_pos: self.pending_start_pos + line_end,
+                initial_literal_state,
+                literal_state: initial_literal_state,
+            });
+            return true;
+        }
         let safe_begin = self.safe_cut(begin, line_end);
         let mut emission = self.redact_pending_prefix(safe_begin);
         if !emission.ends_with("[REDACTED_SECRET]") {
@@ -1363,6 +1629,7 @@ impl StreamingRedactor {
         } else {
             self.pem_expected_end_line = Some(format!("-----END {label}-----"));
             self.start_pem_body_recognizer();
+            self.pem_literal_state = initial_literal_state;
             self.feed_pending_pem_body_bytes();
         }
         self.line_context.clear();
@@ -1374,16 +1641,33 @@ impl StreamingRedactor {
     /// literal prefix crosses it. `scan_end` must cover the logical context needed to
     /// recognize those spans (the current line, or the complete PEM BEGIN header).
     fn safe_cut(&self, proposed: usize, scan_end: usize) -> usize {
+        self.safe_cut_with_active_literal(proposed, scan_end, true)
+    }
+
+    /// Move a proposed pending cut left until no reference span — and optionally the
+    /// active registered-literal prefix — crosses it. Complete spans are merged with
+    /// reference replacement semantics first, so overlapping chains are one component
+    /// rather than quadratic nested movement of the cut.
+    fn safe_cut_with_active_literal(
+        &self,
+        proposed: usize,
+        scan_end: usize,
+        include_active_literal: bool,
+    ) -> usize {
         let scan_end = floor_char_boundary(&self.pending, scan_end.min(self.pending.len()));
         let mut cut = self.line_context.len() + proposed.min(scan_end);
         let context_len = self.line_context.len();
         let combined = format!("{}{}", self.line_context, &self.pending[..scan_end]);
-        let spans = self.registry.redaction_spans(&combined);
+        let spans = merge_redaction_spans(self.registry.redaction_spans(&combined));
         let mut literal_state = 0usize;
         for &byte in combined.as_bytes() {
             literal_state = self.literal_automaton.scan_byte(literal_state, byte);
         }
-        let active_literal_len = self.literal_automaton.proper_prefix_len(literal_state);
+        let active_literal_len = if include_active_literal {
+            self.literal_automaton.proper_prefix_len(literal_state)
+        } else {
+            0
+        };
         let scan_absolute_end = context_len + scan_end;
         loop {
             let mut replacement = None;
@@ -1529,21 +1813,22 @@ impl StreamingRedactor {
                 }
                 continue;
             }
-            if !ch.is_ascii() {
-                probe.trigger_dead = true;
-                continue;
-            }
-            let lower = (ch as u8).to_ascii_lowercase();
-            if let Some(next) = trigger.direct_child(probe.trigger_state, lower) {
-                probe.trigger_state = next;
-                let terminal = trigger.nodes[next].terminal_len;
-                let is_word =
-                    terminal > 0 && trigger.nodes[next].output_mask & WORD_TRIGGER_MASK != 0;
-                if terminal > 0 && !is_word {
-                    probe.trigger_full = true;
+            let (folded, folded_len) = simple_casefold_bytes(ch);
+            for &byte in &folded[..folded_len] {
+                if probe.trigger_dead || probe.trigger_full {
+                    break;
                 }
-            } else {
-                probe.trigger_dead = true;
+                if let Some(next) = trigger.direct_child(probe.trigger_state, byte) {
+                    probe.trigger_state = next;
+                    let terminal = trigger.nodes[next].terminal_len;
+                    let is_word =
+                        terminal > 0 && trigger.nodes[next].output_mask & WORD_TRIGGER_MASK != 0;
+                    if terminal > 0 && !is_word {
+                        probe.trigger_full = true;
+                    }
+                } else {
+                    probe.trigger_dead = true;
+                }
             }
         }
     }
@@ -1739,9 +2024,16 @@ impl StreamingRedactor {
     fn ambiguity_holdback_len(&self) -> usize {
         let literal_hold = self.literal_automaton.proper_prefix_len(self.literal_state);
         let trigger_machine = trigger_prefix_automaton();
-        let trigger_hold = trigger_machine
+        let mut trigger_hold = trigger_machine
             .proper_prefix_len(self.trigger_state)
             .max(trigger_machine.nodes[self.trigger_state].output_len);
+        if self.current_line_casefold_hold {
+            // U+017F is two UTF-8 bytes and U+212A is three, while both fold to one
+            // ASCII byte. Widen only the small trigger-word holdback so a benign
+            // case-folded line can still stream progressively without splitting a
+            // folded `basic`/`psk=` candidate at its raw byte boundary.
+            trigger_hold = trigger_hold.saturating_mul(3);
+        }
         literal_hold.max(trigger_hold).min(self.pending.len())
     }
 
@@ -1938,6 +2230,23 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+/// Merge redaction spans using reference replacement semantics: overlapping and
+/// adjacent byte ranges are a single component replaced by one marker.
+fn merge_redaction_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2190,6 +2499,21 @@ mod tests {
         let bytes = input.as_bytes();
         for slice in bytes.chunks(chunk_size) {
             out.push_str(&redactor.push(std::str::from_utf8(slice).unwrap()));
+        }
+        out.push_str(&redactor.finish());
+        out
+    }
+
+    fn streamed_char_output(reg: &RedactionRegistry, input: &str, chunk_size: usize) -> String {
+        let chars = input.chars().collect::<Vec<_>>();
+        let mut redactor = StreamingRedactor::new(reg.clone());
+        let mut out = String::new();
+        if chunk_size == usize::MAX {
+            out.push_str(&redactor.push(input));
+        } else {
+            for slice in chars.chunks(chunk_size.max(1)) {
+                out.push_str(&redactor.push(&slice.iter().collect::<String>()));
+            }
         }
         out.push_str(&redactor.finish());
         out
@@ -3825,6 +4149,207 @@ SECRETKEYMATERIAL123456
                 "builtin chunk {chunk}"
             );
         }
+    }
+
+    #[test]
+    fn line_terminated_builtin_families_match_reference_at_all_reviewer_chunks() {
+        let cases = [
+            "eyJabcdef1234aaa.bbb.ccc\n",
+            "sk-ant-abcdefghijklmnop\n",
+            "sk-abcdefghijklmnop\n",
+            "ghp_1234567890123456\n",
+            "gho_1234567890123456\n",
+            "ghu_1234567890123456\n",
+            "ghs_1234567890123456\n",
+            "ghr_1234567890123456\n",
+            "github_pat_1234567890abcdef\n",
+            "AKIAABCDEFGHIJKLMNOP\n",
+            "xoxa-abcdefgh1234\n",
+            "xoxb-abcdefgh1234\n",
+            "xoxp-abcdefgh1234\n",
+            "xoxo-abcdefgh1234\n",
+            "xoxs-abcdefgh1234\n",
+            "xoxr-abcdefgh1234\n",
+            "xoxc-abcdefgh1234\n",
+            "xoxd-abcdefgh1234\n",
+            "xoxe-abcdefgh1234\n",
+            "xoxe.xoxp-abcdefgh1234\n",
+            "mcp_tok_0123456789abcdef0123456789abcdef\n",
+            "psk=abc123def456\n",
+            "Bearer abcdef123456\n",
+            "Basic abcdef123456\n",
+        ];
+        for input in cases {
+            let reg = RedactionRegistry::new();
+            let expected = reg.redact_text(input);
+            assert!(
+                expected.contains("[REDACTED_SECRET]"),
+                "test vector is not a live built-in credential: {input:?}"
+            );
+            for chunk in [1usize, 2, 7, usize::MAX] {
+                assert_eq!(
+                    streamed_output(&reg, input, chunk),
+                    expected,
+                    "built-in family {input:?} chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pem_exact_end_preserves_registered_literals_crossing_out_of_block() {
+        for (secret, input) in [
+            (
+                "-----END A PRIVATE KEY-----\nTAIL123456",
+                "-----BEGIN A PRIVATE KEY-----\nbody\n-----END A PRIVATE KEY-----\nTAIL123456\ntail\n",
+            ),
+            (
+                "-----END A PRIVATE KEY-----\r\nTAIL123456",
+                "-----BEGIN A PRIVATE KEY-----\r\nbody\r\n-----END A PRIVATE KEY-----\r\nTAIL123456\r\ntail\r\n",
+            ),
+            (
+                "\nTAIL123456",
+                "-----BEGIN A PRIVATE KEY-----\rbody\r-----END A PRIVATE KEY-----\r\nTAIL123456\ntail\n",
+            ),
+        ] {
+            let reg = RedactionRegistry::new();
+            reg.register_secret(secret);
+            let expected = reg.redact_text(input);
+            for chunk in [1usize, 2, 7, usize::MAX] {
+                let actual = streamed_output(&reg, input, chunk);
+                assert_eq!(actual, expected, "PEM END crossing chunk {chunk}");
+                assert!(
+                    !actual.contains("TAIL123456"),
+                    "PEM END crossing leaked tail at chunk {chunk}: {actual:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pem_begin_defers_only_until_crossing_literal_candidate_resolves() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("xx-----BEGIN A PRIVATE KEY-----\nSECRETBODY");
+        let input = "=xx-----BEGIN A PRIVATE KEY-----\n\r\n\r\nsafe";
+        let expected = "=xx[REDACTED_SECRET]";
+        assert_eq!(reg.redact_text(input), expected);
+        for chunk in [1usize, 2, 7, usize::MAX] {
+            assert_eq!(
+                streamed_output(&reg, input, chunk),
+                expected,
+                "diverged literal prefix was swallowed at chunk {chunk}"
+            );
+        }
+
+        // A longer unresolved candidate must not hide the exact left edge when a
+        // shorter suffix completes instead: only the completing `abc...` literal
+        // merges into the PEM marker; the leading `xx` remains visible.
+        let header = "-----BEGIN A PRIVATE KEY-----";
+        let reg = RedactionRegistry::new();
+        reg.register_secret(&format!("xxabc{header}\nLONGSECRET"));
+        reg.register_secret(&format!("abc{header}\nS"));
+        let input = format!("xxabc{header}\nS\n-----END A PRIVATE KEY-----\ntail\n");
+        let expected = reg.redact_text(&input);
+        assert_eq!(expected, "xx[REDACTED_SECRET]\ntail\n");
+        for chunk in [1usize, 2, 7, usize::MAX] {
+            assert_eq!(
+                streamed_output(&reg, &input, chunk),
+                expected,
+                "shorter completing suffix used the wrong left edge at chunk {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn benign_casefold_lines_stream_progressively_with_bounded_pending() {
+        for marker in ['\u{017f}', '\u{212a}'] {
+            let input = format!("{marker}{}", "x".repeat(200_000));
+            let reg = RedactionRegistry::new();
+            let expected = reg.redact_text(&input);
+            let mut redactor = StreamingRedactor::new(reg);
+            let mut emitted = String::new();
+            let mut max_pending = 0usize;
+            for chunk in input.as_bytes().chunks(8_192) {
+                emitted.push_str(
+                    &redactor
+                        .push(std::str::from_utf8(chunk).expect("casefold probe chunks are utf8")),
+                );
+                max_pending = max_pending.max(redactor.pending_len());
+            }
+            assert!(
+                emitted.len() > 150_000,
+                "benign case-fold line was held until finish: {} bytes",
+                emitted.len()
+            );
+            assert!(
+                max_pending <= MAX_PENDING_BYTES,
+                "benign case-fold line pending grew to {max_pending}"
+            );
+            emitted.push_str(&redactor.finish());
+            assert_eq!(emitted, expected);
+        }
+
+        for input in [
+            "abcdef\nba\u{17f}ic abcdef1234\n",
+            "abcdef\nps\u{212a}=abc123def456\n",
+        ] {
+            let reg = RedactionRegistry::new();
+            reg.register_secret("abcdef\n");
+            let expected = reg.redact_text(input);
+            for chunk in [usize::MAX, 1, 2, 7] {
+                assert_eq!(
+                    streamed_char_output(&reg, input, chunk),
+                    expected,
+                    "case-fold boundary trigger {input:?} chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pem_begin_safe_cut_merges_overlapping_literal_chains_linearly() {
+        fn make(chain: usize, len: usize) -> (RedactionRegistry, String) {
+            let step = len - 1;
+            let filler_len = (chain - 1) * step + 1;
+            let mut filler = String::new();
+            let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
+            let mut state = 0x1234_5678u64;
+            while filler.len() < filler_len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                filler.push(alphabet[(state as usize) % alphabet.len()] as char);
+            }
+            let header = "-----BEGIN A PRIVATE KEY-----";
+            let composite = format!("{filler}{header}");
+            let reg = RedactionRegistry::new();
+            for idx in 0..chain {
+                let start = idx * step;
+                let end = (start + len).min(composite.len());
+                if end - start == len {
+                    reg.register_secret(&composite[start..end]);
+                }
+            }
+            (
+                reg,
+                format!("{composite}\nbody\n-----END A PRIVATE KEY-----\ntail\n"),
+            )
+        }
+
+        let (reg, input) = make(11_000, 6);
+        let expected = reg.redact_text(&input);
+        let started = std::time::Instant::now();
+        for _ in 0..4 {
+            let mut redactor = StreamingRedactor::new(reg.clone());
+            let mut out = redactor.push(&input);
+            out.push_str(&redactor.finish());
+            assert_eq!(out, expected);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "overlapping-span safe_cut remained quadratic: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
