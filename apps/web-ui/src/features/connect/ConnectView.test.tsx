@@ -503,6 +503,22 @@ describe('honest companion pairing', () => {
     expect(screen.getAllByText(/demo-device-fingerprint-/).length).toBeGreaterThan(0);
   });
 });
+  it('recovers a missed terminal enrollment broadcast through the pairing outcome endpoint', async () => {
+    const item = pairingAttention({
+      resolved_at: new Date().toISOString(),
+      resolution_payload: { choice: 'Approve pairing', approved: true, enrolled: true, reason: 'device enrollment committed' },
+    });
+    daemon.data.attention = [item];
+    const harness = await renderConnect();
+    vi.useFakeTimers();
+    await startPairing();
+    daemon.data.devices = [device()];
+    await flushTimers(3_100);
+    expect(harness.value().state.activePairing).toBeNull();
+    expect(harness.value().state.pairingEnd?.reason).toBe('paired');
+    expect(screen.getByText('Just paired')).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/connect/pairing/sess_pair/outcome').length).toBeGreaterThan(0);
+  });
 
 describe('paired device revocation', () => {
   it('requires confirmation and keeps the device paired until the daemon succeeds', async () => {
@@ -521,4 +537,5 @@ describe('paired device revocation', () => {
     });
     await waitFor(() => expect(daemon.callsTo('POST', '/api/connect/devices/dev_phone/revoke')).toHaveLength(1));
   });
+
 });

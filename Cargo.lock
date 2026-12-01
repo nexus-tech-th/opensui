@@ -2041,6 +2041,7 @@ dependencies = [
  "futures-util",
  "opensui-connect",
  "opensui-db",
+ "opensui-protocol",
  "rand 0.8.8",
  "reqwest",
  "serde",

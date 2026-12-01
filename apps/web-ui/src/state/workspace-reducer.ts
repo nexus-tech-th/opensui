@@ -70,6 +70,8 @@ export interface ActivePairingSession {
   baselineDeviceIds: string[];
   /** Filled only after the exact daemon approval summary is approved and parses successfully. */
   approvedDeviceId: string | null;
+  /** Exact attention item whose terminal enrolled outcome approved polling, when known. */
+  approvedAttentionId: string | null;
 }
 
 export type PairingEndReason = 'expired' | 'stopped' | 'paired' | 'disconnected' | 'failed' | 'rejected';
@@ -79,6 +81,10 @@ export interface PairingSessionEnd {
   endedAt: string;
   expiresAt: string;
   deviceId: string | null;
+  sessionId: string;
+  /** Terminal enrolled device recovered before its trusted row appeared. */
+  enrolledDeviceId: string | null;
+  approvedAttentionId: string | null;
 }
 
 export interface WorkspaceState {
@@ -202,7 +208,7 @@ export type Action =
   | { type: 'set-notification-webhooks'; webhooks: NotificationWebhookDto[] }
   | { type: 'set-ics-tokens'; tokens: IcsFeedTokenDto[] }
   | { type: 'start-pairing'; pairing: ConnectPairingSessionDto; baselineDeviceIds: string[] }
-  | { type: 'pairing-device-approved'; deviceId: string }
+  | { type: 'pairing-device-approved'; deviceId: string; attentionId?: string }
   | { type: 'end-pairing'; reason: PairingEndReason; deviceId?: string | null }
   | { type: 'set-pairing-poll-error'; error: 'auth' | 'failed' | null }
   | { type: 'retry-pairing-poll' }
@@ -421,6 +427,17 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     studioDirty: studioOpen ? state.studioDirty : false,
     studioCloseGuardOpen: studioOpen ? state.studioCloseGuardOpen : false,
     pendingStudioCloseHash: studioOpen ? state.pendingStudioCloseHash : null,
+  };
+}
+
+function upgradeEndedPairingIfTrusted(state: WorkspaceState, devices: ConnectDeviceDto[]): WorkspaceState {
+  const end = state.pairingEnd;
+  if (!end?.enrolledDeviceId || end.reason === 'paired') return state;
+  const trusted = devices.some((device) => device.device_id === end.enrolledDeviceId && device.trust_state === 'trusted' && !device.revoked);
+  if (!trusted) return state;
+  return {
+    ...state,
+    pairingEnd: { ...end, reason: 'paired', deviceId: end.enrolledDeviceId },
   };
 }
 
@@ -653,6 +670,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           offer: action.pairing,
           baselineDeviceIds: [...new Set(action.baselineDeviceIds)],
           approvedDeviceId: null,
+          approvedAttentionId: null,
         },
         pairingEnd: null,
         pairingPollError: null,
@@ -661,7 +679,11 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       if (!state.activePairing) return state;
       return {
         ...state,
-        activePairing: { ...state.activePairing, approvedDeviceId: action.deviceId },
+        activePairing: {
+          ...state.activePairing,
+          approvedDeviceId: action.deviceId,
+          approvedAttentionId: action.attentionId ?? state.activePairing.approvedAttentionId,
+        },
       };
     case 'end-pairing': {
       if (!state.activePairing) return state;
@@ -673,6 +695,9 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           endedAt: isoNow(),
           expiresAt: state.activePairing.offer.expires_at,
           deviceId: action.deviceId ?? state.activePairing.approvedDeviceId,
+          sessionId: state.activePairing.offer.session_id,
+          enrolledDeviceId: null,
+          approvedAttentionId: state.activePairing.approvedAttentionId,
         },
       };
     }
@@ -681,14 +706,13 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'retry-pairing-poll':
       return { ...state, pairingPollError: null, pairingPollRetryNonce: state.pairingPollRetryNonce + 1 };
     case 'set-connect-devices':
-      return { ...state, connectDevices: action.devices };
-    case 'upsert-connect-device':
-      return {
-        ...state,
-        connectDevices: state.connectDevices.some((device) => device.device_id === action.device.device_id)
-          ? state.connectDevices.map((device) => (device.device_id === action.device.device_id ? action.device : device))
-          : [...state.connectDevices, action.device],
-      };
+      return upgradeEndedPairingIfTrusted({ ...state, connectDevices: action.devices }, action.devices);
+    case 'upsert-connect-device': {
+      const devices = state.connectDevices.some((device) => device.device_id === action.device.device_id)
+        ? state.connectDevices.map((device) => (device.device_id === action.device.device_id ? action.device : device))
+        : [...state.connectDevices, action.device];
+      return upgradeEndedPairingIfTrusted({ ...state, connectDevices: devices }, devices);
+    }
     case 'mark-device-revoked':
       return {
         ...state,
@@ -742,12 +766,36 @@ function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceSt
       const item = event.item;
       if (!item || item.kind !== 'DEVICE_PAIRING') return next;
       const context = parseDevicePairingContext(item.context);
-      const active = next.activePairing;
-      if (!context || !active || context.pairing_session_id !== active.offer.session_id) return next;
+      if (!context) return next;
       const payload = item.resolution_payload;
+      const preliminary = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+      // Enrollment success is dominant even if a failure/sibling event already ended the QR.
+      // Preserve the recovered device id here; the trusted-row check upgrades the end state when
+      // that row is already present, or later when the device poll/upsert observes it.
+      const ended = next.pairingEnd;
+      if (!next.activePairing && ended && ended.sessionId === context.pairing_session_id && preliminary.enrolled === true) {
+        const recovered = {
+          ...next,
+          pairingEnd: {
+            reason: ended.reason,
+            endedAt: ended.endedAt,
+            expiresAt: ended.expiresAt,
+            deviceId: ended.deviceId,
+            sessionId: ended.sessionId,
+            enrolledDeviceId: context.device_id,
+            approvedAttentionId: item.id,
+          },
+        };
+        return upgradeEndedPairingIfTrusted(recovered, recovered.connectDevices);
+      }
+      const active = next.activePairing;
+      if (!active || context.pairing_session_id !== active.offer.session_id) return next;
       const record = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
       const cause = typeof record.cause === 'string' ? record.cause : typeof record.reason === 'string' ? record.reason : null;
       const sibling = record.sibling === true || record.reason === 'this pairing session already ended';
+      if (active.approvedAttentionId && item.id !== active.approvedAttentionId && (sibling || record.enrolled === false)) {
+        return next;
+      }
       if (sibling) {
         // Sibling rows are consequences, not causes. In particular, `paired_elsewhere` means
         // enrollment is completing elsewhere: keep the existing poller running and never let
@@ -773,7 +821,7 @@ function reduceWsEvent(state: WorkspaceState, event: WsServerEvent): WorkspaceSt
       // A bare approval is only a handshake decision. Polling starts after the daemon commits
       // the terminal `enrolled: true` outcome for this exact attention item.
       if (record.choice === 'Approve pairing' && record.enrolled === true) {
-        return workspaceReducer(next, { type: 'pairing-device-approved', deviceId: context.device_id });
+        return workspaceReducer(next, { type: 'pairing-device-approved', deviceId: context.device_id, attentionId: item.id });
       }
       if (record.choice === 'Approve pairing') return next;
       const daemonEnded = record.expired === true;

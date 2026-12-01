@@ -82,4 +82,38 @@ describe('device pairing causal reducer ordering', () => {
     expect(state.activePairing).toBeNull();
     expect(state.pairingEnd?.reason).toBe('rejected');
   });
+
+  it('keeps terminal enrolled success dominant when another attempt fails first', () => {
+    let state = started();
+    state = resolve(state, 'att_failure', { choice: 'Approve pairing', approved: true, enrolled: false, reason: 'pairing could not be completed' });
+    expect(state.activePairing).toBeNull();
+    expect(state.pairingEnd?.reason).toBe('failed');
+    state = resolve(state, 'att_success', causal);
+    expect(state.pairingEnd?.enrolledDeviceId).toBe('dev_approved');
+    expect(state.pairingEnd?.reason).toBe('failed');
+    state = workspaceReducer(state, {
+      type: 'set-connect-devices',
+      devices: [{
+        device_id: 'dev_approved',
+        name: 'Pocket Phone',
+        platform: 'android',
+        access_level: 'task-delegate',
+        fingerprint: 'noise:key-fingerprint',
+        last_seen_at: new Date().toISOString(),
+        trust_state: 'trusted',
+        revoked: false,
+      }],
+    });
+    expect(state.pairingEnd?.reason).toBe('paired');
+    expect(state.pairingEnd?.deviceId).toBe('dev_approved');
+  });
+
+  it('ignores a later failure from another attempt after enrolled success claimed the session', () => {
+    let state = started();
+    state = resolve(state, 'att_success', causal);
+    expect(state.activePairing?.approvedAttentionId).toBe('att_success');
+    state = resolve(state, 'att_failure', { choice: 'Approve pairing', approved: true, enrolled: false, reason: 'pairing could not be completed' });
+    expect(state.activePairing?.approvedDeviceId).toBe('dev_approved');
+    expect(state.pairingEnd).toBeNull();
+  });
 });
