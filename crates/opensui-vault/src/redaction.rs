@@ -96,6 +96,7 @@ impl RedactionRegistry {
         spans
     }
 
+    #[cfg(test)]
     fn registered_patterns_snapshot(&self) -> Vec<String> {
         self.inner
             .read()
@@ -652,6 +653,115 @@ const KEY_PREFIXES: &[&str] = &[
 /// nested private-key BEGIN never releases, and an open or nested block is redacted
 /// through end-of-input. `finish()` applies the reference
 /// rules to all remaining non-PEM input.
+/// Byte-wise NFA recognizer for `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`.
+/// Matching is chunk independent: completion latches on the final hyphen, while
+/// invalid bytes kill only the candidates that needed them; every byte can also
+/// start a fresh overlapping candidate.
+#[derive(Debug, Default, Clone)]
+struct NestedPemBeginMatcher {
+    bits: u32,
+    completed: bool,
+}
+
+impl NestedPemBeginMatcher {
+    const PREFIX: &'static [u8] = b"-----BEGIN ";
+    const SUFFIX: &'static [u8] = b"PRIVATE KEY-----";
+    const MIDDLE_BIT: u32 = 1 << 11;
+    const SUFFIX_BASE: u32 = 12;
+
+    fn reset_line(&mut self) {
+        self.bits = 0;
+    }
+
+    fn feed(&mut self, byte: u8) -> bool {
+        if self.completed {
+            return true;
+        }
+        if matches!(byte, b'\n' | b'\r') {
+            self.reset_line();
+            return false;
+        }
+        // State zero is always available so overlapping BEGIN candidates can start
+        // at every byte, including immediately after another candidate became invalid.
+        let active = self.bits | 1;
+        let mut next = 0u32;
+        for idx in 0..Self::PREFIX.len() {
+            if active & (1 << idx) != 0 && byte == Self::PREFIX[idx] {
+                if idx + 1 == Self::PREFIX.len() {
+                    // Enter the label loop. The suffix start is epsilon-closed so a
+                    // zero-length label can match `PRIVATE KEY-----` immediately.
+                    next |= Self::MIDDLE_BIT | (1 << Self::SUFFIX_BASE);
+                } else {
+                    next |= 1 << (idx + 1);
+                }
+            }
+        }
+        let label_byte = byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b' ';
+        if active & Self::MIDDLE_BIT != 0 && label_byte {
+            next |= Self::MIDDLE_BIT | (1 << Self::SUFFIX_BASE);
+        }
+        for idx in 0..Self::SUFFIX.len() {
+            let bit = 1 << (Self::SUFFIX_BASE + idx as u32);
+            if active & bit != 0 && byte == Self::SUFFIX[idx] {
+                if idx + 1 == Self::SUFFIX.len() {
+                    self.completed = true;
+                } else {
+                    next |= 1 << (Self::SUFFIX_BASE + idx as u32 + 1);
+                }
+            }
+        }
+        self.bits = next;
+        self.completed
+    }
+}
+
+/// Incremental probe for bytes immediately after a deferred emission boundary.
+/// Unlike the normal failure-link scan, these states follow only direct trie edges:
+/// they answer whether the bytes since the boundary themselves remain a prefix of a
+/// registered literal or trigger. Full matches latch because adjacency is already proven.
+#[derive(Debug, Clone)]
+struct BoundaryProbe {
+    context_len: usize,
+    emit_len: usize,
+    probe_len: usize,
+    literal_state: usize,
+    literal_dead: bool,
+    literal_full: bool,
+    trigger_state: usize,
+    trigger_dead: bool,
+    trigger_full: bool,
+}
+
+impl BoundaryProbe {
+    fn new(context_len: usize, emit_len: usize) -> Self {
+        Self {
+            context_len,
+            emit_len,
+            probe_len: 0,
+            literal_state: 0,
+            literal_dead: false,
+            literal_full: false,
+            trigger_state: 0,
+            trigger_dead: false,
+            trigger_full: false,
+        }
+    }
+
+    fn alive(&self) -> bool {
+        self.probe_len == 0
+            || self.literal_full
+            || self.trigger_full
+            || !self.literal_dead
+            || !self.trigger_dead
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryDecision {
+    Emit,
+    Hold { peel_len: usize },
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamingRedactor {
     registry: RedactionRegistry,
@@ -659,10 +769,18 @@ pub struct StreamingRedactor {
     line_context: String,
     pem_expected_end_line: Option<String>,
     pem_permanent: bool,
-    /// Summary of a possibly long nested BEGIN header whose prefix/label bytes may
-    /// already have been discarded from the bounded PEM recognition tail.
-    pem_nested_candidate_open: bool,
-    pem_nested_candidate_invalid: bool,
+    /// Byte-wise recognizers fed before any incomplete PEM body bytes are truncated.
+    pem_nested_matcher: NestedPemBeginMatcher,
+    pem_nested_complete: bool,
+    pem_body_recognizer_open: bool,
+    /// Byte offset within the PEM body whose line content exactly matched END.
+    /// Offsets are chunk- and CRLF-split-independent because they name the end of
+    /// the content bytes, not a line index or a particular line-ending width.
+    pem_exact_end_content_end: Option<usize>,
+    pem_body_fed_bytes: usize,
+    pem_body_consumed_bytes: usize,
+    pem_end_pos: usize,
+    pem_end_invalid: bool,
     /// Permanent fail-closed state entered by the 64 KiB triggered-line cap.
     permanent_redaction: bool,
     literal_automaton: Arc<LiteralAutomaton>,
@@ -676,6 +794,13 @@ pub struct StreamingRedactor {
     /// Conservative count of CR/LF bytes currently in `pending`; used only to avoid
     /// rescanning a growing incomplete line on every one-byte push.
     pending_break_bytes: usize,
+    /// Last complete-line scan keyed by the number of break bytes. Non-break appends
+    /// cannot change the result, so one-byte unresolved-line pushes are O(1).
+    line_end_cache: Option<(usize, Option<usize>)>,
+    /// Complete triggered lines are immutable once checked; avoid rescanning them
+    /// for the 64 KiB cap on every additional byte of the following incomplete line.
+    cap_checked_end: Option<usize>,
+    boundary_probe: Option<BoundaryProbe>,
 }
 
 impl StreamingRedactor {
@@ -687,8 +812,14 @@ impl StreamingRedactor {
             line_context: String::new(),
             pem_expected_end_line: None,
             pem_permanent: false,
-            pem_nested_candidate_open: false,
-            pem_nested_candidate_invalid: false,
+            pem_nested_matcher: NestedPemBeginMatcher::default(),
+            pem_nested_complete: false,
+            pem_body_recognizer_open: false,
+            pem_exact_end_content_end: None,
+            pem_body_fed_bytes: 0,
+            pem_body_consumed_bytes: 0,
+            pem_end_pos: 0,
+            pem_end_invalid: false,
             permanent_redaction: false,
             literal_automaton,
             literal_state: 0,
@@ -699,6 +830,9 @@ impl StreamingRedactor {
             current_line_triggered: false,
             trigger_tail: Vec::new(),
             pending_break_bytes: 0,
+            line_end_cache: None,
+            cap_checked_end: None,
+            boundary_probe: None,
         }
     }
 
@@ -790,6 +924,17 @@ impl StreamingRedactor {
         last
     }
 
+    fn last_complete_line_end_cached(&mut self) -> Option<usize> {
+        if let Some((breaks, end)) = self.line_end_cache {
+            if breaks == self.pending_break_bytes {
+                return end;
+            }
+        }
+        let end = Self::last_complete_line_end(&self.pending);
+        self.line_end_cache = Some((self.pending_break_bytes, end));
+        end
+    }
+
     fn break_byte_count(buf: &str) -> usize {
         buf.bytes()
             .filter(|byte| matches!(byte, b'\n' | b'\r'))
@@ -801,12 +946,18 @@ impl StreamingRedactor {
         self.pending_break_bytes = self
             .pending_break_bytes
             .saturating_sub(Self::break_byte_count(&drained));
+        self.line_end_cache = None;
+        self.cap_checked_end = None;
+        self.boundary_probe = None;
         drained
     }
 
     fn clear_pending(&mut self) {
         self.pending.clear();
         self.pending_break_bytes = 0;
+        self.line_end_cache = None;
+        self.cap_checked_end = None;
+        self.boundary_probe = None;
     }
 
     fn refresh_literal_automaton(&mut self) {
@@ -816,6 +967,8 @@ impl StreamingRedactor {
         }
         self.literal_automaton = machine;
         self.literal_state = 0;
+        self.cap_checked_end = None;
+        self.boundary_probe = None;
         let max = self.literal_automaton.max_pattern_len;
         if max > 0 && !self.pending.is_empty() {
             let start = floor_char_boundary(
@@ -838,6 +991,9 @@ impl StreamingRedactor {
         let pem_begin = pem_begin_detector();
         let builtin_prefixes = builtin_prefix_detector();
         for &byte in chunk.as_bytes() {
+            if self.pem_expected_end_line.is_some() {
+                self.feed_pem_body_byte(byte);
+            }
             self.validate_word_trigger_before(byte);
             if byte == b'='
                 && self.trigger_tail.len() >= 3
@@ -916,76 +1072,125 @@ impl StreamingRedactor {
         self.literal_automaton.has_match(text)
     }
 
+    fn reset_pem_body_recognizer(&mut self) {
+        self.pem_nested_matcher = NestedPemBeginMatcher::default();
+        self.pem_nested_complete = false;
+        self.pem_body_recognizer_open = false;
+        self.pem_exact_end_content_end = None;
+        self.pem_body_fed_bytes = 0;
+        self.pem_body_consumed_bytes = 0;
+        self.pem_end_pos = 0;
+        self.pem_end_invalid = false;
+    }
+
+    fn start_pem_body_recognizer(&mut self) {
+        self.reset_pem_body_recognizer();
+        self.pem_body_recognizer_open = true;
+    }
+
+    /// Feed one byte to the byte-wise nested-BEGIN and exact-END recognizers before
+    /// any part of an incomplete body line can be truncated. Recognition closes at
+    /// the first CR/LF of an exact END line, so bytes after that line are not treated
+    /// as PEM body even when they arrived in the same push.
+    fn feed_pem_body_byte(&mut self, byte: u8) {
+        if !self.pem_body_recognizer_open || self.pem_expected_end_line.is_none() {
+            return;
+        }
+        if matches!(byte, b'\n' | b'\r') {
+            let expected_len = self
+                .pem_expected_end_line
+                .as_ref()
+                .expect("open pem end")
+                .len();
+            if !self.pem_end_invalid && self.pem_end_pos == expected_len {
+                self.pem_exact_end_content_end = Some(self.pem_body_fed_bytes);
+                self.pem_body_recognizer_open = false;
+            }
+            self.pem_body_fed_bytes += 1;
+            self.pem_end_pos = 0;
+            self.pem_end_invalid = false;
+            self.pem_nested_matcher.reset_line();
+            return;
+        }
+        if self.pem_nested_matcher.feed(byte) {
+            self.pem_nested_complete = true;
+        }
+        if !self.pem_end_invalid {
+            let matches_expected = {
+                let expected = self
+                    .pem_expected_end_line
+                    .as_ref()
+                    .expect("open pem end")
+                    .as_bytes();
+                self.pem_end_pos < expected.len() && byte == expected[self.pem_end_pos]
+            };
+            if matches_expected {
+                self.pem_end_pos += 1;
+            } else {
+                self.pem_end_invalid = true;
+            }
+        }
+        self.pem_body_fed_bytes += 1;
+    }
+
+    /// Catch up recognizers for bytes that arrived in the same push as the outer
+    /// BEGIN line. Those bytes precede the transition to the open-PEM state and
+    /// therefore were not visible to `note_input_bytes` as body bytes when pushed.
+    fn feed_pending_pem_body_bytes(&mut self) {
+        for idx in 0..self.pending.len() {
+            if !self.pem_body_recognizer_open {
+                break;
+            }
+            let byte = self.pending.as_bytes()[idx];
+            self.feed_pem_body_byte(byte);
+        }
+    }
+
     fn consume_pem_line(&mut self, out: &mut String) -> bool {
         let Some((content_end, end)) = Self::first_stream_line_end(&self.pending) else {
             return false;
         };
         let content = self.pending[..content_end].to_string();
         let ending = self.pending[content_end..end].to_string();
+        let content_end_offset = self.pem_body_consumed_bytes + content_end;
+        let exact_end = self.pem_exact_end_content_end == Some(content_end_offset);
+        // The regex is only a same-line fallback for state constructed before this
+        // byte-wise recognizer existed; the recognizer itself has already seen every
+        // byte in order, including bytes later truncated from the bounded tail.
+        let nested = self.pem_nested_complete || pem_begin_regex().is_match(&content);
         self.drain_pending(end);
-        let expected = self
-            .pem_expected_end_line
-            .as_ref()
-            .expect("open pem")
-            .clone();
-        if content == expected {
-            self.pem_expected_end_line = None;
-            self.pem_nested_candidate_open = false;
-            self.pem_nested_candidate_invalid = false;
-            self.note_line_emission(&ending);
-            out.push_str(&ending);
-        } else if pem_begin_regex().is_match(&content) {
+        self.pem_body_consumed_bytes += end;
+        if nested {
             self.pem_permanent = true;
             self.pem_expected_end_line = None;
             self.clear_pending();
-        } else {
-            // BEGIN candidates cannot cross a logical-line ending.
-            self.pem_nested_candidate_open = false;
-            self.pem_nested_candidate_invalid = false;
+            self.reset_pem_body_recognizer();
+        } else if exact_end {
+            self.pem_expected_end_line = None;
+            self.reset_pem_body_recognizer();
+            self.note_line_emission(&ending);
+            out.push_str(&ending);
         }
         true
     }
 
-    /// Keep only a small recognition tail for an incomplete PEM body line. Complete
-    /// nested BEGIN headers are checked before truncation; ordinary base64 bytes are
-    /// not retained merely because a line-ending has not arrived yet.
+    /// Keep only a small recognition tail for an incomplete PEM body line. Nested
+    /// BEGIN and exact END recognition are byte-wise and persistent, so truncating
+    /// this tail cannot erase or retroactively invalidate an already complete header.
     fn trim_pem_incomplete_line(&mut self) {
         const PEM_RECOGNITION_TAIL: usize = 512;
-        if pem_begin_regex().is_match(&self.pending) {
+        if self.pem_nested_complete {
             self.pem_permanent = true;
             self.pem_expected_end_line = None;
             self.clear_pending();
-            return;
-        }
-        if let Some(begin) = self.pending.find("-----BEGIN ") {
-            self.pem_nested_candidate_open = true;
-            if self.pending[begin..].bytes().any(|byte| {
-                !byte.is_ascii_uppercase() && !byte.is_ascii_digit() && byte != b' ' && byte != b'-'
-            }) {
-                self.pem_nested_candidate_invalid = true;
-            }
-        } else if self.pem_nested_candidate_open {
-            // The begin prefix may already have been discarded from the bounded tail;
-            // continue validating the bytes that remain visible before dropping them.
-            if self.pending.bytes().any(|byte| {
-                !byte.is_ascii_uppercase() && !byte.is_ascii_digit() && byte != b' ' && byte != b'-'
-            }) {
-                self.pem_nested_candidate_invalid = true;
-            }
-        }
-        if self.pem_nested_candidate_open
-            && !self.pem_nested_candidate_invalid
-            && self.pending.contains("PRIVATE KEY-----")
-        {
-            self.pem_permanent = true;
-            self.pem_expected_end_line = None;
-            self.clear_pending();
+            self.reset_pem_body_recognizer();
             return;
         }
         if self.pending.len() > PEM_RECOGNITION_TAIL {
             let drain =
                 floor_char_boundary(&self.pending, self.pending.len() - PEM_RECOGNITION_TAIL);
             self.drain_pending(drain);
+            self.pem_body_consumed_bytes += drain;
         }
     }
 
@@ -996,7 +1201,7 @@ impl StreamingRedactor {
         if !self.pem_begin_pending || self.pending_break_bytes == 0 {
             return false;
         }
-        let Some(complete_end) = Self::last_complete_line_end(&self.pending) else {
+        let Some(complete_end) = self.last_complete_line_end_cached() else {
             return false;
         };
         let Some(captures) = pem_begin_regex().captures(&self.pending[..complete_end]) else {
@@ -1028,10 +1233,11 @@ impl StreamingRedactor {
         if nested_in_same_line {
             self.pem_permanent = true;
             self.clear_pending();
+            self.reset_pem_body_recognizer();
         } else {
             self.pem_expected_end_line = Some(format!("-----END {label}-----"));
-            self.pem_nested_candidate_open = false;
-            self.pem_nested_candidate_invalid = false;
+            self.start_pem_body_recognizer();
+            self.feed_pending_pem_body_bytes();
         }
         self.line_context.clear();
         out.push_str(&emission);
@@ -1041,94 +1247,213 @@ impl StreamingRedactor {
     /// Emit complete logical lines as reference-redacted units, retaining only the
     /// bounded suffix that is an active proper prefix of a registered literal.
     fn emit_completed_lines(&mut self, out: &mut String) {
-        if self.pending_break_bytes == 0 || self.current_line_triggered {
-            return;
-        }
-        let Some(end) = Self::last_complete_line_end(&self.pending) else {
-            return;
-        };
-        if let Some(line_start) = self.overlong_triggered_complete_line(end) {
-            self.activate_permanent_cap(line_start, out);
-            return;
-        }
-        let tail_len = self.pending.len() - end;
-        let active_literal_prefix = self.literal_automaton.proper_prefix_len(self.literal_state);
-        let boundary_hold = active_literal_prefix.saturating_sub(tail_len).min(end);
-        let mut emit_len = end;
-        if boundary_hold > 0 {
-            let hold_start = end - boundary_hold;
-            let line_start = logical_line_start(&self.pending[..hold_start]);
-            let line_end = Self::first_stream_line_end(&self.pending[line_start..])
-                .map(|(_, line_end)| line_start + line_end)
-                .unwrap_or(end);
-            // A triggered line remains atomic. An untriggered line cannot contain a
-            // span, so everything before the bounded literal-prefix suffix is final.
-            emit_len = if self.text_has_trigger(&self.pending[line_start..line_end]) {
-                line_start
-            } else {
-                hold_start
+        loop {
+            if self.pending_break_bytes == 0 || self.current_line_triggered {
+                return;
+            }
+            let Some(end) = self.last_complete_line_end_cached() else {
+                return;
             };
+            if self.cap_checked_end != Some(end) {
+                if let Some(line_start) = self.overlong_triggered_complete_line(end) {
+                    self.activate_permanent_cap(line_start, out);
+                    return;
+                }
+                self.cap_checked_end = Some(end);
+            }
+            let tail_len = self.pending.len() - end;
+            let active_literal_prefix =
+                self.literal_automaton.proper_prefix_len(self.literal_state);
+            let boundary_hold = active_literal_prefix.saturating_sub(tail_len).min(end);
+            let mut emit_len = end;
+            if boundary_hold > 0 {
+                let hold_start = end - boundary_hold;
+                let line_start = logical_line_start(&self.pending[..hold_start]);
+                let line_end = Self::first_stream_line_end(&self.pending[line_start..])
+                    .map(|(_, line_end)| line_start + line_end)
+                    .unwrap_or(end);
+                // A triggered line remains atomic. An untriggered line cannot contain a
+                // span, so everything before the bounded literal-prefix suffix is final.
+                emit_len = if self.text_has_trigger(&self.pending[line_start..line_end]) {
+                    line_start
+                } else {
+                    hold_start
+                };
+            }
+            emit_len = floor_char_boundary(&self.pending, emit_len);
+            if emit_len == 0 {
+                return;
+            }
+            let probe_valid = self.boundary_probe.as_ref().is_some_and(|probe| {
+                probe.context_len == self.line_context.len() && probe.emit_len == emit_len
+            });
+            let triggered = probe_valid || self.text_has_trigger(&self.pending[..emit_len]);
+            if triggered {
+                match self.boundary_decision(emit_len) {
+                    BoundaryDecision::Hold { peel_len } if peel_len > 0 => {
+                        let peel_triggered = self.text_has_trigger(&self.pending[..peel_len]);
+                        let emission = if peel_triggered {
+                            self.redact_pending_prefix(peel_len)
+                        } else {
+                            self.emit_pending_raw(peel_len)
+                        };
+                        out.push_str(&emission);
+                        continue;
+                    }
+                    BoundaryDecision::Hold { .. } => return,
+                    BoundaryDecision::Emit => {}
+                }
+            }
+            let emission = if triggered {
+                self.redact_pending_prefix(emit_len)
+            } else {
+                self.emit_pending_raw(emit_len)
+            };
+            out.push_str(&emission);
+            break;
         }
-        if emit_len == 0 {
-            return;
-        }
-        let triggered = self.text_has_trigger(&self.pending[..emit_len]);
-        if triggered && self.redaction_reaches_boundary(emit_len) {
-            return;
-        }
-        let emission = if triggered {
-            self.redact_pending_prefix(emit_len)
-        } else {
-            self.emit_pending_raw(emit_len)
-        };
-        out.push_str(&emission);
     }
 
-    fn redaction_reaches_boundary(&self, emit_len: usize) -> bool {
-        let context_len = self.line_context.len();
-        let prefix_end = floor_char_boundary(&self.pending, emit_len.min(self.pending.len()));
-        let combined = format!("{}{}", self.line_context, &self.pending[..prefix_end]);
-        let boundary = context_len + prefix_end;
-        let spans = self.registry.redaction_spans(&combined);
-        if !spans.iter().any(|(_, end)| *end == boundary) {
+    fn feed_boundary_probe_bytes(
+        probe: &mut BoundaryProbe,
+        literal: &LiteralAutomaton,
+        trigger: &LiteralAutomaton,
+        bytes: &[u8],
+    ) {
+        for &byte in bytes {
+            if !probe.literal_dead && !probe.literal_full {
+                if let Some(next) = literal.direct_child(probe.literal_state, byte) {
+                    probe.literal_state = next;
+                    if literal.nodes[next].terminal_len > 0 {
+                        probe.literal_full = true;
+                    }
+                } else {
+                    probe.literal_dead = true;
+                }
+            }
+            let lower = byte.to_ascii_lowercase();
+            if !probe.trigger_dead && !probe.trigger_full {
+                if let Some(next) = trigger.direct_child(probe.trigger_state, lower) {
+                    probe.trigger_state = next;
+                    if trigger.nodes[next].terminal_len > 0 {
+                        probe.trigger_full = true;
+                    }
+                } else {
+                    probe.trigger_dead = true;
+                }
+            }
+            probe.probe_len += 1;
+        }
+    }
+
+    fn cached_boundary_probe_alive(&mut self, context_len: usize, emit_len: usize) -> bool {
+        let valid = self
+            .boundary_probe
+            .as_ref()
+            .is_some_and(|probe| probe.context_len == context_len && probe.emit_len == emit_len);
+        if !valid {
             return false;
         }
-        if emit_len == self.pending.len() {
-            return true;
+        let available = self.pending.len().saturating_sub(emit_len);
+        let already = self
+            .boundary_probe
+            .as_ref()
+            .expect("valid boundary probe")
+            .probe_len;
+        if available > already {
+            let start = emit_len + already;
+            let new_bytes = self.pending.as_bytes()[start..].to_vec();
+            let literal = self.literal_automaton.clone();
+            let trigger = trigger_prefix_automaton();
+            let probe = self.boundary_probe.as_mut().expect("valid boundary probe");
+            Self::feed_boundary_probe_bytes(probe, &literal, trigger, &new_bytes);
         }
-        // A span ending exactly at the boundary is final as soon as the following bytes
-        // prove that no adjacent span starts there. While the next line is incomplete,
-        // hold only if its start can still grow into a trigger or registered literal.
-        if spans
-            .iter()
-            .any(|(start, end)| *start == boundary || (*start < boundary && *end > boundary))
-        {
-            return true;
-        }
-        let after = &self.pending[emit_len..];
-        // Adjacency is decided by the first logical line after the boundary. Passing
-        // later lines as well would incorrectly disprove a secret that starts there.
-        let probe = Self::first_stream_line_end(after)
-            .map(|(_, end)| &after[..end])
-            .unwrap_or(after);
-        self.prefix_could_start_secret(probe)
+        self.boundary_probe
+            .as_ref()
+            .expect("valid boundary probe")
+            .alive()
     }
 
-    fn prefix_could_start_secret(&self, prefix: &str) -> bool {
-        if prefix.is_empty() {
-            return true;
+    /// Decide whether a triggered emission unit whose span reaches its exact end must
+    /// stay held. The immutable prefix is scanned once; while it is held, only newly
+    /// arrived post-boundary bytes advance the direct-prefix probe. If complete benign
+    /// backlog lines precede the line containing the boundary span, `peel_len` emits
+    /// that backlog separately instead of rescanning it for every probe byte.
+    fn boundary_decision(&mut self, emit_len: usize) -> BoundaryDecision {
+        let context_len = self.line_context.len();
+        let prefix_end = floor_char_boundary(&self.pending, emit_len.min(self.pending.len()));
+        let boundary = context_len + prefix_end;
+        if self
+            .boundary_probe
+            .as_ref()
+            .is_some_and(|probe| probe.context_len == context_len && probe.emit_len == prefix_end)
+        {
+            return if self.cached_boundary_probe_alive(context_len, prefix_end) {
+                BoundaryDecision::Hold { peel_len: 0 }
+            } else {
+                BoundaryDecision::Emit
+            };
         }
-        let lower = prefix.to_ascii_lowercase();
-        for trigger in STREAM_TRIGGER_PREFIXES {
-            let trigger_lower = trigger.to_ascii_lowercase();
-            if trigger_lower.starts_with(&lower) || lower.starts_with(&trigger_lower) {
-                return true;
+
+        let combined = format!("{}{}", self.line_context, &self.pending[..prefix_end]);
+        let spans = self.registry.redaction_spans(&combined);
+        let Some(component_start) = Self::boundary_component_start(&spans, boundary) else {
+            return BoundaryDecision::Emit;
+        };
+
+        if component_start >= context_len {
+            let relative_start = component_start - context_len;
+            if relative_start > 0 {
+                let line_start = logical_line_start(&self.pending[..relative_start]);
+                if line_start > 0 {
+                    return BoundaryDecision::Hold {
+                        peel_len: line_start,
+                    };
+                }
             }
         }
-        self.registry
-            .registered_patterns_snapshot()
-            .iter()
-            .any(|pat| !pat.is_empty() && (pat.starts_with(prefix) || prefix.starts_with(pat)))
+
+        let mut probe = BoundaryProbe::new(context_len, prefix_end);
+        let literal = self.literal_automaton.clone();
+        let trigger = trigger_prefix_automaton();
+        let after = &self.pending.as_bytes()[prefix_end..];
+        Self::feed_boundary_probe_bytes(&mut probe, &literal, trigger, after);
+        if probe.alive() {
+            self.boundary_probe = Some(probe);
+            BoundaryDecision::Hold { peel_len: 0 }
+        } else {
+            BoundaryDecision::Emit
+        }
+    }
+
+    /// Start of the merged span component ending exactly at `boundary`, treating
+    /// overlapping and adjacent spans as one replacement unit.
+    fn boundary_component_start(spans: &[(usize, usize)], boundary: usize) -> Option<usize> {
+        let mut open: Option<(usize, usize)> = None;
+        let mut found = None;
+        for &(start, end) in spans {
+            if start > boundary {
+                break;
+            }
+            if let Some((open_start, open_end)) = open {
+                if start <= open_end {
+                    open = Some((open_start, open_end.max(end)));
+                } else {
+                    if open_end == boundary {
+                        found = Some(open_start);
+                    }
+                    open = Some((start, end));
+                }
+            } else {
+                open = Some((start, end));
+            }
+        }
+        if let Some((open_start, open_end)) = open {
+            if open_end == boundary {
+                found = Some(open_start);
+            }
+        }
+        found
     }
 
     fn overlong_triggered_complete_line(&self, complete_end: usize) -> Option<usize> {
@@ -1549,6 +1874,14 @@ impl LiteralAutomaton {
             .find(|(edge, _)| *edge == byte)
             .map(|(_, next)| *next)
             .unwrap_or(0)
+    }
+
+    fn direct_child(&self, state: usize, byte: u8) -> Option<usize> {
+        self.nodes[state]
+            .next
+            .iter()
+            .find(|(edge, _)| *edge == byte)
+            .map(|(_, next)| *next)
     }
 
     fn spans(&self, input: &str) -> Vec<(usize, usize)> {
@@ -2976,6 +3309,7 @@ SECRETKEYMATERIAL123456
             pem,
             "pre-----BEGIN PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----\npost",
             "-----BEGIN PRIVATE KEY-----\na\n-----END PRIVATE KEY-----\nmiddle\n-----BEGIN RSA PRIVATE KEY-----\nb\n-----END RSA PRIVATE KEY-----\nend",
+            "-----BEGIN PRIVATE KEY-----\r\nabc\r\n-----END PRIVATE KEY-----\r\ntail",
             "-----BEGIN CERTIFICATE-----\nnot secret\n-----END CERTIFICATE-----\n",
             multiline_literal,
         ];
@@ -3018,6 +3352,66 @@ SECRETKEYMATERIAL123456
         }
     }
 
+    fn nested_pem_input(nested_line: String) -> String {
+        format!(
+            "-----BEGIN OUTER PRIVATE KEY-----\nbody\n{nested_line}\n-----END OUTER PRIVATE KEY-----\nAFTER_OUTER_SECRET_CANARY1234567890\n"
+        )
+    }
+
+    #[test]
+    fn nested_pem_begin_recognition_is_chunk_independent_at_all_reviewer_chunk_sizes() {
+        let label = "A".repeat(600);
+        let cases = [
+            (
+                "trailing junk after completion",
+                nested_pem_input(format!("-----BEGIN {label} PRIVATE KEY-----x")),
+            ),
+            (
+                "invalid candidate before valid candidate",
+                nested_pem_input(format!("-----BEGIN x-----BEGIN {label} PRIVATE KEY-----")),
+            ),
+        ];
+        for (name, input) in cases {
+            let reg = RedactionRegistry::new();
+            let expected = reg.redact_text(&input);
+            for chunk in [1usize, 2, 3, 7, 31, 97, 1024, usize::MAX] {
+                let streamed = streamed_output(&reg, &input, chunk);
+                assert_eq!(streamed, expected, "{name} chunk {chunk}");
+                assert!(
+                    !streamed.contains("AFTER_OUTER_SECRET_CANARY1234567890"),
+                    "{name} chunk {chunk} released post-END canary"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_pem_begin_random_chunkings_match_reference() {
+        let label = "A".repeat(600);
+        let inputs = [
+            nested_pem_input(format!("-----BEGIN {label} PRIVATE KEY-----x")),
+            nested_pem_input(format!("-----BEGIN x-----BEGIN {label} PRIVATE KEY-----")),
+            nested_pem_input("-----BEGIN PRIVATE KEY-----".to_string()),
+            nested_pem_input(format!("junk prefix -----BEGIN {label} PRIVATE KEY-----")),
+            nested_pem_input(format!(
+                "-----BEGIN x-----BEGIN y-----BEGIN {label} PRIVATE KEY-----zz"
+            )),
+            nested_pem_input(format!("-----BEGIN {label} PRIVATE KEY-----x")).replace('\n', "\r\n"),
+        ];
+        let reg = RedactionRegistry::new();
+        for input in inputs {
+            let expected = reg.redact_text(&input);
+            for seed in 1..=100u64 {
+                let streamed = random_chunked_output(&reg, &input, seed + 30_000);
+                assert_eq!(streamed, expected, "nested PEM seed {seed}");
+                assert!(
+                    !streamed.contains("AFTER_OUTER_SECRET_CANARY1234567890"),
+                    "nested PEM seed {seed} released post-END canary"
+                );
+            }
+        }
+    }
+
     #[test]
     fn repeated_multiline_literal_prefix_holdback_is_bounded_and_progressive() {
         let reg = RedactionRegistry::new();
@@ -3052,6 +3446,54 @@ SECRETKEYMATERIAL123456
         );
         let finish = redactor.finish();
         assert_eq!(format!("{emitted}{finish}"), unit.repeat(iterations));
+    }
+
+    #[test]
+    fn boundary_hold_probe_bytes_are_incremental_and_near_linear() {
+        fn measure(backlog_lines: usize, q_bytes: usize) -> (std::time::Duration, String, String) {
+            let reg = RedactionRegistry::new();
+            reg.register_secret("abcxyz\n");
+            reg.register_secret(&format!("{}Z", "q".repeat(5_000)));
+            let prefix = format!("{}abcxyz\n", "safe backlog line\n".repeat(backlog_lines));
+            let suffix = "q".repeat(q_bytes);
+            let mut redactor = StreamingRedactor::new(reg.clone());
+            let mut out = redactor.push(&prefix);
+            let started = std::time::Instant::now();
+            for byte in suffix.as_bytes() {
+                out.push_str(&redactor.push(std::str::from_utf8(&[*byte]).expect("ascii")));
+            }
+            let elapsed = started.elapsed();
+            out.push_str(&redactor.finish());
+            (elapsed, out, reg.redact_text(&format!("{prefix}{suffix}")))
+        }
+
+        // Use the best of several fresh runs. This keeps the scaling assertion
+        // sensitive to quadratic work without making millisecond-scale scheduling
+        // noise from parallel tests look like asymptotic growth.
+        let mut small_elapsed = std::time::Duration::MAX;
+        let mut large_elapsed = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let (elapsed, out, expected) = measure(500, 1_024);
+            assert_eq!(out, expected);
+            small_elapsed = small_elapsed.min(elapsed);
+            let (elapsed, out, expected) = measure(1_000, 2_048);
+            assert_eq!(out, expected);
+            large_elapsed = large_elapsed.min(elapsed);
+        }
+        assert!(
+            small_elapsed < std::time::Duration::from_millis(250),
+            "small boundary probe took {small_elapsed:?}"
+        );
+        assert!(
+            large_elapsed < std::time::Duration::from_millis(500),
+            "large boundary probe took {large_elapsed:?}"
+        );
+        let small_millis = small_elapsed.as_secs_f64().max(0.001);
+        let ratio = large_elapsed.as_secs_f64() / small_millis;
+        assert!(
+            ratio < 3.0,
+            "boundary probe scaled {ratio:.2}x when input size doubled ({small_elapsed:?} -> {large_elapsed:?})"
+        );
     }
 
     #[test]
