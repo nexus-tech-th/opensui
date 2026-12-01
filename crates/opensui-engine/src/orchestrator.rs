@@ -914,6 +914,20 @@ fn render_child_wake(parent: &str, children: &[DelegatedTask]) -> (String, Strin
     (body, key)
 }
 
+struct PairingClaimCancellationGuard {
+    engine: Arc<OrchestratorEngine>,
+    session_id: String,
+    armed: Arc<AtomicBool>,
+}
+
+impl Drop for PairingClaimCancellationGuard {
+    fn drop(&mut self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.engine.invalidate_pairing_session(&self.session_id);
+        }
+    }
+}
+
 impl OrchestratorEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1788,9 +1802,6 @@ impl OrchestratorEngine {
     ) -> impl FnOnce(&AttentionItem) -> Result<DevicePairingClaimRecovery, String> {
         let claim_engine = Arc::clone(self);
         move |item| {
-            claim_engine
-                .record_pairing_approval_winner(item)
-                .map_err(|error| error.to_string())?;
             let Some(session_id) = item
                 .context
                 .as_ref()
@@ -1800,18 +1811,34 @@ impl OrchestratorEngine {
             else {
                 return Err("pairing approval lacks its session correlation".to_string());
             };
+            let generation = claim_engine
+                .pairing_engine
+                .claim_pairing_winner(&session_id, &item.id)
+                .map_err(|error| error.to_string())?;
             let attention_id = item.id.clone();
             let recovery_engine = Arc::clone(&claim_engine);
+            let armed = Arc::new(AtomicBool::new(true));
+            let _cancellation_guard = PairingClaimCancellationGuard {
+                engine: Arc::clone(&claim_engine),
+                session_id: session_id.clone(),
+                armed: Arc::clone(&armed),
+            };
             let recovery: DevicePairingClaimRecovery = Box::new(move |commit_state| {
+                armed.store(false, Ordering::SeqCst);
                 match commit_state {
                     DevicePairingClaimCommitState::Committed => {}
                     DevicePairingClaimCommitState::NotCommitted => {
-                        recovery_engine.clear_pairing_winner_if_exact(&session_id, &attention_id);
+                        recovery_engine.clear_pairing_winner_if_exact(
+                            &session_id,
+                            &attention_id,
+                            generation,
+                        );
                     }
                     DevicePairingClaimCommitState::Indeterminate => {
                         recovery_engine.invalidate_pairing_session(&session_id);
                     }
                 }
+                drop(_cancellation_guard);
             });
             Ok(recovery)
         }
@@ -1820,9 +1847,9 @@ impl OrchestratorEngine {
     /// Clear only the exact winner whose approval transaction is known not to have committed.
     /// Ambiguous commit outcomes use `invalidate_pairing_session` instead because clearing on an
     /// uncertain outcome could revive a claim whose durable state is unknown.
-    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str) -> bool {
+    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str, generation: u64) -> bool {
         self.pairing_engine
-            .clear_pairing_winner_if_exact(session_id, attention_id)
+            .clear_pairing_winner_if_exact(session_id, attention_id, generation)
     }
 
     /// Fail closed when an approval transaction's commit outcome cannot be determined. The
@@ -8377,6 +8404,60 @@ mod turn_guard_tests {
             engine.pairing_engine.pairing_winner(&offer.session_id).as_deref(),
             Some(winner.id.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_armed_claim_recovery_invalidates_one_time_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp-cancel-claim"))
+            .unwrap();
+        let item = db.create_attention_item_with_context(
+            &thread.agent_id,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"})),
+        ).await.unwrap();
+        let recovery = engine
+            .pairing_approval_claim_hook()(&item)
+            .expect("claim should be armed");
+        drop(recovery);
+        assert_eq!(
+            engine.pairing_engine.status(&offer.session_id).unwrap(),
+            opensui_connect::PairingSessionStatus::Consumed,
+            "dropping an armed claim models handler cancellation before commit recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_resolution_while_commit_is_inflight_invalidates_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine.pairing_engine.create_session(opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp-abort-commit")).unwrap();
+        let item = db.create_attention_item_with_context(&thread.agent_id,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(), "Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":offer.session_id,"device_id":"dev","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap();
+        let task_db = db.clone();
+        let task_engine = Arc::clone(&engine);
+        let item_id = item.id.clone();
+        let session_id = offer.session_id.clone();
+        let task = tokio::spawn(async move {
+            task_db.resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault(
+                &item_id,
+                json!({"choice":"Approve pairing"}),
+                task_engine.pairing_approval_claim_hook(),
+                opensui_db::DevicePairingCommitFault::PendingCommit,
+            ).await
+        });
+        for _ in 0..100 {
+            if engine.pairing_engine.pairing_winner(&session_id).is_some() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(engine.pairing_engine.pairing_winner(&session_id).is_some(), "commit did not reach the armed hook");
+        task.abort();
+        let _ = task.await;
+        assert_eq!(engine.pairing_engine.status(&session_id).unwrap(), opensui_connect::PairingSessionStatus::Consumed);
     }
 
     #[tokio::test]
