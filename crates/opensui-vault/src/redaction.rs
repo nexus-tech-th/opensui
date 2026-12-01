@@ -82,6 +82,7 @@ impl RedactionRegistry {
     }
 
     fn redaction_spans(&self, input: &str) -> Vec<(usize, usize)> {
+        record_test_reference_scan_bytes(input.len());
         let mut spans: Vec<(usize, usize)> = pem_private_key_spans(input);
         for regex in builtin_regexes() {
             for m in regex.find_iter(input) {
@@ -1354,6 +1355,7 @@ impl StreamingRedactor {
     /// false, no built-in, transcript, PEM, or registered-literal span can exist in
     /// that unit, so it can be emitted raw without the span pipeline.
     fn text_has_trigger(&self, text: &str) -> bool {
+        record_test_trigger_scan_bytes(text.len());
         if transcript_trigger_regex().is_match(text) || text.contains("-----BEGIN") {
             return true;
         }
@@ -1932,6 +1934,7 @@ impl StreamingRedactor {
         trigger: &LiteralAutomaton,
         bytes: &[u8],
     ) {
+        record_test_boundary_probe_bytes(bytes.len());
         const WORD_TRIGGER_MASK: u64 = 0b111;
         for &byte in bytes {
             if !probe.literal_dead && !probe.literal_full {
@@ -2416,9 +2419,126 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+#[cfg(test)]
+mod redaction_work {
+    use std::cell::Cell;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct RedactionWorkSnapshot {
+        pub(super) automaton_steps: usize,
+        pub(super) reference_scan_bytes: usize,
+        pub(super) trigger_scan_bytes: usize,
+        pub(super) boundary_probe_bytes: usize,
+        pub(super) merge_span_entries: usize,
+    }
+
+    impl RedactionWorkSnapshot {
+        pub(super) fn total(self) -> usize {
+            self.automaton_steps
+                + self.reference_scan_bytes
+                + self.trigger_scan_bytes
+                + self.boundary_probe_bytes
+                + self.merge_span_entries
+        }
+
+        pub(super) fn since(self, before: Self) -> Self {
+            Self {
+                automaton_steps: self.automaton_steps - before.automaton_steps,
+                reference_scan_bytes: self.reference_scan_bytes - before.reference_scan_bytes,
+                trigger_scan_bytes: self.trigger_scan_bytes - before.trigger_scan_bytes,
+                boundary_probe_bytes: self.boundary_probe_bytes - before.boundary_probe_bytes,
+                merge_span_entries: self.merge_span_entries - before.merge_span_entries,
+            }
+        }
+    }
+
+    thread_local! {
+        static WORK: Cell<RedactionWorkSnapshot> = Cell::new(RedactionWorkSnapshot::default());
+    }
+
+    pub(super) fn reset() {
+        WORK.with(|work| work.set(RedactionWorkSnapshot::default()));
+    }
+
+    pub(super) fn snapshot() -> RedactionWorkSnapshot {
+        WORK.with(Cell::get)
+    }
+
+    pub(super) fn add_automaton_steps(count: usize) {
+        WORK.with(|work| {
+            let mut current = work.get();
+            current.automaton_steps += count;
+            work.set(current);
+        });
+    }
+
+    pub(super) fn add_reference_scan_bytes(count: usize) {
+        WORK.with(|work| {
+            let mut current = work.get();
+            current.reference_scan_bytes += count;
+            work.set(current);
+        });
+    }
+
+    pub(super) fn add_trigger_scan_bytes(count: usize) {
+        WORK.with(|work| {
+            let mut current = work.get();
+            current.trigger_scan_bytes += count;
+            work.set(current);
+        });
+    }
+
+    pub(super) fn add_boundary_probe_bytes(count: usize) {
+        WORK.with(|work| {
+            let mut current = work.get();
+            current.boundary_probe_bytes += count;
+            work.set(current);
+        });
+    }
+
+    pub(super) fn add_merge_span_entries(count: usize) {
+        WORK.with(|work| {
+            let mut current = work.get();
+            current.merge_span_entries += count;
+            work.set(current);
+        });
+    }
+}
+
+#[inline(always)]
+fn record_test_automaton_steps(_count: usize) {
+    #[cfg(test)]
+    redaction_work::add_automaton_steps(_count);
+}
+
+#[inline(always)]
+fn record_test_reference_scan_bytes(_count: usize) {
+    #[cfg(test)]
+    redaction_work::add_reference_scan_bytes(_count);
+}
+
+#[inline(always)]
+fn record_test_trigger_scan_bytes(_count: usize) {
+    #[cfg(test)]
+    redaction_work::add_trigger_scan_bytes(_count);
+}
+
+#[inline(always)]
+fn record_test_boundary_probe_bytes(_count: usize) {
+    #[cfg(test)]
+    redaction_work::add_boundary_probe_bytes(_count);
+}
+
+#[inline(always)]
+fn record_test_merge_span_entries(_count: usize) {
+    #[cfg(test)]
+    redaction_work::add_merge_span_entries(_count);
+}
+
 /// Merge redaction spans using reference replacement semantics: overlapping and
 /// adjacent byte ranges are a single component replaced by one marker.
 fn merge_redaction_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    record_test_merge_span_entries(spans.len());
     spans.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
     for (start, end) in spans {
@@ -2548,9 +2668,12 @@ impl LiteralAutomaton {
     }
 
     fn scan_byte(&self, mut state: usize, byte: u8) -> usize {
+        let mut steps = 1usize;
         while state != 0 && !self.nodes[state].next.iter().any(|(edge, _)| *edge == byte) {
             state = self.nodes[state].fail;
+            steps += 1;
         }
+        record_test_automaton_steps(steps);
         self.nodes[state]
             .next
             .iter()
@@ -2560,6 +2683,7 @@ impl LiteralAutomaton {
     }
 
     fn direct_child(&self, state: usize, byte: u8) -> Option<usize> {
+        record_test_automaton_steps(1);
         self.nodes[state]
             .next
             .iter()
@@ -3921,20 +4045,16 @@ SECRETKEYMATERIAL123456
     }
 
     #[test]
-    fn overlapping_multiline_literals_scan_100k_in_bounded_time() {
+    fn overlapping_multiline_literals_scan_100k_in_one_pass() {
         let reg = RedactionRegistry::new();
         reg.register_secret("alpha\nbeta");
         reg.register_secret("beta\ngamma");
         let unit = "alpha\nbeta\ngamma\n";
         let input = unit.repeat((100 * 1024 / unit.len()) + 1);
         assert!(input.len() >= 100 * 1024);
-        let started = std::time::Instant::now();
+        redaction_work::reset();
         let redacted = reg.redact_text(&input);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "overlapping multiline literal scan took {:?}",
-            started.elapsed()
-        );
+        let work = redaction_work::snapshot();
         assert!(
             !redacted.contains("alpha\nbeta"),
             "first overlapping literal survived"
@@ -3944,6 +4064,16 @@ SECRETKEYMATERIAL123456
             "second overlapping literal survived"
         );
         assert!(redacted.contains("[REDACTED_SECRET]"));
+        assert_eq!(
+            work.reference_scan_bytes,
+            input.len(),
+            "reference redaction scanned the input more than once: {work:?}"
+        );
+        assert!(
+            work.automaton_steps <= input.len() * 2,
+            "automaton work was not linear in the input length: {work:?} for {} bytes",
+            input.len()
+        );
     }
 
     fn random_chunked_output(reg: &RedactionRegistry, input: &str, seed: u64) -> String {
@@ -4145,27 +4275,39 @@ SECRETKEYMATERIAL123456
     fn nonword_trigger_candidate_without_boundary_is_progressive_and_linear() {
         let reg = RedactionRegistry::new();
         reg.register_secret("abcxyz\n");
-        let input = format!("abcxyz\nbearer{}", "x".repeat(100_000));
+        let x_len = 100_000usize;
+        let input = format!("abcxyz\nbearer{}", "x".repeat(x_len));
         let expected = reg.redact_text(&input);
         let mut redactor = StreamingRedactor::new(reg);
-        let started = std::time::Instant::now();
         let mut out = String::new();
         let mut emitted_before_finish = 0usize;
-        for byte in input.as_bytes() {
+        let measure_start = input.len() - x_len;
+        let midpoint = measure_start + x_len / 2;
+        let mut first_half_work = None;
+        for (pos, byte) in input.as_bytes().iter().enumerate() {
+            if pos == measure_start {
+                redaction_work::reset();
+            }
             let piece = redactor.push(std::str::from_utf8(&[*byte]).expect("ascii"));
             emitted_before_finish += piece.len();
             out.push_str(&piece);
+            if pos + 1 == midpoint {
+                first_half_work = Some(redaction_work::snapshot());
+            }
         }
-        let elapsed = started.elapsed();
+        let total_work = redaction_work::snapshot();
+        let first_half_work = first_half_work.expect("measurement midpoint");
+        let second_half_work = total_work.since(first_half_work);
         out.push_str(&redactor.finish());
         assert_eq!(out, expected);
         assert!(
             emitted_before_finish > 90_000,
             "bearerxxxx was held instead of emitted progressively: {emitted_before_finish}"
         );
+        assert!(first_half_work.total() > 0);
         assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "bearerxxxx one-byte streaming took {elapsed:?}"
+            second_half_work.total() * 2 <= first_half_work.total() * 3,
+            "per-byte work grew along the input: first {first_half_work:?}, second {second_half_work:?}"
         );
     }
 
@@ -4219,16 +4361,25 @@ SECRETKEYMATERIAL123456
             let mut redactor = StreamingRedactor::new(reg);
             let mut out = redactor.push("-----BEGIN CERTIFICATE-----\nnot a private key\n");
             out.push_str(&redactor.push(&prefix));
-            let started = std::time::Instant::now();
-            for byte in &input.as_bytes()[prefix.len()..] {
+            let suffix = &input.as_bytes()[prefix.len()..];
+            let midpoint = suffix.len() / 2;
+            let mut first_half_work = None;
+            redaction_work::reset();
+            for (idx, byte) in suffix.iter().enumerate() {
                 out.push_str(&redactor.push(std::str::from_utf8(&[*byte]).expect("ascii")));
+                if idx + 1 == midpoint {
+                    first_half_work = Some(redaction_work::snapshot());
+                }
             }
-            let elapsed = started.elapsed();
+            let total_work = redaction_work::snapshot();
+            let first_half_work = first_half_work.expect("measurement midpoint");
+            let second_half_work = total_work.since(first_half_work);
             out.push_str(&redactor.finish());
             assert_eq!(out, expected, "backlog {backlog_bytes}");
+            assert!(first_half_work.total() > 0);
             assert!(
-                elapsed < std::time::Duration::from_millis(500),
-                "stale PEM backlog {backlog_bytes} with {bearer_bytes} one-byte pushes took {elapsed:?}"
+                second_half_work.total() * 2 <= first_half_work.total() * 3,
+                "backlog {backlog_bytes} per-byte work grew: first {first_half_work:?}, second {second_half_work:?}"
             );
         }
     }
@@ -4592,10 +4743,7 @@ SECRETKEYMATERIAL123456
         let begin = "-----BEGIN PRIVATE KEY-----";
         let end = "-----END PRIVATE KEY-----";
         let prefix_len = INPUT_HISTORY_BYTES + 8 * 1024;
-        let input = format!(
-            "\n{}{begin}\nbody\n{end}\nafter\n",
-            "x".repeat(prefix_len)
-        );
+        let input = format!("\n{}{begin}\nbody\n{end}\nafter\n", "x".repeat(prefix_len));
         let begin_pos = input.find(begin).expect("begin position");
         let mutation_pos = begin_pos - 2 * 1024;
         assert!(mutation_pos > INPUT_HISTORY_BYTES + 1);
@@ -4863,19 +5011,25 @@ SECRETKEYMATERIAL123456
             )
         }
 
-        let (reg, input) = make(11_000, 6);
-        let expected = reg.redact_text(&input);
-        let started = std::time::Instant::now();
-        for _ in 0..4 {
+        fn measure(chain: usize, len: usize) -> (usize, usize) {
+            let (reg, input) = make(chain, len);
+            let expected = reg.redact_text(&input);
             let mut redactor = StreamingRedactor::new(reg.clone());
+            redaction_work::reset();
             let mut out = redactor.push(&input);
             out.push_str(&redactor.finish());
             assert_eq!(out, expected);
+            (redaction_work::snapshot().total(), input.len())
         }
+
+        let (small_work, small_len) = measure(5_000, 6);
+        let (large_work, large_len) = measure(10_000, 6);
+        assert!(small_work > 0);
+        let size_ratio = large_len as f64 / small_len as f64;
+        let work_ratio = large_work as f64 / small_work as f64;
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(800),
-            "overlapping-span safe_cut remained quadratic: {:?}",
-            started.elapsed()
+            work_ratio <= size_ratio * 1.3,
+            "overlapping-span safe_cut work scaled {work_ratio:.2}x while input scaled {size_ratio:.2}x"
         );
     }
 
@@ -5021,85 +5175,107 @@ SECRETKEYMATERIAL123456
 
     #[test]
     fn boundary_hold_probe_bytes_are_incremental_and_near_linear() {
-        fn measure(backlog_lines: usize, q_bytes: usize) -> (std::time::Duration, String, String) {
+        fn measure(backlog_lines: usize, q_bytes: usize) -> (usize, usize) {
             let reg = RedactionRegistry::new();
             reg.register_secret("abcxyz\n");
             reg.register_secret(&format!("{}Z", "q".repeat(5_000)));
             let prefix = format!("{}abcxyz\n", "safe backlog line\n".repeat(backlog_lines));
             let suffix = "q".repeat(q_bytes);
+            let expected = reg.redact_text(&format!("{prefix}{suffix}"));
             let mut redactor = StreamingRedactor::new(reg.clone());
             let mut out = redactor.push(&prefix);
-            let started = std::time::Instant::now();
+            redaction_work::reset();
             for byte in suffix.as_bytes() {
                 out.push_str(&redactor.push(std::str::from_utf8(&[*byte]).expect("ascii")));
             }
-            let elapsed = started.elapsed();
             out.push_str(&redactor.finish());
-            (elapsed, out, reg.redact_text(&format!("{prefix}{suffix}")))
+            assert_eq!(out, expected);
+            (
+                redaction_work::snapshot().total(),
+                prefix.len() + suffix.len(),
+            )
         }
 
-        // Use the best of several fresh runs. This keeps the scaling assertion
-        // sensitive to quadratic work without making millisecond-scale scheduling
-        // noise from parallel tests look like asymptotic growth.
-        let mut small_elapsed = std::time::Duration::MAX;
-        let mut large_elapsed = std::time::Duration::MAX;
-        for _ in 0..5 {
-            let (elapsed, out, expected) = measure(500, 1_024);
-            assert_eq!(out, expected);
-            small_elapsed = small_elapsed.min(elapsed);
-            let (elapsed, out, expected) = measure(1_000, 2_048);
-            assert_eq!(out, expected);
-            large_elapsed = large_elapsed.min(elapsed);
-        }
+        let (small_work, small_len) = measure(500, 1_024);
+        let (large_work, large_len) = measure(1_000, 2_048);
+        assert!(small_work > 0);
+        let size_ratio = large_len as f64 / small_len as f64;
+        let work_ratio = large_work as f64 / small_work as f64;
         assert!(
-            small_elapsed < std::time::Duration::from_millis(250),
-            "small boundary probe took {small_elapsed:?}"
-        );
-        assert!(
-            large_elapsed < std::time::Duration::from_millis(500),
-            "large boundary probe took {large_elapsed:?}"
-        );
-        let small_millis = small_elapsed.as_secs_f64().max(0.001);
-        let ratio = large_elapsed.as_secs_f64() / small_millis;
-        assert!(
-            ratio < 3.0,
-            "boundary probe scaled {ratio:.2}x when input size doubled ({small_elapsed:?} -> {large_elapsed:?})"
+            work_ratio <= size_ratio * 1.3,
+            "boundary probe work scaled {work_ratio:.2}x while input scaled {size_ratio:.2}x"
         );
     }
 
     #[test]
     fn one_byte_triggered_and_untriggered_lines_complete_in_linear_time() {
-        fn measure(input: &str) -> (std::time::Duration, String) {
+        fn measure(input: &str) -> (redaction_work::RedactionWorkSnapshot, String) {
             let reg = RedactionRegistry::new();
             let mut redactor = StreamingRedactor::new(reg);
-            let started = std::time::Instant::now();
             let mut out = String::new();
+            redaction_work::reset();
             for byte in input.as_bytes() {
                 out.push_str(&redactor.push(std::str::from_utf8(&[*byte]).expect("ascii")));
             }
             out.push_str(&redactor.finish());
-            (started.elapsed(), out)
+            (redaction_work::snapshot(), out)
         }
 
         for (label, input, expect_identity) in [
             ("untriggered", "x".repeat(64 * 1024), true),
             ("bearer", format!("Bearer {}", "x".repeat(64 * 1024)), false),
         ] {
-            let mut elapsed = std::time::Duration::MAX;
-            for _ in 0..5 {
-                let (run_elapsed, out) = measure(&input);
-                elapsed = elapsed.min(run_elapsed);
-                if expect_identity {
-                    assert_eq!(out, input);
-                } else {
-                    assert_eq!(out, "[REDACTED_SECRET]");
-                }
+            let (work, out) = measure(&input);
+            if expect_identity {
+                assert_eq!(out, input);
+            } else {
+                assert_eq!(out, "[REDACTED_SECRET]");
             }
             assert!(
-                elapsed < std::time::Duration::from_millis(300),
-                "{label} one-byte streaming took {elapsed:?}"
+                work.total() <= input.len() * 12,
+                "{label} one-byte streaming work was not linear: {work:?} for {} bytes",
+                input.len()
             );
         }
+    }
+
+    /// Human-only wall-clock comparison for the scenarios covered deterministically by
+    /// the work-counter tests above. Test builds include counter instrumentation, so
+    /// these numbers are qualitative rather than production benchmark results.
+    #[test]
+    #[ignore = "human timing bench; run serially with cargo test -p opensui-vault redaction_timing_bench_human_opt_in -- --ignored --test-threads=1 --nocapture"]
+    fn redaction_timing_bench_human_opt_in() {
+        let reg = RedactionRegistry::new();
+        reg.register_secret("alpha\nbeta");
+        reg.register_secret("beta\ngamma");
+        let unit = "alpha\nbeta\ngamma\n";
+        let overlapping = unit.repeat((100 * 1024 / unit.len()) + 1);
+        let started = std::time::Instant::now();
+        let redacted = reg.redact_text(&overlapping);
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+        eprintln!("overlapping 100KiB one-shot: {:?}", started.elapsed());
+
+        for (label, input) in [
+            ("untriggered", "x".repeat(64 * 1024)),
+            ("bearer", format!("Bearer {}", "x".repeat(64 * 1024))),
+        ] {
+            let mut redactor = StreamingRedactor::new(RedactionRegistry::new());
+            let started = std::time::Instant::now();
+            let mut out = String::new();
+            for byte in input.as_bytes() {
+                out.push_str(&redactor.push(std::str::from_utf8(&[*byte]).expect("ascii")));
+            }
+            out.push_str(&redactor.finish());
+            assert!(!out.is_empty());
+            eprintln!("{label} 64KiB one-byte stream: {:?}", started.elapsed());
+        }
+
+        let dense = "Bearer abcdef1234 ".repeat(20_000);
+        let redaction = RedactionRegistry::new();
+        let started = std::time::Instant::now();
+        let redacted = redaction.redact_text(&dense);
+        assert!(!redacted.contains("abcdef1234"));
+        eprintln!("dense transcript one-shot: {:?}", started.elapsed());
     }
 
     #[test]
@@ -5164,16 +5340,17 @@ SECRETKEYMATERIAL123456
     }
 
     #[test]
-    fn dense_transcript_credentials_scan_in_bounded_time() {
+    fn dense_transcript_credentials_scan_in_one_reference_pass() {
         let input = "Bearer abcdef1234 ".repeat(20_000);
         let redaction = RedactionRegistry::new();
-        let started = std::time::Instant::now();
+        redaction_work::reset();
         let redacted = redaction.redact_text(&input);
-        let elapsed = started.elapsed();
+        let work = redaction_work::snapshot();
         assert!(!redacted.contains("abcdef1234"));
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "dense transcript scan took {elapsed:?}"
+        assert_eq!(
+            work.reference_scan_bytes,
+            input.len(),
+            "dense transcript input was scanned more than once: {work:?}"
         );
     }
 
