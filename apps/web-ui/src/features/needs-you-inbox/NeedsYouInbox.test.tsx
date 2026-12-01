@@ -569,7 +569,9 @@ describe('LINE project confirmations', () => {
     await renderInbox();
 
     expect(await screen.findByText('@mizu please start the checkout investigation.')).toBeTruthy();
-    expect(screen.getByLabelText('Project for LINE action line_action_pick')).toBeTruthy();
+    const picker = screen.getByLabelText('Project for LINE action line_action_pick');
+    expect((picker.closest('[data-line-action-card]') as HTMLElement | null)?.dataset.lineActionCard).toBe('line_action_pick');
+    expect(picker).toBeTruthy();
     expect(screen.queryByText('Choose LINE project')).toBeNull();
     expect(screen.queryByText('Generic duplicate picker attention')).toBeNull();
   });

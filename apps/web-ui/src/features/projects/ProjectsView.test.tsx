@@ -219,7 +219,9 @@ describe('Team Projects workspace', () => {
     await renderProjects(daemon);
 
     expect(await screen.findByText(/@kori start the Login parity follow-up./)).toBeTruthy();
-    expect((screen.getByLabelText('Project for LINE action line_action_confirm') as HTMLSelectElement).value).toBe('proj_parity');
+    const picker = screen.getByLabelText('Project for LINE action line_action_confirm') as HTMLSelectElement;
+    expect((picker.closest('[data-line-action-card]') as HTMLElement | null)?.dataset.lineActionCard).toBe('line_action_confirm');
+    expect(picker.value).toBe('proj_parity');
     fireEvent.click(screen.getByRole('button', { name: /Approve and start/ }));
 
     await waitFor(() => expect(daemon.callsTo('POST', '/api/channels/actions/line_action_confirm/resolve')).toHaveLength(1));
