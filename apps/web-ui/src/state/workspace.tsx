@@ -1551,8 +1551,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (stopped || inFlight || Date.now() >= expiresAt) return;
       inFlight = true;
       try {
-        await refreshConnectDevices({ background: true });
+        const [, outcome] = await Promise.all([
+          refreshConnectDevices({ background: true }),
+          api.getConnectPairingOutcome(active.offer.session_id),
+        ]);
         if (stopped) return;
+        if (outcome.item?.resolved_at) {
+          dispatch({ type: 'ws-event', event: { type: 'attention_resolved', attention_id: outcome.item.id, item: outcome.item } });
+        }
         failures = 0;
         if (stateRef.current.pairingPollError) dispatch({ type: 'set-pairing-poll-error', error: null });
         if (Date.now() < expiresAt) schedule(1500);

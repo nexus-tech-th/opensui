@@ -847,6 +847,14 @@ export interface ConnectDeviceDto {
   revoked: boolean;
 }
 
+export interface ConnectPairingOutcomeDto {
+  session_id: string;
+  state: 'pending' | 'approved' | 'enrolled' | 'rejected' | 'expired' | 'failed' | 'disconnected' | string;
+  reason?: string | null;
+  device_id?: string | null;
+  item?: AttentionItem | null;
+}
+
 export interface ConnectRevokeDeviceResponse {
   device_id: string;
   revoked: true;

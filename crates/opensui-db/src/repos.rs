@@ -2987,20 +2987,20 @@ impl Database {
         }
         let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
-        let result = sqlx::query(
-            "UPDATE attention_items SET resolved_at = ?, resolution_payload = ? WHERE id = ? AND resolved_at IS NULL",
+        let row = sqlx::query(
+            "UPDATE attention_items SET resolved_at = ?, resolution_payload = ? WHERE id = ? AND resolved_at IS NULL RETURNING *",
         )
         .bind(&now)
         .bind(&res_s)
         .bind(attention_id)
-        .execute(self.pool())
+        .fetch_optional(self.pool())
         .await?;
-        if result.rows_affected() == 0 {
+        let Some(row) = row else {
             return Err(DbError::InvalidTimestamp(format!(
                 "attention item {attention_id} is already resolved"
             )));
-        }
-        self.get_attention_item(attention_id).await
+        };
+        row_to_attention(row)
     }
 
 
@@ -3011,11 +3011,11 @@ impl Database {
         &self,
         attention_id: &str,
         resolution: serde_json::Value,
-    ) -> DbResult<AttentionItem> {
-        let now = Utc::now();
-        let now_s = now.to_rfc3339();
+    ) -> DbResult<(AttentionItem, Vec<AttentionItem>)> {
+        let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
-        let result = sqlx::query(
+        let mut tx = self.pool().begin().await?;
+        let primary = sqlx::query(
             r#"
             UPDATE attention_items
             SET resolved_at = ?, resolution_payload = ?
@@ -3023,20 +3023,56 @@ impl Database {
               AND kind = 'DEVICE_PAIRING'
               AND resolved_at IS NULL
               AND julianday(json_extract(context_json, '$.expires_at')) > julianday(?)
+              AND (
+                json_extract(?, '$.choice') != 'Approve pairing'
+                OR NOT EXISTS (
+                  SELECT 1 FROM attention_items other
+                  WHERE other.id != attention_items.id
+                    AND other.kind = 'DEVICE_PAIRING'
+                    AND json_extract(other.context_json, '$.pairing_session_id') = json_extract(attention_items.context_json, '$.pairing_session_id')
+                    AND json_extract(other.resolution_payload, '$.choice') = 'Approve pairing'
+                )
+              )
+            RETURNING *
             "#,
         )
-        .bind(&now_s)
+        .bind(&now)
         .bind(&res_s)
         .bind(attention_id)
-        .bind(&now_s)
-        .execute(self.pool())
+        .bind(&now)
+        .bind(&res_s)
+        .fetch_optional(&mut *tx)
         .await?;
-        if result.rows_affected() == 0 {
+        let Some(primary) = primary else {
             return Err(DbError::InvalidTimestamp(format!(
-                "attention item {attention_id} is already resolved or expired"
+                "attention item {attention_id} is already resolved, expired, or another request for this session was approved"
             )));
+        };
+        let item = row_to_attention(primary)?;
+        let mut siblings = Vec::new();
+        if resolution.get("choice").and_then(|v| v.as_str()) == Some("Approve pairing") {
+            let sibling = serde_json::json!({"approved":false,"reason":"another request for this session was approved","cause":"paired_elsewhere","sibling":true}).to_string();
+            let rows = sqlx::query(
+                r#"
+                UPDATE attention_items
+                SET resolved_at = ?, resolution_payload = ?
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NULL
+                  AND id != ?
+                  AND json_extract(context_json, '$.pairing_session_id') = json_extract(?, '$.pairing_session_id')
+                RETURNING *
+                "#,
+            )
+            .bind(&now)
+            .bind(sibling)
+            .bind(attention_id)
+            .bind(item.context.as_ref().map(|c| c.to_string()).unwrap_or_else(|| "null".into()))
+            .fetch_all(&mut *tx)
+            .await?;
+            siblings = rows.into_iter().map(row_to_attention).collect::<DbResult<Vec<_>>>()?;
         }
-        self.get_attention_item(attention_id).await
+        tx.commit().await?;
+        Ok((item, siblings))
     }
 
     /// Conditionally commit the terminal enrollment outcome for the exact approved attention
@@ -3054,7 +3090,7 @@ impl Database {
             "enrolled": enrolled,
             "reason": reason,
         });
-        let result = sqlx::query(
+        let row = sqlx::query(
             r#"
             UPDATE attention_items
             SET resolution_payload = ?
@@ -3067,16 +3103,14 @@ impl Database {
                 WHERE json_each.key <> 'choice'
               )
               AND json_extract(resolution_payload, '$.enrolled') IS NULL
+            RETURNING *
             "#,
         )
         .bind(payload.to_string())
         .bind(attention_id)
-        .execute(self.pool())
+        .fetch_optional(self.pool())
         .await?;
-        if result.rows_affected() == 0 {
-            return Ok(None);
-        }
-        self.get_attention_item(attention_id).await.map(Some)
+        row.map(row_to_attention).transpose()
     }
 
     /// Approved pairing items that have no terminal enrollment outcome after the bounded
@@ -3107,6 +3141,35 @@ impl Database {
         rows.into_iter().map(row_to_attention).collect()
     }
 
+    /// Return the causal terminal outcome for a pairing session when one exists. This read is
+    /// additive recovery for clients that missed a websocket broadcast; it never exposes pairing
+    /// secrets and does not mutate resolution state.
+    pub async fn get_device_pairing_terminal_outcome(
+        &self,
+        session_id: &str,
+    ) -> DbResult<Option<AttentionItem>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM attention_items
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+            ORDER BY resolved_at DESC
+            LIMIT 32
+            "#,
+        )
+        .bind(session_id)
+        .fetch_all(self.pool())
+        .await?;
+        let items = rows.into_iter().map(row_to_attention).collect::<DbResult<Vec<_>>>()?;
+        Ok(items
+            .iter()
+            .find(|item| item.resolution_payload.as_ref().and_then(|p| p.get("enrolled")).is_some())
+            .or_else(|| items.iter().find(|item| item.resolution_payload.as_ref().and_then(|p| p.get("sibling")).and_then(|v| v.as_bool()) != Some(true)))
+            .or_else(|| items.first())
+            .cloned())
+    }
+
     /// Resolve every still-open pairing approval for a session in one transaction. A pairing
     /// session is single-use across all concurrent relay streams, so sibling approvals must not
     /// remain acceptable after the session ends. `except_id` preserves the row whose terminal
@@ -3134,19 +3197,16 @@ impl Database {
         .await?;
         let now = Utc::now().to_rfc3339();
         let res_s = serde_json::to_string(&resolution)?;
-        sqlx::query(
-            "UPDATE attention_items SET resolved_at = ?, resolution_payload = ? WHERE resolved_at IS NULL AND id IN (SELECT value FROM json_each(?))",
+        let rows = sqlx::query(
+            "UPDATE attention_items SET resolved_at = ?, resolution_payload = ? WHERE resolved_at IS NULL AND id IN (SELECT value FROM json_each(?)) RETURNING *",
         )
         .bind(&now)
         .bind(&res_s)
         .bind(serde_json::to_string(&ids)?)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        let items = rows.into_iter().map(row_to_attention).collect::<DbResult<Vec<_>>>()?;
         tx.commit().await?;
-        let mut items = Vec::new();
-        for id in ids {
-            items.push(self.get_attention_item(&id).await?);
-        }
         Ok(items)
     }
 
@@ -3817,6 +3877,10 @@ fn row_to_outbox(row: sqlx::sqlite::SqliteRow) -> DbResult<OutboxEffect> {
         created_at: parse_dt(&row.try_get::<String, _>("created_at")?)?,
         updated_at: parse_dt(&row.try_get::<String, _>("updated_at")?)?,
     })
+}
+
+pub fn attention_item_from_row(row: sqlx::sqlite::SqliteRow) -> DbResult<AttentionItem> {
+    row_to_attention(row)
 }
 
 fn row_to_attention(row: sqlx::sqlite::SqliteRow) -> DbResult<AttentionItem> {
@@ -4587,4 +4651,102 @@ mod tests {
             .await
             .is_err());
     }
+
+    async fn create_pairing_approval_item(db: &Database, agent_id: &str, session_id: &str) -> AttentionItem {
+        db.create_attention_item_with_context(
+            agent_id,
+            None,
+            None,
+            AttentionKind::DevicePairing,
+            "Approve remote device pairing",
+            "summary",
+            &["Approve pairing".into(), "Reject pairing".into()],
+            Some(serde_json::json!({
+                "type":"device_pairing",
+                "pairing_session_id":session_id,
+                "device_id":"dev_context",
+                "device_label":"Pocket Phone",
+                "platform":"android",
+                "requested_scopes":["task-delegate"],
+                "sas":"AAAA-BBBB-CCCC",
+                "expires_at":(Utc::now() + chrono::Duration::seconds(90)).to_rfc3339(),
+            })),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn second_device_pairing_approval_is_conflict_and_first_claim_returns_sibling_snapshot() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        let first = create_pairing_approval_item(&db, &agent.id, "sess_atomic").await;
+        let second = create_pairing_approval_item(&db, &agent.id, "sess_atomic").await;
+
+        let (claimed, siblings) = db
+            .resolve_device_pairing_attention_item(&first.id, serde_json::json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap();
+        assert_eq!(claimed.id, first.id);
+        assert_eq!(siblings.len(), 1);
+        assert_eq!(siblings[0].id, second.id);
+        let sibling_payload = siblings[0].resolution_payload.as_ref().unwrap();
+        assert_eq!(sibling_payload["sibling"], true);
+        assert_eq!(sibling_payload["cause"], "paired_elsewhere");
+        assert!(db
+            .resolve_device_pairing_attention_item(&second.id, serde_json::json!({"choice":"Approve pairing"}))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_sibling_closure_returns_each_transitioned_row_exactly_once() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        let causal = create_pairing_approval_item(&db, &agent.id, "sess_close").await;
+        let sibling = create_pairing_approval_item(&db, &agent.id, "sess_close").await;
+        let (a, b) = tokio::join!(
+            db.resolve_open_device_pairing_siblings("sess_close", Some(&causal.id), serde_json::json!({"sibling":true,"approved":false,"reason":"paired_elsewhere","cause":"paired_elsewhere"})),
+            db.resolve_open_device_pairing_siblings("sess_close", Some(&causal.id), serde_json::json!({"sibling":true,"approved":false,"reason":"paired_elsewhere","cause":"paired_elsewhere"})),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        let mut ids = a.iter().chain(&b).map(|item| item.id.as_str()).collect::<Vec<_>>();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids, vec![sibling.id.as_str()]);
+        assert_eq!(a.len() + b.len(), 1);
+        assert!(db
+            .resolve_open_device_pairing_siblings("sess_close", Some(&causal.id), serde_json::json!({"sibling":true,"approved":false,"reason":"paired_elsewhere","cause":"paired_elsewhere"}))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_pairing_outcome_lookup_prefers_causal_enrollment_for_recovery() {
+        let db = Database::connect_in_memory().await.unwrap();
+        let agent = create_test_agent(&db).await;
+        let causal = create_pairing_approval_item(&db, &agent.id, "sess_recover").await;
+        let sibling = create_pairing_approval_item(&db, &agent.id, "sess_recover").await;
+        let (causal, siblings) = db
+            .resolve_device_pairing_attention_item(&causal.id, serde_json::json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap();
+        assert_eq!(siblings[0].id, sibling.id);
+        let enrolled = db
+            .commit_device_pairing_enrollment_outcome(&causal.id, true, "device enrollment committed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(enrolled.resolution_payload.as_ref().unwrap()["enrolled"], true);
+        let recovered = db
+            .get_device_pairing_terminal_outcome("sess_recover")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.id, causal.id);
+        assert_eq!(recovered.resolution_payload.as_ref().unwrap()["enrolled"], true);
+    }
+
 }

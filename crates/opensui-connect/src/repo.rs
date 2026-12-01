@@ -13,6 +13,14 @@ use crate::sync::{
 };
 
 #[derive(Clone, Debug)]
+pub struct PersistedTrustedDeviceEnrollment {
+    pub device: ConnectDeviceRecord,
+    /// Snapshot returned by the exact attention-item claim inside the enrollment transaction.
+    /// `None` is used only by legacy/local enrollment paths that have no pairing approval row.
+    pub outcome_item: Option<opensui_protocol::AttentionItem>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ConnectRepository {
     db: Database,
 }
@@ -260,6 +268,25 @@ impl ConnectRepository {
         req: NewConnectDevice,
         session: NewConnectSession,
     ) -> ConnectResult<ConnectDeviceRecord> {
+        self.persist_trusted_device_enrollment_with_outcome(device_id, req, session, None)
+            .await
+            .map(|persisted| persisted.device)
+    }
+
+    /// Persist device, trust, first session, and the exact approval outcome in one SQLite
+    /// transaction. The attention id is the acyclic transaction hook supplied by the control
+    /// plane: if reaping/drop compensation already claimed a terminal outcome, the conditional
+    /// UPDATE affects no row and the whole enrollment rolls back before any host hello is sent.
+    /// Note: `enrolled` means committed host state only; delivery of the grant to the phone is
+    /// not confirmed, so a stream that dies before the host hello is queued can leave a trusted
+    /// device the phone cannot use until the user revokes/repairs it.
+    pub async fn persist_trusted_device_enrollment_with_outcome(
+        &self,
+        device_id: &str,
+        req: NewConnectDevice,
+        session: NewConnectSession,
+        outcome_attention_id: Option<&str>,
+    ) -> ConnectResult<PersistedTrustedDeviceEnrollment> {
         if device_id.trim().is_empty()
             || device_id.len() > 128
             || device_id.chars().any(char::is_control)
@@ -322,13 +349,53 @@ impl ConnectRepository {
         .bind(session.expires_at.map(sqlite_timestamp))
         .execute(&mut *tx)
         .await?;
+        let outcome_item = if let Some(attention_id) = outcome_attention_id {
+            let payload = serde_json::json!({
+                "choice": "Approve pairing",
+                "approved": true,
+                "enrolled": true,
+                "reason": "device enrollment committed",
+            })
+            .to_string();
+            let claimed = sqlx::query(
+                r#"
+                UPDATE attention_items
+                SET resolution_payload = ?
+                WHERE id = ?
+                  AND kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NOT NULL
+                  AND json_extract(resolution_payload, '$.choice') = 'Approve pairing'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM json_each(attention_items.resolution_payload)
+                    WHERE json_each.key <> 'choice'
+                  )
+                  AND json_extract(resolution_payload, '$.enrolled') IS NULL
+                RETURNING *
+                "#,
+            )
+            .bind(payload)
+            .bind(attention_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = claimed else {
+                return Err(ConnectError::InvalidInput(
+                    "pairing enrollment outcome was already terminated".to_string(),
+                ));
+            };
+            Some(opensui_db::attention_item_from_row(row)?)
+        } else {
+            None
+        };
         let row = sqlx::query("SELECT * FROM connect_devices WHERE id = ?")
             .bind(&id)
             .fetch_one(&mut *tx)
             .await?;
         let device = row_to_device(row)?;
         tx.commit().await?;
-        Ok(device)
+        Ok(PersistedTrustedDeviceEnrollment {
+            device,
+            outcome_item,
+        })
     }
 
     // ---------------- sessions/routes/linked environments ----------------
@@ -1485,4 +1552,134 @@ mod tests {
         );
         assert_eq!(sessions, 0);
     }
+
+    async fn approved_pairing_attention(repo: &ConnectRepository, session_id: &str) -> opensui_protocol::AttentionItem {
+        let agent = repo
+            .database()
+            .create_agent(opensui_protocol::CreateAgentRequest {
+                name: "Connect Test".into(),
+                role_title: "Test Orchestrator".into(),
+                execution_role: opensui_protocol::ExecutionRole::Orchestrator,
+                workspace_path: "/tmp/connect-test".into(),
+                standing_instructions: String::new(),
+                droplet_config: opensui_protocol::SuiDropletConfig::default(),
+                primary_provider: "mock".into(),
+                primary_provider_instance_id: None,
+                primary_model: "mock-model".into(),
+                reasoning_effort: "high".into(),
+                backup_models: vec![],
+                delegation_policy: opensui_protocol::DelegationPolicy::default(),
+                access_policy: opensui_protocol::AccessPolicy::AskFirst,
+                busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
+                handoff_token_cap: 16_000,
+                auto_compact_threshold_pct: 75,
+            })
+            .await
+            .unwrap();
+        let item = repo
+            .database()
+            .create_attention_item_with_context(
+                &agent.id,
+                None,
+                None,
+                opensui_protocol::AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(serde_json::json!({
+                    "type":"device_pairing",
+                    "pairing_session_id":session_id,
+                    "device_id":"dev_atomic_outcome",
+                    "device_label":"Pixel",
+                    "platform":"android",
+                    "requested_scopes":["orchestration:read"],
+                    "sas":"AAAA-BBBB-CCCC",
+                    "expires_at":(chrono::Utc::now() + chrono::Duration::seconds(90)).to_rfc3339(),
+                })),
+            )
+            .await
+            .unwrap();
+        repo.database()
+            .resolve_device_pairing_attention_item(&item.id, serde_json::json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap()
+            .0
+    }
+
+    fn atomic_enrollment_session() -> NewConnectSession {
+        NewConnectSession {
+            device_id: "dev_atomic_outcome".to_string(),
+            environment_id: "env-1".to_string(),
+            noise_session_id: "noise-atomic-outcome".to_string(),
+            transcript_hash: "transcript".to_string(),
+            route_kind: "relay-ws".to_string(),
+            remote_addr_hash: None,
+            protocol_version: 1,
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn enrollment_commit_claims_exact_outcome_and_reaper_becomes_noop() {
+        let repo = repo().await;
+        let item = approved_pairing_attention(&repo, "sess_enrollment_wins").await;
+        let persisted = repo
+            .persist_trusted_device_enrollment_with_outcome(
+                "dev_atomic_outcome",
+                new_device("dev:atomic-outcome-fp"),
+                atomic_enrollment_session(),
+                Some(&item.id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(persisted.device.trust_state, "trusted");
+        let outcome = persisted.outcome_item.unwrap();
+        assert_eq!(outcome.id, item.id);
+        assert_eq!(outcome.resolution_payload.unwrap()["enrolled"], true);
+        assert!(repo
+            .database()
+            .commit_device_pairing_enrollment_outcome(&item.id, false, "pairing could not be completed")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .database()
+            .list_unterminal_approved_device_pairing_attention_items(chrono::Utc::now())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaper_winning_terminal_failure_rolls_back_late_enrollment_atomically() {
+        let repo = repo().await;
+        let item = approved_pairing_attention(&repo, "sess_reaper_wins").await;
+        let failure = repo
+            .database()
+            .commit_device_pairing_enrollment_outcome(&item.id, false, "pairing could not be completed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failure.resolution_payload.unwrap()["enrolled"], false);
+        let result = repo
+            .persist_trusted_device_enrollment_with_outcome(
+                "dev_atomic_outcome",
+                new_device("dev:reaper-wins-fp"),
+                atomic_enrollment_session(),
+                Some(&item.id),
+            )
+            .await;
+        assert!(result.is_err());
+        let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connect_devices WHERE id = 'dev_atomic_outcome'")
+            .fetch_one(repo.database().pool())
+            .await
+            .unwrap();
+        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connect_sessions WHERE device_id = 'dev_atomic_outcome'")
+            .fetch_one(repo.database().pool())
+            .await
+            .unwrap();
+        assert_eq!(devices, 0);
+        assert_eq!(sessions, 0);
+    }
+
 }

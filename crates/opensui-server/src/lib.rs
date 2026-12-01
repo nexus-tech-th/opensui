@@ -703,6 +703,10 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         .route("/api/sandbox/capabilities", get(sandbox_capabilities))
         .route("/api/connect/pair", post(start_connect_pairing))
         .route("/api/connect/pair/complete", post(complete_connect_pairing))
+        .route(
+            "/api/connect/pairing/{session_id}/outcome",
+            get(get_connect_pairing_outcome),
+        )
         .route("/api/secrets", post(create_secret))
         .route("/api/connect/devices", get(list_connect_devices))
         .route(
@@ -1835,7 +1839,7 @@ async fn resolve_attention(
 
     let mut action_resolution = None;
     let mut resolution_thread_id = None;
-    let item = if let Some(linked_action) = linked_action {
+    let (item, pairing_siblings) = if let Some(linked_action) = linked_action {
         let decision = attention_channel_decision(&payload);
         let choice = payload.get("choice").and_then(Value::as_str);
         let mut selected_project_id = payload
@@ -1888,12 +1892,15 @@ async fn resolve_attention(
             "already_resolved": outcome.already_resolved,
             "thread_id": outcome.thread_id,
         }));
-        state
-            .engine
-            .db()
-            .get_attention_item(&attention_id)
-            .await
-            .map_err(|e| api_err(&state, e))?
+        (
+            state
+                .engine
+                .db()
+                .get_attention_item(&attention_id)
+                .await
+                .map_err(|e| api_err(&state, e))?,
+            Vec::new(),
+        )
     } else {
         if existing_kind == Some(AttentionKind::DevicePairing) {
             state
@@ -1903,12 +1910,15 @@ async fn resolve_attention(
                 .await
                 .map_err(|e| api_err(&state, e))?
         } else {
-            state
-                .engine
-                .db()
-                .resolve_attention_item(&attention_id, redacted.clone())
-                .await
-                .map_err(|e| api_err(&state, e))?
+            (
+                state
+                    .engine
+                    .db()
+                    .resolve_attention_item(&attention_id, redacted.clone())
+                    .await
+                    .map_err(|e| api_err(&state, e))?,
+                Vec::new(),
+            )
         }
     };
     state.engine.invalidate_pairing_session_if_rejected(&item);
@@ -1931,6 +1941,12 @@ async fn resolve_attention(
         attention_id: attention_id.clone(),
         item: Some(item.clone()),
     });
+    for sibling in pairing_siblings {
+        state.engine.broadcast_ws(WsServerEvent::AttentionResolved {
+            attention_id: sibling.id.clone(),
+            item: Some(sibling),
+        });
+    }
     if item.kind == AttentionKind::DevicePairing {
         if let Some(session_id) = pairing_session_id.as_deref() {
             match item
@@ -3980,6 +3996,58 @@ async fn start_connect_pairing(
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
+async fn get_connect_pairing_outcome(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let item = state
+        .engine
+        .db()
+        .get_device_pairing_terminal_outcome(&session_id)
+        .await
+        .map_err(|e| api_err(&state, e))?;
+    let payload = item.as_ref().and_then(|item| item.resolution_payload.clone());
+    let record = payload.as_ref().and_then(|payload| payload.as_object());
+    let get = |key: &str| record.and_then(|record| record.get(key));
+    let state_name = if item.is_none() {
+        "pending"
+    } else if get("enrolled").and_then(Value::as_bool) == Some(true) {
+        "enrolled"
+    } else if get("enrolled").and_then(Value::as_bool) == Some(false) {
+        if get("reason").and_then(Value::as_str) == Some("the phone disconnected before pairing finished") || get("cause").and_then(Value::as_str) == Some("disconnected") {
+            "disconnected"
+        } else {
+            "failed"
+        }
+    } else if get("choice").and_then(Value::as_str) == Some("Reject pairing") {
+        "rejected"
+    } else if get("expired").and_then(Value::as_bool) == Some(true) {
+        "expired"
+    } else if get("choice").and_then(Value::as_str) == Some("Approve pairing") {
+        "approved"
+    } else {
+        "failed"
+    };
+    // Terminal recovery needs correlation and device metadata, never the pairwise verification
+    // material. Redact the SAS even though the live attention websocket still carries it for the
+    // interactive approval ceremony; this endpoint is a replayable recovery read.
+    let public_item = item.map(|mut item| {
+        if let Some(context) = item.context.as_mut().and_then(Value::as_object_mut) {
+            if context.contains_key("sas") {
+                context.insert("sas".to_string(), Value::String("[redacted]".to_string()));
+            }
+        }
+        item
+    });
+    Ok(Json(json!({
+        "session_id": session_id,
+        "state": state_name,
+        "reason": get("reason").and_then(Value::as_str),
+        "device_id": public_item.as_ref().and_then(|item| item.context.as_ref()).and_then(|context| context.get("device_id")).and_then(Value::as_str),
+        "item": public_item,
+    })))
+}
+
 async fn list_connect_devices(State(state): State<AppState>) -> ApiResult<impl IntoResponse> {
     state
         .engine
@@ -4447,4 +4515,95 @@ mod pairing_attention_tests {
                 .is_none());
         }
     }
+
+    #[tokio::test]
+    async fn pairing_outcome_endpoint_recovers_terminal_claim_without_pairing_verification_material() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let engine = OrchestratorEngine::new(
+            db.clone(),
+            opensui_acp::ProviderRegistry::new(),
+            tmp.path().join("worktrees"),
+            opensui_vault::RedactionRegistry::new(),
+            None,
+        );
+        let agent = engine
+            .create_agent(CreateAgentRequest {
+                name: "pairing-outcome-test".into(),
+                role_title: "Orchestrator".into(),
+                execution_role: opensui_protocol::ExecutionRole::Orchestrator,
+                workspace_path: tmp.path().to_string_lossy().to_string(),
+                standing_instructions: String::new(),
+                droplet_config: Default::default(),
+                primary_provider: "mock".into(),
+                primary_provider_instance_id: None,
+                primary_model: "mock-model".into(),
+                reasoning_effort: "medium".into(),
+                backup_models: vec![],
+                delegation_policy: Default::default(),
+                access_policy: opensui_protocol::AccessPolicy::WorkspaceOnly,
+                busy_message_mode: opensui_protocol::BusyMessageMode::Queue,
+                handoff_token_cap: 8000,
+                auto_compact_threshold_pct: 75,
+            })
+            .await
+            .unwrap();
+        let item = db
+            .create_attention_item_with_context(
+                &agent.id,
+                None,
+                None,
+                AttentionKind::DevicePairing,
+                "Approve remote device pairing",
+                "summary",
+                &["Approve pairing".into(), "Reject pairing".into()],
+                Some(json!({"type":"device_pairing","pairing_session_id":"sess_outcome","device_id":"dev_outcome","device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SECRET-SAS"})),
+            )
+            .await
+            .unwrap();
+        db.resolve_device_pairing_attention_item(&item.id, json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap();
+        db.commit_device_pairing_enrollment_outcome(&item.id, true, "device enrollment committed")
+            .await
+            .unwrap();
+        let mcp = McpServer::new(
+            engine.mcp_sessions().clone(),
+            Arc::new(EngineMcpBackend(Arc::clone(&engine))),
+        );
+        let state = AppState {
+            engine,
+            mcp,
+            idempotency: IdempotencyStore::default(),
+            allowed_hosts: AllowedHosts::default(),
+        };
+        let router = Router::new()
+            .route(
+                "/api/connect/pairing/{session_id}/outcome",
+                get(get_connect_pairing_outcome),
+            )
+            .with_state(state);
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/connect/pairing/sess_outcome/outcome")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["state"], "enrolled");
+        assert_eq!(body["reason"], "device enrollment committed");
+        assert_eq!(body["device_id"], "dev_outcome");
+        assert_eq!(body["item"]["id"], item.id);
+        assert_eq!(body["item"]["context"]["sas"], "[redacted]");
+        assert_ne!(body["item"]["context"]["sas"], "SECRET-SAS");
+    }
+
 }

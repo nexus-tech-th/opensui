@@ -1938,8 +1938,15 @@ impl OrchestratorEngine {
         &self,
         session_id: &str,
         attempt_id: Option<&str>,
+        claimed_item: Option<AttentionItem>,
     ) {
-        if let Some(attention_id) = attempt_id {
+        if let Some(item) = claimed_item {
+            self.finish_pairing_enrollment_compensation(&item.id);
+            self.emit_ws(WsServerEvent::AttentionResolved {
+                attention_id: item.id.clone(),
+                item: Some(item),
+            });
+        } else if let Some(attention_id) = attempt_id {
             self.commit_pairing_enrollment_outcome(
                 attention_id,
                 session_id,
@@ -2277,7 +2284,7 @@ impl OrchestratorEngine {
                             let engine = Arc::clone(&outcome_engine);
                             Box::pin(async move {
                                 if outcome.enrolled {
-                                    engine.record_pairing_enrollment_consumed(&outcome.session_id, outcome.attempt_id.as_deref()).await;
+                                    engine.record_pairing_enrollment_consumed(&outcome.session_id, outcome.attempt_id.as_deref(), outcome.item).await;
                                 } else {
                                     engine.record_pairing_enrollment_failed(&outcome.session_id, outcome.attempt_id.as_deref(), "pairing could not be completed").await;
                                 }
@@ -8014,6 +8021,37 @@ mod turn_guard_tests {
     }
 
     #[tokio::test]
+    async fn second_pairing_approval_is_refused_after_first_atomic_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, thread) = turn_fixture(&tmp, providers).await;
+        let offer = engine
+            .pairing_engine
+            .create_session(opensui_connect::PairingSessionConfig::new(
+                &engine.environment_id,
+                "fp-atomic-approval",
+            ))
+            .unwrap();
+        async fn item(db: &Database, agent: &str, session: &str, device: &str) -> AttentionItem {
+            db.create_attention_item_with_context(agent,None,None,AttentionKind::DevicePairing,"Approve remote device pairing","summary",&["Approve pairing".into(),"Reject pairing".into()],Some(json!({"type":"device_pairing","pairing_session_id":session,"device_id":device,"device_label":"Phone","platform":"android","requested_scopes":["read-only"],"sas":"SAS"}))).await.unwrap()
+        }
+        let first = item(&db, &thread.agent_id, &offer.session_id, "dev_first").await;
+        let second = item(&db, &thread.agent_id, &offer.session_id, "dev_second").await;
+        let (_, siblings) = db
+            .resolve_device_pairing_attention_item(&first.id, json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap();
+        assert_eq!(siblings.len(), 1);
+        assert_eq!(siblings[0].id, second.id);
+        assert_eq!(siblings[0].resolution_payload.as_ref().unwrap()["cause"], "paired_elsewhere");
+        let err = db
+            .resolve_device_pairing_attention_item(&second.id, json!({"choice":"Approve pairing"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already resolved") || err.to_string().contains("another request for this session was approved"));
+    }
+
+    #[tokio::test]
     async fn enrollment_outcomes_commit_to_the_exact_attention_item() {
         let tmp = tempfile::tempdir().unwrap();
         let providers = ProviderRegistry::new();
@@ -8041,7 +8079,7 @@ mod turn_guard_tests {
         // Deliberately reverse enrollment order relative to approval order. Neither outcome may
         // select the newest/oldest approved sibling by session; each attempt owns its exact row.
         engine
-            .record_pairing_enrollment_consumed(&offer.session_id, Some(&second.id))
+            .record_pairing_enrollment_consumed(&offer.session_id, Some(&second.id), None)
             .await;
         engine
             .record_pairing_enrollment_failed(

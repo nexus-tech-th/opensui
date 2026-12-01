@@ -53,6 +53,9 @@ pub struct PairingEnrollmentOutcome {
     pub session_id: String,
     pub attempt_id: Option<String>,
     pub enrolled: bool,
+    /// Snapshot of the row claimed inside the atomic enrollment transaction, when this is a
+    /// successful pairing enrollment. Failure compensation has no winning success snapshot.
+    pub item: Option<opensui_protocol::AttentionItem>,
 }
 
 pub type PairingApprovalHandler = Arc<
@@ -90,6 +93,7 @@ impl Drop for EnrollmentOutcomeDropGuard {
             session_id: self.session_id.clone(),
             attempt_id: self.attempt_id.clone(),
             enrolled: false,
+            item: None,
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -758,6 +762,7 @@ async fn host_stream_task_inner(
             session_id: guard.session_id.clone(),
             attempt_id: guard.attempt_id.clone(),
             enrolled: true,
+            item: authenticated.enrollment_outcome_item.take(),
         })
         .await
         {
@@ -811,6 +816,7 @@ struct AuthenticatedDevice {
     device_id: String,
     enrollment_grant: Option<DeviceGrantV1>,
     enrollment_outcome_guard: Option<EnrollmentOutcomeDropGuard>,
+    enrollment_outcome_item: Option<opensui_protocol::AttentionItem>,
 }
 
 async fn authenticate_pairing_device(
@@ -882,9 +888,9 @@ async fn authenticate_pairing_device(
         return Err(ConnectError::PairingSasMismatch);
     }
     transport.verify_remote_fingerprint(&enrollment.new_device.key_fingerprint)?;
-    let device = config
+    let persisted = config
         .repository
-        .persist_trusted_device_enrollment(
+        .persist_trusted_device_enrollment_with_outcome(
             &enrollment.grant.device_id,
             enrollment.new_device.clone(),
             NewConnectSession {
@@ -897,12 +903,14 @@ async fn authenticate_pairing_device(
                 protocol_version: CONNECT_PROTOCOL_VERSION,
                 expires_at: None,
             },
+            pairing_attempt_id_for_outcome.as_deref(),
         )
         .await?;
     Ok(AuthenticatedDevice {
-        device_id: device.id,
+        device_id: persisted.device.id,
         enrollment_grant: Some(enrollment.grant),
         enrollment_outcome_guard: outcome_drop_guard,
+        enrollment_outcome_item: persisted.outcome_item,
     })
 }
 
@@ -967,6 +975,7 @@ async fn authenticate_reconnecting_device(
         device_id: device.id,
         enrollment_grant: None,
         enrollment_outcome_guard: None,
+        enrollment_outcome_item: None,
     })
 }
 

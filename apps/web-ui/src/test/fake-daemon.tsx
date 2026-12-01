@@ -779,6 +779,34 @@ export function createFakeDaemon() {
       return json({ resolved: true, attention_id: item.id });
     }
 
+    const pairingOutcomeRoute = /^\/api\/connect\/pairing\/([^/]+)\/outcome$/.exec(path);
+    if (pairingOutcomeRoute && call.method === 'GET') {
+      const sessionId = decodeURIComponent(pairingOutcomeRoute[1]);
+      const rows = data.attention.filter((item) => item.kind === 'DEVICE_PAIRING' && item.resolved_at && (item.context as Record<string, unknown> | null)?.pairing_session_id === sessionId);
+      const item = rows.find((candidate) => (candidate.resolution_payload as Record<string, unknown> | null)?.enrolled !== undefined)
+        ?? rows.find((candidate) => (candidate.resolution_payload as Record<string, unknown> | null)?.sibling !== true)
+        ?? rows[0]
+        ?? null;
+      const payload = item?.resolution_payload as Record<string, unknown> | null;
+      const state = !item ? 'pending'
+        : payload?.enrolled === true ? 'enrolled'
+          : payload?.enrolled === false ? (payload?.reason === 'the phone disconnected before pairing finished' || payload?.cause === 'disconnected' ? 'disconnected' : 'failed')
+            : payload?.choice === 'Reject pairing' ? 'rejected'
+              : payload?.expired === true ? 'expired'
+                : payload?.choice === 'Approve pairing' ? 'approved' : 'failed';
+      const publicItem = item ? {
+        ...item,
+        context: item.context && typeof item.context === 'object' ? { ...(item.context as Record<string, unknown>), sas: '[redacted]' } : item.context,
+      } : null;
+      return json({
+        session_id: sessionId,
+        state,
+        reason: payload?.reason ?? null,
+        device_id: (item?.context as Record<string, unknown> | null)?.device_id ?? null,
+        item: publicItem,
+      });
+    }
+
     switch (key) {
       case 'GET /health':
         return json({ status: 'ok', service: 'opensui-server', version: '0.1.0', auth_required: true });
