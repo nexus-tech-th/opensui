@@ -523,7 +523,7 @@ export function CommandPalette() {
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
-        className="card mx-auto mt-[12vh] flex w-full max-w-xl flex-col overflow-hidden p-0 shadow-2xl max-md:mt-0 max-md:h-dvh max-md:max-w-none max-md:rounded-none max-md:border-0 max-md:pt-[env(safe-area-inset-top)]"
+        className="card mx-auto mt-[12vh] flex w-full max-w-xl flex-col overflow-hidden p-0 shadow-2xl max-md:mt-0 max-md:h-dvh max-md:max-w-none max-md:rounded-none max-md:border-0 max-md:pt-[env(safe-area-inset-top)] max-md:pr-[env(safe-area-inset-right)] max-md:pl-[env(safe-area-inset-left)]"
       >
         <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-3 max-md:h-14 max-md:px-4">
           <Search className="size-4 shrink-0 text-ink-3" aria-hidden />

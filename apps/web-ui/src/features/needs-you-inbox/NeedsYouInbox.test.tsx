@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PrGuide } from '../../components/review/PrGuide';
 import { createDemoPendingChannelActions, createDemoProjects } from '../../lib/demo-data';
 import type { ForgePrGuideDto, SecretRequestDto } from '../../types/protocol';
@@ -381,6 +381,34 @@ describe('honest 60-second PR guide', () => {
 });
 
 describe('pull request decision hierarchy', () => {
+  it('keeps a settled PR visible with its success before removing it', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => json({ status: 'approved' }));
+
+    await renderInbox();
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+      await act(async () => {
+        for (let index = 0; index < 8; index += 1) await Promise.resolve();
+      });
+
+      const settled = screen.getByRole('article', { name: 'Pull request #7' });
+      expect(settled.dataset.settled).toBe('true');
+      expect(screen.getByRole('status').textContent).toContain('Approval recorded. This card is leaving Needs You.');
+      expect(screen.queryByRole('button', { name: 'Approve PR #7' })).toBeNull();
+
+      act(() => vi.advanceTimersByTime(1_799));
+      expect(screen.getByRole('article', { name: 'Pull request #7' })).toBeTruthy();
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByRole('article', { name: 'Pull request #7' })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('stacks approve and request-change actions on mobile with a clear gap', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];

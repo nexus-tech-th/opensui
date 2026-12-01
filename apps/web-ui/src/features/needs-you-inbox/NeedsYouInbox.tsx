@@ -3,6 +3,7 @@ import {
   ArrowUpRight,
   Bell,
   BellRing,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   CircleAlert,
@@ -32,11 +33,11 @@ import { api, ApiError } from '../../lib/api';
 import { isExternalUrlAllowed, openExternalUrl } from '../../lib/tauri';
 import { isPairingApprovalItem } from '../../lib/pairing';
 import { useWorkspace } from '../../state/workspace';
-import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, SecretRequestDto } from '../../types/protocol';
+import type { Agent, AttentionItem, AttentionKind, ForgePrSummaryDto, ForgeReviewDecision, SecretRequestDto } from '../../types/protocol';
 import { PairingApprovalDetails } from '../connect/PairingApprovalDetails';
 import { SecretRequestCard } from './SecretRequestCard';
-import { InboxLineActionCard } from './InboxLineActionCard';
 import { usePendingLineActions } from '../projects/line-actions';
+import { LineActionCard } from '../projects/LineActionCard';
 import './needs-you-inbox.css';
 
 const kindMeta: Record<AttentionKind, { icon: typeof Bell; label: string; tone: Tone }> = {
@@ -170,7 +171,7 @@ function prChecksLabel(checks: string): string {
 }
 
 
-function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
+function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: ForgePrSummaryDto; settledDecision?: ForgeReviewDecision; onDecisionSettled: (decision: ForgeReviewDecision) => void }) {
   const { state, loadPrGuide, setPrGuide, notify } = useWorkspace();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -192,7 +193,7 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
   };
 
   return (
-    <article className="card inbox-card overflow-hidden" aria-label={`Pull request #${pr.number}`} data-inbox-card={`pr:${pr.id}`} tabIndex={-1}>
+    <article className="card inbox-card overflow-hidden" aria-label={`Pull request #${pr.number}`} data-inbox-card={`pr:${pr.id}`} data-settled={settledDecision ? 'true' : undefined} tabIndex={-1}>
       <div className="p-3.5">
         <div className="flex items-start gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
@@ -237,11 +238,20 @@ function PullRequestCard({ pr }: { pr: ForgePrSummaryDto }) {
         )}
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <PrDecision pr={pr} />
-          <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} aria-controls={open ? guidePanelId : undefined} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
-            {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-            {REVIEW_GUIDE_LABEL}
-          </button>
+          {settledDecision ? (
+            <div role="status" className="flex min-h-11 w-full items-center gap-2 rounded-xl bg-good-soft px-3 py-2 text-[13px] font-medium text-good">
+              <CheckCircle2 className="size-4 shrink-0" />
+              <span>{settledDecision === 'approve' ? 'Approval recorded.' : 'Change request recorded.'} This card is leaving Needs You.</span>
+            </div>
+          ) : (
+            <>
+              <PrDecision pr={pr} onSettled={onDecisionSettled} />
+              <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} aria-controls={open ? guidePanelId : undefined} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
+                {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+                {REVIEW_GUIDE_LABEL}
+              </button>
+            </>
+          )}
         </div>
       </div>
     </article>
@@ -602,6 +612,26 @@ export function NeedsYouInbox() {
   const [secretRequestsLoading, setSecretRequestsLoading] = useState(false);
   const [secretReloadNonce, setSecretReloadNonce] = useState(0);
   const [fulfilledReceipts, setFulfilledReceipts] = useState<Record<string, SecretRequestDto>>({});
+  const [settledPrs, setSettledPrs] = useState<Record<string, ForgeReviewDecision>>({});
+  const settledPrTimers = useRef(new Map<string, number>());
+
+  useEffect(() => () => {
+    for (const timer of settledPrTimers.current.values()) window.clearTimeout(timer);
+  }, []);
+
+  const markPrSettled = (prId: string, decision: ForgeReviewDecision) => {
+    setSettledPrs((current) => ({ ...current, [prId]: decision }));
+    const timers = settledPrTimers.current;
+    window.clearTimeout(timers.get(prId));
+    timers.set(prId, window.setTimeout(() => {
+      timers.delete(prId);
+      setSettledPrs((current) => {
+        const next = { ...current };
+        delete next[prId];
+        return next;
+      });
+    }, 1_800));
+  };
 
   const openItems = sortAttention(state.attention.filter((item) => !item.resolved_at));
   const attentionVersion = state.attention.map((item) => `${item.id}:${item.resolved_at ?? 'open'}`).join('|');
@@ -703,12 +733,13 @@ export function NeedsYouInbox() {
   const filteredAttention = dedupedOpenItems.filter((item) => filter === 'all' || attentionFilterKind(item) === filter);
   const filteredLineActions = lineActions.actions.filter(() => filter === 'all' || filter === 'approvals');
   const filteredSecrets = visibleSecretCards.filter(() => filter === 'all' || filter === 'secrets');
-  const openPrs = state.forgePrs
-    .filter((pr) => isOpenPrStatus(pr.status))
+  const openPrs = state.forgePrs.filter((pr) => isOpenPrStatus(pr.status));
+  const visiblePrs = state.forgePrs
+    .filter((pr) => isOpenPrStatus(pr.status) || settledPrs[pr.id])
     .map((pr, index) => ({ pr, index }))
     .sort((a, b) => prUrgencyRank(a.pr) - prUrgencyRank(b.pr) || a.index - b.index)
     .map((entry) => entry.pr);
-  const filteredPrs = openPrs.filter(() => filter === 'all' || filter === 'prs');
+  const filteredPrs = visiblePrs.filter(() => filter === 'all' || filter === 'prs');
 
   const secretAttentionCount = dedupedOpenItems.filter((item) => attentionFilterKind(item) === 'secrets').length;
   const prAttentionCount = dedupedOpenItems.filter((item) => attentionFilterKind(item) === 'prs').length;
@@ -723,7 +754,7 @@ export function NeedsYouInbox() {
   const waitingCount = counts.all;
   const waitingVisibleCount = filteredAttention.length + filteredSecrets.length + filteredLineActions.length;
   const visibleCount = waitingVisibleCount + filteredPrs.length;
-  const anyCardsIncludingReceipts = waitingCount + receiptSecrets.length;
+  const anyCardsIncludingReceipts = waitingCount + receiptSecrets.length + Object.keys(settledPrs).length;
   const unknown = Boolean(state.panelErrors.attention || state.panelErrors.forge || secretLoadError || lineActions.error);
   const split = filteredPrs.length > 0 && waitingVisibleCount > 0;
   const visibleCardIds = [
@@ -801,13 +832,14 @@ export function NeedsYouInbox() {
           <section className="flex min-w-0 flex-col gap-3">
             <h2 className="eyebrow">Waiting on you</h2>
             {filteredLineActions.map((action) => (
-              <InboxLineActionCard
+              <LineActionCard
                 key={action.id}
                 action={action}
                 projects={lineActions.projects}
                 busy={lineActions.resolvingId !== null}
                 resolving={lineActions.resolvingId === action.id}
                 agent={state.agents.find((agent) => agent.id === action.agent_id)}
+                inbox
                 onResolve={lineActions.resolve}
               />
             ))}
@@ -829,7 +861,7 @@ export function NeedsYouInbox() {
         {filteredPrs.length > 0 && (
           <section className="flex min-w-0 flex-col gap-3">
             <h2 className="eyebrow">Tracked pull requests</h2>
-            {filteredPrs.map((pr) => <PullRequestCard key={pr.id} pr={pr} />)}
+            {filteredPrs.map((pr) => <PullRequestCard key={pr.id} pr={pr} settledDecision={settledPrs[pr.id]} onDecisionSettled={(decision) => markPrSettled(pr.id, decision)} />)}
           </section>
         )}
       </div>

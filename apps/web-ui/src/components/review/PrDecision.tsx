@@ -38,7 +38,7 @@ export function reviewDecisionCaution(pr: ForgePrSummaryDto): { message: string;
 }
 
 /** Approve or request changes on exactly one pull request, identified by its id. */
-export function PrDecision({ pr }: { pr: ForgePrSummaryDto }) {
+export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled?: (decision: ForgeReviewDecision) => void }) {
   const { state, reviewPullRequest } = useWorkspace();
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState('');
@@ -66,6 +66,7 @@ export function PrDecision({ pr }: { pr: ForgePrSummaryDto }) {
       setFeedback(ok
         ? { tone: 'success', message: decision === 'approve' ? 'Approval recorded.' : 'Change request recorded.' }
         : { tone: 'error', message: 'The review was not recorded. Try again.' });
+      if (ok) onSettled?.(decision);
       return ok;
     } finally {
       setPendingDecision(null);
