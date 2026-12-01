@@ -1694,11 +1694,18 @@ impl StreamingRedactor {
                 initial_literal_state = self
                     .literal_automaton
                     .scan_byte(initial_literal_state, byte);
+                scanned_line_bytes += 1;
             }
             for &byte in &self.pending.as_bytes()[..line_end] {
                 initial_literal_state = self
                     .literal_automaton
                     .scan_byte(initial_literal_state, byte);
+                scanned_line_bytes += 1;
+            }
+            if initial_literal_uncertain
+                && scanned_line_bytes >= self.literal_automaton.max_pattern_len
+            {
+                initial_literal_uncertain = false;
             }
         }
         let scan_absolute_end = self.line_context.len() + line_end;
@@ -4578,6 +4585,40 @@ SECRETKEYMATERIAL123456
                 );
             }
         }
+    }
+
+    #[test]
+    fn registry_mutation_clears_pem_checkpoint_uncertainty_in_emitted_prefix() {
+        let begin = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        let prefix_len = INPUT_HISTORY_BYTES + 8 * 1024;
+        let input = format!(
+            "\n{}{begin}\nbody\n{end}\nafter\n",
+            "x".repeat(prefix_len)
+        );
+        let begin_pos = input.find(begin).expect("begin position");
+        let mutation_pos = begin_pos - 2 * 1024;
+        assert!(mutation_pos > INPUT_HISTORY_BYTES + 1);
+
+        let reg = RedactionRegistry::new();
+        let mut redactor = StreamingRedactor::new(reg.clone());
+        let mut out = redactor.push(&input[..mutation_pos]);
+        reg.register_secret("UNRELATED-MUTATION-LITERAL-999");
+        let mut pos = mutation_pos;
+        while pos < input.len() {
+            let next = (pos + 1024).min(input.len());
+            out.push_str(&redactor.push(&input[pos..next]));
+            pos = next;
+        }
+        out.push_str(&redactor.finish());
+
+        let reference_reg = RedactionRegistry::new();
+        reference_reg.register_secret("UNRELATED-MUTATION-LITERAL-999");
+        assert_eq!(out, reference_reg.redact_text(&input));
+        assert_eq!(
+            out,
+            format!("\n{}[REDACTED_SECRET]\nafter\n", "x".repeat(prefix_len))
+        );
     }
 
     #[test]
