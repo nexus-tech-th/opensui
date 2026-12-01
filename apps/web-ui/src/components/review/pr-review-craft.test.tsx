@@ -22,6 +22,7 @@ async function renderLive(ui: React.ReactNode) {
 function guideFixture(overrides: Record<string, unknown> = {}): ForgePrGuideDto & Record<string, unknown> {
   return {
     pr_id: 'pr_live_7',
+    head_sha: 'head-live-7',
     summary: 'A focused parser change.',
     risk_level: 'low',
     estimated_review_seconds: 45,

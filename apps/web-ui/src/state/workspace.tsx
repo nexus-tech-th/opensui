@@ -13,6 +13,7 @@ import { ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from '../li
 import { flushOfflineOutbox } from '../lib/offline-outbox';
 import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, TAURI_EVENT_OPEN_ROUTE, useTauriEvent } from '../lib/tauri';
 import { isInternalHashRoute } from '../lib/router';
+import { verifiableHeadsMatch } from '../lib/pr-guide-head';
 import {
   createDemoContextPack,
   createDemoForgePrGuide,
@@ -209,7 +210,7 @@ interface WorkspaceContextValue {
   revokeDevice: (deviceId: string) => Promise<boolean>;
   loadPrGuide: (prId: string, force?: boolean) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto) => void;
-  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string) => Promise<boolean>;
+  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidenceHeadSha?: string | null) => Promise<boolean>;
   previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
   scanKnowledge: (repoPath: string) => Promise<KnowledgeScanResultDto | null>;
   createContextPack: (input: ContextPackRequest) => Promise<ContextPackResultDto | null>;
@@ -1731,7 +1732,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const loadPrGuide = useCallback(
     async (prId: string, force = false): Promise<ForgePrGuideDto | null> => {
       const cached = stateRef.current.prGuidesById[prId];
-      if (cached && !force) return cached;
+      const currentHead = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.head_sha;
+      if (cached && !force && verifiableHeadsMatch(cached.head_sha, currentHead)) return cached;
       try {
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
         dispatch({ type: 'set-pr-guide', guide });
@@ -1745,7 +1747,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const reviewPullRequest = useCallback(
-    async (prId: string, decision: ForgeReviewDecision, comment?: string) => {
+    async (prId: string, decision: ForgeReviewDecision, comment?: string, evidenceHeadSha?: string | null) => {
       const pr = stateRef.current.forgePrs.find((item) => item.id === prId);
       if (!pr) {
         notify('That pull request is no longer tracked.', 'error');
@@ -1758,16 +1760,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         const live = isLive();
         if (live) {
           try {
+            const observedHeadSha = evidenceHeadSha === undefined ? pr.head_sha ?? null : evidenceHeadSha;
             const reply = await api.reviewForgePr(prId, {
               decision,
               comment: comment?.trim() || undefined,
-              expected_head_sha: pr.head_sha ?? null,
+              expected_head_sha: observedHeadSha,
             });
             if (reply?.status === 'approved' || reply?.status === 'changes_requested') reviewDecision = reply.status;
             ownerReviewedHeadSha = reply?.owner_reviewed_head_sha;
             ownerReviewedAt = reply?.owner_reviewed_at;
           } catch (error) {
-            if (error instanceof ApiError && error.status === 409) void retryPanel('forge');
+            if (error instanceof ApiError && error.status === 409) {
+              const hadCachedGuide = Boolean(stateRef.current.prGuidesById[prId]);
+              void (async () => {
+                await retryPanel('forge');
+                if (hadCachedGuide) await loadPrGuide(prId, true);
+              })();
+            }
             fail(`Review of #${pr.number} was not recorded`, error);
             return false;
           }
@@ -1789,7 +1798,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return true;
       });
     },
-    [allocatePanelMutationEpoch, fail, notify, retryPanel, runExclusive],
+    [allocatePanelMutationEpoch, fail, loadPrGuide, notify, retryPanel, runExclusive],
   );
 
   const previewRoute = useCallback(

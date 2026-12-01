@@ -1551,7 +1551,7 @@ const demoLoginGuideEvidence = {
   evidence_state: 'diff_grounded',
   coverage_complete: true,
   coverage: { changed_files: 4, covered_files: 4, generated_excluded: 0 },
-  head_sha: '7c1e9a4d2b',
+  head_sha: 'demo-head-login-42',
   diff_hunks: [
     {
       path: 'feature/auth/LoginViewModel.kt',
@@ -1623,7 +1623,7 @@ const demoCiGuideEvidence = {
   evidence_state: 'diff_grounded',
   coverage_complete: true,
   coverage: { changed_files: 2, covered_files: 2, generated_excluded: 0 },
-  head_sha: 'b3d0f12e88',
+  head_sha: 'demo-head-ci-43',
   diff_hunks: [
     {
       path: 'gradle/wrapper/gradle-wrapper.properties',

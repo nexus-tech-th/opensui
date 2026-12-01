@@ -802,6 +802,7 @@ export interface ForgePrWalkthroughStepDto {
 
 export interface ForgePrGuideDto {
   pr_id: string;
+  head_sha: string;
   summary: string;
   risk_level: string;
   estimated_review_seconds: number;

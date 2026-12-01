@@ -37,8 +37,24 @@ export function reviewDecisionCaution(pr: ForgePrSummaryDto): { message: string;
   return null;
 }
 
+interface PrDecisionProps {
+  pr: ForgePrSummaryDto;
+  onSettled?: (decision: ForgeReviewDecision) => void;
+  evidenceHeadSha?: string | null;
+  staleEvidence?: boolean;
+  onReloadEvidence?: () => void;
+  evidenceReloading?: boolean;
+}
+
 /** Approve or request changes on exactly one pull request, identified by its id. */
-export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled?: (decision: ForgeReviewDecision) => void }) {
+export function PrDecision({
+  pr,
+  onSettled,
+  evidenceHeadSha,
+  staleEvidence = false,
+  onReloadEvidence,
+  evidenceReloading = false,
+}: PrDecisionProps) {
   const { state, reviewPullRequest } = useWorkspace();
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState('');
@@ -48,9 +64,29 @@ export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled
   const wasCommenting = useRef(false);
   const cautionId = useId();
   const feedbackId = useId();
+  const staleEvidenceId = useId();
   const busy = Boolean(state.busy[`pr:${pr.id}`]) || pendingDecision !== null;
+  const controlsDisabled = busy || staleEvidence;
   const caution = reviewDecisionCaution(pr);
-  const describedBy = [caution ? cautionId : null, feedback ? feedbackId : null].filter(Boolean).join(' ') || undefined;
+  const describedBy = [
+    caution ? cautionId : null,
+    feedback ? feedbackId : null,
+    staleEvidence ? staleEvidenceId : null,
+  ].filter(Boolean).join(' ') || undefined;
+  const staleEvidenceNotice = staleEvidence ? (
+    <div id={staleEvidenceId} className="flex w-full flex-col gap-2 rounded-xl bg-warn-soft px-2.5 py-2 text-xs font-medium text-warn">
+      <div className="flex items-start gap-1.5">
+        <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+        <span>New commits since this guide was generated.</span>
+      </div>
+      {onReloadEvidence && (
+        <button type="button" disabled={evidenceReloading} onClick={onReloadEvidence} className="outline-button min-h-11 w-full bg-surface text-xs">
+          {evidenceReloading ? <Loader2 className="size-4 animate-spin" /> : null}
+          {evidenceReloading ? 'Reloading guide…' : 'Reload guide'}
+        </button>
+      )}
+    </div>
+  ) : null;
 
   useEffect(() => {
     if (!commenting && wasCommenting.current) requestButtonRef.current?.focus();
@@ -58,11 +94,11 @@ export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled
   }, [commenting]);
 
   const submitDecision = async (decision: ForgeReviewDecision, note?: string): Promise<boolean> => {
-    if (busy) return false;
+    if (controlsDisabled) return false;
     setPendingDecision(decision);
     setFeedback(null);
     try {
-      const ok = await reviewPullRequest(pr.id, decision, note);
+      const ok = await reviewPullRequest(pr.id, decision, note, evidenceHeadSha);
       setFeedback(ok
         ? { tone: 'success', message: decision === 'approve' ? 'Approval recorded.' : 'Change request recorded.' }
         : { tone: 'error', message: 'The review was not recorded. Try again.' });
@@ -104,8 +140,9 @@ export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled
             className="field min-h-20 resize-y"
           />
         </label>
+        {staleEvidenceNotice}
         <div className="mt-2 flex flex-wrap gap-2">
-          <button type="submit" disabled={busy} className="danger-solid min-h-11">
+          <button type="submit" disabled={controlsDisabled} className="danger-solid min-h-11">
             {busy ? <Loader2 className="size-4 animate-spin" /> : null}
             {busy ? 'Sending…' : 'Send change request'}
           </button>
@@ -124,6 +161,7 @@ export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled
 
   return (
     <div className="flex w-full min-w-0 flex-col gap-2 sm:w-auto">
+      {staleEvidenceNotice}
       {caution && (
         <p id={cautionId} className={`flex items-start gap-1.5 rounded-lg px-2.5 py-2 text-xs leading-snug sm:max-w-md ${caution.tone === 'bad' ? 'bg-bad-soft text-bad' : 'bg-warn-soft text-warn'}`}>
           <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
@@ -133,7 +171,7 @@ export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled
       <div className="flex w-full min-w-0 flex-col gap-2.5 sm:w-auto sm:flex-row">
         <button
           type="button"
-          disabled={busy}
+          disabled={controlsDisabled}
           aria-describedby={describedBy}
           onClick={() => void submitDecision('approve')}
           className="cute-button min-h-11 justify-center"
@@ -144,7 +182,7 @@ export function PrDecision({ pr, onSettled }: { pr: ForgePrSummaryDto; onSettled
         <button
           ref={requestButtonRef}
           type="button"
-          disabled={busy}
+          disabled={controlsDisabled}
           aria-describedby={describedBy}
           onClick={() => setCommenting(true)}
           className="outline-button min-h-11 justify-center"

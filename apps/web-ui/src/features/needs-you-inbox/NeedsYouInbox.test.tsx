@@ -387,6 +387,22 @@ describe('pull request decision hierarchy', () => {
     });
   }
 
+  function guideAtHead(headSha: string, summary: string): ForgePrGuideDto & Record<string, unknown> {
+    return {
+      pr_id: 'pr_live_7',
+      head_sha: headSha,
+      summary,
+      risk_level: 'low',
+      estimated_review_seconds: 45,
+      walkthrough_steps: [
+        { order: 1, title: 'Inspect the behavioral hotspot', file_path: 'src/parser.ts', explanation: 'Check the exact changed behavior.', risk_note: null },
+      ],
+      status: 'ready',
+      coverage_complete: true,
+      evidence_state: 'diff_grounded',
+    } as ForgePrGuideDto & Record<string, unknown>;
+  }
+
   function recordReviewDecision(decision: 'approved' | 'changes_requested') {
     daemon.data.forgePrs = daemon.data.forgePrs.map((pr) => ({
       ...pr,
@@ -403,6 +419,133 @@ describe('pull request decision hierarchy', () => {
       owner_reviewed_at: NOW,
     });
   }
+
+  it('disables decisions for a stale guide until reload, then sends the reloaded head', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven');
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(currentGuide));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
+      const reviewedHead = daemon.data.forgePrs[0].head_sha;
+      daemon.data.forgePrs = daemon.data.forgePrs.map((pr) => ({
+        ...pr,
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: reviewedHead,
+        owner_reviewed_at: NOW,
+      }));
+      return json({
+        status: 'approved',
+        owner_review_decision: 'approved',
+        owner_reviewed_head_sha: reviewedHead,
+        owner_reviewed_at: NOW,
+      });
+    });
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false);
+
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    await act(async () => harness.value().refreshWorkspace());
+
+    expect(await screen.findByText('New commits since this guide was generated.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Request changes' }) as HTMLButtonElement).disabled).toBe(true);
+
+    currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight');
+    fireEvent.click(screen.getByRole('button', { name: 'Reload guide' }));
+    expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+    await flushReviewMutation();
+    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({
+      decision: 'approve',
+      expected_head_sha: 'head-live-8',
+    });
+  });
+
+  it('does not reuse a cached prior-head guide when the panel is reopened', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven');
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(currentGuide));
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
+
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight');
+    await act(async () => harness.value().refreshWorkspace());
+    expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
+    expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(2);
+    expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-8');
+  });
+
+  it('keeps card-only decisions bound to the rendered head even when a closed guide is stale', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => recordReviewDecision('approved'));
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
+
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    await act(async () => harness.value().refreshWorkspace());
+    expect(screen.queryByText('New commits since this guide was generated.')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+    await flushReviewMutation();
+    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({
+      decision: 'approve',
+      expected_head_sha: 'head-live-8',
+    });
+  });
+
+  it('sends the displayed guide head and refreshes that guide after a head conflict', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven');
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(currentGuide));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
+      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+      currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight');
+      return json({
+        error: 'forge_pr_head_conflict',
+        message: 'Pull request head moved while the review was being recorded. The daemon is now at head-live-8; refresh the card before deciding.',
+        expected_head_sha: 'head-live-7',
+        current_head_sha: 'head-live-8',
+      }, 409);
+    });
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+
+    await waitFor(() => expect(harness.value().state.forgePrs[0].head_sha).toBe('head-live-8'));
+    await waitFor(() => expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-8'));
+    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({
+      decision: 'approve',
+      expected_head_sha: 'head-live-7',
+    });
+    expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(2);
+    expect(harness.value().state.forgePrs[0].owner_review_decision).toBeNull();
+    expect(harness.value().state.forgePrs[0].owner_reviewed_head_sha).toBeNull();
+  });
 
   it('keeps approval settled through the timer and a live refresh', async () => {
     daemon.data.attention = [];

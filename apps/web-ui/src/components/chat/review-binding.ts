@@ -1,4 +1,5 @@
-import type { AttentionItem, ForgePrSummaryDto } from '../../types/protocol';
+import { verifiableHeadsMatch } from '../../lib/pr-guide-head';
+import type { AttentionItem, ForgePrGuideDto, ForgePrSummaryDto } from '../../types/protocol';
 
 /**
  * What an in-chat review card is allowed to approve. It binds only through an explicit id in the
@@ -29,6 +30,12 @@ function normalizedSha(value: string | null | undefined): string | null {
   // Manual tracking can use the backend's placeholder before the first provider sync; it is
   // not a verifiable head and therefore cannot scope an owner decision.
   return sha && sha.toLowerCase() !== 'unknown' ? sha : null;
+}
+
+export function guideEvidenceMatchesPr(guide: ForgePrGuideDto, pr: ForgePrSummaryDto): boolean {
+  const guideHead = guide.head_sha?.trim();
+  const prHead = pr.head_sha?.trim();
+  return verifiableHeadsMatch(guideHead, prHead);
 }
 
 export function ownerDecisionFor(pr: ForgePrSummaryDto): OwnerReviewDecision | null {

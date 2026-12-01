@@ -61,6 +61,7 @@ function embeddedGuide(receipt: unknown, prId: string): ForgePrGuideDto | null {
   const record = candidate as Record<string, unknown>;
   const base: ForgePrGuideDto = {
     pr_id: prId,
+    head_sha: '',
     summary: '',
     risk_level: 'unknown',
     estimated_review_seconds: 60,

@@ -22,7 +22,7 @@ import {
 import { DropletView } from '../../components/sui-droplet-3d';
 import { PrDecision } from '../../components/review/PrDecision';
 import { PrGuide } from '../../components/review/PrGuide';
-import { isPrAwaitingOwnerDecision, ownerDecisionFor, ownerDecisionHeadState } from '../../components/chat/review-binding';
+import { guideEvidenceMatchesPr, isPrAwaitingOwnerDecision, ownerDecisionFor, ownerDecisionHeadState } from '../../components/chat/review-binding';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { Markdown } from '../../components/ui/Markdown';
 import { PanelError } from '../../components/ui/PanelError';
@@ -176,6 +176,8 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const guide = state.prGuidesById[pr.id];
+  const displayedGuide = open ? guide : undefined;
+  const displayedGuideStale = Boolean(displayedGuide && !guideEvidenceMatchesPr(displayedGuide, pr));
   const guidePanelId = `pr-guide-panel-${pr.id}`;
   const canOpenExternally = Boolean(pr.url && isExternalUrlAllowed(pr.url));
   const ownerHeadState = ownerDecisionHeadState(pr);
@@ -188,17 +190,19 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
         ? 'The current head is unknown — review the latest commits before deciding.'
         : null;
 
+  const reloadGuide = async () => {
+    setLoading(true);
+    try {
+      await loadPrGuide(pr.id, true);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const toggleGuide = async () => {
     const opening = !open;
     setOpen(opening);
-    if (opening && !guide) {
-      setLoading(true);
-      try {
-        await loadPrGuide(pr.id);
-      } finally {
-        setLoading(false);
-      }
-    }
+    if (opening && (!guide || !guideEvidenceMatchesPr(guide, pr))) await reloadGuide();
   };
 
   return (
@@ -259,7 +263,14 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
             </div>
           ) : (
             <>
-              <PrDecision pr={pr} onSettled={onDecisionSettled} />
+              <PrDecision
+                pr={pr}
+                onSettled={onDecisionSettled}
+                evidenceHeadSha={displayedGuide?.head_sha}
+                staleEvidence={displayedGuideStale}
+                onReloadEvidence={displayedGuideStale ? () => void reloadGuide() : undefined}
+                evidenceReloading={loading}
+              />
               <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} aria-controls={open ? guidePanelId : undefined} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
                 {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
                 {REVIEW_GUIDE_LABEL}
