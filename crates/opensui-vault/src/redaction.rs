@@ -767,18 +767,6 @@ struct DeferredPemBegin {
     nested_in_same_line: bool,
     begin_abs: usize,
     scan_pos: usize,
-    initial_literal_state: usize,
-    literal_state: usize,
-}
-
-/// Resolution state for registered literals adjacent to, or crossing out of, an
-/// exact PEM END line. `component_end` is the absolute end of the redaction component
-/// already represented by the PEM marker.
-#[derive(Debug, Clone)]
-struct PemEndLiteralGuard {
-    boundary_pos: usize,
-    scan_pos: usize,
-    component_end: usize,
     literal_state: usize,
 }
 
@@ -801,16 +789,11 @@ pub struct StreamingRedactor {
     pem_body_consumed_bytes: usize,
     pem_end_pos: usize,
     pem_end_invalid: bool,
-    /// Independent registered-literal automaton state fed with every PEM body byte,
-    /// initialized at the end of the BEGIN line. Unlike the bounded body tail, this
-    /// state is never truncated, so a literal crossing the exact END line can be
-    /// resolved without retaining the whole key body.
-    pem_literal_state: usize,
-    /// Literal state immediately before the first line-ending byte of the exact END
-    /// line. That position is the reference PEM span end.
-    pem_end_literal_state: Option<usize>,
     pem_begin_deferral: Option<DeferredPemBegin>,
-    pem_end_literal_guard: Option<PemEndLiteralGuard>,
+    /// Whether the current output/input seam is the end of a redaction component.
+    /// Adjacent or overlapping spans at that frontier merge into the already emitted
+    /// marker instead of producing a second marker.
+    output_seam_redacted: bool,
     /// Permanent fail-closed state entered by the 64 KiB triggered-line cap.
     permanent_redaction: bool,
     literal_automaton: Arc<LiteralAutomaton>,
@@ -889,10 +872,8 @@ impl StreamingRedactor {
             pem_body_consumed_bytes: 0,
             pem_end_pos: 0,
             pem_end_invalid: false,
-            pem_literal_state: 0,
-            pem_end_literal_state: None,
             pem_begin_deferral: None,
-            pem_end_literal_guard: None,
+            output_seam_redacted: false,
             permanent_redaction: false,
             literal_automaton,
             literal_state: 0,
@@ -941,13 +922,6 @@ impl StreamingRedactor {
                 }
                 continue;
             }
-            if self.pem_end_literal_guard.is_some() {
-                self.advance_pem_end_literal_guard(false);
-                if self.pem_end_literal_guard.is_some() {
-                    break;
-                }
-                continue;
-            }
             if self.consume_pem_begin(&mut out) {
                 continue;
             }
@@ -963,15 +937,29 @@ impl StreamingRedactor {
 
     pub fn finish(&mut self) -> String {
         let mut out = String::new();
-        if self.pem_begin_deferral.is_some() {
-            self.advance_pem_begin_deferral(&mut out, true);
-        }
-        if self.pem_permanent || self.pem_expected_end_line.is_some() || self.permanent_redaction {
-            self.clear_pending();
-            return out;
-        }
-        if self.pem_end_literal_guard.is_some() {
-            self.advance_pem_end_literal_guard(true);
+        loop {
+            if self.pem_begin_deferral.is_some() {
+                self.advance_pem_begin_deferral(&mut out, true);
+                if self.pem_begin_deferral.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if self.pem_permanent || self.permanent_redaction {
+                self.clear_pending();
+                return out;
+            }
+            if self.pem_expected_end_line.is_some() {
+                if self.consume_pem_line() {
+                    continue;
+                }
+                self.clear_pending();
+                return out;
+            }
+            if self.consume_pem_begin(&mut out) {
+                continue;
+            }
+            break;
         }
         let end = self.pending.len();
         let safe_end = self.safe_cut(end, end);
@@ -1077,7 +1065,6 @@ impl StreamingRedactor {
         self.pem_begin_positions.clear();
         self.pem_begin_matcher = NestedPemBeginMatcher::default();
         self.pem_begin_deferral = None;
-        self.pem_end_literal_guard = None;
         self.line_end_cache = None;
         self.cap_checked_end = None;
         self.boundary_prefix_state = None;
@@ -1249,8 +1236,6 @@ impl StreamingRedactor {
         self.pem_body_consumed_bytes = 0;
         self.pem_end_pos = 0;
         self.pem_end_invalid = false;
-        self.pem_literal_state = 0;
-        self.pem_end_literal_state = None;
     }
 
     fn start_pem_body_recognizer(&mut self) {
@@ -1266,7 +1251,6 @@ impl StreamingRedactor {
         if !self.pem_body_recognizer_open || self.pem_expected_end_line.is_none() {
             return;
         }
-        let literal = self.literal_automaton.clone();
         if matches!(byte, b'\n' | b'\r') {
             let expected_len = self
                 .pem_expected_end_line
@@ -1275,13 +1259,8 @@ impl StreamingRedactor {
                 .len();
             if !self.pem_end_invalid && self.pem_end_pos == expected_len {
                 self.pem_exact_end_content_end = Some(self.pem_body_fed_bytes);
-                // The reference PEM span ends before this CR/LF byte. Snapshot the
-                // independent literal state there so bytes after the block can be
-                // classified without retaining any of the PEM body.
-                self.pem_end_literal_state = Some(self.pem_literal_state);
                 self.pem_body_recognizer_open = false;
             }
-            self.pem_literal_state = literal.scan_byte(self.pem_literal_state, byte);
             self.pem_body_fed_bytes += 1;
             self.pem_end_pos = 0;
             self.pem_end_invalid = false;
@@ -1306,7 +1285,6 @@ impl StreamingRedactor {
                 self.pem_end_invalid = true;
             }
         }
-        self.pem_literal_state = literal.scan_byte(self.pem_literal_state, byte);
         self.pem_body_fed_bytes += 1;
     }
 
@@ -1386,7 +1364,7 @@ impl StreamingRedactor {
         let scan_end = floor_char_boundary(&self.pending, scan_end);
         let context_len = self.line_context.len();
         let combined = format!("{}{}", self.line_context, &self.pending[..scan_end]);
-        let spans = merge_redaction_spans(self.registry.redaction_spans(&combined));
+        let spans = merge_redaction_spans(self.streaming_redaction_spans(&combined));
         let begin_combined = context_len + deferred.begin;
         let component_start = spans.iter().find_map(|(start, end)| {
             (*start <= begin_combined && *end >= begin_combined).then_some(*start)
@@ -1396,8 +1374,9 @@ impl StreamingRedactor {
         } else {
             self.safe_cut_with_active_literal(deferred.begin, deferred.line_end, false)
         };
+        let suppress_marker = self.seam_component_covers(deferred.begin, scan_end);
         let mut emission = self.redact_pending_prefix(safe_begin);
-        if !emission.ends_with("[REDACTED_SECRET]") {
+        if !suppress_marker && !emission.ends_with("[REDACTED_SECRET]") {
             emission.push_str("[REDACTED_SECRET]");
         }
         self.drain_pending((deferred.line_end - safe_begin).min(self.pending.len()));
@@ -1408,61 +1387,11 @@ impl StreamingRedactor {
         } else {
             self.pem_expected_end_line = Some(format!("-----END {}-----", deferred.label));
             self.start_pem_body_recognizer();
-            self.pem_literal_state = deferred.initial_literal_state;
             self.feed_pending_pem_body_bytes();
         }
         self.line_context.clear();
+        self.output_seam_redacted = true;
         out.push_str(&emission);
-    }
-
-    /// Scan post-END bytes against the literal state captured at the reference PEM
-    /// span end. Connected complete literals extend the already emitted PEM marker
-    /// and are dropped; unrelated or disproven bytes remain pending for the ordinary
-    /// streaming pipeline.
-    fn advance_pem_end_literal_guard(&mut self, end_of_input: bool) {
-        let Some(mut guard) = self.pem_end_literal_guard.take() else {
-            return;
-        };
-        let machine = self.literal_automaton.clone();
-        while guard.scan_pos < self.input_pos {
-            let idx = guard.scan_pos.saturating_sub(self.pending_start_pos);
-            if idx >= self.pending.len() {
-                break;
-            }
-            let byte = self.pending.as_bytes()[idx];
-            guard.scan_pos += 1;
-            guard.literal_state = machine.scan_byte(guard.literal_state, byte);
-            let pos = guard.scan_pos;
-            let complete_len = machine.nodes[guard.literal_state].output_len;
-            if complete_len > 0 {
-                let start = pos - complete_len;
-                if start <= guard.component_end && pos > guard.component_end {
-                    guard.component_end = pos;
-                }
-            }
-        }
-
-        // Proven bytes are part of the PEM marker even when a later overlapping
-        // literal is still unresolved. Drop them incrementally so a chain of
-        // overlapping secrets cannot grow `pending` without bound.
-        let proven_len = guard
-            .component_end
-            .saturating_sub(self.pending_start_pos)
-            .min(self.pending.len());
-        if proven_len > 0 {
-            let drained = self.drain_pending(proven_len);
-            self.note_line_emission(&drained);
-        }
-
-        let active_len = machine.proper_prefix_len(guard.literal_state);
-        let active_start = guard.scan_pos.saturating_sub(active_len);
-        let connected_active = active_len > 0 && active_start <= guard.component_end;
-        let probed_post_boundary_byte = guard.scan_pos > guard.boundary_pos;
-        if end_of_input || (probed_post_boundary_byte && !connected_active) {
-            self.pem_end_literal_guard = None;
-        } else {
-            self.pem_end_literal_guard = Some(guard);
-        }
     }
 
     fn consume_pem_line(&mut self) -> bool {
@@ -1489,24 +1418,12 @@ impl StreamingRedactor {
             self.clear_pending();
             self.reset_pem_body_recognizer();
         } else if exact_end {
-            let boundary_pos = self.pending_start_pos;
-            let literal_state = self
-                .pem_end_literal_state
-                .expect("exact PEM end must snapshot its literal state");
             self.pem_expected_end_line = None;
             self.reset_pem_body_recognizer();
-            // The END line ending is outside the reference PEM span and may itself
-            // start or continue a registered literal. Leave it in `pending` and let
-            // the crossing guard decide whether it merges into the already emitted
-            // PEM marker or should be processed as ordinary post-PEM text.
-            if self.literal_automaton.max_pattern_len > 0 {
-                self.pem_end_literal_guard = Some(PemEndLiteralGuard {
-                    boundary_pos,
-                    scan_pos: boundary_pos,
-                    component_end: boundary_pos,
-                    literal_state,
-                });
-            }
+            // The END line content is the immediate pre-seam context for classifying
+            // post-END bytes. Its line ending remains in `pending` for the ordinary
+            // type-agnostic span pipeline.
+            self.line_context = content;
         }
         true
     }
@@ -1529,6 +1446,22 @@ impl StreamingRedactor {
             self.drain_pending(drain);
             self.pem_body_consumed_bytes += drain;
         }
+    }
+
+    /// Whether a reference component connected to the redacted output seam also
+    /// reaches `position` in `pending` when scanning through `scan_end`.
+    fn seam_component_covers(&self, position: usize, scan_end: usize) -> bool {
+        if !self.output_seam_redacted {
+            return false;
+        }
+        let scan_end = floor_char_boundary(&self.pending, scan_end.min(self.pending.len()));
+        let context_len = self.line_context.len();
+        let combined = format!("{}{}", self.line_context, &self.pending[..scan_end]);
+        let spans = merge_redaction_spans(self.streaming_redaction_spans(&combined));
+        let position = context_len + position;
+        spans.iter().any(|(start, end)| {
+            *start <= context_len && *end >= context_len && *start <= position && *end >= position
+        })
     }
 
     fn consume_pem_begin(&mut self, out: &mut String) -> bool {
@@ -1600,7 +1533,7 @@ impl StreamingRedactor {
         let unresolved_crossing = !complete_crossing
             && active_literal_len > 0
             && active_literal_start < begin_combined
-            && active_literal_start >= self.line_context.len();
+            && (self.output_seam_redacted || active_literal_start >= self.line_context.len());
         if unresolved_crossing {
             self.pem_begin_deferral = Some(DeferredPemBegin {
                 begin,
@@ -1609,14 +1542,14 @@ impl StreamingRedactor {
                 nested_in_same_line,
                 begin_abs: self.pending_start_pos + begin,
                 scan_pos: self.pending_start_pos + line_end,
-                initial_literal_state,
                 literal_state: initial_literal_state,
             });
             return true;
         }
         let safe_begin = self.safe_cut(begin, line_end);
+        let suppress_marker = self.seam_component_covers(begin, line_end);
         let mut emission = self.redact_pending_prefix(safe_begin);
-        if !emission.ends_with("[REDACTED_SECRET]") {
+        if !suppress_marker && !emission.ends_with("[REDACTED_SECRET]") {
             emission.push_str("[REDACTED_SECRET]");
         }
         // `redact_pending_prefix(begin)` has already removed the prefix, so the
@@ -1629,10 +1562,10 @@ impl StreamingRedactor {
         } else {
             self.pem_expected_end_line = Some(format!("-----END {label}-----"));
             self.start_pem_body_recognizer();
-            self.pem_literal_state = initial_literal_state;
             self.feed_pending_pem_body_bytes();
         }
         self.line_context.clear();
+        self.output_seam_redacted = true;
         out.push_str(&emission);
         true
     }
@@ -1658,7 +1591,7 @@ impl StreamingRedactor {
         let mut cut = self.line_context.len() + proposed.min(scan_end);
         let context_len = self.line_context.len();
         let combined = format!("{}{}", self.line_context, &self.pending[..scan_end]);
-        let spans = merge_redaction_spans(self.registry.redaction_spans(&combined));
+        let spans = merge_redaction_spans(self.streaming_redaction_spans(&combined));
         let mut literal_state = 0usize;
         for &byte in combined.as_bytes() {
             literal_state = self.literal_automaton.scan_byte(literal_state, byte);
@@ -1716,6 +1649,28 @@ impl StreamingRedactor {
         }
     }
 
+    /// Whether an incrementally observed complete registered literal intersects a
+    /// pending byte range. This covers literals whose left edge was swallowed inside
+    /// a PEM body before they completed past the END seam.
+    fn recorded_literal_intersects_pending(&self, start: usize, end: usize) -> bool {
+        let range_start = self.pending_start_pos + start;
+        let range_end = self.pending_start_pos + end;
+        self.literal_spans
+            .iter()
+            .any(|(span_start, span_end)| *span_start < range_end && *span_end > range_start)
+    }
+
+    /// Conservative trigger classification for pending text in its logical context.
+    /// Context is essential at a PEM END seam: a registered literal can begin in the
+    /// retained END line and complete entirely inside `pending`.
+    fn contextual_text_has_trigger(&self, text: &str) -> bool {
+        if self.line_context.is_empty() {
+            self.text_has_trigger(text)
+        } else {
+            self.text_has_trigger(&format!("{}{}", self.line_context, text))
+        }
+    }
+
     /// Emit complete logical lines as reference-redacted units, retaining only the
     /// bounded suffix that is an active proper prefix of a registered literal.
     fn emit_completed_lines(&mut self, out: &mut String) {
@@ -1744,7 +1699,9 @@ impl StreamingRedactor {
                 .unwrap_or(end);
             // A triggered line remains atomic. An untriggered line cannot contain a
             // span, so everything before the bounded literal-prefix suffix is final.
-            emit_len = if self.text_has_trigger(&self.pending[line_start..line_end]) {
+            emit_len = if self.contextual_text_has_trigger(&self.pending[line_start..line_end])
+                || self.recorded_literal_intersects_pending(line_start, line_end)
+            {
                 line_start
             } else {
                 hold_start
@@ -1758,7 +1715,9 @@ impl StreamingRedactor {
         let probe_valid = self.boundary_prefix_state.as_ref().is_some_and(|probe| {
             probe.context_len == self.line_context.len() && probe.emit_len == emit_len
         });
-        let triggered = probe_valid || self.text_has_trigger(&self.pending[..emit_len]);
+        let triggered = probe_valid
+            || self.contextual_text_has_trigger(&self.pending[..emit_len])
+            || self.recorded_literal_intersects_pending(0, emit_len);
         if triggered && self.boundary_decision(emit_len) {
             return;
         }
@@ -1882,7 +1841,7 @@ impl StreamingRedactor {
         }
 
         let combined = format!("{}{}", self.line_context, &self.pending[..prefix_end]);
-        let spans = self.registry.redaction_spans(&combined);
+        let spans = self.streaming_redaction_spans(&combined);
         if Self::boundary_component_start(&spans, boundary).is_none() {
             return false;
         }
@@ -1965,6 +1924,7 @@ impl StreamingRedactor {
         self.clear_pending();
         self.permanent_redaction = true;
         emission.push_str("[REDACTED_SECRET]");
+        self.output_seam_redacted = true;
         self.line_context.clear();
         out.push_str(&emission);
     }
@@ -2017,6 +1977,7 @@ impl StreamingRedactor {
             return String::new();
         }
         let prefix = self.drain_pending(emit_len);
+        self.output_seam_redacted = false;
         self.note_line_emission(&prefix);
         prefix
     }
@@ -2037,6 +1998,30 @@ impl StreamingRedactor {
         literal_hold.max(trigger_hold).min(self.pending.len())
     }
 
+    /// Reference spans over the logical context plus complete registered-literal
+    /// occurrences observed incrementally. The latter are translated into the logical
+    /// coordinate system so a literal that started inside an already swallowed PEM
+    /// block can still extend the component crossing the current pending frontier.
+    fn streaming_redaction_spans(&self, combined: &str) -> Vec<(usize, usize)> {
+        let mut spans = self.registry.redaction_spans(combined);
+        let context_len = self.line_context.len();
+        let boundary = self.pending_start_pos;
+        for &(start, end) in &self.literal_spans {
+            if end <= boundary {
+                continue;
+            }
+            let mapped_end = context_len + (end - boundary);
+            let mapped_start = if start >= boundary {
+                context_len + (start - boundary)
+            } else {
+                context_len.saturating_sub(boundary - start)
+            };
+            spans.push((mapped_start.min(mapped_end), mapped_end));
+        }
+        spans.sort_unstable();
+        spans
+    }
+
     /// Redact a pending prefix with the raw current-line prefix as classification
     /// context. Spans crossing into emitted context fail closed rather than clipping.
     fn redact_pending_prefix(&mut self, emit_len: usize) -> String {
@@ -2048,43 +2033,43 @@ impl StreamingRedactor {
         let context_len = self.line_context.len();
         let combined = format!("{}{}", self.line_context, prefix);
         let absolute_end = context_len + emit_len;
-        let mut spans = Vec::new();
-        let mut intersects_context = false;
-        for (start, end) in self.registry.redaction_spans(&combined) {
-            if start < context_len && end > context_len {
-                intersects_context = true;
-            }
-            if end <= context_len || start >= absolute_end {
-                continue;
-            }
-            let clipped_start = start.max(context_len);
-            let clipped_end = end.min(absolute_end);
-            if clipped_start < clipped_end {
-                spans.push((clipped_start - context_len, clipped_end - context_len));
-            }
-        }
-        spans.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in spans {
-            if let Some(last) = merged.last_mut() {
-                if start <= last.1 {
-                    last.1 = last.1.max(end);
-                    continue;
-                }
-            }
-            merged.push((start, end));
-        }
+        let merged = merge_redaction_spans(self.streaming_redaction_spans(&combined));
+        let seam_component = if self.output_seam_redacted {
+            merged
+                .iter()
+                .position(|(start, end)| *start <= context_len && *end >= context_len)
+        } else {
+            None
+        };
+        let intersects_context = merged.iter().enumerate().any(|(idx, (start, end))| {
+            Some(idx) != seam_component && *start < context_len && *end > context_len
+        });
+        let ends_redacted = intersects_context
+            || merged
+                .iter()
+                .any(|(start, end)| *start < absolute_end && *end >= absolute_end);
         self.drain_pending(emit_len);
+        self.output_seam_redacted = ends_redacted;
         if intersects_context {
             self.note_line_emission(&prefix);
             return "[REDACTED_SECRET]".to_string();
         }
         let mut out = String::with_capacity(prefix.len());
         let mut cursor = 0usize;
-        for (start, end) in merged {
-            out.push_str(&prefix[cursor..start]);
-            out.push_str("[REDACTED_SECRET]");
-            cursor = end;
+        for (idx, (start, end)) in merged.iter().enumerate() {
+            if *end <= context_len || *start >= absolute_end {
+                continue;
+            }
+            let clipped_start = start.max(&context_len) - context_len;
+            let clipped_end = end.min(&absolute_end) - context_len;
+            if clipped_start >= clipped_end {
+                continue;
+            }
+            out.push_str(&prefix[cursor..clipped_start]);
+            if Some(idx) != seam_component {
+                out.push_str("[REDACTED_SECRET]");
+            }
+            cursor = clipped_end;
         }
         out.push_str(&prefix[cursor..]);
         self.note_line_emission(&prefix);
@@ -4257,6 +4242,101 @@ SECRETKEYMATERIAL123456
                 expected,
                 "shorter completing suffix used the wrong left edge at chunk {chunk}"
             );
+        }
+    }
+
+    #[test]
+    fn pem_end_seam_merges_type_agnostic_components_at_all_chunkings() {
+        fn streamed_random(reg: &RedactionRegistry, input: &str, seed: u64) -> String {
+            let mut redactor = StreamingRedactor::new(reg.clone());
+            let mut out = String::new();
+            let mut pos = 0usize;
+            let mut state = seed.max(1);
+            while pos < input.len() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let step = 1 + (state as usize % 9);
+                let end = (pos + step).min(input.len());
+                out.push_str(&redactor.push(&input[pos..end]));
+                pos = end;
+            }
+            out.push_str(&redactor.finish());
+            out
+        }
+
+        let begin_a = "-----BEGIN A PRIVATE KEY-----";
+        let end_a = "-----END A PRIVATE KEY-----";
+        let begin_b = "-----BEGIN B PRIVATE KEY-----";
+        let end_b = "-----END B PRIVATE KEY-----";
+        let mut cases = Vec::new();
+        for eol in ["\n", "\r\n"] {
+            for (token, take) in [
+                ("sk-abcdefghijklmnop", 6usize),
+                ("ghp_1234567890123456", 8),
+                ("AKIAABCDEFGHIJKLMNOP", 8),
+                ("eyJabcdef1234aaa.bbb.ccc", 10),
+                ("Bearer abcdef1234", 8),
+                ("Basic abcdef1234", 8),
+            ] {
+                cases.push((
+                    format!("{end_a}{eol}{}", &token[..take]),
+                    format!("{begin_a}{eol}body{eol}{end_a}{eol}{token}{eol}tail{eol}"),
+                ));
+            }
+            cases.push((
+                format!("body{eol}{end_a}{eol}TAIL123456"),
+                format!("{begin_a}{eol}body{eol}{end_a}{eol}TAIL123456{eol}tail{eol}"),
+            ));
+            for secret in [
+                format!("{eol}-----BEGIN B PRIVATE"),
+                format!("{end_a}{eol}-----BEGIN B PRIVATE"),
+            ] {
+                cases.push((
+                    secret,
+                    format!("{begin_a}{eol}body{eol}{end_a}{eol}{begin_b}{eol}c2VjcmV0LW1hdGVyaWFs{eol}{end_b}{eol}tail{eol}"),
+                ));
+            }
+        }
+
+        for (secret, input) in cases {
+            let reg = RedactionRegistry::new();
+            reg.register_secret(&secret);
+            let expected = reg.redact_text(&input);
+            for chunk in [1usize, 2, 7, usize::MAX] {
+                assert_eq!(
+                    streamed_output(&reg, &input, chunk),
+                    expected,
+                    "PEM END seam case {secret:?} chunk {chunk}"
+                );
+            }
+            for seed in [3u64, 17, 91] {
+                assert_eq!(
+                    streamed_random(&reg, &input, seed),
+                    expected,
+                    "PEM END seam case {secret:?} random seed {seed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn finish_drains_resolved_deferred_pem_before_redacting_tail() {
+        let begin = "-----BEGIN A PRIVATE KEY-----";
+        let end = "-----END A PRIVATE KEY-----";
+        for suffix in ["tailPARTIAL", "\ntailPARTIAL"] {
+            let secret = format!("xx{begin}\nbody\n{end}\n{suffix}SECRET");
+            let input = format!("xx{begin}\nbody\n{end}\n{suffix}");
+            let reg = RedactionRegistry::new();
+            reg.register_secret(&secret);
+            let expected = reg.redact_text(&input);
+            for chunk in [1usize, 2, 7, usize::MAX] {
+                assert_eq!(
+                    streamed_output(&reg, &input, chunk),
+                    expected,
+                    "deferred PEM EOF suffix {suffix:?} chunk {chunk}"
+                );
+            }
         }
     }
 
