@@ -3372,6 +3372,126 @@ impl Database {
         })
     }
 
+    /// Create a DEVICE_PAIRING attention row only while its durable pairing session is still
+    /// live. The existence check and insert share one immediate SQLite transaction, so a scan
+    /// cannot pass an earlier memory-only check, lose a race with cancellation, and then insert
+    /// a row that cancellation never saw. Returns `None` when the session is missing or already
+    /// terminal; callers must fail closed rather than broadcasting a raise.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_device_pairing_attention_if_session_live(
+        &self,
+        agent_id: &str,
+        thread_id: Option<&str>,
+        delegated_task_id: Option<&str>,
+        title: &str,
+        summary: &str,
+        options: &[String],
+        context: serde_json::Value,
+    ) -> DbResult<Option<AttentionItem>> {
+        let Some(pairing_session_id) = context
+            .get("pairing_session_id")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+        else {
+            return Err(DbError::InvalidInput(
+                "device pairing attention requires pairing_session_id".into(),
+            ));
+        };
+        if context.get("type").and_then(|value| value.as_str()) != Some("device_pairing") {
+            return Err(DbError::InvalidInput(
+                "device pairing attention requires device_pairing context".into(),
+            ));
+        }
+
+        let now = Utc::now();
+        let id = format!("att_{}", Uuid::new_v4().simple());
+        let opts_json = serde_json::to_string(options)?;
+        let mut context = Some(context);
+        if let Some(object) = context.as_mut().and_then(|value| value.as_object_mut()) {
+            let default_deadline = now + chrono::Duration::seconds(90);
+            let deadline = object
+                .get("expires_at")
+                .and_then(|value| value.as_str())
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.with_timezone(&Utc))
+                .map(|provided| std::cmp::min(provided, default_deadline))
+                .unwrap_or(default_deadline);
+            object.insert(
+                "expires_at".into(),
+                serde_json::json!(deadline.to_rfc3339()),
+            );
+        }
+        let context_json = context.as_ref().map(serde_json::to_string).transpose()?;
+
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let live_session: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT 1 FROM connect_pairing_sessions
+            WHERE id = ?
+              AND cancelled_at IS NULL
+              AND consumed_at IS NULL
+              AND remaining_uses > 0
+              AND julianday(expires_at) > julianday(?)
+              AND NOT EXISTS (
+                SELECT 1 FROM connect_devices
+                WHERE connect_devices.pairing_session_id = connect_pairing_sessions.id
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM attention_items
+                WHERE attention_items.kind = 'DEVICE_PAIRING'
+                  AND json_extract(attention_items.context_json, '$.pairing_session_id') = connect_pairing_sessions.id
+                  AND json_extract(attention_items.resolution_payload, '$.enrolled') = 1
+              )
+            LIMIT 1
+            "#,
+        )
+        .bind(&pairing_session_id)
+        .bind(now.to_rfc3339())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live_session.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO attention_items (
+                id, agent_id, thread_id, delegated_task_id, kind, title, summary, options_json, context_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(agent_id)
+        .bind(thread_id)
+        .bind(delegated_task_id)
+        .bind(AttentionKind::DevicePairing.as_str())
+        .bind(title)
+        .bind(summary)
+        .bind(&opts_json)
+        .bind(&context_json)
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(Some(AttentionItem {
+            id,
+            agent_id: agent_id.to_string(),
+            thread_id: thread_id.map(str::to_string),
+            delegated_task_id: delegated_task_id.map(str::to_string),
+            kind: AttentionKind::DevicePairing,
+            title: title.to_string(),
+            summary: summary.to_string(),
+            options: options.to_vec(),
+            context,
+            resolved_at: None,
+            resolution_payload: None,
+            created_at: now,
+        }))
+    }
+
     pub async fn list_open_attention_items(&self) -> DbResult<Vec<AttentionItem>> {
         let rows = sqlx::query(
             "SELECT * FROM attention_items WHERE resolved_at IS NULL ORDER BY created_at DESC",

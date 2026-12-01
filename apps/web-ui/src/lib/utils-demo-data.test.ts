@@ -91,7 +91,9 @@ describe('rich offline demo workspace integrity', () => {
     const enrolled = createDemoEnrolledConnectDevice(`device_${pairing.session_id}`, 'Test Phone');
     expect(enrolled.device_id).toBe(`device_${pairing.session_id}`);
     expect(enrolled.name).toBe('Test Phone');
-    expect(enrolled.paired_via).toBeUndefined();
+    expect(enrolled.paired_via).toBe('local-tofu');
+    expect(enrolled.enrolled_at).toEqual(expect.any(String));
+    expect(enrolled.pairing_session_id).toBe('demo-pairing-session');
     expect(enrolled.sas_fingerprint).toBeUndefined();
     expect(enrolled.fingerprint).toContain('demo-device-fingerprint-');
 

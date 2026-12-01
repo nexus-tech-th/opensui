@@ -75,7 +75,7 @@ export interface ActivePairingSession {
   approvedAttentionId: string | null;
 }
 
-export type PairingEndReason = 'expired' | 'stopped' | 'paired' | 'disconnected' | 'failed' | 'rejected';
+export type PairingEndReason = 'expired' | 'stopped' | 'cancelled' | 'paired' | 'disconnected' | 'failed' | 'rejected';
 
 export interface PairingSessionEnd {
   reason: PairingEndReason;
@@ -794,6 +794,12 @@ function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePa
     }
     return workspaceReducer(next, { type: 'end-pairing', reason: 'expired', deviceId: evidence.deviceId });
   }
+  if (record.cancelled === true || record.cause === 'cancelled') {
+    return workspaceReducer(next, { type: 'end-pairing', reason: 'cancelled', deviceId: evidence.deviceId });
+  }
+  if (record.expired === true || cause === 'expired') {
+    return workspaceReducer(next, { type: 'end-pairing', reason: 'expired', deviceId: evidence.deviceId });
+  }
   if (record.enrolled === false) {
     const reason = record.reason === 'the phone disconnected before pairing finished' ? 'disconnected' : 'failed';
     return workspaceReducer(next, { type: 'end-pairing', reason, deviceId: evidence.deviceId });
@@ -804,8 +810,7 @@ function reduceDevicePairingResolution(state: WorkspaceState, evidence: DevicePa
     return workspaceReducer(next, { type: 'pairing-device-approved', deviceId: evidence.deviceId, attentionId: evidence.attentionId });
   }
   if (record.choice === 'Approve pairing') return next;
-  const daemonEnded = record.expired === true;
-  return workspaceReducer(next, { type: 'end-pairing', reason: daemonEnded ? 'expired' : 'rejected', deviceId: evidence.deviceId });
+  return workspaceReducer(next, { type: 'end-pairing', reason: 'rejected', deviceId: evidence.deviceId });
 }
 
 function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string, unknown> {
@@ -821,6 +826,9 @@ function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string
   if (outcome.status === 'failed') {
     return { choice: 'Approve pairing', approved: true, enrolled: false, reason: reason ?? 'pairing could not be completed', ...(cause ? { cause } : {}), ...sibling };
   }
+  if (outcome.status === 'cancelled') {
+    return { approved: false, cancelled: true, reason: reason ?? 'pairing cancelled by owner', cause: cause ?? 'cancelled', ...sibling };
+  }
   if (outcome.status === 'rejected') return { choice: 'Reject pairing', ...sibling };
   if (outcome.status === 'expired') return { expired: true, approved: false, ...sibling };
   if (outcome.status === 'approved') return { choice: 'Approve pairing', ...sibling };
@@ -829,6 +837,23 @@ function pairingOutcomePayload(outcome: ConnectPairingOutcomeDto): Record<string
 }
 
 function reduceRecoveredPairingOutcome(state: WorkspaceState, outcome: ConnectPairingOutcomeDto): WorkspaceState {
+  if (outcome.status === 'cancelled' && state.activePairing?.offer.session_id === outcome.session_id) {
+    return workspaceReducer(state, { type: 'end-pairing', reason: 'cancelled', deviceId: outcome.device_id ?? null });
+  }
+  if (outcome.status === 'expired' && state.activePairing?.offer.session_id === outcome.session_id) {
+    return workspaceReducer(state, { type: 'end-pairing', reason: 'expired', deviceId: outcome.device_id ?? null });
+  }
+  // Durable local-TOFU recovery has no attention row (`attention_id: null`). It is still
+  // device-backed proof: once that exact trusted device is visible, settle the active QR session
+  // instead of polling until the offer expires.
+  if (outcome.status === 'enrolled' && !outcome.attention_id && outcome.device_id && state.activePairing?.offer.session_id === outcome.session_id) {
+    const trusted = state.connectDevices.some((device) => device.device_id === outcome.device_id && device.trust_state === 'trusted' && !device.revoked);
+    if (trusted) {
+      const approved = workspaceReducer(state, { type: 'pairing-device-approved', deviceId: outcome.device_id });
+      return workspaceReducer(approved, { type: 'end-pairing', reason: 'paired', deviceId: outcome.device_id });
+    }
+    return state;
+  }
   if (!outcome.attention_id || !outcome.device_id || outcome.status === 'pending') return state;
   return reduceDevicePairingResolution(state, {
     attentionId: outcome.attention_id,

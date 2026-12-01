@@ -467,18 +467,53 @@ describe('honest companion pairing', () => {
     expect(harness.value().state.notices.filter((notice) => notice.message.startsWith('Pairing session expired'))).toHaveLength(1);
   });
 
-  it('Stop pairing clears the QR and polling while honestly stating the daemon has no cancel endpoint', async () => {
+  it('Stop pairing durably cancels the live session, clears the QR, and stops polling', async () => {
     const harness = await renderConnect();
     vi.useFakeTimers();
     await startPairing();
     await flushTimers();
-    fireEvent.click(screen.getByRole('button', { name: 'Stop pairing' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Stop pairing' }));
+      await Promise.resolve();
+    });
+    expect(daemon.callsTo('POST', '/api/connect/pairing/sess_pair/cancel')).toHaveLength(1);
     expect(harness.value().state.activePairing).toBeNull();
+    expect(harness.value().state.pairingEnd?.reason).toBe('cancelled');
     expect(screen.queryByRole('img', { name: /pairing QR code/ })).toBeNull();
-    expect(harness.value().state.notices.some((notice) => /Anyone who already scanned this code would still need your approval until \d{2}:\d{2}\./.test(notice.message))).toBe(true);
+    expect(screen.getByText('Pairing cancelled')).toBeTruthy();
+    expect(screen.getByText('The daemon invalidated this session. That QR and short code can no longer be used.')).toBeTruthy();
+    expect(harness.value().state.notices.some((notice) => notice.message === 'Pairing cancelled. That QR and short code can no longer be used.')).toBe(true);
     const reads = daemon.callsTo('GET', '/api/connect/devices').length;
     await flushTimers(10_000);
     expect(daemon.callsTo('GET', '/api/connect/devices')).toHaveLength(reads);
+  });
+
+  it('Stop pairing in the offline demo stays local and says so', async () => {
+    daemon.setOffline(true);
+    const harness = await renderConnect('demo');
+    await startPairing();
+    const cancelCalls = daemon.callsTo('POST', '/api/connect/pairing/sess_pair/cancel').length;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Stop pairing' }));
+      await Promise.resolve();
+    });
+    expect(daemon.callsTo('POST', '/api/connect/pairing/sess_pair/cancel')).toHaveLength(cancelCalls);
+    expect(harness.value().state.pairingEnd?.reason).toBe('stopped');
+    expect(screen.getByText('Pairing stopped locally')).toBeTruthy();
+    expect(screen.getByText('Offline demo pairing was cleared locally. No daemon session or real key material existed.')).toBeTruthy();
+    expect(harness.value().state.notices.some((notice) => notice.message === 'Offline demo pairing stopped locally. No daemon session or real key material exists.')).toBe(true);
+  });
+
+  it('shows device provenance subtly and labels legacy provenance as unknown', async () => {
+    const enrolledAt = new Date().toISOString();
+    daemon.data.devices = [
+      device({ paired_via: 'remote-noise-xxpsk3', enrolled_at: enrolledAt, pairing_session_id: 'sess_pair' }),
+      device({ device_id: 'dev_legacy', name: 'Legacy Phone', fingerprint: 'legacy-fingerprint', paired_via: null, enrolled_at: null, pairing_session_id: null }),
+    ];
+    await renderConnect();
+    expect(await screen.findByText('via relay QR')).toBeTruthy();
+    expect(screen.getByText(/paired .*ago|paired just now/)).toBeTruthy();
+    expect(screen.getByText('pairing origin unknown')).toBeTruthy();
   });
 
   it('keeps the offline demo honest, labelled, and approval-gated', async () => {

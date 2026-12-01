@@ -73,6 +73,32 @@ describe('device pairing causal reducer ordering', () => {
     expect(state.pairingEnd?.reason).toBe('failed');
   });
 
+  it('keeps an expired approved row expired when the websocket arrives before cancel recovery', () => {
+    const expiredPayload = {
+      choice: 'Approve pairing',
+      approved: true,
+      expired: true,
+      enrolled: false,
+      reason: 'pairing session expired before enrollment completed',
+      cause: 'expired',
+    };
+    let state = resolve(started(), 'att_causal', expiredPayload);
+    expect(state.activePairing).toBeNull();
+    expect(state.pairingEnd?.reason).toBe('expired');
+    state = workspaceReducer(state, {
+      type: 'pairing-outcome',
+      outcome: {
+        session_id: 'sess_pair',
+        status: 'expired',
+        reason: 'pairing session expired before enrollment completed',
+        cause: 'expired',
+        device_id: 'dev_approved',
+        attention_id: 'att_causal',
+      },
+    });
+    expect(state.pairingEnd?.reason).toBe('expired');
+  });
+
   it.each([
     ['causal first', [{ choice: 'Reject pairing' }, { approved: false, reason: 'rejected', cause: 'rejected', sibling: true }]],
     ['sibling first', [{ approved: false, reason: 'rejected', cause: 'rejected', sibling: true }, { choice: 'Reject pairing' }]],
@@ -106,6 +132,49 @@ describe('device pairing causal reducer ordering', () => {
     });
     expect(state.pairingEnd?.reason).toBe('paired');
     expect(state.pairingEnd?.deviceId).toBe('dev_approved');
+  });
+
+  it('settles device-backed local TOFU recovery without an attention id', () => {
+    let state = started();
+    state = workspaceReducer(state, {
+      type: 'set-connect-devices',
+      devices: [{
+        device_id: 'dev_local_tofu',
+        name: 'Trusted Phone',
+        platform: 'ios',
+        access_level: 'task-delegate',
+        fingerprint: 'noise:key-fingerprint',
+        last_seen_at: new Date().toISOString(),
+        trust_state: 'trusted',
+        revoked: false,
+      }],
+    });
+    state = workspaceReducer(state, {
+      type: 'pairing-outcome',
+      outcome: {
+        session_id: 'sess_pair',
+        status: 'enrolled',
+        device_id: 'dev_local_tofu',
+        attention_id: null,
+      },
+    });
+    expect(state.activePairing).toBeNull();
+    expect(state.pairingEnd?.reason).toBe('paired');
+    expect(state.pairingEnd?.deviceId).toBe('dev_local_tofu');
+  });
+
+  it('does not settle attention-id-less recovery before the trusted device is visible', () => {
+    const state = workspaceReducer(started(), {
+      type: 'pairing-outcome',
+      outcome: {
+        session_id: 'sess_pair',
+        status: 'enrolled',
+        device_id: 'dev_missing',
+        attention_id: null,
+      },
+    });
+    expect(state.activePairing).not.toBeNull();
+    expect(state.pairingEnd).toBeNull();
   });
 
   it('ignores a later failure from another attempt after enrolled success claimed the session', () => {

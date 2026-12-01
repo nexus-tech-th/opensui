@@ -498,6 +498,7 @@ async fn attention_push_is_sealed_durable_and_cancelled_when_answered_elsewhere(
             signing_key_fingerprint: identity.signing_fingerprint(),
             scopes: vec!["read-only".into()],
             paired_via: "test".into(),
+            pairing_session_id: None,
             expires_at: None,
         })
         .await

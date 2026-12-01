@@ -2,7 +2,10 @@ use std::path::Path;
 
 use chrono::{DateTime, Datelike, Utc};
 use opensui_connect::pairing::normalize_short_code;
-use opensui_connect::{sas_from_transcript_hash, PairingSessionConfig, RevocationRecord};
+use opensui_connect::{
+    sas_from_transcript_hash, ConnectPairingCancellationStatus, PairingSessionConfig,
+    RevocationRecord,
+};
 use opensui_forge::{
     ActorIdentity, CheckRun, CoalescePolicy, DeliveryOutcome, DeliveryRecordInput, ForgeRepository,
     Mergeability, PullRequestDetail, PullRequestFile, PullRequestState, ReviewDecision,
@@ -951,13 +954,11 @@ impl OrchestratorEngine {
             .route_and_persist(&SmartModelRouter::default(), &request, &candidates, &policy)
             .await
             .map_err(|e| redacted_error(self.redaction(), e))?;
-        let chosen = candidates
-            .iter()
-            .find(|c| {
-                c.provider == decision.chosen_provider
-                    && c.account.id == decision.chosen_provider_account_id
-                    && c.model == decision.chosen_model
-            });
+        let chosen = candidates.iter().find(|c| {
+            c.provider == decision.chosen_provider
+                && c.account.id == decision.chosen_provider_account_id
+                && c.model == decision.chosen_model
+        });
         let used = chosen
             .and_then(|c| c.quota.as_ref())
             .and_then(|q| q.worst_window())
@@ -1486,8 +1487,7 @@ impl OrchestratorEngine {
             .map(str::to_string);
         // P1-14: `ready` is reserved for guides grounded in real parsed diff evidence
         // with complete coverage; everything else degrades honestly.
-        let has_diff_evidence =
-            opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
+        let has_diff_evidence = opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
         let generated =
             opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
                 opensui_forge::ReviewGuideInput::from_detail(detail, unified_diff),
@@ -1964,11 +1964,12 @@ impl OrchestratorEngine {
             .complete_local_tofu_enrollment(&self.connect_identity, input)?;
         let device = self
             .connect_repo
-            .insert_device_with_id(&enrollment.grant.device_id, enrollment.new_device)
+            .persist_trusted_local_device_enrollment(
+                &enrollment.grant.device_id,
+                enrollment.new_device,
+            )
             .await?;
-        self.connect_repo.mark_device_trusted(&device.id).await?;
         let sas = enrollment.sas.clone();
-        let _ = self.connect_repo.consume_pairing_session(session_id).await;
         Ok(json!({
             "device": device,
             "device_id": device.id,
@@ -1978,6 +1979,149 @@ impl OrchestratorEngine {
             "sas_fingerprint": sas,
             "verified": true,
         }))
+    }
+
+    /// Durably cancel a live pairing offer. The in-memory cancel is serialized with approval
+    /// claim generations and consumption; the repository transaction then races the durable
+    /// enrollment terminal claim. Committed enrollment is reported honestly instead of being
+    /// hidden or half-undone — revocation is the correct operator action for that state.
+    pub async fn cancel_connect_pairing(&self, session_id: &str) -> EngineResult<Value> {
+        if session_id.trim().is_empty() || session_id.len() > 128 {
+            return Err(EngineError::InvalidState(
+                "pairing session id must be 1..128 characters".into(),
+            ));
+        }
+        // Hold the ordering lock across the durable terminal write as well as the websocket
+        // emissions. A scan's final recheck + raise uses the same lock, so cancellation cannot
+        // commit in the narrow gap between that recheck and AttentionRaised.
+        let _ordering = self.pairing_attention_broadcast_lock.lock().await;
+        match self.pairing_engine.cancel_session(session_id) {
+            Ok(_) | Err(opensui_connect::ConnectError::PairingNotFound) => {}
+            Err(err) => return Err(EngineError::Connect(err)),
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.pairing_cancel_test_hook(session_id) {
+            hook.after_memory_enter.wait().await;
+            hook.after_memory_resume.wait().await;
+        }
+        let outcome = self.connect_repo.cancel_pairing_session(session_id).await?;
+        for item in &outcome.attention_items {
+            self.broadcast_ws(opensui_protocol::WsServerEvent::AttentionResolved {
+                attention_id: item.id.clone(),
+                item: Some(item.clone()),
+            });
+        }
+        drop(_ordering);
+        let already_cancelled =
+            outcome.status == ConnectPairingCancellationStatus::AlreadyCancelled;
+        let cancelled = matches!(
+            outcome.status,
+            ConnectPairingCancellationStatus::Cancelled
+                | ConnectPairingCancellationStatus::AlreadyCancelled
+        );
+        let message = match outcome.status {
+            ConnectPairingCancellationStatus::Cancelled => "pairing session cancelled",
+            ConnectPairingCancellationStatus::AlreadyCancelled => {
+                "pairing session was already cancelled"
+            }
+            ConnectPairingCancellationStatus::Expired => "pairing session already expired",
+            ConnectPairingCancellationStatus::Rejected => "pairing was already rejected",
+            ConnectPairingCancellationStatus::Failed => "pairing already failed",
+            ConnectPairingCancellationStatus::Disconnected => {
+                "the phone disconnected before pairing finished"
+            }
+            ConnectPairingCancellationStatus::EnrollmentCommitted => {
+                "device enrollment already committed; revoke the device instead"
+            }
+        };
+        Ok(json!({
+            "session_id": session_id,
+            "cancelled": cancelled,
+            "already_cancelled": already_cancelled,
+            "status": outcome.status.as_str(),
+            "enrollment_committed": outcome.enrollment_committed,
+            "preexisting_terminal": outcome.preexisting_terminal,
+            "device_id": outcome.device_id,
+            "cancelled_at": outcome.cancelled_at.map(|dt| dt.to_rfc3339()),
+            "resolved_attention_ids": outcome.attention_items.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
+            "message": message,
+        }))
+    }
+
+    /// Secret-free terminal recovery for a pairing session that has no attention row. This is
+    /// especially important before a phone scans (cancellation/expiry) and for local TOFU,
+    /// which intentionally has no Noise approval item.
+    pub async fn connect_pairing_session_recovery(
+        &self,
+        session_id: &str,
+    ) -> EngineResult<Option<Value>> {
+        let device = sqlx::query(
+            "SELECT id, enrolled_at FROM connect_devices WHERE pairing_session_id = ? ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(self.db().pool())
+        .await?;
+        if let Some(row) = device {
+            let device_id: String = row.get("id");
+            let enrolled_at: Option<String> = row.get("enrolled_at");
+            return Ok(Some(json!({
+                "session_id": session_id,
+                "status": "enrolled",
+                "reason": "device enrollment committed",
+                "cause": null,
+                "sibling": false,
+                "device_id": device_id,
+                "attention_id": null,
+                "created_at": null,
+                "resolved_at": enrolled_at,
+                "expires_at": null,
+            })));
+        }
+        let pairing_row = sqlx::query(
+            "SELECT created_at, expires_at, cancelled_at FROM connect_pairing_sessions WHERE id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(self.db().pool())
+        .await?;
+        let Some(row) = pairing_row else {
+            return Ok(None);
+        };
+        let created_at: Option<String> = row.get("created_at");
+        let expires_at: Option<String> = row.get("expires_at");
+        let cancelled_at: Option<String> = row.get("cancelled_at");
+        if let Some(cancelled_at) = cancelled_at {
+            return Ok(Some(json!({
+                "session_id": session_id,
+                "status": "cancelled",
+                "reason": "pairing cancelled by owner",
+                "cause": "cancelled",
+                "sibling": false,
+                "device_id": null,
+                "attention_id": null,
+                "created_at": created_at,
+                "resolved_at": cancelled_at,
+                "expires_at": expires_at,
+            })));
+        }
+        let now = Utc::now().to_rfc3339();
+        if expires_at
+            .as_deref()
+            .is_some_and(|expires| expires <= now.as_str())
+        {
+            return Ok(Some(json!({
+                "session_id": session_id,
+                "status": "expired",
+                "reason": "pairing session expired",
+                "cause": "expired",
+                "sibling": false,
+                "device_id": null,
+                "attention_id": null,
+                "created_at": created_at,
+                "resolved_at": expires_at,
+                "expires_at": expires_at,
+            })));
+        }
+        Ok(None)
     }
 
     pub async fn list_connect_devices(&self) -> EngineResult<Value> {
@@ -1997,6 +2141,9 @@ impl OrchestratorEngine {
                 "fingerprint": r.get::<String,_>("key_fingerprint"),
                 "last_seen_at": r.get::<Option<String>,_>("last_seen_at"),
                 "trust_state": r.get::<String,_>("trust_state"),
+                "paired_via": r.get::<String,_>("paired_via"),
+                "enrolled_at": r.get::<Option<String>,_>("enrolled_at"),
+                "pairing_session_id": r.get::<Option<String>,_>("pairing_session_id"),
                 "revoked": r.get::<Option<String>,_>("revoked_at").is_some() || r.get::<String,_>("trust_state") == "revoked",
             })
         }).collect::<Vec<_>>();

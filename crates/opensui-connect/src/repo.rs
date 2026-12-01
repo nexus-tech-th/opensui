@@ -20,6 +20,44 @@ pub struct PersistedTrustedDeviceEnrollment {
     pub outcome_item: Option<opensui_protocol::AttentionItem>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectPairingCancellationStatus {
+    Cancelled,
+    AlreadyCancelled,
+    Expired,
+    Rejected,
+    Failed,
+    Disconnected,
+    EnrollmentCommitted,
+}
+
+impl ConnectPairingCancellationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled | Self::AlreadyCancelled => "cancelled",
+            Self::Expired => "expired",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+            Self::Disconnected => "disconnected",
+            Self::EnrollmentCommitted => "enrolled",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConnectPairingCancellation {
+    pub status: ConnectPairingCancellationStatus,
+    pub cancelled_at: Option<DateTime<Utc>>,
+    pub enrollment_committed: bool,
+    /// True when cancellation did not write a new terminal state because cancellation, expiry,
+    /// rejection, failure, disconnection, or enrollment had already won.
+    pub preexisting_terminal: bool,
+    pub device_id: Option<String>,
+    /// Attention rows newly terminated by this cancellation. Already-cancelled retries return
+    /// an empty list so websocket clients do not see duplicate resolution events.
+    pub attention_items: Vec<opensui_protocol::AttentionItem>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ConnectRepository {
     db: Database,
@@ -65,8 +103,8 @@ impl ConnectRepository {
             INSERT INTO connect_devices (
               id, environment_id, label, platform, app_version, noise_public_key,
               signing_public_key, key_fingerprint, signing_key_fingerprint, scopes_json,
-              trust_state, paired_via, expires_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+              trust_state, paired_via, enrolled_at, pairing_session_id, expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -80,6 +118,7 @@ impl ConnectRepository {
         .bind(&req.signing_key_fingerprint)
         .bind(scopes_json)
         .bind(&req.paired_via)
+        .bind(&req.pairing_session_id)
         .bind(req.expires_at.map(sqlite_timestamp))
         .bind(&now)
         .bind(&now)
@@ -310,8 +349,8 @@ impl ConnectRepository {
             INSERT INTO connect_devices (
               id, environment_id, label, platform, app_version, noise_public_key,
               signing_public_key, key_fingerprint, signing_key_fingerprint, scopes_json,
-              trust_state, paired_via, expires_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', ?, ?, ?, ?)
+              trust_state, paired_via, enrolled_at, pairing_session_id, expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
@@ -325,6 +364,8 @@ impl ConnectRepository {
         .bind(&req.signing_key_fingerprint)
         .bind(scopes_json)
         .bind(&req.paired_via)
+        .bind(&now)
+        .bind(&req.pairing_session_id)
         .bind(req.expires_at.map(sqlite_timestamp))
         .bind(&now)
         .bind(&now)
@@ -395,6 +436,396 @@ impl ConnectRepository {
         Ok(PersistedTrustedDeviceEnrollment {
             device,
             outcome_item,
+        })
+    }
+
+    /// Persist an operator-verified local-TOFU device as trusted and consume its pairing session
+    /// in the same SQLite transaction. There is no Noise session row in this flow; fabricating a
+    /// transcript would be dishonest. The conditional consume also makes cancellation race-safe.
+    pub async fn persist_trusted_local_device_enrollment(
+        &self,
+        device_id: &str,
+        req: NewConnectDevice,
+    ) -> ConnectResult<ConnectDeviceRecord> {
+        if device_id.trim().is_empty()
+            || device_id.len() > 128
+            || device_id.chars().any(char::is_control)
+        {
+            return Err(ConnectError::InvalidInput(
+                "device id must be 1..128 non-control characters".to_string(),
+            ));
+        }
+        let pairing_session_id = req.pairing_session_id.clone().ok_or_else(|| {
+            ConnectError::InvalidInput(
+                "local tofu enrollment lacks pairing session provenance".into(),
+            )
+        })?;
+        let now = sqlite_now();
+        let scopes_json = serde_json::to_string(&req.scopes)?;
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let consumed = sqlx::query(
+            r#"
+            UPDATE connect_pairing_sessions
+            SET remaining_uses = 0, consumed_at = ?
+            WHERE id = ?
+              AND cancelled_at IS NULL
+              AND consumed_at IS NULL
+              AND remaining_uses > 0
+              AND expires_at > ?
+            "#,
+        )
+        .bind(&now)
+        .bind(&pairing_session_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        if consumed.rows_affected() == 0 {
+            return Err(ConnectError::PairingConsumed);
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO connect_devices (
+              id, environment_id, label, platform, app_version, noise_public_key,
+              signing_public_key, key_fingerprint, signing_key_fingerprint, scopes_json,
+              trust_state, paired_via, enrolled_at, pairing_session_id, expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'trusted', ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(device_id)
+        .bind(&req.environment_id)
+        .bind(&req.label)
+        .bind(&req.platform)
+        .bind(&req.app_version)
+        .bind(&req.noise_public_key)
+        .bind(&req.signing_public_key)
+        .bind(&req.key_fingerprint)
+        .bind(&req.signing_key_fingerprint)
+        .bind(scopes_json)
+        .bind(&req.paired_via)
+        .bind(&now)
+        .bind(&pairing_session_id)
+        .bind(req.expires_at.map(sqlite_timestamp))
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query("SELECT * FROM connect_devices WHERE id = ?")
+            .bind(device_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let device = row_to_device(row)?;
+        tx.commit().await?;
+        Ok(device)
+    }
+
+    /// Durably cancel a pairing offer and race enrollment terminal claims in one immediate
+    /// transaction. Open approvals become cancelled; an approved but not-yet-enrolled row is
+    /// terminally claimed with the same shape guard used by enrollment persistence, so exactly
+    /// one of cancellation and enrollment can win. A pre-existing terminal outcome keeps
+    /// precedence over the cancel request: cancellation must never rewrite an expired, rejected,
+    /// disconnected, failed, or enrolled history into a contradictory cancelled history.
+    pub async fn cancel_pairing_session(
+        &self,
+        pairing_session_id: &str,
+    ) -> ConnectResult<ConnectPairingCancellation> {
+        if pairing_session_id.trim().is_empty() || pairing_session_id.len() > 128 {
+            return Err(ConnectError::InvalidInput(
+                "pairing session id must be 1..128 characters".into(),
+            ));
+        }
+        let now = sqlite_now();
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let session_row = sqlx::query(
+            "SELECT expires_at, cancelled_at FROM connect_pairing_sessions WHERE id = ?",
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ConnectError::PairingNotFound)?;
+        let expires_at: String = session_row.try_get("expires_at")?;
+        let cancelled_at: Option<String> = session_row.try_get("cancelled_at")?;
+        if let Some(cancelled_at) = cancelled_at {
+            let parsed = parse_dt(&cancelled_at)?;
+            tx.commit().await?;
+            return Ok(ConnectPairingCancellation {
+                status: ConnectPairingCancellationStatus::AlreadyCancelled,
+                cancelled_at: Some(parsed),
+                enrollment_committed: false,
+                preexisting_terminal: true,
+                device_id: None,
+                attention_items: Vec::new(),
+            });
+        }
+
+        let device_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM connect_devices WHERE pairing_session_id = ? ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(pairing_session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let enrolled_attention: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM attention_items
+            WHERE kind = 'DEVICE_PAIRING'
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND json_extract(resolution_payload, '$.enrolled') = 1
+            "#,
+        )
+        .bind(pairing_session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if device_id.is_some() || enrolled_attention > 0 {
+            tx.commit().await?;
+            return Ok(ConnectPairingCancellation {
+                status: ConnectPairingCancellationStatus::EnrollmentCommitted,
+                cancelled_at: None,
+                enrollment_committed: true,
+                preexisting_terminal: true,
+                device_id,
+                attention_items: Vec::new(),
+            });
+        }
+
+        // Inspect already-terminal attention outcomes inside the same immediate transaction. Exact
+        // `{choice: Approve pairing}` rows are deliberately excluded: they are claims in progress,
+        // not terminal outcomes, and cancellation may still race their enrollment commit below.
+        let terminal_rows = sqlx::query(
+            r#"
+            SELECT * FROM attention_items
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+            ORDER BY resolved_at DESC
+            LIMIT 32
+            "#,
+        )
+        .bind(pairing_session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let terminal_items = terminal_rows
+            .into_iter()
+            .map(opensui_db::attention_item_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let terminal_status = |item: &opensui_protocol::AttentionItem| {
+            let payload = item.resolution_payload.as_ref()?;
+            let bool_key = |key: &str| payload.get(key).and_then(|value| value.as_bool()) == Some(true);
+            let str_key = |key: &str| payload.get(key).and_then(|value| value.as_str());
+            if bool_key("cancelled") || str_key("cause") == Some("cancelled") {
+                return Some(ConnectPairingCancellationStatus::AlreadyCancelled);
+            }
+            if bool_key("enrolled") {
+                return Some(ConnectPairingCancellationStatus::EnrollmentCommitted);
+            }
+            if bool_key("expired") || str_key("cause") == Some("expired") {
+                return Some(ConnectPairingCancellationStatus::Expired);
+            }
+            if str_key("choice") == Some("Reject pairing") || str_key("cause") == Some("rejected") {
+                return Some(ConnectPairingCancellationStatus::Rejected);
+            }
+            if payload.get("enrolled").and_then(|value| value.as_bool()) == Some(false) {
+                if str_key("cause") == Some("disconnected")
+                    || str_key("reason") == Some("the phone disconnected before pairing finished")
+                {
+                    return Some(ConnectPairingCancellationStatus::Disconnected);
+                }
+                return Some(ConnectPairingCancellationStatus::Failed);
+            }
+            None
+        };
+        let is_sibling = |item: &opensui_protocol::AttentionItem| {
+            item.resolution_payload
+                .as_ref()
+                .and_then(|payload| payload.get("sibling"))
+                .and_then(|value| value.as_bool())
+                == Some(true)
+        };
+        let existing_terminal = terminal_items
+            .iter()
+            .filter_map(|item| terminal_status(item).map(|status| (item, status)))
+            .filter(|(_, status)| *status != ConnectPairingCancellationStatus::EnrollmentCommitted)
+            .find(|(item, _)| !is_sibling(item))
+            .or_else(|| {
+                terminal_items
+                    .iter()
+                    .filter_map(|item| terminal_status(item).map(|status| (item, status)))
+                    .find(|(_, status)| *status != ConnectPairingCancellationStatus::EnrollmentCommitted)
+            });
+        if let Some((item, status)) = existing_terminal {
+            let outcome_device_id = item
+                .context
+                .as_ref()
+                .and_then(|context| context.get("device_id"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            tx.commit().await?;
+            return Ok(ConnectPairingCancellation {
+                status,
+                cancelled_at: None,
+                enrollment_committed: false,
+                preexisting_terminal: true,
+                device_id: outcome_device_id,
+                attention_items: Vec::new(),
+            });
+        }
+
+        let session_expired: bool = sqlx::query_scalar(
+            "SELECT julianday(?) <= julianday(?)",
+        )
+        .bind(&expires_at)
+        .bind(&now)
+        .fetch_one(&mut *tx)
+        .await?;
+        if session_expired {
+            // A daemon/session expiry is already the terminal truth. Cancellation must report that
+            // truth, but it still owns cleanup of rows that were open when the operator pressed
+            // cancel: leaving them actionable would allow a late approval after expiry.
+            let open_payload = serde_json::json!({
+                "expired": true,
+                "approved": false,
+                "reason": "pairing session expired",
+                "cause": "expired",
+            })
+            .to_string();
+            let open_rows = sqlx::query(
+                r#"
+                UPDATE attention_items
+                SET resolved_at = ?, resolution_payload = ?
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NULL
+                  AND json_extract(context_json, '$.pairing_session_id') = ?
+                RETURNING *
+                "#,
+            )
+            .bind(&now)
+            .bind(&open_payload)
+            .bind(pairing_session_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let approved_payload = serde_json::json!({
+                "choice": "Approve pairing",
+                "approved": true,
+                "expired": true,
+                "enrolled": false,
+                "reason": "pairing session expired before enrollment completed",
+                "cause": "expired",
+            })
+            .to_string();
+            let approved_rows = sqlx::query(
+                r#"
+                UPDATE attention_items
+                SET resolution_payload = ?
+                WHERE kind = 'DEVICE_PAIRING'
+                  AND resolved_at IS NOT NULL
+                  AND json_extract(context_json, '$.pairing_session_id') = ?
+                  AND json_extract(resolution_payload, '$.choice') = 'Approve pairing'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM json_each(attention_items.resolution_payload)
+                    WHERE json_each.key <> 'choice'
+                  )
+                  AND json_extract(resolution_payload, '$.enrolled') IS NULL
+                RETURNING *
+                "#,
+            )
+            .bind(&approved_payload)
+            .bind(pairing_session_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut attention_items = Vec::new();
+            for row in open_rows.into_iter().chain(approved_rows) {
+                attention_items.push(opensui_db::attention_item_from_row(row)?);
+            }
+            tx.commit().await?;
+            return Ok(ConnectPairingCancellation {
+                status: ConnectPairingCancellationStatus::Expired,
+                cancelled_at: None,
+                enrollment_committed: false,
+                preexisting_terminal: true,
+                device_id: None,
+                attention_items,
+            });
+        }
+
+        let updated = sqlx::query(
+            r#"
+            UPDATE connect_pairing_sessions
+            SET cancelled_at = ?, remaining_uses = 0, consumed_at = COALESCE(consumed_at, ?)
+            WHERE id = ? AND cancelled_at IS NULL AND julianday(expires_at) > julianday(?)
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(pairing_session_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(ConnectError::PairingConsumed);
+        }
+
+        let open_payload = serde_json::json!({
+            "approved": false,
+            "cancelled": true,
+            "reason": "pairing cancelled by owner",
+            "cause": "cancelled",
+        })
+        .to_string();
+        let open_rows = sqlx::query(
+            r#"
+            UPDATE attention_items
+            SET resolved_at = ?, resolution_payload = ?
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+            RETURNING *
+            "#,
+        )
+        .bind(&now)
+        .bind(&open_payload)
+        .bind(pairing_session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let approved_payload = serde_json::json!({
+            "choice": "Approve pairing",
+            "approved": true,
+            "enrolled": false,
+            "cancelled": true,
+            "reason": "pairing cancelled before enrollment completed",
+            "cause": "cancelled",
+        })
+        .to_string();
+        let approved_rows = sqlx::query(
+            r#"
+            UPDATE attention_items
+            SET resolution_payload = ?
+            WHERE kind = 'DEVICE_PAIRING'
+              AND resolved_at IS NOT NULL
+              AND json_extract(context_json, '$.pairing_session_id') = ?
+              AND json_extract(resolution_payload, '$.choice') = 'Approve pairing'
+              AND NOT EXISTS (
+                SELECT 1 FROM json_each(attention_items.resolution_payload)
+                WHERE json_each.key <> 'choice'
+              )
+              AND json_extract(resolution_payload, '$.enrolled') IS NULL
+            RETURNING *
+            "#,
+        )
+        .bind(&approved_payload)
+        .bind(pairing_session_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut attention_items = Vec::new();
+        for row in open_rows.into_iter().chain(approved_rows) {
+            attention_items.push(opensui_db::attention_item_from_row(row)?);
+        }
+        let cancelled_at = parse_dt(&now)?;
+        tx.commit().await?;
+        Ok(ConnectPairingCancellation {
+            status: ConnectPairingCancellationStatus::Cancelled,
+            cancelled_at: Some(cancelled_at),
+            enrollment_committed: false,
+            preexisting_terminal: false,
+            device_id: None,
+            attention_items,
         })
     }
 
@@ -1011,6 +1442,7 @@ pub struct NewConnectDevice {
     pub signing_key_fingerprint: String,
     pub scopes: Vec<String>,
     pub paired_via: String,
+    pub pairing_session_id: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -1028,6 +1460,8 @@ pub struct ConnectDeviceRecord {
     pub scopes: Vec<String>,
     pub trust_state: String,
     pub paired_via: String,
+    pub enrolled_at: Option<DateTime<Utc>>,
+    pub pairing_session_id: Option<String>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -1152,6 +1586,8 @@ fn row_to_device(row: sqlx::sqlite::SqliteRow) -> ConnectResult<ConnectDeviceRec
         scopes: serde_json::from_str(&row.try_get::<String, _>("scopes_json")?)?,
         trust_state: row.try_get("trust_state")?,
         paired_via: row.try_get("paired_via")?,
+        enrolled_at: parse_opt_dt(row.try_get("enrolled_at")?)?,
+        pairing_session_id: row.try_get("pairing_session_id")?,
         last_seen_at: parse_opt_dt(row.try_get("last_seen_at")?)?,
         expires_at: parse_opt_dt(row.try_get("expires_at")?)?,
         revoked_at: parse_opt_dt(row.try_get("revoked_at")?)?,
@@ -1340,6 +1776,7 @@ mod tests {
             signing_key_fingerprint: format!("sig-{fp}"),
             scopes: vec!["orchestration:read".to_string()],
             paired_via: "qr".to_string(),
+            pairing_session_id: None,
             expires_at: None,
         }
     }
@@ -1553,7 +1990,10 @@ mod tests {
         assert_eq!(sessions, 0);
     }
 
-    async fn approved_pairing_attention(repo: &ConnectRepository, session_id: &str) -> opensui_protocol::AttentionItem {
+    async fn approved_pairing_attention(
+        repo: &ConnectRepository,
+        session_id: &str,
+    ) -> opensui_protocol::AttentionItem {
         let agent = repo
             .database()
             .create_agent(opensui_protocol::CreateAgentRequest {
@@ -1600,7 +2040,10 @@ mod tests {
             .await
             .unwrap();
         repo.database()
-            .resolve_device_pairing_attention_item(&item.id, serde_json::json!({"choice":"Approve pairing"}))
+            .resolve_device_pairing_attention_item(
+                &item.id,
+                serde_json::json!({"choice":"Approve pairing"}),
+            )
             .await
             .unwrap()
             .0
@@ -1623,22 +2066,33 @@ mod tests {
     async fn enrollment_commit_claims_exact_outcome_and_reaper_becomes_noop() {
         let repo = repo().await;
         let item = approved_pairing_attention(&repo, "sess_enrollment_wins").await;
+        let mut enrollment_device = new_device("dev:atomic-outcome-fp");
+        enrollment_device.pairing_session_id = Some("sess_enrollment_wins".to_string());
         let persisted = repo
             .persist_trusted_device_enrollment_with_outcome(
                 "dev_atomic_outcome",
-                new_device("dev:atomic-outcome-fp"),
+                enrollment_device,
                 atomic_enrollment_session(),
                 Some(&item.id),
             )
             .await
             .unwrap();
         assert_eq!(persisted.device.trust_state, "trusted");
+        assert_eq!(
+            persisted.device.pairing_session_id.as_deref(),
+            Some("sess_enrollment_wins")
+        );
+        assert!(persisted.device.enrolled_at.is_some());
         let outcome = persisted.outcome_item.unwrap();
         assert_eq!(outcome.id, item.id);
         assert_eq!(outcome.resolution_payload.unwrap()["enrolled"], true);
         assert!(repo
             .database()
-            .commit_device_pairing_enrollment_outcome(&item.id, false, "pairing could not be completed")
+            .commit_device_pairing_enrollment_outcome(
+                &item.id,
+                false,
+                "pairing could not be completed"
+            )
             .await
             .unwrap()
             .is_none());
@@ -1651,12 +2105,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_after_approval_wins_terminal_claim_before_enrollment() {
+        let repo = repo().await;
+        let expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
+        sqlx::query(
+            "INSERT INTO connect_pairing_sessions (
+               id, environment_id, psk_secret_ref, routes_json, scopes_json, requires_approval,
+               remaining_uses, expires_at
+             ) VALUES ('sess_cancel_after_approval','env-1','vault:test-ref','{}','[]',1,1,?)",
+        )
+        .bind(expires_at.to_rfc3339())
+        .execute(repo.database().pool())
+        .await
+        .unwrap();
+        let item = approved_pairing_attention(&repo, "sess_cancel_after_approval").await;
+        let cancelled = repo
+            .cancel_pairing_session("sess_cancel_after_approval")
+            .await
+            .unwrap();
+        assert_eq!(
+            cancelled.status,
+            ConnectPairingCancellationStatus::Cancelled
+        );
+        assert_eq!(cancelled.attention_items.len(), 1);
+        let payload = cancelled.attention_items[0]
+            .resolution_payload
+            .as_ref()
+            .unwrap();
+        assert_eq!(payload["cancelled"], true);
+        assert_eq!(payload["enrolled"], false);
+
+        // The exact terminal enrollment claim can no longer win, and the enrollment transaction
+        // therefore rolls back without inserting either the device or its first Noise session.
+        let mut enrollment_device = new_device("dev:cancelled-before-enrollment");
+        enrollment_device.pairing_session_id = Some("sess_cancel_after_approval".into());
+        let result = repo
+            .persist_trusted_device_enrollment_with_outcome(
+                "dev_atomic_outcome",
+                enrollment_device,
+                atomic_enrollment_session(),
+                Some(&item.id),
+            )
+            .await;
+        assert!(result.is_err());
+        let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connect_devices WHERE pairing_session_id = 'sess_cancel_after_approval'")
+            .fetch_one(repo.database().pool())
+            .await
+            .unwrap();
+        assert_eq!(devices, 0);
+    }
+
+    #[tokio::test]
     async fn reaper_winning_terminal_failure_rolls_back_late_enrollment_atomically() {
         let repo = repo().await;
         let item = approved_pairing_attention(&repo, "sess_reaper_wins").await;
         let failure = repo
             .database()
-            .commit_device_pairing_enrollment_outcome(&item.id, false, "pairing could not be completed")
+            .commit_device_pairing_enrollment_outcome(
+                &item.id,
+                false,
+                "pairing could not be completed",
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1670,16 +2179,19 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
-        let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connect_devices WHERE id = 'dev_atomic_outcome'")
-            .fetch_one(repo.database().pool())
-            .await
-            .unwrap();
-        let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM connect_sessions WHERE device_id = 'dev_atomic_outcome'")
-            .fetch_one(repo.database().pool())
-            .await
-            .unwrap();
+        let devices: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM connect_devices WHERE id = 'dev_atomic_outcome'",
+        )
+        .fetch_one(repo.database().pool())
+        .await
+        .unwrap();
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM connect_sessions WHERE device_id = 'dev_atomic_outcome'",
+        )
+        .fetch_one(repo.database().pool())
+        .await
+        .unwrap();
         assert_eq!(devices, 0);
         assert_eq!(sessions, 0);
     }
-
 }

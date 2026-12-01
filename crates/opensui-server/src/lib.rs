@@ -707,6 +707,10 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
             "/api/connect/pairing/{session_id}/outcome",
             get(get_connect_pairing_outcome),
         )
+        .route(
+            "/api/connect/pairing/{session_id}/cancel",
+            post(cancel_connect_pairing),
+        )
         .route("/api/secrets", post(create_secret))
         .route("/api/connect/devices", get(list_connect_devices))
         .route(
@@ -3882,6 +3886,18 @@ async fn start_connect_pairing(
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
+async fn cancel_connect_pairing(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    state
+        .engine
+        .cancel_connect_pairing(&session_id)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(&state, e))
+}
+
 async fn get_connect_pairing_outcome(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -3892,28 +3908,49 @@ async fn get_connect_pairing_outcome(
         .get_device_pairing_terminal_outcome(&session_id)
         .await
         .map_err(|e| api_err(&state, e))?;
-    let payload = item.as_ref().and_then(|item| item.resolution_payload.clone());
+    let payload = item
+        .as_ref()
+        .and_then(|item| item.resolution_payload.clone());
     let record = payload.as_ref().and_then(|payload| payload.as_object());
     let get = |key: &str| record.and_then(|record| record.get(key));
     let state_name = if item.is_none() {
         "pending"
+    } else if get("cancelled").and_then(Value::as_bool) == Some(true)
+        || get("cause").and_then(Value::as_str) == Some("cancelled")
+    {
+        "cancelled"
     } else if get("enrolled").and_then(Value::as_bool) == Some(true) {
         "enrolled"
+    } else if get("expired").and_then(Value::as_bool) == Some(true)
+        || get("cause").and_then(Value::as_str) == Some("expired")
+    {
+        "expired"
     } else if get("enrolled").and_then(Value::as_bool) == Some(false) {
-        if get("reason").and_then(Value::as_str) == Some("the phone disconnected before pairing finished") || get("cause").and_then(Value::as_str) == Some("disconnected") {
+        if get("reason").and_then(Value::as_str)
+            == Some("the phone disconnected before pairing finished")
+            || get("cause").and_then(Value::as_str) == Some("disconnected")
+        {
             "disconnected"
         } else {
             "failed"
         }
     } else if get("choice").and_then(Value::as_str) == Some("Reject pairing") {
         "rejected"
-    } else if get("expired").and_then(Value::as_bool) == Some(true) {
-        "expired"
     } else if get("choice").and_then(Value::as_str) == Some("Approve pairing") {
         "approved"
     } else {
         "failed"
     };
+    if item.is_none() {
+        if let Some(recovery) = state
+            .engine
+            .connect_pairing_session_recovery(&session_id)
+            .await
+            .map_err(|e| api_err(&state, e))?
+        {
+            return Ok(Json(recovery));
+        }
+    }
     // Terminal recovery is a narrow DTO, not a serialized attention row. Approval summaries embed
     // the pairwise SAS for the interactive ceremony and contexts may carry verification metadata;
     // neither belongs in a replayable recovery response.
@@ -4405,7 +4442,8 @@ mod pairing_attention_tests {
     }
 
     #[tokio::test]
-    async fn pairing_outcome_endpoint_recovers_terminal_claim_without_pairing_verification_material() {
+    async fn pairing_outcome_endpoint_recovers_terminal_claim_without_pairing_verification_material(
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let db = opensui_db::Database::connect_in_memory().await.unwrap();
         let engine = OrchestratorEngine::new(
@@ -4496,5 +4534,4 @@ mod pairing_attention_tests {
         let raw = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(!raw.contains("SECRET-SAS"));
     }
-
 }

@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use url::{Host, Url};
+use url::Url;
 use uuid::Uuid;
 
 use crate::error::{ConnectError, ConnectResult};
@@ -17,13 +17,13 @@ use crate::identity::{
     DeviceIdentityV1, DevicePlatform, IdentityKeypair,
 };
 use crate::noise::{sas_from_transcript_hash, PairingPsk};
+use crate::relay_url::validate_relay_url;
 use crate::repo::NewConnectDevice;
 
 pub const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
 const CODE_LEN: usize = 12;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
 
 /// Unicode format characters can reorder, hide, or visually splice remote-controlled display
 /// text even when a client technically renders it as a plain string.
@@ -52,7 +52,10 @@ const VISUAL_FORMAT_CONTROL_RANGES: &[(char, char)] = &[
 ];
 
 fn canonical_pairing_metadata(value: &str) -> String {
-    value.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect()
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect()
 }
 
 fn contains_encoded_psk(fields: &[&str], encoded_psk: &str) -> bool {
@@ -61,7 +64,10 @@ fn contains_encoded_psk(fields: &[&str], encoded_psk: &str) -> bool {
     if let Ok(raw) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded_psk) {
         variants.push(base64::engine::general_purpose::STANDARD.encode(raw));
     }
-    variants.iter().map(|secret| canonical_pairing_metadata(secret)).any(|secret| canonical.contains(&secret))
+    variants
+        .iter()
+        .map(|secret| canonical_pairing_metadata(secret))
+        .any(|secret| canonical.contains(&secret))
 }
 
 fn is_visual_format_control(ch: char) -> bool {
@@ -195,6 +201,7 @@ pub enum PairingSessionStatus {
     Pending,
     Approved,
     Consumed,
+    Cancelled,
     Expired,
     Exhausted,
 }
@@ -231,7 +238,6 @@ pub struct LocalTofuEnrollmentInput {
     pub parent_scopes: Vec<String>,
     pub device_expires_at: Option<DateTime<Utc>>,
 }
-
 
 /// Real enrollment artifacts derived from the authenticated remote Noise identity.
 #[derive(Clone, Debug)]
@@ -272,6 +278,7 @@ struct PairingSessionRecord {
     remaining_uses: u32,
     attempt_count: u32,
     consumed_at: Option<DateTime<Utc>>,
+    cancelled_at: Option<DateTime<Utc>>,
 }
 
 impl fmt::Debug for PairingSessionRecord {
@@ -287,6 +294,7 @@ impl fmt::Debug for PairingSessionRecord {
             .field("remaining_uses", &self.remaining_uses)
             .field("attempt_count", &self.attempt_count)
             .field("consumed_at", &self.consumed_at)
+            .field("cancelled_at", &self.cancelled_at)
             .finish()
     }
 }
@@ -297,7 +305,9 @@ impl PairingSessionRecord {
     }
 
     fn status(&self, now: DateTime<Utc>) -> PairingSessionStatus {
-        if self.consumed_at.is_some() {
+        if self.cancelled_at.is_some() {
+            PairingSessionStatus::Cancelled
+        } else if self.consumed_at.is_some() {
             PairingSessionStatus::Consumed
         } else if self.expired(now) {
             PairingSessionStatus::Expired
@@ -380,6 +390,7 @@ impl PairingEngine {
             remaining_uses: 1,
             attempt_count: 0,
             consumed_at: None,
+            cancelled_at: None,
         };
         self.sessions
             .lock()
@@ -413,11 +424,19 @@ impl PairingEngine {
     /// again and receives a new generation so stale rollback recovery cannot clear it.
     pub fn claim_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<u64> {
         if attention_id.trim().is_empty() {
-            return Err(ConnectError::InvalidInput("pairing winner attention id is empty".into()));
+            return Err(ConnectError::InvalidInput(
+                "pairing winner attention id is empty".into(),
+            ));
         }
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
-        let session = guard.get_mut(session_id).ok_or(ConnectError::PairingNotFound)?;
-        if session.winning_attention_id.as_deref().is_some_and(|existing| existing != attention_id) {
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        if session
+            .winning_attention_id
+            .as_deref()
+            .is_some_and(|existing| existing != attention_id)
+        {
             return Err(ConnectError::PairingConsumed);
         }
         ensure_attempt_allowed(session, Utc::now())?;
@@ -435,9 +454,13 @@ impl PairingEngine {
     /// the database commit is already the authority, and this path only synchronizes causality.
     pub fn record_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<()> {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
-        let session = guard.get_mut(session_id).ok_or(ConnectError::PairingNotFound)?;
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
         if let Some(existing) = session.winning_attention_id.as_deref() {
-            if existing == attention_id { return Ok(()); }
+            if existing == attention_id {
+                return Ok(());
+            }
             return Err(ConnectError::PairingConsumed);
         }
         session.winning_attention_id = Some(attention_id.to_string());
@@ -488,9 +511,16 @@ impl PairingEngine {
 
     /// Clear only the exact winner recorded by an approval claim whose database commit is known
     /// not to have landed. Ambiguous commit outcomes must invalidate instead of calling this.
-    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str, generation: u64) -> bool {
+    pub fn clear_pairing_winner_if_exact(
+        &self,
+        session_id: &str,
+        attention_id: &str,
+        generation: u64,
+    ) -> bool {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
-        let Some(session) = guard.get_mut(session_id) else { return false; };
+        let Some(session) = guard.get_mut(session_id) else {
+            return false;
+        };
         if session.winning_attention_id.as_deref() != Some(attention_id)
             || session.winning_claim_generation != Some(generation)
         {
@@ -504,10 +534,35 @@ impl PairingEngine {
     /// Invalidate a one-time pairing session when its approval is rejected, expires, or its
     /// handshake waiter disappears. A copied PSK is therefore worthless after the first outcome.
     pub fn invalidate_session(&self, session_id: &str) {
-        if let Some(session) = self.sessions.lock().expect("pairing sessions lock").get_mut(session_id) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("pairing sessions lock")
+            .get_mut(session_id)
+        {
             session.consumed_at.get_or_insert_with(Utc::now);
             session.remaining_uses = 0;
         }
+    }
+
+    /// Cancel a live session through the same mutex that serializes approval claims and
+    /// consumption. The winner generation is deliberately left intact for commit compensation;
+    /// cancellation only closes future use. Returns false when the session was already terminal.
+    pub fn cancel_session(&self, session_id: &str) -> ConnectResult<bool> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard
+            .get_mut(session_id)
+            .ok_or(ConnectError::PairingNotFound)?;
+        if session.cancelled_at.is_some()
+            || session.consumed_at.is_some()
+            || session.remaining_uses == 0
+            || session.expired(Utc::now())
+        {
+            return Ok(false);
+        }
+        session.cancelled_at = Some(Utc::now());
+        session.remaining_uses = 0;
+        Ok(true)
     }
 
     pub fn status(&self, session_id: &str) -> ConnectResult<PairingSessionStatus> {
@@ -643,6 +698,7 @@ impl PairingEngine {
                 signing_key_fingerprint,
                 scopes: grant.scopes.clone(),
                 paired_via: "local-tofu".to_string(),
+                pairing_session_id: Some(input.pairing_session_id.clone()),
                 expires_at: input.device_expires_at,
             },
             grant,
@@ -660,8 +716,10 @@ impl PairingEngine {
         input.device.label = sanitize_pairing_display_label(&input.device.label, 120);
         if !input.pairing_session_id.trim().is_empty() {
             if let Ok(psk) = self.noise_psk_for_session(&input.pairing_session_id) {
-                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psk.as_bytes());
-                let scope_refs: Vec<&str> = input.requested_scopes.iter().map(String::as_str).collect();
+                let encoded =
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psk.as_bytes());
+                let scope_refs: Vec<&str> =
+                    input.requested_scopes.iter().map(String::as_str).collect();
                 let mut fields = vec![
                     input.device.device_id.as_str(),
                     input.device.label.as_str(),
@@ -750,6 +808,7 @@ impl PairingEngine {
                 signing_key_fingerprint,
                 scopes: grant.scopes.clone(),
                 paired_via: "remote-noise-xxpsk3".to_string(),
+                pairing_session_id: Some(input.pairing_session_id.clone()),
                 expires_at: input.device_expires_at,
             },
             grant,
@@ -807,7 +866,10 @@ impl PairingEngine {
 }
 
 fn ensure_attempt_allowed(session: &PairingSessionRecord, now: DateTime<Utc>) -> ConnectResult<()> {
-    if session.consumed_at.is_some() || session.remaining_uses == 0 {
+    if session.cancelled_at.is_some()
+        || session.consumed_at.is_some()
+        || session.remaining_uses == 0
+    {
         return Err(ConnectError::PairingConsumed);
     }
     if session.expired(now) {
@@ -821,23 +883,13 @@ fn ensure_attempt_allowed(session: &PairingSessionRecord, now: DateTime<Utc>) ->
 
 fn validate_optional_hint_url(value: Option<&str>, relay: bool) -> ConnectResult<()> {
     let Some(value) = value else { return Ok(()) };
-    let url = Url::parse(value)
+    if relay {
+        // The daemon must never mint a QR relay hint that the companion client will refuse.
+        return validate_relay_url(value);
+    }
+    Url::parse(value)
         .map_err(|_| ConnectError::InvalidInput("pairing hint is not a valid URL".to_string()))?;
-    if relay && !matches!(url.scheme(), "wss" | "https") && !is_loopback_host(&url) {
-        return Err(ConnectError::InvalidInput(
-            "relay pairing hint must use wss/https".to_string(),
-        ));
-    }
     Ok(())
-}
-
-fn is_loopback_host(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
 }
 
 fn generate_short_code() -> String {
@@ -1035,12 +1087,42 @@ mod tests {
 
     #[test]
     fn remote_app_version_cannot_embed_exact_or_grouped_live_psk() {
-        let engine=PairingEngine::new();
-        let offer=engine.create_session(PairingSessionConfig::new("env","fp")).unwrap();
-        let encoded=URL_SAFE_NO_PAD.encode(offer.psk.as_bytes());
-        for version in [encoded.clone(), encoded.chars().collect::<Vec<_>>().chunks(4).map(|c|c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")] {
-            let input=RemoteNoiseEnrollmentInput{pairing_session_id:offer.session_id.clone(),environment_id:"env".into(),device:DeviceIdentityV1{device_id:"dev".into(),label:"Phone".into(),platform:DevicePlatform::Android,app_version:version,noise_public_key:"noise".into(),signing_public_key:"sign".into()},requested_scopes:vec!["read-only".into()],parent_scopes:vec!["read-only".into()],transcript_hash:[0;32],handshake_sas:"x".into(),host_approved_sas:"x".into(),device_expires_at:None};
-            assert!(engine.complete_remote_noise_enrollment(&IdentityKeypair::generate(),input).is_err());
+        let engine = PairingEngine::new();
+        let offer = engine
+            .create_session(PairingSessionConfig::new("env", "fp"))
+            .unwrap();
+        let encoded = URL_SAFE_NO_PAD.encode(offer.psk.as_bytes());
+        for version in [
+            encoded.clone(),
+            encoded
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(4)
+                .map(|c| c.iter().collect::<String>())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ] {
+            let input = RemoteNoiseEnrollmentInput {
+                pairing_session_id: offer.session_id.clone(),
+                environment_id: "env".into(),
+                device: DeviceIdentityV1 {
+                    device_id: "dev".into(),
+                    label: "Phone".into(),
+                    platform: DevicePlatform::Android,
+                    app_version: version,
+                    noise_public_key: "noise".into(),
+                    signing_public_key: "sign".into(),
+                },
+                requested_scopes: vec!["read-only".into()],
+                parent_scopes: vec!["read-only".into()],
+                transcript_hash: [0; 32],
+                handshake_sas: "x".into(),
+                host_approved_sas: "x".into(),
+                device_expires_at: None,
+            };
+            assert!(engine
+                .complete_remote_noise_enrollment(&IdentityKeypair::generate(), input)
+                .is_err());
         }
     }
 
@@ -1048,12 +1130,21 @@ mod tests {
     fn unicode16_format_controls_and_joiners_are_handled() {
         for (start, end) in VISUAL_FORMAT_CONTROL_RANGES {
             for ch in [*start, *end] {
-                assert_eq!(sanitize_pairing_display_label(&format!("a{ch}b"), 60), "ab", "format control U+{:04X} survived", ch as u32);
+                assert_eq!(
+                    sanitize_pairing_display_label(&format!("a{ch}b"), 60),
+                    "ab",
+                    "format control U+{:04X} survived",
+                    ch as u32
+                );
             }
         }
-        let family = sanitize_pairing_display_label("family phone 👨\u{200d}👩\u{200d}👧\u{200d}👦", 60);
+        let family =
+            sanitize_pairing_display_label("family phone 👨\u{200d}👩\u{200d}👧\u{200d}👦", 60);
         assert!(family.contains('\u{200d}'));
-        assert_eq!(sanitize_pairing_display_label("a\u{200c}b", 60), "a\u{200c}b");
+        assert_eq!(
+            sanitize_pairing_display_label("a\u{200c}b", 60),
+            "a\u{200c}b"
+        );
     }
 
     #[test]
@@ -1064,6 +1155,38 @@ mod tests {
             engine.begin_code_attempt(&offer.short_code).unwrap();
         }
         assert!(engine.begin_code_attempt(&offer.short_code).is_err());
+    }
+
+    #[test]
+    fn relay_hint_validation_matches_companion_transport_rule() {
+        for rejected in [
+            "https://relay.example/ws",
+            "http://localhost:9000/ws",
+            "ftp://127.0.0.1/socket",
+            "ws://relay.example/ws",
+            "wss://user:pass@relay.example/ws",
+            " wss://relay.example/ws",
+            "",
+        ] {
+            let mut cfg = config();
+            cfg.relay_url = Some(rejected.to_string());
+            assert!(
+                PairingEngine::new().create_session(cfg).is_err(),
+                "relay hint must be rejected: {rejected}"
+            );
+        }
+        for accepted in [
+            "wss://relay.example/ws",
+            "WSS://relay.example/ws",
+            "ws://[::1]:9000/ws",
+        ] {
+            let mut cfg = config();
+            cfg.relay_url = Some(accepted.to_string());
+            assert!(
+                PairingEngine::new().create_session(cfg).is_ok(),
+                "relay hint must be accepted: {accepted}"
+            );
+        }
     }
 
     #[test]
@@ -1174,6 +1297,22 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_session_fails_closed_for_codes_psk_approval_and_consumption() {
+        let engine = PairingEngine::new();
+        let offer = engine.create_session(config()).unwrap();
+        assert!(engine.cancel_session(&offer.session_id).unwrap());
+        assert!(!engine.cancel_session(&offer.session_id).unwrap());
+        assert_eq!(
+            engine.status(&offer.session_id).unwrap(),
+            PairingSessionStatus::Cancelled
+        );
+        assert!(engine.begin_code_attempt(&offer.short_code).is_err());
+        assert!(engine.validate_psk(&offer.session_id, &offer.psk).is_err());
+        assert!(engine.approve_on_host(&offer.session_id).is_err());
+        assert!(engine.consume(&offer.session_id).is_err());
+    }
+
+    #[test]
     fn overlapping_same_item_claim_rollback_clears_only_own_generation() {
         let engine = PairingEngine::new();
         let offer = engine.create_session(config()).unwrap();
@@ -1193,5 +1332,4 @@ mod tests {
         engine.approve_on_host(&offer.session_id).unwrap();
         engine.consume(&offer.session_id).unwrap();
     }
-
 }

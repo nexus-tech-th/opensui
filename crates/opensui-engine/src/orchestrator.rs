@@ -247,31 +247,69 @@ async fn raise_pairing_attention(
     let context = pairing_redaction.redact_json(&engine.redaction().redact_json(
         &pairing_attention_context(request, &metadata, attention_deadline),
     ));
-    let item = engine
+    #[cfg(test)]
+    if let Some(hook) = engine.pairing_scan_test_hook(&request.pairing_session_id) {
+        hook.before_insert_enter.wait().await;
+        hook.before_insert_resume.wait().await;
+    }
+    let Some(item) = engine
         .db
-        .create_attention_item_with_context(
+        .create_device_pairing_attention_if_session_live(
             &agent_id,
             None,
             None,
-            AttentionKind::DevicePairing,
             "Approve remote device pairing",
             &pairing_redaction.redact_text(&summary),
             &["Approve pairing".into(), "Reject pairing".into()],
-            Some(context),
+            context,
         )
         .await
-        .map_err(|e| opensui_connect::ConnectError::InvalidInput(e.to_string()))?;
+        .map_err(|e| opensui_connect::ConnectError::InvalidInput(e.to_string()))?
+    else {
+        return Err(opensui_connect::ConnectError::InvalidInput(
+            "pairing session is no longer usable".into(),
+        ));
+    };
+    #[cfg(test)]
+    if let Some(hook) = engine.pairing_scan_test_hook(&request.pairing_session_id) {
+        hook.after_insert_enter.wait().await;
+        hook.after_insert_resume.wait().await;
+    }
     if !engine.pairing_session_is_usable_for_approval(&request.pairing_session_id) {
         // The usability check before insertion cannot serialize with the atomic winner claim.
-        // If that claim won while this row was being inserted, close only this late row as a
-        // sibling consequence instead of raising a second live approval for the one-time session.
-        let _ = engine
+        // Cancellation invalidates memory while holding the same ordering lock, so waiting here
+        // means a cancelled row is already terminally resolved before this fallback runs. Never
+        // overwrite that cancellation as paired_elsewhere.
+        let _ordering = engine.pairing_attention_broadcast_lock.lock().await;
+        let current = engine
             .db
-            .resolve_attention_item(
-                &item.id,
-                json!({"approved":false,"reason":"another request for this session was approved","cause":"paired_elsewhere","sibling":true}),
-            )
-            .await;
+            .get_attention_item(&item.id)
+            .await
+            .map_err(|e| opensui_connect::ConnectError::InvalidInput(e.to_string()))?;
+        if current.resolved_at.is_none() {
+            // If an approval claim won while this row was being inserted, close only this late
+            // row as a sibling consequence instead of raising a second live approval.
+            let _ = engine
+                .db
+                .resolve_attention_item(
+                    &item.id,
+                    json!({"approved":false,"reason":"another request for this session was approved","cause":"paired_elsewhere","sibling":true}),
+                )
+                .await;
+        }
+        return Err(opensui_connect::ConnectError::InvalidInput(
+            "pairing session is no longer usable".into(),
+        ));
+    }
+    let _ordering = engine.pairing_attention_broadcast_lock.lock().await;
+    let current = engine
+        .db
+        .get_attention_item(&item.id)
+        .await
+        .map_err(|e| opensui_connect::ConnectError::InvalidInput(e.to_string()))?;
+    if current.resolved_at.is_some() {
+        // Cancellation (or another terminal resolver) won after insertion. Its resolution event is
+        // emitted under the same ordering lock, so clients must never receive a stale raise after it.
         return Err(opensui_connect::ConnectError::InvalidInput(
             "pairing session is no longer usable".into(),
         ));
@@ -585,6 +623,44 @@ struct GuardCleanupTestHook {
     finished: tokio::sync::Notify,
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+struct PairingScanTestHook {
+    before_insert_enter: Arc<tokio::sync::Barrier>,
+    before_insert_resume: Arc<tokio::sync::Barrier>,
+    after_insert_enter: Arc<tokio::sync::Barrier>,
+    after_insert_resume: Arc<tokio::sync::Barrier>,
+}
+
+#[cfg(test)]
+impl PairingScanTestHook {
+    fn new() -> Self {
+        Self {
+            before_insert_enter: Arc::new(tokio::sync::Barrier::new(2)),
+            before_insert_resume: Arc::new(tokio::sync::Barrier::new(2)),
+            after_insert_enter: Arc::new(tokio::sync::Barrier::new(2)),
+            after_insert_resume: Arc::new(tokio::sync::Barrier::new(2)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct PairingCancelTestHook {
+    pub(crate) after_memory_enter: Arc<tokio::sync::Barrier>,
+    pub(crate) after_memory_resume: Arc<tokio::sync::Barrier>,
+}
+
+#[cfg(test)]
+impl PairingCancelTestHook {
+    fn new() -> Self {
+        Self {
+            after_memory_enter: Arc::new(tokio::sync::Barrier::new(2)),
+            after_memory_resume: Arc::new(tokio::sync::Barrier::new(2)),
+        }
+    }
+}
+
 pub struct OrchestratorEngine {
     #[cfg(test)]
     lose_next_turn_commit_ack: AtomicBool,
@@ -608,6 +684,15 @@ pub struct OrchestratorEngine {
     pub(crate) connect_repo: ConnectRepository,
     pub(crate) pairing_engine: Arc<PairingEngine>,
     pub(crate) live_pairing_waiters: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Serializes the final resolved-row recheck + AttentionRaised broadcast with cancellation's
+    /// durable terminal write and AttentionResolved broadcasts. SQLite decides which terminal
+    /// write wins insertion; this lock prevents cancellation from committing between the final
+    /// recheck and the raise and guarantees clients observe causally ordered websocket events.
+    pub(crate) pairing_attention_broadcast_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    pairing_scan_test_hooks: std::sync::Mutex<HashMap<String, PairingScanTestHook>>,
+    #[cfg(test)]
+    pairing_cancel_test_hooks: std::sync::Mutex<HashMap<String, PairingCancelTestHook>>,
     pending_pairing_enrollments:
         std::sync::Mutex<HashMap<String, PairingEnrollmentCompensationGuard>>,
     pub(crate) push_notifications:
@@ -1162,6 +1247,11 @@ impl OrchestratorEngine {
             connect_repo,
             pairing_engine: Arc::new(PairingEngine::new()),
             live_pairing_waiters: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            pairing_attention_broadcast_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            pairing_scan_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            pairing_cancel_test_hooks: std::sync::Mutex::new(HashMap::new()),
             pending_pairing_enrollments: std::sync::Mutex::new(HashMap::new()),
             push_notifications,
             oauth_tunnels: OAuthTunnelManager::new(),
@@ -2415,6 +2505,44 @@ impl OrchestratorEngine {
         map.entry(mission_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    #[cfg(test)]
+    fn install_pairing_scan_test_hook(&self, session_id: &str) -> PairingScanTestHook {
+        let hook = PairingScanTestHook::new();
+        self.pairing_scan_test_hooks
+            .lock()
+            .expect("pairing scan test hooks lock")
+            .insert(session_id.to_string(), hook.clone());
+        hook
+    }
+
+    #[cfg(test)]
+    fn pairing_scan_test_hook(&self, session_id: &str) -> Option<PairingScanTestHook> {
+        self.pairing_scan_test_hooks
+            .lock()
+            .expect("pairing scan test hooks lock")
+            .get(session_id)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    fn install_pairing_cancel_test_hook(&self, session_id: &str) -> PairingCancelTestHook {
+        let hook = PairingCancelTestHook::new();
+        self.pairing_cancel_test_hooks
+            .lock()
+            .expect("pairing cancel test hooks lock")
+            .insert(session_id.to_string(), hook.clone());
+        hook
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pairing_cancel_test_hook(&self, session_id: &str) -> Option<PairingCancelTestHook> {
+        self.pairing_cancel_test_hooks
+            .lock()
+            .expect("pairing cancel test hooks lock")
+            .get(session_id)
+            .cloned()
     }
 
     pub(crate) fn emit_ws(&self, ev: WsServerEvent) {
@@ -8831,6 +8959,38 @@ mod turn_guard_tests {
         (db, engine, thread)
     }
 
+    async fn persist_pairing_session_row(db: &Database, environment_id: &str, offer: &opensui_connect::PairingOffer) {
+        let normalized: String = offer.short_code.chars().filter(|c| *c != '-' && !c.is_whitespace()).map(|c| c.to_ascii_uppercase()).collect();
+        let code_hash = blake3::hash(normalized.as_bytes()).to_hex().to_string();
+        let psk_ref = format!("memory://pairing-psk/{}", blake3::hash(offer.session_id.as_bytes()).to_hex());
+        sqlx::query(
+            "INSERT INTO connect_pairing_sessions (id, environment_id, code_hash, lookup_key_hash, psk_secret_ref, routes_json, scopes_json, requires_approval, remaining_uses, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+        )
+        .bind(&offer.session_id).bind(environment_id).bind(code_hash).bind(&offer.lookup_key_hash).bind(psk_ref)
+        .bind("[]").bind(r#"["task-delegate","read-only"]"#).bind(1_i64)
+        .bind(offer.expires_at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        .execute(db.pool()).await.unwrap();
+    }
+
+    fn remote_pairing_request(engine: &OrchestratorEngine, pairing_session_id: &str, device_id: &str) -> opensui_connect::RemotePairingApprovalRequest {
+        opensui_connect::RemotePairingApprovalRequest {
+            pairing_session_id: pairing_session_id.to_string(),
+            environment_id: engine.environment_id.clone(),
+            client_instance_id: "client".into(),
+            device: opensui_connect::DeviceIdentityV1 {
+                device_id: device_id.into(),
+                label: "Phone".into(),
+                platform: opensui_connect::DevicePlatform::Android,
+                app_version: "1".into(),
+                noise_public_key: "noise".into(),
+                signing_public_key: "sign".into(),
+            },
+            requested_scopes: vec!["task-delegate".into()],
+            sas: "SAS".into(),
+            transcript_hash: [3; 32],
+        }
+    }
+
 
     #[test]
     fn pairing_summary_is_structurally_safe_when_label_contains_injection() {
@@ -10051,6 +10211,7 @@ mod turn_guard_tests {
                     signing_key_fingerprint: "sig-committed".into(),
                     scopes: vec!["task-delegate".into()],
                     paired_via: "remote-noise-xxpsk3".into(),
+                    pairing_session_id: None,
                     expires_at: None,
                 },
             )
@@ -10068,6 +10229,92 @@ mod turn_guard_tests {
         assert_eq!(committed_row.resolution_payload.unwrap()["enrolled"], true);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_before_scan_insert_fault_injection_never_creates_or_raises_attention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let dto = engine.start_connect_pairing(None, None).await.unwrap();
+        let session_id = dto.session_id.clone();
+        let hook = engine.install_pairing_scan_test_hook(&session_id);
+        let request = remote_pairing_request(&engine, &session_id, "dev_cancel_before_insert");
+        let scan_engine = Arc::clone(&engine);
+        let scan = tokio::spawn(async move { raise_pairing_attention(&scan_engine, &request).await });
+        hook.before_insert_enter.wait().await;
+        let cancellation = engine.cancel_connect_pairing(&session_id).await.unwrap();
+        assert_eq!(cancellation["status"], "cancelled");
+        hook.before_insert_resume.wait().await;
+        let error = scan.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("pairing session is no longer usable"));
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM attention_items WHERE kind='DEVICE_PAIRING' AND json_extract(context_json, '$.pairing_session_id')=?",
+        ).bind(&session_id).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_between_insert_and_raise_fault_injection_suppresses_stale_raise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let dto = engine.start_connect_pairing(None, None).await.unwrap();
+        let session_id = dto.session_id.clone();
+        let hook = engine.install_pairing_scan_test_hook(&session_id);
+        let cancel_hook = engine.install_pairing_cancel_test_hook(&session_id);
+        let request = remote_pairing_request(&engine, &session_id, "dev_cancel_after_insert");
+        let mut events = engine.subscribe_ws();
+        let scan_engine = Arc::clone(&engine);
+        let scan = tokio::spawn(async move { raise_pairing_attention(&scan_engine, &request).await });
+        hook.before_insert_enter.wait().await;
+        hook.before_insert_resume.wait().await;
+        hook.after_insert_enter.wait().await;
+        let cancel_engine = Arc::clone(&engine);
+        let cancel_session_id = session_id.clone();
+        let cancellation_task = tokio::spawn(async move {
+            cancel_engine.cancel_connect_pairing(&cancel_session_id).await
+        });
+        cancel_hook.after_memory_enter.wait().await;
+        hook.after_insert_resume.wait().await;
+        tokio::task::yield_now().await;
+        cancel_hook.after_memory_resume.wait().await;
+        let cancellation = cancellation_task.await.unwrap().unwrap();
+        assert_eq!(cancellation["status"], "cancelled");
+        let error = scan.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("pairing session is no longer usable"));
+        let rows: Vec<AttentionItem> = sqlx::query(
+            "SELECT * FROM attention_items WHERE kind='DEVICE_PAIRING' AND json_extract(context_json, '$.pairing_session_id')=?",
+        ).bind(&session_id).fetch_all(db.pool()).await.unwrap()
+            .into_iter().map(opensui_db::attention_item_from_row).collect::<Result<_, _>>().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].resolution_payload.as_ref().unwrap()["cause"], "cancelled");
+        let mut saw_resolved = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                WsServerEvent::AttentionResolved { attention_id, .. } if attention_id == rows[0].id => saw_resolved = true,
+                WsServerEvent::AttentionRaised { item } if item.id == rows[0].id => panic!("stale AttentionRaised emitted for a cancelled row"),
+                _ => {}
+            }
+        }
+        assert!(saw_resolved, "cancellation resolution event missing");
+    }
+
+    #[tokio::test]
+    async fn restart_after_cancellation_honours_durable_cancelled_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers = ProviderRegistry::new();
+        let (db, engine, _thread) = turn_fixture(&tmp, providers).await;
+        let dto = engine.start_connect_pairing(None, None).await.unwrap();
+        let first = engine.cancel_connect_pairing(&dto.session_id).await.unwrap();
+        assert_eq!(first["status"], "cancelled");
+        let restarted = OrchestratorEngine::new(
+            db.clone(), ProviderRegistry::new(), tmp.path().join("restart-worktrees"), RedactionRegistry::new(), None,
+        );
+        let second = restarted.cancel_connect_pairing(&dto.session_id).await.unwrap();
+        assert_eq!(second["status"], "cancelled");
+        assert_eq!(second["already_cancelled"], true);
+        assert!(restarted.pairing_engine.noise_psk_for_session(&dto.session_id).is_err());
+    }
+
     #[tokio::test]
     async fn pairing_attention_deadline_is_clamped_to_session_expiry() {
         let tmp = tempfile::tempdir().unwrap();
@@ -10076,22 +10323,8 @@ mod turn_guard_tests {
         let mut config = opensui_connect::PairingSessionConfig::new(&engine.environment_id, "fp");
         config.ttl = std::time::Duration::from_secs(20);
         let offer = engine.pairing_engine.create_session(config).unwrap();
-        let request = opensui_connect::RemotePairingApprovalRequest {
-            pairing_session_id: offer.session_id.clone(),
-            environment_id: engine.environment_id.clone(),
-            client_instance_id: "client".into(),
-            device: opensui_connect::DeviceIdentityV1 {
-                device_id: "dev_near_expiry".into(),
-                label: "Phone".into(),
-                platform: opensui_connect::DevicePlatform::Android,
-                app_version: "1".into(),
-                noise_public_key: "noise".into(),
-                signing_public_key: "sign".into(),
-            },
-            requested_scopes: vec!["task-delegate".into()],
-            sas: "SAS".into(),
-            transcript_hash: [3; 32],
-        };
+        persist_pairing_session_row(&_db, &engine.environment_id, &offer).await;
+        let request = remote_pairing_request(&engine, &offer.session_id, "dev_near_expiry");
         let item = raise_pairing_attention(&engine, &request).await.unwrap().unwrap();
         let deadline = pairing_attention_deadline(&item).unwrap();
         let delta = (offer.expires_at - deadline).num_milliseconds().abs();

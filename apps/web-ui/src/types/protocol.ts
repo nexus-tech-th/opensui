@@ -841,6 +841,10 @@ export interface ConnectDeviceDto {
   fingerprint: string;
   /** How the daemon says the device was enrolled, when it reports it (for example `remote-noise-xxpsk3` or `local-tofu`). */
   paired_via?: string | null;
+  /** Daemon enrollment timestamp; NULL on legacy rows means unknown. */
+  enrolled_at?: string | null;
+  /** Durable pairing-session correlation; NULL on legacy rows means unknown. */
+  pairing_session_id?: string | null;
   /** Noise-transcript safety code, only when the daemon actually reports one. */
   sas_fingerprint?: string | null;
   last_seen_at?: string | null;
@@ -851,7 +855,7 @@ export interface ConnectDeviceDto {
 
 export interface ConnectPairingOutcomeDto {
   session_id: string;
-  status: 'pending' | 'approved' | 'enrolled' | 'rejected' | 'expired' | 'failed' | 'disconnected' | string;
+  status: 'pending' | 'approved' | 'enrolled' | 'rejected' | 'expired' | 'failed' | 'disconnected' | 'cancelled' | string;
   reason?: string | null;
   cause?: string | null;
   sibling?: boolean | null;
@@ -860,6 +864,19 @@ export interface ConnectPairingOutcomeDto {
   created_at?: string | null;
   resolved_at?: string | null;
   expires_at?: string | null;
+}
+
+export interface ConnectPairingCancelDto {
+  session_id: string;
+  cancelled: boolean;
+  already_cancelled?: boolean | null;
+  status: 'cancelled' | 'expired' | 'enrolled' | string;
+  enrollment_committed?: boolean | null;
+  preexisting_terminal?: boolean | null;
+  device_id?: string | null;
+  cancelled_at?: string | null;
+  resolved_attention_ids?: string[] | null;
+  message?: string | null;
 }
 
 export interface ConnectRevokeDeviceResponse {

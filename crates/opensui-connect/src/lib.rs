@@ -14,6 +14,7 @@ pub mod presence;
 pub mod push;
 pub mod relay_client;
 pub mod relay_frames;
+mod relay_url;
 pub mod repo;
 pub mod routes;
 pub mod sync;
@@ -49,7 +50,10 @@ pub use relay_client::{
     RemotePairingApprovalRequest, SecureClientHelloV1, SecureHostHelloV1,
 };
 pub use relay_frames::{RelayCloseReason, RelayErrorCode, RelayFrame};
-pub use repo::{ConnectRepository, NewConnectDevice, NewPairingSessionMetadata, NewPushDevice};
+pub use repo::{
+    ConnectPairingCancellation, ConnectPairingCancellationStatus, ConnectRepository,
+    NewConnectDevice, NewPairingSessionMetadata, NewPushDevice,
+};
 pub use routes::{RouteCandidate, RouteKind, RouteSelector};
 pub use sync::{
     plan_thread_sync, replay_decision, ClientOutbox, CollectionSyncServerMessage, CommandReceipt,
