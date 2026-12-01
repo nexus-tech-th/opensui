@@ -40,6 +40,7 @@ pub enum DevicePairingClaimCommitState {
 
 pub type DevicePairingClaimRecovery = Box<dyn FnOnce(DevicePairingClaimCommitState) + Send>;
 
+#[cfg(feature = "pairing-fault-injection")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevicePairingCommitFault {
@@ -47,6 +48,17 @@ pub enum DevicePairingCommitFault {
     CommittedThenError,
     AmbiguousRollback,
     AmbiguousCommitted,
+    PendingCommit,
+}
+
+#[cfg(not(feature = "pairing-fault-injection"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DevicePairingCommitFault {
+    Rollback,
+    CommittedThenError,
+    AmbiguousRollback,
+    AmbiguousCommitted,
+    PendingCommit,
 }
 
 fn no_pairing_claim_recovery() -> DevicePairingClaimRecovery {
@@ -3067,6 +3079,7 @@ impl Database {
         .await
     }
 
+    #[cfg(feature = "pairing-fault-injection")]
     #[doc(hidden)]
     pub async fn resolve_device_pairing_attention_item_with_claim_hook_and_commit_fault<F>(
         &self,
@@ -3186,6 +3199,7 @@ impl Database {
                     result
                 }
             }
+            Some(DevicePairingCommitFault::PendingCommit) => std::future::pending().await,
         };
         if let Err(error) = commit_result {
             if let Some(recover) = claim_recovery {
@@ -3207,6 +3221,9 @@ impl Database {
                 }
             }
             return Err(error.into());
+        }
+        if let Some(recover) = claim_recovery {
+            recover(DevicePairingClaimCommitState::Committed);
         }
         Ok((item, siblings))
     }

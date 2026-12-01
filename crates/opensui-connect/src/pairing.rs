@@ -267,6 +267,8 @@ struct PairingSessionRecord {
     requires_approval: bool,
     host_approved: bool,
     winning_attention_id: Option<String>,
+    winning_claim_generation: Option<u64>,
+    next_claim_generation: u64,
     remaining_uses: u32,
     attempt_count: u32,
     consumed_at: Option<DateTime<Utc>>,
@@ -373,6 +375,8 @@ impl PairingEngine {
             requires_approval: config.requires_approval,
             host_approved: false,
             winning_attention_id: None,
+            winning_claim_generation: None,
+            next_claim_generation: 0,
             remaining_uses: 1,
             attempt_count: 0,
             consumed_at: None,
@@ -404,24 +408,36 @@ impl PairingEngine {
     /// Record the exact attention item that won the atomic pairing approval claim. The winner
     /// is correlation metadata, not secret material, and is deliberately idempotent for the same
     /// item because the HTTP claim path and the waiter both observe the approval boundary.
-    pub fn record_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<()> {
+    /// Record a pre-commit approval claim and return its unique generation. Unlike the
+    /// post-commit waiter confirmation, even a same-item overlapping claim validates usability
+    /// again and receives a new generation so stale rollback recovery cannot clear it.
+    pub fn claim_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<u64> {
         if attention_id.trim().is_empty() {
-            return Err(ConnectError::InvalidInput(
-                "pairing winner attention id is empty".to_string(),
-            ));
+            return Err(ConnectError::InvalidInput("pairing winner attention id is empty".into()));
         }
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
-        let session = guard
-            .get_mut(session_id)
-            .ok_or(ConnectError::PairingNotFound)?;
-        if let Some(existing) = session.winning_attention_id.as_deref() {
-            if existing == attention_id {
-                return Ok(());
-            }
+        let session = guard.get_mut(session_id).ok_or(ConnectError::PairingNotFound)?;
+        if session.winning_attention_id.as_deref().is_some_and(|existing| existing != attention_id) {
             return Err(ConnectError::PairingConsumed);
         }
         ensure_attempt_allowed(session, Utc::now())?;
         if session.host_approved {
+            return Err(ConnectError::PairingConsumed);
+        }
+        session.next_claim_generation += 1;
+        let generation = session.next_claim_generation;
+        session.winning_attention_id = Some(attention_id.to_string());
+        session.winning_claim_generation = Some(generation);
+        Ok(generation)
+    }
+
+    /// Confirm the durable winner observed by a post-commit waiter. Repetition is harmless here:
+    /// the database commit is already the authority, and this path only synchronizes causality.
+    pub fn record_pairing_winner(&self, session_id: &str, attention_id: &str) -> ConnectResult<()> {
+        let mut guard = self.sessions.lock().expect("pairing sessions lock");
+        let session = guard.get_mut(session_id).ok_or(ConnectError::PairingNotFound)?;
+        if let Some(existing) = session.winning_attention_id.as_deref() {
+            if existing == attention_id { return Ok(()); }
             return Err(ConnectError::PairingConsumed);
         }
         session.winning_attention_id = Some(attention_id.to_string());
@@ -472,15 +488,16 @@ impl PairingEngine {
 
     /// Clear only the exact winner recorded by an approval claim whose database commit is known
     /// not to have landed. Ambiguous commit outcomes must invalidate instead of calling this.
-    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str) -> bool {
+    pub fn clear_pairing_winner_if_exact(&self, session_id: &str, attention_id: &str, generation: u64) -> bool {
         let mut guard = self.sessions.lock().expect("pairing sessions lock");
-        let Some(session) = guard.get_mut(session_id) else {
-            return false;
-        };
-        if session.winning_attention_id.as_deref() != Some(attention_id) {
+        let Some(session) = guard.get_mut(session_id) else { return false; };
+        if session.winning_attention_id.as_deref() != Some(attention_id)
+            || session.winning_claim_generation != Some(generation)
+        {
             return false;
         }
         session.winning_attention_id = None;
+        session.winning_claim_generation = None;
         true
     }
 
@@ -1155,4 +1172,26 @@ mod tests {
             PairingSessionStatus::Pending
         );
     }
+
+    #[test]
+    fn overlapping_same_item_claim_rollback_clears_only_own_generation() {
+        let engine = PairingEngine::new();
+        let offer = engine.create_session(config()).unwrap();
+        let first = engine
+            .claim_pairing_winner(&offer.session_id, "att_same")
+            .unwrap();
+        let second = engine
+            .claim_pairing_winner(&offer.session_id, "att_same")
+            .unwrap();
+        assert_ne!(first, second);
+        assert!(!engine.clear_pairing_winner_if_exact(&offer.session_id, "att_same", first));
+        assert_eq!(
+            engine.pairing_winner(&offer.session_id).as_deref(),
+            Some("att_same"),
+            "the overlapping retry generation must survive the stale rollback"
+        );
+        engine.approve_on_host(&offer.session_id).unwrap();
+        engine.consume(&offer.session_id).unwrap();
+    }
+
 }
