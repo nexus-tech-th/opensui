@@ -176,6 +176,7 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const guide = state.prGuidesById[pr.id];
+  const guideLoadInFlight = Boolean(state.prGuideLoadsInFlightById[pr.id]);
   const displayedGuide = open ? guide : undefined;
   const displayedGuideStale = Boolean(displayedGuide && !guideEvidenceMatchesPr(displayedGuide, pr));
   const guidePanelId = `pr-guide-panel-${pr.id}`;
@@ -276,7 +277,7 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
                 evidenceHeadSha={displayedGuide?.head_sha}
                 staleEvidence={displayedGuideStale}
                 onReloadEvidence={displayedGuideStale ? () => void reloadGuide() : undefined}
-                evidenceReloading={loading}
+                evidenceReloading={loading || guideLoadInFlight}
               />
               <button type="button" onClick={() => void toggleGuide()} aria-expanded={open} aria-controls={open ? guidePanelId : undefined} className="ghost-button min-h-11 px-2 font-normal text-ink-3">
                 {open ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}

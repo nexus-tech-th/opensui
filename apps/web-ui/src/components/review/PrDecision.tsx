@@ -57,14 +57,13 @@ export function PrDecision({
   onReloadEvidence,
   evidenceReloading = false,
 }: PrDecisionProps) {
-  const { state, reviewPullRequest, notify } = useWorkspace();
+  const { state, reviewPullRequest, announceStaleGuideEpisode } = useWorkspace();
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState('');
   const [pendingDecision, setPendingDecision] = useState<ForgeReviewDecision | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
   const requestButtonRef = useRef<HTMLButtonElement>(null);
   const wasCommenting = useRef(false);
-  const announcedStaleRef = useRef(false);
   const cautionId = useId();
   const feedbackId = useId();
   const staleEvidenceId = useId();
@@ -76,6 +75,12 @@ export function PrDecision({
     feedback ? feedbackId : null,
     staleEvidence ? staleEvidenceId : null,
   ].filter(Boolean).join(' ') || undefined;
+  const cautionNotice = caution ? (
+    <p id={cautionId} className={`flex items-start gap-1.5 rounded-lg px-2.5 py-2 text-xs leading-snug sm:max-w-md ${caution.tone === 'bad' ? 'bg-bad-soft text-bad' : 'bg-warn-soft text-warn'}`}>
+      <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+      <span>{caution.message}</span>
+    </p>
+  ) : null;
   const staleEvidenceNotice = staleEvidence ? (
     <div id={staleEvidenceId} className="flex w-full flex-col gap-2 rounded-xl bg-warn-soft px-2.5 py-2 text-xs font-medium text-warn">
       <div className="flex items-start gap-1.5">
@@ -96,13 +101,11 @@ export function PrDecision({
     wasCommenting.current = commenting;
   }, [commenting]);
 
+  // Dedup lives in shared workspace state so every surface for the same episode announces once.
+  const staleEpisodeKey = `${pr.id}\u0000${evidenceHeadSha ?? ''}\u0000${pr.head_sha ?? ''}`;
   useEffect(() => {
-    if (staleEvidence && !announcedStaleRef.current) {
-      notify(STALE_GUIDE_MESSAGE, 'info');
-      announcedStaleRef.current = true;
-    }
-    if (!staleEvidence) announcedStaleRef.current = false;
-  }, [notify, staleEvidence]);
+    if (staleEvidence) announceStaleGuideEpisode(staleEpisodeKey);
+  }, [announceStaleGuideEpisode, staleEpisodeKey, staleEvidence]);
 
   const submitDecision = async (decision: ForgeReviewDecision, note?: string): Promise<boolean> => {
     if (controlsDisabled) return false;
@@ -136,6 +139,7 @@ export function PrDecision({
           void requestChanges();
         }}
       >
+        {cautionNotice}
         <label className="field-label text-ink!">
           <span>
             What should change on #{pr.number}? <span className="font-normal text-ink-3">(optional)</span>
@@ -173,12 +177,7 @@ export function PrDecision({
   return (
     <div className="flex w-full min-w-0 flex-col gap-2 sm:w-auto">
       {staleEvidenceNotice}
-      {caution && (
-        <p id={cautionId} className={`flex items-start gap-1.5 rounded-lg px-2.5 py-2 text-xs leading-snug sm:max-w-md ${caution.tone === 'bad' ? 'bg-bad-soft text-bad' : 'bg-warn-soft text-warn'}`}>
-          <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
-          <span>{caution.message}</span>
-        </p>
-      )}
+      {cautionNotice}
       <div className="flex w-full min-w-0 flex-col gap-2.5 sm:w-auto sm:flex-row">
         <button
           type="button"

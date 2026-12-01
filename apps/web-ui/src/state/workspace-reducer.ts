@@ -119,6 +119,8 @@ export interface WorkspaceState {
   /** Local mutation generations used to keep older overlapping panel reads from winning. */
   panelMutationEpochs: PanelMutationEpochs;
   prGuidesById: Record<string, ForgePrGuideDto>;
+  /** PR ids with an in-flight evidence load chain, so refresh actions can show progress instead of stacking requests. */
+  prGuideLoadsInFlightById: Record<string, true>;
   sandboxCapabilities: WorkspaceSnapshot['sandboxCapabilities'];
   connectDevices: ConnectDeviceDto[];
   panelErrors: PanelErrors;
@@ -220,6 +222,8 @@ export type Action =
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
   | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
+  | { type: 'pr-guide-load-started'; prId: string }
+  | { type: 'pr-guide-load-finished'; prId: string }
   | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; mutationEpoch?: number }
   | { type: 'ws-event'; event: WsServerEvent }
   | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
@@ -253,6 +257,7 @@ export function createInitialWorkspaceState(): WorkspaceState {
     forgePrs: [],
     panelMutationEpochs: {},
     prGuidesById: {},
+    prGuideLoadsInFlightById: {},
     sandboxCapabilities: null,
     connectDevices: [],
     panelErrors: {},
@@ -743,6 +748,14 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       };
     case 'set-pr-guide':
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
+    case 'pr-guide-load-started':
+      return { ...state, prGuideLoadsInFlightById: { ...state.prGuideLoadsInFlightById, [action.prId]: true } };
+    case 'pr-guide-load-finished': {
+      if (!state.prGuideLoadsInFlightById[action.prId]) return state;
+      const rest = { ...state.prGuideLoadsInFlightById };
+      delete rest[action.prId];
+      return { ...state, prGuideLoadsInFlightById: rest };
+    }
     case 'update-pr-review-decision': {
       const forgeEpoch = action.mutationEpoch ?? ((state.panelMutationEpochs.forge ?? 0) + 1);
       return {

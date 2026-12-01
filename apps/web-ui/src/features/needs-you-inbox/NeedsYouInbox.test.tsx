@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PrGuide } from '../../components/review/PrGuide';
+import { ReviewGuideCard } from '../../components/chat/ReviewGuideCard';
 import { createDemoPendingChannelActions, createDemoProjects } from '../../lib/demo-data';
 import type { ForgePrGuideDto, SecretRequestDto } from '../../types/protocol';
 import { attention, installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../../test/fake-daemon';
@@ -615,6 +617,166 @@ describe('pull request decision hierarchy', () => {
     expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(2);
     expect(harness.value().state.forgePrs[0].owner_review_decision).toBeNull();
     expect(harness.value().state.forgePrs[0].owner_reviewed_head_sha).toBeNull();
+  });
+
+  it('never lets an older overlapping guide response overwrite newer evidence after a 409', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    const deferredGuides: Array<(response: Response) => void> = [];
+    let guideCalls = 0;
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => {
+      guideCalls += 1;
+      if (guideCalls === 1) return json(guideAtHead('head-live-8', 'Guide evidence for head eight'));
+      return new Promise<Response>((resolve) => {
+        deferredGuides.push(resolve);
+      });
+    });
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
+      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-9' })];
+      return json({
+        error: 'forge_pr_head_conflict',
+        message: 'Pull request head moved while the review was being recorded.',
+        expected_head_sha: 'head-live-8',
+        current_head_sha: 'head-live-9',
+      }, 409);
+    });
+
+    const harness = await renderInbox();
+    await waitFor(() => expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-live-7'));
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
+    await waitFor(() => expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-live-8'));
+    await waitFor(() => expect(guideCalls).toBe(2));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')).toHaveLength(1));
+
+    // The automatic reconciliation's guide fetch is still in flight when the 409 recovery needs
+    // fresh evidence. The older response must land first and exactly one trailing refresh must
+    // then observe the moved head; the final cache can never regress to the older evidence.
+    expect(deferredGuides).toHaveLength(1);
+    deferredGuides[0](json(guideAtHead('head-live-8', 'Late guide evidence for head eight')));
+    await waitFor(() => expect(guideCalls).toBe(3));
+    await waitFor(() => expect(deferredGuides).toHaveLength(2));
+    deferredGuides[1](json(guideAtHead('head-live-9', 'Fresh guide evidence for head nine')));
+
+    await waitFor(() => expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-9'));
+    await act(async () => {
+      for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    });
+    expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-9');
+    expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-live-9');
+    expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('does not overwrite an explicit regenerated guide with an older in-flight response', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    const deferredGuides: Array<(response: Response) => void> = [];
+    let guideCalls = 0;
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => {
+      guideCalls += 1;
+      if (guideCalls === 1) return json(guideAtHead('head-live-7', 'Guide evidence for head seven'));
+      return new Promise<Response>((resolve) => {
+        deferredGuides.push(resolve);
+      });
+    });
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    await act(async () => harness.value().refreshWorkspace());
+    expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh PR + guide' }));
+    await waitFor(() => expect(guideCalls).toBe(2));
+
+    // The owner recomputes while the refresh fetch is in flight; that explicit newer write wins.
+    await act(async () => {
+      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight'));
+    });
+    deferredGuides[0](json(guideAtHead('head-live-7', 'Stale in-flight evidence for head seven')));
+    await act(async () => {
+      for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    });
+
+    expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-8');
+    expect(harness.value().state.prGuidesById.pr_live_7?.summary).toBe('Regenerated evidence for head eight');
+    expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('announces a stale episode once even when a second surface joins it', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    const staleMessage = "This guide doesn't match the PR head OpenSUI last loaded.";
+
+    function Surfaces() {
+      const [showChat, setShowChat] = useState(false);
+      return (
+        <>
+          <NeedsYouInbox />
+          <button type="button" onClick={() => setShowChat(true)}>Open chat surface</button>
+          {showChat && <div data-testid="in-chat-review"><ReviewGuideCard metadata={{ pr_id: 'pr_live_7', title: 'Retry middleware review' }} /></div>}
+        </>
+      );
+    }
+    const harness = renderWithWorkspace(<Surfaces />);
+    await harness.ready('live');
+
+    const inboxCard = await screen.findByRole('article', { name: 'Pull request #7' });
+    fireEvent.click(within(inboxCard).getByRole('button', { name: /60s review guide/ }));
+    expect(await within(inboxCard).findByText('Guide evidence for head seven')).toBeTruthy();
+
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    await act(async () => harness.value().refreshWorkspace());
+    await waitFor(() => expect(harness.value().state.notices.some((notice) => notice.message === staleMessage)).toBe(true));
+    const firstId = harness.value().state.notices.find((notice) => notice.message === staleMessage)?.id;
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open chat surface' }));
+    const chatScope = await screen.findByTestId('in-chat-review');
+    fireEvent.click(within(chatScope as HTMLElement).getByRole('button', { name: /60s review guide/ }));
+    expect(await within(chatScope as HTMLElement).findByText('Guide evidence for head seven')).toBeTruthy();
+    await act(async () => {
+      for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    });
+
+    const staleNotices = harness.value().state.notices.filter((notice) => notice.message === staleMessage);
+    expect(staleNotices).toHaveLength(1);
+    expect(staleNotices[0].id).toBe(firstId);
+  });
+
+  it('resolves every id in the change-request submit aria-describedby chain to visible text', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    const staleMessage = "This guide doesn't match the PR head OpenSUI last loaded.";
+
+    const harness = await renderInbox();
+    const inboxCard = await screen.findByRole('article', { name: 'Pull request #7' });
+    fireEvent.click(within(inboxCard).getByRole('button', { name: /60s review guide/ }));
+    expect(await within(inboxCard).findByText('Guide evidence for head seven')).toBeTruthy();
+    fireEvent.click(within(inboxCard).getByRole('button', { name: 'Request changes' }));
+
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    await act(async () => harness.value().refreshWorkspace());
+    const submit = within(inboxCard).getByRole('button', { name: 'Send change request' }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    const ids = submit.getAttribute('aria-describedby')?.split(/\s+/).filter(Boolean) ?? [];
+    expect(ids.length).toBeGreaterThan(0);
+    const missing = ids.filter((id) => !document.getElementById(id));
+    const empty = ids.filter((id) => !document.getElementById(id)?.textContent?.trim());
+    expect({ missing, empty }).toEqual({ missing: [], empty: [] });
+    expect(ids.map((id) => document.getElementById(id)?.textContent).join(' ')).toContain(staleMessage);
   });
 
   it('keeps approval settled through the timer and a live refresh', async () => {
