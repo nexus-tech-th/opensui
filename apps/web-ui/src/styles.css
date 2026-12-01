@@ -998,7 +998,6 @@ body {
     font-family: var(--font-mono);
     font-size: 10.5px;
     letter-spacing: 0.04em;
-    text-transform: uppercase;
   }
 
   .terminal-body {
@@ -1396,7 +1395,6 @@ body {
 .md-body figcaption {
   font: 500 10.5px/1.8 var(--font-mono);
   letter-spacing: 0.05em;
-  text-transform: uppercase;
   opacity: 0.65;
 }
 
