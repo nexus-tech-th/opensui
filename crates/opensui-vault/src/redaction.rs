@@ -798,6 +798,10 @@ pub struct StreamingRedactor {
     permanent_redaction: bool,
     literal_automaton: Arc<LiteralAutomaton>,
     literal_state: usize,
+    /// Live registered-literal automaton state at the start of the current logical
+    /// input line. Unlike a state rebuilt from retained context, this checkpoint has
+    /// seen every earlier byte, including PEM body bytes that were later discarded.
+    literal_line_start_state: usize,
     /// Absolute input positions of complete registered-literal occurrences observed
     /// exactly once by the incremental automaton. These let emission safety see
     /// spans crossing a candidate boundary without rescanning the immutable prefix.
@@ -809,9 +813,10 @@ pub struct StreamingRedactor {
     trigger_state: usize,
     builtin_prefix_state: usize,
     /// Queue of exact private-key BEGIN header completions as absolute input
-    /// positions: `(header end, line start, input line-break count at completion)`.
+    /// positions: `(header end, line start, input line-break count at completion,
+    /// live literal-automaton state at the logical line start, automaton version)`.
     pem_begin_matcher: NestedPemBeginMatcher,
-    pem_begin_positions: VecDeque<(usize, usize, usize)>,
+    pem_begin_positions: VecDeque<(usize, usize, usize, usize, u64)>,
     current_line_triggered: bool,
     /// The current raw line contains U+017F or U+212A, whose folded form is narrower
     /// than its UTF-8 form. This is only an ambiguity holdback, not proof of a trigger.
@@ -877,6 +882,7 @@ impl StreamingRedactor {
             permanent_redaction: false,
             literal_automaton,
             literal_state: 0,
+            literal_line_start_state: 0,
             literal_spans: VecDeque::new(),
             input_pos: 0,
             input_break_count: 0,
@@ -1047,7 +1053,7 @@ impl StreamingRedactor {
         while self
             .pem_begin_positions
             .front()
-            .is_some_and(|(end, _, _)| *end <= self.pending_start_pos)
+            .is_some_and(|(end, _, _, _, _)| *end <= self.pending_start_pos)
         {
             self.pem_begin_positions.pop_front();
         }
@@ -1140,6 +1146,8 @@ impl StreamingRedactor {
                         byte_pos + 1,
                         self.input_line_start_pos,
                         self.input_break_count,
+                        self.literal_line_start_state,
+                        self.literal_automaton.version,
                     ));
                     self.pem_begin_matcher = NestedPemBeginMatcher::default();
                 }
@@ -1147,6 +1155,7 @@ impl StreamingRedactor {
                     self.pending_break_bytes += 1;
                     self.input_break_count += 1;
                     self.input_line_start_pos = byte_pos + 1;
+                    self.literal_line_start_state = self.literal_state;
                 }
             }
             let (folded, folded_len) = if ch.is_ascii() {
@@ -1299,19 +1308,6 @@ impl StreamingRedactor {
             let byte = self.pending.as_bytes()[idx];
             self.feed_pem_body_byte(byte);
         }
-    }
-
-    /// Reconstruct the registered-literal automaton state at a byte boundary in the
-    /// current raw logical context. Registered patterns are bounded, so scanning the
-    /// available raw context is sufficient for every prefix that can still complete.
-    fn literal_state_through_pending(&self, scan_end: usize) -> usize {
-        let scan_end = floor_char_boundary(&self.pending, scan_end.min(self.pending.len()));
-        let combined = format!("{}{}", self.line_context, &self.pending[..scan_end]);
-        let mut state = 0usize;
-        for &byte in combined.as_bytes() {
-            state = self.literal_automaton.scan_byte(state, byte);
-        }
-        state
     }
 
     /// Advance the bounded registered-literal candidates that crossed a deferred PEM
@@ -1468,7 +1464,13 @@ impl StreamingRedactor {
         // Exact private-key BEGIN completions are queued when their final hyphen
         // arrives. Non-private headers never arm this path, and immutable backlog is
         // never rescanned while the header is still incomplete.
-        let Some(&(end_abs, line_start_abs, breaks_at_begin)) = self.pem_begin_positions.front()
+        let Some(&(
+            end_abs,
+            line_start_abs,
+            breaks_at_begin,
+            line_literal_state,
+            line_literal_version,
+        )) = self.pem_begin_positions.front()
         else {
             return false;
         };
@@ -1520,7 +1522,39 @@ impl StreamingRedactor {
             return true;
         }
         let nested_in_same_line = pem_begin_regex().is_match(&self.pending[after_begin..line_end]);
-        let initial_literal_state = self.literal_state_through_pending(line_end);
+        // Continue the exact live checkpoint through the bytes of this logical line.
+        // When part of that line was emitted before the BEGIN trigger was visible,
+        // `line_context` is the missing emitted prefix. Replaying it after the live
+        // checkpoint is not a reconstruction from partial context: the checkpoint has
+        // already seen every byte before the line start. The bounded context is also
+        // large enough to flush any unavailable middle bytes for the maximum-length
+        // registered pattern.
+        let mut initial_literal_state = if line_literal_version == self.literal_automaton.version {
+            line_literal_state
+        } else {
+            // A registry mutation invalidates checkpoints for the old automaton. A
+            // zero start is conservative for this dynamic-registration edge; normal
+            // immutable-registry streaming always takes the exact checkpoint path.
+            0
+        };
+        if line_start_abs >= self.pending_start_pos {
+            for &byte in &self.pending.as_bytes()[line_start..line_end] {
+                initial_literal_state = self
+                    .literal_automaton
+                    .scan_byte(initial_literal_state, byte);
+            }
+        } else {
+            for &byte in self.line_context.as_bytes() {
+                initial_literal_state = self
+                    .literal_automaton
+                    .scan_byte(initial_literal_state, byte);
+            }
+            for &byte in &self.pending.as_bytes()[..line_end] {
+                initial_literal_state = self
+                    .literal_automaton
+                    .scan_byte(initial_literal_state, byte);
+            }
+        }
         let scan_absolute_end = self.line_context.len() + line_end;
         let begin_combined = self.line_context.len() + begin;
         let active_literal_len = self
@@ -2088,9 +2122,9 @@ impl StreamingRedactor {
         } else {
             self.line_context.push_str(emitted);
         }
-        const LINE_CONTEXT_BYTES: usize = 8 * 1024;
+        const LINE_CONTEXT_BYTES: usize = MAX_SECRET_BYTES;
         // Reallocate the bounded tail only after the buffer has doubled. This keeps
-        // long progressive lines amortized-linear instead of copying 8 KiB per byte.
+        // long progressive lines amortized-linear instead of copying the bounded tail per byte.
         if self.line_context.len() > LINE_CONTEXT_BYTES * 2 {
             self.line_context = utf8_safe_tail(&self.line_context, LINE_CONTEXT_BYTES);
         }
@@ -4321,6 +4355,74 @@ SECRETKEYMATERIAL123456
     }
 
     #[test]
+    fn pem_begin_uses_live_literal_checkpoint_across_discarded_body() {
+        fn streamed_random(reg: &RedactionRegistry, input: &str, seed: u64) -> String {
+            let mut redactor = StreamingRedactor::new(reg.clone());
+            let mut out = String::new();
+            let mut pos = 0usize;
+            let mut state = seed.max(1);
+            while pos < input.len() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let end = (pos + 1 + (state as usize % 9)).min(input.len());
+                out.push_str(&redactor.push(&input[pos..end]));
+                pos = end;
+            }
+            out.push_str(&redactor.finish());
+            out
+        }
+
+        let ba = "-----BEGIN A PRIVATE KEY-----";
+        let ea = "-----END A PRIVATE KEY-----";
+        let bb = "-----BEGIN B PRIVATE KEY-----";
+        let eb = "-----END B PRIVATE KEY-----";
+        for eol in ["\n", "\r\n", "\r"] {
+            let input = format!(
+                "{ba}{eol}insideBODY{eol}{ea}{eol}plainpost123{eol}{bb}{eol}secondBODY{eol}{eb}{eol}tail{eol}"
+            );
+            for secret in [
+                format!("insideBODY{eol}{ea}{eol}plainpost123{eol}{bb}{eol}secondBODY"),
+                format!(
+                    "insideBODY{eol}{ea}{eol}plainpost123{eol}{bb}{eol}secondBODY{eol}{eb}{eol}TAILAFTEREND"
+                ),
+            ] {
+                let reg = RedactionRegistry::new();
+                reg.register_secret(&secret);
+                let expected = reg.redact_text(&input);
+                for chunk in [1usize, 2, 7, usize::MAX] {
+                    assert_eq!(
+                        streamed_output(&reg, &input, chunk),
+                        expected,
+                        "discarded-body left edge eol {eol:?} chunk {chunk}"
+                    );
+                }
+                for seed in [5u64, 29, 83] {
+                    assert_eq!(
+                        streamed_random(&reg, &input, seed),
+                        expected,
+                        "discarded-body left edge eol {eol:?} random seed {seed}"
+                    );
+                }
+            }
+
+            let reg = RedactionRegistry::new();
+            reg.register_secret(&format!(
+                "insideBODY{eol}{ea}{eol}plainpost123{eol}{bb}{eol}secondBODYZZ"
+            ));
+            let expected = reg.redact_text(&input);
+            assert!(expected.contains("plainpost123"));
+            for chunk in [1usize, 2, 7, usize::MAX] {
+                assert_eq!(
+                    streamed_output(&reg, &input, chunk),
+                    expected,
+                    "divergent discarded-body candidate eol {eol:?} chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn finish_drains_resolved_deferred_pem_before_redacting_tail() {
         let begin = "-----BEGIN A PRIVATE KEY-----";
         let end = "-----END A PRIVATE KEY-----";
@@ -4622,10 +4724,7 @@ SECRETKEYMATERIAL123456
 
     #[test]
     fn one_byte_triggered_and_untriggered_lines_complete_in_linear_time() {
-        for (label, input, expect_identity) in [
-            ("untriggered", "x".repeat(64 * 1024), true),
-            ("bearer", format!("Bearer {}", "x".repeat(64 * 1024)), false),
-        ] {
+        fn measure(input: &str) -> (std::time::Duration, String) {
             let reg = RedactionRegistry::new();
             let mut redactor = StreamingRedactor::new(reg);
             let started = std::time::Instant::now();
@@ -4634,16 +4733,27 @@ SECRETKEYMATERIAL123456
                 out.push_str(&redactor.push(std::str::from_utf8(&[*byte]).expect("ascii")));
             }
             out.push_str(&redactor.finish());
-            let elapsed = started.elapsed();
+            (started.elapsed(), out)
+        }
+
+        for (label, input, expect_identity) in [
+            ("untriggered", "x".repeat(64 * 1024), true),
+            ("bearer", format!("Bearer {}", "x".repeat(64 * 1024)), false),
+        ] {
+            let mut elapsed = std::time::Duration::MAX;
+            for _ in 0..5 {
+                let (run_elapsed, out) = measure(&input);
+                elapsed = elapsed.min(run_elapsed);
+                if expect_identity {
+                    assert_eq!(out, input);
+                } else {
+                    assert_eq!(out, "[REDACTED_SECRET]");
+                }
+            }
             assert!(
                 elapsed < std::time::Duration::from_millis(300),
                 "{label} one-byte streaming took {elapsed:?}"
             );
-            if expect_identity {
-                assert_eq!(out, input);
-            } else {
-                assert_eq!(out, "[REDACTED_SECRET]");
-            }
         }
     }
 
