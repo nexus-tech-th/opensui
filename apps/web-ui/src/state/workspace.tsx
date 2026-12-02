@@ -13,7 +13,7 @@ import { ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from '../li
 import { flushOfflineOutbox } from '../lib/offline-outbox';
 import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, TAURI_EVENT_OPEN_ROUTE, useTauriEvent } from '../lib/tauri';
 import { isInternalHashRoute } from '../lib/router';
-import { verifiableHeadsMatch } from '../lib/pr-guide-head';
+import { shouldReplaceCachedGuide, verifiableHeadsMatch } from '../lib/pr-guide-head';
 import {
   createDemoContextPack,
   createDemoForgePrGuide,
@@ -334,7 +334,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     // Per-PR invalidation attempt state: which advertised generation is being chased, how many
   // attempts have failed, and when the next retry may fire. Cleared on success, on world/cache
   // resets, and for PRs no longer listed — never a permanent suppression.
-  const invalidatedGuideSeqRef = useRef(new Map<string, { advertisedSeq: number; failures: number; retryTimer: ReturnType<typeof setTimeout> | null; awaitingLoad: boolean }>());
+  const invalidatedGuideSeqRef = useRef(new Map<string, { advertisedSeq: number; failures: number; retryTimer: ReturnType<typeof setTimeout> | null }>());
+  // Synchronous mirror of the reducer-accepted cached guide per PR. Updated in the same
+  // synchronous block that dispatches every cache write, using the same pure acceptance rule
+  // the reducer applies — so acceptance decisions in the load chain never depend on React
+  // render timing. Cleared wherever the cache itself resets.
+  const prGuideAcceptedRef = useRef(new Map<string, { head_sha?: string | null; generation_seq?: number | null }>());
   const prGuideLoadEntriesRef = useRef(new Map<string, PrGuideLoadEntry>());
   const announcedStaleGuideEpisodesRef = useRef(new Set<string>());
   stateRef.current = state;
@@ -1752,19 +1757,33 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // recovery — runs through one serialized per-PR chain purely for request deduplication: at most
   // one load in flight, joiners coalescing into a single trailing run. Evidence ordering is the
   // reducer's monotonic generated_at acceptance rule, so client timing can never regress the cache.
+  // Acceptance is decided synchronously at dispatch time with the same pure rule the reducer
+  // applies, against the mirror of the last accepted write — never against render-published
+  // state. The mirror therefore always agrees with the reducer's decision.
+  const acceptGuideWrite = useCallback((guide: ForgePrGuideDto): boolean => {
+    const canonicalHead = stateRef.current.forgePrs.find((pr) => pr.id === guide.pr_id)?.head_sha;
+    const mirror = prGuideAcceptedRef.current;
+    const accepted = shouldReplaceCachedGuide(mirror.get(guide.pr_id), guide, canonicalHead);
+    if (accepted) mirror.set(guide.pr_id, { head_sha: guide.head_sha, generation_seq: guide.generation_seq });
+    return accepted;
+  }, []);
+
   const executeGuideLoad = useCallback(
     async (prId: string, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
       try {
         if (refreshPr && isLive()) await retryPanel('forge');
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
+        acceptGuideWrite(guide);
         dispatch({ type: 'set-pr-guide', guide });
+        accountGuideLoadOutcome(prId);
         return guide;
       } catch (error) {
         fail('Unable to load the review guide', error);
+        accountGuideLoadOutcome(prId);
         return null;
       }
     },
-    [fail, retryPanel],
+    [fail, retryPanel, acceptGuideWrite],
   );
 
   const startGuideLoadRun = useCallback(
@@ -1836,40 +1855,29 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // backoff (2 s, 10 s, 60 s) and a hard stop after three failures until the server advertises
   // a NEWER generation or the owner refreshes manually. Attempt state is cleared whenever
   // convergence is observed, on success, for PRs no longer listed, and whenever the world
-  // resets (lock, sign-out, hydration), so no transient failure or stale key can ever strand
-  // already-advertised evidence — and because retries are single-flight, timer-scheduled, and
-  // capped, there is no loop.
+  // The retry machine has exactly one owner: the per-PR single-flight load chain. Every
+  // serialized run — invalidation chase, manual refresh, panel open, 409 recovery — accounts
+  // its outcome exactly once here, no matter how many callers coalesced onto it. Convergence
+  // means the accepted mirror holds canonical-head evidence at or past the advertised
+  // generation; anything else (network failure, lagging read, reducer-rejected moved-head
+  // evidence) counts as a failure and climbs the bounded backoff ladder 2 s / 10 s / 60 s,
+  // then stops until a newer advertisement or a manual refresh. There is exactly one retry
+  // timer per PR: every scheduling step clears the previous one first, and convergence,
+  // world resets, pruning, and unmount clear it.
   const BACKOFF_MS = [2000, 10000, 60000];
 
-  // Convergence is classified from the load's own result, never from stateRef inside the
-  // completion microtask — React publishes the reducer write whenever it renders, and retry
-  // accounting must not depend on that timing.
-  const settleGuideAttempt = useCallback((prId: string, advertisedSeq: number, guide: ForgePrGuideDto | null) => {
-    const attempts = invalidatedGuideSeqRef.current;
-    const entry = attempts.get(prId);
-    if (!entry || entry.advertisedSeq !== advertisedSeq) return;
-    const writtenSeq = typeof guide?.generation_seq === 'number' ? guide.generation_seq : 0;
-    if (writtenSeq >= advertisedSeq) {
-      if (entry.retryTimer) clearTimeout(entry.retryTimer);
-      attempts.delete(prId);
-      return;
-    }
-    const failures = entry.failures + 1;
-    if (failures > BACKOFF_MS.length) {
-      attempts.set(prId, { advertisedSeq, failures, retryTimer: null, awaitingLoad: false });
-      return;
-    }
-    scheduleGuideRetry(prId, advertisedSeq, failures);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  function convergedMirrorSeq(prId: string, advertisedSeq: number): boolean {
+    const mirror = prGuideAcceptedRef.current.get(prId);
+    if (!mirror) return false;
+    const canonicalHead = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.head_sha;
+    const seq = typeof mirror.generation_seq === 'number' ? mirror.generation_seq : 0;
+    return verifiableHeadsMatch(mirror.head_sha, canonicalHead) && seq >= advertisedSeq;
+  }
 
-  // A retry timer never fetches blindly: it re-validates the live world first. Convergence
-  // clears the attempt outright; an overlapping in-flight load defers the accounting onto
-  // that load's completion (the invalidation effect re-validates when the in-flight flag
-  // clears) instead of dropping the retry permanently.
   function scheduleGuideRetry(prId: string, advertisedSeq: number, failures: number) {
     const attempts = invalidatedGuideSeqRef.current;
-    const delay = BACKOFF_MS[failures - 1];
+    const prior = attempts.get(prId);
+    if (prior?.retryTimer) clearTimeout(prior.retryTimer);
     const retryTimer = setTimeout(() => {
       const live = stateRef.current;
       const entry = attempts.get(prId);
@@ -1878,52 +1886,63 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const pr = live.forgePrs.find((item) => item.id === prId);
       const latest = typeof pr?.latest_guide_seq === 'number' ? pr.latest_guide_seq : 0;
       if (!pr || latest !== advertisedSeq) return;
-      const cachedSeq = live.prGuidesById[prId]?.generation_seq ?? 0;
-      if (latest <= cachedSeq) {
-        if (entry.retryTimer) clearTimeout(entry.retryTimer);
+      if (convergedMirrorSeq(prId, advertisedSeq)) {
         attempts.delete(prId);
         return;
       }
-      if (live.prGuideLoadsInFlightById[prId]) {
-        attempts.set(prId, { advertisedSeq, failures, retryTimer: null, awaitingLoad: true });
-        return;
-      }
-      beginGuideAttempt(prId, advertisedSeq);
-    }, delay);
-    attempts.set(prId, { advertisedSeq, failures, retryTimer, awaitingLoad: false });
+      // An in-flight load is itself an attempt: its completion will account the outcome, so
+      // the timer simply does not fire a duplicate fetch.
+      if (live.prGuideLoadsInFlightById[prId]) return;
+      void enqueueGuideLoad(prId, false);
+    }, BACKOFF_MS[failures - 1]);
+    attempts.set(prId, { advertisedSeq, failures, retryTimer });
   }
 
-  function beginGuideAttempt(prId: string, advertisedSeq: number) {
+  // Runs exactly once per serialized load run, inside the chain — never in caller promises.
+  function accountGuideLoadOutcome(prId: string) {
     const attempts = invalidatedGuideSeqRef.current;
-    const prior = attempts.get(prId);
-    if (prior?.retryTimer) clearTimeout(prior.retryTimer);
-    const failures = prior?.advertisedSeq === advertisedSeq ? prior.failures : 0;
-    attempts.set(prId, { advertisedSeq, failures, retryTimer: null, awaitingLoad: false });
-    void enqueueGuideLoad(prId, false).then((guide) => settleGuideAttempt(prId, advertisedSeq, guide));
+    const entry = attempts.get(prId);
+    if (!entry) return;
+    if (convergedMirrorSeq(prId, entry.advertisedSeq)) {
+      if (entry.retryTimer) clearTimeout(entry.retryTimer);
+      attempts.delete(prId);
+      return;
+    }
+    const failures = entry.failures + 1;
+    if (failures > BACKOFF_MS.length) {
+      if (entry.retryTimer) clearTimeout(entry.retryTimer);
+      attempts.set(prId, { advertisedSeq: entry.advertisedSeq, failures, retryTimer: null });
+      return;
+    }
+    scheduleGuideRetry(prId, entry.advertisedSeq, failures);
   }
 
-  // A manual refresh is an explicit attempt epoch: it resets the failure count to zero, so a
-  // failure afterwards resumes the normal 2 s / 10 s / 60 s backoff rather than being a
-  // one-shot bypass of the cap. Its outcome settles through the same accounting as automatic
-  // attempts — converged writes clear the attempt state, failures schedule the first backoff.
+  // A manual refresh is an explicit attempt epoch: it resets the failure count and the retry
+  // timer once per click, so a failure afterwards resumes the normal 2 s / 10 s / 60 s backoff
+  // rather than being a one-shot bypass of the cap. The load's outcome is accounted once by
+  // the chain, shared by every coalesced caller.
   const refreshPrAndGuide = useCallback(
     (prId: string): Promise<ForgePrGuideDto | null> => {
       const live = stateRef.current;
       const pr = live.forgePrs.find((item) => item.id === prId);
       const latest = typeof pr?.latest_guide_seq === 'number' ? pr.latest_guide_seq : 0;
-      if (live.connectionMode !== 'live' || !pr || latest === 0) return enqueueGuideLoad(prId, true);
-      const attempts = invalidatedGuideSeqRef.current;
-      const prior = attempts.get(prId);
-      if (prior?.retryTimer) clearTimeout(prior.retryTimer);
-      attempts.set(prId, { advertisedSeq: latest, failures: 0, retryTimer: null, awaitingLoad: false });
-      return enqueueGuideLoad(prId, true).then((guide) => {
-        settleGuideAttempt(prId, latest, guide);
-        return guide;
-      });
+      if (live.connectionMode === 'live' && pr && latest > 0) {
+        const attempts = invalidatedGuideSeqRef.current;
+        const prior = attempts.get(prId);
+        if (prior?.retryTimer) clearTimeout(prior.retryTimer);
+        attempts.set(prId, { advertisedSeq: latest, failures: 0, retryTimer: null });
+      }
+      return enqueueGuideLoad(prId, true);
     },
-    [enqueueGuideLoad, settleGuideAttempt],
+    [enqueueGuideLoad],
   );
 
+  // Evidence invalidation is driven by the server's own ordering signal: the PR summary's
+  // latest_guide_seq is the newest generation stored for the PR's current head. The effect
+  // only decides WHEN to chase; all outcome accounting lives in the chain. Attempt state is
+  // cleared whenever convergence is observed, for PRs no longer listed, and whenever the
+  // world resets (lock, sign-out, hydration) — no transient failure or stale key can strand
+  // already-advertised evidence, and single-flight serialized attempts cannot loop.
   useEffect(() => {
     const attempts = invalidatedGuideSeqRef.current;
     if (state.connectionMode !== 'live') {
@@ -1931,6 +1950,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (entry.retryTimer) clearTimeout(entry.retryTimer);
       }
       attempts.clear();
+      prGuideAcceptedRef.current.clear();
       return;
     }
     for (const pr of state.forgePrs) {
@@ -1940,44 +1960,33 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const inFlight = Boolean(state.prGuideLoadsInFlightById[pr.id]);
       const entry = attempts.get(pr.id);
       if (latest <= cachedSeq) {
-        // Convergence is observed here state-driven: whatever the completion microtasks saw,
-        // lingering attempt state never survives a converged cache.
+        // Convergence observed state-driven: no attempt state survives a converged cache.
         if (entry) {
           if (entry.retryTimer) clearTimeout(entry.retryTimer);
           attempts.delete(pr.id);
         }
         continue;
       }
-      if (entry?.awaitingLoad) {
-        // A retry timer fired while another load was in flight; that load has now settled.
-        // Re-validate without a new fetch: converged was handled above, otherwise count the
-        // failure and resume the backoff ladder exactly as if the retry had run.
-        if (inFlight) continue;
-        if (entry.advertisedSeq === latest) {
-          const failures = entry.failures + 1;
-          if (failures > BACKOFF_MS.length) {
-            attempts.set(pr.id, { advertisedSeq: latest, failures, retryTimer: null, awaitingLoad: false });
-          } else {
-            scheduleGuideRetry(pr.id, latest, failures);
-          }
-          continue;
-        }
-      }
       if (inFlight) continue;
       if (entry && entry.advertisedSeq >= latest) {
-        // The same advertisement is in flight, backing off, or capped; a newer advertisement
+        // The same advertisement is backing off, in flight, or capped; a newer advertisement
         // always interrupts the old accounting and is chased immediately.
         if (entry.advertisedSeq === latest) continue;
       }
-      beginGuideAttempt(pr.id, latest);
+      if (entry?.retryTimer) clearTimeout(entry.retryTimer);
+      attempts.set(pr.id, { advertisedSeq: latest, failures: 0, retryTimer: null });
+      void enqueueGuideLoad(pr.id, false);
     }
-    // Attempt state never outlives the PR it belongs to.
+    // Attempt state and mirrors never outlive the PR they belong to.
     for (const key of [...attempts.keys()]) {
       if (!state.forgePrs.some((pr) => pr.id === key)) {
         const entry = attempts.get(key);
         if (entry?.retryTimer) clearTimeout(entry.retryTimer);
         attempts.delete(key);
       }
+    }
+    for (const key of [...prGuideAcceptedRef.current.keys()]) {
+      if (!state.forgePrs.some((pr) => pr.id === key)) prGuideAcceptedRef.current.delete(key);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.connectionMode, state.forgePrs, state.prGuidesById, state.prGuideLoadsInFlightById, enqueueGuideLoad]);
@@ -2008,8 +2017,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [state.prGuidesById, state.forgePrs]);
 
   const setPrGuide = useCallback((guide: ForgePrGuideDto) => {
+    acceptGuideWrite(guide);
     dispatch({ type: 'set-pr-guide', guide });
-  }, []);
+  }, [acceptGuideWrite]);
 
   const loadPrGuide = useCallback(
     async (prId: string, force = false): Promise<ForgePrGuideDto | null> => {

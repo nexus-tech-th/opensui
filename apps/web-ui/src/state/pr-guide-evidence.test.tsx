@@ -317,6 +317,104 @@ describe('server-advertised invalidation in the workspace', () => {
     expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(7);
   }, 15000);
 
+  it('counts reducer-rejected moved-head evidence as a failure with backoff, never an immediate refetch', async () => {
+    // Cache converged at head-live-8/gen 5; the server advertises 6 but has moved to
+    // head-live-9 and serves gen 7 for it before the summary catches up. The reducer rejects
+    // that evidence — so it is a failed attempt, not convergence.
+    setupLive(5);
+    daemon.on(`GET ${GUIDE_PATH}`, () => json(guideAtHead('head-live-8', 'Generation five', 5)));
+    const harness = renderWithWorkspace(<div />);
+    await harness.ready('live');
+    await act(async () => { await ticks(16); });
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(5);
+
+    const requests = installDeferredGuide();
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 6 } as never)];
+    await act(async () => harness.value().refreshWorkspace());
+    await waitFor(() => expect(requests).toHaveLength(1));
+    vi.useFakeTimers();
+    requests[0].resolve(json(guideAtHead('head-live-9', 'Moved head generation seven', 7)));
+    await flush(55);
+    // Rejected: the cache still holds the canonical generation-five evidence, and NO immediate
+    // refetch fires — the failure enters the 2 s backoff instead.
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(5);
+    await advance(1999);
+    expect(requests).toHaveLength(1);
+    await advance(2);
+    expect(requests).toHaveLength(2);
+    // The retry is rejected too: the 10 s step next, nothing inside the window.
+    requests[1].resolve(json(guideAtHead('head-live-9', 'Moved head generation seven', 7)));
+    await flush(45);
+    await advance(9999);
+    expect(requests).toHaveLength(2);
+    await advance(2);
+    expect(requests).toHaveLength(3);
+  }, 15000);
+
+  it('keeps exactly one timer at the correct step when a coalesced manual load fails after the first failure', async () => {
+    const { harness, requests } = await startDeferredAdvertisement();
+    // The owner clicks refresh while the initial automatic load is still in flight; the click
+    // coalesces into a trailing run instead of a parallel request.
+    let manual: Promise<unknown> | null = null;
+    await act(async () => { manual = harness.value().refreshPrAndGuide(PR_ID); });
+    await flush(10);
+    expect(requests).toHaveLength(1);
+    // The initial load fails: first failure of the epoch, 2 s timer armed.
+    requests[0].resolve(json(null, 500));
+    await flush(45);
+    expect(requests).toHaveLength(2);
+    const timersWithFirstRetry = vi.getTimerCount();
+    // The trailing manual load fails fast: the retry timer is REPLACED, not duplicated —
+    // exactly one survives, rearmed at the 10 s step, and nothing fires at the 2 s mark.
+    requests[1].resolve(json(null, 500));
+    await act(async () => { await manual; });
+    await flush(45);
+    expect(vi.getTimerCount()).toBe(timersWithFirstRetry);
+    await advance(2001);
+    expect(requests).toHaveLength(2);
+    await advance(8000);
+    expect(requests).toHaveLength(3);
+    requests[2].resolve(json(guideAtHead('head-live-8', 'Recovered', 6)));
+    await flush(45);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(6);
+  }, 15000);
+
+  it('counts one failure per load no matter how many manual joiners coalesce', async () => {
+    const { harness, requests } = await startDeferredAdvertisement();
+    // Three rapid manual clicks while the initial automatic load is in flight all coalesce
+    // into a single trailing run.
+    await act(async () => {
+      void harness.value().refreshPrAndGuide(PR_ID);
+      void harness.value().refreshPrAndGuide(PR_ID);
+      void harness.value().refreshPrAndGuide(PR_ID);
+    });
+    await flush(10);
+    expect(requests).toHaveLength(1);
+    // Initial load fails (first failure, 2 s armed); the one coalesced trailing load runs.
+    requests[0].resolve(json(null, 500));
+    await flush(45);
+    expect(requests).toHaveLength(2);
+    // The trailing load fails: counted exactly once despite three joiners, so the ladder is at
+    // the 10 s step — with per-caller accounting the triple-counted failure would cap early
+    // and no automatic retry would ever fire again.
+    requests[1].resolve(json(null, 500));
+    await flush(45);
+    await advance(2001);
+    expect(requests).toHaveLength(2);
+    await advance(8001);
+    expect(requests).toHaveLength(3);
+    // The ladder continues correctly to the fourth GET at the 60 s step, never capped early.
+    requests[2].resolve(json(null, 500));
+    await flush(45);
+    await advance(60001);
+    expect(requests).toHaveLength(4);
+    requests[3].resolve(json(guideAtHead('head-live-8', 'Finally recovered', 6)));
+    await flush(45);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(6);
+    await advance(120000);
+    expect(requests).toHaveLength(4);
+  }, 15000);
+
   it('keeps stale previous-head evidence honest instead of overwriting it with nothing', async () => {
     // A cached guide for the previous head must survive when the advertised generation cannot
     // be served yet (transient failure): the effect fires once, fails, and never loops, so the
