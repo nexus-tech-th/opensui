@@ -102,7 +102,25 @@ async fn two_daemons_on_different_ports_cannot_write_the_same_vault() {
         .status()
         .is_success());
     first.kill().await.unwrap();
-    let _next_writer = opensui_cli::bootstrap::lock_daemon_data_dir(&data).unwrap();
+    // `kill().await` reaps the direct child, but process/thread-file-table teardown is not
+    // a userspace synchronization point for the last close of a flock-held descriptor.
+    // Treat the release as the condition being awaited and fail closed after a bounded
+    // outage-level grace instead of assuming waitpid ordering that POSIX does not give.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let _next_writer = loop {
+        match opensui_cli::bootstrap::lock_daemon_data_dir(&data) {
+            Ok(lock) => break lock,
+            Err(error) => {
+                let busy = error
+                    .to_string()
+                    .contains("another OpenSUI daemon already uses data directory");
+                if !busy || std::time::Instant::now() >= deadline {
+                    panic!("daemon lock was not released after child exit: {error:#}");
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
 }
 
 #[tokio::test]
