@@ -378,11 +378,18 @@ impl AcpProtocolClient {
         )
         .await
         .map_err(|err| {
-            if err.is_timeout() {
+            if let RpcFailure::Timeout { cancel_confirmed } = err {
+                let confirmation = match cancel_confirmed {
+                    Some(true) => "session/cancel flushed before child termination",
+                    Some(false) => {
+                        "session/cancel could not be confirmed (agent stdin not draining)"
+                    }
+                    None => "session/cancel was not applicable",
+                };
                 provider_error(
                     provider,
                     format!(
-                        "ACP turn timed out after {} seconds; session/cancel was sent before child termination",
+                        "ACP turn timed out after {} seconds; {confirmation}",
                         self.timeout.as_secs()
                     ),
                 )
@@ -491,13 +498,7 @@ fn opensui_mcp_server(req: &ProviderTurnRequest) -> Value {
 enum RpcFailure {
     Transport(String),
     Remote { code: i64, message: String },
-    Timeout,
-}
-
-impl RpcFailure {
-    fn is_timeout(&self) -> bool {
-        matches!(self, Self::Timeout)
-    }
+    Timeout { cancel_confirmed: Option<bool> },
 }
 
 impl std::fmt::Display for RpcFailure {
@@ -505,7 +506,17 @@ impl std::fmt::Display for RpcFailure {
         match self {
             Self::Transport(message) => write!(f, "{message}"),
             Self::Remote { code, message } => write!(f, "JSON-RPC error {code}: {message}"),
-            Self::Timeout => write!(f, "request timed out"),
+            Self::Timeout { cancel_confirmed } => match cancel_confirmed {
+                Some(true) => write!(
+                    f,
+                    "request timed out; session/cancel flushed before child termination"
+                ),
+                Some(false) => write!(
+                    f,
+                    "request timed out; session/cancel could not be confirmed (agent stdin not draining)"
+                ),
+                None => write!(f, "request timed out"),
+            },
         }
     }
 }
@@ -524,7 +535,9 @@ async fn rpc_with_events(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(RpcFailure::Timeout);
+            return Err(RpcFailure::Timeout {
+                cancel_confirmed: None,
+            });
         }
         tokio::select! {
             response = &mut receiver => {
@@ -556,16 +569,29 @@ async fn rpc_with_events(
                 }
             }
             _ = tokio::time::sleep(remaining) => {
+                let mut cancel_confirmed = None;
                 if let Some(session_id) = cancel_session_id {
-                    let _ = connection
-                        .notify_flushed("session/cancel", json!({"sessionId": session_id}))
-                        .await;
-                    let grace = tokio::time::timeout(Duration::from_secs(2), &mut receiver).await;
-                    if let Ok(Ok(Ok(value))) = grace {
-                        return Ok(value);
+                    // The flush proof itself must be bounded: a child that stops reading
+                    // stdin can leave the writer blocked behind a large prompt. Confirming
+                    // forever would prevent the kill path below from ever running.
+                    let flush = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        connection.notify_flushed(
+                            "session/cancel",
+                            json!({"sessionId": session_id}),
+                        ),
+                    )
+                    .await;
+                    cancel_confirmed = Some(matches!(flush, Ok(Ok(()))));
+                    if cancel_confirmed == Some(true) {
+                        let grace =
+                            tokio::time::timeout(Duration::from_secs(2), &mut receiver).await;
+                        if let Ok(Ok(Ok(value))) = grace {
+                            return Ok(value);
+                        }
                     }
                 }
-                return Err(RpcFailure::Timeout);
+                return Err(RpcFailure::Timeout { cancel_confirmed });
             }
         }
     }
