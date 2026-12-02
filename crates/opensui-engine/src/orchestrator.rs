@@ -221,14 +221,12 @@ impl OrchestratorEngine {
     /// that have no narrower scope (device pairing uses this directly; playbook crash
     /// recovery prefers it but then falls back to archived agent rows when only
     /// archived agents remain). `None` when the installation has no visible agents.
-    pub(crate) async fn oldest_visible_agent_id(&self) -> Option<String> {
-        sqlx::query_scalar(
+    pub(crate) async fn oldest_visible_agent_id(&self) -> EngineResult<Option<String>> {
+        Ok(sqlx::query_scalar(
             "SELECT id FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC LIMIT 1",
         )
         .fetch_optional(self.db.pool())
-        .await
-        .ok()
-        .flatten()
+        .await?)
     }
 }
 
@@ -236,7 +234,14 @@ async fn raise_pairing_attention(
     engine: &Arc<OrchestratorEngine>,
     request: &opensui_connect::RemotePairingApprovalRequest,
 ) -> opensui_connect::ConnectResult<Option<AttentionItem>> {
-    let Some(agent_id) = engine.oldest_visible_agent_id().await else {
+    let visible_agent = engine.oldest_visible_agent_id().await.map_err(|error| {
+        match error {
+            EngineError::Sqlx(error) => opensui_connect::ConnectError::Sqlx(error),
+            EngineError::Db(error) => opensui_connect::ConnectError::Database(error),
+            other => opensui_connect::ConnectError::InvalidInput(other.to_string()),
+        }
+    })?;
+    let Some(agent_id) = visible_agent else {
         return Ok(None);
     };
     if !engine.pairing_session_is_usable_for_approval(&request.pairing_session_id) {
@@ -639,6 +644,42 @@ pub struct DelegatedSpawnRekeyTestHook {
     pub finished: tokio::sync::Notify,
 }
 
+pub struct PlaybookStepCommitTestHook {
+    pub entered: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicUsize,
+    release_changed: tokio::sync::Notify,
+}
+
+impl PlaybookStepCommitTestHook {
+    pub async fn wait_turn(&self) {
+        let ticket = self
+            .entered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        loop {
+            let notified = self.release_changed.notified();
+            if self
+                .released
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= ticket
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn release_one(&self) {
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.release_changed.notify_waiters();
+    }
+
+    pub fn entered_count(&self) -> usize {
+        self.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub(crate) struct TurnSlot {
     pub lease: Arc<tokio::sync::Mutex<()>>,
     pub(crate) delegated_driver: tokio::sync::Mutex<()>,
@@ -700,6 +741,51 @@ impl PairingCancelTestHook {
     }
 }
 
+pub(crate) struct DelegatedSpawnKeyLock {
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    users: std::sync::atomic::AtomicUsize,
+}
+
+struct DelegatedSpawnKeyRegistration {
+    engine: Arc<OrchestratorEngine>,
+    parent_thread_id: String,
+    client_request_id: String,
+    key_lock: Arc<DelegatedSpawnKeyLock>,
+}
+
+impl Drop for DelegatedSpawnKeyRegistration {
+    fn drop(&mut self) {
+        if self
+            .key_lock
+            .users
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            != 1
+        {
+            return;
+        }
+        let key = (
+            self.parent_thread_id.clone(),
+            self.client_request_id.clone(),
+        );
+        let mut locks = self
+            .engine
+            .delegated_spawn_key_locks
+            .lock()
+            .expect("delegated spawn key locks");
+        let is_unused_same_lock = self
+            .key_lock
+            .users
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+            && locks
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.key_lock));
+        if is_unused_same_lock {
+            locks.remove(&key);
+        }
+    }
+}
+
 pub struct OrchestratorEngine {
     #[cfg(test)]
     lose_next_turn_commit_ack: AtomicBool,
@@ -708,6 +794,8 @@ pub struct OrchestratorEngine {
     playbook_setup_test_hooks: std::sync::Mutex<HashMap<String, Arc<PlaybookSetupTestHook>>>,
     delegated_spawn_rekey_test_hooks:
         std::sync::Mutex<HashMap<String, Arc<DelegatedSpawnRekeyTestHook>>>,
+    playbook_step_commit_test_hooks:
+        std::sync::Mutex<HashMap<String, Arc<PlaybookStepCommitTestHook>>>,
     db: Database,
     providers: ProviderRegistry,
     worktrees: WorktreeManager,
@@ -757,6 +845,11 @@ pub struct OrchestratorEngine {
     pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
     pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) playbook_run_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes same-request delegation setup before any path-lock acquisition.
+    /// Reference-counted entries are removed by the last user so retry keys cannot
+    /// grow without bound.
+    pub(crate) delegated_spawn_key_locks:
+        std::sync::Mutex<HashMap<(String, String), Arc<DelegatedSpawnKeyLock>>>,
     /// Server-side teammate causation binding: while a turn triggered by a teammate or
     /// channel wakeup executes, this map records `(wake_message_id, wake_hop_count)` for
     /// the executing thread. Agent-originated replies derive their hop count from this
@@ -1306,6 +1399,7 @@ impl OrchestratorEngine {
             guard_cleanup_test_hooks: std::sync::Mutex::new(HashMap::new()),
             playbook_setup_test_hooks: std::sync::Mutex::new(HashMap::new()),
             delegated_spawn_rekey_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            playbook_step_commit_test_hooks: std::sync::Mutex::new(HashMap::new()),
             mission_repo: MissionRepository::from_database(&db),
             quota_repo: QuotaRepository::new(db.clone()),
             router_repo: RouterRepository::new(db.clone()),
@@ -1350,6 +1444,7 @@ impl OrchestratorEngine {
             turn_slots: std::sync::Mutex::new(HashMap::new()),
             mission_tick_locks: std::sync::Mutex::new(HashMap::new()),
             playbook_run_locks: std::sync::Mutex::new(HashMap::new()),
+            delegated_spawn_key_locks: std::sync::Mutex::new(HashMap::new()),
             active_teammate_context: Arc::new(std::sync::Mutex::new(HashMap::new())),
             memory_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             line_channel_secret_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -1450,6 +1545,28 @@ impl OrchestratorEngine {
                 })
             })
             .clone()
+    }
+
+    pub(crate) fn delegated_spawn_key_lock(
+        &self,
+        parent_thread_id: &str,
+        client_request_id: &str,
+    ) -> Arc<DelegatedSpawnKeyLock> {
+        let key = (parent_thread_id.to_string(), client_request_id.to_string());
+        let mut locks = self
+            .delegated_spawn_key_locks
+            .lock()
+            .expect("delegated spawn key locks");
+        if let Some(lock) = locks.get(&key) {
+            lock.users.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return lock.clone();
+        }
+        let lock = Arc::new(DelegatedSpawnKeyLock {
+            mutex: Arc::new(tokio::sync::Mutex::new(())),
+            users: std::sync::atomic::AtomicUsize::new(1),
+        });
+        locks.insert(key, lock.clone());
+        lock
     }
 
     /// Fire the cancellation signal for any in-flight provider turn on this thread.
@@ -1711,6 +1828,40 @@ impl OrchestratorEngine {
             .lock()
             .expect("delegated spawn rekey hooks lock")
             .get(client_request_id)
+            .cloned()
+    }
+
+    pub fn clear_playbook_driver_ownership_for_test(&self, run_id: &str) {
+        self.driver_ownership
+            .lock()
+            .expect("driver ownership poisoned")
+            .remove(run_id);
+    }
+
+    pub fn install_playbook_step_commit_test_hook(
+        &self,
+        run_id: &str,
+    ) -> Arc<PlaybookStepCommitTestHook> {
+        let hook = Arc::new(PlaybookStepCommitTestHook {
+            entered: std::sync::atomic::AtomicUsize::new(0),
+            released: std::sync::atomic::AtomicUsize::new(0),
+            release_changed: tokio::sync::Notify::new(),
+        });
+        self.playbook_step_commit_test_hooks
+            .lock()
+            .expect("playbook step commit hooks lock")
+            .insert(run_id.to_string(), hook.clone());
+        hook
+    }
+
+    pub(crate) fn playbook_step_commit_test_hook(
+        &self,
+        run_id: &str,
+    ) -> Option<Arc<PlaybookStepCommitTestHook>> {
+        self.playbook_step_commit_test_hooks
+            .lock()
+            .expect("playbook step commit hooks lock")
+            .get(run_id)
             .cloned()
     }
 
@@ -3287,7 +3438,7 @@ impl OrchestratorEngine {
         if let Some(agent_id) = thread_agent {
             return Ok(Some((agent_id, Some(thread_id.to_string()))));
         }
-        if let Some(agent_id) = self.oldest_visible_agent_id().await {
+        if let Some(agent_id) = self.oldest_visible_agent_id().await? {
             return Ok(Some((agent_id, None)));
         }
         let oldest_any: Option<String> = sqlx::query_scalar(
@@ -5871,6 +6022,37 @@ impl OrchestratorEngine {
         req: DelegateTaskRequest,
         claim_fence: Option<(&str, u32)>,
     ) -> EngineResult<DelegatedTask> {
+        let Some(client_request_id) = req.client_request_id.clone() else {
+            return self
+                .spawn_delegated_task_with_claim_fence_inner(parent_thread_id, req, claim_fence, None)
+                .await;
+        };
+        let key_lock = self.delegated_spawn_key_lock(parent_thread_id, &client_request_id);
+        let _key_registration = DelegatedSpawnKeyRegistration {
+            engine: Arc::clone(self),
+            parent_thread_id: parent_thread_id.to_string(),
+            client_request_id: client_request_id.clone(),
+            key_lock: key_lock.clone(),
+        };
+        let key_guard = key_lock.mutex.clone().lock_owned().await;
+        let result = self
+            .spawn_delegated_task_with_claim_fence_inner(
+                parent_thread_id,
+                req,
+                claim_fence,
+                Some(key_guard),
+            )
+            .await;
+        result
+    }
+
+    async fn spawn_delegated_task_with_claim_fence_inner(
+        self: &Arc<Self>,
+        parent_thread_id: &str,
+        req: DelegateTaskRequest,
+        claim_fence: Option<(&str, u32)>,
+        key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> EngineResult<DelegatedTask> {
         // Idempotent replay fast-path (the authoritative dedup is inside the write
         // transaction through the spawn core).
         if let Some(cid) = &req.client_request_id {
@@ -5940,10 +6122,11 @@ impl OrchestratorEngine {
             .repo_path
             .clone()
             .unwrap_or_else(|| agent.workspace_path.clone());
-        let lock_holder = req
-            .client_request_id
-            .clone()
-            .unwrap_or_else(|| format!("hold_{}", uuid::Uuid::new_v4().simple()));
+        let request_key = req.client_request_id.as_deref().unwrap_or("anonymous");
+        let lock_holder = format!(
+            "tmp:{request_key}:{}",
+            uuid::Uuid::new_v4().simple()
+        );
         let normalized_lock_paths =
             opensui_missions::driver::normalize_target_lock_paths(&req.target_paths);
         self.path_locks
@@ -6018,6 +6201,10 @@ impl OrchestratorEngine {
             }
         };
         tx.commit().await?;
+        // The same-key serializer is needed only through the publishing commit. From
+        // here the durable row exists, so idempotent retries take the fast path without
+        // touching path locks; errors before this point drop the guard and unblock them.
+        drop(key_guard);
 
         if !outcome.freshly_published {
             // Deduplicated onto an existing task: no projections were written and no

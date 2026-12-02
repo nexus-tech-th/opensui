@@ -1993,6 +1993,20 @@ impl OrchestratorEngine {
                                 thread.id, active
                             )));
                         }
+                        let attempt = playbook_step_attempt(&step)?;
+                        let already_applied = self
+                            .mission_repo
+                            .get_playbook_run(&step.run_id)
+                            .await?
+                            .node_states
+                            .get(&step.node_id)
+                            .is_some_and(|state| {
+                                state.attempts == attempt
+                                    && matches!(
+                                        state.status,
+                                        PlaybookNodeStatus::Completed | PlaybookNodeStatus::Failed
+                                    )
+                            });
                         let child_thread_id = format!("thr_{}", uuid::Uuid::new_v4().simple());
                         let request = DelegateTaskRequest {
                             client_request_id: Some(step.step_key.clone()),
@@ -2023,22 +2037,29 @@ impl OrchestratorEngine {
                             .unwrap_or_else(|| agent.workspace_path.clone());
                         let normalized_lock_paths =
                             opensui_missions::driver::normalize_target_lock_paths(&request.target_paths);
-                        self.path_locks()
-                            .acquire(&repo_key, &step.step_key, &normalized_lock_paths)?;
-                        let lock_guard = crate::orchestrator::PathLockGuard::arm(
-                            self.path_locks().clone(),
-                            repo_key.clone(),
-                            step.step_key.clone(),
-                        );
-                        delegated_spawn_plan = Some(DelegatedNodeSpawn {
-                            parent_thread_id: thread.id.clone(),
-                            child_thread_id,
-                            request,
-                            repo_key,
-                            lock_holder: step.step_key.clone(),
-                            normalized_lock_paths,
-                            lock_guard: Some(lock_guard),
-                        });
+                        if !already_applied {
+                            let lock_holder = format!(
+                                "tmp:{}:{}",
+                                step.step_key,
+                                uuid::Uuid::new_v4().simple()
+                            );
+                            self.path_locks()
+                                .acquire(&repo_key, &lock_holder, &normalized_lock_paths)?;
+                            let lock_guard = crate::orchestrator::PathLockGuard::arm(
+                                self.path_locks().clone(),
+                                repo_key.clone(),
+                                lock_holder.clone(),
+                            );
+                            delegated_spawn_plan = Some(DelegatedNodeSpawn {
+                                parent_thread_id: thread.id.clone(),
+                                child_thread_id,
+                                request,
+                                repo_key,
+                                lock_holder,
+                                normalized_lock_paths,
+                                lock_guard: Some(lock_guard),
+                            });
+                        }
                         outcome_success = true;
                         PlaybookStepOutcome::Completed {
                             outputs: port_outputs(&node, json!({"delegated_task_planned": true})),
@@ -2088,6 +2109,11 @@ impl OrchestratorEngine {
                 }
             };
 
+            if matches!(node.kind, PlaybookNodeKind::DelegatedAgents(_)) {
+                if let Some(hook) = self.playbook_step_commit_test_hook(&step.run_id) {
+                    hook.wait_turn().await;
+                }
+            }
             // Canonical spawn ordering: when this step publishes a delegated child, the
             // child slot's delegated_driver mutex is held across the fenced commit and
             // the entire post-commit setup (projections, lineage, rekey, broadcast).
@@ -2215,10 +2241,6 @@ impl OrchestratorEngine {
                     task: outcome.task.clone(),
                 });
             }
-            } else if let Some(spawn) = delegated_spawn_plan.as_ref() {
-                // The step committed without publishing a spawn (already-applied
-                // redelivery or a non-success outcome): release the temporary hold.
-                self.path_locks().release(&spawn.repo_key, &spawn.lock_holder);
             }
             drop(setup_guard);
             if commit.spawned_delegation.is_some() {

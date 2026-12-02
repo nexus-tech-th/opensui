@@ -17,6 +17,8 @@ pub struct LockConflict {
 pub enum LockRekeyError {
     #[error("target path lock rekey failed on repo '{repo}': holder '{holder_id}' does not hold the requested paths")]
     HolderDoesNotHold { repo: String, holder_id: String },
+    #[error("target path lock rekey failed on repo '{repo}': destination holder '{holder_id}' already holds paths")]
+    DestinationAlreadyHolds { repo: String, holder_id: String },
     #[error(transparent)]
     Conflict(#[from] LockConflict),
 }
@@ -113,6 +115,12 @@ impl TargetPathLockRegistry {
             return Err(LockRekeyError::HolderDoesNotHold {
                 repo: repo_key.to_string(),
                 holder_id: from_holder.to_string(),
+            });
+        }
+        if repo_locks.iter().any(|held| held.holder_id == to_holder) {
+            return Err(LockRekeyError::DestinationAlreadyHolds {
+                repo: repo_key.to_string(),
+                holder_id: to_holder.to_string(),
             });
         }
 
@@ -279,6 +287,32 @@ mod tests {
         assert!(repo_locks.iter().any(|held| held.holder_id == "hold_temp"));
         assert!(repo_locks.iter().any(|held| held.holder_id == "task_other"));
         assert!(!repo_locks.iter().any(|held| held.holder_id == "task_durable"));
+    }
+
+    #[test]
+    fn rekey_rejects_an_existing_destination_holder_without_mutation() {
+        let reg = TargetPathLockRegistry::new();
+        let paths = vec!["src/auth/**".to_string()];
+        reg.acquire("repo1", "hold_temp", &paths).unwrap();
+        reg.acquire("repo1", "task_durable", &["src/docs/**".into()])
+            .unwrap();
+
+        let err = reg
+            .rekey("repo1", "hold_temp", "task_durable", &paths)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            LockRekeyError::DestinationAlreadyHolds { .. }
+        ));
+
+        let guard = reg.locks.read().expect("lock registry");
+        let repo_locks = guard.get("repo1").unwrap();
+        assert_eq!(repo_locks.len(), 2);
+        assert!(repo_locks.iter().any(|held| held.holder_id == "hold_temp"));
+        assert!(repo_locks
+            .iter()
+            .any(|held| held.holder_id == "task_durable"
+                && held.normalized_paths == vec!["src/docs".to_string()]));
     }
 
     #[test]
