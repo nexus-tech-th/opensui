@@ -314,11 +314,11 @@ describe('honest 60-second PR guide', () => {
     daemon.data.forgePrs = [pullRequest({ id: 'pr_live_7' })];
     daemon.on('GET /api/secrets/requests', () => json([]));
     const staleGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', diff_hunks: [], summary: 'Initial stale summary' };
-    const freshGuide = { ...readyGuide, summary: 'Persisted regenerated summary' };
+    const freshGuide = { ...readyGuide, summary: 'Persisted regenerated summary', generation_seq: 2 };
     let guideFetches = 0;
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => {
       guideFetches += 1;
-      return json(guideFetches === 1 ? staleGuide : freshGuide);
+      return json(guideFetches === 1 ? { ...staleGuide, generation_seq: 1 } : freshGuide);
     });
     daemon.on('POST /api/forge/prs/pr_live_7/guide/regenerate', () => json({
       guide_id: 'guide_after',
@@ -342,8 +342,8 @@ describe('honest 60-second PR guide', () => {
   });
 
   it('uses a full regenerated guide embedded in the regenerate response without another fetch', async () => {
-    const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', summary: 'Old degraded summary' };
-    const regeneratedGuide = { ...readyGuide, summary: 'Embedded regenerated summary' };
+    const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', summary: 'Old degraded summary', generation_seq: 1 };
+    const regeneratedGuide = { ...readyGuide, summary: 'Embedded regenerated summary', generation_seq: 2 };
     daemon.on('POST /api/forge/prs/pr_live_7/guide/regenerate', () => json({
       guide_id: 'guide_after',
       risk_level: 'high',
@@ -353,7 +353,11 @@ describe('honest 60-second PR guide', () => {
       guide: regeneratedGuide,
     }));
 
-    render(<PrGuide guide={degradedGuide} />);
+    function StatefulGuide({ initial }: { initial: typeof degradedGuide }) {
+      const [guide, setGuide] = useState(initial);
+      return <PrGuide guide={guide} onRegenerated={setGuide} />;
+    }
+    render(<StatefulGuide initial={degradedGuide} />);
     fireEvent.click(screen.getByRole('button', { name: /Recompute guide/ }));
 
     expect(await screen.findByText('Embedded regenerated summary')).toBeTruthy();
@@ -361,8 +365,8 @@ describe('honest 60-second PR guide', () => {
   });
 
   it('regenerates through the forge endpoint and reloads the displayed guide', async () => {
-    const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', summary: 'Old degraded summary' };
-    const regeneratedGuide = { ...readyGuide, summary: 'Regenerated guide summary' };
+    const degradedGuide = { ...readyGuide, status: 'degraded', coverage_complete: false, evidence_state: 'insufficient_diff_evidence', summary: 'Old degraded summary', generation_seq: 1 };
+    const regeneratedGuide = { ...readyGuide, summary: 'Regenerated guide summary', generation_seq: 2 };
     daemon.on('POST /api/forge/prs/pr_live_7/guide/regenerate', () => json({
       guide_id: 'guide_after',
       risk_level: 'high',
@@ -372,7 +376,11 @@ describe('honest 60-second PR guide', () => {
     }));
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(regeneratedGuide));
 
-    render(<PrGuide guide={degradedGuide} />);
+    function ReloadingGuide({ initial }: { initial: typeof degradedGuide }) {
+      const [guide, setGuide] = useState(initial);
+      return <PrGuide guide={guide} onRegenerated={setGuide} />;
+    }
+    render(<ReloadingGuide initial={degradedGuide} />);
     fireEvent.click(screen.getByRole('button', { name: /Recompute guide/ }));
 
     expect(await screen.findByText('Regenerated guide summary')).toBeTruthy();
@@ -389,11 +397,11 @@ describe('pull request decision hierarchy', () => {
     });
   }
 
-  function guideAtHead(headSha: string, summary: string, generatedAt?: string): ForgePrGuideDto & Record<string, unknown> {
+  function guideAtHead(headSha: string, summary: string, generationSeq?: number): ForgePrGuideDto & Record<string, unknown> {
     return {
       pr_id: 'pr_live_7',
       head_sha: headSha,
-      generated_at: generatedAt ?? null,
+      generation_seq: generationSeq ?? 1,
       summary,
       risk_level: 'low',
       estimated_review_seconds: 45,
@@ -427,7 +435,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven');
+    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven', 1);
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(currentGuide));
     daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
       const reviewedHead = daemon.data.forgePrs[0].head_sha;
@@ -450,14 +458,14 @@ describe('pull request decision hierarchy', () => {
     expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false);
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
 
     expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
     expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: 'Request changes' }) as HTMLButtonElement).disabled).toBe(true);
 
-    currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight');
+    currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight', 2);
     const forgeReadsBeforeRefresh = daemon.callsTo('GET', '/api/forge/prs').length;
     fireEvent.click(screen.getByRole('button', { name: 'Refresh PR + guide' }));
     expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
@@ -469,6 +477,7 @@ describe('pull request decision hierarchy', () => {
     expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({
       decision: 'approve',
       expected_head_sha: 'head-live-8',
+      guide_generation_seq: 2,
     });
   });
 
@@ -476,7 +485,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-8', 'Guide evidence for server head eight')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-8', 'Guide evidence for server head eight', 1)));
 
     const harness = await renderInbox();
     await waitFor(() => expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-live-7'));
@@ -484,11 +493,12 @@ describe('pull request decision hierarchy', () => {
       for (let index = 0; index < 10; index += 1) await Promise.resolve();
     });
     const initialForgeReads = daemon.callsTo('GET', '/api/forge/prs').length;
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
 
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Guide evidence for server head eight')).toBeTruthy();
 
+    await act(async () => harness.value().refreshWorkspace());
     await waitFor(() => expect(harness.value().state.forgePrs[0].head_sha).toBe('head-live-8'));
     await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
     expect(daemon.callsTo('GET', '/api/forge/prs').length).toBeGreaterThan(initialForgeReads);
@@ -499,13 +509,13 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
 
     const harness = await renderInbox();
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
     expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
 
@@ -522,14 +532,14 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
 
     const harness = await renderInbox();
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Request changes' }));
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
     const noticeText = await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.");
     const noticeId = noticeText.closest('div[id]')?.id;
@@ -544,7 +554,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven');
+    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven', 1);
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(currentGuide));
 
     const harness = await renderInbox();
@@ -552,8 +562,8 @@ describe('pull request decision hierarchy', () => {
     expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
-    currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight');
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
+    currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight', 2);
     await act(async () => harness.value().refreshWorkspace());
 
     // The mismatch episode reconciles automatically: evidence converges to head eight without
@@ -569,7 +579,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
     daemon.on('POST /api/forge/prs/pr_live_7/review', () => recordReviewDecision('approved'));
 
     const harness = await renderInbox();
@@ -577,7 +587,7 @@ describe('pull request decision hierarchy', () => {
     expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
     expect(screen.queryByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeNull();
 
@@ -593,11 +603,11 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven');
+    let currentGuide = guideAtHead('head-live-7', 'Guide evidence for head seven', 1);
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(currentGuide));
     daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
-      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
-      currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight');
+      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
+      currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight', 2);
       return json({
         error: 'forge_pr_head_conflict',
         message: 'Pull request head moved while the review was being recorded. The daemon is now at head-live-8; refresh the card before deciding.',
@@ -616,6 +626,7 @@ describe('pull request decision hierarchy', () => {
     expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({
       decision: 'approve',
       expected_head_sha: 'head-live-7',
+      guide_generation_seq: 1,
     });
     expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(2);
     expect(harness.value().state.forgePrs[0].owner_review_decision).toBeNull();
@@ -630,13 +641,14 @@ describe('pull request decision hierarchy', () => {
     let guideCalls = 0;
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => {
       guideCalls += 1;
-      if (guideCalls === 1) return json(guideAtHead('head-live-8', 'Guide evidence for head eight'));
+      if (guideCalls === 1) return json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1));
+      if (guideCalls === 2) return json(guideAtHead('head-live-8', 'Guide evidence for head eight', 2));
       return new Promise<Response>((resolve) => {
         deferredGuides.push(resolve);
       });
     });
     daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
-      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-9' })];
+      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-9', latest_guide_seq: 3 })];
       return json({
         error: 'forge_pr_head_conflict',
         message: 'Pull request head moved while the review was being recorded.',
@@ -647,33 +659,34 @@ describe('pull request decision hierarchy', () => {
 
     const harness = await renderInbox();
     await waitFor(() => expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-live-7'));
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
 
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
-    expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+    await act(async () => harness.value().refreshWorkspace());
     await waitFor(() => expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-live-8'));
+    // The advertised generation-two invalidation converges the cache to the current head
+    // before any decision is even possible.
     await waitFor(() => expect(guideCalls).toBe(2));
+    expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
     await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
     await waitFor(() => expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')).toHaveLength(1));
 
-    // The automatic reconciliation's guide fetch is still in flight when the 409 recovery needs
-    // fresh evidence. The older response must land first and exactly one trailing refresh must
-    // then observe the moved head; the final cache can never regress to the older evidence.
-    expect(deferredGuides).toHaveLength(1);
-    deferredGuides[0](json(guideAtHead('head-live-8', 'Late guide evidence for head eight')));
-    await waitFor(() => expect(guideCalls).toBe(3));
-    await waitFor(() => expect(deferredGuides).toHaveLength(2));
-    deferredGuides[1](json(guideAtHead('head-live-9', 'Fresh guide evidence for head nine')));
+    // The 409 recovery refresh is in flight when a stale pre-move read resolves afterwards;
+    // the acceptance rule can never let it overwrite the fresher evidence that follows.
+    await waitFor(() => expect(deferredGuides.length).toBeGreaterThanOrEqual(1));
+    deferredGuides[deferredGuides.length - 1](json(guideAtHead('head-live-9', 'Fresh guide evidence for head nine', 3)));
 
     await waitFor(() => expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-9'));
     await act(async () => {
       for (let index = 0; index < 20; index += 1) await Promise.resolve();
     });
     expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-9');
+    expect(harness.value().state.prGuidesById.pr_live_7?.generation_seq).toBe(3);
     expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-live-9');
-    expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false);
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
   });
 
   it('does not overwrite an explicit regenerated guide with an older in-flight response', async () => {
@@ -694,7 +707,7 @@ describe('pull request decision hierarchy', () => {
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
     expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
     // The mismatch episode reconciles automatically; its fetch is in flight when the owner recomputes.
@@ -730,7 +743,7 @@ describe('pull request decision hierarchy', () => {
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => new Promise<Response>((resolve) => {
       deferred.push(resolve);
     }));
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
     expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
     await waitFor(() => expect(deferred).toHaveLength(1));
@@ -764,7 +777,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
 
     const harness = await renderInbox();
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
@@ -774,10 +787,10 @@ describe('pull request decision hierarchy', () => {
     });
     expect(harness.value().countPrGuideLoadEntries()).toBe(0);
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
     expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-8', 'Guide evidence for head eight')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-8', 'Guide evidence for head eight', 2)));
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh PR + guide' }));
     expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
@@ -791,7 +804,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
     const staleMessage = "This guide doesn't match the PR head OpenSUI last loaded.";
 
     function Surfaces() {
@@ -811,7 +824,7 @@ describe('pull request decision hierarchy', () => {
     fireEvent.click(within(inboxCard).getByRole('button', { name: /60s review guide/ }));
     expect(await within(inboxCard).findByText('Guide evidence for head seven')).toBeTruthy();
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
     await waitFor(() => expect(harness.value().state.notices.some((notice) => notice.message === staleMessage)).toBe(true));
     const firstId = harness.value().state.notices.find((notice) => notice.message === staleMessage)?.id;
@@ -833,7 +846,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
     const staleMessage = "This guide doesn't match the PR head OpenSUI last loaded.";
 
     const harness = await renderInbox();
@@ -842,7 +855,7 @@ describe('pull request decision hierarchy', () => {
     expect(await within(inboxCard).findByText('Guide evidence for head seven')).toBeTruthy();
     fireEvent.click(within(inboxCard).getByRole('button', { name: 'Request changes' }));
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
     await act(async () => harness.value().refreshWorkspace());
     const submit = within(inboxCard).getByRole('button', { name: 'Send change request' }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
@@ -987,7 +1000,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
     daemon.on('POST /api/forge/prs/pr_live_7/review', () => {
-      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+      daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 2 })];
       return json({
         error: 'forge_pr_head_conflict',
         message: 'Pull request head moved while the review was being recorded. The daemon is now at head-live-8; refresh the card before deciding.',

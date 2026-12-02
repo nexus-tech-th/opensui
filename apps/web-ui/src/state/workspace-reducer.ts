@@ -750,7 +750,8 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
     case 'set-pr-guide': {
       // Evidence is ordered by the server's generated_at, never by client arrival timing, so a
       // stale in-flight read can never overwrite newer (for example regenerated) evidence.
-      if (!shouldReplaceCachedGuide(state.prGuidesById[action.guide.pr_id], action.guide)) return state;
+      const canonicalHead = state.forgePrs.find((pr) => pr.id === action.guide.pr_id)?.head_sha;
+      if (!shouldReplaceCachedGuide(state.prGuidesById[action.guide.pr_id], action.guide, canonicalHead)) return state;
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
     }
     case 'pr-guide-load-started':

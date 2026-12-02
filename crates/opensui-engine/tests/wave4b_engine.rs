@@ -4806,3 +4806,125 @@ async fn terminal_handoff_survives_post_result_error_and_approval_cancellation_w
         .unwrap()
         .is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Generation-ordered evidence and decision binding (server enforcement)
+// ---------------------------------------------------------------------------
+
+async fn track_seq_pr(engine: &Arc<OrchestratorEngine>, repo: &str, number: u64) -> opensui_engine::ForgePrDto {
+    engine
+        .track_forge_pr(&json!({
+            "repo": repo,
+            "number": number,
+            "title": "Sequence binding probe",
+            "branch": "probe/seq",
+            "head_sha": format!("head-{number}"),
+            "files":[{"path":"src/lib.rs","additions":10,"deletions":2}]
+        }))
+        .await
+        .unwrap()
+}
+
+fn seq_engine(tmp: &tempfile::TempDir, db: Database) -> Arc<OrchestratorEngine> {
+    OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn decision_bound_to_a_generation_of_the_wrong_head_is_rejected_without_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/seq-bind", 101).await;
+
+    let seq = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(generation_seq), 0) FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(seq >= 1, "tracking generates a first generation");
+    sqlx::query("UPDATE pull_requests SET head_sha = 'head-moved' WHERE id = ?")
+        .bind(&pr.id)
+        .execute(engine.db().pool())
+        .await
+        .unwrap();
+
+    let err = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq))
+        .await
+        .expect_err("a generation bound to the wrong head must be rejected");
+    assert!(matches!(err, EngineError::ForgePrHeadConflict { .. }));
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "nothing is written when the binding is rejected");
+}
+
+#[tokio::test]
+async fn decision_bound_to_the_current_head_generation_is_accepted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/seq-bind-ok", 102).await;
+    let seq = sqlx::query_scalar::<_, i64>(
+        "SELECT MAX(generation_seq) FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq))
+        .await
+        .expect("a generation of the current head binds cleanly");
+}
+
+#[tokio::test]
+async fn generation_sequences_are_monotonic_and_reads_serve_the_current_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/seq-mono", 103).await;
+    // Two rapid regenerations — same wall-clock millisecond is fine — must still order.
+    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration one");
+    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration two");
+    // Same head and version: regenerations upsert one row, so the monotonic signal is the
+    // stored sequence moving forward — never backward — regardless of wall-clock ordering.
+    let seqs: Vec<i64> = sqlx::query_scalar(
+        "SELECT generation_seq FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_all(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(seqs.len(), 1, "regenerations of the same head upsert a single row");
+    assert_eq!(seqs[0], 3, "the stored row carries the newest reserved sequence");
+    let next: i64 = sqlx::query_scalar(
+        "SELECT next_seq FROM pr_guide_generation_counters WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(next, 4, "the per-PR counter never rewinds");
+
+    let guide = engine.read_pr_guide(&pr.id).await.expect("guide read");
+    assert_eq!(
+        guide.get("head_sha").and_then(|v| v.as_str()),
+        pr.head_sha.as_deref(),
+        "the served guide describes the current head",
+    );
+    assert!(
+        guide.get("generation_seq").and_then(|v| v.as_i64()).is_some_and(|s| s >= 1),
+        "the served guide exposes its generation sequence",
+    );
+}

@@ -782,6 +782,8 @@ export interface ForgePrSummaryDto {
   branch: string;
   status: string;
   head_sha: string | null;
+  /** Newest guide generation the server has stored for this PR's current head (0 = none). */
+  latest_guide_seq?: number | null;
   review_decision: string | null;
   owner_review_decision: string | null;
   owner_reviewed_head_sha: string | null;
@@ -805,6 +807,8 @@ export interface ForgePrGuideDto {
   head_sha: string;
   /** Server-side generation ordering signal: a regeneration always carries a newer generated_at. */
   generated_at?: string | null;
+  /** Monotonic per-PR generation sequence reserved by the server before generation starts. */
+  generation_seq?: number | null;
   guide_version?: number;
   summary: string;
   risk_level: string;
@@ -896,6 +900,10 @@ export interface ForgeReviewRequest {
   comment?: string;
   /** Head rendered to the reviewer; null when the card itself had no verifiable head. */
   expected_head_sha?: string | null;
+  /** Generation of the guide displayed when the decision was made; the server verifies it
+   *  belongs to the PR's current head inside the decision transaction and rejects with a
+   *  structured 409 otherwise, writing nothing. Omitted for card-only decisions. */
+  guide_generation_seq?: number;
 }
 
 export interface ForgeReviewResponse {

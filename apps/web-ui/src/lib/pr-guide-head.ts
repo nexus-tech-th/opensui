@@ -4,25 +4,36 @@ export function verifiableHeadsMatch(left: string | null | undefined, right: str
   return Boolean(a && b && a.toLowerCase() !== 'unknown' && b.toLowerCase() !== 'unknown' && a === b);
 }
 
-/** Evidence ordering timestamp; a missing or unparseable generated_at counts as oldest. */
-export function guideGeneratedAtMs(guide: { generated_at?: string | null }): number {
-  const raw = guide.generated_at;
-  if (!raw) return 0;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? ms : 0;
+type SeqCarrying = { generation_seq?: number | null; head_sha?: string | null };
+
+function seqOf(guide: SeqCarrying): number {
+  return typeof guide.generation_seq === 'number' && Number.isFinite(guide.generation_seq) ? guide.generation_seq : 0;
 }
 
 /**
  * The one monotonic acceptance rule for every cached-guide write path (initial load, manual
- * refresh, automatic reconciliation, 409 recovery, regeneration): evidence is ordered by when
- * the server generated it, never by client arrival timing. A guide replaces the cached guide
- * only when its generated_at is newer than or equal to the cached one; rewriting equal evidence
- * is a harmless no-op.
+ * refresh, automatic invalidation, 409 recovery, regeneration): evidence is ordered by the
+ * server-allocated generation sequence, never by client arrival timing or wall clocks.
+ *
+ * - An empty cache accepts anything; head staleness rendering handles mismatches honestly.
+ * - Same-head writes replace only when the incoming sequence is newer-or-equal (equal is a
+ *   harmless rewrite of the same generation).
+ * - A cached guide that matches the canonical PR head is NEVER replaced by a guide for a
+ *   different head, no matter how new: evidence for the wrong head is not an improvement.
+ * - Otherwise the newer generation wins, so healed current-head evidence displaces a stale
+ *   cached copy.
  */
 export function shouldReplaceCachedGuide(
-  cached: { generated_at?: string | null } | undefined,
-  incoming: { generated_at?: string | null },
+  cached: SeqCarrying | undefined,
+  incoming: SeqCarrying,
+  canonicalHead?: string | null,
 ): boolean {
   if (!cached) return true;
-  return guideGeneratedAtMs(incoming) >= guideGeneratedAtMs(cached);
+  const incomingSeq = seqOf(incoming);
+  const cachedSeq = seqOf(cached);
+  const sameHead = Boolean(incoming.head_sha) && incoming.head_sha === cached.head_sha;
+  if (sameHead) return incomingSeq >= cachedSeq;
+  const cachedIsCanonical = verifiableHeadsMatch(cached.head_sha, canonicalHead);
+  if (cachedIsCanonical && !verifiableHeadsMatch(incoming.head_sha, canonicalHead)) return false;
+  return incomingSeq >= cachedSeq;
 }

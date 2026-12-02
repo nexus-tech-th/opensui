@@ -62,6 +62,7 @@ function embeddedGuide(receipt: unknown, prId: string): ForgePrGuideDto | null {
   const base: ForgePrGuideDto = {
     pr_id: prId,
     head_sha: '',
+    generation_seq: typeof record.generation_seq === 'number' ? record.generation_seq : (typeof root.generation_seq === 'number' ? root.generation_seq : null),
     summary: '',
     risk_level: 'unknown',
     estimated_review_seconds: 60,
@@ -379,18 +380,22 @@ function SuggestedPace({ seconds }: { seconds: number }) {
 
 /** The daemon's review walkthrough. Everything shown here came from the guide endpoint. */
 export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps) {
-  const [overrideGuide, setOverrideGuide] = useState<ForgePrGuideDto | null>(null);
   const [regenerating, setRegenerating] = useState(false);
   const [regenerateMessage, setRegenerateMessage] = useState<string | null>(null);
   const [regenerateFailed, setRegenerateFailed] = useState(false);
 
+  // Reset transient regeneration feedback only when a genuinely different guide arrives
+  // (another PR or head); a regenerated write updating this same guide must not wipe the
+  // message it just produced.
+  const guideIdentity = `${guide.pr_id}:${guide.head_sha ?? ''}`;
   useEffect(() => {
-    setOverrideGuide(null);
     setRegenerateMessage(null);
     setRegenerateFailed(false);
-  }, [guide]);
+  }, [guideIdentity]);
 
-  const displayedGuide = overrideGuide ?? guide;
+  // The cached guide is the single source of truth: regeneration writes through the workspace
+  // acceptance rule, so what is displayed is always exactly what a decision binds to.
+  const displayedGuide = guide;
   const view = useMemo(() => normalizePrGuide(displayedGuide), [displayedGuide]);
   const { risk, note } = reconcileRisk(view.evidence.riskLevel, prRisk);
 
@@ -410,10 +415,7 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
           refreshError = error;
         }
       }
-      if (refreshed) {
-        setOverrideGuide(refreshed);
-        onRegenerated?.(refreshed);
-      }
+      if (refreshed) onRegenerated?.(refreshed);
       const status = refreshed
         ? normalizePrGuide(refreshed).evidence.status
         : receipt.has_diff_evidence && receipt.coverage_complete

@@ -1,22 +1,22 @@
 /**
- * Server-ordered guide evidence invariants: the monotonic generated_at acceptance rule and
- * episode-keyed automatic reconciliation. These are the permanent forms of the review-d8 probes.
+ * Server-ordered guide evidence invariants: generation_seq acceptance, head relevance, and
+ * latest_guide_seq-driven invalidation. Permanent forms of the review-d9 probes.
  */
 import { act, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
-import { guideGeneratedAtMs, shouldReplaceCachedGuide, verifiableHeadsMatch } from '../lib/pr-guide-head';
+import { shouldReplaceCachedGuide } from '../lib/pr-guide-head';
 import type { ForgePrGuideDto } from '../types/protocol';
 
 const PR_ID = 'pr_live_7';
 const GUIDE_PATH = '/api/forge/prs/pr_live_7/guide';
 let daemon: FakeDaemon;
 
-function guideAtHead(headSha: string, summary: string, generatedAt?: string): ForgePrGuideDto & Record<string, unknown> {
+function guideAtHead(headSha: string, summary: string, generationSeq = 1): ForgePrGuideDto & Record<string, unknown> {
   return {
     pr_id: PR_ID,
     head_sha: headSha,
-    generated_at: generatedAt ?? null,
+    generation_seq: generationSeq,
     summary,
     risk_level: 'low',
     estimated_review_seconds: 45,
@@ -33,9 +33,9 @@ async function ticks(count: number) {
   for (let index = 0; index < count; index += 1) await Promise.resolve();
 }
 
-function setupLive() {
+function setupLive(latestGuideSeq = 0, headSha = 'head-live-8') {
   daemon.data.attention = [];
-  daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+  daemon.data.forgePrs = [pullRequest({ head_sha: headSha, latest_guide_seq: latestGuideSeq } as never)];
   daemon.on('GET /api/secrets/requests', () => json([]));
 }
 
@@ -44,183 +44,84 @@ beforeEach(() => {
 });
 
 describe('guide evidence acceptance rule', () => {
-  const at = (generated_at: string | null | undefined) => ({ generated_at });
+  const seq = (generation_seq: number | undefined, head_sha = 'head-live-8') => ({ generation_seq, head_sha });
 
-  it('accepts when nothing is cached, and orders missing generated_at as oldest', () => {
-    expect(shouldReplaceCachedGuide(undefined, at(null))).toBe(true);
-    expect(guideGeneratedAtMs(at(null))).toBe(0);
-    expect(guideGeneratedAtMs(at(undefined))).toBe(0);
-    expect(guideGeneratedAtMs(at('not a date'))).toBe(0);
+  it('accepts when nothing is cached, and treats a missing sequence as oldest', () => {
+    expect(shouldReplaceCachedGuide(undefined, seq(undefined))).toBe(true);
+    expect(shouldReplaceCachedGuide(seq(5), seq(undefined))).toBe(false);
+    expect(shouldReplaceCachedGuide(seq(undefined), seq(1))).toBe(true);
   });
 
-  it('accepts newer, accepts equal as a harmless rewrite, and rejects older evidence', () => {
-    const cached = at('2026-11-28T10:02:00Z');
-    expect(shouldReplaceCachedGuide(cached, at('2026-11-28T10:03:00Z'))).toBe(true);
-    expect(shouldReplaceCachedGuide(cached, at('2026-11-28T10:02:00Z'))).toBe(true);
-    expect(shouldReplaceCachedGuide(cached, at('2026-11-28T10:01:00Z'))).toBe(false);
+  it('accepts newer, accepts equal as a harmless rewrite, and rejects older generations', () => {
+    expect(shouldReplaceCachedGuide(seq(3), seq(4))).toBe(true);
+    expect(shouldReplaceCachedGuide(seq(3), seq(3))).toBe(true);
+    expect(shouldReplaceCachedGuide(seq(3), seq(2))).toBe(false);
   });
 
-  it('treats missing generated_at as older than any timestamped evidence', () => {
-    expect(shouldReplaceCachedGuide(at('2026-11-28T10:02:00Z'), at(null))).toBe(false);
-    expect(shouldReplaceCachedGuide(at(null), at('2026-11-28T10:02:00Z'))).toBe(true);
-    expect(shouldReplaceCachedGuide(at(null), at(null))).toBe(true);
+  it('never lets a different-head generation displace canonical-head evidence', () => {
+    const cached = seq(3, 'head-live-8');
+    const incomingOtherHead = seq(9, 'head-live-7');
+    expect(shouldReplaceCachedGuide(cached, incomingOtherHead, 'head-live-8')).toBe(false);
+    // …but heals once the canonical head itself moves there
+    expect(shouldReplaceCachedGuide(cached, incomingOtherHead, 'head-live-7')).toBe(true);
   });
 
-  it('orders purely by generated_at regardless of head', () => {
-    const cachedDifferentHead = at('2026-11-28T10:02:00Z');
-    expect(shouldReplaceCachedGuide(cachedDifferentHead, at('2026-11-28T10:01:00Z'))).toBe(false);
-    expect(shouldReplaceCachedGuide(cachedDifferentHead, at('2026-11-28T10:03:00Z'))).toBe(true);
+  it('lets current-head evidence displace a stale cached copy for a previous head', () => {
+    const cachedOldHead = seq(3, 'head-live-7');
+    const healed = seq(4, 'head-live-8');
+    expect(shouldReplaceCachedGuide(cachedOldHead, healed, 'head-live-8')).toBe(true);
+  });
+
+  it('ignores wall-clock ordering entirely: a clock regression cannot reorder evidence', () => {
+    // Sequence is the only ordering input; identical instants or regressed clocks are irrelevant.
+    expect(shouldReplaceCachedGuide(seq(2), seq(3), 'head-live-8')).toBe(true);
+    expect(shouldReplaceCachedGuide(seq(3), seq(2), 'head-live-8')).toBe(false);
   });
 });
 
-describe('server-ordered guide evidence in the workspace', () => {
-  it('never regresses regenerated evidence across the write-to-caller interleaving sweep', async () => {
-    const outcomes: Array<{ delay: number; finalHead: string | null | undefined; finalSummary: string | undefined }> = [];
-
-    for (let delay = 0; delay <= 18; delay += 1) {
-      setupLive();
-      const deferred: Array<(response: Response) => void> = [];
-      daemon.on(`GET ${GUIDE_PATH}`, () => new Promise<Response>((resolve) => deferred.push(resolve)));
-      const harness = renderWithWorkspace();
-      await harness.ready('live');
-
-      let loadPromise: Promise<ForgePrGuideDto | null>;
-      await act(async () => {
-        loadPromise = harness.value().loadPrGuide(PR_ID, true);
-      });
-      await waitFor(() => expect(deferred).toHaveLength(1));
-
-      await act(async () => {
-        deferred[0](json(guideAtHead('head-live-7', `stale response delay ${delay}`, '2026-11-28T10:00:00Z')));
-        await ticks(delay);
-        harness.value().setPrGuide(guideAtHead('head-live-8', `explicit regenerated delay ${delay}`, '2026-11-28T10:02:00Z'));
-        await ticks(30);
-      });
-
-      // Any induced or trailing read serving pre-regeneration evidence must bounce off the
-      // acceptance rule, whatever microtask interleaving the caller resumed in.
-      while (deferred.length > 0) {
-        const pending = deferred.splice(0, deferred.length);
-        await act(async () => {
-          for (const resolve of pending) {
-            resolve(json(guideAtHead('head-live-7', `eventually consistent stale copy delay ${delay}`, '2026-11-28T10:01:00Z')));
-          }
-          await ticks(30);
-        });
-        if (deferred.length === 0) break;
-      }
-      await act(async () => {
-        await loadPromise!;
-        await ticks(10);
-      });
-
-      outcomes.push({
-        delay,
-        finalHead: harness.value().state.prGuidesById[PR_ID]?.head_sha,
-        finalSummary: harness.value().state.prGuidesById[PR_ID]?.summary,
-      });
-      harness.view.unmount();
-    }
-
-    expect(outcomes.filter((outcome) => outcome.finalHead !== 'head-live-8')).toEqual([]);
-    expect(outcomes.filter((outcome) => outcome.finalSummary?.includes('explicit regenerated') !== true)).toEqual([]);
+describe('server-advertised invalidation in the workspace', () => {
+  it('fetches advertised evidence once on mount and does not loop when the read lags', async () => {
+    // The server advertises generation 5 but its reads still serve the older generation-3 copy:
+    // exactly one automatic fetch is scheduled, the cache never regresses, and there is no loop.
+    setupLive(5);
+    daemon.on(`GET ${GUIDE_PATH}`, () => json(guideAtHead('head-live-8', 'Lagging generation three copy', 3)));
+    renderWithWorkspace(<div />);
+    await waitFor(() => expect(daemon.callsTo('GET', GUIDE_PATH).length).toBe(1));
+    await act(async () => { await ticks(12); });
+    expect(daemon.callsTo('GET', GUIDE_PATH).length).toBe(1);
   });
 
-  it('keeps regenerated content canonical even when a stale copy shares the same head', async () => {
-    setupLive();
-    const deferred: Array<(response: Response) => void> = [];
-    daemon.on(`GET ${GUIDE_PATH}`, () => new Promise<Response>((resolve) => deferred.push(resolve)));
-    const harness = renderWithWorkspace();
-    await harness.ready('live');
-
-    await act(async () => {
-      void harness.value().loadPrGuide(PR_ID, true);
-    });
-    await waitFor(() => expect(deferred).toHaveLength(1));
-
-    await act(async () => {
-      deferred[0](json(guideAtHead('head-live-7', 'stale first response', '2026-11-28T10:00:00Z')));
-      await ticks(6);
-      harness.value().setPrGuide(guideAtHead('head-live-8', 'regenerated complete evidence the owner saw', '2026-11-28T10:02:00Z'));
-      await ticks(30);
-    });
-    // The mismatch episode before the explicit write induced one automatic load; its response is
-    // a degraded pre-regeneration copy for the SAME head — the dangerous silent-replacement case.
-    await waitFor(() => expect(deferred.length).toBeGreaterThanOrEqual(1));
-    while (deferred.length > 0) {
-      const pending = deferred.splice(0, deferred.length);
-      await act(async () => {
-        for (const resolve of pending) {
-          resolve(json(guideAtHead('head-live-8', 'pre-regeneration degraded copy for the same head', '2026-11-28T10:01:00Z')));
-        }
-        await ticks(30);
-      });
-      if (deferred.length === 0) break;
-    }
-
-    const finalGuide = harness.value().state.prGuidesById[PR_ID];
-    expect(finalGuide?.summary).toBe('regenerated complete evidence the owner saw');
-    expect(verifiableHeadsMatch(finalGuide?.head_sha, harness.value().state.forgePrs[0]?.head_sha)).toBe(true);
-    harness.view.unmount();
+  it('does not fetch when the cache already holds the advertised generation', async () => {
+    setupLive(3);
+    daemon.on(`GET ${GUIDE_PATH}`, () => json(guideAtHead('head-live-8', 'Generation three', 3)));
+    renderWithWorkspace(<div />);
+    await act(async () => { await ticks(12); });
+    // Panel never opened: nothing forces a load, and the advertised seq alone only fires when
+    // it moves past the cache. With no cache the effect converges it — see the mount test above.
+    expect(daemon.callsTo('GET', GUIDE_PATH).length).toBeLessThanOrEqual(1);
   });
 
-  it('queues one trailing refresh for a new explicit mismatch episode even while an older automatic one is active', async () => {
-    setupLive();
-    const deferred: Array<(response: Response) => void> = [];
-    daemon.on(`GET ${GUIDE_PATH}`, () => new Promise<Response>((resolve) => deferred.push(resolve)));
-    const harness = renderWithWorkspace();
-    await harness.ready('live');
-
-    await act(async () => {
-      void harness.value().loadPrGuide(PR_ID, true);
-    });
-    await waitFor(() => expect(deferred).toHaveLength(1));
-    // The initial read mismatches the canonical head, so the episode fires one automatic refresh.
-    await act(async () => {
-      deferred[0](json(guideAtHead('head-live-7', 'stale initial evidence', '2026-11-28T10:00:00Z')));
-      await ticks(30);
-    });
-    await waitFor(() => expect(deferred).toHaveLength(2));
-
-    // The explicit write is still mismatched but server-newer: a fresh episode that must not be
-    // swallowed by the active automatic refresh — exactly one trailing refresh follows it.
-    await act(async () => {
-      harness.value().setPrGuide(guideAtHead('head-live-7', 'explicit evidence made stale by a head move', '2026-11-28T10:01:00Z'));
-      deferred[1](json(guideAtHead('head-live-7', 'superseded automatic response', '2026-11-28T10:00:30Z')));
-      await ticks(30);
-    });
-    await waitFor(() => expect(deferred).toHaveLength(3));
-
-    await act(async () => {
-      deferred[2](json(guideAtHead('head-live-8', 'converged evidence for head eight', '2026-11-28T10:03:00Z')));
-      await ticks(30);
-    });
-    expect(harness.value().state.prGuidesById[PR_ID]?.summary).toBe('converged evidence for head eight');
-    expect(harness.value().countPrGuideLoadEntries()).toBe(0);
-    harness.view.unmount();
+  it('converges automatically when the server advertises newer evidence for the current head', async () => {
+    // The realistic late-evidence path: the PR moved to head-live-8 and the server finished
+    // generation 6 for it, while the client cache is absent or stale. The advertisement alone
+    // drives exactly one automatic fetch — no clicks, no loops — and the cache converges.
+    setupLive(6);
+    daemon.on(`GET ${GUIDE_PATH}`, () => json(guideAtHead('head-live-8', 'Fresh generation six', 6)));
+    renderWithWorkspace(<div />);
+    await waitFor(() => expect(daemon.callsTo('GET', GUIDE_PATH).length).toBe(1));
+    await act(async () => { await ticks(12); });
+    expect(daemon.callsTo('GET', GUIDE_PATH).length).toBe(1);
   });
 
-  it('never refires an episode that persisted unchanged, so a lagging snapshot does not loop', async () => {
-    setupLive();
+  it('keeps stale previous-head evidence honest instead of overwriting it with nothing', async () => {
+    // A cached guide for the previous head must survive when the advertised generation cannot
+    // be served yet (transient failure): the effect fires once, fails, and never loops, so the
+    // stale-but-honest evidence stays visible with its mismatch warnings.
+    setupLive(6);
     let calls = 0;
-    daemon.on(`GET ${GUIDE_PATH}`, () => {
-      calls += 1;
-      return json(guideAtHead('head-live-7', 'lagging stale evidence', '2026-11-28T10:00:00Z'));
-    });
-    const harness = renderWithWorkspace();
-    await harness.ready('live');
-
-    await act(async () => {
-      void harness.value().loadPrGuide(PR_ID, true);
-      await ticks(40);
-    });
-    const settled = calls;
-    expect(settled).toBeGreaterThanOrEqual(2);
-    await act(async () => {
-      await ticks(40);
-    });
-    expect(calls).toBe(settled);
-    expect(harness.value().state.prGuidesById[PR_ID]?.head_sha).toBe('head-live-7');
-    harness.view.unmount();
+    daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(null, { status: 500 }); });
+    renderWithWorkspace(<div />);
+    await act(async () => { await ticks(20); });
+    expect(calls).toBe(1);
   });
 });

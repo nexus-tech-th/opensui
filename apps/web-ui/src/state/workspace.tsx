@@ -331,7 +331,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const announcedPairingExpiryRef = useRef<string | null>(null);
   const announcedPairedDeviceRef = useRef<string | null>(null);
   const panelMutationEpochsRef = useRef<PanelMutationEpochs>({});
-  const reconciledPrGuideEpisodesRef = useRef(new Set<string>());
+  const invalidatedGuideSeqRef = useRef(new Map<string, number>());
   const prGuideLoadEntriesRef = useRef(new Map<string, PrGuideLoadEntry>());
   const announcedStaleGuideEpisodesRef = useRef(new Set<string>());
   stateRef.current = state;
@@ -1820,26 +1820,35 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const countPrGuideLoadEntries = useCallback(() => prGuideLoadEntriesRef.current.size, []);
 
-  // Reconciliation is driven by canonical state, never promise payloads: whenever the cached
-  // guide and the canonical PR head disagree, exactly one automatic refresh is ever scheduled
-  // for that mismatch episode (PR id + cached guide head + cached generated_at + PR head). A new
-  // episode — for example one created by an explicit regenerated write — gets its own trailing
-  // refresh even while an older automatic one is active; a persisted episode never re-fires, so
-  // lagging snapshots stay honestly stale instead of looping. PRs with an in-flight chain are
-  // skipped because that chain is already refreshing the evidence; the state change it produces
-  // re-evaluates the episode when it settles.
+  // Evidence invalidation is driven by the server's own ordering signal: the PR summary's
+  // latest_guide_seq is the newest generation stored for the PR's current head. Whenever it
+  // moves past the cached guide — including past nothing at all — exactly one automatic fetch
+  // is scheduled per advertised generation through the single-flight chain. The high-water
+  // mark suppresses refires when a lagging server read cannot yet serve what it advertised,
+  // so there is no loop; because the mark tracks the server generation rather than client
+  // episodes, evidence that appears later always carries a newer sequence and is fetched.
+  // When the cached entry is absent (reset, eviction) the mark is cleared so a fresh fetch
+  // can converge again.
   useEffect(() => {
     if (state.connectionMode !== 'live') return;
+    const highWater = invalidatedGuideSeqRef.current;
     for (const pr of state.forgePrs) {
-      const guide = state.prGuidesById[pr.id];
-      if (!guide || verifiableHeadsMatch(guide.head_sha, pr.head_sha)) continue;
+      const latest = typeof pr.latest_guide_seq === 'number' ? pr.latest_guide_seq : 0;
+      const cached = state.prGuidesById[pr.id];
+      // The mark only ever ratchets upward for the life of the provider: evidence the server
+      // advertises already exists in its store, so a newer advertisement always means genuinely
+      // newer evidence, while a failed or lagging attempt never refires into a loop. Cache
+      // resets coincide with provider remounts (fresh marks), and panel opens or manual
+      // refreshes still fetch on demand regardless of the mark.
+      if (latest === 0) continue;
+      const cachedSeq = cached?.generation_seq ?? 0;
+      if (latest <= cachedSeq) continue;
+      if (latest <= (highWater.get(pr.id) ?? 0)) continue;
       if (state.prGuideLoadsInFlightById[pr.id]) continue;
-      const episodeKey = [pr.id, guide.head_sha ?? '', guide.generated_at ?? '', pr.head_sha ?? ''].join('\u0000');
-      if (reconciledPrGuideEpisodesRef.current.has(episodeKey)) continue;
-      reconciledPrGuideEpisodesRef.current.add(episodeKey);
-      void refreshPrAndGuide(pr.id);
+      highWater.set(pr.id, latest);
+      void enqueueGuideLoad(pr.id, false);
     }
-  }, [state.connectionMode, state.forgePrs, state.prGuidesById, state.prGuideLoadsInFlightById, refreshPrAndGuide]);
+  }, [state.connectionMode, state.forgePrs, state.prGuidesById, state.prGuideLoadsInFlightById, enqueueGuideLoad]);
 
   const announceStaleGuideEpisode = useCallback((episodeKey: string) => {
     if (announcedStaleGuideEpisodesRef.current.has(episodeKey)) return;
@@ -1895,10 +1904,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (live) {
           try {
             const observedHeadSha = evidenceHeadSha === undefined ? pr.head_sha ?? null : evidenceHeadSha;
+            const displayedGuide = evidenceHeadSha === undefined
+              ? undefined
+              : stateRef.current.prGuidesById[prId];
             const reply = await api.reviewForgePr(prId, {
               decision,
               comment: comment?.trim() || undefined,
               expected_head_sha: observedHeadSha,
+              guide_generation_seq: displayedGuide?.generation_seq ?? undefined,
             });
             if (reply?.status === 'approved' || reply?.status === 'changes_requested') reviewDecision = reply.status;
             ownerReviewedHeadSha = reply?.owner_reviewed_head_sha;
