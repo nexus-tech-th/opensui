@@ -226,14 +226,15 @@ interface WorkspaceContextValue {
   /** Number of live per-PR evidence load chain entries; exposed so tests can prove entries are cleaned up. */
   countPrGuideLoadEntries: () => number;
   refreshPrAndGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
-  setPrGuide: (guide: ForgePrGuideDto) => void;
+  setPrGuide: (guide: ForgePrGuideDto, startedEpoch?: number) => void;
+  worldEpoch: () => number;
   reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null }) => Promise<boolean>;
   previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
   scanKnowledge: (repoPath: string) => Promise<KnowledgeScanResultDto | null>;
   createContextPack: (input: ContextPackRequest) => Promise<ContextPackResultDto | null>;
 }
 
-const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
+export const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 function makeDemoThread(agent: Agent, title: string, parentThreadId: string | null): Thread {
   const now = isoNow();
@@ -510,6 +511,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'set-refreshing', refreshing: false });
       return;
     }
+    // A hydration that changes the world mode is a world boundary: every in-flight load epoch
+    // captured before it is dead. Same-mode refreshes are the same world and never invalidate.
+    if (result.mode !== before.connectionMode) authEpochRef.current += 1;
     dispatch({ type: 'hydrate', result });
     const endedPairing = before.pairingEnd;
     if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
@@ -651,10 +655,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const serializeAuthTransition = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
+    authEpochRef.current += 1;
     const run = authTransitionQueueRef.current.then(operation, operation);
     authTransitionQueueRef.current = run.then(() => undefined, () => undefined);
     return run;
   }, []);
+
+  // The world epoch advances on EVERY auth/world transition: at the start of every serialized
+  // auth transition (sign-out, lock, unlock) and whenever a hydration result — live or locked —
+  // is about to be published. Any guide load or regeneration completion carrying an older epoch
+  // belongs to a dead world and is discarded without writes or accounting.
 
   const unlockDaemon = useCallback(
     async (token: string, _remember: boolean) => serializeAuthTransition(async () => {
@@ -676,6 +686,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return false;
       }
       setExplicitlyLocked(false);
+      authEpochRef.current += 1;
       dispatch({ type: 'hydrate', result });
       void flushOfflineOutbox().catch(() => undefined);
       notify('Unlocked — this browser now uses a secure session cookie.', 'success');
@@ -710,7 +721,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     hydrateRunRef.current += 1;
     authEpochRef.current += 1;
     const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
-    if (result) dispatch({ type: 'hydrate', result });
+    if (result) {
+      authEpochRef.current += 1;
+      dispatch({ type: 'hydrate', result });
+    }
     notify('Signed out. This browser no longer has workspace access.', 'success');
     return true;
   }), [fail, notify, serializeAuthTransition]);
@@ -1775,6 +1789,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       // into the reset cache, never accounted in the new epoch, and never surfaces an error.
       const staleWorld = () => authEpochRef.current !== epoch;
       try {
+        // A locked world never starts guide work — not even trailing runs queued before the
+        // lock landed. Runs may start while an auth transition is still in flight only because
+        // the public world is still live; their epoch-bound completion is discarded if any
+        // world boundary lands before they finish.
+        if (stateRef.current.connectionMode === 'locked') return null;
         if (refreshPr && isLive()) await retryPanel('forge');
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
         if (staleWorld()) return null;
@@ -1865,14 +1884,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // The retry machine has exactly one owner: the per-PR single-flight load chain. Every
   // serialized run — invalidation chase, manual refresh, panel open, 409 recovery — accounts
   // its outcome exactly once inside the chain completion, no matter how many callers coalesced
-  // onto it. Outcomes are classified by acceptance, not the raw response: convergence means
+  // onto it. Outcomes are classified by acceptance, never the raw response: convergence means
   // the accepted mirror holds canonical-head evidence at or past the advertised generation,
   // and anything else — network failure, lagging read, reducer-rejected wrong-head evidence —
   // counts as one failure and climbs the bounded backoff ladder 2 s / 10 s / 60 s, then stops
-  // until a newer advertisement or a manual refresh. Exactly one retry timer exists per PR:
-  // every scheduling step clears the previous one first, and convergence, world resets,
-  // zero-advertisement transitions, pruning, and unmount all clear it. Responses that land
-  // after a world reset belong to the old epoch and are discarded without writes or accounting.
+  // until a newer advertised generation or a manual refresh (an explicit epoch that resets the
+  // failure count). Exactly one retry timer exists per PR: every scheduling step clears the
+  // previous one first, and convergence, world resets, zero-advertisement transitions, pruning,
+  // and unmount all clear it. Every run captures the world epoch at the moment the run starts;
+  // a completion whose epoch no longer matches — sign-out, lock, unlock, auth expiry, or a
+  // hydration world change having landed in between — is discarded without cache writes,
+  // accounting, or caller-visible errors, and a locked world never starts new runs.
   const BACKOFF_MS = [2000, 10000, 60000];
 
   function convergedMirrorSeq(prId: string, advertisedSeq: number): boolean {
@@ -2041,10 +2063,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
   }, [state.prGuidesById, state.forgePrs]);
 
-  const setPrGuide = useCallback((guide: ForgePrGuideDto) => {
+  // Every direct cache write is bound to the world epoch it was started in: a completion
+  // from before any auth/world transition (sign-out, lock, unlock, hydration world change)
+  // is discarded exactly like a stale chain-load completion. Callers that begin asynchronous
+  // work producing a guide — regeneration above all — capture the epoch at start and pass it
+  // through; writes without an epoch are synchronous seeds in the current world.
+  const setPrGuide = useCallback((guide: ForgePrGuideDto, startedEpoch?: number) => {
+    if (startedEpoch !== undefined && startedEpoch !== authEpochRef.current) return;
     acceptGuideWrite(guide);
     dispatch({ type: 'set-pr-guide', guide });
   }, [acceptGuideWrite]);
+
+  const worldEpoch = useCallback(() => authEpochRef.current, []);
 
   const loadPrGuide = useCallback(
     async (prId: string, force = false): Promise<ForgePrGuideDto | null> => {
@@ -2235,6 +2265,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       announceStaleGuideEpisode,
       countPrGuideLoadEntries,
       setPrGuide,
+      worldEpoch,
       reviewPullRequest,
       previewRoute,
       scanKnowledge,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -12,6 +12,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { WorkspaceContext } from '../../state/workspace';
 import { riskTone, type Tone } from '../../lib/status';
 import { cx, sentenceCase } from '../../lib/utils';
 import type { ForgePrGuideDto } from '../../types/protocol';
@@ -45,7 +46,7 @@ interface PrGuideProps {
   prRisk?: string;
   /** Parents inside the workspace pass their toast pipeline; direct component tests still render without a provider. */
   onNotice?: (message: string, tone?: NoticeTone) => void;
-  onRegenerated?: (guide: ForgePrGuideDto) => void;
+  onRegenerated?: (guide: ForgePrGuideDto, startedEpoch?: number) => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -380,6 +381,9 @@ function SuggestedPace({ seconds }: { seconds: number }) {
 
 /** The daemon's review walkthrough. Everything shown here came from the guide endpoint. */
 export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps) {
+  // Null-tolerant: rendered inside the workspace provider in production, but standalone in
+  // component tests — outside a provider there is no world boundary to bind against.
+  const worldEpoch = useContext(WorkspaceContext)?.worldEpoch ?? (() => undefined);
   const [regenerating, setRegenerating] = useState(false);
   const [regenerateMessage, setRegenerateMessage] = useState<string | null>(null);
   const [regenerateFailed, setRegenerateFailed] = useState(false);
@@ -404,6 +408,7 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
     setRegenerating(true);
     setRegenerateMessage(null);
     setRegenerateFailed(false);
+    const startedEpoch = worldEpoch();
     try {
       const receipt = await api.regeneratePrGuide(displayedGuide.pr_id);
       let refreshed = embeddedGuide(receipt, displayedGuide.pr_id);
@@ -415,7 +420,7 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
           refreshError = error;
         }
       }
-      if (refreshed) onRegenerated?.(refreshed);
+      if (refreshed) onRegenerated?.(refreshed, startedEpoch);
       const status = refreshed
         ? normalizePrGuide(refreshed).evidence.status
         : receipt.has_diff_evidence && receipt.coverage_complete

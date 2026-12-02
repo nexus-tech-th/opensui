@@ -419,13 +419,18 @@ describe('server-advertised invalidation in the workspace', () => {
     // A cached guide for the previous head must survive when the advertised generation cannot
     // be served yet (transient failure): the effect fires once, fails, and never loops, so the
     // stale-but-honest evidence stays visible with its mismatch warnings.
-    setupLive(6);
+    // Seed the previous-head evidence the way it really arises: it WAS canonical when loaded.
+    setupLive(2, 'head-live-7');
+    daemon.on(`GET ${GUIDE_PATH}`, () => json(guideAtHead('head-live-7', 'Previous head evidence', 2)));
+    const harness = renderWithWorkspace(<div />);
+    await harness.ready('live');
+    await act(async () => { await ticks(16); });
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(2);
+    // The head moves and the new advertisement cannot be served (transient failure).
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 6 } as never)];
     let calls = 0;
     daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(null, 500); });
-    const harness = renderWithWorkspace(<div />);
-    await act(async () => { await ticks(6); });
-    // Seed honest stale evidence for the previous head before the advertised fetch fails.
-    await act(async () => { harness.value().setPrGuide(guideAtHead('head-live-7', 'Previous head evidence', 2)); });
+    await act(async () => harness.value().refreshWorkspace());
     await act(async () => { await ticks(20); });
     expect(calls).toBe(1);
     // The failed fetch never displaced or blanked the stale-but-honest evidence.

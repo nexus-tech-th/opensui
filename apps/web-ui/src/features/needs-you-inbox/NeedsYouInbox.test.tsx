@@ -800,7 +800,7 @@ describe('pull request decision hierarchy', () => {
     });
   });
 
-  it('recovers from a wrong-head high-sequence cache through a manual Refresh PR + guide', async () => {
+  it('recovers a wrong-head high-sequence cache automatically once the canonical head is known', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-7', latest_guide_seq: 9 })];
     daemon.on('GET /api/secrets/requests', () => json([]));
@@ -823,6 +823,60 @@ describe('pull request decision hierarchy', () => {
     expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-8');
     expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
   });
+
+  it('converges when the owner clicks the visible Refresh PR + guide control after the backoff cap', async () => {
+    // The cache converges at generation 5, then the head moves: the displayed guide is stale,
+    // and every automatic attempt for the new advertisement fails past the whole backoff
+    // ladder — only the visible manual control can still recover the evidence.
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 5 })];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-8', 'Generation five evidence', 5)));
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Generation five evidence')).toBeTruthy();
+
+    type DeferredGuide = { promise: Promise<Response>; resolve: (value: Response) => void };
+    const requests: Array<DeferredGuide> = [];
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => {
+      let resolve: (value: Response) => void = () => undefined;
+      const promise = new Promise<Response>((res) => { resolve = res; });
+      const request = { promise, resolve };
+      requests.push(request);
+      return promise;
+    });
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-9', latest_guide_seq: 6 })];
+    await act(async () => harness.value().refreshWorkspace());
+    expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    vi.useFakeTimers();
+    const flush = async (count = 45) => act(async () => { for (let i = 0; i < count; i += 1) await Promise.resolve(); });
+    const advance = async (ms: number) => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await flush(25);
+    };
+    // Drive the ladder: initial chase + 2 s + 10 s + 60 s all fail — four GETs, then silence.
+    requests[0].resolve(json({ error: 'unavailable' }, 500));
+    await flush();
+    for (const step of [2001, 10001, 60001]) {
+      await advance(step);
+      requests[requests.length - 1].resolve(json({ error: 'unavailable' }, 500));
+      await flush();
+    }
+    expect(requests).toHaveLength(4);
+    await advance(120000);
+    expect(requests).toHaveLength(4);
+    vi.useRealTimers();
+
+    // The server heals; the owner clicks the visible control; the manual epoch converges.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh PR + guide' }));
+    await waitFor(() => expect(requests).toHaveLength(5));
+    requests[4].resolve(json(guideAtHead('head-live-9', 'Manually recovered evidence', 6)));
+    await waitFor(() => expect(harness.value().state.prGuidesById.pr_live_7?.generation_seq).toBe(6));
+    expect(await screen.findByText('Manually recovered evidence')).toBeTruthy();
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
+  }, 15000);
 
   it('drops per-PR load chain entries once chains settle', async () => {
     daemon.data.attention = [];
