@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::to_bytes;
-use axum::http::{Method, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use opensui_acp::{AcpRegistryManager, MockProviderAdapter, ProviderRegistry};
 use opensui_connect::{ConnectRepository, IdentityKeypair, NewConnectDevice};
 use opensui_db::Database;
@@ -785,4 +785,105 @@ async fn review_evidence_conflicts_are_structured_and_honest_at_http() {
     ).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(value["status"], "approved");
+}
+
+#[tokio::test]
+async fn session_mint_enforces_the_expected_boot_id_before_creating_anything() {
+    let (_tmp, _engine, router, _canary) = fixture().await;
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Learn the daemon's own boot id from any stamped response.
+    let probe = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/health")
+                .header("host", "127.0.0.1:4310")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let boot_id = probe
+        .headers()
+        .get("x-opensui-boot-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("every response is stamped")
+        .to_string();
+
+    // A mismatched expected boot id: 409 auth_world_mismatch, no session, no Set-Cookie.
+    let mismatched = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-opensui-expected-boot-id", "boot-from-a-dead-world")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatched.status(), StatusCode::CONFLICT);
+    assert!(
+        mismatched.headers().get(header::SET_COOKIE).is_none(),
+        "a world-mismatched mint must never set a cookie"
+    );
+    let body = to_bytes(mismatched.into_body(), usize::MAX).await.unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"], "auth_world_mismatch");
+
+    // No session exists for it: the logout-probe pair sees unauthenticated.
+    let probe = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = to_bytes(probe.into_body(), usize::MAX).await.unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_ne!(value["authenticated"], true, "the mismatched mint created nothing");
+
+    // A matching expected boot id mints exactly as today, cookie included.
+    let matching = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-opensui-expected-boot-id", boot_id.as_str())
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matching.status(), StatusCode::OK);
+    assert!(matching.headers().get(header::SET_COOKIE).is_some());
+
+    // And no header at all — first contact — is unchanged.
+    let absent = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::OK);
 }

@@ -59,7 +59,7 @@ function ConnectionCard() {
         <Fact term="Address" detail={config.baseUrl || window.location.origin} />
         <Fact term="Auth" detail={auth} />
       </dl>
-      <button type="button" className="outline-button mt-3 min-h-11 px-4" onClick={() => void signOut()}>
+      <button type="button" className="outline-button mt-3 min-h-11 px-4" onClick={() => void signOut().catch(() => undefined)}>
         Lock / sign out
       </button>
     </div>

@@ -2266,6 +2266,23 @@ async fn create_auth_session(
             "browser sessions can only be minted with the direct daemon bearer token".into(),
         ));
     }
+    // Server-enforced world binding: a client that already accepted a boot id names it, and the
+    // comparison happens BEFORE anything is created. The browser processes Set-Cookie before
+    // JavaScript can ever read a response header, so client-side world checks can never cover
+    // the case where this mint response is itself the first evidence of the replacement. With
+    // no header — first load, nothing accepted yet — behaviour is unchanged.
+    if let Some(expected) = headers.get("x-opensui-expected-boot-id").and_then(|v| v.to_str().ok()) {
+        if expected != state.boot_id {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "auth_world_mismatch",
+                    "message": "The daemon was replaced before this sign-in completed. No session was created; try again against the current daemon.",
+                })),
+            )
+                .into_response());
+        }
+    }
     let session = state
         .engine
         .db()

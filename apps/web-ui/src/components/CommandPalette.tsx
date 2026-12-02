@@ -423,7 +423,7 @@ export function CommandPalette() {
     if (item.disabled) return;
     rememberPaletteItem(item.id);
     closePalette();
-    void item.run();
+    void Promise.resolve(item.run()).catch(() => undefined);
   }, [closePalette]);
 
   const focusables = useCallback((): HTMLElement[] => {

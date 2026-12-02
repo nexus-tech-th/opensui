@@ -891,39 +891,76 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [notify, serializeAuthTransition],
   );
 
-  const signOut = useCallback(async () => serializeAuthTransition(async () => {
-    // Suppress new ambient bootstrap exchanges before revocation starts; serialized auth operations
-    // then let any already-running exchange finish so logout can revoke the session it minted.
-    // Invalidating hydration is equally important: pre-revocation panel responses must not be
-    // allowed to dispatch a stale live snapshot after the user has signed out.
-    hydrateRunRef.current += 1;
-    authEpochRef.current += 1;
-    setExplicitlyLocked(true);
+  const signOut = useCallback(async () => {
     try {
-      await api.logoutAuthSession();
+      return await serializeAuthTransition(async () => {
+        // Suppress new ambient bootstrap exchanges before revocation starts; serialized auth operations
+        // then let any already-running exchange finish so logout can revoke the session it minted.
+        // Invalidating hydration is equally important: pre-revocation panel responses must not be
+        // allowed to dispatch a stale live snapshot after the user has signed out.
+        hydrateRunRef.current += 1;
+        authEpochRef.current += 1;
+        setExplicitlyLocked(true);
+        try {
+          await api.logoutAuthSession();
+        } catch (error) {
+          // A 401 means the server already considers the cookie/session invalid. Other failures are
+          // uncertain: the HttpOnly cookie may still be valid, so claiming sign-out would be false.
+          if (!(error instanceof ApiError) || error.status !== 401) {
+            fail('Server-side sign-out could not be confirmed. This browser may still have workspace access', error);
+            return false;
+          }
+        }
+        setSessionToken(null);
+        api.clearAuthSession();
+        // Revocation is the auth epoch boundary. Any hydration started while logout was pending may
+        // still be using pre-revocation bootstrap/snapshot responses, so invalidate it once more
+        // before loading the post-sign-out truth.
+        hydrateRunRef.current += 1;
+        authEpochRef.current += 1;
+        const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
+        if (result) {
+          authEpochRef.current += 1;
+          dispatch({ type: 'hydrate', result });
+        }
+        notify('Signed out. This browser no longer has workspace access.', 'success');
+        return true;
+      });
     } catch (error) {
-      // A 401 means the server already considers the cookie/session invalid. Other failures are
-      // uncertain: the HttpOnly cookie may still be valid, so claiming sign-out would be false.
-      if (!(error instanceof ApiError) || error.status !== 401) {
-        fail('Server-side sign-out could not be confirmed. This browser may still have workspace access', error);
-        return false;
-      }
-    }
-    setSessionToken(null);
-    api.clearAuthSession();
-    // Revocation is the auth epoch boundary. Any hydration started while logout was pending may
-    // still be using pre-revocation bootstrap/snapshot responses, so invalidate it once more
-    // before loading the post-sign-out truth.
-    hydrateRunRef.current += 1;
-    authEpochRef.current += 1;
-    const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
-    if (result) {
+      if (!(error instanceof WorldMismatchError)) throw error;
+      // The world changed mid-sign-out. The user's intent is unambiguous and survives the
+      // boundary: (a) the explicit local lock stays on, (b) every in-memory credential is
+      // cleared, and (c) one fresh revocation runs in the ACCEPTED world — a restart that
+      // reuses the same database keeps the old session cookie valid, so this revocation
+      // matters. Exactly one honest notice, depending on whether it was confirmed.
+      setExplicitlyLocked(true);
+      setSessionToken(null);
+      api.clearAuthSession();
+      hydrateRunRef.current += 1;
       authEpochRef.current += 1;
-      dispatch({ type: 'hydrate', result });
+      let revoked = false;
+      try {
+        await api.logoutAuthSession();
+        revoked = true;
+      } catch {
+        revoked = false;
+      }
+      setSessionToken(null);
+      api.clearAuthSession();
+      const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
+      if (result && mountedRef.current) {
+        authEpochRef.current += 1;
+        dispatch({ type: 'hydrate', result });
+      }
+      notify(
+        revoked
+          ? 'The daemon changed while signing out. You are signed out of the current daemon.'
+          : 'The daemon changed while signing out. Server-side revocation could not be confirmed; this browser may still have workspace access.',
+        revoked ? 'success' : 'error',
+      );
+      return revoked;
     }
-    notify('Signed out. This browser no longer has workspace access.', 'success');
-    return true;
-  }), [fail, notify, serializeAuthTransition]);
+  }, [fail, notify, serializeAuthTransition]);
 
   const probeQuotaNow = useCallback(async () => {
     if (!isLive()) return false;

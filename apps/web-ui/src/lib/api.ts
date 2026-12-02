@@ -877,6 +877,7 @@ export async function bootstrapAuthSession(force = false): Promise<AuthSessionSt
     throwIfAuthWorldAbandoned(signal);
     if (status.authenticated) {
       applySessionDto(status);
+      throwIfAuthWorldAbandoned(signal);
       preferCookieSession = true;
       return status;
     }
@@ -923,15 +924,22 @@ async function createAuthSessionDirect(token: string, signal?: AbortSignal): Pro
   if (!exchangePathIsSafe(config.baseUrl)) {
     throw new ApiError('Refusing to send the daemon bootstrap token to a remote cleartext host', 400);
   }
+  const mintHeaders: Record<string, string> = {
+    authorization: `Bearer ${cleanToken}`,
+    'x-opensui-token': cleanToken,
+  };
+  // Server-enforced world binding: once a world is accepted, the mint names it, and the daemon
+  // compares BEFORE creating anything — a replacement answers 409 auth_world_mismatch with no
+  // session row and no Set-Cookie, covering the case where the mint response itself would be
+  // the first evidence of the replacement (client-side abort can never react that early).
+  if (acceptedBootId) mintHeaders['x-opensui-expected-boot-id'] = acceptedBootId;
+  if (signal) throwIfAuthWorldAbandoned(signal);
   const reply = await request<AuthSessionDto>(
     '/api/auth/session',
     {
       method: 'POST',
       body: '{}',
-      headers: {
-        authorization: `Bearer ${cleanToken}`,
-        'x-opensui-token': cleanToken,
-      },
+      headers: mintHeaders,
     },
     // Explicit bootstrap headers above replace, rather than duplicate, the ambient memory-only token.
     // The error body is never surfaced here: a misbehaving daemon or proxy could echo the bearer
@@ -944,17 +952,29 @@ async function createAuthSessionDirect(token: string, signal?: AbortSignal): Pro
   // The cookie is invisible to JavaScript. Probe the session endpoint to learn whether the browser
   // attached it; if not (notably the cross-origin Tauri WebView), keep the bearer fallback strictly
   // in memory rather than persisting it anywhere.
+  let cookieConfirmed = false;
+  if (signal) throwIfAuthWorldAbandoned(signal);
   try {
     const probe = await readAuthSession(signal);
+    if (signal) throwIfAuthWorldAbandoned(signal);
     if (probe.authenticated) {
       if (probe.csrf_token) applySessionDto({ ...reply, csrf_token: probe.csrf_token });
+      if (signal) throwIfAuthWorldAbandoned(signal);
       preferCookieSession = true;
+      cookieConfirmed = true;
     }
-  } catch {
+  } catch (error) {
+    // A boundary abort or world mismatch is never transient: the operation is dead-world work
+    // and every fallback mutation below would write credentials the locked world must not carry.
+    if ((signal && signal.aborted) || error instanceof WorldMismatchError) throw error;
     // A transient probe failure must not discard the successful cookie login. Same-origin browsers
     // are expected to carry the cookie on later requests; Tauri can still use memory-only bearer.
+    if (signal) throwIfAuthWorldAbandoned(signal);
     preferCookieSession = !isTauriRuntime();
+    cookieConfirmed = preferCookieSession;
   }
+  if (signal) throwIfAuthWorldAbandoned(signal);
+  void cookieConfirmed;
   if (isTauriRuntime() && !preferCookieSession) {
     // Cross-origin desktop WebViews may be unable to use SameSite cookies. Retain the bootstrap
     // credential strictly in memory for the bearer fallback; browser storage remains untouched.
@@ -962,6 +982,7 @@ async function createAuthSessionDirect(token: string, signal?: AbortSignal): Pro
   } else {
     setSessionToken(null);
   }
+  if (signal) throwIfAuthWorldAbandoned(signal);
   return reply;
 }
 
@@ -980,6 +1001,7 @@ async function logoutAuthSession(): Promise<AuthLogoutDto> {
       setSessionToken(null);
       return reply;
     } catch (error) {
+      if ((signal.aborted) || error instanceof WorldMismatchError) throw error;
       // A 401 means the presented credential/session is already invalid. Network, 5xx, and CSRF
       // failures are uncertain: retain the memory-only fallback so a later revocation retry is
       // actually authenticated instead of failing because the client discarded its own credential.
