@@ -3,6 +3,7 @@
  * request, and lets a test fail or replace any single route.
  */
 import { applicationNetworkAfterPatch, applicationWiringChanged, nextDemoApplicationRevision } from '../lib/wire';
+import { resetBootIdTracking } from '../lib/api';
 import { render, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, vi } from 'vitest';
@@ -294,6 +295,10 @@ export function createFakeDaemon() {
   const overrides = new Map<string, Handler>();
   let offline = false;
   let sessionActive = false;
+  // The fake daemon is one process world per installation. Tests that model a restart,
+  // restore, or replacement rotate the id explicitly; everything the daemon answers —
+  // HTTP responses and websocket hellos — is stamped with the current one.
+  let bootId = 'boot-test-default';
 
   const builtIn = (call: RecordedCall): Response => {
     const path = call.path.split('?')[0];
@@ -962,7 +967,13 @@ export function createFakeDaemon() {
     calls.push(call);
     if (offline) throw new TypeError('fetch failed');
     const override = overrides.get(`${call.method} ${parsed.pathname}`);
-    return override ? override(call) : builtIn(call);
+    const response = await (override ? override(call) : builtIn(call));
+    try {
+      response.headers.set('x-opensui-boot-id', bootId);
+    } catch {
+      return new Response(response.body, { status: response.status, headers: { 'x-opensui-boot-id': bootId } });
+    }
+    return response;
   });
 
   return {
@@ -975,6 +986,12 @@ export function createFakeDaemon() {
     },
     restore(key: string) {
       overrides.delete(key);
+    },
+    get bootId() {
+      return bootId;
+    },
+    rotateBootId(next?: string) {
+      bootId = next ?? `boot-test-rotated-${Math.random().toString(36).slice(2, 10)}`;
     },
     setOffline(value: boolean) {
       offline = value;
@@ -989,6 +1006,9 @@ export type FakeDaemon = ReturnType<typeof createFakeDaemon>;
 
 export class FakeSocket {
   static instances: FakeSocket[] = [];
+  // Linked by installFakeDaemon: the hello every opened socket first emits carries the
+  // daemon's CURRENT boot id, exactly like the real server's first frame.
+  static bootIdForHello: (() => string) | null = null;
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
@@ -1004,6 +1024,7 @@ export class FakeSocket {
 
   open() {
     this.onopen?.();
+    if (FakeSocket.bootIdForHello) this.emit({ type: 'server_hello', boot_id: FakeSocket.bootIdForHello() });
   }
 
   emit(event: unknown) {
@@ -1022,6 +1043,8 @@ export class FakeSocket {
 export function installFakeDaemon(): FakeDaemon {
   FakeSocket.instances = [];
   const daemon = createFakeDaemon();
+  FakeSocket.bootIdForHello = () => daemon.bootId;
+  resetBootIdTracking();
   vi.stubGlobal('fetch', daemon.fetch);
   vi.stubGlobal('WebSocket', FakeSocket);
   return daemon;

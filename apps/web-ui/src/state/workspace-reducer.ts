@@ -222,7 +222,8 @@ export type Action =
   | { type: 'set-connect-devices'; devices: ConnectDeviceDto[] }
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
-    | { type: 'set-pr-guide'; guide: ForgePrGuideDto; advertisedSeq?: number | null }
+    | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
+  | { type: 'guide-world-reset' }
   | { type: 'pr-guide-load-started'; prId: string; epoch: number }
   | { type: 'pr-guide-load-finished'; prId: string; epoch: number }
   | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; mutationEpoch?: number }
@@ -754,9 +755,14 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       // Evidence is ordered by the server's generated_at, never by client arrival timing, so a
       // stale in-flight read can never overwrite newer (for example regenerated) evidence.
       const canonicalHead = state.forgePrs.find((pr) => pr.id === action.guide.pr_id)?.head_sha;
-      if (!shouldReplaceCachedGuide(state.prGuidesById[action.guide.pr_id], action.guide, canonicalHead, action.advertisedSeq)) return state;
+      if (!shouldReplaceCachedGuide(state.prGuidesById[action.guide.pr_id], action.guide, canonicalHead)) return state;
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
     }
+    case 'guide-world-reset':
+      // A provable world change (server boot id) or explicit auth transition: evidence and
+      // in-flight markers from the dead world are void the moment the boundary is known —
+      // never deferred to the next hydration.
+      return { ...state, prGuidesById: {}, prGuideLoadsInFlightById: {} };
     case 'pr-guide-load-started':
       return { ...state, prGuideLoadsInFlightById: { ...state.prGuideLoadsInFlightById, [action.prId]: action.epoch } };
     case 'pr-guide-load-finished': {

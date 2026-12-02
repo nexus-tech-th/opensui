@@ -212,12 +212,35 @@ let authMemory: AuthSessionMemory | null = null;
 /** True only after the cookie has been observed on an authenticated probe. */
 let preferCookieSession = false;
 let authBootstrap: Promise<AuthSessionStatusDto> | null = null;
-// Every successfully established auth session advances this generation: cookie continuation of
-// the same session does not. The workspace reads it around hydration bootstraps to detect a
-// silently replaced session — a world boundary for all evidence derived from the old one.
-let authSessionGeneration = 0;
-export function getAuthSessionGeneration(): number {
-  return authSessionGeneration;
+// The daemon boot id is the server's own per-process identity, stamped on every HTTP response
+// and in the first websocket frame. The first id observed only initializes tracking; every later
+// CHANGE is provably a different daemon world (restart, restore, or replacement at the same
+// endpoint) and is reported to subscribers synchronously — before the carrying response reaches
+// its caller — so stale-world completions are dead on arrival.
+let lastSeenBootId: string | null = null;
+const bootIdListeners = new Set<(bootId: string) => void>();
+
+export function reportDaemonBootId(bootId: string | null | undefined): void {
+  const clean = typeof bootId === 'string' ? bootId.trim() : '';
+  if (!clean) return;
+  if (lastSeenBootId === null) {
+    lastSeenBootId = clean;
+    return;
+  }
+  if (lastSeenBootId === clean) return;
+  lastSeenBootId = clean;
+  for (const listener of [...bootIdListeners]) listener(clean);
+}
+
+export function subscribeBootIdChange(listener: (bootId: string) => void): () => void {
+  bootIdListeners.add(listener);
+  return () => bootIdListeners.delete(listener);
+}
+
+// Test isolation: each installed fake daemon is a fresh process whose first contact must
+// initialize tracking rather than look like a world change carried over from the last test.
+export function resetBootIdTracking(): void {
+  lastSeenBootId = null;
 }
 let authOperationQueue: Promise<void> = Promise.resolve();
 const unauthorizedListeners = new Set<() => void>();
@@ -288,7 +311,12 @@ async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, 
   if (options.idempotencyKey) headers['x-idempotency-key'] = options.idempotencyKey;
   try {
     // Cross-origin Tauri uses its memory-only bearer fallback and must not depend on credentialed CORS.
-    return await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include' });
+    const response = await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include' });
+    // Every response is world evidence: a changed boot id is reported synchronously, before
+    // this response's body ever reaches its caller, so stale-world completions are discarded
+    // by the epoch boundary the report triggers.
+    reportDaemonBootId(response.headers.get('x-opensui-boot-id'));
+    return response;
   } catch {
     throw new ApiError('Cannot reach the OpenSUI daemon', 0);
   }
@@ -678,7 +706,6 @@ async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
     { skipAuthorization: true, suppressErrorBody: true, redactSecrets: [cleanToken] },
   );
   applySessionDto(reply);
-  authSessionGeneration += 1;
 
   // The cookie is invisible to JavaScript. Probe the session endpoint to learn whether the browser
   // attached it; if not (notably the cross-origin Tauri WebView), keep the bearer fallback strictly
@@ -779,7 +806,8 @@ export const api = {
   listProviders: () => request<ProviderCapability[]>('/api/providers'),
 
   bootstrapAuthSession,
-  getAuthSessionGeneration,
+  reportDaemonBootId,
+  subscribeBootIdChange,
   createAuthSession,
   getAuthSession: () => bootstrapAuthSession(true),
   readAuthSession,

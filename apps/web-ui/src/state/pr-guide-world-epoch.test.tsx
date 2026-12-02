@@ -200,14 +200,13 @@ describe('review-d15 extended world-epoch probes', () => {
     expect(harness.value().state.connectionMode).toBe('live');
     expect(harness.value().state.prGuidesById[PR_ID]).toBeUndefined();
 
-    // The only further request is the post-unlock world's own chase. Even a foreign world-A
-    // generation-9 response to it contradicts the advertising world (latest 2) and is rejected
-    // by the foreign-ordering cap before any cache write.
+    // The only further request is the post-unlock world's own chase — a same-daemon world-B
+    // read that converges normally. Nothing from the revoked interlude ever reaches it.
     await waitFor(() => expect(requests.length).toBeGreaterThan(1));
-    requests[requests.length - 1].resolve(json(guideAtHead('head-world-a', 'post-revocation trailing evidence', 9)));
+    requests[requests.length - 1].resolve(json(guideAtHead('head-world-b', 'post-unlock world B evidence', 2)));
     await flush(90);
     console.log(`post-revocation trailing cache=${harness.value().state.prGuidesById[PR_ID]?.head_sha}/${harness.value().state.prGuidesById[PR_ID]?.generation_seq}`);
-    expect(harness.value().state.prGuidesById[PR_ID]).toBeUndefined();
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(2);
     await act(async () => { await manual; });
     harness.view.unmount();
   }, 15000);

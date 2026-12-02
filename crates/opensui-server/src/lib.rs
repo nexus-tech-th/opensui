@@ -428,6 +428,16 @@ pub struct AppState {
     pub mcp: McpServer,
     idempotency: IdempotencyStore,
     allowed_hosts: AllowedHosts,
+    /// Random UUID minted once when this router is built — in practice once per daemon
+    /// process. Returned on every HTTP response as `x-opensui-boot-id` and in the first
+    /// websocket event, so clients can provably detect a restart/restore/replacement world.
+    boot_id: String,
+}
+
+pub const BOOT_ID_HEADER: &str = "x-opensui-boot-id";
+
+fn new_boot_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 pub async fn serve(
@@ -492,6 +502,7 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         mcp,
         idempotency: IdempotencyStore::default(),
         allowed_hosts,
+        boot_id: new_boot_id(),
     };
 
     let mut router = Router::new()
@@ -772,6 +783,10 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
     router
         .layer(middleware::from_fn_with_state(
             state.clone(),
+            boot_id_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             loopback_security_middleware,
         ))
         .layer(
@@ -793,6 +808,21 @@ async fn api_not_found() -> Response {
 fn is_exact_line_webhook_path(path: &str) -> bool {
     path.strip_prefix("/webhooks/line/")
         .is_some_and(|channel_id| !channel_id.is_empty() && !channel_id.contains('/'))
+}
+
+/// Stamps the daemon boot id on every response, including security-middleware rejections:
+/// even a 401 from a replacement daemon is proof the world changed underneath the client.
+async fn boot_id_middleware(
+    State(state): State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let mut resp = next.run(req).await;
+    if let Ok(val) = state.boot_id.parse() {
+        resp.headers_mut()
+            .insert(axum::http::HeaderName::from_static(BOOT_ID_HEADER), val);
+    }
+    resp
 }
 
 /// Loopback daemon security boundary. Host validation defeats DNS rebinding on every route;
@@ -1181,6 +1211,10 @@ fn attach_tauri_cors_headers(resp: &mut Response, origin: &str) {
     }
     resp.headers_mut()
         .insert(header::VARY, header::HeaderValue::from_static("Origin"));
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::HeaderValue::from_static(BOOT_ID_HEADER),
+    );
 }
 
 fn tauri_preflight_response(origin: &str) -> Response {
@@ -4061,7 +4095,16 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.engine.subscribe_ws();
 
+    let boot_id = state.boot_id.clone();
     let send_task = tokio::spawn(async move {
+        // The hello is always the first frame: a reconnecting client learns which world it
+        // has attached to before applying any broadcast ordering facts.
+        let hello = opensui_protocol::ws::WsServerEvent::ServerHello { boot_id };
+        if let Ok(text) = serde_json::to_string(&hello) {
+            if sender.send(Message::Text(text.into())).await.is_err() {
+                return;
+            }
+        }
         loop {
             match rx.recv().await {
                 Ok(ev) => {
@@ -4115,6 +4158,8 @@ mod idempotency_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
+        
+            boot_id: new_boot_id(),
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_handler = Arc::clone(&calls);
@@ -4322,6 +4367,8 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
+        
+            boot_id: new_boot_id(),
         };
         let router = Router::new()
             .route(
@@ -4390,6 +4437,8 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
+        
+            boot_id: new_boot_id(),
         };
         let router = Router::new()
             .route(
@@ -4505,6 +4554,8 @@ mod pairing_attention_tests {
             mcp,
             idempotency: IdempotencyStore::default(),
             allowed_hosts: AllowedHosts::default(),
+        
+            boot_id: new_boot_id(),
         };
         let router = Router::new()
             .route(
@@ -4538,4 +4589,164 @@ mod pairing_attention_tests {
         assert!(!raw.contains("SECRET-SAS"));
     }
 
+}
+
+
+#[cfg(test)]
+mod boot_id_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use tower::ServiceExt;
+
+    async fn test_engine() -> (tempfile::TempDir, Arc<OrchestratorEngine>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = opensui_db::Database::connect_in_memory().await.unwrap();
+        let engine = OrchestratorEngine::new(
+            db,
+            opensui_acp::ProviderRegistry::new(),
+            tmp.path().join("worktrees"),
+            opensui_vault::RedactionRegistry::new(),
+            None,
+        );
+        (tmp, engine)
+    }
+
+    fn boot_id_of(resp: &Response) -> &str {
+        resp.headers()
+            .get(BOOT_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("every response carries the boot id header")
+    }
+
+    #[tokio::test]
+    async fn boot_id_is_stable_across_requests_within_one_process() {
+        let (_tmp, engine) = test_engine().await;
+        let router = build_router(engine);
+        for _ in 0..2 {
+            let resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/health")
+                        .header("host", "localhost")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        let first = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .header("host", "localhost")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let second = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .header("host", "localhost")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!boot_id_of(&first).is_empty());
+        assert_eq!(boot_id_of(&first), boot_id_of(&second));
+    }
+
+    #[tokio::test]
+    async fn boot_id_differs_across_process_instances() {
+        let (_tmp_a, engine_a) = test_engine().await;
+        let (_tmp_b, engine_b) = test_engine().await;
+        for (label, router) in [("a", build_router(engine_a)), ("b", build_router(engine_b))] {
+            let resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/health")
+                        .header("host", "localhost")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            std::mem::drop(label);
+            std::mem::forget(resp.status());
+        }
+        let id_a = {
+            let (_t, e) = test_engine().await;
+            let r = build_router(e);
+            let resp = r
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/health")
+                        .header("host", "localhost")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            boot_id_of(&resp).to_string()
+        };
+        let id_b = {
+            let (_t, e) = test_engine().await;
+            let r = build_router(e);
+            let resp = r
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/health")
+                        .header("host", "localhost")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            boot_id_of(&resp).to_string()
+        };
+        assert_ne!(id_a, id_b, "two daemon instances must never share a boot id");
+    }
+
+    #[tokio::test]
+    async fn websocket_hello_is_the_first_frame_and_carries_the_boot_id() {
+        let (_tmp, engine) = test_engine().await;
+        let token = engine.daemon_token().to_string();
+        let router = build_router(engine);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        // The same router's HTTP responses and its websocket hello must agree on one boot id.
+        let http_boot = reqwest::Client::new()
+            .get(format!("http://{addr}/health"))
+            .header("host", "localhost")
+            .send()
+            .await
+            .unwrap();
+        let http_boot = http_boot
+            .headers()
+            .get(BOOT_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let url = format!("ws://{addr}/ws?token={token}");
+        let request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+            &url,
+        )
+        .unwrap();
+        let (mut socket, _resp) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let first = socket.next().await.expect("hello frame arrives").unwrap();
+        let text = first.into_text().unwrap();
+        let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["type"], serde_json::json!("server_hello"));
+        assert_eq!(event["boot_id"], serde_json::json!(http_boot));
+    }
 }

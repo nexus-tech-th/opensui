@@ -496,9 +496,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     await ensureRuntimeConfig(true);
     // Cookie sessions survive reloads without persisting the bearer token. A Tauri/bootstrap token,
     // when present in memory, is exchanged before the control-plane snapshot is requested.
-    const sessionGenerationBefore = api.getAuthSessionGeneration();
     await api.bootstrapAuthSession().catch(() => undefined);
-    const sessionGenerationAfter = api.getAuthSessionGeneration();
     const before = stateRef.current;
     const result = await loadWorkspaceSnapshotWithFallback(api, {
       previous: before.connectionMode === 'live' ? snapshotFromState(before) : undefined,
@@ -516,20 +514,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'set-refreshing', refreshing: false });
       return;
     }
-    // World boundaries for guide evidence:
-    // 1. A hydration that changes the world mode (live/locked/demo transitions).
-    // 2. An unreachable→live reconnect: the process answering afterwards cannot be proven to be
-    //    the same world — a restarted or restored daemon at the same endpoint must never inherit
-    //    foreign evidence. A harmless refetch after a same-daemon restart is the accepted cost.
-    // 3. A silently replaced auth session (e.g. a 401 re-authenticated through the bootstrap
-    //    credential without ever surfacing a locked mode): the old and new sessions are different
-    //    authentication worlds even though the mode stayed live throughout.
-    // Every boundary advances the world epoch — killing in-flight chains and direct writes —
-    // and resets the guide cache, the accepted mirror, attempt state, and retry timers.
-    const reconnectBoundary = result.mode === 'live' && before.daemonReachable === false;
-    const sessionBoundary = sessionGenerationAfter !== sessionGenerationBefore && before.connectionMode === 'live';
-    const worldBoundary = result.mode !== before.connectionMode || reconnectBoundary || sessionBoundary;
-    if (worldBoundary) {
+    // A hydration that changes the world mode is a world boundary: every in-flight load epoch
+    // captured before it is dead. Same-mode refreshes are the same world — restarted/replaced
+    // daemons are instead caught the moment any response or websocket hello carries a different
+    // server boot id, long before and independently of any snapshot completing.
+    if (result.mode !== before.connectionMode) {
       authEpochRef.current += 1;
       const attempts = invalidatedGuideSeqRef.current;
       for (const entry of attempts.values()) {
@@ -538,7 +527,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       attempts.clear();
       prGuideAcceptedRef.current.clear();
     }
-    dispatch({ type: 'hydrate', result, resetGuides: worldBoundary });
+    dispatch({ type: 'hydrate', result, resetGuides: result.mode !== before.connectionMode });
     const endedPairing = before.pairingEnd;
     if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
       void reconcilePairingOutcome(endedPairing.sessionId).catch(() => undefined);
@@ -611,6 +600,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         try {
           event = JSON.parse(message.data as string) as WsServerEvent;
         } catch {
+          return;
+        }
+        // The hello is world identity, not an ordering fact: report it even when this socket's
+        // own epoch is stale — a hot daemon replacement is precisely that situation.
+        if (event.type === 'server_hello') {
+          api.reportDaemonBootId(event.boot_id);
           return;
         }
         if (socketAuthEpoch === authEpochRef.current) dispatch({ type: 'ws-event', event });
@@ -1801,10 +1796,44 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // Acceptance is decided synchronously at dispatch time with the same pure rule the reducer
   // applies, against the mirror of the last accepted write — never against render-published
   // state. The mirror therefore always agrees with the reducer's decision.
-  const acceptGuideWrite = useCallback((guide: ForgePrGuideDto, advertisedSeq?: number | null): boolean => {
+  // The single centralized world boundary for guide evidence. Every trigger — a changed server
+  // boot id observed on any response or websocket hello, or an explicit auth transition — runs
+  // exactly this: the epoch advances (killing in-flight chains and direct writes), dead chains
+  // are cancelled including their trailing waiters, attempt state/timers/mirror clear, and the
+  // reducer drops both the cache and the in-flight markers immediately rather than at the next
+  // hydration.
+  const guideWorldBoundary = useCallback((reason: string) => {
+    void reason;
+    authEpochRef.current += 1;
+    for (const entry of prGuideLoadEntriesRef.current.values()) {
+      if (entry.trailing) {
+        entry.trailing.resolve(null);
+        entry.trailing = null;
+      }
+    }
+    prGuideLoadEntriesRef.current.clear();
+    const attempts = invalidatedGuideSeqRef.current;
+    for (const entry of attempts.values()) {
+      if (entry.retryTimer) clearTimeout(entry.retryTimer);
+    }
+    attempts.clear();
+    prGuideAcceptedRef.current.clear();
+    dispatch({ type: 'guide-world-reset' });
+    // The discovery invalidates whatever snapshot was in flight — its data may be torn across
+    // the two worlds — but the new world must still be published without waiting for the owner
+    // or a socket event. Exactly one replacement hydration runs: every response in it carries
+    // the boot id already seen, so nothing here can loop.
+    void hydrateWorkspace();
+  }, [hydrateWorkspace]);
+
+  // A changed boot id on ANY channel is the server's own proof that the world changed:
+  // the boundary runs synchronously, before the carrying response reaches its caller.
+  useEffect(() => api.subscribeBootIdChange((bootId) => guideWorldBoundary(`boot-id:${bootId}`)), [guideWorldBoundary]);
+
+  const acceptGuideWrite = useCallback((guide: ForgePrGuideDto): boolean => {
     const canonicalHead = stateRef.current.forgePrs.find((pr) => pr.id === guide.pr_id)?.head_sha;
     const mirror = prGuideAcceptedRef.current;
-    const accepted = shouldReplaceCachedGuide(mirror.get(guide.pr_id), guide, canonicalHead, advertisedSeq);
+    const accepted = shouldReplaceCachedGuide(mirror.get(guide.pr_id), guide, canonicalHead);
     if (accepted) mirror.set(guide.pr_id, { head_sha: guide.head_sha, generation_seq: guide.generation_seq });
     return accepted;
   }, []);
@@ -1831,11 +1860,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (refreshPr && isLive()) await retryPanel('forge');
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
         if (staleWorld()) return null;
-        // Chain reads are capped by the server's own advertised latest generation: anything
-        // beyond it is foreign ordering from a dead or replaced world, never evidence.
-        const advertisedSeq = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.latest_guide_seq ?? null;
-        acceptGuideWrite(guide, advertisedSeq);
-        dispatch({ type: 'set-pr-guide', guide, advertisedSeq });
+        acceptGuideWrite(guide);
+        dispatch({ type: 'set-pr-guide', guide });
         accountGuideLoadOutcome(prId);
         return guide;
       } catch (error) {
@@ -1864,8 +1890,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           return result;
         }
         // A joiner queued a trailing run because this one may already be stale for them. Exactly
-        // one trailing run is ever queued; further joiners coalesce into the next one.
+        // one trailing run is ever queued; further joiners coalesce into the next one. The
+        // continuation only ever starts while this chain is still the live one in its captured
+        // world: an abandoned dead-world entry drains instead of resurrecting a trailing run
+        // outside the single-flight chain.
         entry.trailing = null;
+        if (prGuideLoadEntriesRef.current.get(prId) !== entry || authEpochRef.current !== epoch) {
+          trailing.resolve(null);
+          entry.running = false;
+          dispatch({ type: 'pr-guide-load-finished', prId, epoch });
+          if (prGuideLoadEntriesRef.current.get(prId) === entry) prGuideLoadEntriesRef.current.delete(prId);
+          return result;
+        }
         const trailingPromise = startGuideLoadRun(prId, entry, trailing.refreshPr);
         trailingPromise.then(trailing.resolve, () => trailing.resolve(null));
         return result;
@@ -1882,6 +1918,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         // and a never-settling old-world request must not strand post-transition recovery
         // behind itself: abandon the entry (the orphaned fetch is discarded by its own epoch
         // check whenever it settles) and let the new world start an independent chain now.
+        // Trailing waiters are cancelled here — never resurrected when the orphan settles.
+        if (entry.trailing) {
+          entry.trailing.resolve(null);
+          entry.trailing = null;
+        }
         prGuideLoadEntriesRef.current.delete(prId);
         entry = undefined;
       }

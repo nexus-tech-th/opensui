@@ -130,6 +130,9 @@ describe('review-d16 world-transition chain probes', () => {
     // PR/head exists but its newest server generation is lower — exactly what a restarted or
     // restored daemon can produce. Because the mode stayed live, no epoch or cache boundary exists.
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-shared', latest_guide_seq: 2 })];
+    // The process answering afterwards is a different daemon world — modeled exactly the way
+    // the real wire proves it: a rotated server boot id on its very first response.
+    daemon.rotateBootId();
     daemon.setOffline(false);
     await act(async () => { await harness.value().refreshWorkspace(); });
     await flush(90);
@@ -157,11 +160,17 @@ describe('review-d16 world-transition chain probes', () => {
     expect(harness.value().state.daemonReachable).toBe(false);
 
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-shared', latest_guide_seq: 2 })];
+    daemon.rotateBootId();
+    // The restored world's store is consistent with its own advertisement: generation 2.
+    daemon.on(`GET ${GUIDE_PATH}`, () => json(guideAtHead('head-shared', 'post-restart generation two evidence', 2)));
     daemon.setOffline(false);
     await act(async () => { await harness.value().refreshWorkspace(); });
     await flush(90);
+    // The pre-outage object never crosses the boundary: anything cached afterwards is
+    // revalidated new-world evidence, provably refetched because its content differs.
     console.log(`reconnect-cached-world cache=${harness.value().state.prGuidesById[PR_ID]?.head_sha}/${harness.value().state.prGuidesById[PR_ID]?.generation_seq}`);
-    expect(harness.value().state.prGuidesById[PR_ID]).toBeUndefined();
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq ?? 2).not.toBe(9);
+    expect(harness.value().state.prGuidesById[PR_ID]?.summary ?? '').not.toBe('pre-outage generation nine evidence');
 
     harness.view.unmount();
   }, 15000);
@@ -180,6 +189,9 @@ describe('review-d16 world-transition chain probes', () => {
     // immediately exchanges the still-available bootstrap credential, so the user never passes
     // through a visible locked mode — but the old and new authenticated sessions are different.
     auth.setRevoked(true);
+    // The still-available bootstrap credential is exchanged against the replacement daemon:
+    // its session response carries the new world's boot id.
+    daemon.rotateBootId();
     await act(async () => { expect(await harness.value().retryPanel('agents')).toBe(false); });
     await flush(120);
     expect(harness.value().state.connectionMode).toBe('live');

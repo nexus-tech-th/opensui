@@ -34,22 +34,13 @@ export function shouldReplaceCachedGuide(
   cached: SeqCarrying | undefined,
   incoming: SeqCarrying,
   canonicalHead?: string | null,
-  advertisedSeq?: number | null,
 ): boolean {
-  // Foreign-ordering cap: a chain read whose generation EXCEEDS the server's own advertised
-  // latest for the canonical head contradicts the advertising world itself — exactly what a
-  // restarted, restored, or replaced daemon serving a foreign generation lineage looks like.
-  // Accepting it would pin unverifiable evidence behind same-head monotonicity forever, so the
-  // read is rejected regardless of cache state. Direct regeneration writes pass no advertised
-  // cap: the receipt itself is the server's proof of having reached that generation. An absent
-  // or zero advertisement is unverifiable and never rejects.
-  const incomingSeqForCap = typeof incoming.generation_seq === 'number' ? incoming.generation_seq : null;
-  if (
-    typeof advertisedSeq === 'number'
-    && advertisedSeq > 0
-    && incomingSeqForCap !== null
-    && incomingSeqForCap > advertisedSeq
-  ) return false;
+  // There is deliberately no advertised-generation cap here. Foreign ordering is excluded at
+  // the world boundary instead: the daemon boot id on every response provably distinguishes
+  // worlds, and chain reads/regeneration writes whose captured boot id or epoch no longer
+  // matches are discarded before acceptance. Within one provable world a read newer than the
+  // client's lagging summary advertisement is legitimate current-head evidence — rejecting it
+  // only ever delayed convergence to a manual refresh.
   if (!cached) return true;
   const incomingSeq = seqOf(incoming);
   const cachedSeq = seqOf(cached);

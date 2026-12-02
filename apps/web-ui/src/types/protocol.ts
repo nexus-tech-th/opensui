@@ -309,6 +309,8 @@ export interface TurnCheckpoint {
 }
 
 export type WsServerEvent =
+  /** First frame every websocket sends after opening: the daemon's per-process boot identity. */
+  | { type: 'server_hello'; boot_id: string }
   | { type: 'agent_status_changed'; agent_id: string; status: AgentStatus; active_children: number }
   | { type: 'thread_state_changed'; thread_id: string; work_state: WorkState; context: ContextWindowSnapshot }
   | { type: 'token_delta'; thread_id: string; message_id: string; delta: string }
