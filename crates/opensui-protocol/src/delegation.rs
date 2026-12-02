@@ -147,6 +147,7 @@ pub enum AttentionKind {
     BuildBlocker,
     CommandApproval,
     DevicePairing,
+    PlaybookGate,
 }
 
 impl AttentionKind {
@@ -158,6 +159,7 @@ impl AttentionKind {
             Self::BuildBlocker => "BUILD_BLOCKER",
             Self::CommandApproval => "COMMAND_APPROVAL",
             Self::DevicePairing => "DEVICE_PAIRING",
+            Self::PlaybookGate => "PLAYBOOK_GATE",
         }
     }
 
@@ -168,6 +170,7 @@ impl AttentionKind {
             "SECRET_REQUEST" => Self::SecretRequest,
             "COMMAND_APPROVAL" => Self::CommandApproval,
             "DEVICE_PAIRING" => Self::DevicePairing,
+            "PLAYBOOK_GATE" => Self::PlaybookGate,
             _ => Self::BuildBlocker,
         }
     }

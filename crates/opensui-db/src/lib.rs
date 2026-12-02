@@ -21,6 +21,8 @@ pub use projects_channels::{
 };
 pub use stream_batcher::{FlushedChunk, StreamBatcher};
 
-pub use repos::{attention_item_from_row, DevicePairingClaimCommitState, DevicePairingClaimRecovery};
+pub use repos::{
+    attention_item_from_row, ClaimSettlement, DevicePairingClaimCommitState, DevicePairingClaimRecovery,
+};
 #[cfg(feature = "pairing-fault-injection")]
 pub use repos::DevicePairingCommitFault;

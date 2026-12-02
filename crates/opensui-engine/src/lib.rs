@@ -4,6 +4,7 @@ pub mod control_plane;
 pub mod error;
 pub mod mission_runtime;
 pub mod orchestrator;
+pub mod playbook_gates;
 pub mod projects_channels;
 pub mod prompts;
 pub mod provider_control;

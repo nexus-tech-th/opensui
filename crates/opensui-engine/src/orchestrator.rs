@@ -216,18 +216,27 @@ fn encoded_pairing_psk(
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(psk.as_bytes()))
 }
 
+impl OrchestratorEngine {
+    /// Oldest visible agent, the established owner-level anchor for attention items
+    /// that have no narrower scope (device pairing uses this directly; playbook crash
+    /// recovery prefers it but then falls back to archived agent rows when only
+    /// archived agents remain). `None` when the installation has no visible agents.
+    pub(crate) async fn oldest_visible_agent_id(&self) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT id FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC LIMIT 1",
+        )
+        .fetch_optional(self.db.pool())
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
 async fn raise_pairing_attention(
     engine: &Arc<OrchestratorEngine>,
     request: &opensui_connect::RemotePairingApprovalRequest,
 ) -> opensui_connect::ConnectResult<Option<AttentionItem>> {
-    let agent_id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM agents WHERE hidden_at IS NULL ORDER BY created_at ASC LIMIT 1",
-    )
-    .fetch_optional(engine.db.pool())
-    .await
-    .ok()
-    .flatten();
-    let Some(agent_id) = agent_id else {
+    let Some(agent_id) = engine.oldest_visible_agent_id().await else {
         return Ok(None);
     };
     if !engine.pairing_session_is_usable_for_approval(&request.pairing_session_id) {
@@ -587,7 +596,20 @@ pub(crate) struct PathLockGuard {
 }
 
 impl PathLockGuard {
-    fn disarm(mut self) {
+    pub(crate) fn arm(
+        registry: TargetPathLockRegistry,
+        repo_key: String,
+        holder: String,
+    ) -> Self {
+        Self {
+            registry,
+            repo_key,
+            holder,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(mut self) {
         self.armed = false;
     }
 }
@@ -600,9 +622,19 @@ impl Drop for PathLockGuard {
     }
 }
 
+/// Deterministic test hook for the playbook delegated-spawn post-commit window:
+/// the driver pauses after the fenced commit until the test releases it, letting
+/// tests prove the child cannot run before setup completes. Same shape as
+/// `GuardCleanupTestHook`.
+pub struct PlaybookSetupTestHook {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    pub finished: tokio::sync::Notify,
+}
+
 pub(crate) struct TurnSlot {
     pub lease: Arc<tokio::sync::Mutex<()>>,
-    delegated_driver: tokio::sync::Mutex<()>,
+    pub(crate) delegated_driver: tokio::sync::Mutex<()>,
     pub cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     /// Monotonic turn generation counter used to fence async drop-cleanup tasks so a stale
     /// aborted turn can never overwrite a replacement turn's `WorkState`.
@@ -666,6 +698,7 @@ pub struct OrchestratorEngine {
     lose_next_turn_commit_ack: AtomicBool,
     #[cfg(test)]
     guard_cleanup_test_hooks: std::sync::Mutex<HashMap<String, Arc<GuardCleanupTestHook>>>,
+    playbook_setup_test_hooks: std::sync::Mutex<HashMap<String, Arc<PlaybookSetupTestHook>>>,
     db: Database,
     providers: ProviderRegistry,
     worktrees: WorktreeManager,
@@ -703,9 +736,18 @@ pub struct OrchestratorEngine {
     pub(crate) cognition_root: PathBuf,
     pub(crate) acp_registry: std::sync::RwLock<Option<Arc<AcpRegistryManager>>>,
     daemon_token: String,
-    boot_id: String,
+    pub(crate) boot_id: String,
+    /// In-process registry of claim tokens whose executor is provably live in this
+    /// boot. A same-boot token absent from this set is dead: no commit can ever
+    /// arrive for it, so the driver must fail it closed rather than strand the run.
+    pub(crate) live_claim_tokens: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// In-process per-run driver ownership: a run id is present exactly while one
+    /// driver delivery owns it. Separate from every gate/cancellation lock so human
+    /// approvals are never blocked by a running command.
+    pub(crate) driver_ownership: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub(crate) turn_slots: std::sync::Mutex<HashMap<String, Arc<TurnSlot>>>,
     pub(crate) mission_tick_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) playbook_run_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Server-side teammate causation binding: while a turn triggered by a teammate or
     /// channel wakeup executes, this map records `(wake_message_id, wake_hop_count)` for
     /// the executing thread. Agent-originated replies derive their hop count from this
@@ -848,6 +890,20 @@ impl Drop for TurnStateGuard {
 /// Effective runtime permission ceiling for a thread: always the narrower (more restrictive)
 /// of the agent's current `access_policy` and the thread's `permission_ceiling`, narrowed
 /// further to `WorkspaceOnly` whenever the thread is in `InteractionMode::Plan`.
+/// Everything the transaction-composable spawn core produced, plus what the caller
+/// needs to run the post-commit actions (broadcasts, path-lock rekeying, lineage
+/// propagation, child dispatch). `freshly_published` is false when the request
+/// deduplicated onto an existing task: no projections were written and no
+/// post-commit actions should run.
+pub(crate) struct DelegationSpawnTxOutcome {
+    pub task: DelegatedTask,
+    pub child_thread_id: String,
+    pub parent_thread_id: String,
+    pub agent_id: String,
+    pub child_ceiling: opensui_protocol::AccessPolicy,
+    pub freshly_published: bool,
+}
+
 pub(crate) fn effective_thread_access_policy(agent: &Agent, thread: &Thread) -> AccessPolicy {
     let base = agent.access_policy.stricter(thread.permission_ceiling);
     if thread.interaction_mode == InteractionMode::Plan {
@@ -1239,6 +1295,7 @@ impl OrchestratorEngine {
             lose_next_turn_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
             guard_cleanup_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            playbook_setup_test_hooks: std::sync::Mutex::new(HashMap::new()),
             mission_repo: MissionRepository::from_database(&db),
             quota_repo: QuotaRepository::new(db.clone()),
             router_repo: RouterRepository::new(db.clone()),
@@ -1268,6 +1325,8 @@ impl OrchestratorEngine {
                 })
                 .unwrap_or_else(generate_daemon_token),
             boot_id: format!("boot_{}", uuid::Uuid::new_v4().simple()),
+            live_claim_tokens: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            driver_ownership: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             db,
             providers,
             worktrees: WorktreeManager::new(worktrees_dir),
@@ -1280,6 +1339,7 @@ impl OrchestratorEngine {
             mcp_endpoint_url,
             turn_slots: std::sync::Mutex::new(HashMap::new()),
             mission_tick_locks: std::sync::Mutex::new(HashMap::new()),
+            playbook_run_locks: std::sync::Mutex::new(HashMap::new()),
             active_teammate_context: Arc::new(std::sync::Mutex::new(HashMap::new())),
             memory_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             line_channel_secret_ids: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -1324,6 +1384,10 @@ impl OrchestratorEngine {
 
     pub fn vault(&self) -> &SecretBroker {
         &self.vault
+    }
+
+    pub(crate) fn path_locks(&self) -> &TargetPathLockRegistry {
+        &self.path_locks
     }
 
     pub fn redaction(&self) -> &RedactionRegistry {
@@ -1583,6 +1647,33 @@ impl OrchestratorEngine {
         }
         tx.commit().await?;
         Ok(terminal)
+    }
+
+    /// Test-only: install a deterministic pause hook for the playbook delegated-spawn
+    /// post-commit window of the given run. Integration tests drive the pause through
+    /// the returned notifies; production never installs one.
+    pub fn install_playbook_setup_test_hook(&self, run_id: &str) -> Arc<PlaybookSetupTestHook> {
+        let hook = Arc::new(PlaybookSetupTestHook {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            finished: tokio::sync::Notify::new(),
+        });
+        self.playbook_setup_test_hooks
+            .lock()
+            .expect("playbook setup hooks lock")
+            .insert(run_id.to_string(), hook.clone());
+        hook
+    }
+
+    pub(crate) fn playbook_setup_test_hook(
+        &self,
+        run_id: &str,
+    ) -> Option<Arc<PlaybookSetupTestHook>> {
+        self.playbook_setup_test_hooks
+            .lock()
+            .expect("playbook setup hooks lock")
+            .get(run_id)
+            .cloned()
     }
 
     #[cfg(test)]
@@ -3166,6 +3257,33 @@ impl OrchestratorEngine {
             }
         });
 
+        let playbook_gate_engine = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(err) = playbook_gate_engine.reconcile_playbook_crash_recovery().await {
+                tracing::error!(error = %playbook_gate_engine.redaction().redact_text(&err.to_string()), "startup playbook crash recovery failed; the periodic pass retries it");
+            }
+            let _ = playbook_gate_engine.reconcile_playbook_human_gates().await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            // Low-frequency crash recovery keeps the no-churn rules (fail dead-boot
+            // claims closed with alerts; insert a driver only when none is active and
+            // work is due; never move rows earlier) and retries per-run startup
+            // failures. With the exhaustion invariant it cannot loop on a poisoned run.
+            let mut crash_recovery_ticks = 0u32;
+            loop {
+                interval.tick().await;
+                crash_recovery_ticks += 1;
+                if crash_recovery_ticks >= 300 {
+                    crash_recovery_ticks = 0;
+                    if let Err(err) = playbook_gate_engine.reconcile_playbook_crash_recovery().await {
+                        tracing::error!(error = %playbook_gate_engine.redaction().redact_text(&err.to_string()), "periodic playbook crash recovery failed");
+                    }
+                }
+                if let Err(err) = playbook_gate_engine.reconcile_playbook_human_gates().await {
+                    tracing::warn!(error = %playbook_gate_engine.redaction().redact_text(&err.to_string()), "playbook human gate reconciliation failed");
+                }
+            }
+        });
+
         // Retry privately retained vault cleanup tickets immediately at startup and then
         // periodically as vault/SQLite storage recovers. Logs deliberately carry only a
         // count or a fixed message: never handles, scopes, plaintext, MACs, or source errors.
@@ -3789,6 +3907,18 @@ impl OrchestratorEngine {
 
     /// Deliver one database claim. A quota deferral has already made the job pending
     /// again in the same transaction that marked the thread as waiting.
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    #[doc(hidden)]
+    pub fn register_live_claim_token_for_test(&self, token: &str) {
+        self.live_claim_tokens
+            .lock()
+            .expect("claim registry poisoned")
+            .insert(token.to_string());
+    }
+
     pub async fn run_claimed_outbox_effect(
         self: &Arc<Self>,
         effect: &OutboxEffect,
@@ -3863,6 +3993,15 @@ impl OrchestratorEngine {
                     )),
                 }
             }
+            OutboxKind::PlaybookGateReconcile => self.run_playbook_gate_effect(effect).await,
+            OutboxKind::PlaybookAdvance => {
+                match self.run_playbook_advance_effect(effect).await {
+                    // The driver settles or reschedules its own row atomically with the
+                    // deciding scan; the generic settlement must not overwrite that.
+                    Ok(()) => return Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
             _ => Ok(()),
         };
 
@@ -3870,7 +4009,7 @@ impl OrchestratorEngine {
     }
 
     async fn settle_outbox_result(
-        &self,
+        self: &Arc<Self>,
         effect: &OutboxEffect,
         result: EngineResult<()>,
     ) -> EngineResult<()> {
@@ -3878,10 +4017,67 @@ impl OrchestratorEngine {
             Ok(())
             | Err(EngineError::QuotaDeferred(_))
             | Err(EngineError::Provider(ProviderError::UsageLimitExceeded { .. })) => {
-                self.db.finish_outbox_claim(effect, None, None).await?;
+                // Claim loss is a normal control-flow outcome for every kind: the row
+                // was reaped and reclaimed by a newer generation, already settled, or —
+                // for parent wakes — deliberately left PENDING at its original rowid by
+                // materialization. The exact-claim write inside finish_outbox_claim is
+                // the single uniform mechanism; a loss is logged at debug level and is
+                // never an error, never retried, and never marks anything failed.
+                if self.db.finish_outbox_claim(effect, None, None).await?
+                    == opensui_db::ClaimSettlement::ClaimLost
+                {
+                    tracing::debug!(
+                        effect_id = %effect.id,
+                        kind = ?effect.kind,
+                        "outbox claim already lost at success settlement; newer generation owns the row"
+                    );
+                }
+            }
+            Err(EngineError::DriverLeaseLost) => {
+                // A driver that lost its exact lease stopped without committing run or
+                // node state; the newer owner classifies durable work. Nothing to settle:
+                // the row belongs to another generation now.
+                tracing::debug!(
+                    effect_id = %effect.id,
+                    "playbook driver lease lost; settlement deferred to the newer owner"
+                );
             }
             Err(err) => {
                 let safe = self.redaction().redact_text(&err.to_string());
+                // Invariant: a PLAYBOOK_ADVANCE row is never FAILED while its run is
+                // nonterminal. Exhaustion never passes through the generic terminal
+                // finish: the targeted settlement marks the exact still-RUNNING claim
+                // FAILED inside the same immediate transaction as the run failure and
+                // the owner alert, fenced on id+attempts+status. If the settlement
+                // cannot be written, the row stays retryable with a long backoff —
+                // permanent settlement errors converge through the minimal escalation
+                // inside the settlement itself rather than retrying every minute.
+                if effect.kind == OutboxKind::PlaybookAdvance && effect.attempts > 5 {
+                    match self.settle_exhausted_playbook_advance(effect).await {
+                        Ok(()) => return Ok(()),
+                        Err(settle_error) => {
+                            tracing::error!(
+                                effect_id = %effect.id,
+                                error = %self.redaction().redact_text(&settle_error.to_string()),
+                                "playbook advance exhaustion settlement failed; backing off"
+                            );
+                            let settlement = self.db
+                                .finish_outbox_claim(
+                                    effect,
+                                    Some(&safe),
+                                    Some(Utc::now() + Duration::seconds(3600)),
+                                )
+                                .await?;
+                            if settlement == opensui_db::ClaimSettlement::ClaimLost {
+                                tracing::debug!(
+                                    effect_id = %effect.id,
+                                    "outbox claim already lost at exhaustion backoff; newer generation owns the row"
+                                );
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
                 let retry = if effect.kind == OutboxKind::WakeParent
                     && (effect.payload["prompt"].is_string()
                         || effect.payload["input_message_id"].is_string())
@@ -3898,9 +4094,16 @@ impl OrchestratorEngine {
                 } else {
                     (effect.attempts <= 5).then(|| Utc::now() + Duration::seconds(15))
                 };
-                self.db
+                let settlement = self.db
                     .finish_outbox_claim(effect, Some(&safe), retry)
                     .await?;
+                if settlement == opensui_db::ClaimSettlement::ClaimLost {
+                    tracing::debug!(
+                        effect_id = %effect.id,
+                        kind = ?effect.kind,
+                        "outbox claim already lost at error settlement; newer generation owns the row"
+                    );
+                }
             }
         }
         Ok(())
@@ -5297,6 +5500,262 @@ impl OrchestratorEngine {
         Ok(bundle)
     }
 
+    /// The single transaction-composable delegation spawn core used by both the
+    /// canonical spawn path and the playbook fenced node commit. Inside the caller's
+    /// BEGIN IMMEDIATE transaction it reads the current agent and parent rows,
+    /// re-validates every ceiling canonical spawning enforces (provider policy,
+    /// cross-provider review, effective permission ceiling, max concurrent children),
+    /// inserts the child thread, the delegated task and its START_TURN intent, and
+    /// writes the waiting_for_children projections, the delegation.created event and
+    /// the audit record — all atomically with whatever else the caller's transaction
+    /// commits. In-memory or external effects (path-lock rekeying, broadcasts, lineage
+    /// propagation, child dispatch) are NOT done here; the caller runs them after commit.
+    ///
+    /// Worktree preparation and target-path normalization must happen before the
+    /// transaction (they are external or pure); the results are passed in.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_delegated_task_writes_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        parent_thread_id: &str,
+        child_thread_id: &str,
+        req: &DelegateTaskRequest,
+        worktree_path: Option<&str>,
+        worktree_branch: Option<&str>,
+        claim_fence: Option<(&str, u32)>,
+    ) -> EngineResult<DelegationSpawnTxOutcome> {
+        // Exact outbox-claim fence first: a superseded playbook delivery aborts here
+        // without any writes.
+        if let Some((effect_id, attempts)) = claim_fence {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM outbox_effects WHERE id=? AND status='RUNNING' AND attempts=?)",
+            )
+            .bind(effect_id)
+            .bind(attempts as i64)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !held {
+                return Err(EngineError::DriverLeaseLost);
+            }
+        }
+        // Idempotent replay: an existing row for this request is returned unchanged
+        // with no further writes of any kind.
+        if let Some(cid) = &req.client_request_id {
+            let existing: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id=?",
+            )
+            .bind(parent_thread_id)
+            .bind(cid)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if let Some((existing_id,)) = existing {
+                let task = self
+                    .db
+                    .get_delegated_task_in_transaction(tx, &existing_id)
+                    .await?;
+                let agent_id: String = sqlx::query_scalar("SELECT agent_id FROM threads WHERE id=?")
+                    .bind(parent_thread_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                return Ok(DelegationSpawnTxOutcome {
+                    task,
+                    child_thread_id: String::new(),
+                    parent_thread_id: parent_thread_id.to_string(),
+                    agent_id,
+                    child_ceiling: opensui_protocol::AccessPolicy::AskFirst,
+                    freshly_published: false,
+                });
+            }
+        }
+
+        let parent = self.db.get_thread_in_transaction(tx, parent_thread_id).await?;
+        let agent = self.db.get_agent_in_transaction(tx, &parent.agent_id).await?;
+
+        if let Some(target_req) = &req.target {
+            if !agent.delegation_policy.allowed_providers.is_empty()
+                && !agent
+                    .delegation_policy
+                    .allowed_providers
+                    .iter()
+                    .any(|p| p == &target_req.provider)
+            {
+                return Err(EngineError::PermissionDenied(format!(
+                    "provider {} is outside delegation policy allowed_providers",
+                    target_req.provider
+                )));
+            }
+        }
+        if agent.delegation_policy.enforce_cross_provider_review
+            && req.role == DelegationRole::Review
+        {
+            if let Some(target_req) = &req.target {
+                if target_req.provider == parent.provider {
+                    return Err(EngineError::PermissionDenied(
+                        "cross-provider review policy forbids same-provider reviewer".into(),
+                    ));
+                }
+            }
+        }
+
+        // Children never exceed parents: the effective ceiling is the stricter of the
+        // agent policy and the parent ceiling, WorkspaceOnly for a Plan-mode parent.
+        let parent_ceiling = effective_thread_access_policy(&agent, &parent);
+        let child_ceiling = req.requested_access_policy.unwrap_or(parent_ceiling);
+        if !parent_ceiling.permits(child_ceiling) {
+            return Err(EngineError::PermissionDenied(format!(
+                "requested access policy {:?} exceeds parent ceiling {:?}",
+                child_ceiling, parent_ceiling
+            )));
+        }
+
+        // The concurrency ceiling is re-checked inside the write transaction: concurrent
+        // approvals on one parent serialize on the SQLite write lock, so the loser
+        // observes the winner's committed children and fails honestly.
+        let active = self
+            .db
+            .count_active_child_delegations_in_transaction(tx, &parent.id)
+            .await?;
+        if active >= agent.delegation_policy.max_concurrent_children {
+            return Err(EngineError::ConcurrencyLimit(format!(
+                "parent {} already has {} active children (limit {})",
+                parent.id, active, agent.delegation_policy.max_concurrent_children
+            )));
+        }
+
+        let target = req.target.clone().unwrap_or(ModelTarget {
+            provider: parent.provider.clone(),
+            model: parent.model.clone(),
+            reasoning_effort: parent.reasoning_effort.clone(),
+        });
+
+        let inserted_child_id = self
+            .db
+            .create_thread_in_transaction(
+                tx,
+                child_thread_id,
+                &agent.id,
+                Some(&parent.id),
+                RelationshipToParent::Subagent,
+                &req.title,
+                RuntimeInstructionsProfile::Worker,
+                child_ceiling,
+                &target.provider,
+                &target.model,
+                &target.reasoning_effort,
+                parent.repo_path.as_deref(),
+                worktree_path.or(parent.worktree_path.as_deref()),
+                worktree_branch.or(parent.worktree_branch.as_deref()),
+            )
+            .await?;
+
+        let task = self
+            .db
+            .create_delegated_task_in_transaction(
+                tx,
+                req.client_request_id.as_deref(),
+                &parent.id,
+                child_thread_id,
+                req.role,
+                &req.title,
+                &self.vault.redaction().redact_text(&req.task),
+                req.isolation,
+                &req.target_paths,
+                req.verify_command
+                    .as_deref()
+                    .map(|v| self.vault.redaction().redact_text(v))
+                    .as_deref(),
+                req.max_retries,
+                req.output_schema.as_ref(),
+                &target.provider,
+                &target.model,
+            )
+            .await?;
+        if task.child_thread_id != child_thread_id {
+            // A concurrent publisher won the dedup race inside the transaction window:
+            // mirror the canonical early return with no projections.
+            return Ok(DelegationSpawnTxOutcome {
+                task,
+                child_thread_id: String::new(),
+                parent_thread_id: parent.id.clone(),
+                agent_id: agent.id.clone(),
+                child_ceiling,
+                freshly_published: false,
+            });
+        }
+
+        Ok(DelegationSpawnTxOutcome {
+            task,
+            child_thread_id: inserted_child_id,
+            parent_thread_id: parent.id.clone(),
+            agent_id: agent.id.clone(),
+            child_ceiling,
+            freshly_published: true,
+        })
+    }
+
+    /// The shared post-commit projection step of delegation spawning, exactly mirroring
+    /// the canonical spawn's historical ordering: parent thread/agent waiting
+    /// projections, the delegation.created orchestration event, and the audit record.
+    /// These are deliberate post-commit writes: the window between the atomic publish
+    /// and these projections is the canonical "interrupted setup" state that restart
+    /// recovery detects and drives, and the wave4b suites depend on it. Broadcasts,
+    /// lineage propagation, path-lock rekeying, and child dispatch are the caller's
+    /// responsibility after this step succeeds.
+    pub(crate) async fn finalize_delegation_spawn_projections(
+        &self,
+        outcome: &DelegationSpawnTxOutcome,
+        req: &DelegateTaskRequest,
+        child_ceiling: opensui_protocol::AccessPolicy,
+        worktree_path: Option<&str>,
+        include_event_audit: bool,
+    ) -> EngineResult<()> {
+        let target = outcome.task.clone();
+        self.db
+            .update_thread_state(&outcome.parent_thread_id, WorkState::WaitingForChildren)
+            .await?;
+        self.set_agent_status(
+            &outcome.agent_id,
+            AgentStatus::WaitingForChildren,
+            &outcome.parent_thread_id,
+        )
+        .await?;
+        if include_event_audit {
+            self.db
+                .append_event(
+                    Some(&outcome.parent_thread_id),
+                    "delegation.created",
+                    json!({
+                        "task_id": outcome.task.id,
+                        "child_thread_id": outcome.child_thread_id,
+                        "provider": target.provider,
+                        "model": target.model,
+                        "isolation": req.isolation.as_str(),
+                        "worktree_path": worktree_path,
+                    }),
+                )
+                .await?;
+            self.audit
+                .record(
+                    "agent",
+                    &outcome.agent_id,
+                    "delegate.create",
+                    Some("delegated_task"),
+                    Some(&outcome.task.id),
+                    Some(&outcome.parent_thread_id),
+                    Some(&outcome.agent_id),
+                    json!({
+                        "child_thread_id": outcome.child_thread_id,
+                        "provider": target.provider,
+                        "model": target.model,
+                        "ceiling": child_ceiling.as_str(),
+                        "target_paths": req.target_paths,
+                    }),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Spawn a full-session cross-provider delegated child thread with strict permission ceiling,
     /// target-path lock, optional git worktree isolation, and reactive zero-polling parent wakeup.
     pub async fn spawn_delegated_task(
@@ -5304,7 +5763,21 @@ impl OrchestratorEngine {
         parent_thread_id: &str,
         req: DelegateTaskRequest,
     ) -> EngineResult<DelegatedTask> {
-        // Idempotent replay check.
+        self.spawn_delegated_task_with_claim_fence(parent_thread_id, req, None)
+            .await
+    }
+
+    /// As above, with an optional exact outbox-claim fence: the write transaction that
+    /// publishes the child task verifies the claim inside the same transaction and
+    /// aborts without creating anything on loss. Used by playbook driver deliveries.
+    pub async fn spawn_delegated_task_with_claim_fence(
+        self: &Arc<Self>,
+        parent_thread_id: &str,
+        req: DelegateTaskRequest,
+        claim_fence: Option<(&str, u32)>,
+    ) -> EngineResult<DelegatedTask> {
+        // Idempotent replay fast-path (the authoritative dedup is inside the write
+        // transaction through the spawn core).
         if let Some(cid) = &req.client_request_id {
             if let Some(existing) = self
                 .db
@@ -5315,6 +5788,10 @@ impl OrchestratorEngine {
             }
         }
 
+        // Read-only preparation outside the write transaction: parent/agent rows are
+        // re-read and every validation re-checked authoritatively inside it, but doing
+        // the checks here first preserves the canonical error ordering (no locks or
+        // worktrees are created for a request that was never valid).
         let parent = self.db.get_thread(parent_thread_id).await?;
         let agent = self.db.get_agent(&parent.agent_id).await?;
 
@@ -5343,10 +5820,6 @@ impl OrchestratorEngine {
                 }
             }
         }
-
-        // Enforce strict permission ceiling: child NEVER exceeds the parent's effective
-        // ceiling (stricter of the agent's current access_policy and the parent thread's
-        // permission_ceiling, or WorkspaceOnly in Plan mode).
         let parent_ceiling = effective_thread_access_policy(&agent, &parent);
         let child_ceiling = req.requested_access_policy.unwrap_or(parent_ceiling);
         if !parent_ceiling.permits(child_ceiling) {
@@ -5355,8 +5828,6 @@ impl OrchestratorEngine {
                 child_ceiling, parent_ceiling
             )));
         }
-
-        // Enforce max concurrent children.
         let active = self.db.count_active_child_delegations(&parent.id).await?;
         if active >= agent.delegation_policy.max_concurrent_children {
             return Err(EngineError::ConcurrencyLimit(format!(
@@ -5420,29 +5891,50 @@ impl OrchestratorEngine {
             (parent.worktree_path.clone(), parent.worktree_branch.clone())
         };
 
-        let target = req.target.clone().unwrap_or(ModelTarget {
-            provider: parent.provider.clone(),
-            model: parent.model.clone(),
-            reasoning_effort: parent.reasoning_effort.clone(),
-        });
+        // The child thread id is pre-generated so the setup guard below can serialize
+        // any periodic worker that claims the runnable initial turn during setup.
+        let child_thread_id = format!("thr_{}", uuid::Uuid::new_v4().simple());
+        let child_slot = self.turn_slot(&child_thread_id);
+        let setup_guard = child_slot.delegated_driver.lock().await;
 
-        let child_thread = self
-            .db
-            .create_thread(
-                &agent.id,
-                Some(&parent.id),
-                RelationshipToParent::Subagent,
-                &req.title,
-                RuntimeInstructionsProfile::Worker, // Lean worker profile!
-                child_ceiling,
-                &target.provider,
-                &target.model,
-                &target.reasoning_effort,
-                parent.repo_path.as_deref(),
+        // The write transaction: the core re-reads the current agent and parent rows,
+        // re-validates every ceiling (including max concurrent children) in-transaction,
+        // and inserts the child thread, the delegated task and its START_TURN intent —
+        // one atomic commit. The waiting/event/audit projections are deliberate
+        // post-commit writes: the window between them is the canonical interrupted-setup
+        // state restart recovery drives (the wave4b suites depend on it).
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = self
+            .spawn_delegated_task_writes_in_tx(
+                &mut tx,
+                parent_thread_id,
+                &child_thread_id,
+                &req,
                 worktree_path.as_deref(),
                 worktree_branch.as_deref(),
+                claim_fence,
             )
+            .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
+        tx.commit().await?;
+
+        if !outcome.freshly_published {
+            // Deduplicated onto an existing task: no projections were written and no
+            // post-commit actions run. The RAII guard releases the temporary hold.
+            return Ok(outcome.task);
+        }
+        let task = outcome.task.clone();
+
+        self.finalize_delegation_spawn_projections(&outcome, &req, child_ceiling, worktree_path.as_deref(), true)
             .await?;
+
+        // ---- Remaining post-commit actions (in-memory or external) ----
 
         // Propagate any active teammate causation lineage from parent to child so
         // delegating work to a subagent can never reset the 4-hop anti-loop guard.
@@ -5457,36 +5949,7 @@ impl OrchestratorEngine {
             self.active_teammate_context
                 .lock()
                 .expect("teammate context lock")
-                .insert(child_thread.id.clone(), lineage);
-        }
-
-        // The task row and its runnable initial turn are published together. A
-        // periodic worker that claims it during setup must wait for lock handoff.
-        let child_slot = self.turn_slot(&child_thread.id);
-        let setup_guard = child_slot.delegated_driver.lock().await;
-        let task = self
-            .db
-            .create_delegated_task(
-                req.client_request_id.as_deref(),
-                &parent.id,
-                &child_thread.id,
-                req.role,
-                &req.title,
-                &self.vault.redaction().redact_text(&req.task),
-                req.isolation,
-                &req.target_paths,
-                req.verify_command
-                    .as_deref()
-                    .map(|v| self.vault.redaction().redact_text(v))
-                    .as_deref(),
-                req.max_retries,
-                req.output_schema.as_ref(),
-                &target.provider,
-                &target.model,
-            )
-            .await?;
-        if task.child_thread_id != child_thread.id {
-            return Ok(task);
+                .insert(child_thread_id.clone(), lineage);
         }
 
         // Re-key path lock from temporary holder to durable task.id. The temporary hold
@@ -5498,54 +5961,15 @@ impl OrchestratorEngine {
         self.path_locks
             .acquire(&repo_key, &task.id, &normalized_lock_paths)?;
         // P1-4 R3c: the re-keyed lock is itself guarded until the running child takes
-        // ownership. Without this second guard, a failure in the thread/agent/event/audit
-        // persistence below would return early with the lock held under a task id whose
-        // child was never spawned — no finalizer would ever release it.
+        // ownership. Without this second guard, a failure in the broadcasts below would
+        // return early with the lock held under a task id whose child was never spawned —
+        // no finalizer would ever release it.
         let task_lock_guard = PathLockGuard {
             registry: self.path_locks.clone(),
             repo_key: repo_key.clone(),
             holder: task.id.clone(),
             armed: true,
         };
-
-        self.db
-            .update_thread_state(&parent.id, WorkState::WaitingForChildren)
-            .await?;
-        self.set_agent_status(&agent.id, AgentStatus::WaitingForChildren, &parent.id)
-            .await?;
-
-        self.db
-            .append_event(
-                Some(&parent.id),
-                "delegation.created",
-                json!({
-                    "task_id": task.id,
-                    "child_thread_id": child_thread.id,
-                    "provider": target.provider,
-                    "model": target.model,
-                    "isolation": req.isolation.as_str(),
-                    "worktree_path": worktree_path,
-                }),
-            )
-            .await?;
-        self.audit
-            .record(
-                "agent",
-                &agent.id,
-                "delegate.create",
-                Some("delegated_task"),
-                Some(&task.id),
-                Some(&parent.id),
-                Some(&agent.id),
-                json!({
-                    "child_thread_id": child_thread.id,
-                    "provider": target.provider,
-                    "model": target.model,
-                    "ceiling": child_ceiling.as_str(),
-                    "target_paths": req.target_paths,
-                }),
-            )
-            .await?;
 
         self.emit_ws(WsServerEvent::DelegationUpdated { task: task.clone() });
         drop(setup_guard);
@@ -10833,6 +11257,7 @@ mod turn_guard_tests {
                 None,
                 "mock-child",
                 "child-model",
+                None,
             )
             .await
             .unwrap();
@@ -12459,8 +12884,14 @@ mod turn_guard_tests {
             .expect("completion must reserve a wake");
 
         // The late acknowledge from the stale owner must not be able to destroy the
-        // outcome regardless of which row carries it.
-        db.finish_outbox_claim(&claim, None, None).await.unwrap();
+        // outcome regardless of which row carries it: the exact-claim fence reports
+        // the loss as a normal control-flow outcome and writes nothing.
+        let late = db.finish_outbox_claim(&claim, None, None).await.unwrap();
+        assert_eq!(
+            late,
+            opensui_db::ClaimSettlement::ClaimLost,
+            "the stale claim must be reported as claim loss"
+        );
 
         assert_ne!(
             reserved.id, marker.id,

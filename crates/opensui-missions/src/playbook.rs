@@ -82,6 +82,8 @@ pub struct CrossModelReviewConfig {
     pub different_provider_required: bool,
 }
 
+pub const MAX_HUMAN_GATE_TIMEOUT_SECONDS: u64 = 30 * 24 * 60 * 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HumanGateConfig {
     #[serde(default = "default_card")]
@@ -351,6 +353,23 @@ impl PlaybookIr {
                 )));
             }
             validate_unique_ports(node)?;
+            if let PlaybookNodeKind::HumanGate(config) = &node.kind {
+                if config
+                    .timeout_seconds
+                    .is_some_and(|seconds| seconds == 0 || seconds > MAX_HUMAN_GATE_TIMEOUT_SECONDS)
+                {
+                    return Err(MissionError::Playbook(format!(
+                        "human gate node '{}' timeout_seconds must be within 1..={}",
+                        node.id, MAX_HUMAN_GATE_TIMEOUT_SECONDS
+                    )));
+                }
+            }
+            if node.retry.backoff_seconds > 86_400 {
+                return Err(MissionError::Playbook(format!(
+                    "node '{}' retry backoff_seconds must be within 0..=86400",
+                    node.id
+                )));
+            }
             if let PlaybookNodeKind::ClosedLoopVerify(config) = &node.kind {
                 if !config.commands.iter().any(|command| !command.trim().is_empty()) {
                     return Err(MissionError::Playbook(format!(
@@ -667,6 +686,12 @@ pub struct NodeExecutionState {
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub claim_token: Option<String>,
+    /// Durable earliest start time for a re-armed retry attempt. Drivers must not
+    /// execute a READY node before this instant, however they were triggered.
+    #[serde(default)]
+    pub not_before: Option<DateTime<Utc>>,
 }
 
 impl Default for NodeExecutionState {
@@ -678,6 +703,8 @@ impl Default for NodeExecutionState {
             started_at: None,
             completed_at: None,
             last_error: None,
+            claim_token: None,
+            not_before: None,
         }
     }
 }
@@ -706,6 +733,15 @@ pub struct PlaybookStepIntent {
     pub replayed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookInvocationContext {
+    pub repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybookRun {
     pub id: String,
@@ -716,6 +752,7 @@ pub struct PlaybookRun {
     pub emitted_step_keys: BTreeSet<String>,
     pub outputs: BTreeMap<String, Value>,
     pub replay_seq: u64,
+    pub checkpoint_version: u64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -749,6 +786,7 @@ impl PlaybookRun {
             emitted_step_keys: BTreeSet::new(),
             outputs: BTreeMap::new(),
             replay_seq: 0,
+            checkpoint_version: 1,
             created_at: now,
             updated_at: now,
         };
@@ -769,6 +807,7 @@ impl PlaybookRun {
         }
         let ready = self.ready_node_ids();
         let mut intents = Vec::new();
+        let mut emitted_human_gate = false;
         for node_id in ready {
             let node = self.ir.nodes.get(&node_id).ok_or_else(|| {
                 MissionError::Playbook(format!("missing node '{node_id}' in playbook"))
@@ -784,11 +823,17 @@ impl PlaybookRun {
             }
             self.emitted_step_keys.insert(step_key.clone());
             if let Some(state) = self.node_states.get_mut(&node_id) {
-                state.status = if matches!(node.kind, PlaybookNodeKind::HumanGate(_)) {
-                    PlaybookNodeStatus::WaitingHuman
+                if matches!(node.kind, PlaybookNodeKind::HumanGate(_)) {
+                    // A human gate has no executable side effect: emission is the start
+                    // of its single waiting attempt, so the durable correlation can be
+                    // created in the same transaction as the waiting transition.
+                    state.status = PlaybookNodeStatus::WaitingHuman;
+                    state.attempts += 1;
+                    state.started_at = Some(now);
+                    emitted_human_gate = true;
                 } else {
-                    PlaybookNodeStatus::Ready
-                };
+                    state.status = PlaybookNodeStatus::Ready;
+                }
             }
             intents.push(PlaybookStepIntent {
                 run_id: self.id.clone(),
@@ -803,7 +848,57 @@ impl PlaybookRun {
                 replayed,
             });
         }
+        if emitted_human_gate && self.status == PlaybookRunStatus::Running {
+            self.status = PlaybookRunStatus::WaitingHuman;
+        }
         self.updated_at = now;
+        Ok(intents)
+    }
+
+    pub fn emitted_unstarted_steps(
+        &self,
+        only_nodes: Option<&BTreeSet<String>>,
+    ) -> MissionResult<Vec<PlaybookStepIntent>> {
+        let mut intents = Vec::new();
+        for node_id in self.ir.topological_order()? {
+            if only_nodes.is_some_and(|nodes| !nodes.contains(&node_id)) {
+                continue;
+            }
+            let Some(state) = self.node_states.get(&node_id) else {
+                continue;
+            };
+            if !matches!(
+                state.status,
+                PlaybookNodeStatus::Ready | PlaybookNodeStatus::WaitingHuman
+            ) || state.started_at.is_some()
+            {
+                continue;
+            }
+            let node = self.ir.nodes.get(&node_id).ok_or_else(|| {
+                MissionError::Playbook(format!("missing node '{node_id}' in playbook"))
+            })?;
+            let attempt = if state.status == PlaybookNodeStatus::WaitingHuman {
+                state.attempts
+            } else {
+                state.attempts + 1
+            };
+            let step_key = format!("{}:{}:{attempt}", self.id, node_id);
+            if !self.emitted_step_keys.contains(&step_key) {
+                continue;
+            }
+            intents.push(PlaybookStepIntent {
+                run_id: self.id.clone(),
+                node_id: node_id.clone(),
+                node_kind: node_kind_name(&node.kind).to_string(),
+                step_key,
+                inputs: self.inputs_for_node(&node_id),
+                sandbox_tier: node
+                    .sandbox_tier
+                    .unwrap_or(self.ir.policies.minimum_sandbox_tier),
+                secret_scopes: self.ir.policies.secret_scopes.clone(),
+                replayed: true,
+            });
+        }
         Ok(intents)
     }
 
@@ -833,7 +928,13 @@ impl PlaybookRun {
         };
         state.attempts += 1;
         state.started_at = Some(now);
-        self.status = if matches!(node.kind, PlaybookNodeKind::HumanGate(_)) {
+        // A human gate's own waiting state is already reflected in node_states here,
+        // so one central check preserves WAITING_HUMAN while any node waits.
+        self.status = if self
+            .node_states
+            .values()
+            .any(|state| state.status == PlaybookNodeStatus::WaitingHuman)
+        {
             PlaybookRunStatus::WaitingHuman
         } else {
             PlaybookRunStatus::Running
@@ -886,7 +987,11 @@ impl PlaybookRun {
         state.outputs = outputs;
         state.completed_at = Some(now);
         state.last_error = None;
-        if self.status == PlaybookRunStatus::WaitingHuman {
+        if self.status == PlaybookRunStatus::WaitingHuman
+            && !self.node_states.values().any(|state| {
+                state.status == PlaybookNodeStatus::WaitingHuman
+            })
+        {
             self.status = PlaybookRunStatus::Running;
         }
         self.update_completion(now);
@@ -915,7 +1020,24 @@ impl PlaybookRun {
             .ok_or_else(|| MissionError::Playbook(format!("missing node state '{node_id}'")))?;
         state.last_error = Some(error.into());
         if state.attempts < max_attempts {
-            state.status = PlaybookNodeStatus::Pending;
+            // Re-arm the next attempt immediately and durably: the node is emitted
+            // again as an unstarted READY step, so a retry effect (or any continuation
+            // redelivery) can claim it exactly once. CLAIMING is what proves a side
+            // effect started; a re-armed READY node provably never started its next
+            // attempt, so re-executing it is not a duplicate.
+            let next_attempt = state.attempts + 1;
+            state.status = PlaybookNodeStatus::Ready;
+            state.started_at = None;
+            state.claim_token = None;
+            let backoff = self
+                .ir
+                .nodes
+                .get(node_id)
+                .map(|node| node.retry.backoff_seconds)
+                .unwrap_or(0);
+            state.not_before = Some(now + chrono::Duration::seconds(backoff as i64));
+            self.emitted_step_keys
+                .insert(format!("{}:{node_id}:{next_attempt}", self.id));
         } else {
             state.status = PlaybookNodeStatus::Failed;
             self.status = PlaybookRunStatus::Failed;
@@ -930,6 +1052,13 @@ impl PlaybookRun {
         error: impl Into<String>,
         now: DateTime<Utc>,
     ) -> MissionResult<()> {
+        if self.node_states.get(node_id).is_some_and(|state| {
+            state.status == PlaybookNodeStatus::Completed
+        }) {
+            return Err(MissionError::InvalidTransition(format!(
+                "playbook node '{node_id}' cannot fail after completion"
+            )));
+        }
         self.fail_node(node_id, error, now)?;
         if let Some(state) = self.node_states.get_mut(node_id) {
             state.status = PlaybookNodeStatus::Failed;
@@ -972,6 +1101,7 @@ impl PlaybookRun {
             emitted_step_keys: checkpoint.emitted_step_keys.clone(),
             outputs: checkpoint.outputs.clone(),
             replay_seq: checkpoint.replay_seq + 1,
+            checkpoint_version: 0,
             created_at: now,
             updated_at: now,
         };
@@ -1223,5 +1353,95 @@ mod tests {
         implement.input_ports = vec![Port::new("matrix", PortType::Diff)];
         let error = ir.validate().unwrap_err().to_string();
         assert!(error.contains("port type mismatch"));
+    }
+    #[test]
+    fn emitted_unstarted_steps_reconstruct_only_emitted_ready_work() {
+        let now = Utc::now();
+        let inputs =
+            BTreeMap::from([("source_repo".to_string(), Value::String("ios".to_string()))]);
+        let (mut run, _) = PlaybookRun::start(sample_ir(), inputs, now).unwrap();
+        run.mark_started("discover", now).unwrap();
+        let outputs = BTreeMap::from([(
+            "matrix".to_string(),
+            PortValue {
+                port_type: PortType::Json,
+                value: serde_json::json!({"ready_items": []}),
+            },
+        )]);
+        let emitted = run.complete_node("discover", outputs, now).unwrap();
+        assert_eq!(emitted.len(), 1);
+        let replayed = run.emitted_unstarted_steps(None).unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].step_key, emitted[0].step_key);
+        assert!(replayed[0].replayed);
+        run.mark_started("implement", now).unwrap();
+        assert!(run.emitted_unstarted_steps(None).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod terminal_transition_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_failure_never_downgrades_completed_node() {
+        let ir: PlaybookIr = serde_json::from_value(serde_json::json!({
+            "id":"terminal-guard","version":"1","inputs":[],
+            "nodes":{"work":{"id":"work","kind":{"type":"delegated_agents","config":{}}}},
+            "edges":[]
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let (mut run, _) = PlaybookRun::start(ir, Default::default(), now).unwrap();
+        run.mark_started("work", now).unwrap();
+        run.complete_node("work", Default::default(), now).unwrap();
+        assert!(run.fail_node_terminal("work", "stale resume", now).is_err());
+        assert_eq!(run.node_states["work"].status, PlaybookNodeStatus::Completed);
+    }
+
+    #[test]
+    fn starting_independent_work_preserves_waiting_human_run_status() {
+        let ir: PlaybookIr = serde_json::from_value(serde_json::json!({
+            "id":"waiting-aggregate","version":"1","inputs":[],
+            "nodes":{
+                "gate":{"id":"gate","kind":{"type":"human_gate","config":{}}},
+                "work":{"id":"work","kind":{"type":"delegated_agents","config":{}}}
+            },
+            "edges":[]
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let (mut run, _) = PlaybookRun::start(ir, Default::default(), now).unwrap();
+        assert_eq!(run.status, PlaybookRunStatus::WaitingHuman);
+        run.mark_started("work", now).unwrap();
+        assert_eq!(run.status, PlaybookRunStatus::WaitingHuman);
+    }
+
+
+    #[test]
+    fn retry_backoff_is_bounded_with_honest_validation_error() {
+        let make_ir = |backoff: u64| serde_json::json!({
+            "id":"backoff-bound","version":"1","inputs":[],
+            "nodes":{"work":{"id":"work","kind":{"type":"delegated_agents","config":{}},"retry":{"max_attempts":2,"backoff_seconds":backoff}}},
+            "edges":[]
+        });
+        let valid: PlaybookIr = serde_json::from_value(make_ir(86_400)).unwrap();
+        assert!(valid.validate().is_ok());
+        let invalid: PlaybookIr = serde_json::from_value(make_ir(86_401)).unwrap();
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(error.contains("backoff_seconds"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn human_gate_timeout_is_bounded_for_checked_arithmetic() {
+        let make_ir = |timeout: u64| serde_json::json!({
+            "id":"timeout-bound","version":"1","inputs":[],
+            "nodes":{"gate":{"id":"gate","kind":{"type":"human_gate","config":{"timeout_seconds":timeout}}}},
+            "edges":[]
+        });
+        let valid: PlaybookIr = serde_json::from_value(make_ir(MAX_HUMAN_GATE_TIMEOUT_SECONDS)).unwrap();
+        assert!(valid.validate().is_ok());
+        let invalid: PlaybookIr = serde_json::from_value(make_ir(MAX_HUMAN_GATE_TIMEOUT_SECONDS + 1)).unwrap();
+        assert!(invalid.validate().unwrap_err().to_string().contains("timeout_seconds"));
     }
 }

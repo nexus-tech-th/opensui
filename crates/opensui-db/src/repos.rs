@@ -65,6 +65,15 @@ fn no_pairing_claim_recovery() -> DevicePairingClaimRecovery {
     Box::new(|_| {})
 }
 
+/// The outcome of settling an exact outbox claim. `ClaimLost` is a normal
+/// control-flow outcome — the row is owned by a newer generation or already settled —
+/// never an error; every caller handles it deliberately and benignly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimSettlement {
+    Settled,
+    ClaimLost,
+}
+
 impl Database {
     // =========================== AGENTS ===========================
 
@@ -76,6 +85,11 @@ impl Database {
         let delegation_json = serde_json::to_string(&req.delegation_policy)?;
         let now_s = now.to_rfc3339();
 
+        // Agent lifecycle invariant: agents are archived (`hidden_at`) and never
+        // physically deleted in production code. Owner-level attention items
+        // (crash BUILD_BLOCKER alerts, device pairing) are anchored on visible
+        // agents, and attention_items.agent_id is ON DELETE CASCADE: a hard delete
+        // would cascade away the owner's only record of a crashed run.
         sqlx::query(
             r#"
             INSERT INTO agents (
@@ -370,6 +384,84 @@ impl Database {
         .await?;
 
         self.get_thread(&id).await
+    }
+
+    /// Transaction-composable variant of `create_thread`: inserts the child thread row
+    /// inside the caller's transaction and returns the new thread id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_thread_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+        agent_id: &str,
+        parent_thread_id: Option<&str>,
+        relationship: RelationshipToParent,
+        title: &str,
+        profile: RuntimeInstructionsProfile,
+        permission_ceiling: AccessPolicy,
+        provider: &str,
+        model: &str,
+        reasoning_effort: &str,
+        repo_path: Option<&str>,
+        worktree_path: Option<&str>,
+        worktree_branch: Option<&str>,
+    ) -> DbResult<String> {
+        let now_s = Utc::now().to_rfc3339();
+        let id = thread_id.to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO threads (
+                id, agent_id, parent_thread_id, relationship_to_parent, title, work_state,
+                runtime_instructions_profile, permission_ceiling, provider, provider_instance_id,
+                model, reasoning_effort, repo_path, worktree_path, worktree_branch, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(agent_id)
+        .bind(parent_thread_id)
+        .bind(relationship.as_str())
+        .bind(title)
+        .bind(profile.as_str())
+        .bind(permission_ceiling.as_str())
+        .bind(provider)
+        .bind(None::<String>)
+        .bind(model)
+        .bind(reasoning_effort)
+        .bind(repo_path)
+        .bind(worktree_path)
+        .bind(worktree_branch)
+        .bind(&now_s)
+        .bind(&now_s)
+        .execute(&mut **tx)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn get_thread_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: &str,
+    ) -> DbResult<Thread> {
+        let row = sqlx::query("SELECT * FROM threads WHERE id = ?")
+            .bind(thread_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("thread {thread_id}")))?;
+        row_to_thread(row)
+    }
+
+    pub async fn get_agent_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        agent_id: &str,
+    ) -> DbResult<Agent> {
+        let row = sqlx::query("SELECT * FROM agents WHERE id = ?")
+            .bind(agent_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("agent {agent_id}")))?;
+        row_to_agent(row)
     }
 
     pub async fn get_thread(&self, thread_id: &str) -> DbResult<Thread> {
@@ -1153,15 +1245,78 @@ impl Database {
         output_schema: Option<&serde_json::Value>,
         provider: &str,
         model: &str,
+        claim_fence: Option<(&str, u32)>,
     ) -> DbResult<DelegatedTask> {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        // When the spawn is driven by a playbook outbox delivery, the exact claim is
+        // verified inside this same write transaction before anything is created:
+        // both writes serialize on the database write lock, so either the reap commits
+        // first (the fence fires and no child side effect ever exists) or the task
+        // publishes first (a concurrent reaper then observes it). There is no window.
+        if let Some((effect_id, attempts)) = claim_fence {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM outbox_effects WHERE id=? AND status='RUNNING' AND attempts=?)",
+            )
+            .bind(effect_id)
+            .bind(attempts as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !held {
+                return Err(DbError::ClaimLost);
+            }
+        }
+        let task = self
+            .create_delegated_task_in_transaction(
+                &mut tx,
+                client_request_id,
+                parent_thread_id,
+                child_thread_id,
+                role,
+                title,
+                task_prompt,
+                isolation,
+                target_paths,
+                verify_command,
+                max_retries,
+                output_schema,
+                provider,
+                model,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(task)
+    }
+
+    /// Transaction-composable variant of `create_delegated_task`'s publish step:
+    /// inserts the delegated task row and its runnable START_TURN outbox intent
+    /// inside the caller's transaction. Idempotent on
+    /// `(parent_thread_id, client_request_id)`: an existing row is returned
+    /// unchanged with no duplicate insert.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_delegated_task_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        client_request_id: Option<&str>,
+        parent_thread_id: &str,
+        child_thread_id: &str,
+        role: DelegationRole,
+        title: &str,
+        task_prompt: &str,
+        isolation: IsolationMode,
+        target_paths: &[String],
+        verify_command: Option<&str>,
+        max_retries: u32,
+        output_schema: Option<&serde_json::Value>,
+        provider: &str,
+        model: &str,
+    ) -> DbResult<DelegatedTask> {
         if let Some(cid) = client_request_id {
             if let Some(existing) = sqlx::query(
                 "SELECT * FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id=?",
             )
             .bind(parent_thread_id)
             .bind(cid)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             {
                 return row_to_delegated_task(existing);
@@ -1197,11 +1352,11 @@ impl Database {
         .bind(&schema_json)
         .bind(&now)
         .bind(&now)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         let task = row_to_delegated_task(row)?;
         Self::enqueue_idempotent_on(
-            &mut tx,
+            tx,
             OutboxKind::StartTurn,
             serde_json::json!({
                 "thread_id": child_thread_id, "delegated_task_id": id,
@@ -1212,7 +1367,6 @@ impl Database {
             &format!("delegated-start:{id}"),
         )
         .await?;
-        tx.commit().await?;
         Ok(task)
     }
 
@@ -1264,6 +1418,19 @@ impl Database {
 
     /// Transaction-composable variant used when a turn's delegation baseline and its
     /// visible `working` claim must be read/written on one immediate SQLite timeline.
+    pub async fn get_delegated_task_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task_id: &str,
+    ) -> DbResult<DelegatedTask> {
+        let row = sqlx::query("SELECT * FROM delegated_tasks WHERE id = ?")
+            .bind(task_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("delegated task {task_id}")))?;
+        row_to_delegated_task(row)
+    }
+
     pub async fn find_delegated_task_by_child_thread_in_transaction(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -2010,6 +2177,35 @@ impl Database {
         .bind(&payload_s)
         .bind(&now_s)
         .execute(self.pool())
+        .await?;
+        Ok(OrchestrationEvent {
+            seq: res.last_insert_rowid(),
+            thread_id: thread_id.map(str::to_string),
+            event_type: event_type.to_string(),
+            payload,
+            created_at: now,
+        })
+    }
+
+    /// Transaction-composable variant of `append_event`.
+    pub async fn append_event_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        thread_id: Option<&str>,
+        event_type: &str,
+        payload: serde_json::Value,
+    ) -> DbResult<OrchestrationEvent> {
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let payload_s = serde_json::to_string(&payload)?;
+        let res = sqlx::query(
+            "INSERT INTO orchestration_events (thread_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(thread_id)
+        .bind(event_type)
+        .bind(&payload_s)
+        .bind(&now_s)
+        .execute(&mut **tx)
         .await?;
         Ok(OrchestrationEvent {
             seq: res.last_insert_rowid(),
@@ -2921,7 +3117,7 @@ impl Database {
         effect: &OutboxEffect,
         error: Option<&str>,
         retry: Option<DateTime<Utc>>,
-    ) -> DbResult<()> {
+    ) -> DbResult<ClaimSettlement> {
         let status = if retry.is_some() {
             "PENDING"
         } else if error.is_some() {
@@ -2934,7 +3130,7 @@ impl Database {
         // whose input was never appended must never be acknowledged as DONE — the
         // terminal child outcome it carries would be unrecoverable. The row then stays
         // RUNNING until the visibility reaper makes it claimable again.
-        sqlx::query(
+        let written = sqlx::query(
             "UPDATE outbox_effects SET status = ?, last_error = ?, run_after = ?, updated_at = ?
              WHERE id = ? AND attempts = ? AND status = 'RUNNING'
                AND (? <> 'DONE' OR kind <> 'WAKE_PARENT'
@@ -2948,7 +3144,15 @@ impl Database {
             .bind(status).bind(error).bind(retry.unwrap_or(now).to_rfc3339()).bind(now.to_rfc3339()).bind(&effect.id).bind(effect.attempts)
             .bind(status)
             .execute(self.pool()).await?;
-        Ok(())
+        // Claim loss is a normal control-flow outcome, never an error: zero rows means
+        // the exact claim (id + attempts + RUNNING) no longer belongs to this delivery —
+        // the row was reaped and reclaimed by a newer generation, already settled, or
+        // deliberately left PENDING. The caller decides what the loss means; nothing
+        // here is marked failed and nothing retries on account of the loss itself.
+        if written.rows_affected() == 0 {
+            return Ok(ClaimSettlement::ClaimLost);
+        }
+        Ok(ClaimSettlement::Settled)
     }
 
     pub async fn complete_outbox(&self, id: &str) -> DbResult<()> {
@@ -2961,29 +3165,6 @@ impl Database {
         Ok(())
     }
 
-    pub async fn fail_outbox(
-        &self,
-        id: &str,
-        err: &str,
-        retry_at: Option<DateTime<Utc>>,
-    ) -> DbResult<()> {
-        let now = Utc::now().to_rfc3339();
-        let (status, run_after) = match retry_at {
-            Some(dt) => ("PENDING", dt.to_rfc3339()),
-            None => ("FAILED", now.clone()),
-        };
-        sqlx::query(
-            "UPDATE outbox_effects SET status = ?, run_after = ?, last_error = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(status)
-        .bind(&run_after)
-        .bind(err)
-        .bind(&now)
-        .bind(id)
-        .execute(self.pool())
-        .await?;
-        Ok(())
-    }
 
     // =========================== RUNTIME SESSIONS & LOOP SAFETY ===========================
 
@@ -3309,6 +3490,60 @@ impl Database {
         options: &[String],
         context: Option<serde_json::Value>,
     ) -> DbResult<AttentionItem> {
+        let mut conn = self.pool().acquire().await?;
+        Self::create_attention_item_with_context_on(
+            &mut conn,
+            agent_id,
+            thread_id,
+            delegated_task_id,
+            kind,
+            title,
+            summary,
+            options,
+            context,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_attention_item_with_context_in_transaction(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        agent_id: &str,
+        thread_id: Option<&str>,
+        delegated_task_id: Option<&str>,
+        kind: AttentionKind,
+        title: &str,
+        summary: &str,
+        options: &[String],
+        context: Option<serde_json::Value>,
+    ) -> DbResult<AttentionItem> {
+        Self::create_attention_item_with_context_on(
+            &mut *tx,
+            agent_id,
+            thread_id,
+            delegated_task_id,
+            kind,
+            title,
+            summary,
+            options,
+            context,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_attention_item_with_context_on(
+        conn: &mut sqlx::SqliteConnection,
+        agent_id: &str,
+        thread_id: Option<&str>,
+        delegated_task_id: Option<&str>,
+        kind: AttentionKind,
+        title: &str,
+        summary: &str,
+        options: &[String],
+        context: Option<serde_json::Value>,
+    ) -> DbResult<AttentionItem> {
         let now = Utc::now();
         let id = format!("att_{}", Uuid::new_v4().simple());
         let opts_json = serde_json::to_string(options)?;
@@ -3353,7 +3588,7 @@ impl Database {
         .bind(&opts_json)
         .bind(&context_json)
         .bind(now.to_rfc3339())
-        .execute(self.pool())
+        .execute(&mut *conn)
         .await?;
 
         Ok(AttentionItem {

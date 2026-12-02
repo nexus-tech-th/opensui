@@ -515,3 +515,19 @@ describe('interactive playbook runner', () => {
     expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(1);
   });
 });
+
+describe('verification playbook repository path requirement', () => {
+  it('requires an explicit repository path before running a verification playbook', async () => {
+    daemon.on('GET /api/playbooks', () => json([playbook({ has_verification: true })]));
+    await renderLive(<PlaybooksView />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure run' }));
+    const input = screen.getByLabelText(/Repo path/);
+    expect(input.getAttribute('required')).not.toBeNull();
+    expect(screen.getByText(/Required because this playbook runs verification commands/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Run playbook' }));
+
+    expect((await screen.findByRole('alert')).textContent).toContain('Repository path is required');
+    expect(daemon.callsTo('POST', '/api/playbooks/pb_live/run')).toHaveLength(0);
+  });
+});

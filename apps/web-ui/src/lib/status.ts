@@ -29,6 +29,7 @@ export function statusTone(status: AgentStatus): { tone: Tone; pulse: boolean } 
 const ATTENTION_PRIORITY: Record<AttentionKind, number> = {
   DEVICE_PAIRING: 0,
   COMMAND_APPROVAL: 0,
+  PLAYBOOK_GATE: 0,
   DIFF_APPROVAL: 1,
   SECRET_REQUEST: 2,
   BUILD_BLOCKER: 3,

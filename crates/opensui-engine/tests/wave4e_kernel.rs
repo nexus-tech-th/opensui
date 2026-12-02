@@ -1315,6 +1315,7 @@ async fn plan_mode_mcp_denies_request_secret_and_task_status_is_read_only() {
             None,
             "mock",
             "mock-model",
+            None,
         )
         .await
         .unwrap();

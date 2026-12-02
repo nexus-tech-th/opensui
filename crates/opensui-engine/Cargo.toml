@@ -46,6 +46,7 @@ rustix.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 opensui-db = { workspace = true, features = ["pairing-fault-injection"] }
 opensui-vault = { workspace = true, features = ["fault-injection"] }
 tempfile.workspace = true
