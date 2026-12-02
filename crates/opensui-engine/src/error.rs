@@ -10,7 +10,7 @@ use opensui_notify::NotifyError;
 use opensui_quota::QuotaError;
 use opensui_router::RouterError;
 use opensui_vault::VaultError;
-use opensui_worktree::{LockConflict, WorktreeError};
+use opensui_worktree::{LockConflict, LockRekeyError, WorktreeError};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -27,6 +27,8 @@ pub enum EngineError {
     Worktree(#[from] WorktreeError),
     #[error("target-path lock conflict: {0}")]
     LockConflict(#[from] LockConflict),
+    #[error("target-path lock rekey failed: {0}")]
+    LockRekey(#[from] LockRekeyError),
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
     #[error("vault storage recovery is required; the credential operation was not applied")]
