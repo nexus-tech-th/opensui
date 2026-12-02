@@ -139,6 +139,7 @@ pub struct ForgePrDto {
     pub estimated_review_seconds: u32,
     /// Newest guide generation stored for this PR's current head (0 when none exists yet);
     /// clients refetch their cached evidence whenever this moves past what they display.
+    #[ts(type = "number")]
     pub latest_guide_seq: i64,
     #[ts(optional)]
     pub url: Option<String>,

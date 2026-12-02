@@ -773,6 +773,33 @@ describe('pull request decision hierarchy', () => {
     expect(harness.value().countPrGuideLoadEntries()).toBe(0);
   });
 
+  it('binds the decision to the rendered generation even when a newer same-head copy lands first', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => recordReviewDecision('approved'));
+
+    const harness = await renderInbox();
+    fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
+    expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
+
+    // A newer generation for the SAME head lands in the cache before the owner clicks: the
+    // visible summary does not change in this fixture, so the click still comes from the
+    // generation-one render and must bind exactly that generation — never the newer cache.
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+    const pendingDecision = daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review');
+    await act(async () => {
+      harness.value().setPrGuide(guideAtHead('head-live-7', 'Guide evidence for head seven', 2));
+    });
+    await flushReviewMutation();
+    expect(pendingDecision[0]?.body ?? daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({
+      decision: 'approve',
+      expected_head_sha: 'head-live-7',
+      guide_generation_seq: 1,
+    });
+  });
+
   it('drops per-PR load chain entries once chains settle', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
@@ -840,6 +867,40 @@ describe('pull request decision hierarchy', () => {
     const staleNotices = harness.value().state.notices.filter((notice) => notice.message === staleMessage);
     expect(staleNotices).toHaveLength(1);
     expect(staleNotices[0].id).toBe(firstId);
+  });
+
+  it('binds an in-chat card decision to the rendered generation across a same-head cache advance', async () => {
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest()];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => recordReviewDecision('approved'));
+
+    function Surfaces() {
+      return (
+        <>
+          <NeedsYouInbox />
+          <div data-testid="in-chat-review"><ReviewGuideCard metadata={{ pr_id: 'pr_live_7', title: 'Retry middleware review' }} /></div>
+        </>
+      );
+    }
+    const harness = renderWithWorkspace(<Surfaces />);
+    await harness.ready('live');
+
+    const chatScope = await screen.findByTestId('in-chat-review');
+    fireEvent.click(within(chatScope as HTMLElement).getByRole('button', { name: /60s review guide/ }));
+    expect(await within(chatScope as HTMLElement).findByText('Guide evidence for head seven')).toBeTruthy();
+
+    fireEvent.click(within(chatScope as HTMLElement).getByRole('button', { name: 'Approve PR #7' }));
+    await act(async () => {
+      harness.value().setPrGuide(guideAtHead('head-live-7', 'Guide evidence for head seven', 2));
+    });
+    await flushReviewMutation();
+    expect(daemon.callsTo('POST', '/api/forge/prs/pr_live_7/review')[0].body).toEqual({
+      decision: 'approve',
+      expected_head_sha: 'head-live-7',
+      guide_generation_seq: 1,
+    });
   });
 
   it('resolves every id in the change-request submit aria-describedby chain to visible text', async () => {

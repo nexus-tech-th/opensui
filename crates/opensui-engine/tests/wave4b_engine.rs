@@ -4928,3 +4928,55 @@ async fn generation_sequences_are_monotonic_and_reads_serve_the_current_head() {
         "the served guide exposes its generation sequence",
     );
 }
+
+#[tokio::test]
+async fn latest_guide_seq_tracks_the_current_head_across_a_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/seq-headmove", 104).await;
+    let initial: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) FROM pull_requests WHERE id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(initial >= 1, "the initial generation is advertised");
+
+    // Head moves before any generation exists for the new head: advertisement resets to zero.
+    sqlx::query("UPDATE pull_requests SET head_sha = 'head-moved' WHERE id = ?")
+        .bind(&pr.id)
+        .execute(engine.db().pool())
+        .await
+        .unwrap();
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) FROM pull_requests WHERE id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(moved, 0, "nothing is advertised for a head with no generation");
+
+    // Re-tracking with the moved head generates fresh evidence for it server-side.
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo": "octo/seq-headmove",
+            "number": 104,
+            "title": "Sequence binding probe",
+            "branch": "probe/seq",
+            "head_sha": "head-moved",
+            "files":[{"path":"src/lib.rs","additions":10,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+    let regenerated: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) FROM pull_requests WHERE id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(regenerated > initial, "the new head's generation is newer than the old head's");
+}

@@ -783,7 +783,7 @@ export interface ForgePrSummaryDto {
   status: string;
   head_sha: string | null;
   /** Newest guide generation the server has stored for this PR's current head (0 = none). */
-  latest_guide_seq?: number | null;
+  latest_guide_seq: number;
   review_decision: string | null;
   owner_review_decision: string | null;
   owner_reviewed_head_sha: string | null;

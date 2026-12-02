@@ -149,7 +149,7 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
         {binding.kind === 'pr' && (
           <PrDecision
             pr={binding.pr}
-            evidenceHeadSha={displayedGuide?.head_sha}
+            evidence={displayedGuide ? { headSha: displayedGuide.head_sha ?? null, generationSeq: displayedGuide.generation_seq ?? null } : undefined}
             staleEvidence={displayedGuideStale}
             onReloadEvidence={displayedGuideStale ? () => void reloadGuide() : undefined}
             evidenceReloading={loadingGuide || guideLoadInFlight}

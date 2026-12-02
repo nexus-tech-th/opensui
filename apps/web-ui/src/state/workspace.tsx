@@ -227,7 +227,7 @@ interface WorkspaceContextValue {
   countPrGuideLoadEntries: () => number;
   refreshPrAndGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto) => void;
-  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidenceHeadSha?: string | null) => Promise<boolean>;
+  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null }) => Promise<boolean>;
   previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
   scanKnowledge: (repoPath: string) => Promise<KnowledgeScanResultDto | null>;
   createContextPack: (input: ContextPackRequest) => Promise<ContextPackResultDto | null>;
@@ -331,7 +331,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const announcedPairingExpiryRef = useRef<string | null>(null);
   const announcedPairedDeviceRef = useRef<string | null>(null);
   const panelMutationEpochsRef = useRef<PanelMutationEpochs>({});
-  const invalidatedGuideSeqRef = useRef(new Map<string, number>());
+  const invalidatedGuideSeqRef = useRef(new Map<string, string>());
   const prGuideLoadEntriesRef = useRef(new Map<string, PrGuideLoadEntry>());
   const announcedStaleGuideEpisodesRef = useRef(new Set<string>());
   stateRef.current = state;
@@ -1821,31 +1821,27 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const countPrGuideLoadEntries = useCallback(() => prGuideLoadEntriesRef.current.size, []);
 
   // Evidence invalidation is driven by the server's own ordering signal: the PR summary's
-  // latest_guide_seq is the newest generation stored for the PR's current head. Whenever it
-  // moves past the cached guide — including past nothing at all — exactly one automatic fetch
-  // is scheduled per advertised generation through the single-flight chain. The high-water
-  // mark suppresses refires when a lagging server read cannot yet serve what it advertised,
-  // so there is no loop; because the mark tracks the server generation rather than client
-  // episodes, evidence that appears later always carries a newer sequence and is fetched.
-  // When the cached entry is absent (reset, eviction) the mark is cleared so a fresh fetch
-  // can converge again.
+  // latest_guide_seq is the newest generation stored for the PR's current head. A fetch is
+  // attempted whenever it moves past the cached generation. Attempts are deduplicated by the
+  // exact canonical summary that triggered them, never by a permanent ratchet: a failed or
+  // rejected attempt is retried once per later canonical summary (any content change in the
+  // PR's snapshot), so one transient failure can never strand existing newer evidence, while
+  // an unchanged summary never refires — there is no effect loop. A successful accepted write
+  // advances the cached generation past the advertisement and convergence is permanent.
   useEffect(() => {
     if (state.connectionMode !== 'live') return;
-    const highWater = invalidatedGuideSeqRef.current;
+    const attempts = invalidatedGuideSeqRef.current;
     for (const pr of state.forgePrs) {
       const latest = typeof pr.latest_guide_seq === 'number' ? pr.latest_guide_seq : 0;
-      const cached = state.prGuidesById[pr.id];
-      // The mark only ever ratchets upward for the life of the provider: evidence the server
-      // advertises already exists in its store, so a newer advertisement always means genuinely
-      // newer evidence, while a failed or lagging attempt never refires into a loop. Cache
-      // resets coincide with provider remounts (fresh marks), and panel opens or manual
-      // refreshes still fetch on demand regardless of the mark.
       if (latest === 0) continue;
+      const cached = state.prGuidesById[pr.id];
       const cachedSeq = cached?.generation_seq ?? 0;
       if (latest <= cachedSeq) continue;
-      if (latest <= (highWater.get(pr.id) ?? 0)) continue;
       if (state.prGuideLoadsInFlightById[pr.id]) continue;
-      highWater.set(pr.id, latest);
+      const digest = JSON.stringify(pr);
+      const key = `${digest}\u0000${latest}`;
+      if (attempts.get(pr.id) === key) continue;
+      attempts.set(pr.id, key);
       void enqueueGuideLoad(pr.id, false);
     }
   }, [state.connectionMode, state.forgePrs, state.prGuidesById, state.prGuideLoadsInFlightById, enqueueGuideLoad]);
@@ -1890,7 +1886,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const reviewPullRequest = useCallback(
-    async (prId: string, decision: ForgeReviewDecision, comment?: string, evidenceHeadSha?: string | null) => {
+    async (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null }) => {
       const pr = stateRef.current.forgePrs.find((item) => item.id === prId);
       if (!pr) {
         notify('That pull request is no longer tracked.', 'error');
@@ -1903,15 +1899,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         const live = isLive();
         if (live) {
           try {
-            const observedHeadSha = evidenceHeadSha === undefined ? pr.head_sha ?? null : evidenceHeadSha;
-            const displayedGuide = evidenceHeadSha === undefined
-              ? undefined
-              : stateRef.current.prGuidesById[prId];
+            // The evidence pair is immutable: it was captured from the exact guide render the
+            // owner acted on. The cache is never reread here — a newer generation landing
+            // before re-render must not silently rebind the decision.
+            const observedHeadSha = evidence === undefined ? pr.head_sha ?? null : evidence.headSha;
             const reply = await api.reviewForgePr(prId, {
               decision,
               comment: comment?.trim() || undefined,
               expected_head_sha: observedHeadSha,
-              guide_generation_seq: displayedGuide?.generation_seq ?? undefined,
+              guide_generation_seq: evidence?.generationSeq ?? undefined,
             });
             if (reply?.status === 'approved' || reply?.status === 'changes_requested') reviewDecision = reply.status;
             ownerReviewedHeadSha = reply?.owner_reviewed_head_sha;

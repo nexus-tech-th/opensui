@@ -144,6 +144,7 @@ export function pullRequest(overrides: Partial<ForgePrSummaryDto> = {}): ForgePr
     owner_review_decision: null,
     owner_reviewed_head_sha: null,
     owner_reviewed_at: null,
+    latest_guide_seq: 0,
     checks_state: 'passing',
     risk_level: 'high',
     estimated_review_seconds: 50,

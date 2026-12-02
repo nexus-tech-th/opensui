@@ -93,12 +93,17 @@ describe('server-advertised invalidation in the workspace', () => {
 
   it('does not fetch when the cache already holds the advertised generation', async () => {
     setupLive(3);
-    daemon.on(`GET ${GUIDE_PATH}`, () => json(guideAtHead('head-live-8', 'Generation three', 3)));
-    renderWithWorkspace(<div />);
-    await act(async () => { await ticks(12); });
-    // Panel never opened: nothing forces a load, and the advertised seq alone only fires when
-    // it moves past the cache. With no cache the effect converges it — see the mount test above.
-    expect(daemon.callsTo('GET', GUIDE_PATH).length).toBeLessThanOrEqual(1);
+    let guideCalls = 0;
+    daemon.on(`GET ${GUIDE_PATH}`, () => { guideCalls += 1; return json(guideAtHead('head-live-8', 'Generation three', 3)); });
+    const harness = renderWithWorkspace(<div />);
+    await act(async () => { await ticks(14); });
+    // The first advertisement converges the cache exactly once…
+    expect(guideCalls).toBe(1);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(3);
+    // …and once the cache holds the advertised generation nothing ever refires.
+    await act(async () => harness.value().refreshWorkspace());
+    await act(async () => { await ticks(16); });
+    expect(guideCalls).toBe(1);
   });
 
   it('converges automatically when the server advertises newer evidence for the current head', async () => {
@@ -113,6 +118,31 @@ describe('server-advertised invalidation in the workspace', () => {
     expect(daemon.callsTo('GET', GUIDE_PATH).length).toBe(1);
   });
 
+  it('retries a failed advertised generation once per later canonical summary and converges', async () => {
+    setupLive(6);
+    let calls = 0;
+    daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(null, 500); });
+    const harness = renderWithWorkspace(<div />);
+    await act(async () => { await ticks(14); });
+    expect(calls).toBe(1);
+    // An unchanged canonical summary never refires, no matter how many renders pass: no loop.
+    await act(async () => { await ticks(20); });
+    await act(async () => harness.value().refreshWorkspace());
+    await act(async () => { await ticks(20); });
+    expect(calls).toBe(1);
+    // A later canonical summary (any real snapshot change) permits exactly one retry, and the
+    // recovered server now converges the cache.
+    daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(guideAtHead('head-live-8', 'Recovered generation six', 6)); });
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 6, checks_state: 'failing' } as never)];
+    await act(async () => harness.value().refreshWorkspace());
+    await act(async () => { await ticks(20); });
+    expect(calls).toBe(2);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(6);
+    // Converged: nothing further fires.
+    await act(async () => { await ticks(16); });
+    expect(calls).toBe(2);
+  });
+
   it('keeps stale previous-head evidence honest instead of overwriting it with nothing', async () => {
     // A cached guide for the previous head must survive when the advertised generation cannot
     // be served yet (transient failure): the effect fires once, fails, and never loops, so the
@@ -120,8 +150,14 @@ describe('server-advertised invalidation in the workspace', () => {
     setupLive(6);
     let calls = 0;
     daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(null, 500); });
-    renderWithWorkspace(<div />);
+    const harness = renderWithWorkspace(<div />);
+    await act(async () => { await ticks(6); });
+    // Seed honest stale evidence for the previous head before the advertised fetch fails.
+    await act(async () => { harness.value().setPrGuide(guideAtHead('head-live-7', 'Previous head evidence', 2)); });
     await act(async () => { await ticks(20); });
     expect(calls).toBe(1);
+    // The failed fetch never displaced or blanked the stale-but-honest evidence.
+    expect(harness.value().state.prGuidesById[PR_ID]?.head_sha).toBe('head-live-7');
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(2);
   });
 });

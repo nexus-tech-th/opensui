@@ -42,7 +42,7 @@ export function reviewDecisionCaution(pr: ForgePrSummaryDto): { message: string;
 interface PrDecisionProps {
   pr: ForgePrSummaryDto;
   onSettled?: (decision: ForgeReviewDecision) => void;
-  evidenceHeadSha?: string | null;
+  evidence?: { headSha: string | null; generationSeq?: number | null };
   staleEvidence?: boolean;
   onReloadEvidence?: () => void;
   evidenceReloading?: boolean;
@@ -52,7 +52,7 @@ interface PrDecisionProps {
 export function PrDecision({
   pr,
   onSettled,
-  evidenceHeadSha,
+  evidence,
   staleEvidence = false,
   onReloadEvidence,
   evidenceReloading = false,
@@ -102,6 +102,7 @@ export function PrDecision({
   }, [commenting]);
 
   // Dedup lives in shared workspace state so every surface for the same episode announces once.
+  const evidenceHeadSha = evidence?.headSha ?? null;
   const staleEpisodeKey = `${pr.id}\u0000${evidenceHeadSha ?? ''}\u0000${pr.head_sha ?? ''}`;
   useEffect(() => {
     if (staleEvidence) announceStaleGuideEpisode(staleEpisodeKey);
@@ -112,7 +113,7 @@ export function PrDecision({
     setPendingDecision(decision);
     setFeedback(null);
     try {
-      const ok = await reviewPullRequest(pr.id, decision, note, evidenceHeadSha);
+      const ok = await reviewPullRequest(pr.id, decision, note, evidence);
       setFeedback(ok
         ? { tone: 'success', message: decision === 'approve' ? 'Approval recorded.' : 'Change request recorded.' }
         : { tone: 'error', message: 'The review was not recorded. Try again.' });

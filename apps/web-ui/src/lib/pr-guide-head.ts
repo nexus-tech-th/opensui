@@ -20,6 +20,13 @@ function seqOf(guide: SeqCarrying): number {
  *   harmless rewrite of the same generation).
  * - A cached guide that matches the canonical PR head is NEVER replaced by a guide for a
  *   different head, no matter how new: evidence for the wrong head is not an improvement.
+ *
+ * Documented edge (fail-closed, deliberate): a cached WRONG-head generation with a higher
+ * sequence is likewise not displaced by current-head evidence carrying a lower sequence —
+ * the sequence comparison wins once neither copy is canonical-protected. This is fail-closed
+ * by choice: sequence regression is the one unforgivable outcome (it silently rewinds the
+ * server's ordering), while a wrong-head cache is always surfaced honestly by the staleness
+ * UI and healed by the next advertised generation, which is monotonic and therefore newer.
  * - Otherwise the newer generation wins, so healed current-head evidence displaces a stale
  *   cached copy.
  */

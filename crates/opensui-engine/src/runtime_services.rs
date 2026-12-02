@@ -222,14 +222,14 @@ impl OrchestratorEngine {
         // Reserve the generation sequence before generation work begins: a regeneration that
         // started earlier always carries the lower sequence even when it commits later.
         let repo = opensui_forge::ForgeRepository::new(self.db());
-        let generation_seq = repo.reserve_guide_generation_seq(&pr_id).await?;
+        let generation_seq = repo.reserve_guide_generation_seq(pr_id).await?;
         let generated =
             opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
                 opensui_forge::ReviewGuideInput::from_detail(&detail, unified_diff),
             )?;
         let guide_id = repo
             .insert_review_guide_with_status(
-                &pr_id,
+                pr_id,
                 generation_seq,
                 &generated.guide,
                 generated.coverage_complete,
