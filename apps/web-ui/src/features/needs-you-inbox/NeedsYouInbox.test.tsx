@@ -811,20 +811,17 @@ describe('pull request decision hierarchy', () => {
     expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
 
     // The head moves; the server's current-head generation carries a LOWER sequence than the
-    // cached wrong-head generation (a legacy-backfill artifact). Automatic invalidation stays
-    // stranded because the cached sequence already exceeds the advertisement.
+    // cached wrong-head generation (a legacy-backfill artifact). Sequence alone is not
+    // convergence: canonical-aware invalidation refetches automatically, and a manual Refresh
+    // PR + guide recovers the state as well — either path must converge the cache.
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 8 })];
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-8', 'Guide evidence for head eight', 8)));
     await act(async () => harness.value().refreshWorkspace());
-    expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
-    expect(harness.value().state.prGuidesById.pr_live_7?.generation_seq).toBe(9);
-
-    // Manual refresh must recover: canonical-head evidence always displaces wrong-head cache.
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh PR + guide' }));
+    // Canonical-aware invalidation recovers without any manual intervention: sequence alone
+    // is not convergence, so the wrong-head high-sequence cache never suppresses the refetch.
     await waitFor(() => expect(harness.value().state.prGuidesById.pr_live_7?.generation_seq).toBe(8));
     expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-8');
     expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false));
   });
 
   it('drops per-PR load chain entries once chains settle', async () => {

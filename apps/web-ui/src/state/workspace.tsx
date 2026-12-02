@@ -1769,15 +1769,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const executeGuideLoad = useCallback(
-    async (prId: string, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
+    async (prId: string, refreshPr: boolean, epoch: number): Promise<ForgePrGuideDto | null> => {
+      // The epoch is captured when the run is enqueued. A response or failure that lands after
+      // a world reset (sign-out, lock, unlock) belongs to the old world: it is never written
+      // into the reset cache, never accounted in the new epoch, and never surfaces an error.
+      const staleWorld = () => authEpochRef.current !== epoch;
       try {
         if (refreshPr && isLive()) await retryPanel('forge');
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
+        if (staleWorld()) return null;
         acceptGuideWrite(guide);
         dispatch({ type: 'set-pr-guide', guide });
         accountGuideLoadOutcome(prId);
         return guide;
       } catch (error) {
+        if (staleWorld()) return null;
         fail('Unable to load the review guide', error);
         accountGuideLoadOutcome(prId);
         return null;
@@ -1788,11 +1794,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const startGuideLoadRun = useCallback(
     (prId: string, entry: PrGuideLoadEntry, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
-      return executeGuideLoad(prId, refreshPr).then((result) => {
+      const epoch = authEpochRef.current;
+      dispatch({ type: 'pr-guide-load-started', prId, epoch });
+      return executeGuideLoad(prId, refreshPr, epoch).then((result) => {
         const trailing = entry.trailing;
         if (!trailing) {
           entry.running = false;
-          dispatch({ type: 'pr-guide-load-finished', prId });
+          dispatch({ type: 'pr-guide-load-finished', prId, epoch });
           // No older writer remains once the chain has fully drained, so the entry (and its
           // generation counter) can be dropped instead of accumulating per PR.
           if (prGuideLoadEntriesRef.current.get(prId) === entry) prGuideLoadEntriesRef.current.delete(prId);
@@ -1829,7 +1837,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return entry.trailing.promise;
       }
       entry.running = true;
-      dispatch({ type: 'pr-guide-load-started', prId });
       return startGuideLoadRun(prId, entry, refreshPr);
     },
     [startGuideLoadRun],
@@ -1857,13 +1864,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // convergence is observed, on success, for PRs no longer listed, and whenever the world
   // The retry machine has exactly one owner: the per-PR single-flight load chain. Every
   // serialized run — invalidation chase, manual refresh, panel open, 409 recovery — accounts
-  // its outcome exactly once here, no matter how many callers coalesced onto it. Convergence
-  // means the accepted mirror holds canonical-head evidence at or past the advertised
-  // generation; anything else (network failure, lagging read, reducer-rejected moved-head
-  // evidence) counts as a failure and climbs the bounded backoff ladder 2 s / 10 s / 60 s,
-  // then stops until a newer advertisement or a manual refresh. There is exactly one retry
-  // timer per PR: every scheduling step clears the previous one first, and convergence,
-  // world resets, pruning, and unmount clear it.
+  // its outcome exactly once inside the chain completion, no matter how many callers coalesced
+  // onto it. Outcomes are classified by acceptance, not the raw response: convergence means
+  // the accepted mirror holds canonical-head evidence at or past the advertised generation,
+  // and anything else — network failure, lagging read, reducer-rejected wrong-head evidence —
+  // counts as one failure and climbs the bounded backoff ladder 2 s / 10 s / 60 s, then stops
+  // until a newer advertisement or a manual refresh. Exactly one retry timer exists per PR:
+  // every scheduling step clears the previous one first, and convergence, world resets,
+  // zero-advertisement transitions, pruning, and unmount all clear it. Responses that land
+  // after a world reset belong to the old epoch and are discarded without writes or accounting.
   const BACKOFF_MS = [2000, 10000, 60000];
 
   function convergedMirrorSeq(prId: string, advertisedSeq: number): boolean {
@@ -1885,14 +1894,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       if (live.connectionMode !== 'live') return;
       const pr = live.forgePrs.find((item) => item.id === prId);
       const latest = typeof pr?.latest_guide_seq === 'number' ? pr.latest_guide_seq : 0;
-      if (!pr || latest !== advertisedSeq) return;
+      if (!pr || latest !== advertisedSeq) {
+        // The advertisement moved on (or to zero) while the timer was pending: this entry is
+        // dead — delete it so a returning advertisement starts fresh rather than being blocked.
+        if (entry.retryTimer) clearTimeout(entry.retryTimer);
+        attempts.delete(prId);
+        return;
+      }
       if (convergedMirrorSeq(prId, advertisedSeq)) {
         attempts.delete(prId);
         return;
       }
       // An in-flight load is itself an attempt: its completion will account the outcome, so
       // the timer simply does not fire a duplicate fetch.
-      if (live.prGuideLoadsInFlightById[prId]) return;
+      if (live.prGuideLoadsInFlightById[prId] !== undefined) return;
       void enqueueGuideLoad(prId, false);
     }, BACKOFF_MS[failures - 1]);
     attempts.set(prId, { advertisedSeq, failures, retryTimer });
@@ -1955,12 +1970,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     for (const pr of state.forgePrs) {
       const latest = typeof pr.latest_guide_seq === 'number' ? pr.latest_guide_seq : 0;
-      if (latest === 0) continue;
-      const cachedSeq = state.prGuidesById[pr.id]?.generation_seq ?? 0;
-      const inFlight = Boolean(state.prGuideLoadsInFlightById[pr.id]);
       const entry = attempts.get(pr.id);
-      if (latest <= cachedSeq) {
-        // Convergence observed state-driven: no attempt state survives a converged cache.
+      if (latest === 0) {
+        // Zero is an explicit transition — no generation is advertised for this head — not a
+        // skipped iteration: the timer and the attempt entry never survive it, so the same
+        // advertisement returning later starts fresh instead of meeting a dead entry.
+        if (entry) {
+          if (entry.retryTimer) clearTimeout(entry.retryTimer);
+          attempts.delete(pr.id);
+        }
+        continue;
+      }
+      const cached = state.prGuidesById[pr.id];
+      const cachedSeq = cached?.generation_seq ?? 0;
+      const inFlight = state.prGuideLoadsInFlightById[pr.id] !== undefined;
+      // One canonical-aware convergence predicate everywhere: the cached evidence must be for
+      // the canonical PR head AND at-or-past the advertised generation. Sequence alone is not
+      // convergence — wrong-head high-sequence evidence never satisfies it.
+      const converged = Boolean(cached) && verifiableHeadsMatch(cached?.head_sha, pr.head_sha) && cachedSeq >= latest;
+      if (converged) {
         if (entry) {
           if (entry.retryTimer) clearTimeout(entry.retryTimer);
           attempts.delete(pr.id);
@@ -1984,9 +2012,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (entry?.retryTimer) clearTimeout(entry.retryTimer);
         attempts.delete(key);
       }
-    }
-    for (const key of [...prGuideAcceptedRef.current.keys()]) {
-      if (!state.forgePrs.some((pr) => pr.id === key)) prGuideAcceptedRef.current.delete(key);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.connectionMode, state.forgePrs, state.prGuidesById, state.prGuideLoadsInFlightById, enqueueGuideLoad]);

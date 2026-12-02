@@ -41,7 +41,7 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
   const evidence = strings(metadata.evidence);
   const prId = binding.kind === 'pr' ? binding.pr.id : null;
   const guide = prId ? state.prGuidesById[prId] : undefined;
-  const guideLoadInFlight = prId ? Boolean(state.prGuideLoadsInFlightById[prId]) : false;
+  const guideLoadInFlight = prId ? state.prGuideLoadsInFlightById[prId] !== undefined : false;
   const displayedGuide = expanded ? guide : undefined;
   const displayedGuideStale = Boolean(
     displayedGuide && binding.kind === 'pr' && !guideEvidenceMatchesPr(displayedGuide, binding.pr),

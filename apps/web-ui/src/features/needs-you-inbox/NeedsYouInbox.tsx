@@ -176,7 +176,7 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const guide = state.prGuidesById[pr.id];
-  const guideLoadInFlight = Boolean(state.prGuideLoadsInFlightById[pr.id]);
+  const guideLoadInFlight = state.prGuideLoadsInFlightById[pr.id] !== undefined;
   const displayedGuide = open ? guide : undefined;
   const displayedGuideStale = Boolean(displayedGuide && !guideEvidenceMatchesPr(displayedGuide, pr));
   const guidePanelId = `pr-guide-panel-${pr.id}`;

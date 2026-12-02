@@ -121,7 +121,7 @@ export interface WorkspaceState {
   panelMutationEpochs: PanelMutationEpochs;
   prGuidesById: Record<string, ForgePrGuideDto>;
   /** PR ids with an in-flight evidence load chain, so refresh actions can show progress instead of stacking requests. */
-  prGuideLoadsInFlightById: Record<string, true>;
+  prGuideLoadsInFlightById: Record<string, number>;
   sandboxCapabilities: WorkspaceSnapshot['sandboxCapabilities'];
   connectDevices: ConnectDeviceDto[];
   panelErrors: PanelErrors;
@@ -223,8 +223,8 @@ export type Action =
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
   | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
-  | { type: 'pr-guide-load-started'; prId: string }
-  | { type: 'pr-guide-load-finished'; prId: string }
+  | { type: 'pr-guide-load-started'; prId: string; epoch: number }
+  | { type: 'pr-guide-load-finished'; prId: string; epoch: number }
   | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; mutationEpoch?: number }
   | { type: 'ws-event'; event: WsServerEvent }
   | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
@@ -755,9 +755,10 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
     }
     case 'pr-guide-load-started':
-      return { ...state, prGuideLoadsInFlightById: { ...state.prGuideLoadsInFlightById, [action.prId]: true } };
+      return { ...state, prGuideLoadsInFlightById: { ...state.prGuideLoadsInFlightById, [action.prId]: action.epoch } };
     case 'pr-guide-load-finished': {
-      if (!state.prGuideLoadsInFlightById[action.prId]) return state;
+      // A load that started before a world reset never clears the new world's in-flight flag.
+      if (state.prGuideLoadsInFlightById[action.prId] !== action.epoch) return state;
       const rest = { ...state.prGuideLoadsInFlightById };
       delete rest[action.prId];
       return { ...state, prGuideLoadsInFlightById: rest };
