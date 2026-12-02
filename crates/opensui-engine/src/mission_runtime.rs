@@ -2178,23 +2178,38 @@ impl OrchestratorEngine {
                         .insert(outcome.child_thread_id.clone(), lineage);
                 }
                 // Re-key the target-path lock from the temporary holder to the durable
-                // task id; the outbox-driven child's terminal finalizer owns release.
-                // drive_delegated_child re-acquires under the task id when the child
-                // runs, so the temporary hold can be dropped before rekeying.
-                self.path_locks().release(&spawn.repo_key, &spawn.lock_holder);
-                if let Some(guard) = temp_lock_guard {
-                    guard.disarm();
+                // task id atomically; the outbox-driven child's terminal finalizer owns
+                // release. The RAII guard stays armed unless ownership transfers.
+                let rekey_hook = spawn
+                    .request
+                    .client_request_id
+                    .as_deref()
+                    .and_then(|request_id| self.delegated_spawn_rekey_test_hook(request_id));
+                if let Some(hook) = &rekey_hook {
+                    hook.entered.notify_one();
+                    hook.release.notified().await;
                 }
-                if let Err(error) = self.path_locks().acquire(
+                match self.path_locks().rekey(
                     &spawn.repo_key,
+                    &spawn.lock_holder,
                     &outcome.task.id,
                     &spawn.normalized_lock_paths,
                 ) {
-                    tracing::warn!(
-                        run_id = %step.run_id,
-                        error = %self.redaction().redact_text(&error.to_string()),
-                        "playbook delegated path-lock rekey failed; continuing without the lock"
-                    );
+                    Ok(()) => {
+                        if let Some(guard) = temp_lock_guard {
+                            guard.disarm();
+                        }
+                        if let Some(hook) = &rekey_hook {
+                            hook.finished.notify_one();
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            run_id = %step.run_id,
+                            error = %self.redaction().redact_text(&error.to_string()),
+                            "playbook delegated path-lock rekey failed; continuing without the lock"
+                        );
+                    }
                 }
                 self.broadcast_ws(WsServerEvent::DelegationUpdated {
                     task: outcome.task.clone(),

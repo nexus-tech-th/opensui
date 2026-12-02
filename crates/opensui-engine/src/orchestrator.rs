@@ -630,6 +630,13 @@ pub struct PlaybookSetupTestHook {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
     pub finished: tokio::sync::Notify,
+    pub child_driver_waiting: tokio::sync::Notify,
+}
+
+pub struct DelegatedSpawnRekeyTestHook {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    pub finished: tokio::sync::Notify,
 }
 
 pub(crate) struct TurnSlot {
@@ -699,6 +706,8 @@ pub struct OrchestratorEngine {
     #[cfg(test)]
     guard_cleanup_test_hooks: std::sync::Mutex<HashMap<String, Arc<GuardCleanupTestHook>>>,
     playbook_setup_test_hooks: std::sync::Mutex<HashMap<String, Arc<PlaybookSetupTestHook>>>,
+    delegated_spawn_rekey_test_hooks:
+        std::sync::Mutex<HashMap<String, Arc<DelegatedSpawnRekeyTestHook>>>,
     db: Database,
     providers: ProviderRegistry,
     worktrees: WorktreeManager,
@@ -1296,6 +1305,7 @@ impl OrchestratorEngine {
             #[cfg(test)]
             guard_cleanup_test_hooks: std::sync::Mutex::new(HashMap::new()),
             playbook_setup_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            delegated_spawn_rekey_test_hooks: std::sync::Mutex::new(HashMap::new()),
             mission_repo: MissionRepository::from_database(&db),
             quota_repo: QuotaRepository::new(db.clone()),
             router_repo: RouterRepository::new(db.clone()),
@@ -1657,6 +1667,7 @@ impl OrchestratorEngine {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             finished: tokio::sync::Notify::new(),
+            child_driver_waiting: tokio::sync::Notify::new(),
         });
         self.playbook_setup_test_hooks
             .lock()
@@ -1673,6 +1684,33 @@ impl OrchestratorEngine {
             .lock()
             .expect("playbook setup hooks lock")
             .get(run_id)
+            .cloned()
+    }
+
+    pub fn install_delegated_spawn_rekey_test_hook(
+        &self,
+        client_request_id: &str,
+    ) -> Arc<DelegatedSpawnRekeyTestHook> {
+        let hook = Arc::new(DelegatedSpawnRekeyTestHook {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            finished: tokio::sync::Notify::new(),
+        });
+        self.delegated_spawn_rekey_test_hooks
+            .lock()
+            .expect("delegated spawn rekey hooks lock")
+            .insert(client_request_id.to_string(), hook.clone());
+        hook
+    }
+
+    pub(crate) fn delegated_spawn_rekey_test_hook(
+        &self,
+        client_request_id: &str,
+    ) -> Option<Arc<DelegatedSpawnRekeyTestHook>> {
+        self.delegated_spawn_rekey_test_hooks
+            .lock()
+            .expect("delegated spawn rekey hooks lock")
+            .get(client_request_id)
             .cloned()
     }
 
@@ -3236,6 +3274,70 @@ impl OrchestratorEngine {
         Ok(reconciled)
     }
 
+    async fn resolve_forge_escalation_recipient(
+        &self,
+        thread_id: &str,
+    ) -> EngineResult<Option<(String, Option<String>)>> {
+        let thread_agent: Option<String> = sqlx::query_scalar(
+            "SELECT agent_id FROM threads WHERE id = ?",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some(agent_id) = thread_agent {
+            return Ok(Some((agent_id, Some(thread_id.to_string()))));
+        }
+        if let Some(agent_id) = self.oldest_visible_agent_id().await {
+            return Ok(Some((agent_id, None)));
+        }
+        let oldest_any: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM agents ORDER BY created_at ASC LIMIT 1",
+        )
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(oldest_any.map(|agent_id| (agent_id, None)))
+    }
+
+    pub async fn create_forge_escalation_attention(
+        &self,
+        thread_id: &str,
+        reason: &str,
+        check_name: Option<&str>,
+    ) -> EngineResult<Option<AttentionItem>> {
+        let Some((agent_id, valid_thread_id)) = self
+            .resolve_forge_escalation_recipient(thread_id)
+            .await?
+        else {
+            tracing::warn!(
+                thread_id = %thread_id,
+                "forge escalation has no agent recipient; no attention item was created"
+            );
+            return Ok(None);
+        };
+        let summary = format!(
+            "{}{}",
+            check_name.map(|name| format!("{name}: ")).unwrap_or_default(),
+            reason
+        );
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let item = self
+            .db
+            .create_attention_item_with_context_in_transaction(
+                &mut tx,
+                &agent_id,
+                valid_thread_id.as_deref(),
+                None,
+                AttentionKind::BuildBlocker,
+                "Pull request requires attention",
+                &summary,
+                &["Open review guide".into(), "Take over".into()],
+                None,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(Some(item))
+    }
+
     /// Start durable runtime hygiene workers for the real daemon. Tests can simply not call
     /// this; production `opensui serve` invokes it exactly once after constructing the engine.
     pub fn start_background_workers(self: &Arc<Self>) {
@@ -3660,35 +3762,28 @@ impl OrchestratorEngine {
                                     check_name,
                                     ..
                                 } => {
-                                    let agent = forge_engine
-                                        .db
-                                        .get_thread(&thread_id)
-                                        .await
-                                        .map(|t| t.agent_id)
-                                        .unwrap_or_else(|_| "system".into());
-                                    if let Ok(item) = forge_engine
-                                        .db
-                                        .create_attention_item(
-                                            &agent,
-                                            Some(&thread_id),
-                                            None,
-                                            AttentionKind::BuildBlocker,
-                                            "Pull request requires attention",
-                                            &format!(
-                                                "{}{}",
-                                                check_name
-                                                    .map(|n| format!("{n}: "))
-                                                    .unwrap_or_default(),
-                                                reason
-                                            ),
-                                            &["Open review guide".into(), "Take over".into()],
+                                    match forge_engine
+                                        .create_forge_escalation_attention(
+                                            &thread_id,
+                                            &reason,
+                                            check_name.as_deref(),
                                         )
                                         .await
                                     {
-                                        forge_engine.emit_ws(WsServerEvent::AttentionRaised {
-                                            item: item.clone(),
-                                        });
-                                        forge_engine.queue_attention_notifications(&item).await;
+                                        Ok(Some(item)) => {
+                                            forge_engine.emit_ws(WsServerEvent::AttentionRaised {
+                                                item: item.clone(),
+                                            });
+                                            forge_engine.queue_attention_notifications(&item).await;
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                thread_id = %thread_id,
+                                                error = %forge_engine.redaction().redact_text(&error.to_string()),
+                                                "forge escalation attention item was not created"
+                                            );
+                                        }
                                     }
                                 }
                                 other => {
@@ -5952,14 +6047,24 @@ impl OrchestratorEngine {
                 .insert(child_thread_id.clone(), lineage);
         }
 
-        // Re-key path lock from temporary holder to durable task.id. The temporary hold
-        // is released explicitly here and the RAII guard disarmed: from this point the
+        // Re-key path lock from temporary holder to durable task.id atomically. The RAII
+        // guard is disarmed only after ownership has transferred: from this point the
         // running child owns the lock under its durable task id and terminal finalizers
         // are responsible for release.
-        self.path_locks.release(&repo_key, &lock_holder);
-        hold_guard.disarm();
+        let rekey_hook = req
+            .client_request_id
+            .as_deref()
+            .and_then(|request_id| self.delegated_spawn_rekey_test_hook(request_id));
+        if let Some(hook) = &rekey_hook {
+            hook.entered.notify_one();
+            hook.release.notified().await;
+        }
         self.path_locks
-            .acquire(&repo_key, &task.id, &normalized_lock_paths)?;
+            .rekey(&repo_key, &lock_holder, &task.id, &normalized_lock_paths)?;
+        hold_guard.disarm();
+        if let Some(hook) = &rekey_hook {
+            hook.finished.notify_one();
+        }
         // P1-4 R3c: the re-keyed lock is itself guarded until the running child takes
         // ownership. Without this second guard, a failure in the broadcasts below would
         // return early with the lock held under a task id whose child was never spawned —
@@ -6050,6 +6155,15 @@ impl OrchestratorEngine {
         claim: Option<&OutboxEffect>,
     ) -> EngineResult<()> {
         let task = self.db.get_delegated_task(task_id).await?;
+        if let Some(run_id) = task
+            .client_request_id
+            .as_deref()
+            .and_then(|request_id| request_id.split(':').next())
+        {
+            if let Some(hook) = self.playbook_setup_test_hook(run_id) {
+                hook.child_driver_waiting.notify_one();
+            }
+        }
         // A reclaimed job waits for any live verification of this same child.
         let slot = self.turn_slot(&task.child_thread_id);
         let _driver_guard = slot.delegated_driver.lock().await;
@@ -8598,6 +8712,12 @@ impl ControlPlaneBackend for EngineMcpBackend {
                 // trust boundary back into a child model's context.
                 EngineError::LockConflict(c) => {
                     McpError::InvalidParams(self.0.redaction().redact_text(&c.to_string()))
+                }
+                EngineError::LockRekey(opensui_worktree::LockRekeyError::Conflict(c)) => {
+                    McpError::InvalidParams(self.0.redaction().redact_text(&c.to_string()))
+                }
+                EngineError::LockRekey(error) => {
+                    McpError::Internal(self.0.redaction().redact_text(&error.to_string()))
                 }
                 other => McpError::Internal(other.to_string()),
             })?;

@@ -4920,6 +4920,293 @@ async fn start_gate_delegated_run(
     (run_id, agent, parent)
 }
 
+fn rekey_probe_request(key: &str) -> opensui_protocol::DelegateTaskRequest {
+    opensui_protocol::DelegateTaskRequest {
+        client_request_id: Some(key.into()),
+        title: key.into(),
+        task: "probe target-path lock ownership".into(),
+        role: opensui_protocol::DelegationRole::General,
+        target: None,
+        isolation: opensui_protocol::IsolationMode::Shared,
+        base_ref: None,
+        target_paths: vec![],
+        verify_command: None,
+        max_retries: 0,
+        requested_access_policy: None,
+        output_schema: None,
+        mode: opensui_protocol::DelegationMode::Async,
+    }
+}
+
+fn assert_target_lock_conflict<T>(result: Result<T, opensui_engine::EngineError>) {
+    assert!(
+        matches!(result, Err(opensui_engine::EngineError::LockConflict(_))),
+        "probe must fail on the target-path lock, not validation or concurrency"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn canonical_delegated_spawn_rekey_cannot_be_stolen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let agent = create_gate_operator(&engine, &tmp, "rekey-canonical-operator").await;
+    let parent = db
+        .create_thread(
+            &agent,
+            None,
+            RelationshipToParent::Root,
+            "canonical rekey parent",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            "mock",
+            "mock-model",
+            "high",
+            Some(tmp.path().to_string_lossy().as_ref()),
+            Some(tmp.path().to_string_lossy().as_ref()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut owner_request = rekey_probe_request("rekey-canonical-owner");
+    owner_request.verify_command = Some("sudo echo rekey-owner".into());
+    let hook = engine.install_delegated_spawn_rekey_test_hook("rekey-canonical-owner");
+    let owner_engine = engine.clone();
+    let parent_id = parent.id.clone();
+    let owner = tokio::spawn(async move {
+        owner_engine
+            .spawn_delegated_task(&parent_id, owner_request)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
+        .await
+        .expect("canonical spawn never reached the rekey point");
+
+    assert_target_lock_conflict(
+        engine
+            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-canonical-paused-thief"))
+            .await,
+    );
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let race_stop = stop.clone();
+    let race_engine = engine.clone();
+    let race_parent = parent.id.clone();
+    let race = tokio::spawn(async move {
+        let mut attempts = 0u32;
+        while !race_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            attempts += 1;
+            let key = format!("rekey-canonical-racing-thief-{attempts}");
+            let result = race_engine
+                .spawn_delegated_task(&race_parent, rekey_probe_request(&key))
+                .await;
+            if !matches!(result, Err(opensui_engine::EngineError::LockConflict(_))) {
+                return Err(format!("racing thief did not observe the lock: {result:?}"));
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, String>(attempts)
+    });
+    tokio::task::yield_now().await;
+    hook.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.finished.notified())
+        .await
+        .expect("canonical spawn rekey did not finish");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let attempts = tokio::time::timeout(std::time::Duration::from_secs(5), race)
+        .await
+        .expect("racing thief did not stop")
+        .expect("racing thief panicked")
+        .expect("racing thief observed a lock gap");
+    assert!(attempts > 0);
+
+    let owner_task = tokio::time::timeout(std::time::Duration::from_secs(5), owner)
+        .await
+        .expect("canonical owner spawn did not finish")
+        .expect("canonical owner spawn panicked")
+        .expect("canonical owner spawn failed");
+    assert!(!owner_task.id.is_empty());
+    assert_target_lock_conflict(
+        engine
+            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-canonical-final-thief"))
+            .await,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playbook_delegated_spawn_rekey_cannot_be_stolen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let (run_id, _agent, parent) = start_gate_delegated_run(&engine, &db, &tmp, "r19-rekey-race").await;
+    let step_key = format!("{run_id}:work:1");
+    let hook = engine.install_delegated_spawn_rekey_test_hook(&step_key);
+    let effect_id: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING' AND json_extract(payload_json,'$.run_id')=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&effect_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let driver_engine = engine.clone();
+    let driver = tokio::spawn(async move { driver_engine.run_claimed_outbox_effect(&claim).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
+        .await
+        .expect("playbook spawn never reached the rekey point");
+
+    assert_target_lock_conflict(
+        engine
+            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-playbook-paused-thief"))
+            .await,
+    );
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let race_stop = stop.clone();
+    let race_engine = engine.clone();
+    let race_parent = parent.id.clone();
+    let race = tokio::spawn(async move {
+        let mut attempts = 0u32;
+        while !race_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            attempts += 1;
+            let key = format!("rekey-playbook-racing-thief-{attempts}");
+            let result = race_engine
+                .spawn_delegated_task(&race_parent, rekey_probe_request(&key))
+                .await;
+            if !matches!(result, Err(opensui_engine::EngineError::LockConflict(_))) {
+                return Err(format!("racing thief did not observe the lock: {result:?}"));
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, String>(attempts)
+    });
+    tokio::task::yield_now().await;
+    hook.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.finished.notified())
+        .await
+        .expect("playbook spawn rekey did not finish");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let attempts = tokio::time::timeout(std::time::Duration::from_secs(5), race)
+        .await
+        .expect("racing thief did not stop")
+        .expect("racing thief panicked")
+        .expect("racing thief observed a lock gap");
+    assert!(attempts > 0);
+
+    let driver_result = tokio::time::timeout(std::time::Duration::from_secs(5), driver)
+        .await
+        .expect("playbook driver did not finish")
+        .expect("playbook driver panicked");
+    assert!(driver_result.is_ok(), "playbook driver failed: {driver_result:?}");
+    assert_target_lock_conflict(
+        engine
+            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-playbook-final-thief"))
+            .await,
+    );
+}
+
+#[tokio::test]
+async fn forge_escalation_for_missing_thread_goes_to_oldest_visible_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
+    let hidden_older = create_gate_operator(&engine, &tmp, "forge-hidden-older").await;
+    let visible_oldest = create_gate_operator(&engine, &tmp, "forge-visible-oldest").await;
+    let visible_newer = create_gate_operator(&engine, &tmp, "forge-visible-newer").await;
+    sqlx::query("UPDATE agents SET created_at='2020-01-01T00:00:00Z', hidden_at='2020-01-02T00:00:00Z' WHERE id=?")
+        .bind(&hidden_older)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agents SET created_at='2020-01-03T00:00:00Z' WHERE id=?")
+        .bind(&visible_oldest)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agents SET created_at='2020-01-04T00:00:00Z' WHERE id=?")
+        .bind(&visible_newer)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let item = engine
+        .create_forge_escalation_attention(
+            "thr_no_longer_exists",
+            "the check runner is exhausted",
+            Some("ci/test"),
+        )
+        .await
+        .unwrap()
+        .expect("agents exist, so the escalation must have a recipient");
+
+    assert_eq!(item.agent_id, visible_oldest);
+    assert_eq!(item.thread_id, None);
+    assert_eq!(item.kind, AttentionKind::BuildBlocker);
+    assert_eq!(item.summary, "ci/test: the check runner is exhausted");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn forge_escalation_for_existing_thread_goes_to_thread_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_fixture(&tmp).await;
+    let fallback_oldest = create_gate_operator(&engine, &tmp, "forge-fallback-oldest").await;
+    let thread_agent = create_gate_operator(&engine, &tmp, "forge-thread-agent").await;
+    sqlx::query("UPDATE agents SET created_at='2020-01-01T00:00:00Z' WHERE id=?")
+        .bind(&fallback_oldest)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agents SET created_at='2020-01-02T00:00:00Z' WHERE id=?")
+        .bind(&thread_agent)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let thread = db
+        .create_thread(
+            &thread_agent,
+            None,
+            RelationshipToParent::Root,
+            "forge watched thread",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            "mock",
+            "mock-model",
+            "high",
+            Some(tmp.path().to_string_lossy().as_ref()),
+            Some(tmp.path().to_string_lossy().as_ref()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let item = engine
+        .create_forge_escalation_attention(&thread.id, "human review is required", None)
+        .await
+        .unwrap()
+        .expect("the existing thread supplies a recipient");
+
+    assert_eq!(item.agent_id, thread_agent);
+    assert_eq!(item.thread_id.as_deref(), Some(thread.id.as_str()));
+    assert_eq!(item.kind, AttentionKind::BuildBlocker);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delegated_child_cannot_run_before_playbook_setup_completes() {
     // Round-19 major: the committed child's runnable START_TURN must not execute
@@ -4947,7 +5234,9 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
     let driver = tokio::spawn(async move { driver_engine.run_claimed_outbox_effect(&claim).await });
 
     // The driver commits the spawn atomically, then pauses inside the setup mutex.
-    hook.entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
+        .await
+        .expect("playbook driver never entered the setup window");
     let (task_id, child_thread_id): (String, String) = sqlx::query_as(
         "SELECT id, child_thread_id FROM delegated_tasks WHERE parent_thread_id=?",
     )
@@ -4973,8 +5262,14 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
         .unwrap();
     let start_claim = db.claim_due_outbox_by_id(&start_id).await.unwrap().unwrap();
     let worker_engine = engine.clone();
-    let worker = tokio::spawn(async move { worker_engine.run_claimed_outbox_effect(&start_claim).await });
-    let blocked = tokio::time::timeout(std::time::Duration::from_millis(300), worker).await;
+    let mut worker = tokio::spawn(async move { worker_engine.run_claimed_outbox_effect(&start_claim).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        hook.child_driver_waiting.notified(),
+    )
+    .await
+    .expect("worker never reached the child driver mutex");
+    let blocked = tokio::time::timeout(std::time::Duration::from_millis(300), &mut worker).await;
     assert!(blocked.is_err(), "the child must not run while the driver holds the setup mutex");
     let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thread_messages WHERE thread_id=?")
         .bind(&child_thread_id)
@@ -4987,8 +5282,19 @@ async fn delegated_child_cannot_run_before_playbook_setup_completes() {
     // region so strictly before the child can run — rekey, broadcast), then the
     // blocked worker proceeds.
     hook.release.notify_one();
-    hook.finished.notified().await;
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), driver).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.finished.notified())
+        .await
+        .expect("playbook driver never finished the setup window");
+    let driver_result = tokio::time::timeout(std::time::Duration::from_secs(5), driver)
+        .await
+        .expect("playbook driver did not finish")
+        .expect("playbook driver panicked");
+    assert!(driver_result.is_ok(), "playbook driver failed: {driver_result:?}");
+    let worker_result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut worker)
+        .await
+        .expect("child worker did not finish")
+        .expect("child worker panicked");
+    assert!(worker_result.is_ok(), "child worker failed: {worker_result:?}");
 
     // Drive any remaining outbox work to convergence: the child runs, completes, and
     // the parent wake rewrites the waiting projection.
@@ -5134,11 +5440,16 @@ async fn aborted_driver_releases_temporary_path_hold() {
     let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
     let driver_engine = engine.clone();
     let driver = tokio::spawn(async move { driver_engine.run_claimed_outbox_effect(&claim).await });
-    hook.entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
+        .await
+        .expect("playbook driver never entered the setup window");
     // Abort inside the post-commit window: the RAII guard inside the dropped future
     // must release the temporary repo-wide hold.
     driver.abort();
-    let _ = driver.await;
+    let aborted = tokio::time::timeout(std::time::Duration::from_secs(5), driver)
+        .await
+        .expect("aborted playbook driver did not finish");
+    assert!(matches!(aborted, Err(error) if error.is_cancelled()));
 
     let req = opensui_protocol::DelegateTaskRequest {
         client_request_id: Some("r19-canonical-probe".into()),
