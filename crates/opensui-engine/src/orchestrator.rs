@@ -4175,10 +4175,12 @@ impl OrchestratorEngine {
 
     /// Deliver one database claim. A quota deferral has already made the job pending
     /// again in the same transaction that marked the thread as waiting.
+    #[cfg(feature = "test-hooks")]
     pub fn boot_id(&self) -> &str {
         &self.boot_id
     }
 
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn register_live_claim_token_for_test(&self, token: &str) {
         self.live_claim_tokens

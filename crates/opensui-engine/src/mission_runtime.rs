@@ -2066,10 +2066,10 @@ impl OrchestratorEngine {
                                     });
                                 }
                                 Err(conflict)
-                                    if conflict.holder_id.starts_with(&format!(
-                                        "tmp:{}:",
-                                        step.step_key
-                                    )) =>
+                                    if is_same_step_temporary_lock_holder(
+                                        &conflict.holder_id,
+                                        &step.step_key,
+                                    ) =>
                                 {
                                     // A predecessor attempt of THIS SAME logical step can still be
                                     // unwinding its temporary hold. That is a transient handoff, not
@@ -3537,6 +3537,25 @@ pub(crate) async fn enqueue_playbook_advance_in_tx(
     Ok(())
 }
 
+/// The temporary delegated-spawn owner is exactly `tmp:<step key>:<uuid-simple>`.
+/// Step keys themselves contain colons (`run:node:attempt`, and node ids may contain
+/// colons too), so classification must strip exactly one concrete lowercase-hex UUID
+/// suffix and compare the complete remainder. A prefix test would treat a longer,
+/// unrelated step key as the same logical step.
+fn is_same_step_temporary_lock_holder(holder_id: &str, step_key: &str) -> bool {
+    let Some(holder) = holder_id.strip_prefix("tmp:") else {
+        return false;
+    };
+    let Some((holder_step_key, uuid)) = holder.rsplit_once(':') else {
+        return false;
+    };
+    holder_step_key == step_key
+        && uuid.len() == 32
+        && uuid
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Parse a boot-scoped claim token `pbc:<boot>:<delivery>:<uuid>` into (boot, delivery).
 fn parse_claim_token(token: &str) -> Option<(&str, &str)> {
     let rest = token.strip_prefix("pbc:")?;
@@ -3630,6 +3649,42 @@ mod tests {
         RelationshipToParent, RuntimeInstructionsProfile, SuiDropletConfig,
     };
     use opensui_vault::RedactionRegistry;
+
+    #[test]
+    fn same_step_temporary_lock_holder_requires_exact_uuid_suffix() {
+        let uuid = "0123456789abcdef0123456789abcdef";
+        let step = "pbr_1:work:1";
+        assert!(is_same_step_temporary_lock_holder(
+            &format!("tmp:{step}:{uuid}"),
+            step
+        ));
+        assert!(!is_same_step_temporary_lock_holder(
+            &format!("tmp:{step}:2:{uuid}"),
+            step
+        ));
+        assert!(!is_same_step_temporary_lock_holder(
+            &format!("tmp:{step}:{uuid}x"),
+            step
+        ));
+        assert!(!is_same_step_temporary_lock_holder(
+            &format!("tmp:{step}:0123456789ABCDEF0123456789ABCDEF"),
+            step
+        ));
+        assert!(!is_same_step_temporary_lock_holder(
+            &format!("other:{step}:{uuid}"),
+            step
+        ));
+
+        let colon_node_step = "pbr_1:work:part:1";
+        assert!(is_same_step_temporary_lock_holder(
+            &format!("tmp:{colon_node_step}:{uuid}"),
+            colon_node_step
+        ));
+        assert!(!is_same_step_temporary_lock_holder(
+            &format!("tmp:{colon_node_step}:other:{uuid}"),
+            colon_node_step
+        ));
+    }
 
     #[test]
     fn redact_json_value_redacts_secret_shaped_object_keys() {

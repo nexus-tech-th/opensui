@@ -5326,7 +5326,7 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
         .unwrap();
 
     let step_key = format!("{run_id}:work:1");
-    let predecessor_holder = format!("tmp:{step_key}:predecessor-unwinding");
+    let predecessor_holder = format!("tmp:{step_key}:0123456789abcdef0123456789abcdef");
     let repo_key = tmp.path().to_string_lossy().to_string();
     engine
         .path_locks_for_test()
@@ -5409,6 +5409,66 @@ async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
     .unwrap();
     assert_ne!(statuses.0, "FAILED", "the transient same-step conflict must not fail the run");
     assert_eq!(statuses.1, "COMPLETED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playbook_prefixed_but_different_temp_lock_conflict_stays_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let (run_id, _agent, parent) =
+        start_gate_delegated_run(&engine, &db, &tmp, "prefix-conflict").await;
+    let step_key = format!("{run_id}:work:1");
+    // Under the old starts_with classifier this holder looked like the same step because
+    // it begins with `tmp:{step_key}:`. Exact parsing instead strips the UUID and leaves
+    // the DIFFERENT step key `{step_key}:2`, so the conflict must remain terminal/honest.
+    let different_holder = format!(
+        "tmp:{step_key}:2:0123456789abcdef0123456789abcdef"
+    );
+    let repo_key = tmp.path().to_string_lossy().to_string();
+    engine
+        .path_locks_for_test()
+        .acquire(&repo_key, &different_holder, &[".".to_string()])
+        .unwrap();
+
+    let effect: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING' AND json_extract(payload_json,'$.run_id')=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&effect)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let claim = db.claim_due_outbox_by_id(&effect).await.unwrap().unwrap();
+    engine.run_claimed_outbox_effect(&claim).await.unwrap();
+
+    let state: (String, String, Option<String>) = sqlx::query_as(
+        "SELECT status, json_extract(checkpoint_json,'$.node_states.work.status'), json_extract(checkpoint_json,'$.node_states.work.last_error') FROM playbook_runs WHERE id=?",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(state.0, "FAILED");
+    assert_eq!(state.1, "FAILED");
+    assert!(
+        state.2.as_deref().unwrap_or_default().contains("target path lock conflict"),
+        "different holders must keep the honest lock-conflict failure: {:?}",
+        state.2
+    );
+    let child_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id LIKE ?",
+    )
+    .bind(&parent.id)
+    .bind(format!("{run_id}:work:%"))
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(child_count, 0);
+    engine.path_locks_for_test().release(&repo_key, &different_holder);
 }
 
 #[tokio::test]
