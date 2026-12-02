@@ -1364,7 +1364,18 @@ async fn turn_timeout_sends_session_cancel_before_killing_child() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err}");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let log = read_jsonl(&log_path);
-    assert!(log.iter().any(|v| v.get("cancelled").is_some()));
+    // The client has already proved the cancel bytes were flushed before termination;
+    // the fake child still needs a scheduler quantum to read them and append its external
+    // witness. Poll that witness with a bounded deadline instead of baking in 100ms of
+    // load-sensitive wall-clock headroom. Because the child is already dead at this point,
+    // any witness that appears was necessarily written before the kill.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let log = read_jsonl(&log_path);
+        if log.iter().any(|v| v.get("cancelled").is_some()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "fake agent never observed session/cancel");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
