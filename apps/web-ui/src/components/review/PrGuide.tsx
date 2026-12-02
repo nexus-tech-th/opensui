@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -12,8 +12,9 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { WorkspaceContext } from '../../state/workspace';
 import { riskTone, type Tone } from '../../lib/status';
-import { cx } from '../../lib/utils';
+import { cx, sentenceCase } from '../../lib/utils';
 import type { ForgePrGuideDto } from '../../types/protocol';
 import { Markdown } from '../ui/Markdown';
 import { RiskBadge } from '../ui/primitives';
@@ -45,7 +46,7 @@ interface PrGuideProps {
   prRisk?: string;
   /** Parents inside the workspace pass their toast pipeline; direct component tests still render without a provider. */
   onNotice?: (message: string, tone?: NoticeTone) => void;
-  onRegenerated?: (guide: ForgePrGuideDto) => void;
+  onRegenerated?: (guide: ForgePrGuideDto, startedEpoch?: number) => void;
 }
 
 function errorMessage(error: unknown): string {
@@ -61,6 +62,8 @@ function embeddedGuide(receipt: unknown, prId: string): ForgePrGuideDto | null {
   const record = candidate as Record<string, unknown>;
   const base: ForgePrGuideDto = {
     pr_id: prId,
+    head_sha: '',
+    generation_seq: typeof record.generation_seq === 'number' ? record.generation_seq : (typeof root.generation_seq === 'number' ? root.generation_seq : null),
     summary: '',
     risk_level: 'unknown',
     estimated_review_seconds: 60,
@@ -378,18 +381,25 @@ function SuggestedPace({ seconds }: { seconds: number }) {
 
 /** The daemon's review walkthrough. Everything shown here came from the guide endpoint. */
 export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps) {
-  const [overrideGuide, setOverrideGuide] = useState<ForgePrGuideDto | null>(null);
+  // Null-tolerant: rendered inside the workspace provider in production, but standalone in
+  // component tests — outside a provider there is no world boundary to bind against.
+  const worldEpoch = useContext(WorkspaceContext)?.worldEpoch ?? (() => undefined);
   const [regenerating, setRegenerating] = useState(false);
   const [regenerateMessage, setRegenerateMessage] = useState<string | null>(null);
   const [regenerateFailed, setRegenerateFailed] = useState(false);
 
+  // Reset transient regeneration feedback only when a genuinely different guide arrives
+  // (another PR or head); a regenerated write updating this same guide must not wipe the
+  // message it just produced.
+  const guideIdentity = `${guide.pr_id}:${guide.head_sha ?? ''}`;
   useEffect(() => {
-    setOverrideGuide(null);
     setRegenerateMessage(null);
     setRegenerateFailed(false);
-  }, [guide]);
+  }, [guideIdentity]);
 
-  const displayedGuide = overrideGuide ?? guide;
+  // The cached guide is the single source of truth: regeneration writes through the workspace
+  // acceptance rule, so what is displayed is always exactly what a decision binds to.
+  const displayedGuide = guide;
   const view = useMemo(() => normalizePrGuide(displayedGuide), [displayedGuide]);
   const { risk, note } = reconcileRisk(view.evidence.riskLevel, prRisk);
 
@@ -398,6 +408,7 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
     setRegenerating(true);
     setRegenerateMessage(null);
     setRegenerateFailed(false);
+    const startedEpoch = worldEpoch();
     try {
       const receipt = await api.regeneratePrGuide(displayedGuide.pr_id);
       let refreshed = embeddedGuide(receipt, displayedGuide.pr_id);
@@ -409,10 +420,7 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
           refreshError = error;
         }
       }
-      if (refreshed) {
-        setOverrideGuide(refreshed);
-        onRegenerated?.(refreshed);
-      }
+      if (refreshed) onRegenerated?.(refreshed, startedEpoch);
       const status = refreshed
         ? normalizePrGuide(refreshed).evidence.status
         : receipt.has_diff_evidence && receipt.coverage_complete
@@ -508,7 +516,7 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
           <div className="mt-1.5 grid gap-1.5">
             {view.riskHeatmap.map((entry) => (
               <div key={`${entry.area}:${entry.risk}`} className="inset px-2.5 py-2 text-xs">
-                <span className="chip capitalize" data-tone={riskTone(entry.risk)}>{entry.risk}</span>{' '}
+                <span className="chip" data-tone={riskTone(entry.risk)}>{sentenceCase(entry.risk)}</span>{' '}
                 <b className="font-semibold text-ink">{entry.area}</b>
                 {entry.why && <span className="text-ink-2"> — {entry.why}</span>}
                 {entry.files.length > 0 && <div className="mt-1 font-mono text-[11px] break-all text-ink-3">{entry.files.join(', ')}</div>}
@@ -539,9 +547,9 @@ export function PrGuide({ guide, prRisk, onNotice, onRegenerated }: PrGuideProps
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" disabled={regenerating} onClick={() => void regenerate()} className="outline-button min-h-11">
             {regenerating ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
-            {regenerating ? 'Regenerating…' : 'Regenerate guide'}
+            {regenerating ? 'Recomputing…' : 'Recompute guide'}
           </button>
-          <span className="hint min-w-0 flex-1">Rebuilds the guide for the current head, then reloads the displayed evidence.</span>
+          <span className="hint min-w-0 flex-1">Runs a fresh analysis for the current head; use this when the guide looks wrong or incomplete.</span>
         </div>
         {regenerateMessage && (
           <p role={regenerateFailed ? 'alert' : 'status'} className={cx('mt-2 rounded-lg px-2.5 py-2 text-xs', regenerateFailed ? 'bg-bad-soft text-bad' : 'bg-sunken text-ink-2')}>

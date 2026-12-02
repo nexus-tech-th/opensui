@@ -2,14 +2,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::to_bytes;
-use axum::http::{Method, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use opensui_acp::{AcpRegistryManager, MockProviderAdapter, ProviderRegistry};
 use opensui_connect::{ConnectRepository, IdentityKeypair, NewConnectDevice};
 use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
 use opensui_protocol::*;
 use opensui_quota::{ProbeEvidence, QuotaSnapshot, QuotaUnit, QuotaWindow, QuotaWindowKind};
-use opensui_server::build_router;
+use opensui_server::build_router_with_web_dist;
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -90,7 +90,6 @@ async fn fixture() -> (
     )
     .unwrap();
     std::fs::write(dist.join("assets/app.js"), "window.opensuiTestPwa=true;").unwrap();
-    std::env::set_var("OPENSUI_WEB_DIST", &dist);
     std::env::set_var(
         "OPENSUI_DAEMON_TOKEN",
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -117,7 +116,9 @@ async fn fixture() -> (
             .allow_insecure_loopback_for_tests(),
     );
     engine.attach_acp_registry(acp_manager);
-    let router = build_router(Arc::clone(&engine));
+    // The dist path is passed explicitly: a process-global OPENSUI_WEB_DIST races when
+    // parallel tests drop their TempDirs at different times.
+    let router = build_router_with_web_dist(Arc::clone(&engine), Some(dist));
     (tmp, engine, router, canary)
 }
 
@@ -712,4 +713,218 @@ async fn acp_registry_control_plane_is_authenticated_and_wires_catalog_install_u
     assert!(sweep["updated"].is_u64());
     assert!(sweep["skipped"].is_u64());
     assert!(sweep["failed"].is_u64());
+}
+
+#[tokio::test]
+async fn review_evidence_conflicts_are_structured_and_honest_at_http() {
+    let (_tmp, _engine, router, _canary) = fixture().await;
+    let pr = {
+        let (status, text, value) = request(
+            &router,
+            Method::POST,
+            "/api/forge/prs",
+            Some(json!({
+                "repo":"nexus-tech-th/opensui", "number":77,
+                "title":"Evidence conflict honesty",
+                "body":"body",
+                "branch":"evidence/honesty", "head_sha":"abc123",
+                "files":[{"path":"src/lib.rs","additions":3,"deletions":1}]
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        value
+    };
+    let pr_id = pr["id"].as_str().unwrap().to_string();
+    // Generate a guide row so genuine evidence exists.
+    let guide = {
+        let (status, text, value) = request(&router, Method::GET, &format!("/api/forge/prs/{pr_id}/guide"), None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        value
+    };
+    let guide_id = guide["guide_id"].as_str().expect("the guide DTO exposes its row id").to_string();
+    let seq = guide["generation_seq"].as_i64().unwrap();
+
+    // seq without guide_id is half-evidence: structured rejection, honest reason, no write.
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","guide_generation_seq":seq})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(value["error"], "forge_pr_review_evidence_conflict");
+    assert_eq!(value["reason"], "guide_evidence_incomplete");
+    assert!(value["message"].as_str().unwrap().contains("evidence"), "honest copy, not head-movement: {text}");
+    assert!(value.get("expected_head_sha").is_none(), "no head-conflict dressing on evidence conflicts");
+
+    // guide_id without seq is likewise half-evidence.
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","guide_id":guide_id})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(value["reason"], "guide_evidence_incomplete");
+
+    // A foreign row id with an otherwise matching triple is a guide_id_mismatch.
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","guide_generation_seq":seq,"guide_id":"prg-foreign"})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(value["error"], "forge_pr_review_evidence_conflict");
+    assert_eq!(value["reason"], "guide_id_mismatch");
+
+    // The genuine pair is accepted, proving the rejection was exact rather than obstructive.
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","guide_generation_seq":seq,"guide_id":guide_id})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(value["status"], "approved");
+}
+
+#[tokio::test]
+async fn session_mint_enforces_the_expected_boot_id_before_creating_anything() {
+    let (_tmp, _engine, router, _canary) = fixture().await;
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Learn the daemon's own boot id from any stamped response.
+    let probe = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/health")
+                .header("host", "127.0.0.1:4310")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let boot_id = probe
+        .headers()
+        .get("x-opensui-boot-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("every response is stamped")
+        .to_string();
+
+    // A mismatched expected boot id: 409 auth_world_mismatch, no session, no Set-Cookie.
+    let mismatched = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-opensui-expected-boot-id", "boot-from-a-dead-world")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatched.status(), StatusCode::CONFLICT);
+    assert!(
+        mismatched.headers().get(header::SET_COOKIE).is_none(),
+        "a world-mismatched mint must never set a cookie"
+    );
+    let body = to_bytes(mismatched.into_body(), usize::MAX).await.unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"], "auth_world_mismatch");
+
+    // No session exists for it — counted directly, not merely inferred from a probe.
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM browser_sessions")
+        .fetch_one(_engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "the mismatched mint created zero browser_sessions rows");
+
+    // A matching expected boot id mints exactly as today, cookie included.
+    let matching = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-opensui-expected-boot-id", boot_id.as_str())
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matching.status(), StatusCode::OK);
+    assert!(matching.headers().get(header::SET_COOKIE).is_some());
+
+    // And no header at all — first contact — is unchanged.
+    let absent = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::OK);
+}
+
+
+#[tokio::test]
+async fn tauri_preflight_allows_the_complete_mint_header_set() {
+    let (_tmp, _engine, router, _canary) = fixture().await;
+    // The desktop app's session mint carries every one of these once a world is accepted;
+    // a single missing entry in allow-headers makes the browser block the preflighted POST
+    // and desktop bootstrap/unlock break on a healthy daemon.
+    let preflight = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .header("origin", "http://tauri.localhost")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "authorization, content-type, x-opensui-token, x-opensui-csrf, x-opensui-expected-boot-id, x-idempotency-key",
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    let allowed = preflight
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // The complete inventory of custom client request headers; x-opensui-boot-id is
+    // response-only and needs no entry.
+    for required in [
+        "authorization",
+        "content-type",
+        "x-opensui-token",
+        "x-opensui-csrf",
+        "x-opensui-expected-boot-id",
+        "x-idempotency-key",
+    ] {
+        assert!(
+            allowed.split(',').map(|h| h.trim()).any(|h| h == required),
+            "preflight must allow {required}; got: {allowed}"
+        );
+    }
 }

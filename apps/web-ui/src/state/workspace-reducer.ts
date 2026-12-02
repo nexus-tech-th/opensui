@@ -1,4 +1,5 @@
 import { readChoice, readStringList } from '../lib/prefs';
+import { shouldReplaceCachedGuide } from '../lib/pr-guide-head';
 import { isoNow } from '../lib/utils';
 import { normalizeMissionSummary } from '../lib/wire';
 import { parseDevicePairingContext } from '../lib/pairing';
@@ -29,6 +30,7 @@ import {
   pickSelection,
   type PanelErrors,
   type PanelKey,
+  type PanelMutationEpochs,
   type WorkspaceHydrationResult,
   type WorkspaceSnapshot,
 } from './workspace-data';
@@ -115,7 +117,11 @@ export interface WorkspaceState {
   quotaCosts: WorkspaceSnapshot['quotaCosts'];
   knowledgeDirectives: WorkspaceSnapshot['knowledgeDirectives'];
   forgePrs: WorkspaceSnapshot['forgePrs'];
+  /** Local mutation generations used to keep older overlapping panel reads from winning. */
+  panelMutationEpochs: PanelMutationEpochs;
   prGuidesById: Record<string, ForgePrGuideDto>;
+  /** PR ids with an in-flight evidence load chain, so refresh actions can show progress instead of stacking requests. */
+  prGuideLoadsInFlightById: Record<string, number>;
   sandboxCapabilities: WorkspaceSnapshot['sandboxCapabilities'];
   connectDevices: ConnectDeviceDto[];
   panelErrors: PanelErrors;
@@ -156,12 +162,12 @@ export interface WorkspaceState {
 }
 
 export type Action =
-  | { type: 'hydrate'; result: WorkspaceHydrationResult }
+  | { type: 'hydrate'; result: WorkspaceHydrationResult; resetGuides?: boolean }
   | { type: 'daemon-unreachable' }
   | { type: 'set-refreshing'; refreshing: boolean }
   | { type: 'live-socket'; status: LiveSocketState }
   | { type: 'panel-retrying'; panel: PanelKey; retrying: boolean }
-  | { type: 'panel-loaded'; panel: PanelKey; data: Partial<WorkspaceSnapshot> }
+  | { type: 'panel-loaded'; panel: PanelKey; data: Partial<WorkspaceSnapshot>; mutationEpoch?: number }
   | { type: 'panel-failed'; panel: PanelKey; error: string }
   | { type: 'thread-loading'; threadId: string }
   | { type: 'thread-loaded'; threadId: string; messages: ThreadMessage[]; delegations: DelegatedTask[] | null }
@@ -216,8 +222,11 @@ export type Action =
   | { type: 'set-connect-devices'; devices: ConnectDeviceDto[] }
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
-  | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
-  | { type: 'update-pr-status'; prId: string; status: string }
+    | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
+  | { type: 'guide-world-reset' }
+  | { type: 'pr-guide-load-started'; prId: string; epoch: number }
+  | { type: 'pr-guide-load-finished'; prId: string; epoch: number }
+  | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; mutationEpoch?: number }
   | { type: 'ws-event'; event: WsServerEvent }
   | { type: 'pairing-outcome'; outcome: ConnectPairingOutcomeDto };
 
@@ -248,7 +257,9 @@ export function createInitialWorkspaceState(): WorkspaceState {
     quotaCosts: null,
     knowledgeDirectives: [],
     forgePrs: [],
+    panelMutationEpochs: {},
     prGuidesById: {},
+    prGuideLoadsInFlightById: {},
     sandboxCapabilities: null,
     connectDevices: [],
     panelErrors: {},
@@ -383,10 +394,20 @@ function removeAttention(state: WorkspaceState, attentionId: string): WorkspaceS
   return { ...state, vaultReceipts, attention: state.attention.filter((item) => item.id !== attentionId) };
 }
 
-function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): WorkspaceState {
-  const { snapshot, mode } = result;
-  const selection = pickSelection(snapshot, state.selectedAgentId, state.selectedThreadId);
+function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult, resetGuides = false): WorkspaceState {
+  const { snapshot: fetchedSnapshot, mode } = result;
   const sameWorld = state.connectionMode === mode;
+  const snapshot = { ...fetchedSnapshot };
+  const canReconcileMutations = sameWorld || state.connectionMode === 'connecting';
+  if (
+    canReconcileMutations
+    && (state.panelMutationEpochs.forge ?? 0) !== (result.mutationEpochs.forge ?? 0)
+  ) {
+    // This read began before a successful local review mutation. Keep the newer local
+    // decision instead of letting the overlapping pre-mutation response restore it.
+    snapshot.forgePrs = state.forgePrs;
+  }
+  const selection = pickSelection(snapshot, state.selectedAgentId, state.selectedThreadId);
   const threadStatus: Record<string, ThreadLoadState> = {};
   const messagesByThread = { ...snapshot.messagesByThread };
   let pendingSends = sameWorld ? state.pendingSends : [];
@@ -405,8 +426,11 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     ...state,
     ...snapshot,
     messagesByThread,
-    // Demo artefacts must not survive a switch to the live daemon, and vice versa.
-    prGuidesById: sameWorld ? state.prGuidesById : {},
+    // Demo artefacts must not survive a switch to the live daemon, and vice versa. A
+    // reconnect or silently replaced auth session is equally a guide-cache boundary even
+    // though the mode never changed: the evidence and its in-flight markers both reset.
+    prGuidesById: sameWorld && !resetGuides ? state.prGuidesById : {},
+    prGuideLoadsInFlightById: sameWorld && !resetGuides ? state.prGuideLoadsInFlightById : {},
     activePairing: samePairingWorld ? state.activePairing : null,
     pairingPollError: samePairingWorld ? state.pairingPollError : null,
     pairingPollRetryNonce: samePairingWorld ? state.pairingPollRetryNonce : 0,
@@ -429,6 +453,7 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     studioDirty: studioOpen ? state.studioDirty : false,
     studioCloseGuardOpen: studioOpen ? state.studioCloseGuardOpen : false,
     pendingStudioCloseHash: studioOpen ? state.pendingStudioCloseHash : null,
+    panelMutationEpochs: sameWorld ? state.panelMutationEpochs : {},
   };
 }
 
@@ -446,7 +471,7 @@ function upgradeEndedPairingIfTrusted(state: WorkspaceState, devices: ConnectDev
 export function workspaceReducer(state: WorkspaceState, action: Action): WorkspaceState {
   switch (action.type) {
     case 'hydrate':
-      return hydrate(state, action.result);
+      return hydrate(state, action.result, Boolean(action.resetGuides));
     case 'daemon-unreachable':
       return {
         ...state,
@@ -462,6 +487,10 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       return { ...state, retryingPanels: { ...state.retryingPanels, [action.panel]: action.retrying } };
     case 'panel-loaded': {
       if (state.connectionMode === 'locked') return state;
+      if (
+        action.mutationEpoch !== undefined
+        && action.mutationEpoch !== (state.panelMutationEpochs[action.panel] ?? 0)
+      ) return state;
       const { [action.panel]: _cleared, ...panelErrors } = state.panelErrors;
       const next = { ...state, ...action.data, panelErrors };
       if (action.panel !== 'agents' && action.panel !== 'threads') return next;
@@ -722,13 +751,44 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           device.device_id === action.deviceId ? { ...device, revoked: true } : device,
         ),
       };
-    case 'set-pr-guide':
+    case 'set-pr-guide': {
+      // Evidence is ordered by the server's generated_at, never by client arrival timing, so a
+      // stale in-flight read can never overwrite newer (for example regenerated) evidence.
+      const canonicalHead = state.forgePrs.find((pr) => pr.id === action.guide.pr_id)?.head_sha;
+      if (!shouldReplaceCachedGuide(state.prGuidesById[action.guide.pr_id], action.guide, canonicalHead)) return state;
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
-    case 'update-pr-status':
+    }
+    case 'guide-world-reset':
+      // A provable world change (server boot id) or explicit auth transition: evidence and
+      // in-flight markers from the dead world are void the moment the boundary is known —
+      // never deferred to the next hydration.
+      return { ...state, prGuidesById: {}, prGuideLoadsInFlightById: {} };
+    case 'pr-guide-load-started':
+      return { ...state, prGuideLoadsInFlightById: { ...state.prGuideLoadsInFlightById, [action.prId]: action.epoch } };
+    case 'pr-guide-load-finished': {
+      // A load that started before a world reset never clears the new world's in-flight flag.
+      if (state.prGuideLoadsInFlightById[action.prId] !== action.epoch) return state;
+      const rest = { ...state.prGuideLoadsInFlightById };
+      delete rest[action.prId];
+      return { ...state, prGuideLoadsInFlightById: rest };
+    }
+    case 'update-pr-review-decision': {
+      const forgeEpoch = action.mutationEpoch ?? ((state.panelMutationEpochs.forge ?? 0) + 1);
       return {
         ...state,
-        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId ? { ...pr, status: action.status } : pr)),
+        forgePrs: state.forgePrs.map((pr) => (pr.id === action.prId
+          ? {
+              ...pr,
+              owner_review_decision: action.reviewDecision,
+              owner_reviewed_head_sha: action.ownerReviewedHeadSha === undefined
+                ? pr.head_sha ?? null
+                : action.ownerReviewedHeadSha,
+              owner_reviewed_at: action.ownerReviewedAt ?? null,
+            }
+          : pr)),
+        panelMutationEpochs: { ...state.panelMutationEpochs, forge: forgeEpoch },
       };
+    }
     case 'pairing-outcome':
       return reduceRecoveredPairingOutcome(state, action.outcome);
     case 'ws-event':

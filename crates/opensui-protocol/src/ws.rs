@@ -10,6 +10,13 @@ use crate::thread::{ContextWindowSnapshot, Thread, ThreadMessage, TurnCheckpoint
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export)]
 pub enum WsServerEvent {
+    /// The first event every websocket sends after it opens. The boot id is a random UUID
+    /// generated once per daemon process start: a client that observes it change is provably
+    /// talking to a different daemon world (restart, restore, or replacement at the same
+    /// endpoint) and must treat every ordering fact the old world vouched for as void.
+    ServerHello {
+        boot_id: String,
+    },
     AgentStatusChanged {
         agent_id: String,
         status: AgentStatus,

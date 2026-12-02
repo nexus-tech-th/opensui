@@ -310,6 +310,8 @@ export interface TurnCheckpoint {
 }
 
 export type WsServerEvent =
+  /** First frame every websocket sends after opening: the daemon's per-process boot identity. */
+  | { type: 'server_hello'; boot_id: string }
   | { type: 'agent_status_changed'; agent_id: string; status: AgentStatus; active_children: number }
   | { type: 'thread_state_changed'; thread_id: string; work_state: WorkState; context: ContextWindowSnapshot }
   | { type: 'token_delta'; thread_id: string; message_id: string; delta: string }
@@ -783,6 +785,13 @@ export interface ForgePrSummaryDto {
   title: string;
   branch: string;
   status: string;
+  head_sha: string | null;
+  /** Newest guide generation the server has stored for this PR's current head (0 = none). */
+  latest_guide_seq: number;
+  review_decision: string | null;
+  owner_review_decision: string | null;
+  owner_reviewed_head_sha: string | null;
+  owner_reviewed_at: string | null;
   checks_state: string;
   risk_level: string;
   estimated_review_seconds: number;
@@ -798,7 +807,17 @@ export interface ForgePrWalkthroughStepDto {
 }
 
 export interface ForgePrGuideDto {
+  /** Server-side row identity of this exact guide: decisions are bound to it as defense in
+   *  depth, so evidence from a different daemon database can never be acted on even if
+   *  client-side world detection ever misses a case. */
+  guide_id?: string;
   pr_id: string;
+  head_sha: string;
+  /** Server-side generation ordering signal: a regeneration always carries a newer generated_at. */
+  generated_at?: string | null;
+  /** Monotonic per-PR generation sequence reserved by the server before generation starts. */
+  generation_seq?: number | null;
+  guide_version?: number;
   summary: string;
   risk_level: string;
   estimated_review_seconds: number;
@@ -904,12 +923,25 @@ export type ForgeReviewDecision = 'approve' | 'request_changes';
 export interface ForgeReviewRequest {
   decision: ForgeReviewDecision;
   comment?: string;
+  /** Head rendered to the reviewer; null when the card itself had no verifiable head. */
+  expected_head_sha?: string | null;
+  /** Generation of the guide displayed when the decision was made; the server verifies it
+   *  belongs to the PR's current head inside the decision transaction and rejects with a
+   *  structured 409 otherwise, writing nothing. Omitted for card-only decisions. */
+  guide_generation_seq?: number;
+  /** Row identity of the rendered guide, verified inside the decision transaction against this
+   *  daemon's own database — a matching (pr, seq, head) triple with a foreign row id writes
+   *  nothing. */
+  guide_id?: string;
 }
 
 export interface ForgeReviewResponse {
   pr_id: string;
   decision: ForgeReviewDecision;
   status: string;
+  owner_review_decision: string | null;
+  owner_reviewed_head_sha: string | null;
+  owner_reviewed_at: string | null;
 }
 
 export interface UpdateAgentRequest {

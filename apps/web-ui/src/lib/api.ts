@@ -136,6 +136,7 @@ import {
   isExplicitlyLocked,
   setExplicitlyLocked,
   setSessionToken,
+  currentSessionToken,
   type ApiRuntimeConfig,
 } from './runtime-config';
 import { isTauriRuntime } from './tauri';
@@ -153,6 +154,9 @@ export class ApiError extends Error {
     this.name = 'ApiError';
   }
 
+  /** The server's structured `error` code, when the body carried one. */
+  public code: string | null = null;
+
   get unauthorized(): boolean {
     return this.status === 401 || this.status === 403;
   }
@@ -165,12 +169,14 @@ export function isUnauthorizedError(error: unknown): boolean {
 const MAX_ERROR_LENGTH = 400;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-function readErrorMessage(body: string, status: number, statusText: string, redactSecrets?: string[]): string {
+function readErrorDetails(body: string, status: number, statusText: string, redactSecrets?: string[]): { message: string; code: string | null } {
+  let code: string | null = null;
   let message = body;
   try {
     const parsed = JSON.parse(body) as { message?: unknown; error?: unknown };
     const candidate = typeof parsed.message === 'string' ? parsed.message : parsed.error;
     if (typeof candidate === 'string') message = candidate === 'not_found' ? 'Not found on this daemon' : candidate;
+    if (typeof parsed.error === 'string') code = parsed.error;
   } catch {
     // Plain-text error bodies are used as they are.
   }
@@ -181,7 +187,7 @@ function readErrorMessage(body: string, status: number, statusText: string, reda
       cleaned = scrubSecret(cleaned, secret);
     }
   }
-  return cleaned.slice(0, MAX_ERROR_LENGTH);
+  return { message: cleaned.slice(0, MAX_ERROR_LENGTH), code };
 }
 
 function opaqueSecretError(status: number, fallback: string): ApiError {
@@ -213,13 +219,226 @@ let authMemory: AuthSessionMemory | null = null;
 /** True only after the cookie has been observed on an authenticated probe. */
 let preferCookieSession = false;
 let authBootstrap: Promise<AuthSessionStatusDto> | null = null;
+// The daemon boot id is the server's own per-process identity, stamped on every HTTP response
+// and in the first websocket frame. The first id observed only initializes tracking; every later
+// CHANGE is provably a different daemon world (restart, restore, or replacement at the same
+// endpoint) and is reported to subscribers synchronously — before the carrying response reaches
+// its caller — so stale-world completions are dead on arrival.
+// World acceptance is generation-bound: every request captures the generation it started in,
+// and only a response whose request started in the CURRENTLY accepted generation may prove a new
+// boundary. A late old-world response (a straggler overlapping the transition) drains as dead
+// instead of dragging the client backwards through alternating worlds.
+let acceptedBootId: string | null = null;
+let worldGeneration = 0;
+// Whether this client has completed API contact with a headerless (pre-boot-id) daemon. The
+// first boot id appearing after such contact is itself the first proof of a process-world
+// change — treating it as benign initialization would pin pre-boot foreign evidence forever.
+let contactedHeaderlessDaemon = false;
+// Flap protection: genuinely alternating worlds (multi-daemon routing, restore loops) must
+// degrade visibly instead of hydrating on every response.
+const FLAP_WINDOW_MS = 30_000;
+const FLAP_MAX_BOUNDARIES = 3;
+let boundaryTimestamps: number[] = [];
+// The quiet window runs from the last boundary EVIDENCE — accepted or refused — so continuous
+// flapping can never rediscover acceptance every 30 seconds.
+let lastBoundaryEvidenceAt = 0;
+let bootWorldDegraded = false;
+let degradedExitTimer: ReturnType<typeof setTimeout> | null = null;
+const bootIdListeners = new Set<(bootId: string) => void>();
+const flapListeners = new Set<(degraded: boolean) => void>();
+
+function scheduleDegradedExit(): void {
+  if (degradedExitTimer) clearTimeout(degradedExitTimer);
+  const remaining = Math.max(FLAP_WINDOW_MS - (Date.now() - lastBoundaryEvidenceAt), 50);
+  degradedExitTimer = setTimeout(() => {
+    if (Date.now() - lastBoundaryEvidenceAt >= FLAP_WINDOW_MS) {
+      // A full quiet interval with zero boundary evidence: the world has visibly stabilized.
+      bootWorldDegraded = false;
+      boundaryTimestamps = [];
+      degradedExitTimer = null;
+      for (const listener of [...flapListeners]) listener(false);
+    } else {
+      scheduleDegradedExit();
+    }
+  }, remaining);
+}
+
+function enterDegradedFlapState(): void {
+  if (!bootWorldDegraded) {
+    bootWorldDegraded = true;
+    for (const listener of [...flapListeners]) listener(true);
+  }
+  scheduleDegradedExit();
+}
+
+/** Visible degraded state for alternating boot worlds. Entry and exit are explicit: the state
+ *  clears only after a full quiet interval with no boundary evidence, with a visible recovery. */
+export function isBootWorldDegraded(): boolean {
+  return bootWorldDegraded;
+}
+
+export function subscribeBootWorldDegraded(listener: (degraded: boolean) => void): () => void {
+  flapListeners.add(listener);
+  return () => flapListeners.delete(listener);
+}
+
+
+export function getAcceptedBootId(): string | null {
+  return acceptedBootId;
+}
+
+function tryAcceptBoundary(nextBootId: string | null): boolean {
+  const now = Date.now();
+  boundaryTimestamps = boundaryTimestamps.filter((t) => now - t < FLAP_WINDOW_MS);
+  // Refused evidence restarts the quiet window exactly like accepted evidence.
+  lastBoundaryEvidenceAt = now;
+  if (bootWorldDegraded) return false;
+  if (boundaryTimestamps.length >= FLAP_MAX_BOUNDARIES) {
+    // Too many world transitions too fast: refuse further boundary evidence rather than
+    // hydrating on every response. The last accepted world remains in force.
+    enterDegradedFlapState();
+    return false;
+  }
+  boundaryTimestamps.push(now);
+  acceptedBootId = nextBootId;
+  if (nextBootId === null) contactedHeaderlessDaemon = true;
+  worldGeneration += 1;
+  // Every in-flight auth operation belongs to the dead world. Ordering matters: abort the
+  // generation's fetches first so a late response and its Set-Cookie can never be processed,
+  // then reject every queued and in-flight waiter synchronously — nothing may hang — and only
+  // then drop the shared bootstrap memo so the next hydration probes the NEW world's truth.
+  abandonAuthOperationsAtBoundary();
+  authBootstrap = null;
+  for (const listener of [...bootIdListeners]) listener(nextBootId ?? 'headerless');
+  return true;
+}
+
+/** Evaluate the boot evidence of one response. The hard rule: a response whose boot id
+ * conflicts with the currently accepted world is NEVER delivered to a caller — unless that same
+ * response is itself the accepted proof of a new world (in which case every pre-boundary caller
+ * is already epoch-dead). This applies in normal and degraded modes alike, so foreign data can
+ * never reach hydration, panels, guide caches, or mutations. */
+function observeBootEvidence(rawBootId: string | null | undefined, requestGeneration: number): 'deliver' | 'world-mismatch' {
+  const clean = typeof rawBootId === 'string' && rawBootId.trim() ? rawBootId.trim() : null;
+  const initialized = acceptedBootId !== null || contactedHeaderlessDaemon;
+  if (!initialized) {
+    // First contact of this client: no accepted world exists yet, so nothing can conflict. A
+    // headerless daemon initializes the headerless world; a boot-capable one initializes
+    // tracking — there is no earlier world to protect.
+    if (clean === null) contactedHeaderlessDaemon = true;
+    else acceptedBootId = clean;
+    return 'deliver';
+  }
+  const matchesAccepted = acceptedBootId !== null ? clean === acceptedBootId : clean === null;
+  if (matchesAccepted) return 'deliver';
+  // The response conflicts with the accepted world. It may prove a boundary only when its
+  // request started in the currently accepted generation; a response to a pre-boundary request
+  // is dead straggler evidence and can never move the client anywhere.
+  if (requestGeneration !== worldGeneration) return 'world-mismatch';
+  return tryAcceptBoundary(clean) ? 'deliver' : 'world-mismatch';
+}
+
+export function reportDaemonBootId(bootId: string | null | undefined): void {
+  // Direct reports (websocket hellos) are only meaningful when fresh; callers pass the
+  // connection's own generation through reportDaemonBootIdAtGeneration when binding matters.
+  observeBootEvidence(bootId, worldGeneration);
+}
+
+/** Generation-bound variant for evidence whose freshness is tied to when its exchange began —
+ * a websocket handshake captured at connection initiation. Stale-generation evidence is dead
+ * on arrival and can never drag the client backwards. */
+export function reportDaemonBootIdAtGeneration(bootId: string | null | undefined, generation: number): void {
+  observeBootEvidence(bootId, generation);
+}
+
+export function getWorldGeneration(): number {
+  return worldGeneration;
+}
+
+export function subscribeBootIdChange(listener: (bootId: string) => void): () => void {
+  bootIdListeners.add(listener);
+  return () => bootIdListeners.delete(listener);
+}
+
+// Test isolation: each installed fake daemon is a fresh process whose first contact must
+// initialize tracking rather than look like a world change carried over from the last test.
+export function resetBootIdTracking(): void {
+  acceptedBootId = null;
+  worldGeneration = 0;
+  contactedHeaderlessDaemon = false;
+  boundaryTimestamps = [];
+  lastBoundaryEvidenceAt = 0;
+  bootWorldDegraded = false;
+  if (degradedExitTimer) clearTimeout(degradedExitTimer);
+  degradedExitTimer = null;
+}
 let authOperationQueue: Promise<void> = Promise.resolve();
 const unauthorizedListeners = new Set<() => void>();
 
-function enqueueAuthOperation<T>(operation: () => Promise<T>): Promise<T> {
-  const run = authOperationQueue.then(operation, operation);
-  authOperationQueue = run.then(() => undefined, () => undefined);
-  return run;
+type AuthQueueEntry = { abandon: (error: Error) => void };
+const liveAuthEntries = new Set<AuthQueueEntry>();
+const generationAuthControllers = new Map<number, AbortController>();
+
+function authControllerForGeneration(generation: number): AbortController {
+  let controller = generationAuthControllers.get(generation);
+  if (!controller) {
+    controller = new AbortController();
+    generationAuthControllers.set(generation, controller);
+  }
+  return controller;
+}
+
+/** Auth operations are world-scoped and cancellable. Every operation is bound to the world
+ * generation at enqueue time and carries that generation's AbortSignal into its fetches. The
+ * serial chain advances when an entry SETTLES for any reason — completion, failure, or
+ * abandonment at a world boundary — never when its underlying dead-world fetch happens to
+ * return, so a blackholed pre-boundary operation can never jam the queue. Abandonment rejects
+ * the caller immediately; if a transport cannot be aborted (a non-fetch Tauri path, say), the
+ * operation's late completion is discarded by the settled guard without touching caller state,
+ * and the operation bodies re-check `signal.aborted` before mutating any auth state. */
+function enqueueAuthOperation<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const generation = worldGeneration;
+  const controller = authControllerForGeneration(generation);
+  let abandonFn: (error: Error) => void = () => undefined;
+  const entry: AuthQueueEntry = { abandon: (error) => abandonFn(error) };
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let releaseChain!: () => void;
+    const chainReleaser = new Promise<void>((release) => { releaseChain = release; });
+    const settle = (complete: () => void) => {
+      if (settled) return;
+      settled = true;
+      liveAuthEntries.delete(entry);
+      releaseChain();
+      complete();
+    };
+    abandonFn = (error) => settle(() => reject(error));
+    liveAuthEntries.add(entry);
+    const start = async () => {
+      if (settled) return; // abandoned while still queued: never starts
+      try {
+        const value = await operation(controller.signal);
+        settle(() => resolve(value));
+      } catch (error) {
+        settle(() => reject(error instanceof Error ? error : new Error(String(error))));
+      }
+    };
+    const turn = authOperationQueue.then(start, start);
+    authOperationQueue = chainReleaser;
+    void turn;
+  });
+}
+
+/** Accepted boundary, auth teardown: (a) abort every live generation controller so in-flight
+ * auth fetches are cancelled and a late response — and its Set-Cookie — can never be processed;
+ * (b) reject every queued and in-flight waiter with the typed world-mismatch error, so nothing
+ * hangs and every waiter settles synchronously at the boundary; (c) the bootstrap memo is
+ * dropped by the caller. No queue swap is needed or permitted: the chain releases itself as
+ * each entry settles. */
+function abandonAuthOperationsAtBoundary() {
+  for (const controller of generationAuthControllers.values()) controller.abort();
+  generationAuthControllers.clear();
+  for (const entry of [...liveAuthEntries]) entry.abandon(new WorldMismatchError());
 }
 
 function emitUnauthorized(): void {
@@ -258,6 +477,17 @@ function csrfHeaderName(): 'x-opensui-csrf' {
   return 'x-opensui-csrf';
 }
 
+/** A response whose boot id conflicts with the accepted daemon world was never delivered.
+ *  Foreign-world bytes must not reach hydration, panels, guide caches, or mutations — in
+ *  normal operation this only races a boundary; in the degraded flap state it is the visible
+ *  proof that unauthenticated-by-boot-id data is genuinely paused. */
+export class WorldMismatchError extends ApiError {
+  constructor() {
+    super('The daemon world changed underneath this request', 490);
+    this.name = 'WorldMismatchError';
+  }
+}
+
 interface SendOptions {
   skipAuthorization?: boolean;
   idempotencyKey?: string;
@@ -267,6 +497,8 @@ interface SendOptions {
   redactSecrets?: string[];
   /** Background pollers can observe auth failure without triggering a workspace-wide hydration. */
   suppressAuthFailure?: boolean;
+  /** World-scoped cancellation: auth operations carry their generation's abort signal. */
+  signal?: AbortSignal;
 }
 
 async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, options: SendOptions = {}): Promise<Response> {
@@ -282,8 +514,35 @@ async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, 
   if (options.idempotencyKey) headers['x-idempotency-key'] = options.idempotencyKey;
   try {
     // Cross-origin Tauri uses its memory-only bearer fallback and must not depend on credentialed CORS.
-    return await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include' });
-  } catch {
+    // Bind this request to the world generation it starts in: only a response to a request
+    // initiated in the currently accepted world may prove a boundary. Late stragglers from a
+    // dead world are drained by the generation check inside observeBootEvidence. Read requests
+    // retry through mismatches within a tight bound: in a flapping world every other response
+    // belongs to the accepted world, so a bounded retry converges — while persistent foreign
+    // routing still fails closed. Mutations never retry: whether they applied server-side is
+    // unknowable, and re-execution is the worse outcome.
+    const readOnly = !MUTATING_METHODS.has(method);
+    const maxAttempts = readOnly ? 3 : 1;
+    for (let attempt = 1; ; attempt += 1) {
+      const requestGeneration = worldGeneration;
+      let response: Response;
+      try {
+        response = await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include', signal: options.signal ?? init?.signal ?? null });
+      } catch {
+        if (attempt === maxAttempts) throw new ApiError('Cannot reach the OpenSUI daemon', 0);
+        continue;
+      }
+      // Every response is world evidence, evaluated synchronously before this response's body
+      // ever reaches its caller — so the boundary a changed boot id triggers makes stale-world
+      // completions dead on arrival.
+      const verdict = observeBootEvidence(response.headers.get('x-opensui-boot-id'), requestGeneration);
+      if (verdict === 'deliver') return response;
+      if (attempt === maxAttempts) throw new WorldMismatchError();
+    }
+  } catch (error) {
+    // Typed failures — world mismatch, unreachable daemon — must survive with their identity:
+    // callers and the workspace treat them very differently from each other.
+    if (error instanceof ApiError) throw error;
     throw new ApiError('Cannot reach the OpenSUI daemon', 0);
   }
 }
@@ -315,10 +574,13 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
         }
       })()
     );
-    const message = options.suppressErrorBody
-      ? `Request failed (HTTP ${response.status})`
-      : readErrorMessage(body, response.status, response.statusText, options.redactSecrets);
-    const error = new ApiError(message, response.status);
+    // The error code belongs to THIS response alone: a suppressed body is never parsed, so no
+    // stale code from an unrelated earlier request can leak into this error.
+    const details = options.suppressErrorBody
+      ? { message: `Request failed (HTTP ${response.status})`, code: null }
+      : readErrorDetails(body, response.status, response.statusText, options.redactSecrets);
+    const error = new ApiError(details.message, response.status);
+    error.code = details.code;
     if (error.status === 401 || csrfRejected) {
       // A later central rehydrate must probe the daemon again rather than reusing stale auth memory
       // or a rejected memory-only bearer token. Ordinary permission/scope 403s are operation
@@ -588,15 +850,21 @@ function applySessionDto(dto: { session_id?: string | null; csrf_token?: string 
   };
 }
 
-async function readAuthSession(): Promise<AuthSessionStatusDto> {
+async function readAuthSession(signal?: AbortSignal): Promise<AuthSessionStatusDto> {
   try {
-    return await request<AuthSessionStatusDto>('/api/auth/session', undefined, { skipAuthorization: true });
+    return await request<AuthSessionStatusDto>('/api/auth/session', undefined, { skipAuthorization: true, signal });
   } catch (error) {
     // Older daemons only implement `/api/auth/status`. Unknown auth endpoints are auth-gated on
     // current mainline, so unauthenticated probes can produce 401 before routing ever yields 404/405.
     if (!(error instanceof ApiError) || ![401, 403, 404, 405].includes(error.status)) throw error;
-    return await request<AuthSessionStatusDto>('/api/auth/status', undefined, { skipAuthorization: true });
+    return await request<AuthSessionStatusDto>('/api/auth/status', undefined, { skipAuthorization: true, signal });
   }
+}
+
+function throwIfAuthWorldAbandoned(signal: AbortSignal): void {
+  // A transport that cannot be aborted still settles here: the late result is discarded without
+  // touching auth state, exactly as if the fetch itself had been cancelled.
+  if (signal.aborted) throw new WorldMismatchError();
 }
 
 /**
@@ -605,11 +873,13 @@ async function readAuthSession(): Promise<AuthSessionStatusDto> {
  */
 export async function bootstrapAuthSession(force = false): Promise<AuthSessionStatusDto> {
   if (!force && authBootstrap) return authBootstrap;
-  const bootstrap = enqueueAuthOperation(async () => {
+  const bootstrap = enqueueAuthOperation(async (signal) => {
     scrubPersistedDaemonTokens();
-    let status = await readAuthSession();
+    let status = await readAuthSession(signal);
+    throwIfAuthWorldAbandoned(signal);
     if (status.authenticated) {
       applySessionDto(status);
+      throwIfAuthWorldAbandoned(signal);
       preferCookieSession = true;
       return status;
     }
@@ -620,7 +890,7 @@ export async function bootstrapAuthSession(force = false): Promise<AuthSessionSt
     const config = await ensureRuntimeConfig();
     if (config.token && !isExplicitlyLocked()) {
       try {
-        await createAuthSessionDirect(config.token);
+        await createAuthSessionDirect(config.token, signal);
         const exchangedMemory = authMemory as AuthSessionMemory | null;
         status = {
           authenticated: true,
@@ -649,44 +919,64 @@ function exchangePathIsSafe(baseUrl: string): boolean {
   return isTokenSafeTarget(baseUrl);
 }
 
-async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
+async function createAuthSessionDirect(token: string, signal?: AbortSignal): Promise<AuthSessionDto> {
   const cleanToken = token.trim();
   if (!cleanToken) throw new ApiError('Enter the daemon bootstrap token', 400);
   const config = await ensureRuntimeConfig();
   if (!exchangePathIsSafe(config.baseUrl)) {
     throw new ApiError('Refusing to send the daemon bootstrap token to a remote cleartext host', 400);
   }
+  const mintHeaders: Record<string, string> = {
+    authorization: `Bearer ${cleanToken}`,
+    'x-opensui-token': cleanToken,
+  };
+  // Server-enforced world binding: once a world is accepted, the mint names it, and the daemon
+  // compares BEFORE creating anything — a replacement answers 409 auth_world_mismatch with no
+  // session row and no Set-Cookie, covering the case where the mint response itself would be
+  // the first evidence of the replacement (client-side abort can never react that early).
+  if (acceptedBootId) mintHeaders['x-opensui-expected-boot-id'] = acceptedBootId;
+  if (signal) throwIfAuthWorldAbandoned(signal);
   const reply = await request<AuthSessionDto>(
     '/api/auth/session',
     {
       method: 'POST',
       body: '{}',
-      headers: {
-        authorization: `Bearer ${cleanToken}`,
-        'x-opensui-token': cleanToken,
-      },
+      headers: mintHeaders,
     },
     // Explicit bootstrap headers above replace, rather than duplicate, the ambient memory-only token.
     // The error body is never surfaced here: a misbehaving daemon or proxy could echo the bearer
     // token back, and the message ends up in a toast.
-    { skipAuthorization: true, suppressErrorBody: true, redactSecrets: [cleanToken] },
+    { skipAuthorization: true, suppressErrorBody: true, redactSecrets: [cleanToken], signal },
   );
+  if (signal) throwIfAuthWorldAbandoned(signal);
   applySessionDto(reply);
 
   // The cookie is invisible to JavaScript. Probe the session endpoint to learn whether the browser
   // attached it; if not (notably the cross-origin Tauri WebView), keep the bearer fallback strictly
   // in memory rather than persisting it anywhere.
+  let cookieConfirmed = false;
+  if (signal) throwIfAuthWorldAbandoned(signal);
   try {
-    const probe = await readAuthSession();
+    const probe = await readAuthSession(signal);
+    if (signal) throwIfAuthWorldAbandoned(signal);
     if (probe.authenticated) {
       if (probe.csrf_token) applySessionDto({ ...reply, csrf_token: probe.csrf_token });
+      if (signal) throwIfAuthWorldAbandoned(signal);
       preferCookieSession = true;
+      cookieConfirmed = true;
     }
-  } catch {
+  } catch (error) {
+    // A boundary abort or world mismatch is never transient: the operation is dead-world work
+    // and every fallback mutation below would write credentials the locked world must not carry.
+    if ((signal && signal.aborted) || error instanceof WorldMismatchError) throw error;
     // A transient probe failure must not discard the successful cookie login. Same-origin browsers
     // are expected to carry the cookie on later requests; Tauri can still use memory-only bearer.
+    if (signal) throwIfAuthWorldAbandoned(signal);
     preferCookieSession = !isTauriRuntime();
+    cookieConfirmed = preferCookieSession;
   }
+  if (signal) throwIfAuthWorldAbandoned(signal);
+  void cookieConfirmed;
   if (isTauriRuntime() && !preferCookieSession) {
     // Cross-origin desktop WebViews may be unable to use SameSite cookies. Retain the bootstrap
     // credential strictly in memory for the bearer fallback; browser storage remains untouched.
@@ -694,23 +984,53 @@ async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
   } else {
     setSessionToken(null);
   }
+  if (signal) throwIfAuthWorldAbandoned(signal);
   return reply;
 }
 
 function createAuthSession(token: string): Promise<AuthSessionDto> {
-  return enqueueAuthOperation(() => createAuthSessionDirect(token));
+  return enqueueAuthOperation((signal) => createAuthSessionDirect(token, signal));
 }
 
-async function logoutAuthSession(): Promise<AuthLogoutDto> {
-  return enqueueAuthOperation(async () => {
+export interface RevocationCredentials {
+  csrfToken: string | null;
+  bearerToken: string | null;
+}
+
+/** Capture the credentials a revocation needs BEFORE anything is cleared: the CSRF token the
+ * server demands of cookie-authenticated mutations, and the memory-only bearer the Tauri
+ * fallback relies on. A sign-out that outlives its own cleanup must never depend on ambient
+ * auth state being repopulated. */
+export function captureRevocationCredentials(): RevocationCredentials {
+  const memory = authMemory as AuthSessionMemory | null;
+  return {
+    csrfToken: memory?.csrfToken ?? null,
+    bearerToken: currentSessionToken(),
+  };
+}
+
+async function logoutAuthSession(credentials?: RevocationCredentials): Promise<AuthLogoutDto> {
+  return enqueueAuthOperation(async (signal) => {
     try {
-      const reply = await post<AuthLogoutDto>('/api/auth/logout');
+      // Explicit credentials, when given, are attached directly: ambient auth memory may already
+      // be cleared by the caller's own cleanup, and the server rejects a cookie-authenticated
+      // logout without matching CSRF — leaving the old session alive after an explicit sign-out.
+      const explicitHeaders: Record<string, string> = {};
+      if (credentials?.csrfToken) explicitHeaders[csrfHeaderName()] = credentials.csrfToken;
+      if (credentials?.bearerToken) explicitHeaders.authorization = `Bearer ${credentials.bearerToken}`;
+      const reply = await request<AuthLogoutDto>(
+        '/api/auth/logout',
+        { method: 'POST', body: '{}', headers: explicitHeaders },
+        { signal, skipAuthorization: Boolean(credentials?.bearerToken) },
+      );
+      if (signal.aborted) throw new WorldMismatchError();
       authMemory = null;
       preferCookieSession = false;
       authBootstrap = null;
       setSessionToken(null);
       return reply;
     } catch (error) {
+      if ((signal.aborted) || error instanceof WorldMismatchError) throw error;
       // A 401 means the presented credential/session is already invalid. Network, 5xx, and CSRF
       // failures are uncertain: retain the memory-only fallback so a later revocation retry is
       // actually authenticated instead of failing because the client discarded its own credential.
@@ -772,10 +1092,18 @@ export const api = {
   listProviders: () => request<ProviderCapability[]>('/api/providers'),
 
   bootstrapAuthSession,
+  reportDaemonBootId,
+  subscribeBootIdChange,
+  getAcceptedBootId,
+  getWorldGeneration,
+  reportDaemonBootIdAtGeneration,
+  isBootWorldDegraded,
+  subscribeBootWorldDegraded,
   createAuthSession,
   getAuthSession: () => bootstrapAuthSession(true),
   readAuthSession,
   logoutAuthSession,
+  captureRevocationCredentials,
   logout: logoutAuthSession,
   clearAuthSession,
   getAuthSessionSnapshot,

@@ -4,8 +4,10 @@ import { DropletView } from '../../components/sui-droplet-3d';
 import { CssDroplet } from '../../components/sui-droplet-3d/CssDroplet';
 import { PanelError } from '../../components/ui/PanelError';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
+import { useSelectedInView } from '../../hooks/useSelectedInView';
 import { api } from '../../lib/api';
 import { defaultDroplet } from '../../lib/demo-data';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { cx, isActiveStatus } from '../../lib/utils';
 import { ACCESS_POLICIES, ACCESS_POLICY_LABELS, firstAvailableProvider, isAbsoluteWorkspacePath } from '../../lib/wire';
 import { useWorkspace } from '../../state/workspace';
@@ -322,6 +324,8 @@ function StudioDialog() {
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const tabListRef = useRef<HTMLDivElement>(null);
+  useSelectedInView(tabListRef, studioTab);
   const closeRef = useRef<HTMLButtonElement>(null);
   const keepEditingRef = useRef<HTMLButtonElement>(null);
   const pressStartedOnBackdrop = useRef(false);
@@ -525,16 +529,7 @@ function StudioDialog() {
   };
 
   const onStudioTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
-    if (!keys.includes(event.key)) return;
-    event.preventDefault();
-    const currentIndex = STUDIO_TABS.findIndex((item) => item.key === studioTab);
-    const nextIndex = event.key === 'Home'
-      ? 0
-      : event.key === 'End'
-        ? STUDIO_TABS.length - 1
-        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + STUDIO_TABS.length) % STUDIO_TABS.length;
-    selectStudioTab(STUDIO_TABS[nextIndex].key, true);
+    handleHorizontalTabKeys(event, STUDIO_TABS.map((item) => item.key), studioTab, (next) => selectStudioTab(next, true));
   };
 
   return (
@@ -555,7 +550,7 @@ function StudioDialog() {
         aria-modal="true"
         aria-labelledby="studio-title"
         tabIndex={-1}
-        className="studio-dialog flex h-full w-full max-w-[1080px] flex-col overflow-hidden bg-surface text-ink shadow-pop md:h-auto md:max-h-[86vh] md:rounded-2xl md:border md:border-line-strong"
+        className="studio-dialog flex h-full w-full max-w-[1080px] flex-col overflow-hidden bg-surface text-ink shadow-pop max-md:pt-[env(safe-area-inset-top)] max-md:pr-[env(safe-area-inset-right)] max-md:pl-[env(safe-area-inset-left)] md:h-auto md:max-h-[86vh] md:rounded-2xl md:border md:border-line-strong"
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line py-2.5 pr-2.5 pl-4 md:pl-5">
           <div className="min-w-0">
@@ -601,8 +596,8 @@ function StudioDialog() {
             </section>
 
             <div className="chat-scroll flex flex-col gap-5 p-4 md:min-h-0 md:overflow-y-auto md:p-5">
-              <div className="sticky top-0 z-10 -mx-4 bg-surface px-4 py-2 md:-mx-5 md:px-5" role="tablist" aria-label="Droplet studio sections" onKeyDown={onStudioTabListKeyDown}>
-                <div className="grid grid-cols-2 gap-1 rounded-xl bg-sunken p-1 lg:grid-cols-4">
+              <div className="sticky top-0 z-10 -mx-4 bg-surface px-4 py-2 md:-mx-5 md:px-5">
+                <div ref={tabListRef} className="tab-bar" role="tablist" aria-label="Droplet studio sections" onKeyDown={onStudioTabListKeyDown}>
                   {STUDIO_TABS.map((item, index) => {
                     const selected = studioTab === item.key;
                     const missingCount = tabMissingCount[item.key];
@@ -617,12 +612,9 @@ function StudioDialog() {
                         aria-controls={`studio-panel-${item.key}`}
                         tabIndex={selected ? 0 : -1}
                         onClick={() => selectStudioTab(item.key)}
-                        className={cx(
-                          'inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[10px] px-2.5 text-center text-[13px] font-semibold transition-colors',
-                          selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:bg-hover hover:text-ink',
-                        )}
+                        className="flex-1"
                       >
-                        <span className="min-w-0">{item.label}</span>
+                        <span>{item.label}</span>
                         {missingCount > 0 && (
                           <>
                             <span
@@ -819,7 +811,7 @@ function StudioDialog() {
                         <input type="color" value={config[key]} onChange={(event) => update(key, event.target.value)} aria-label={`${text} color`} className="size-11 shrink-0 cursor-pointer rounded-lg border-0 bg-transparent p-0" />
                         <span className="min-w-0">
                           <span className="block leading-tight">{text}</span>
-                          <span className="block font-mono text-[10.5px] font-normal text-ink-3 uppercase">{config[key]}</span>
+                          <span className="block font-mono text-[10.5px] font-normal text-ink-3">{config[key].toLowerCase()}</span>
                         </span>
                       </label>
                     ))}

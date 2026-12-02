@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { Blocks, Check, ChevronDown, CircleAlert, Copy, ExternalLink, FlaskConical, KeyRound, LayoutGrid, Loader2, MoreHorizontal, Plus, RefreshCw, Search, Settings2, ShieldCheck, Trash2 } from 'lucide-react';
 import { useDismissable } from '../../hooks/useDismissable';
+import { useSelectedInView } from '../../hooks/useSelectedInView';
 import { useDropletOccluder } from '../../components/sui-droplet-3d';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { isExplicitlyLocked } from '../../lib/runtime-config';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { openExternalUrl } from '../../lib/tauri';
 import { cx, timeAgo } from '../../lib/utils';
 import { useWorkspace } from '../../state/workspace';
@@ -343,7 +345,11 @@ function ApplicationsPanel() {
   const [editor, setEditor] = useState<ApplicationEditorTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const defaultTabChosen = useRef(false);
+  const tabListRef = useRef<HTMLDivElement>(null);
+  const categoryStripRef = useRef<HTMLDivElement>(null);
   const active = useRef(true);
+  useSelectedInView(tabListRef, tab);
+  useSelectedInView(categoryStripRef, `${tab}:${category}`);
   const canNotify = () => active.current && (state.connectionMode !== 'live' || !isExplicitlyLocked());
 
   useEffect(() => {
@@ -408,11 +414,10 @@ function ApplicationsPanel() {
     void openExternalUrl(url).catch(() => notify('OpenSUI only opens secure HTTPS documentation links externally.', 'error'));
   };
   const tabKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-    event.preventDefault();
-    const next = tab === 'installed' ? 'directory' : 'installed';
-    setTab(next);
-    window.setTimeout(() => document.getElementById(`applications-tab-${next}`)?.focus(), 0);
+    handleHorizontalTabKeys(event, ['installed', 'directory'] as const, tab, (next) => {
+      setTab(next);
+      window.setTimeout(() => document.getElementById(`applications-tab-${next}`)?.focus(), 0);
+    });
   };
 
   return (
@@ -435,9 +440,9 @@ function ApplicationsPanel() {
       {unsupported && <div role="alert" className="panel-error flex items-start gap-2 px-3 py-2 text-[13px] text-ink"><CircleAlert className="mt-0.5 size-4 shrink-0 text-warn" /> This daemon does not expose the Applications API yet. Update opensui-server to use the hub.</div>}
       {error && <div role="alert" className="rounded-xl bg-bad-soft px-3 py-2 text-[13px] text-bad">{error}</div>}
 
-      <div className="flex max-w-full gap-1 overflow-x-auto rounded-xl bg-sunken p-1" role="tablist" aria-label="Application sections" onKeyDown={tabKeyDown}>
-        <button id="applications-tab-installed" type="button" role="tab" aria-selected={tab === 'installed'} aria-controls="applications-panel-installed" tabIndex={tab === 'installed' ? 0 : -1} onClick={() => setTab('installed')} className={cx('min-h-11 flex-1 rounded-[10px] px-3 text-[13px] font-semibold whitespace-nowrap md:min-h-10', tab === 'installed' ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:text-ink')}>Installed apps ({applications.length})</button>
-        <button id="applications-tab-directory" type="button" role="tab" aria-selected={tab === 'directory'} aria-controls="applications-panel-directory" tabIndex={tab === 'directory' ? 0 : -1} onClick={() => setTab('directory')} className={cx('min-h-11 flex-1 rounded-[10px] px-3 text-[13px] font-semibold whitespace-nowrap md:min-h-10', tab === 'directory' ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:text-ink')}>App directory ({catalog.length})</button>
+      <div ref={tabListRef} className="tab-bar" role="tablist" aria-label="Application sections" onKeyDown={tabKeyDown}>
+        <button id="applications-tab-installed" type="button" role="tab" aria-selected={tab === 'installed'} aria-controls="applications-panel-installed" tabIndex={tab === 'installed' ? 0 : -1} onClick={() => setTab('installed')} className="flex-1">Installed apps ({applications.length})</button>
+        <button id="applications-tab-directory" type="button" role="tab" aria-selected={tab === 'directory'} aria-controls="applications-panel-directory" tabIndex={tab === 'directory' ? 0 : -1} onClick={() => setTab('directory')} className="flex-1">App directory ({catalog.length})</button>
       </div>
 
       {tab === 'installed' ? (
@@ -486,7 +491,7 @@ function ApplicationsPanel() {
                 <input value={query} onChange={(event) => setQuery(event.target.value)} className="field pl-9" placeholder="Search Linear, Notion, research, docs…" disabled={unsupported} />
               </span>
             </label>
-            <div className="tab-strip flex max-w-full gap-1.5 overflow-x-auto pb-1" role="group" aria-label="Application categories">
+            <div ref={categoryStripRef} className="tab-strip flex max-w-full gap-1.5 overflow-x-auto pb-1" role="group" aria-label="Application categories">
               {CATEGORY_FILTERS.map((item) => (
                 <button key={item.value} type="button" aria-pressed={category === item.value} onClick={() => setCategory(item.value)} disabled={unsupported} className="chip-button shrink-0">{item.label}</button>
               ))}

@@ -16,6 +16,8 @@ import {
   Timer,
 } from 'lucide-react';
 import { EmptyState } from '../../components/ui/EmptyState';
+import { useSelectedInView } from '../../hooks/useSelectedInView';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader, Stat } from '../../components/ui/primitives';
 import { cx, hexToRgba, timeAgo } from '../../lib/utils';
@@ -283,6 +285,8 @@ export function ConnectView() {
   const [now, setNow] = useState(Date.now());
   const [connectTab, setConnectTab] = useState<ConnectTab>('companion');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const tabListRef = useRef<HTMLDivElement>(null);
+  useSelectedInView(tabListRef, connectTab);
   const pairingSession = state.activePairing;
   const pairing = pairingSession?.offer ?? null;
   const sandbox = state.sandboxCapabilities;
@@ -335,16 +339,7 @@ export function ConnectView() {
   };
 
   const onConnectTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
-    if (!keys.includes(event.key)) return;
-    event.preventDefault();
-    const currentIndex = CONNECT_TABS.findIndex((item) => item.key === connectTab);
-    const nextIndex = event.key === 'Home'
-      ? 0
-      : event.key === 'End'
-        ? CONNECT_TABS.length - 1
-        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + CONNECT_TABS.length) % CONNECT_TABS.length;
-    selectConnectTab(CONNECT_TABS[nextIndex].key, true);
+    handleHorizontalTabKeys(event, CONNECT_TABS.map((item) => item.key), connectTab, (next) => selectConnectTab(next, true));
   };
 
   return (
@@ -355,31 +350,26 @@ export function ConnectView() {
         actions={<Stat value={state.panelErrors.devices ? '?' : activeDevices.length} label="paired devices" tone="good" />}
       />
 
-      <div className="overflow-x-auto rounded-2xl bg-sunken p-1" role="tablist" aria-label="Connect sections" onKeyDown={onConnectTabListKeyDown}>
-        <div className="flex min-w-max gap-1">
-          {CONNECT_TABS.map((item, index) => {
-            const selected = connectTab === item.key;
-            return (
-              <button
-                key={item.key}
-                ref={(node) => { tabRefs.current[index] = node; }}
-                type="button"
-                role="tab"
-                id={`connect-tab-${item.key}`}
-                aria-selected={selected}
-                aria-controls={`connect-panel-${item.key}`}
-                tabIndex={selected ? 0 : -1}
-                onClick={() => selectConnectTab(item.key)}
-                className={cx(
-                  'min-h-11 rounded-xl px-3.5 text-[13px] font-semibold whitespace-nowrap transition-colors md:min-h-10',
-                  selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-3 hover:bg-hover hover:text-ink',
-                )}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
+      <div ref={tabListRef} className="tab-bar" role="tablist" aria-label="Connect sections" onKeyDown={onConnectTabListKeyDown}>
+        {CONNECT_TABS.map((item, index) => {
+          const selected = connectTab === item.key;
+          return (
+            <button
+              key={item.key}
+              ref={(node) => { tabRefs.current[index] = node; }}
+              type="button"
+              role="tab"
+              id={`connect-tab-${item.key}`}
+              aria-selected={selected}
+              aria-controls={`connect-panel-${item.key}`}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => selectConnectTab(item.key)}
+              className="flex-1"
+            >
+              {item.label}
+            </button>
+          );
+        })}
       </div>
 
       {connectTab === 'companion' ? (

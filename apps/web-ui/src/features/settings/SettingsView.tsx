@@ -4,6 +4,8 @@ import { BACKDROP_OPTIONS, THEME_OPTIONS } from '../../components/layout/LeftRai
 import { PanelError } from '../../components/ui/PanelError';
 import { Page, PageHeader } from '../../components/ui/primitives';
 import { useReducedMotion } from '../../hooks/useReducedMotion';
+import { useSelectedInView } from '../../hooks/useSelectedInView';
+import { handleHorizontalTabKeys } from '../../lib/tab-navigation';
 import { currentRuntimeConfig, type ApiConfigSource } from '../../lib/runtime-config';
 import { hashForRoute, parseHashRoute, type SettingsCategory } from '../../lib/router';
 import { cx } from '../../lib/utils';
@@ -57,7 +59,7 @@ function ConnectionCard() {
         <Fact term="Address" detail={config.baseUrl || window.location.origin} />
         <Fact term="Auth" detail={auth} />
       </dl>
-      <button type="button" className="outline-button mt-3 min-h-11 px-4" onClick={() => void signOut()}>
+      <button type="button" className="outline-button mt-3 min-h-11 px-4" onClick={() => void signOut().catch(() => undefined)}>
         Lock / sign out
       </button>
     </div>
@@ -172,6 +174,8 @@ export function SettingsView() {
   const [category, setCategory] = useState<SettingsCategory>(() => settingsRouteFromHash().category);
   const [anchor, setAnchor] = useState<string | undefined>(() => settingsRouteFromHash().anchor);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const tabListRef = useRef<HTMLDivElement>(null);
+  useSelectedInView(tabListRef, category);
 
   useEffect(() => {
     const syncFromHash = () => {
@@ -208,16 +212,7 @@ export function SettingsView() {
   };
 
   const onTabListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
-    if (!keys.includes(event.key)) return;
-    event.preventDefault();
-    const currentIndex = SETTINGS_CATEGORIES.findIndex((item) => item.key === category);
-    const nextIndex = event.key === 'Home'
-      ? 0
-      : event.key === 'End'
-        ? SETTINGS_CATEGORIES.length - 1
-        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + SETTINGS_CATEGORIES.length) % SETTINGS_CATEGORIES.length;
-    selectCategory(SETTINGS_CATEGORIES[nextIndex].key, true);
+    handleHorizontalTabKeys(event, SETTINGS_CATEGORIES.map((item) => item.key), category, (next) => selectCategory(next, true));
   };
 
   return (
@@ -230,32 +225,26 @@ export function SettingsView() {
         </div>
       )}
 
-      <div className="min-w-0 rounded-2xl bg-sunken p-1" role="tablist" aria-label="Settings categories" onKeyDown={onTabListKeyDown}>
-        <div className="grid grid-cols-2 gap-1 sm:flex sm:flex-wrap">
-          {SETTINGS_CATEGORIES.map((item, index) => {
-            const selected = category === item.key;
-            return (
-              <button
-                key={item.key}
-                ref={(node) => { tabRefs.current[index] = node; }}
-                type="button"
-                role="tab"
-                id={`settings-tab-${item.key}`}
-                aria-selected={selected}
-                aria-controls={`settings-panel-${item.key}`}
-                tabIndex={selected ? 0 : -1}
-                onClick={() => selectCategory(item.key)}
-                className={cx(
-                  'min-h-11 min-w-0 rounded-xl px-2.5 text-center text-[13px] leading-tight font-semibold whitespace-normal transition-colors md:min-h-10',
-                  index === SETTINGS_CATEGORIES.length - 1 && 'max-sm:col-span-2',
-                  selected ? 'bg-surface text-ink shadow-sm' : 'text-ink-2 hover:bg-hover hover:text-ink',
-                )}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
+      <div ref={tabListRef} className="tab-bar" role="tablist" aria-label="Settings categories" onKeyDown={onTabListKeyDown}>
+        {SETTINGS_CATEGORIES.map((item, index) => {
+          const selected = category === item.key;
+          return (
+            <button
+              key={item.key}
+              ref={(node) => { tabRefs.current[index] = node; }}
+              type="button"
+              role="tab"
+              id={`settings-tab-${item.key}`}
+              aria-selected={selected}
+              aria-controls={`settings-panel-${item.key}`}
+              tabIndex={selected ? 0 : -1}
+              onClick={() => selectCategory(item.key)}
+              className="flex-1"
+            >
+              {item.label}
+            </button>
+          );
+        })}
       </div>
 
       <div

@@ -47,6 +47,25 @@ fn parse_ts(s: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+/// What the reviewer saw when they submitted a pull-request decision. `Unspecified` is for
+/// legacy/API callers that cannot prove which head was rendered; it is recorded unscoped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewHeadExpectation {
+    Unspecified,
+    Observed(Option<String>),
+}
+
+fn normalized_observed_head(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+        .map(str::to_string)
+}
+
+fn verifiable_reviewed_head(value: Option<String>) -> Option<String> {
+    value.filter(|head| !head.eq_ignore_ascii_case("unknown"))
+}
+
 fn lower_enum(value: &str) -> String {
     value.to_ascii_lowercase()
 }
@@ -114,9 +133,18 @@ pub struct ForgePrDto {
     pub title: String,
     pub branch: String,
     pub status: String,
+    pub head_sha: Option<String>,
+    pub review_decision: Option<String>,
+    pub owner_review_decision: Option<String>,
+    pub owner_reviewed_head_sha: Option<String>,
+    pub owner_reviewed_at: Option<String>,
     pub checks_state: String,
     pub risk_level: String,
     pub estimated_review_seconds: u32,
+    /// Newest guide generation stored for this PR's current head (0 when none exists yet);
+    /// clients refetch their cached evidence whenever this moves past what they display.
+    #[ts(type = "number")]
+    pub latest_guide_seq: i64,
     #[ts(optional)]
     pub url: Option<String>,
 }
@@ -1274,7 +1302,9 @@ impl OrchestratorEngine {
     // ------------------------------------------------------------------
 
     pub async fn list_forge_prs(&self) -> EngineResult<Vec<ForgePrDto>> {
-        let rows = sqlx::query("SELECT * FROM pull_requests ORDER BY updated_at DESC")
+        let rows = sqlx::query(
+            "SELECT pull_requests.*, COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) AS latest_guide_seq FROM pull_requests ORDER BY updated_at DESC",
+        )
             .fetch_all(self.db().pool())
             .await?;
         rows.iter().map(|r| self.pr_row_to_dto(r)).collect()
@@ -1301,9 +1331,17 @@ impl OrchestratorEngine {
             } else {
                 state.to_ascii_lowercase()
             },
+            head_sha: r.get::<Option<String>, _>("head_sha"),
+            review_decision: r.get::<Option<String>, _>("review_decision"),
+            owner_review_decision: r.get::<Option<String>, _>("owner_review_decision"),
+            owner_reviewed_head_sha: r.get::<Option<String>, _>("owner_reviewed_head_sha"),
+            owner_reviewed_at: r.get::<Option<String>, _>("owner_reviewed_at"),
             checks_state: checks.to_ascii_lowercase(),
             risk_level: risk.into(),
             estimated_review_seconds: secs,
+            latest_guide_seq: r
+                .try_get::<i64, _>("latest_guide_seq")
+                .unwrap_or(0),
             url: Some(r.get("url")),
         })
     }
@@ -1486,10 +1524,12 @@ impl OrchestratorEngine {
             .await?;
         self.generate_and_store_review_guide(&pr_id, &detail)
             .await?;
-        let row = sqlx::query("SELECT * FROM pull_requests WHERE id = ?")
-            .bind(&pr_id)
-            .fetch_one(self.db().pool())
-            .await?;
+        let row = sqlx::query(
+            "SELECT pull_requests.*, COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) AS latest_guide_seq FROM pull_requests WHERE id = ?",
+        )
+        .bind(&pr_id)
+        .fetch_one(self.db().pool())
+        .await?;
         self.pr_row_to_dto(&row)
     }
 
@@ -1506,6 +1546,11 @@ impl OrchestratorEngine {
         // P1-14: `ready` is reserved for guides grounded in real parsed diff evidence
         // with complete coverage; everything else degrades honestly.
         let has_diff_evidence = opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
+        // Reserve the generation sequence before any generation work so the ordering reflects
+        // when generation started, never when the transaction happened to commit.
+        let generation_seq = ForgeRepository::new(self.db())
+            .reserve_guide_generation_seq(pr_id)
+            .await?;
         let generated =
             opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
                 opensui_forge::ReviewGuideInput::from_detail(detail, unified_diff),
@@ -1513,6 +1558,7 @@ impl OrchestratorEngine {
         Ok(ForgeRepository::new(self.db())
             .insert_review_guide_with_status(
                 pr_id,
+                generation_seq,
                 &generated.guide,
                 generated.coverage_complete,
                 has_diff_evidence,
@@ -1522,7 +1568,7 @@ impl OrchestratorEngine {
 
     pub async fn read_pr_guide(&self, pr_id: &str) -> EngineResult<Value> {
         let row = sqlx::query(
-            "SELECT * FROM pr_review_guides WHERE pull_request_id = ? AND status IN ('ready','degraded') ORDER BY generated_at DESC LIMIT 1",
+            "SELECT g.* FROM pr_review_guides g JOIN pull_requests p ON p.id = g.pull_request_id WHERE g.pull_request_id = ? AND g.head_sha = p.head_sha AND g.status IN ('ready','degraded') ORDER BY g.generation_seq DESC LIMIT 1",
         ).bind(pr_id).fetch_optional(self.db().pool()).await?
         .ok_or_else(|| EngineError::InvalidState(format!("review guide not found for PR {pr_id}")))?;
         let decision: Value = serde_json::from_str(&row.get::<String, _>("decision_summary_json"))?;
@@ -1582,8 +1628,10 @@ impl OrchestratorEngine {
         };
         let mut out = json!({
             "pr_id": pr_id,
+            "guide_id": row.get::<String, _>("id"),
             "head_sha": head_sha,
             "guide_version": guide_version,
+            "generation_seq": row.get::<i64, _>("generation_seq"),
             "generated_at": generated_at,
             "summary": decision.get("one_liner").and_then(Value::as_str).unwrap_or("Review this pull request"),
             "risk_level": risk,
@@ -1750,21 +1798,30 @@ impl OrchestratorEngine {
         pr_id: &str,
         decision: &str,
         comment: Option<&str>,
+        expected_head: ReviewHeadExpectation,
+        expected_guide_seq: Option<i64>,
+        expected_guide_id: Option<&str>,
     ) -> EngineResult<Value> {
         if !matches!(decision, "approve" | "request_changes") {
             return Err(EngineError::InvalidState(
                 "review decision must be approve or request_changes".into(),
             ));
         }
-        let exists =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(1) FROM pull_requests WHERE id = ?")
-                .bind(pr_id)
-                .fetch_one(self.db().pool())
-                .await?;
-        if exists == 0 {
-            return Err(EngineError::InvalidState(format!(
-                "pull request {pr_id} not found"
-            )));
+        // Guide evidence is all-or-nothing: pull-request ids are deterministic across daemon
+        // databases, so a bare generation sequence can coincide with content the owner never
+        // saw. Exactly one half of the pair — or an empty row id — is rejected before any write.
+        match (expected_guide_seq, expected_guide_id) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(EngineError::ForgePrReviewEvidenceConflict {
+                    reason: "guide_evidence_incomplete",
+                });
+            }
+            (_, Some(id)) if id.trim().is_empty() => {
+                return Err(EngineError::ForgePrReviewEvidenceConflict {
+                    reason: "guide_evidence_incomplete",
+                });
+            }
+            _ => {}
         }
         let safe_comment = comment.map(|c| self.redaction().redact_text(c));
         let review_state = if decision == "approve" {
@@ -1772,29 +1829,113 @@ impl OrchestratorEngine {
         } else {
             "changes_requested"
         };
-        sqlx::query(
-            "UPDATE pull_requests SET review_decision = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
-        )
-        .bind(review_state)
-        .bind(pr_id)
-        .execute(self.db().pool())
-        .await?;
-        self.audit()
-            .record(
-                "user",
-                "owner",
-                "forge.pr.review",
-                Some("pull_request"),
-                Some(pr_id),
-                None,
-                None,
-                json!({"decision": decision, "comment": safe_comment}),
+        let mut conn = self.db().pool().acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result: EngineResult<(Option<String>, String)> = async {
+            let row = sqlx::query("SELECT head_sha FROM pull_requests WHERE id = ?")
+                .bind(pr_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            let Some(row) = row else {
+                return Err(EngineError::InvalidState(format!(
+                    "pull request {pr_id} not found"
+                )));
+            };
+            let stored_head = row.get::<Option<String>, _>("head_sha");
+            let current_head = normalized_observed_head(stored_head.as_deref());
+            if let (Some(seq), Some(guide_id)) = (expected_guide_seq, expected_guide_id) {
+                // ONE same-row predicate binds the decision to the exact evidence the owner
+                // rendered: the row identity, its pull request, its generation, and the stored
+                // current head must all agree in a single row of THIS database. Separate lookups
+                // could be satisfied by different rows, and a bare triple can coincide across
+                // databases because pull-request ids are deterministic. SQL NULL comparison
+                // makes a headless current world reject automatically. A mismatch writes
+                // nothing; the follow-up lookup only classifies the honest reason.
+                let bound = sqlx::query(
+                    "SELECT 1 AS one FROM pr_review_guides WHERE id = ? AND pull_request_id = ? AND generation_seq = ? AND head_sha = ?",
+                )
+                .bind(guide_id)
+                .bind(pr_id)
+                .bind(seq)
+                .bind(current_head.as_deref())
+                .fetch_optional(&mut *conn)
+                .await?;
+                if bound.is_none() {
+                    let id_exists = sqlx::query(
+                        "SELECT 1 AS one FROM pr_review_guides WHERE id = ? AND pull_request_id = ?",
+                    )
+                    .bind(guide_id)
+                    .bind(pr_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .is_some();
+                    return Err(EngineError::ForgePrReviewEvidenceConflict {
+                        reason: if id_exists {
+                            "guide_generation_mismatch"
+                        } else {
+                            "guide_id_mismatch"
+                        },
+                    });
+                }
+            }
+            let owner_reviewed_head = match &expected_head {
+                ReviewHeadExpectation::Unspecified => None,
+                ReviewHeadExpectation::Observed(expected) => {
+                    let expected_head = normalized_observed_head(expected.as_deref());
+                    if expected_head != current_head {
+                        return Err(EngineError::ForgePrHeadConflict {
+                            expected_head_sha: expected_head,
+                            current_head_sha: current_head,
+                        });
+                    }
+                    verifiable_reviewed_head(current_head.clone())
+                }
+            };
+            let head_sha = owner_reviewed_head.clone();
+            let reviewed_at = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE pull_requests SET owner_review_decision = ?, owner_reviewed_head_sha = ?, owner_reviewed_at = ?, updated_at = ? WHERE id = ?",
             )
+            .bind(review_state)
+            .bind(head_sha.as_deref())
+            .bind(&reviewed_at)
+            .bind(&reviewed_at)
+            .bind(pr_id)
+            .execute(&mut *conn)
             .await?;
+            self.audit()
+                .record_in_transaction(
+                    &mut conn,
+                    "user",
+                    "owner",
+                    "forge.pr.review",
+                    Some("pull_request"),
+                    Some(pr_id),
+                    None,
+                    None,
+                    json!({"decision": decision, "comment": safe_comment, "head_sha": head_sha.as_deref()}),
+                )
+                .await?;
+            Ok((head_sha, reviewed_at))
+        }
+        .await;
+        let (head_sha, reviewed_at) = match result {
+            Ok(value) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                value
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(err);
+            }
+        };
         Ok(json!({
             "pr_id": pr_id,
             "decision": decision,
             "status": review_state,
+            "owner_review_decision": review_state,
+            "owner_reviewed_head_sha": head_sha,
+            "owner_reviewed_at": reviewed_at,
         }))
     }
 

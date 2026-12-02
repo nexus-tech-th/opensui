@@ -222,13 +222,18 @@ impl OrchestratorEngine {
         // complete coverage; anything else persists as `degraded`.
         let has_diff_evidence =
             opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
+        // Reserve the generation sequence before generation work begins: a regeneration that
+        // started earlier always carries the lower sequence even when it commits later.
+        let repo = opensui_forge::ForgeRepository::new(self.db());
+        let generation_seq = repo.reserve_guide_generation_seq(pr_id).await?;
         let generated =
             opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
                 opensui_forge::ReviewGuideInput::from_detail(&detail, unified_diff),
             )?;
-        let guide_id = opensui_forge::ForgeRepository::new(self.db())
+        let guide_id = repo
             .insert_review_guide_with_status(
                 pr_id,
+                generation_seq,
                 &generated.guide,
                 generated.coverage_complete,
                 has_diff_evidence,
@@ -236,6 +241,7 @@ impl OrchestratorEngine {
             .await?;
         Ok(json!({
             "guide_id": guide_id,
+            "generation_seq": generation_seq,
             "risk_level": generated.risk_level.as_str(),
             "coverage_complete": generated.coverage_complete,
             "has_diff_evidence": has_diff_evidence,

@@ -1,7 +1,7 @@
 import { act, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { api } from '../lib/api';
-import { installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
+import { installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
 
 let daemon: FakeDaemon;
 
@@ -119,4 +119,41 @@ describe('explicit lock / sign out', () => {
     await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
     expect(harness.value().state.agents).toEqual([]);
   });
+
+  it('refetches advertised guide evidence after lock and unlock restore an identical summary', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    daemon.data.attention = [];
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 6 } as never)];
+    daemon.on('GET /api/secrets/requests', () => json([]));
+    let revoked = false;
+    daemon.on('GET /api/agents', () => revoked ? json({ error: 'unauthorized' }, 401) : json(daemon.data.agents));
+    daemon.on('POST /api/auth/logout', () => { revoked = true; return json({ logged_out: true }); });
+    daemon.on('POST /api/auth/session', () => { revoked = false; return json({ session_id: 'fake_session', csrf_token: 'fake_csrf', expires_at: '2099-01-01T00:00:00.000Z' }); });
+    const guide = {
+      pr_id: 'pr_live_7', head_sha: 'head-live-8', generation_seq: 6, summary: 'Generation six',
+      risk_level: 'low', estimated_review_seconds: 45, walkthrough_steps: [], status: 'ready',
+      coverage_complete: true, evidence_state: 'diff_grounded',
+    };
+    let calls = 0;
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => { calls += 1; return json(guide); });
+
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await waitFor(() => expect(calls).toBe(1));
+    expect(harness.value().state.prGuidesById.pr_live_7?.generation_seq).toBe(6);
+
+    let signedOut = false;
+    await act(async () => { signedOut = await harness.value().signOut(); });
+    expect(signedOut).toBe(true);
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('locked'));
+    expect(harness.value().state.prGuidesById.pr_live_7).toBeUndefined();
+
+    // Unlock: the restored canonical summary is byte-identical, yet the evidence is refetched
+    // because no stale attempt state survives the world transition.
+    await act(async () => { expect(await harness.value().unlockDaemon('daemon-token', false)).toBe(true); });
+    await waitFor(() => expect(harness.value().state.connectionMode).toBe('live'));
+    await waitFor(() => expect(calls).toBe(2));
+    expect(harness.value().state.prGuidesById.pr_live_7?.generation_seq).toBe(6);
+  });
 });
+

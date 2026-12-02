@@ -3,7 +3,7 @@ import { Bell, ChevronUp, FileDiff, Link2, Loader2, Play } from 'lucide-react';
 import { useWorkspace } from '../../state/workspace';
 import { PrDecision } from '../review/PrDecision';
 import { PrGuide } from '../review/PrGuide';
-import { approvalOption, changesOption, resolveReviewBinding } from './review-binding';
+import { approvalOption, changesOption, guideEvidenceMatchesPr, resolveReviewBinding } from './review-binding';
 
 function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
@@ -32,7 +32,7 @@ function DiffStats({ metadata, verdict }: { metadata: Record<string, unknown>; v
 }
 
 export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown> }) {
-  const { state, resolveAttention, loadPrGuide, setPrGuide, setActiveView, notify } = useWorkspace();
+  const { state, resolveAttention, loadPrGuide, refreshPrAndGuide, setPrGuide, setActiveView, notify } = useWorkspace();
   const [expanded, setExpanded] = useState(false);
   const [loadingGuide, setLoadingGuide] = useState(false);
   const [guideLoadFailed, setGuideLoadFailed] = useState(false);
@@ -41,6 +41,11 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
   const evidence = strings(metadata.evidence);
   const prId = binding.kind === 'pr' ? binding.pr.id : null;
   const guide = prId ? state.prGuidesById[prId] : undefined;
+  const guideLoadInFlight = prId ? state.prGuideLoadsInFlightById[prId] !== undefined : false;
+  const displayedGuide = expanded ? guide : undefined;
+  const displayedGuideStale = Boolean(
+    displayedGuide && binding.kind === 'pr' && !guideEvidenceMatchesPr(displayedGuide, binding.pr),
+  );
   const verdict = typeof metadata.verdict === 'string' && metadata.verdict.trim() ? metadata.verdict : null;
 
   useEffect(() => {
@@ -49,11 +54,25 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
   }, [prId]);
 
   const openGuide = async () => {
-    if (!prId || guide) return;
+    if (!prId) return;
+    const staleCachedGuide = Boolean(guide && binding.kind === 'pr' && !guideEvidenceMatchesPr(guide, binding.pr));
+    if (guide && !staleCachedGuide) return;
     setLoadingGuide(true);
     setGuideLoadFailed(false);
     try {
-      const loaded = await loadPrGuide(prId);
+      const loaded = await loadPrGuide(prId, staleCachedGuide);
+      setGuideLoadFailed(!loaded);
+    } finally {
+      setLoadingGuide(false);
+    }
+  };
+
+  const reloadGuide = async () => {
+    if (!prId) return;
+    setLoadingGuide(true);
+    setGuideLoadFailed(false);
+    try {
+      const loaded = await refreshPrAndGuide(prId);
       setGuideLoadFailed(!loaded);
     } finally {
       setLoadingGuide(false);
@@ -98,7 +117,7 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
               <Loader2 className="size-4 animate-spin text-accent" /> Loading the 60-second guide…
             </div>
           )}
-          {guide && <PrGuide guide={guide} prRisk={binding.kind === 'pr' ? binding.pr.risk_level : undefined} onNotice={notify} onRegenerated={setPrGuide} />}
+          {!loadingGuide && guide && <PrGuide guide={guide} prRisk={binding.kind === 'pr' ? binding.pr.risk_level : undefined} onNotice={notify} onRegenerated={setPrGuide} />}
           {guideLoadFailed && !loadingGuide && !guide && binding.kind === 'pr' && (
             <div role="alert" className="rounded-lg bg-bad-soft px-2.5 py-2 text-xs text-bad">
               <p>The review guide could not be loaded. Inspect the pull request directly before deciding, or try again.</p>
@@ -127,7 +146,15 @@ export function ReviewGuideCard({ metadata }: { metadata: Record<string, unknown
           {expanded ? <ChevronUp className="size-4" /> : <Play className="size-3.5" />}
           60s review guide
         </button>
-        {binding.kind === 'pr' && <PrDecision pr={binding.pr} />}
+        {binding.kind === 'pr' && (
+          <PrDecision
+            pr={binding.pr}
+            evidence={displayedGuide ? { headSha: displayedGuide.head_sha ?? null, generationSeq: displayedGuide.generation_seq ?? null, guideId: displayedGuide.guide_id ?? null } : undefined}
+            staleEvidence={displayedGuideStale}
+            onReloadEvidence={displayedGuideStale ? () => void reloadGuide() : undefined}
+            evidenceReloading={loadingGuide || guideLoadInFlight}
+          />
+        )}
         {binding.kind === 'attention' && approve && (
           <button type="button" disabled={attentionBusy} onClick={() => void resolveAttention(binding.item, approve)} className="cute-button min-h-11">
             {attentionBusy ? 'Sending…' : approve}

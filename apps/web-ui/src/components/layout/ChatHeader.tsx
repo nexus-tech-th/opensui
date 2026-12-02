@@ -516,8 +516,8 @@ export function ChatHeader() {
         </div>
       )}
 
-      <div ref={tabRowRef} className="flex min-h-11 items-stretch gap-1.5 px-2 md:min-h-10 md:px-4">
-        <div className="flex min-w-0 flex-1 items-stretch gap-1">
+      <div ref={tabRowRef} className={cx('flex min-h-11 items-stretch gap-1.5 px-2 md:min-h-10 md:px-4', density === 'compact' && 'flex-wrap gap-y-1 pb-1')}>
+        <div className={cx('flex min-w-0 flex-1 items-stretch gap-1', density === 'compact' && 'min-w-full')}>
           <ThreadTabs
             agentName={agent.name}
             tabs={tabs}
@@ -528,7 +528,7 @@ export function ChatHeader() {
           />
           <div className="my-auto flex shrink-0 items-center"><NewThreadControl agent={agent} /></div>
         </div>
-        <div className="my-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
+        <div className={cx('my-auto flex shrink-0 items-center gap-1 sm:gap-1.5', density === 'compact' && 'ml-auto')}>
           {thread && tabRowWidth >= 1000 && <ProjectBadge projectId={thread.project_id} />}
           {thread && <ThreadExecutionSwitcher thread={thread} density={density} />}
           {thread && <ThreadTrustBadge sandbox={sandbox} effectivePolicy={effectivePolicy} policyHint={policyHint} widest={widest} projectId={thread.project_id} density={density} />}

@@ -224,7 +224,7 @@ export function QueueDrawer({ threadId }: { threadId: string }) {
   const drawerId = `queue-drawer-${threadId}`;
 
   return (
-    <section ref={sectionRef} className="mx-auto mb-1 w-full max-w-[780px]" aria-label="Queued message controls">
+    <section ref={sectionRef} className="mx-auto mb-2 w-full max-w-[780px]" aria-label="Queued message controls">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}

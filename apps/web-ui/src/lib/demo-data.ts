@@ -1474,6 +1474,12 @@ export function createDemoForgePrs(): ForgePrSummaryDto[] {
       title: 'Port LoginScreen.kt parity slice',
       branch: 'parity/auth-login',
       status: 'open',
+      head_sha: 'demo-head-login-42',
+      latest_guide_seq: 1,
+      review_decision: null,
+      owner_review_decision: null,
+      owner_reviewed_head_sha: null,
+      owner_reviewed_at: null,
       checks_state: 'passing',
       risk_level: 'low',
       estimated_review_seconds: 45,
@@ -1486,6 +1492,12 @@ export function createDemoForgePrs(): ForgePrSummaryDto[] {
       title: 'Stabilize Android CI Gradle wrapper',
       branch: 'fix/android-ci',
       status: 'open',
+      head_sha: 'demo-head-ci-43',
+      latest_guide_seq: 1,
+      review_decision: null,
+      owner_review_decision: null,
+      owner_reviewed_head_sha: null,
+      owner_reviewed_at: null,
       checks_state: 'failing',
       risk_level: 'medium',
       estimated_review_seconds: 60,
@@ -1498,6 +1510,9 @@ export function createDemoForgePrGuide(prId: string): ForgePrGuideDto {
   const risky = prId.includes('ci');
   return {
     pr_id: prId,
+    generated_at: '2026-11-28T09:00:00.000Z',
+    guide_version: 1,
+    generation_seq: 1,
     summary: risky
       ? 'CI wrapper stabilization with one meaningful supply-chain checkpoint to verify before approval.'
       : 'Login parity slice is small, evidence-backed, and shaped for a fast mobile review.',
@@ -1541,7 +1556,7 @@ const demoLoginGuideEvidence = {
   evidence_state: 'diff_grounded',
   coverage_complete: true,
   coverage: { changed_files: 4, covered_files: 4, generated_excluded: 0 },
-  head_sha: '7c1e9a4d2b',
+  head_sha: 'demo-head-login-42',
   diff_hunks: [
     {
       path: 'feature/auth/LoginViewModel.kt',
@@ -1613,7 +1628,7 @@ const demoCiGuideEvidence = {
   evidence_state: 'diff_grounded',
   coverage_complete: true,
   coverage: { changed_files: 2, covered_files: 2, generated_excluded: 0 },
-  head_sha: 'b3d0f12e88',
+  head_sha: 'demo-head-ci-43',
   diff_hunks: [
     {
       path: 'gradle/wrapper/gradle-wrapper.properties',

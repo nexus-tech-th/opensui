@@ -22,6 +22,7 @@ async function renderLive(ui: React.ReactNode) {
 function guideFixture(overrides: Record<string, unknown> = {}): ForgePrGuideDto & Record<string, unknown> {
   return {
     pr_id: 'pr_live_7',
+    head_sha: 'head-live-7',
     summary: 'A focused parser change.',
     risk_level: 'low',
     estimated_review_seconds: 45,
@@ -119,6 +120,16 @@ describe('pull request decision craft', () => {
     expect(screen.queryByText(/before approving|safe to merge|not confirmed passing/)).toBeNull();
   });
 
+  it('keeps approval success visual-only so the workspace toast is the single live announcement', async () => {
+    daemon.on('POST /api/forge/prs/pr_live_7/review', () => json({ pr_id: 'pr_live_7', decision: 'approve', status: 'approved' }));
+    const harness = await renderLive(<PrDecision pr={pullRequest()} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve PR #7' }));
+    expect(await screen.findByText('Approval recorded.')).toBeTruthy();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(harness.value().state.notices.at(-1)).toMatchObject({ tone: 'success' });
+  });
+
   it('shows a submitting state and inline failure feedback when approval cannot be recorded', async () => {
     let finish!: (response: Response) => void;
     daemon.on('POST /api/forge/prs/pr_live_7/review', () => new Promise<Response>((resolve) => {
@@ -148,6 +159,15 @@ describe('pull request decision craft', () => {
 });
 
 describe('60-second guide craft', () => {
+  it('renders heatmap risk labels in sentence case without CSS capitalization', () => {
+    render(<PrGuide guide={inlineDiffGuide({
+      risk_heatmap: [{ area: 'parser core', risk: 'medium risk', why: 'ordering affects every parse', files: ['src/parser.ts'] }],
+    })} />);
+
+    const chip = screen.getByText('Medium risk');
+    expect(chip.className).not.toContain('capitalize');
+  });
+
   it('does not claim citations when a ready guide only has inline diff hunks', () => {
     render(<PrGuide guide={inlineDiffGuide()} />);
     expect(screen.getByText('ready · real git diff')).toBeTruthy();

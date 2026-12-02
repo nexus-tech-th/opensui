@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use opensui_acp::{MockProviderAdapter, ProviderRegistry, ProviderTurnResponse, TokenUsage};
 use opensui_db::Database;
-use opensui_engine::OrchestratorEngine;
+use opensui_engine::{EngineError, OrchestratorEngine, ReviewHeadExpectation};
+use opensui_forge::{ForgeRepository, Mergeability, PullRequestDetail, PullRequestState, ReviewDecision};
 use opensui_protocol::*;
 use opensui_quota::{ProbeEvidence, QuotaSnapshot, QuotaUnit, QuotaWindow, QuotaWindowKind};
 use opensui_vault::RedactionRegistry;
@@ -44,6 +45,40 @@ fn init_repo(path: &Path) {
             "git {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+fn provider_pr_detail(head_sha: &str, review_decision: ReviewDecision) -> PullRequestDetail {
+    PullRequestDetail {
+        provider: "github".into(),
+        host: "github.com".into(),
+        repository: "opensui/mobile-parity".into(),
+        number: 42,
+        url: "https://github.com/opensui/mobile-parity/pull/42".into(),
+        title: "Port LoginScreen.kt parity slice".into(),
+        body: String::new(),
+        author: None,
+        head_branch: "parity/auth-login".into(),
+        base_branch: "main".into(),
+        head_sha: head_sha.into(),
+        state: PullRequestState::Open,
+        is_draft: false,
+        mergeability: Mergeability::Unknown,
+        rebase_required: None,
+        review_decision,
+        checks: Vec::new(),
+        labels: Vec::new(),
+        reviewers: Vec::new(),
+        additions: 12,
+        deletions: 2,
+        changed_files: 1,
+        files: Vec::new(),
+        updated_at: chrono::Utc::now(),
+        merged_at: None,
+        closed_at: None,
+        merge_commit_sha: None,
+        merge_queue_removal_id: None,
+        raw: json!({}),
     }
 }
 
@@ -376,6 +411,279 @@ async fn review_guide_risk_matches_real_file_evidence() {
         stale_count, 1,
         "moving the PR head did not invalidate the old review guide"
     );
+}
+
+#[tokio::test]
+async fn forge_pr_listing_exposes_stored_owner_review_decision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"head-before-owner-review",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+    let wire = serde_json::to_value(&pr).unwrap();
+    assert_eq!(wire.get("head_sha").and_then(|v| v.as_str()), Some("head-before-owner-review"));
+    assert!(
+        wire.get("owner_review_decision").is_some_and(|v| v.is_null())
+            && wire.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null())
+            && wire.get("owner_reviewed_at").is_some_and(|v| v.is_null()),
+        "absent owner fields must be explicit nulls to match the TypeScript contract"
+    );
+
+    let review = engine
+        .review_forge_pr(
+            &pr.id,
+            "request_changes",
+            Some("Please cover the edge case."),
+            ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
+            None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        review.get("owner_reviewed_head_sha").and_then(|v| v.as_str()),
+        Some("head-before-owner-review")
+    );
+    let audit_payload: String = sqlx::query_scalar(
+        "SELECT payload_json FROM audit_events WHERE action = 'forge.pr.review' AND target_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    let audit_payload: serde_json::Value = serde_json::from_str(&audit_payload).unwrap();
+    assert_eq!(
+        audit_payload.get("head_sha").and_then(|v| v.as_str()),
+        Some("head-before-owner-review"),
+        "the owner decision and its scoped audit evidence must be written together"
+    );
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].status, "open");
+    assert_eq!(listed[0].review_decision.as_deref(), Some("unknown"));
+    assert_eq!(
+        listed[0].owner_review_decision.as_deref(),
+        Some("changes_requested"),
+        "the owner decision must survive in the PR summary contract"
+    );
+    assert_eq!(
+        listed[0].owner_reviewed_head_sha.as_deref(),
+        Some("head-before-owner-review")
+    );
+
+    engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
+            None, None)
+        .await
+        .unwrap();
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].status, "open");
+    assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
+}
+
+#[tokio::test]
+async fn owner_review_survives_same_head_provider_resync_and_remain_scoped_to_that_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"head-a",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+    engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Observed(Some("head-a".into())),
+            None, None)
+        .await
+        .unwrap();
+
+    let forge = ForgeRepository::new(engine.db());
+    forge
+        .upsert_pull_request(&provider_pr_detail("head-a", ReviewDecision::ReviewRequired))
+        .await
+        .unwrap();
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].review_decision.as_deref(), Some("review_required"));
+    assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
+    assert_eq!(listed[0].owner_reviewed_head_sha.as_deref(), Some("head-a"));
+    assert_eq!(listed[0].head_sha.as_deref(), Some("head-a"));
+
+    forge
+        .upsert_pull_request(&provider_pr_detail("head-b", ReviewDecision::Unknown))
+        .await
+        .unwrap();
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].head_sha.as_deref(), Some("head-b"));
+    assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
+    assert_eq!(listed[0].owner_reviewed_head_sha.as_deref(), Some("head-a"));
+}
+
+#[tokio::test]
+async fn review_conflicts_when_provider_moved_before_click_and_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"head-a",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+    ForgeRepository::new(engine.db())
+        .upsert_pull_request(&provider_pr_detail("head-b", ReviewDecision::Unknown))
+        .await
+        .unwrap();
+
+    let err = engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Observed(Some("head-a".into())),
+            None, None)
+        .await
+        .unwrap_err();
+    match err {
+        EngineError::ForgePrHeadConflict {
+            expected_head_sha,
+            current_head_sha,
+        } => {
+            assert_eq!(expected_head_sha.as_deref(), Some("head-a"));
+            assert_eq!(current_head_sha.as_deref(), Some("head-b"));
+        }
+        other => panic!("expected head conflict, got {other:?}"),
+    }
+    let owner_state: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT owner_review_decision, owner_reviewed_head_sha, owner_reviewed_at FROM pull_requests WHERE id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(owner_state, (None, None, None));
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'forge.pr.review' AND target_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 0);
+}
+
+#[tokio::test]
+async fn review_caller_without_observed_head_is_recorded_unscoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"head-a",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+
+    let review = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified,
+            None, None)
+        .await
+        .unwrap();
+    assert_eq!(review.get("owner_review_decision").and_then(|v| v.as_str()), Some("approved"));
+    assert!(review.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null()));
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].owner_review_decision.as_deref(), Some("approved"));
+    assert_eq!(listed[0].owner_reviewed_head_sha, None);
+}
+
+#[tokio::test]
+async fn review_of_unknown_placeholder_head_is_recorded_unscoped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    );
+    let pr = engine
+        .track_forge_pr(&json!({
+            "repo":"opensui/mobile-parity",
+            "number":42,
+            "title":"Port LoginScreen.kt parity slice",
+            "branch":"parity/auth-login",
+            "head_sha":"unknown",
+            "files":[{"path":"src/LoginScreen.kt","additions":12,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+
+    let review = engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Observed(Some("unknown".into())),
+            None, None)
+        .await
+        .unwrap();
+    assert!(review.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null()));
+    let listed = engine.list_forge_prs().await.unwrap();
+    assert_eq!(listed[0].owner_reviewed_head_sha, None);
 }
 
 #[tokio::test]
@@ -4503,4 +4811,325 @@ async fn terminal_handoff_survives_post_result_error_and_approval_cancellation_w
         .await
         .unwrap()
         .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Generation-ordered evidence and decision binding (server enforcement)
+// ---------------------------------------------------------------------------
+
+async fn track_seq_pr(engine: &Arc<OrchestratorEngine>, repo: &str, number: u64) -> opensui_engine::ForgePrDto {
+    engine
+        .track_forge_pr(&json!({
+            "repo": repo,
+            "number": number,
+            "title": "Sequence binding probe",
+            "branch": "probe/seq",
+            "head_sha": format!("head-{number}"),
+            "files":[{"path":"src/lib.rs","additions":10,"deletions":2}]
+        }))
+        .await
+        .unwrap()
+}
+
+fn seq_engine(tmp: &tempfile::TempDir, db: Database) -> Arc<OrchestratorEngine> {
+    OrchestratorEngine::new(
+        db,
+        ProviderRegistry::new(),
+        tmp.path().join("worktrees"),
+        RedactionRegistry::new(),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn decision_bound_to_a_generation_of_the_wrong_head_is_rejected_without_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/seq-bind", 101).await;
+
+    let seq = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(generation_seq), 0) FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(seq >= 1, "tracking generates a first generation");
+    sqlx::query("UPDATE pull_requests SET head_sha = 'head-moved' WHERE id = ?")
+        .bind(&pr.id)
+        .execute(engine.db().pool())
+        .await
+        .unwrap();
+
+    let guide_id = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    let err = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), Some(guide_id.as_str()))
+        .await
+        .expect_err("a generation bound to the wrong head must be rejected");
+    assert!(
+        matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_generation_mismatch" }),
+        "the guide row's head no longer matches the stored current head: {err:?}"
+    );
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "nothing is written when the binding is rejected");
+}
+
+#[tokio::test]
+async fn decision_with_a_foreign_guide_id_is_rejected_even_when_pr_seq_and_head_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/guide-id-bind", 102).await;
+
+    // A perfectly matching (pr, generation_seq, head) triple — exactly what a same-shaped
+    // foreign daemon database can coincidentally carry — but the rendered row identity
+    // belongs to another world.
+    let seq = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(generation_seq), 0) FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(seq >= 1, "tracking generates a first generation");
+    let err = engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            Some(seq),
+            Some("prg-foreign-database-row"),
+        )
+        .await
+        .expect_err("a matching triple with a foreign guide row id must be rejected");
+    assert!(
+        matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_id_mismatch" }),
+        "the row identity itself is foreign: {err:?}"
+    );
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "nothing is written when the row identity is foreign");
+
+    // The genuine row id for the same triple is accepted: binding is exact, not obstructive.
+    let real_id = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            Some(seq),
+            Some(real_id.as_str()),
+        )
+        .await
+        .expect("the exact rendered guide row must verify inside the decision transaction");
+}
+
+#[tokio::test]
+async fn decision_with_seq_only_evidence_is_rejected_even_when_the_triple_matches() {
+    // This test replaces `decision_bound_to_the_current_head_generation_is_accepted`, which
+    // codified seq-only acceptance. Pull-request ids are deterministic across daemon
+    // databases, so a bare generation sequence can coincide with content the owner never
+    // saw; half-evidence is now rejected before any write.
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/seq-only", 102).await;
+    let seq = sqlx::query_scalar::<_, i64>(
+        "SELECT MAX(generation_seq) FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    let err = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), None)
+        .await
+        .expect_err("seq without guide_id is half-evidence and must be rejected");
+    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_evidence_incomplete" }), "{err:?}");
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "zero rows changed on rejection");
+}
+
+#[tokio::test]
+async fn decision_with_guide_id_only_evidence_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/id-only", 102).await;
+    let guide_id = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    let err = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, None, Some(guide_id.as_str()))
+        .await
+        .expect_err("guide_id without seq is half-evidence and must be rejected");
+    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_evidence_incomplete" }), "{err:?}");
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "zero rows changed on rejection");
+}
+
+#[tokio::test]
+async fn decision_with_the_correct_id_but_a_stale_seq_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/stale-seq", 102).await;
+    let (guide_id, stale_seq) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT id, generation_seq FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration advances the sequence");
+    let err = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(stale_seq), Some(guide_id.as_str()))
+        .await
+        .expect_err("the correct row id with a superseded generation must be rejected");
+    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_generation_mismatch" }), "{err:?}");
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "zero rows changed on rejection");
+}
+
+#[tokio::test]
+async fn decision_without_any_evidence_is_accepted_unscoped() {
+    // Evidence-less callers (the CLI posts only decision/comment) keep working: head
+    // freshness is then enforced by the expected-head mechanism alone.
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/no-evidence", 102).await;
+    engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, None, None)
+        .await
+        .expect("a decision without guide evidence is still accepted");
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(review.as_deref(), Some("approved"));
+}
+
+#[tokio::test]
+async fn generation_sequences_are_monotonic_and_reads_serve_the_current_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/seq-mono", 103).await;
+    // Two rapid regenerations — same wall-clock millisecond is fine — must still order.
+    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration one");
+    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration two");
+    // Same head and version: regenerations upsert one row, so the monotonic signal is the
+    // stored sequence moving forward — never backward — regardless of wall-clock ordering.
+    let seqs: Vec<i64> = sqlx::query_scalar(
+        "SELECT generation_seq FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_all(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(seqs.len(), 1, "regenerations of the same head upsert a single row");
+    assert_eq!(seqs[0], 3, "the stored row carries the newest reserved sequence");
+    let next: i64 = sqlx::query_scalar(
+        "SELECT next_seq FROM pr_guide_generation_counters WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(next, 4, "the per-PR counter never rewinds");
+
+    let guide = engine.read_pr_guide(&pr.id).await.expect("guide read");
+    assert_eq!(
+        guide.get("head_sha").and_then(|v| v.as_str()),
+        pr.head_sha.as_deref(),
+        "the served guide describes the current head",
+    );
+    assert!(
+        guide.get("generation_seq").and_then(|v| v.as_i64()).is_some_and(|s| s >= 1),
+        "the served guide exposes its generation sequence",
+    );
+}
+
+#[tokio::test]
+async fn latest_guide_seq_tracks_the_current_head_across_a_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/seq-headmove", 104).await;
+    // Assert the real DTO field the client consumes, never a copy of the production SQL.
+    assert!(
+        pr.latest_guide_seq >= 1,
+        "the initial generation is advertised on the DTO, got {}",
+        pr.latest_guide_seq,
+    );
+    let initial = pr.latest_guide_seq;
+
+    // Head moves with no generation for the new head yet: the advertised sequence drops to zero.
+    sqlx::query("UPDATE pull_requests SET head_sha = 'head-moved' WHERE id = ?")
+        .bind(&pr.id)
+        .execute(engine.db().pool())
+        .await
+        .unwrap();
+    let listed = engine.list_forge_prs().await.expect("list PRs");
+    let moved = listed.iter().find(|item| item.id == pr.id).expect("PR listed");
+    assert_eq!(moved.latest_guide_seq, 0, "nothing is advertised for a head with no generation");
+
+    // Re-tracking with the moved head generates fresh evidence: a strictly newer sequence.
+    let retracked = engine
+        .track_forge_pr(&json!({
+            "repo": "octo/seq-headmove",
+            "number": 104,
+            "title": "Sequence binding probe",
+            "branch": "probe/seq",
+            "head_sha": "head-moved",
+            "files":[{"path":"src/lib.rs","additions":10,"deletions":2}]
+        }))
+        .await
+        .unwrap();
+    assert!(
+        retracked.latest_guide_seq > initial,
+        "the new head's generation ({}) is newer than the old head's ({})",
+        retracked.latest_guide_seq,
+        initial,
+    );
 }

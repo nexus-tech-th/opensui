@@ -349,7 +349,7 @@ function InstallLogViewer({ target, state, onClose }: { target: string; state: I
         ) : (
           state.lines.map((entry, index) => (
             <div key={`${index}:${entry.line}`} className={entry.stream === 'stderr' ? 'text-rose-200' : 'text-slate-100'}>
-              <span className="mr-2 select-none text-[10px] font-medium tracking-wider uppercase text-slate-500">{entry.stream}</span>
+              <span className="mr-2 select-none text-[10px] font-medium text-slate-500">{entry.stream}</span>
               {entry.line}
             </div>
           ))

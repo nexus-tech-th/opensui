@@ -37,16 +37,12 @@ impl AuditLogger {
         agent_id: Option<&str>,
         payload: serde_json::Value,
     ) -> DbResult<i64> {
-        let redacted = self.redaction.redact_json(&payload);
-        let payload_json = serde_json::to_string(&redacted)?;
-        let now = Utc::now();
-
         // Hash-chain read + append must be one immediate SQLite write transaction.
         // Otherwise two concurrent writers can read the same tip and fork the chain.
         let mut conn = self.db.pool().acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
         let result = self
-            .record_on_conn(
+            .record_in_transaction(
                 &mut conn,
                 actor_type,
                 actor_id,
@@ -55,8 +51,7 @@ impl AuditLogger {
                 target_id,
                 thread_id,
                 agent_id,
-                &payload_json,
-                now,
+                payload,
             )
             .await;
         match result {
@@ -71,15 +66,14 @@ impl AuditLogger {
         }
     }
 
-    /// Transaction-composable audit append: the hash-chain read and insert run on
-    /// the caller's connection or transaction, so the audit record commits — or
-    /// rolls back — atomically with the control-plane writes it describes. The
-    /// caller must hold the SQLite write lock (BEGIN IMMEDIATE), which serializes
-    /// the chain exactly as the standalone `record` does.
+    /// Append one audit row inside a caller-owned immediate transaction, so the audit
+    /// record commits (or rolls back) atomically with the control-plane writes it
+    /// describes. The caller must hold the SQLite write lock (BEGIN IMMEDIATE), which
+    /// serializes the hash-chain read and append exactly as the standalone `record` does.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_in_transaction(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        conn: &mut sqlx::SqliteConnection,
         actor_type: &str,
         actor_id: &str,
         action: &str,
@@ -91,35 +85,7 @@ impl AuditLogger {
     ) -> DbResult<i64> {
         let redacted = self.redaction.redact_json(&payload);
         let payload_json = serde_json::to_string(&redacted)?;
-        self.record_on_conn(
-            &mut *tx,
-            actor_type,
-            actor_id,
-            action,
-            target_type,
-            target_id,
-            thread_id,
-            agent_id,
-            &payload_json,
-            Utc::now(),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn record_on_conn(
-        &self,
-        conn: &mut sqlx::SqliteConnection,
-        actor_type: &str,
-        actor_id: &str,
-        action: &str,
-        target_type: Option<&str>,
-        target_id: Option<&str>,
-        thread_id: Option<&str>,
-        agent_id: Option<&str>,
-        payload_json: &str,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> DbResult<i64> {
+        let now = Utc::now();
         let prev: Option<String> =
             sqlx::query_scalar("SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1")
                 .fetch_optional(&mut *conn)
@@ -131,7 +97,7 @@ impl AuditLogger {
             action,
             target_type,
             target_id,
-            payload_json,
+            &payload_json,
             now,
         );
         let inserted = sqlx::query(
@@ -150,7 +116,7 @@ impl AuditLogger {
         .bind(thread_id)
         .bind(agent_id)
         .bind(&self.environment_id)
-        .bind(payload_json)
+        .bind(&payload_json)
         .bind(prev.as_deref())
         .bind(&event_hash)
         .bind(now.to_rfc3339())

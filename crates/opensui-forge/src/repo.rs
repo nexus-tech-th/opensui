@@ -781,16 +781,67 @@ impl<'a> ForgeRepository<'a> {
         guide: &ReviewGuide,
         coverage_complete: bool,
     ) -> ForgeResult<String> {
-        self.insert_review_guide_with_status(pull_request_id, guide, coverage_complete, true)
+        let seq = self.reserve_guide_generation_seq(pull_request_id).await?;
+        self.insert_review_guide_with_status(pull_request_id, seq, guide, coverage_complete, true)
             .await
     }
 
     /// P1-14: `ready` requires BOTH real parsed diff evidence and complete exact-once
     /// coverage. Guides without diff evidence or with incomplete coverage are stored as
     /// `degraded` so reviewers never mistake them for evidence-grounded walkthroughs.
+    /// Reserve the next monotonic generation sequence for a pull request. Reservations happen
+    /// before generation work starts so a generation that started earlier always carries the
+    /// lower sequence, even when it commits later; the conflict upsert then rejects it.
+    pub async fn reserve_guide_generation_seq(&self, pr_id: &str) -> ForgeResult<i64> {
+        let mut conn = self.db.pool().acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result: ForgeResult<i64> = async {
+            let row = sqlx::query(
+                "SELECT next_seq FROM pr_guide_generation_counters WHERE pull_request_id = ?",
+            )
+            .bind(pr_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let seq = match row {
+                Some(row) => {
+                    let seq: i64 = row.get("next_seq");
+                    sqlx::query(
+                        "UPDATE pr_guide_generation_counters SET next_seq = next_seq + 1 WHERE pull_request_id = ?",
+                    )
+                    .bind(pr_id)
+                    .execute(&mut *conn)
+                    .await?;
+                    seq
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO pr_guide_generation_counters (pull_request_id, next_seq) VALUES (?, 2)",
+                    )
+                    .bind(pr_id)
+                    .execute(&mut *conn)
+                    .await?;
+                    1
+                }
+            };
+            Ok(seq)
+        }
+        .await;
+        match result {
+            Ok(seq) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(seq)
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err)
+            }
+        }
+    }
+
     pub async fn insert_review_guide_with_status(
         &self,
         pull_request_id: &str,
+        generation_seq: i64,
         guide: &ReviewGuide,
         coverage_complete: bool,
         has_diff_evidence: bool,
@@ -807,11 +858,11 @@ impl<'a> ForgeRepository<'a> {
         sqlx::query(
             r#"
             INSERT INTO pr_review_guides (
-                id, pull_request_id, head_sha, guide_version, status, decision_summary_json,
+                id, pull_request_id, head_sha, guide_version, generation_seq, status, decision_summary_json,
                 risk_heatmap_json, architecture_flow_json, verification_proof_json, stops_json,
                 mechanical_groups_json, coverage_json, generation_started_at, generated_at,
                 coverage_complete, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(pull_request_id, head_sha, guide_version) DO UPDATE SET
                 status = excluded.status,
                 decision_summary_json = excluded.decision_summary_json,
@@ -822,14 +873,17 @@ impl<'a> ForgeRepository<'a> {
                 mechanical_groups_json = excluded.mechanical_groups_json,
                 coverage_json = excluded.coverage_json,
                 generated_at = excluded.generated_at,
+                generation_seq = excluded.generation_seq,
                 coverage_complete = excluded.coverage_complete,
                 updated_at = excluded.updated_at
+            WHERE excluded.generation_seq > pr_review_guides.generation_seq
             "#,
         )
         .bind(&id)
         .bind(pull_request_id)
         .bind(&guide.head_sha)
         .bind(guide.guide_version as i64)
+        .bind(generation_seq)
         .bind(status)
         .bind(serde_json::to_string(&guide.decision_summary)?)
         .bind(serde_json::to_string(&guide.risk_heatmap)?)

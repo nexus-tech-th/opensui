@@ -403,7 +403,7 @@ export function Sidebar() {
           // the drawer range only: a min-[1100px] reset loses to md: in Tailwind's output order and would
           // shift the docked desktop sidebar over the chat.
           'fixed inset-y-0 left-0 rounded-r-2xl shadow-pop md:max-[1100px]:left-14 min-[1100px]:rounded-none min-[1100px]:shadow-none',
-          'pt-[env(safe-area-inset-top)] min-[1100px]:visible min-[1100px]:relative min-[1100px]:z-20 min-[1100px]:w-[264px] min-[1100px]:translate-x-0 min-[1100px]:pt-0',
+          'pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] min-[1100px]:visible min-[1100px]:relative min-[1100px]:z-20 min-[1100px]:w-[264px] min-[1100px]:translate-x-0 min-[1100px]:pt-0 min-[1100px]:pl-0',
           // Closed, it moves past the rail and its own shadow so no edge peeks out.
           state.sidebarOpen ? 'translate-x-0' : '-translate-x-[calc(100%+5rem)] min-[1100px]:translate-x-0',
         )}
