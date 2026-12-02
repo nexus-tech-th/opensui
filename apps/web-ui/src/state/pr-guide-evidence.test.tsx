@@ -3,7 +3,7 @@
  * latest_guide_seq-driven invalidation. Permanent forms of the review-d9 probes.
  */
 import { act, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installFakeDaemon, json, pullRequest, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
 import { shouldReplaceCachedGuide } from '../lib/pr-guide-head';
 import type { ForgePrGuideDto } from '../types/protocol';
@@ -42,6 +42,49 @@ function setupLive(latestGuideSeq = 0, headSha = 'head-live-8') {
 beforeEach(() => {
   daemon = installFakeDaemon();
 });
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void };
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((resolvePromise) => { resolve = resolvePromise; });
+  return { promise, resolve };
+}
+
+async function flush(count = 45) {
+  await act(async () => { await ticks(count); });
+}
+
+async function advance(ms: number) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  await flush(25);
+}
+
+function installDeferredGuide(): Array<Deferred<Response>> {
+  const requests: Array<Deferred<Response>> = [];
+  daemon.on(`GET ${GUIDE_PATH}`, () => {
+    const request = deferred<Response>();
+    requests.push(request);
+    return request.promise;
+  });
+  return requests;
+}
+
+// The initial hydration runs on real timers; the backoff machine is driven with fake timers
+// installed after the first advertisement attempt is in flight.
+async function startDeferredAdvertisement() {
+  setupLive(6);
+  const requests = installDeferredGuide();
+  const harness = renderWithWorkspace(<div />);
+  await harness.ready('live');
+  await waitFor(() => expect(requests).toHaveLength(1));
+  vi.useFakeTimers();
+  return { harness, requests };
+}
 
 describe('guide evidence acceptance rule', () => {
   const seq = (generation_seq: number | undefined, head_sha = 'head-live-8') => ({ generation_seq, head_sha });
@@ -171,6 +214,107 @@ describe('server-advertised invalidation in the workspace', () => {
     expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(7);
     await act(async () => { await ticks(14); });
     expect(calls).toBe(3);
+  }, 15000);
+
+  it("chains a retry timer expiring during a slow panel-open load onto that load's completion", async () => {
+    const { harness, requests } = await startDeferredAdvertisement();
+    // The first automatic attempt fails and schedules the 2 s retry.
+    requests[0].resolve(json(null, 500));
+    await flush(55);
+    expect(requests).toHaveLength(1);
+
+    // Before those 2 s elapse the owner opens the panel: a slow load goes in flight.
+    let openResult: Promise<unknown> | null = null;
+    await act(async () => { openResult = harness.value().loadPrGuide(PR_ID, true); });
+    await flush(15);
+    expect(requests).toHaveLength(2);
+
+    // The retry timer expires while that load is still in flight: it must not fetch again and
+    // must not drop the accounting — it chains onto the in-flight load's completion instead.
+    await advance(2001);
+    expect(requests).toHaveLength(2);
+
+    // The overlapping load fails too: the failure is counted and the 10 s backoff step is armed.
+    requests[1].resolve(json(null, 500));
+    await act(async () => { await openResult; });
+    await flush(35);
+    await advance(9999);
+    expect(requests).toHaveLength(2);
+    await advance(2);
+    expect(requests).toHaveLength(3);
+
+    // Recovery converges the cache and the machine settles permanently.
+    requests[2].resolve(json(guideAtHead('head-live-8', 'Recovered after overlap', 6)));
+    await flush(45);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(6);
+    await advance(120000);
+    expect(requests).toHaveLength(3);
+  }, 15000);
+
+  it('resumes bounded backoff when a manual refresh after the cap fails', async () => {
+    const { harness, requests } = await startDeferredAdvertisement();
+    requests[0].resolve(json(null, 500));
+    await flush(55);
+    // Drive to the cap: 2 s, 10 s, 60 s retries all fail — four GETs total, then silence.
+    await advance(2001);
+    expect(requests).toHaveLength(2);
+    requests[1].resolve(json(null, 500));
+    await flush(45);
+    await advance(10001);
+    expect(requests).toHaveLength(3);
+    requests[2].resolve(json(null, 500));
+    await flush(45);
+    await advance(60001);
+    expect(requests).toHaveLength(4);
+    requests[3].resolve(json(null, 500));
+    await flush(45);
+    await advance(120000);
+    expect(requests).toHaveLength(4);
+
+    // A manual refresh is an explicit new epoch: the fifth GET is the owner's. When it fails,
+    // failure counting restarts at zero — so the normal 2 s backoff resumes automatically.
+    let manual: Promise<unknown> | null = null;
+    await act(async () => { manual = harness.value().refreshPrAndGuide(PR_ID); });
+    await flush(15);
+    expect(requests).toHaveLength(5);
+    requests[4].resolve(json(null, 500));
+    await act(async () => { await manual; });
+    await flush(35);
+    await advance(2001);
+    expect(requests).toHaveLength(6);
+    requests[5].resolve(json(guideAtHead('head-live-8', 'Recovered after manual epoch', 6)));
+    await flush(45);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(6);
+    await advance(120000);
+    expect(requests).toHaveLength(6);
+  }, 15000);
+
+  it('leaves no retry timers or attempt state after a first-attempt success', async () => {
+    const { harness, requests } = await startDeferredAdvertisement();
+    const baselineTimers = vi.getTimerCount();
+    requests[0].resolve(json(guideAtHead('head-live-8', 'First attempt success', 6)));
+    await flush(55);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(6);
+    // Convergence cleanup is state-driven: no retry timer survives regardless of when React
+    // published the reducer write relative to the load completion microtask.
+    expect(vi.getTimerCount()).toBe(baselineTimers);
+    await advance(120000);
+    expect(requests).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(baselineTimers);
+
+    // A later transient failure still converges through exactly one retry — proof no stale
+    // capped or half-cleared entry from the success distorts later accounting.
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 7 } as never)];
+    await act(async () => harness.value().refreshWorkspace());
+    await flush(25);
+    expect(requests).toHaveLength(2);
+    requests[1].resolve(json(null, 500));
+    await flush(45);
+    await advance(2001);
+    expect(requests).toHaveLength(3);
+    requests[2].resolve(json(guideAtHead('head-live-8', 'Generation seven', 7)));
+    await flush(45);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(7);
   }, 15000);
 
   it('keeps stale previous-head evidence honest instead of overwriting it with nothing', async () => {
