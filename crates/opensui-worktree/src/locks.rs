@@ -224,6 +224,38 @@ mod tests {
     }
 
     #[test]
+    fn rekey_requires_the_temporary_holder_to_own_the_requested_paths() {
+        let reg = TargetPathLockRegistry::new();
+        let paths = vec!["src/auth/**".to_string()];
+        reg.acquire("repo1", "hold_temp", &paths).unwrap();
+
+        let missing = reg
+            .rekey("repo1", "hold_missing", "task_durable", &paths)
+            .unwrap_err();
+        assert!(matches!(missing, LockRekeyError::HolderDoesNotHold { .. }));
+        let wrong_paths = reg
+            .rekey(
+                "repo1",
+                "hold_temp",
+                "task_durable",
+                &["src/other/**".to_string()],
+            )
+            .unwrap_err();
+        assert!(matches!(wrong_paths, LockRekeyError::HolderDoesNotHold { .. }));
+
+        let err = reg
+            .acquire("repo1", "task_probe", &["src/auth/login.rs".into()])
+            .unwrap_err();
+        assert_eq!(err.holder_id, "hold_temp");
+        let guard = reg.locks.read().expect("lock registry");
+        assert!(!guard
+            .get("repo1")
+            .unwrap()
+            .iter()
+            .any(|held| held.holder_id == "task_durable"));
+    }
+
+    #[test]
     fn rekey_overlap_failure_changes_nothing() {
         let reg = TargetPathLockRegistry::new();
         let paths = vec!["src/auth/**".to_string()];
