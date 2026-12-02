@@ -450,6 +450,7 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
             "request_changes",
             Some("Please cover the edge case."),
             ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
+            None,
         )
         .await
         .unwrap();
@@ -489,6 +490,7 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
+            None,
         )
         .await
         .unwrap();
@@ -525,6 +527,7 @@ async fn owner_review_survives_same_head_provider_resync_and_remain_scoped_to_th
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-a".into())),
+            None,
         )
         .await
         .unwrap();
@@ -583,6 +586,7 @@ async fn review_conflicts_when_provider_moved_before_click_and_writes_nothing() 
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-a".into())),
+            None,
         )
         .await
         .unwrap_err();
@@ -638,7 +642,8 @@ async fn review_caller_without_observed_head_is_recorded_unscoped() {
         .unwrap();
 
     let review = engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified)
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified,
+            None)
         .await
         .unwrap();
     assert_eq!(review.get("owner_review_decision").and_then(|v| v.as_str()), Some("approved"));
@@ -677,6 +682,7 @@ async fn review_of_unknown_placeholder_head_is_recorded_unscoped() {
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("unknown".into())),
+            None,
         )
         .await
         .unwrap();

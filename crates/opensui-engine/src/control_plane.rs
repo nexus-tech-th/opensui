@@ -137,6 +137,9 @@ pub struct ForgePrDto {
     pub checks_state: String,
     pub risk_level: String,
     pub estimated_review_seconds: u32,
+    /// Newest guide generation stored for this PR's current head (0 when none exists yet);
+    /// clients refetch their cached evidence whenever this moves past what they display.
+    pub latest_guide_seq: i64,
     #[ts(optional)]
     pub url: Option<String>,
 }
@@ -1279,7 +1282,9 @@ impl OrchestratorEngine {
     // ------------------------------------------------------------------
 
     pub async fn list_forge_prs(&self) -> EngineResult<Vec<ForgePrDto>> {
-        let rows = sqlx::query("SELECT * FROM pull_requests ORDER BY updated_at DESC")
+        let rows = sqlx::query(
+            "SELECT pull_requests.*, COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) AS latest_guide_seq FROM pull_requests ORDER BY updated_at DESC",
+        )
             .fetch_all(self.db().pool())
             .await?;
         rows.iter().map(|r| self.pr_row_to_dto(r)).collect()
@@ -1314,6 +1319,9 @@ impl OrchestratorEngine {
             checks_state: checks.to_ascii_lowercase(),
             risk_level: risk.into(),
             estimated_review_seconds: secs,
+            latest_guide_seq: r
+                .try_get::<i64, _>("latest_guide_seq")
+                .unwrap_or(0),
             url: Some(r.get("url")),
         })
     }
@@ -1496,10 +1504,12 @@ impl OrchestratorEngine {
             .await?;
         self.generate_and_store_review_guide(&pr_id, &detail)
             .await?;
-        let row = sqlx::query("SELECT * FROM pull_requests WHERE id = ?")
-            .bind(&pr_id)
-            .fetch_one(self.db().pool())
-            .await?;
+        let row = sqlx::query(
+            "SELECT pull_requests.*, COALESCE((SELECT MAX(g.generation_seq) FROM pr_review_guides g WHERE g.pull_request_id = pull_requests.id AND g.head_sha = pull_requests.head_sha AND g.status IN ('ready','degraded')), 0) AS latest_guide_seq FROM pull_requests WHERE id = ?",
+        )
+        .bind(&pr_id)
+        .fetch_one(self.db().pool())
+        .await?;
         self.pr_row_to_dto(&row)
     }
 
@@ -1517,6 +1527,11 @@ impl OrchestratorEngine {
         // with complete coverage; everything else degrades honestly.
         let has_diff_evidence =
             opensui_forge::has_parsed_diff_evidence(unified_diff.as_deref());
+        // Reserve the generation sequence before any generation work so the ordering reflects
+        // when generation started, never when the transaction happened to commit.
+        let generation_seq = ForgeRepository::new(self.db())
+            .reserve_guide_generation_seq(pr_id)
+            .await?;
         let generated =
             opensui_forge::ReviewGuideEngine::with_redaction(self.redaction().clone()).generate(
                 opensui_forge::ReviewGuideInput::from_detail(detail, unified_diff),
@@ -1524,6 +1539,7 @@ impl OrchestratorEngine {
         Ok(ForgeRepository::new(self.db())
             .insert_review_guide_with_status(
                 pr_id,
+                generation_seq,
                 &generated.guide,
                 generated.coverage_complete,
                 has_diff_evidence,
@@ -1533,7 +1549,7 @@ impl OrchestratorEngine {
 
     pub async fn read_pr_guide(&self, pr_id: &str) -> EngineResult<Value> {
         let row = sqlx::query(
-            "SELECT * FROM pr_review_guides WHERE pull_request_id = ? AND status IN ('ready','degraded') ORDER BY generated_at DESC LIMIT 1",
+            "SELECT g.* FROM pr_review_guides g JOIN pull_requests p ON p.id = g.pull_request_id WHERE g.pull_request_id = ? AND g.head_sha = p.head_sha AND g.status IN ('ready','degraded') ORDER BY g.generation_seq DESC LIMIT 1",
         ).bind(pr_id).fetch_optional(self.db().pool()).await?
         .ok_or_else(|| EngineError::InvalidState(format!("review guide not found for PR {pr_id}")))?;
         let decision: Value = serde_json::from_str(&row.get::<String, _>("decision_summary_json"))?;
@@ -1762,6 +1778,7 @@ impl OrchestratorEngine {
         decision: &str,
         comment: Option<&str>,
         expected_head: ReviewHeadExpectation,
+        expected_guide_seq: Option<i64>,
     ) -> EngineResult<Value> {
         if !matches!(decision, "approve" | "request_changes") {
             return Err(EngineError::InvalidState(
@@ -1788,6 +1805,30 @@ impl OrchestratorEngine {
             };
             let stored_head = row.get::<Option<String>, _>("head_sha");
             let current_head = normalized_observed_head(stored_head.as_deref());
+            if let Some(seq) = expected_guide_seq {
+                // A decision made while a guide was displayed is bound to that exact
+                // generation: it must exist for this PR and belong to the current head,
+                // otherwise the evidence on screen was stale and nothing is written.
+                let generation = sqlx::query(
+                    "SELECT head_sha FROM pr_review_guides WHERE pull_request_id = ? AND generation_seq = ?",
+                )
+                .bind(pr_id)
+                .bind(seq)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let bound_head = generation
+                    .and_then(|row| row.get::<Option<String>, _>("head_sha"));
+                let bound_matches = match (&bound_head, &current_head) {
+                    (Some(bound), Some(current)) => bound == current,
+                    _ => false,
+                };
+                if !bound_matches {
+                    return Err(EngineError::ForgePrHeadConflict {
+                        expected_head_sha: bound_head,
+                        current_head_sha: current_head.clone(),
+                    });
+                }
+            }
             let owner_reviewed_head = match &expected_head {
                 ReviewHeadExpectation::Unspecified => None,
                 ReviewHeadExpectation::Observed(expected) => {

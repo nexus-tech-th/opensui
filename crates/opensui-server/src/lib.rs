@@ -1401,6 +1401,20 @@ async fn review_forge_pr(
 ) -> ApiResult<impl IntoResponse> {
     let decision = body.get("decision").and_then(Value::as_str).unwrap_or("");
     let comment = body.get("comment").and_then(Value::as_str);
+    let expected_guide_seq = match body.get("guide_generation_seq") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let Some(seq) = v.as_i64() else {
+                return Err(api_err(
+                    &state,
+                    EngineError::InvalidState(
+                        "guide_generation_seq must be an integer or null".into(),
+                    ),
+                ));
+            };
+            Some(seq)
+        }
+    };
     let expected_head = match body.get("expected_head_sha") {
         None => ReviewHeadExpectation::Unspecified,
         Some(Value::Null) => ReviewHeadExpectation::Observed(None),
@@ -1416,7 +1430,7 @@ async fn review_forge_pr(
     };
     match state
         .engine
-        .review_forge_pr(&id, decision, comment, expected_head)
+        .review_forge_pr(&id, decision, comment, expected_head, expected_guide_seq)
         .await
     {
         Ok(value) => Ok(Json(value).into_response()),
