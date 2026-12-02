@@ -150,6 +150,8 @@ interface PrGuideLoadEntry {
   /** Monotonic per-PR generation, allocated when a load starts; external newer writes bump it. */
   generation: number;
   trailing: PrGuideLoadTrailing | null;
+  /** Newest explicit evidence write (e.g. regeneration). Responses it supersedes resolve to this, never to stale evidence. */
+  explicitGuide: ForgePrGuideDto | null;
 }
 
 interface WorkspaceContextValue {
@@ -225,6 +227,8 @@ interface WorkspaceContextValue {
   loadPrGuide: (prId: string, force?: boolean) => Promise<ForgePrGuideDto | null>;
   /** Announces a stale-evidence episode once across every surface; the episode key is cleared centrally when the underlying guide or PR head moves on. */
   announceStaleGuideEpisode: (episodeKey: string) => void;
+  /** Number of live per-PR evidence load chain entries; exposed so tests can prove entries are cleaned up. */
+  countPrGuideLoadEntries: () => number;
   refreshPrAndGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto) => void;
   reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidenceHeadSha?: string | null) => Promise<boolean>;
@@ -1757,8 +1761,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         const entry = prGuideLoadEntriesRef.current.get(prId);
         if (!entry || generation >= entry.generation) {
           dispatch({ type: 'set-pr-guide', guide });
+          return guide;
         }
-        return guide;
+        // Superseded by an explicit newer write: callers must reconcile only canonical evidence,
+        // so they receive the explicit guide (or nothing), never this stale response.
+        return entry.explicitGuide ?? null;
       } catch (error) {
         fail('Unable to load the review guide', error);
         return null;
@@ -1776,6 +1783,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (!trailing) {
           entry.running = false;
           dispatch({ type: 'pr-guide-load-finished', prId });
+          // No older writer remains once the chain has fully drained, so the entry (and its
+          // generation counter) can be dropped instead of accumulating per PR.
+          if (prGuideLoadEntriesRef.current.get(prId) === entry) prGuideLoadEntriesRef.current.delete(prId);
           return result;
         }
         // A joiner queued a trailing run because this one may already be stale for them. Exactly
@@ -1793,7 +1803,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     (prId: string, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
       let entry = prGuideLoadEntriesRef.current.get(prId);
       if (!entry) {
-        entry = { running: false, generation: 0, trailing: null };
+        entry = { running: false, generation: 0, trailing: null, explicitGuide: null };
         prGuideLoadEntriesRef.current.set(prId, entry);
       }
       if (entry.running) {
@@ -1819,6 +1829,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     (prId: string): Promise<ForgePrGuideDto | null> => enqueueGuideLoad(prId, true),
     [enqueueGuideLoad],
   );
+
+  const countPrGuideLoadEntries = useCallback(() => prGuideLoadEntriesRef.current.size, []);
 
   const reconcilePrGuideHead = useCallback(
     (prId: string, guide: ForgePrGuideDto) => {
@@ -1862,7 +1874,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     // An explicit newer write (for example a regenerated guide) invalidates any older response
     // still in flight, so the chain can never overwrite it with stale evidence.
     const entry = prGuideLoadEntriesRef.current.get(guide.pr_id);
-    if (entry) entry.generation += 1;
+    if (entry) {
+      entry.generation += 1;
+      entry.explicitGuide = guide;
+    }
     dispatch({ type: 'set-pr-guide', guide });
     reconcilePrGuideHead(guide.pr_id, guide);
   }, [reconcilePrGuideHead]);
@@ -2052,6 +2067,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       loadPrGuide,
       refreshPrAndGuide,
       announceStaleGuideEpisode,
+      countPrGuideLoadEntries,
       setPrGuide,
       reviewPullRequest,
       previewRoute,
@@ -2126,6 +2142,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       loadPrGuide,
       refreshPrAndGuide,
       announceStaleGuideEpisode,
+      countPrGuideLoadEntries,
       setPrGuide,
       reviewPullRequest,
       previewRoute,
