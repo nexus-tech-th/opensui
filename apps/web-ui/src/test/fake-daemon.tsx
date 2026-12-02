@@ -1017,6 +1017,7 @@ export class FakeSocket {
   onmessage: ((event: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
   closed = false;
+  dropped = false;
 
   constructor(readonly url: string) {
     FakeSocket.instances.push(this);
@@ -1032,10 +1033,16 @@ export class FakeSocket {
   }
 
   emit(event: unknown) {
+    // A closed socket is dead: like a real WebSocket, nothing it emits afterwards can be
+    // delivered, so tests can no longer treat a closed socket as live.
+    if (this.closed || this.dropped) return;
     this.onmessage?.({ data: JSON.stringify(event) });
   }
 
   drop() {
+    // A server-side drop kills the socket exactly like a client close: nothing it emits
+    // afterwards can be delivered.
+    this.dropped = true;
     this.onclose?.();
   }
 

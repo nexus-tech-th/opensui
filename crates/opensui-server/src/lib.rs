@@ -1478,12 +1478,41 @@ async fn review_forge_pr(
             Some(guide_id.to_string())
         }
     };
+    // Guide evidence is all-or-nothing at the HTTP edge as well: exactly one half of the
+    // pair (or an empty row id) is rejected before the engine is ever invoked.
+    let incomplete = match (expected_guide_seq, expected_guide_id.as_deref()) {
+        (Some(_), None) | (None, Some(_)) => true,
+        (_, Some(guide_id)) => guide_id.trim().is_empty(),
+        (None, None) => false,
+    };
+    if incomplete {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "forge_pr_review_evidence_conflict",
+                "reason": "guide_evidence_incomplete",
+                "message": "Review evidence is incomplete: guide_generation_seq and guide_id must both be present and non-empty, or both absent. Refresh the PR and guide, then decide again.",
+            })),
+        )
+            .into_response());
+    }
     match state
         .engine
         .review_forge_pr(&id, decision, comment, expected_head, expected_guide_seq, expected_guide_id.as_deref())
         .await
     {
         Ok(value) => Ok(Json(value).into_response()),
+        Err(EngineError::ForgePrReviewEvidenceConflict { reason }) => {
+            Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "forge_pr_review_evidence_conflict",
+                    "reason": reason,
+                    "message": "This review's evidence changed or came from a different daemon. Refresh the PR and guide, then decide again.",
+                })),
+            )
+                .into_response())
+        }
         Err(EngineError::ForgePrHeadConflict {
             expected_head_sha,
             current_head_sha,

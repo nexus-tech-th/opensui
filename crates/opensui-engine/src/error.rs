@@ -68,6 +68,13 @@ pub enum EngineError {
         expected_head_sha: Option<String>,
         current_head_sha: Option<String>,
     },
+    #[error("review evidence conflict: {reason}")]
+    ForgePrReviewEvidenceConflict {
+        /// `guide_evidence_incomplete` — exactly one of seq/id supplied, or an empty id;
+        /// `guide_id_mismatch` — no such guide row for this PR in this database at all;
+        /// `guide_generation_mismatch` — the row exists but not at this generation/head.
+        reason: &'static str,
+    },
     #[error("not found: {0}")]
     NotFound(String),
     #[error("provider auth error: {0}")]

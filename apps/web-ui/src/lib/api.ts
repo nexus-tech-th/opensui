@@ -152,6 +152,9 @@ export class ApiError extends Error {
     this.name = 'ApiError';
   }
 
+  /** The server's structured `error` code, when the body carried one. */
+  public code: string | null = null;
+
   get unauthorized(): boolean {
     return this.status === 401 || this.status === 403;
   }
@@ -164,12 +167,16 @@ export function isUnauthorizedError(error: unknown): boolean {
 const MAX_ERROR_LENGTH = 400;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+let errorCode: string | null = null;
+
 function readErrorMessage(body: string, status: number, statusText: string, redactSecrets?: string[]): string {
+  errorCode = null;
   let message = body;
   try {
     const parsed = JSON.parse(body) as { message?: unknown; error?: unknown };
     const candidate = typeof parsed.message === 'string' ? parsed.message : parsed.error;
     if (typeof candidate === 'string') message = candidate === 'not_found' ? 'Not found on this daemon' : candidate;
+    if (typeof parsed.error === 'string') errorCode = parsed.error;
   } catch {
     // Plain-text error bodies are used as they are.
   }
@@ -296,6 +303,13 @@ function tryAcceptBoundary(nextBootId: string | null): boolean {
   acceptedBootId = nextBootId;
   if (nextBootId === null) contactedHeaderlessDaemon = true;
   worldGeneration += 1;
+  // Every in-flight auth operation belongs to the dead world: it may be hung forever on a
+  // blackholed connection, and its outcome is dead-world truth even if it completes. The serial
+  // queue is restarted so post-boundary auth work never waits behind it, and the shared
+  // in-flight bootstrap memo is dropped so the next central hydration probes the NEW world's
+  // authentication truth instead of inheriting a promise that can never settle.
+  authOperationQueue = Promise.resolve();
+  authBootstrap = null;
   for (const listener of [...bootIdListeners]) listener(nextBootId ?? 'headerless');
   return true;
 }
@@ -503,6 +517,7 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
       ? `Request failed (HTTP ${response.status})`
       : readErrorMessage(body, response.status, response.statusText, options.redactSecrets);
     const error = new ApiError(message, response.status);
+    error.code = errorCode;
     if (error.status === 401 || csrfRejected) {
       // A later central rehydrate must probe the daemon again rather than reusing stale auth memory
       // or a rejected memory-only bearer token. Ordinary permission/scope 403s are operation

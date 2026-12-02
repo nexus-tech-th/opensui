@@ -712,3 +712,77 @@ async fn acp_registry_control_plane_is_authenticated_and_wires_catalog_install_u
     assert!(sweep["skipped"].is_u64());
     assert!(sweep["failed"].is_u64());
 }
+
+#[tokio::test]
+async fn review_evidence_conflicts_are_structured_and_honest_at_http() {
+    let (_tmp, _engine, router, _canary) = fixture().await;
+    let pr = {
+        let (status, text, value) = request(
+            &router,
+            Method::POST,
+            "/api/forge/prs",
+            Some(json!({
+                "repo":"nexus-tech-th/opensui", "number":77,
+                "title":"Evidence conflict honesty",
+                "body":"body",
+                "branch":"evidence/honesty", "head_sha":"abc123",
+                "files":[{"path":"src/lib.rs","additions":3,"deletions":1}]
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        value
+    };
+    let pr_id = pr["id"].as_str().unwrap().to_string();
+    // Generate a guide row so genuine evidence exists.
+    let guide = {
+        let (status, text, value) = request(&router, Method::GET, &format!("/api/forge/prs/{pr_id}/guide"), None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        value
+    };
+    let guide_id = guide["guide_id"].as_str().expect("the guide DTO exposes its row id").to_string();
+    let seq = guide["generation_seq"].as_i64().unwrap();
+
+    // seq without guide_id is half-evidence: structured rejection, honest reason, no write.
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","guide_generation_seq":seq})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(value["error"], "forge_pr_review_evidence_conflict");
+    assert_eq!(value["reason"], "guide_evidence_incomplete");
+    assert!(value["message"].as_str().unwrap().contains("evidence"), "honest copy, not head-movement: {text}");
+    assert!(value.get("expected_head_sha").is_none(), "no head-conflict dressing on evidence conflicts");
+
+    // guide_id without seq is likewise half-evidence.
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","guide_id":guide_id})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(value["reason"], "guide_evidence_incomplete");
+
+    // A foreign row id with an otherwise matching triple is a guide_id_mismatch.
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","guide_generation_seq":seq,"guide_id":"prg-foreign"})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(value["error"], "forge_pr_review_evidence_conflict");
+    assert_eq!(value["reason"], "guide_id_mismatch");
+
+    // The genuine pair is accepted, proving the rejection was exact rather than obstructive.
+    let (status, text, value) = request(
+        &router,
+        Method::POST,
+        &format!("/api/forge/prs/{pr_id}/review"),
+        Some(json!({"decision":"approve","guide_generation_seq":seq,"guide_id":guide_id})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(value["status"], "approved");
+}

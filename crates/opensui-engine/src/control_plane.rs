@@ -1789,6 +1789,22 @@ impl OrchestratorEngine {
                 "review decision must be approve or request_changes".into(),
             ));
         }
+        // Guide evidence is all-or-nothing: pull-request ids are deterministic across daemon
+        // databases, so a bare generation sequence can coincide with content the owner never
+        // saw. Exactly one half of the pair — or an empty row id — is rejected before any write.
+        match (expected_guide_seq, expected_guide_id) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(EngineError::ForgePrReviewEvidenceConflict {
+                    reason: "guide_evidence_incomplete",
+                });
+            }
+            (_, Some(id)) if id.trim().is_empty() => {
+                return Err(EngineError::ForgePrReviewEvidenceConflict {
+                    reason: "guide_evidence_incomplete",
+                });
+            }
+            _ => {}
+        }
         let safe_comment = comment.map(|c| self.redaction().redact_text(c));
         let review_state = if decision == "approve" {
             "approved"
@@ -1809,52 +1825,38 @@ impl OrchestratorEngine {
             };
             let stored_head = row.get::<Option<String>, _>("head_sha");
             let current_head = normalized_observed_head(stored_head.as_deref());
-            if let Some(seq) = expected_guide_seq {
-                // A decision made while a guide was displayed is bound to that exact
-                // generation: it must exist for this PR and belong to the current head,
-                // otherwise the evidence on screen was stale and nothing is written.
-                let generation = sqlx::query(
-                    "SELECT head_sha FROM pr_review_guides WHERE pull_request_id = ? AND generation_seq = ?",
+            if let (Some(seq), Some(guide_id)) = (expected_guide_seq, expected_guide_id) {
+                // ONE same-row predicate binds the decision to the exact evidence the owner
+                // rendered: the row identity, its pull request, its generation, and the stored
+                // current head must all agree in a single row of THIS database. Separate lookups
+                // could be satisfied by different rows, and a bare triple can coincide across
+                // databases because pull-request ids are deterministic. SQL NULL comparison
+                // makes a headless current world reject automatically. A mismatch writes
+                // nothing; the follow-up lookup only classifies the honest reason.
+                let bound = sqlx::query(
+                    "SELECT 1 AS one FROM pr_review_guides WHERE id = ? AND pull_request_id = ? AND generation_seq = ? AND head_sha = ?",
                 )
+                .bind(guide_id)
                 .bind(pr_id)
                 .bind(seq)
+                .bind(current_head.as_deref())
                 .fetch_optional(&mut *conn)
                 .await?;
-                let bound_head = generation
-                    .and_then(|row| row.get::<Option<String>, _>("head_sha"));
-                let bound_matches = match (&bound_head, &current_head) {
-                    (Some(bound), Some(current)) => bound == current,
-                    _ => false,
-                };
-                if !bound_matches {
-                    return Err(EngineError::ForgePrHeadConflict {
-                        expected_head_sha: bound_head,
-                        current_head_sha: current_head.clone(),
-                    });
-                }
-            }
-            if let Some(guide_id) = expected_guide_id {
-                // Defense in depth beyond the (pr, generation, head) triple: the exact guide
-                // row identity the reviewer rendered must exist in THIS database for this PR
-                // with the stored current head. A matching triple with a foreign row id means
-                // the evidence came from a different daemon database entirely — a world the
-                // client can never be allowed to act on — so the transaction writes nothing.
-                let row = sqlx::query(
-                    "SELECT head_sha FROM pr_review_guides WHERE pull_request_id = ? AND id = ?",
-                )
-                .bind(pr_id)
-                .bind(guide_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-                let bound_head = row.and_then(|row| row.get::<Option<String>, _>("head_sha"));
-                let bound_matches = match (&bound_head, &current_head) {
-                    (Some(bound), Some(current)) => bound == current,
-                    _ => false,
-                };
-                if !bound_matches {
-                    return Err(EngineError::ForgePrHeadConflict {
-                        expected_head_sha: bound_head,
-                        current_head_sha: current_head.clone(),
+                if bound.is_none() {
+                    let id_exists = sqlx::query(
+                        "SELECT 1 AS one FROM pr_review_guides WHERE id = ? AND pull_request_id = ?",
+                    )
+                    .bind(guide_id)
+                    .bind(pr_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .is_some();
+                    return Err(EngineError::ForgePrReviewEvidenceConflict {
+                        reason: if id_exists {
+                            "guide_generation_mismatch"
+                        } else {
+                            "guide_id_mismatch"
+                        },
                     });
                 }
             }

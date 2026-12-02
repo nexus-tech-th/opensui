@@ -4851,11 +4851,21 @@ async fn decision_bound_to_a_generation_of_the_wrong_head_is_rejected_without_wr
         .await
         .unwrap();
 
+    let guide_id = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
     let err = engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), None)
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), Some(guide_id.as_str()))
         .await
         .expect_err("a generation bound to the wrong head must be rejected");
-    assert!(matches!(err, EngineError::ForgePrHeadConflict { .. }));
+    assert!(
+        matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_generation_mismatch" }),
+        "the guide row's head no longer matches the stored current head: {err:?}"
+    );
     let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
         .bind(&pr.id)
         .fetch_one(engine.db().pool())
@@ -4893,7 +4903,10 @@ async fn decision_with_a_foreign_guide_id_is_rejected_even_when_pr_seq_and_head_
         )
         .await
         .expect_err("a matching triple with a foreign guide row id must be rejected");
-    assert!(matches!(err, EngineError::ForgePrHeadConflict { .. }));
+    assert!(
+        matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_id_mismatch" }),
+        "the row identity itself is foreign: {err:?}"
+    );
     let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
         .bind(&pr.id)
         .fetch_one(engine.db().pool())
@@ -4923,11 +4936,15 @@ async fn decision_with_a_foreign_guide_id_is_rejected_even_when_pr_seq_and_head_
 }
 
 #[tokio::test]
-async fn decision_bound_to_the_current_head_generation_is_accepted() {
+async fn decision_with_seq_only_evidence_is_rejected_even_when_the_triple_matches() {
+    // This test replaces `decision_bound_to_the_current_head_generation_is_accepted`, which
+    // codified seq-only acceptance. Pull-request ids are deterministic across daemon
+    // databases, so a bare generation sequence can coincide with content the owner never
+    // saw; half-evidence is now rejected before any write.
     let tmp = tempfile::tempdir().unwrap();
     let db = Database::connect_in_memory().await.unwrap();
     let engine = seq_engine(&tmp, db);
-    let pr = track_seq_pr(&engine, "octo/seq-bind-ok", 102).await;
+    let pr = track_seq_pr(&engine, "octo/seq-only", 102).await;
     let seq = sqlx::query_scalar::<_, i64>(
         "SELECT MAX(generation_seq) FROM pr_review_guides WHERE pull_request_id = ?",
     )
@@ -4935,10 +4952,90 @@ async fn decision_bound_to_the_current_head_generation_is_accepted() {
     .fetch_one(engine.db().pool())
     .await
     .unwrap();
-    engine
+    let err = engine
         .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), None)
         .await
-        .expect("a generation of the current head binds cleanly");
+        .expect_err("seq without guide_id is half-evidence and must be rejected");
+    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_evidence_incomplete" }), "{err:?}");
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "zero rows changed on rejection");
+}
+
+#[tokio::test]
+async fn decision_with_guide_id_only_evidence_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/id-only", 102).await;
+    let guide_id = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    let err = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, None, Some(guide_id.as_str()))
+        .await
+        .expect_err("guide_id without seq is half-evidence and must be rejected");
+    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_evidence_incomplete" }), "{err:?}");
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "zero rows changed on rejection");
+}
+
+#[tokio::test]
+async fn decision_with_the_correct_id_but_a_stale_seq_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/stale-seq", 102).await;
+    let (guide_id, stale_seq) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT id, generation_seq FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    engine.regenerate_pr_guide(&pr.id).await.expect("regeneration advances the sequence");
+    let err = engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(stale_seq), Some(guide_id.as_str()))
+        .await
+        .expect_err("the correct row id with a superseded generation must be rejected");
+    assert!(matches!(err, EngineError::ForgePrReviewEvidenceConflict { reason: "guide_generation_mismatch" }), "{err:?}");
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "zero rows changed on rejection");
+}
+
+#[tokio::test]
+async fn decision_without_any_evidence_still_binds_to_the_current_head() {
+    // Evidence-less callers (the CLI posts only decision/comment) keep working: head
+    // freshness is then enforced by the expected-head mechanism alone.
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/no-evidence", 102).await;
+    engine
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, None, None)
+        .await
+        .expect("a decision without guide evidence is still accepted");
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(review.as_deref(), Some("approved"));
 }
 
 #[tokio::test]

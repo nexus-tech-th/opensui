@@ -590,26 +590,56 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       return;
     }
     let closed = false;
-    let socket: WebSocket | null = null;
     let retry: number | undefined;
     let attempt = 0;
     let missedEvents = false;
-    let activeHelloBootId: string | null = null;
+    // Each connection is its own object: its generation, its own hello boot id, and its own
+    // lifecycle never mix across sockets. `activeConn` is the single connecting-or-live
+    // connection — connect() is single-flight, so there is never more than one.
+    type Conn = {
+      socket: WebSocket;
+      generation: number;
+      helloBootId: string | null;
+      epoch: number;
+      deliberateClose: boolean;
+    };
+    let activeConn: Conn | null = null;
+
+    const closeForeign = (conn: Conn, reconnectImmediately: boolean) => {
+      // A deliberate close is not a connection failure: no backoff applies, and the onclose
+      // path must not schedule a retry on top of the intentional fresh connection.
+      conn.deliberateClose = true;
+      conn.socket.onclose = null;
+      conn.socket.close();
+      if (activeConn === conn) activeConn = null;
+      if (retry !== undefined) {
+        window.clearTimeout(retry);
+        retry = undefined;
+      }
+      missedEvents = true;
+      if (reconnectImmediately && !closed) void connect();
+    };
 
     const connect = async () => {
+      if (closed || activeConn) return; // single-flight: at most one connecting-or-live socket
       const config = await ensureRuntimeConfig(attempt > 0);
-      if (closed) return;
+      if (closed || activeConn) return;
       dispatch({ type: 'live-socket', status: attempt > 0 ? 'reconnecting' : 'connecting' });
-      socket = new WebSocket(websocketUrl(config));
+      const socket = new WebSocket(websocketUrl(config));
       // Captured per CONNECTION, not per effect install: a reconnect after any world transition
       // is a fresh connection into the current world. The hello may move the epoch forward —
       // the connection whose hello establishes the accepted world adopts that world.
-      let connectionEpoch = authEpochRef.current;
-      let helloBootId: string | null = null;
-      // The handshake's world generation is bound now: a hello completing after HTTP already
-      // proved a newer world is straggler evidence from a connection rooted in the dead world,
-      // never fresh proof that the dead world became current again.
-      const connectionGeneration = api.getWorldGeneration();
+      const conn: Conn = {
+        socket,
+        // The handshake's world generation is bound now: a hello completing after HTTP already
+        // proved a newer world is straggler evidence from a connection rooted in the dead world,
+        // never fresh proof that the dead world became current again.
+        generation: api.getWorldGeneration(),
+        helloBootId: null,
+        epoch: authEpochRef.current,
+        deliberateClose: false,
+      };
+      activeConn = conn;
       socket.onopen = () => {
         attempt = 0;
         dispatch({ type: 'live-socket', status: 'open' });
@@ -630,35 +660,43 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         // connection's own epoch is stale — a hot daemon replacement is precisely that
         // situation.
         if (event.type === 'server_hello') {
-          if (connectionGeneration !== api.getWorldGeneration()) {
+          // Record this connection's hello BEFORE any boundary or rebind logic can run:
+          // reportDaemonBootId may synchronously fire the rebind listener, and the listener
+          // must already see this hello — it is the proof of the accepted world, never a
+          // foreign socket to close.
+          conn.helloBootId = event.boot_id;
+          if (conn.generation !== api.getWorldGeneration()) {
             // The world already moved while this handshake was in flight. Whatever this hello
             // carries is straggler evidence: it is never evaluated, never adopted, and the
             // connection itself is closed as a straggler — the close path reconnects into the
             // currently accepted world.
-            socket?.close();
+            conn.helloBootId = null;
+            closeForeign(conn, true);
             return;
           }
           api.reportDaemonBootId(event.boot_id);
-          helloBootId = event.boot_id;
-          activeHelloBootId = event.boot_id;
           // A connection whose hello matches the accepted world belongs to that world — even
           // when this very hello caused the boundary that advanced the epoch. Its events must
           // never be made stale by the world change it itself proved.
-          if (api.getAcceptedBootId() === event.boot_id) connectionEpoch = authEpochRef.current;
+          if (api.getAcceptedBootId() === event.boot_id) conn.epoch = authEpochRef.current;
           return;
         }
-        if (connectionEpoch !== authEpochRef.current) return;
+        if (conn.epoch !== authEpochRef.current) return;
         // Once a hello established this connection's world, later drift (a boot boundary proven
         // over HTTP, for instance) means these events belong to a foreign world: drop them.
-        if (helloBootId !== null && helloBootId !== api.getAcceptedBootId()) return;
+        if (conn.helloBootId !== null && conn.helloBootId !== api.getAcceptedBootId()) return;
         dispatch({ type: 'ws-event', event });
       };
       socket.onclose = () => {
-        if (closed) return;
+        if (closed || conn.deliberateClose || activeConn !== conn) return;
+        activeConn = null;
         missedEvents = true;
         attempt += 1;
         dispatch({ type: 'live-socket', status: 'reconnecting' });
-        retry = window.setTimeout(() => void connect(), reconnectDelayMs(attempt));
+        retry = window.setTimeout(() => {
+          retry = undefined;
+          void connect();
+        }, reconnectDelayMs(attempt));
       };
     };
 
@@ -666,25 +704,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     // A boundary proven over HTTP makes every socket whose hello world is not the accepted
     // world foreign: dropping its events is necessary but not sufficient — a still-open
     // old-world socket (a draining process keeps it alive) must be actively closed so the
-    // reconnect path opens a fresh connection into the accepted world.
+    // reconnect path opens a fresh connection into the accepted world. A connection whose
+    // hello IS the accepted world — including the very connection whose hello first proved
+    // it — is never closed here.
     const unsubscribeRebind = api.subscribeBootIdChange(() => {
-      const current = socket;
-      if (current && activeHelloBootId !== null && activeHelloBootId !== api.getAcceptedBootId()) {
-        // Detach before closing: this is a deliberate rebind into the accepted world, not a
-        // connection failure — the fresh connection opens immediately, without the backoff a
-        // dropped link would wait out.
-        current.onclose = null;
-        current.close();
-        activeHelloBootId = null;
-        missedEvents = true;
-        if (!closed) void connect();
+      const conn = activeConn;
+      if (conn && conn.helloBootId !== null && conn.helloBootId !== api.getAcceptedBootId()) {
+        closeForeign(conn, true);
       }
     });
     return () => {
       closed = true;
       unsubscribeRebind();
-      if (retry) window.clearTimeout(retry);
-      socket?.close();
+      if (retry !== undefined) window.clearTimeout(retry);
+      if (activeConn) {
+        activeConn.deliberateClose = true;
+        activeConn.socket.onclose = null;
+        activeConn.socket.close();
+        activeConn = null;
+      }
     };
   }, [state.connectionMode, hydrateWorkspace]);
 
@@ -2306,6 +2344,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
                 if (hadCachedGuide) await refreshPrAndGuide(prId);
                 else await retryPanel('forge');
               })();
+              if (error.code === 'forge_pr_review_evidence_conflict') {
+                // Evidence conflicts are not head movement: the guide row is missing,
+                // foreign, or superseded. Say so honestly instead of blaming the head.
+                notify("This review's evidence changed or came from a different daemon. Refresh the PR and guide, then decide again.", 'error');
+                return false;
+              }
             }
             fail(`Review of #${pr.number} was not recorded`, error);
             return false;
