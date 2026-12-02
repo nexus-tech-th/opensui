@@ -203,26 +203,33 @@ describe('review-d18 boot-boundary adversarial probes', () => {
       return response;
     });
     const harness = renderWithWorkspace(<div />);
-    await harness.ready('live');
-    await flush(30);
-    const epochAfterInitial = harness.value().worldEpoch();
+    // Refused evidence is never delivered now: mismatched reads fail closed instead of feeding
+    // foreign bytes to the snapshot. The degraded state is reached within seconds of the flap.
+    await waitFor(() => expect(api.isBootWorldDegraded()).toBe(true), { timeout: 5000 });
 
-    // Hammer the client with alternating-world responses. Each one is a request started in the
-    // accepted world, so without flap protection every single one would hydrate again.
-    for (let round = 0; round < 8; round += 1) {
-      await act(async () => { await harness.value().refreshWorkspace(); });
-      await flush(40);
+    // With no manual action at all, a degraded world produces zero automatic traffic: no
+    // hydration storm, no background revalidation — evidence refusal is genuinely paused.
+    await flush(100);
+    const quietBaseline = daemon.callsTo('GET', '/api/agents').length;
+    await flush(120);
+    const quietGrowth = daemon.callsTo('GET', '/api/agents').length - quietBaseline;
+
+    // Manual rounds still work through the flap: each read retries within its tight bound, so
+    // cost is strictly proportional to explicit owner action — never to the flap itself.
+    const epochBefore = harness.value().worldEpoch();
+    const agentCallsBefore = daemon.callsTo('GET', '/api/agents').length;
+    for (let round = 0; round < 4; round += 1) {
+      await act(async () => { await harness.value().refreshWorkspace().catch(() => undefined); });
+      await flush(30);
     }
-    const agentCalls = daemon.callsTo('GET', '/api/agents').length;
+    const agentCalls = daemon.callsTo('GET', '/api/agents').length - agentCallsBefore;
     const epochEnd = harness.value().worldEpoch();
-    const degraded = api.isBootWorldDegraded();
-    console.log(`flap-alternation epoch=${epochAfterInitial}->${epochEnd} agentCalls=${agentCalls} degraded=${degraded}`);
+    console.log(`flap-alternation epoch=${epochBefore}->${epochEnd} agentCalls=${agentCalls} quietGrowth=${quietGrowth} degraded=${api.isBootWorldDegraded()}`);
     harness.view.unmount();
-    // Bounded: at most FLAP_MAX_BOUNDARIES+1 world transitions ever hydrated, then the flap
-    // protection refused further evidence instead of hydrating on every response.
-    expect(degraded).toBe(true);
-    expect(epochEnd - epochAfterInitial).toBeLessThanOrEqual(4);
-    expect(agentCalls).toBeLessThan(12);
+    expect(api.isBootWorldDegraded()).toBe(true);
+    expect(epochEnd).toBe(epochBefore);
+    expect(quietGrowth).toBe(0);
+    expect(agentCalls).toBeLessThanOrEqual(12);
   }, 20000);
 
   it('treats a headerless response after a known boot id as an unproven-world boundary', async () => {

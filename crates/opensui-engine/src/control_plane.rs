@@ -1610,6 +1610,7 @@ impl OrchestratorEngine {
         };
         let mut out = json!({
             "pr_id": pr_id,
+            "guide_id": row.get::<String, _>("id"),
             "head_sha": head_sha,
             "guide_version": guide_version,
             "generation_seq": row.get::<i64, _>("generation_seq"),
@@ -1781,6 +1782,7 @@ impl OrchestratorEngine {
         comment: Option<&str>,
         expected_head: ReviewHeadExpectation,
         expected_guide_seq: Option<i64>,
+        expected_guide_id: Option<&str>,
     ) -> EngineResult<Value> {
         if !matches!(decision, "approve" | "request_changes") {
             return Err(EngineError::InvalidState(
@@ -1820,6 +1822,31 @@ impl OrchestratorEngine {
                 .await?;
                 let bound_head = generation
                     .and_then(|row| row.get::<Option<String>, _>("head_sha"));
+                let bound_matches = match (&bound_head, &current_head) {
+                    (Some(bound), Some(current)) => bound == current,
+                    _ => false,
+                };
+                if !bound_matches {
+                    return Err(EngineError::ForgePrHeadConflict {
+                        expected_head_sha: bound_head,
+                        current_head_sha: current_head.clone(),
+                    });
+                }
+            }
+            if let Some(guide_id) = expected_guide_id {
+                // Defense in depth beyond the (pr, generation, head) triple: the exact guide
+                // row identity the reviewer rendered must exist in THIS database for this PR
+                // with the stored current head. A matching triple with a foreign row id means
+                // the evidence came from a different daemon database entirely — a world the
+                // client can never be allowed to act on — so the transaction writes nothing.
+                let row = sqlx::query(
+                    "SELECT head_sha FROM pr_review_guides WHERE pull_request_id = ? AND id = ?",
+                )
+                .bind(pr_id)
+                .bind(guide_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let bound_head = row.and_then(|row| row.get::<Option<String>, _>("head_sha"));
                 let bound_matches = match (&bound_head, &current_head) {
                     (Some(bound), Some(current)) => bound == current,
                     _ => false,

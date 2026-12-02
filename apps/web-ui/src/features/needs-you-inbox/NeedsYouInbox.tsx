@@ -274,7 +274,7 @@ function PullRequestCard({ pr, settledDecision, onDecisionSettled }: { pr: Forge
               <PrDecision
                 pr={pr}
                 onSettled={onDecisionSettled}
-                evidence={displayedGuide ? { headSha: displayedGuide.head_sha ?? null, generationSeq: displayedGuide.generation_seq ?? null } : undefined}
+                evidence={displayedGuide ? { headSha: displayedGuide.head_sha ?? null, generationSeq: displayedGuide.generation_seq ?? null, guideId: displayedGuide.guide_id ?? null } : undefined}
                 staleEvidence={displayedGuideStale}
                 onReloadEvidence={displayedGuideStale ? () => void reloadGuide() : undefined}
                 evidenceReloading={loading || guideLoadInFlight}

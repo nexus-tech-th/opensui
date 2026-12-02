@@ -232,85 +232,114 @@ let contactedHeaderlessDaemon = false;
 const FLAP_WINDOW_MS = 30_000;
 const FLAP_MAX_BOUNDARIES = 3;
 let boundaryTimestamps: number[] = [];
+// The quiet window runs from the last boundary EVIDENCE — accepted or refused — so continuous
+// flapping can never rediscover acceptance every 30 seconds.
+let lastBoundaryEvidenceAt = 0;
 let bootWorldDegraded = false;
+let degradedExitTimer: ReturnType<typeof setTimeout> | null = null;
 const bootIdListeners = new Set<(bootId: string) => void>();
-const flapListeners = new Set<() => void>();
+const flapListeners = new Set<(degraded: boolean) => void>();
 
-function enterDegradedFlapState(): void {
-  if (bootWorldDegraded) return;
-  bootWorldDegraded = true;
-  for (const listener of [...flapListeners]) listener();
+function scheduleDegradedExit(): void {
+  if (degradedExitTimer) clearTimeout(degradedExitTimer);
+  const remaining = Math.max(FLAP_WINDOW_MS - (Date.now() - lastBoundaryEvidenceAt), 50);
+  degradedExitTimer = setTimeout(() => {
+    if (Date.now() - lastBoundaryEvidenceAt >= FLAP_WINDOW_MS) {
+      // A full quiet interval with zero boundary evidence: the world has visibly stabilized.
+      bootWorldDegraded = false;
+      boundaryTimestamps = [];
+      degradedExitTimer = null;
+      for (const listener of [...flapListeners]) listener(false);
+    } else {
+      scheduleDegradedExit();
+    }
+  }, remaining);
 }
 
-/** Visible degraded state for alternating boot worlds. Clears after a quiet window with no
- * boundary evidence, so a stabilized daemon recovers without a reload. */
+function enterDegradedFlapState(): void {
+  if (!bootWorldDegraded) {
+    bootWorldDegraded = true;
+    for (const listener of [...flapListeners]) listener(true);
+  }
+  scheduleDegradedExit();
+}
+
+/** Visible degraded state for alternating boot worlds. Entry and exit are explicit: the state
+ *  clears only after a full quiet interval with no boundary evidence, with a visible recovery. */
 export function isBootWorldDegraded(): boolean {
-  if (!bootWorldDegraded) return false;
-  const now = Date.now();
-  if (!boundaryTimestamps.some((t) => now - t < FLAP_WINDOW_MS)) bootWorldDegraded = false;
   return bootWorldDegraded;
 }
 
-export function subscribeBootWorldDegraded(listener: () => void): () => void {
+export function subscribeBootWorldDegraded(listener: (degraded: boolean) => void): () => void {
   flapListeners.add(listener);
   return () => flapListeners.delete(listener);
 }
+
 
 export function getAcceptedBootId(): string | null {
   return acceptedBootId;
 }
 
-function acceptBoundary(nextBootId: string | null): void {
+function tryAcceptBoundary(nextBootId: string | null): boolean {
   const now = Date.now();
   boundaryTimestamps = boundaryTimestamps.filter((t) => now - t < FLAP_WINDOW_MS);
+  // Refused evidence restarts the quiet window exactly like accepted evidence.
+  lastBoundaryEvidenceAt = now;
+  if (bootWorldDegraded) return false;
   if (boundaryTimestamps.length >= FLAP_MAX_BOUNDARIES) {
     // Too many world transitions too fast: refuse further boundary evidence rather than
     // hydrating on every response. The last accepted world remains in force.
     enterDegradedFlapState();
-    return;
+    return false;
   }
   boundaryTimestamps.push(now);
   acceptedBootId = nextBootId;
   if (nextBootId === null) contactedHeaderlessDaemon = true;
   worldGeneration += 1;
   for (const listener of [...bootIdListeners]) listener(nextBootId ?? 'headerless');
+  return true;
 }
 
-/** Evaluate boot evidence of one world observation. `requestGeneration` binds HTTP responses to
- * the world their request started in; pass the current generation for evidence that is fresh by
- * construction (a websocket hello on a newly opened connection). */
-function observeBootEvidence(rawBootId: string | null | undefined, requestGeneration: number): void {
+/** Evaluate the boot evidence of one response. The hard rule: a response whose boot id
+ * conflicts with the currently accepted world is NEVER delivered to a caller — unless that same
+ * response is itself the accepted proof of a new world (in which case every pre-boundary caller
+ * is already epoch-dead). This applies in normal and degraded modes alike, so foreign data can
+ * never reach hydration, panels, guide caches, or mutations. */
+function observeBootEvidence(rawBootId: string | null | undefined, requestGeneration: number): 'deliver' | 'world-mismatch' {
   const clean = typeof rawBootId === 'string' && rawBootId.trim() ? rawBootId.trim() : null;
-  // A response to a pre-boundary request is evidence that a boundary happened — but once it has,
-  // it can never prove the NEXT one. Drain it as dead instead of moving the client backwards.
-  if (requestGeneration !== worldGeneration) return;
-  if (acceptedBootId === null && !contactedHeaderlessDaemon) {
-    // First contact of this client. A headerless daemon initializes the headerless world; a
-    // boot-capable one initializes tracking silently — there is no earlier world to protect.
+  const initialized = acceptedBootId !== null || contactedHeaderlessDaemon;
+  if (!initialized) {
+    // First contact of this client: no accepted world exists yet, so nothing can conflict. A
+    // headerless daemon initializes the headerless world; a boot-capable one initializes
+    // tracking — there is no earlier world to protect.
     if (clean === null) contactedHeaderlessDaemon = true;
     else acceptedBootId = clean;
-    return;
+    return 'deliver';
   }
-  if (acceptedBootId === null) {
-    // Headerless world. A stamped response is the first available proof the process world
-    // changed (upgrade/replacement): a conservative boundary. More headerless responses are
-    // simply the same unproven world.
-    if (clean !== null) acceptBoundary(clean);
-    return;
-  }
-  if (clean === null) {
-    // A known boot id followed by a headerless response: rollback, an older daemon, or a
-    // stripping intermediary — the world is unproven. Conservative boundary, exactly once.
-    acceptBoundary(null);
-    return;
-  }
-  if (clean !== acceptedBootId) acceptBoundary(clean);
+  const matchesAccepted = acceptedBootId !== null ? clean === acceptedBootId : clean === null;
+  if (matchesAccepted) return 'deliver';
+  // The response conflicts with the accepted world. It may prove a boundary only when its
+  // request started in the currently accepted generation; a response to a pre-boundary request
+  // is dead straggler evidence and can never move the client anywhere.
+  if (requestGeneration !== worldGeneration) return 'world-mismatch';
+  return tryAcceptBoundary(clean) ? 'deliver' : 'world-mismatch';
 }
 
 export function reportDaemonBootId(bootId: string | null | undefined): void {
-  // A websocket hello arrives on a connection established in the present, so it is always
-  // current-generation evidence.
+  // Direct reports (websocket hellos) are only meaningful when fresh; callers pass the
+  // connection's own generation through reportDaemonBootIdAtGeneration when binding matters.
   observeBootEvidence(bootId, worldGeneration);
+}
+
+/** Generation-bound variant for evidence whose freshness is tied to when its exchange began —
+ * a websocket handshake captured at connection initiation. Stale-generation evidence is dead
+ * on arrival and can never drag the client backwards. */
+export function reportDaemonBootIdAtGeneration(bootId: string | null | undefined, generation: number): void {
+  observeBootEvidence(bootId, generation);
+}
+
+export function getWorldGeneration(): number {
+  return worldGeneration;
 }
 
 export function subscribeBootIdChange(listener: (bootId: string) => void): () => void {
@@ -325,7 +354,10 @@ export function resetBootIdTracking(): void {
   worldGeneration = 0;
   contactedHeaderlessDaemon = false;
   boundaryTimestamps = [];
+  lastBoundaryEvidenceAt = 0;
   bootWorldDegraded = false;
+  if (degradedExitTimer) clearTimeout(degradedExitTimer);
+  degradedExitTimer = null;
 }
 let authOperationQueue: Promise<void> = Promise.resolve();
 const unauthorizedListeners = new Set<() => void>();
@@ -372,6 +404,17 @@ function csrfHeaderName(): 'x-opensui-csrf' {
   return 'x-opensui-csrf';
 }
 
+/** A response whose boot id conflicts with the accepted daemon world was never delivered.
+ *  Foreign-world bytes must not reach hydration, panels, guide caches, or mutations — in
+ *  normal operation this only races a boundary; in the degraded flap state it is the visible
+ *  proof that unauthenticated-by-boot-id data is genuinely paused. */
+export class WorldMismatchError extends ApiError {
+  constructor() {
+    super('The daemon world changed underneath this request', 490);
+    this.name = 'WorldMismatchError';
+  }
+}
+
 interface SendOptions {
   skipAuthorization?: boolean;
   idempotencyKey?: string;
@@ -398,15 +441,33 @@ async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, 
     // Cross-origin Tauri uses its memory-only bearer fallback and must not depend on credentialed CORS.
     // Bind this request to the world generation it starts in: only a response to a request
     // initiated in the currently accepted world may prove a boundary. Late stragglers from a
-    // dead world are drained by the generation check inside observeBootEvidence.
-    const requestGeneration = worldGeneration;
-    const response = await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include' });
-    // Every response is world evidence, evaluated synchronously before this response's body
-    // ever reaches its caller — so the boundary a changed boot id triggers makes stale-world
-    // completions dead on arrival.
-    observeBootEvidence(response.headers.get('x-opensui-boot-id'), requestGeneration);
-    return response;
-  } catch {
+    // dead world are drained by the generation check inside observeBootEvidence. Read requests
+    // retry through mismatches within a tight bound: in a flapping world every other response
+    // belongs to the accepted world, so a bounded retry converges — while persistent foreign
+    // routing still fails closed. Mutations never retry: whether they applied server-side is
+    // unknowable, and re-execution is the worse outcome.
+    const readOnly = !MUTATING_METHODS.has(method);
+    const maxAttempts = readOnly ? 3 : 1;
+    for (let attempt = 1; ; attempt += 1) {
+      const requestGeneration = worldGeneration;
+      let response: Response;
+      try {
+        response = await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include' });
+      } catch {
+        if (attempt === maxAttempts) throw new ApiError('Cannot reach the OpenSUI daemon', 0);
+        continue;
+      }
+      // Every response is world evidence, evaluated synchronously before this response's body
+      // ever reaches its caller — so the boundary a changed boot id triggers makes stale-world
+      // completions dead on arrival.
+      const verdict = observeBootEvidence(response.headers.get('x-opensui-boot-id'), requestGeneration);
+      if (verdict === 'deliver') return response;
+      if (attempt === maxAttempts) throw new WorldMismatchError();
+    }
+  } catch (error) {
+    // Typed failures — world mismatch, unreachable daemon — must survive with their identity:
+    // callers and the workspace treat them very differently from each other.
+    if (error instanceof ApiError) throw error;
     throw new ApiError('Cannot reach the OpenSUI daemon', 0);
   }
 }
@@ -898,6 +959,8 @@ export const api = {
   reportDaemonBootId,
   subscribeBootIdChange,
   getAcceptedBootId,
+  getWorldGeneration,
+  reportDaemonBootIdAtGeneration,
   isBootWorldDegraded,
   subscribeBootWorldDegraded,
   createAuthSession,

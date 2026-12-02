@@ -42,7 +42,7 @@ export function reviewDecisionCaution(pr: ForgePrSummaryDto): { message: string;
 interface PrDecisionProps {
   pr: ForgePrSummaryDto;
   onSettled?: (decision: ForgeReviewDecision) => void;
-  evidence?: { headSha: string | null; generationSeq?: number | null };
+  evidence?: { headSha: string | null; generationSeq?: number | null; guideId?: string | null };
   staleEvidence?: boolean;
   onReloadEvidence?: () => void;
   evidenceReloading?: boolean;

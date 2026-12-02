@@ -450,8 +450,7 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
             "request_changes",
             Some("Please cover the edge case."),
             ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
-            None,
-        )
+            None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -490,8 +489,7 @@ async fn forge_pr_listing_exposes_stored_owner_review_decision() {
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-before-owner-review".into())),
-            None,
-        )
+            None, None)
         .await
         .unwrap();
     let listed = engine.list_forge_prs().await.unwrap();
@@ -527,8 +525,7 @@ async fn owner_review_survives_same_head_provider_resync_and_remain_scoped_to_th
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-a".into())),
-            None,
-        )
+            None, None)
         .await
         .unwrap();
 
@@ -586,8 +583,7 @@ async fn review_conflicts_when_provider_moved_before_click_and_writes_nothing() 
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("head-a".into())),
-            None,
-        )
+            None, None)
         .await
         .unwrap_err();
     match err {
@@ -643,7 +639,7 @@ async fn review_caller_without_observed_head_is_recorded_unscoped() {
 
     let review = engine
         .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified,
-            None)
+            None, None)
         .await
         .unwrap();
     assert_eq!(review.get("owner_review_decision").and_then(|v| v.as_str()), Some("approved"));
@@ -682,8 +678,7 @@ async fn review_of_unknown_placeholder_head_is_recorded_unscoped() {
             "approve",
             None,
             ReviewHeadExpectation::Observed(Some("unknown".into())),
-            None,
-        )
+            None, None)
         .await
         .unwrap();
     assert!(review.get("owner_reviewed_head_sha").is_some_and(|v| v.is_null()));
@@ -4857,7 +4852,7 @@ async fn decision_bound_to_a_generation_of_the_wrong_head_is_rejected_without_wr
         .unwrap();
 
     let err = engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq))
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), None)
         .await
         .expect_err("a generation bound to the wrong head must be rejected");
     assert!(matches!(err, EngineError::ForgePrHeadConflict { .. }));
@@ -4867,6 +4862,64 @@ async fn decision_bound_to_a_generation_of_the_wrong_head_is_rejected_without_wr
         .await
         .unwrap();
     assert!(review.is_none(), "nothing is written when the binding is rejected");
+}
+
+#[tokio::test]
+async fn decision_with_a_foreign_guide_id_is_rejected_even_when_pr_seq_and_head_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::connect_in_memory().await.unwrap();
+    let engine = seq_engine(&tmp, db);
+    let pr = track_seq_pr(&engine, "octo/guide-id-bind", 102).await;
+
+    // A perfectly matching (pr, generation_seq, head) triple — exactly what a same-shaped
+    // foreign daemon database can coincidentally carry — but the rendered row identity
+    // belongs to another world.
+    let seq = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(generation_seq), 0) FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    assert!(seq >= 1, "tracking generates a first generation");
+    let err = engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            Some(seq),
+            Some("prg-foreign-database-row"),
+        )
+        .await
+        .expect_err("a matching triple with a foreign guide row id must be rejected");
+    assert!(matches!(err, EngineError::ForgePrHeadConflict { .. }));
+    let review: Option<String> = sqlx::query_scalar("SELECT owner_review_decision FROM pull_requests WHERE id = ?")
+        .bind(&pr.id)
+        .fetch_one(engine.db().pool())
+        .await
+        .unwrap();
+    assert!(review.is_none(), "nothing is written when the row identity is foreign");
+
+    // The genuine row id for the same triple is accepted: binding is exact, not obstructive.
+    let real_id = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM pr_review_guides WHERE pull_request_id = ?",
+    )
+    .bind(&pr.id)
+    .fetch_one(engine.db().pool())
+    .await
+    .unwrap();
+    engine
+        .review_forge_pr(
+            &pr.id,
+            "approve",
+            None,
+            ReviewHeadExpectation::Unspecified,
+            Some(seq),
+            Some(real_id.as_str()),
+        )
+        .await
+        .expect("the exact rendered guide row must verify inside the decision transaction");
 }
 
 #[tokio::test]
@@ -4883,7 +4936,7 @@ async fn decision_bound_to_the_current_head_generation_is_accepted() {
     .await
     .unwrap();
     engine
-        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq))
+        .review_forge_pr(&pr.id, "approve", None, ReviewHeadExpectation::Unspecified, Some(seq), None)
         .await
         .expect("a generation of the current head binds cleanly");
 }

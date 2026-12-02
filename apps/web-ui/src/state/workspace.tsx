@@ -231,7 +231,7 @@ interface WorkspaceContextValue {
   refreshPrAndGuide: (prId: string) => Promise<ForgePrGuideDto | null>;
   setPrGuide: (guide: ForgePrGuideDto, startedEpoch?: number) => void;
   worldEpoch: () => number;
-  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null }) => Promise<boolean>;
+  reviewPullRequest: (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null; guideId?: string | null }) => Promise<boolean>;
   previewRoute: (input: RouterRouteRequest) => Promise<RouterDecisionDto | null>;
   scanKnowledge: (repoPath: string) => Promise<KnowledgeScanResultDto | null>;
   createContextPack: (input: ContextPackRequest) => Promise<ContextPackResultDto | null>;
@@ -489,12 +489,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const isLive = () => stateRef.current.connectionMode === 'live';
 
   const hydrationActiveRef = useRef(0);
+  const activeHydrationEpochRef = useRef<number | null>(null);
   const boundaryHydrationQueuedRef = useRef(false);
   const hydrateWorkspace = useCallback(async () => {
     hydrateRunRef.current += 1;
     const run = hydrateRunRef.current;
     hydrationActiveRef.current += 1;
     const authEpoch = authEpochRef.current;
+    activeHydrationEpochRef.current = authEpoch;
     dispatch({ type: 'set-refreshing', refreshing: true });
     try {
     await ensureRuntimeConfig(true);
@@ -592,6 +594,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     let retry: number | undefined;
     let attempt = 0;
     let missedEvents = false;
+    let activeHelloBootId: string | null = null;
 
     const connect = async () => {
       const config = await ensureRuntimeConfig(attempt > 0);
@@ -603,6 +606,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       // the connection whose hello establishes the accepted world adopts that world.
       let connectionEpoch = authEpochRef.current;
       let helloBootId: string | null = null;
+      // The handshake's world generation is bound now: a hello completing after HTTP already
+      // proved a newer world is straggler evidence from a connection rooted in the dead world,
+      // never fresh proof that the dead world became current again.
+      const connectionGeneration = api.getWorldGeneration();
       socket.onopen = () => {
         attempt = 0;
         dispatch({ type: 'live-socket', status: 'open' });
@@ -623,8 +630,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         // connection's own epoch is stale — a hot daemon replacement is precisely that
         // situation.
         if (event.type === 'server_hello') {
+          if (connectionGeneration !== api.getWorldGeneration()) {
+            // The world already moved while this handshake was in flight. Whatever this hello
+            // carries is straggler evidence: it is never evaluated, never adopted, and the
+            // connection itself is closed as a straggler — the close path reconnects into the
+            // currently accepted world.
+            socket?.close();
+            return;
+          }
           api.reportDaemonBootId(event.boot_id);
           helloBootId = event.boot_id;
+          activeHelloBootId = event.boot_id;
           // A connection whose hello matches the accepted world belongs to that world — even
           // when this very hello caused the boundary that advanced the epoch. Its events must
           // never be made stale by the world change it itself proved.
@@ -647,8 +663,26 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
 
     void connect();
+    // A boundary proven over HTTP makes every socket whose hello world is not the accepted
+    // world foreign: dropping its events is necessary but not sufficient — a still-open
+    // old-world socket (a draining process keeps it alive) must be actively closed so the
+    // reconnect path opens a fresh connection into the accepted world.
+    const unsubscribeRebind = api.subscribeBootIdChange(() => {
+      const current = socket;
+      if (current && activeHelloBootId !== null && activeHelloBootId !== api.getAcceptedBootId()) {
+        // Detach before closing: this is a deliberate rebind into the accepted world, not a
+        // connection failure — the fresh connection opens immediately, without the backoff a
+        // dropped link would wait out.
+        current.onclose = null;
+        current.close();
+        activeHelloBootId = null;
+        missedEvents = true;
+        if (!closed) void connect();
+      }
+    });
     return () => {
       closed = true;
+      unsubscribeRebind();
       if (retry) window.clearTimeout(retry);
       socket?.close();
     };
@@ -1860,8 +1894,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // already running, the boundary requests coalesce into exactly one rerun when it settles.
   const requestBoundaryHydration = useCallback(() => {
     if (hydrationActiveRef.current > 0) {
-      boundaryHydrationQueuedRef.current = true;
-      return;
+      // Only SAME-WORLD hydrations coalesce into the single trailing slot. A hydration started
+      // before the boundary is dead-world work — possibly hung on a blackholed connection with
+      // no fetch timeout — and must never postpone the replacement snapshot: the new hydration
+      // starts immediately and the run counter makes the old one's publication impossible.
+      if (activeHydrationEpochRef.current === authEpochRef.current) {
+        boundaryHydrationQueuedRef.current = true;
+        return;
+      }
     }
     void hydrateWorkspace();
   }, [hydrateWorkspace]);
@@ -1884,9 +1924,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   // Genuinely alternating worlds are a visibly degraded state, not a hydration storm: the api
   // layer stops accepting boundary evidence, and the viewer is told why updates pause.
-  useEffect(() => api.subscribeBootWorldDegraded(() => {
-    notify('The daemon connection is unstable — its identity keeps changing. Updates are paused until it stabilizes.', 'error');
-  }), [notify]);
+  useEffect(() => api.subscribeBootWorldDegraded((degraded) => {
+    if (degraded) {
+      notify('The daemon connection is unstable — its identity keeps changing. Updates are paused until it stabilizes.', 'error');
+    } else {
+      notify('The daemon connection has stabilized — updates are resumed.', 'success');
+      // The world that survived the flap may have advanced while paused: revalidate now.
+      void hydrateWorkspace();
+    }
+  }), [notify, hydrateWorkspace]);
 
   const acceptGuideWrite = useCallback((guide: ForgePrGuideDto): boolean => {
     const canonicalHead = stateRef.current.forgePrs.find((pr) => pr.id === guide.pr_id)?.head_sha;
@@ -2226,7 +2272,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const reviewPullRequest = useCallback(
-    async (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null }) => {
+    async (prId: string, decision: ForgeReviewDecision, comment?: string, evidence?: { headSha: string | null; generationSeq?: number | null; guideId?: string | null }) => {
       const pr = stateRef.current.forgePrs.find((item) => item.id === prId);
       if (!pr) {
         notify('That pull request is no longer tracked.', 'error');
@@ -2248,6 +2294,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
               comment: comment?.trim() || undefined,
               expected_head_sha: observedHeadSha,
               guide_generation_seq: evidence?.generationSeq ?? undefined,
+              guide_id: evidence?.guideId ?? undefined,
             });
             if (reply?.status === 'approved' || reply?.status === 'changes_requested') reviewDecision = reply.status;
             ownerReviewedHeadSha = reply?.owner_reviewed_head_sha;

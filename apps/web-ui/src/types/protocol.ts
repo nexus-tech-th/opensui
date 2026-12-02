@@ -805,6 +805,10 @@ export interface ForgePrWalkthroughStepDto {
 }
 
 export interface ForgePrGuideDto {
+  /** Server-side row identity of this exact guide: decisions are bound to it as defense in
+   *  depth, so evidence from a different daemon database can never be acted on even if
+   *  client-side world detection ever misses a case. */
+  guide_id?: string;
   pr_id: string;
   head_sha: string;
   /** Server-side generation ordering signal: a regeneration always carries a newer generated_at. */
@@ -906,6 +910,10 @@ export interface ForgeReviewRequest {
    *  belongs to the PR's current head inside the decision transaction and rejects with a
    *  structured 409 otherwise, writing nothing. Omitted for card-only decisions. */
   guide_generation_seq?: number;
+  /** Row identity of the rendered guide, verified inside the decision transaction against this
+   *  daemon's own database — a matching (pr, seq, head) triple with a foreign row id writes
+   *  nothing. */
+  guide_id?: string;
 }
 
 export interface ForgeReviewResponse {

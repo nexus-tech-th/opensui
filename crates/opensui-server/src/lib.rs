@@ -1466,9 +1466,21 @@ async fn review_forge_pr(
             ReviewHeadExpectation::Observed(Some(head.to_string()))
         }
     };
+    let expected_guide_id = match body.get("guide_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let Some(guide_id) = value.as_str() else {
+                return Err(api_err(
+                    &state,
+                    EngineError::InvalidState("guide_id must be a string or null".into()),
+                ));
+            };
+            Some(guide_id.to_string())
+        }
+    };
     match state
         .engine
-        .review_forge_pr(&id, decision, comment, expected_head, expected_guide_seq)
+        .review_forge_pr(&id, decision, comment, expected_head, expected_guide_seq, expected_guide_id.as_deref())
         .await
     {
         Ok(value) => Ok(Json(value).into_response()),
@@ -4749,7 +4761,10 @@ mod boot_id_tests {
             .body(axum::body::Body::empty())
             .unwrap();
         stamped(router.clone(), preflight, "tauri preflight response").await;
-        // Idempotent replay: a replayed response is a security-layer early return, yet stamped.
+        // Idempotent replay: the replayed response is a security-layer early return, yet
+        // stamped — and the second response must provably BE the replay, not a re-execution.
+        let mut first_replayed_marker = false;
+        let mut second_replayed_marker = false;
         for attempt in 0..2 {
             let req = axum::http::Request::builder()
                 .method("POST")
@@ -4766,7 +4781,19 @@ mod boot_id_tests {
                 "idempotency attempt {attempt}: status {} must carry the boot id header",
                 resp.status()
             );
+            let marker = resp
+                .headers()
+                .get("x-idempotency-replayed")
+                .and_then(|v| v.to_str().ok())
+                == Some("true");
+            if attempt == 0 {
+                first_replayed_marker = marker;
+            } else {
+                second_replayed_marker = marker;
+            }
         }
+        assert!(!first_replayed_marker, "the first execution is never a replay");
+        assert!(second_replayed_marker, "the second response must be the cached replay, proving the handler ran exactly once");
     }
 
     #[tokio::test]
