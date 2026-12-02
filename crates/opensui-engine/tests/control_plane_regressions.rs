@@ -5008,6 +5008,94 @@ async fn canonical_delegated_spawn_rekey_cannot_be_stolen() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn canonical_duplicate_spawn_cannot_release_publisher_temp_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let agent = create_gate_operator(&engine, &tmp, "rekey-duplicate-operator").await;
+    let parent = db
+        .create_thread(
+            &agent,
+            None,
+            RelationshipToParent::Root,
+            "canonical duplicate rekey parent",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            "mock",
+            "mock-model",
+            "high",
+            Some(tmp.path().to_string_lossy().as_ref()),
+            Some(tmp.path().to_string_lossy().as_ref()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut request = rekey_probe_request("rekey-duplicate-owner");
+    request.verify_command = Some("sudo echo rekey-duplicate-owner".into());
+    let hook = engine.install_delegated_spawn_rekey_test_hook("rekey-duplicate-owner");
+
+    // Keep writers fenced until both same-key calls are in flight. This preserves the
+    // original probe's pre-commit overlap without relying on a stochastic race.
+    let write_fence = db
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("BEGIN IMMEDIATE write fence");
+    let first_engine = engine.clone();
+    let first_parent = parent.id.clone();
+    let first_request = request.clone();
+    let first = tokio::spawn(async move {
+        first_engine
+            .spawn_delegated_task(&first_parent, first_request)
+            .await
+    });
+    let second_engine = engine.clone();
+    let second_parent = parent.id.clone();
+    let second = tokio::spawn(async move {
+        second_engine
+            .spawn_delegated_task(&second_parent, request)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    write_fence.rollback().await.expect("release write fence");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
+        .await
+        .expect("same-key publisher never reached the rekey point");
+    assert_target_lock_conflict(
+        engine
+            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-duplicate-paused-thief"))
+            .await,
+    );
+
+    tokio::task::yield_now().await;
+    hook.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), hook.finished.notified())
+        .await
+        .expect("same-key publisher rekey did not finish");
+
+    let first_task = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("first same-key spawn did not finish")
+        .expect("first same-key spawn panicked")
+        .expect("first same-key spawn failed");
+    let second_task = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("second same-key spawn did not finish")
+        .expect("second same-key spawn panicked")
+        .expect("second same-key spawn failed");
+    assert_eq!(
+        first_task.id, second_task.id,
+        "same-key idempotent calls must deduplicate rather than race the temporary lock"
+    );
+    assert_target_lock_conflict(
+        engine
+            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-duplicate-final-thief"))
+            .await,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn playbook_delegated_spawn_rekey_cannot_be_stolen() {
     let tmp = tempfile::tempdir().unwrap();
     let (engine, db) = engine_file_fixture(&tmp).await;
@@ -5057,6 +5145,135 @@ async fn playbook_delegated_spawn_rekey_cannot_be_stolen() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playbook_redelivery_cannot_release_original_temp_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let (run_id, _agent, parent) =
+        start_gate_delegated_run(&engine, &db, &tmp, "r20-rekey-redelivery").await;
+    let step_key = format!("{run_id}:work:1");
+    let rekey_hook = engine.install_delegated_spawn_rekey_test_hook(&step_key);
+    let commit_hook = engine.install_playbook_step_commit_test_hook(&run_id);
+    let effect_id: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING' AND json_extract(payload_json,'$.run_id')=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&effect_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+
+    let first_engine = engine.clone();
+    let first_claim = claim.clone();
+    let first = tokio::spawn(async move {
+        first_engine.run_claimed_outbox_effect(&first_claim).await
+    });
+    let mut first_entered = false;
+    for _ in 0..240 {
+        if commit_hook.entered_count() >= 1 {
+            first_entered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(first_entered, "first delivery never reached the commit boundary");
+    let original_claim_token: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(checkpoint_json,'$.node_states.work.claim_token') FROM playbook_runs WHERE id=?",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let original_claim_token = original_claim_token.expect("first delivery claimed the work node");
+
+    // Rewind only the node checkpoint so the overlapping redelivery can be admitted,
+    // then restore the original durable claim before either delivery may commit.
+    sqlx::query(
+        "UPDATE playbook_runs SET checkpoint_json=json_remove(json_set(checkpoint_json, '$.node_states.work.status','READY', '$.node_states.work.attempts',0), '$.node_states.work.started_at', '$.node_states.work.claim_token') WHERE id=?",
+    )
+    .bind(&run_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    // Model the overlapping owner shape (for example another control-plane process or
+    // an ownership loss): the redelivery enters while the first owner is still paused.
+    engine.clear_playbook_driver_ownership_for_test(&run_id);
+    let second_engine = engine.clone();
+    let second_claim = claim.clone();
+    let second = tokio::spawn(async move {
+        second_engine.run_claimed_outbox_effect(&second_claim).await
+    });
+    let mut second_entered = false;
+    for _ in 0..240 {
+        if commit_hook.entered_count() >= 2 {
+            second_entered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    if !second_entered {
+        let state: (Option<String>, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT json_extract(checkpoint_json,'$.node_states.work.status'), json_extract(checkpoint_json,'$.node_states.work.attempts'), json_extract(checkpoint_json,'$.node_states.work.claim_token') FROM playbook_runs WHERE id=?",
+        )
+        .bind(&run_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        panic!("redelivery never reached the commit boundary; work state={state:?}");
+    }
+    sqlx::query(
+        "UPDATE playbook_runs SET checkpoint_json=json_set(checkpoint_json, '$.node_states.work.status','RUNNING', '$.node_states.work.attempts',1, '$.node_states.work.claim_token',?) WHERE id=?",
+    )
+    .bind(&original_claim_token)
+    .bind(&run_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Tickets make commit order deterministic: original first, redelivery second. The
+    // original is then paused in its post-commit pre-rekey window while the redelivery
+    // converges as already-applied.
+    commit_hook.release_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), rekey_hook.entered.notified())
+        .await
+        .expect("original playbook spawn never reached the rekey point");
+    commit_hook.release_one();
+    let second_result = tokio::time::timeout(std::time::Duration::from_secs(8), second)
+        .await
+        .expect("redelivery did not finish")
+        .expect("redelivery panicked");
+    assert!(
+        second_result.is_ok(),
+        "already-applied redelivery must converge: {second_result:?}"
+    );
+    assert_target_lock_conflict(
+        engine
+            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-redelivery-thief"))
+            .await,
+    );
+
+    tokio::task::yield_now().await;
+    rekey_hook.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), rekey_hook.finished.notified())
+        .await
+        .expect("original playbook rekey did not finish");
+    let first_result = tokio::time::timeout(std::time::Duration::from_secs(8), first)
+        .await
+        .expect("original playbook driver did not finish")
+        .expect("original playbook driver panicked");
+    assert!(first_result.is_ok(), "original playbook driver failed: {first_result:?}");
+    assert_target_lock_conflict(
+        engine
+            .spawn_delegated_task(&parent.id, rekey_probe_request("rekey-redelivery-final-thief"))
+            .await,
+    );
+}
+
 #[tokio::test]
 async fn forge_escalation_for_missing_thread_goes_to_oldest_visible_agent() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5101,6 +5318,41 @@ async fn forge_escalation_for_missing_thread_goes_to_oldest_visible_agent() {
     .await
     .unwrap();
     assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn forge_escalation_visible_agent_query_failure_is_not_misrouted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let hidden_older = create_gate_operator(&engine, &tmp, "forge-query-hidden").await;
+    let _visible_newer = create_gate_operator(&engine, &tmp, "forge-query-visible").await;
+    sqlx::query("UPDATE agents SET created_at='2020-01-01T00:00:00Z', hidden_at='2020-01-02T00:00:00Z' WHERE id=?")
+        .bind(&hidden_older)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    // Drop only the visibility column: the visible-agent query fails while the
+    // unfiltered oldest-agent fallback would still succeed. The error must surface
+    // rather than being treated as "no visible agents" and misrouted.
+    sqlx::query("ALTER TABLE agents DROP COLUMN hidden_at")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let result = engine
+        .create_forge_escalation_attention("thr_forge_query_missing", "query failure probe", Some("query-check"))
+        .await;
+    assert!(
+        result.is_err(),
+        "visible-agent query failure must propagate instead of falling back: {result:?}"
+    );
+    let alerts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM attention_items WHERE kind='BUILD_BLOCKER'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(alerts, 0, "query failure must not create a misrouted alert");
 }
 
 #[tokio::test]
