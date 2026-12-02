@@ -162,7 +162,7 @@ export interface WorkspaceState {
 }
 
 export type Action =
-  | { type: 'hydrate'; result: WorkspaceHydrationResult }
+  | { type: 'hydrate'; result: WorkspaceHydrationResult; resetGuides?: boolean }
   | { type: 'daemon-unreachable' }
   | { type: 'set-refreshing'; refreshing: boolean }
   | { type: 'live-socket'; status: LiveSocketState }
@@ -222,7 +222,7 @@ export type Action =
   | { type: 'set-connect-devices'; devices: ConnectDeviceDto[] }
   | { type: 'upsert-connect-device'; device: ConnectDeviceDto }
   | { type: 'mark-device-revoked'; deviceId: string }
-  | { type: 'set-pr-guide'; guide: ForgePrGuideDto }
+    | { type: 'set-pr-guide'; guide: ForgePrGuideDto; advertisedSeq?: number | null }
   | { type: 'pr-guide-load-started'; prId: string; epoch: number }
   | { type: 'pr-guide-load-finished'; prId: string; epoch: number }
   | { type: 'update-pr-review-decision'; prId: string; reviewDecision: string; ownerReviewedHeadSha?: string | null; ownerReviewedAt?: string | null; mutationEpoch?: number }
@@ -393,7 +393,7 @@ function removeAttention(state: WorkspaceState, attentionId: string): WorkspaceS
   return { ...state, vaultReceipts, attention: state.attention.filter((item) => item.id !== attentionId) };
 }
 
-function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): WorkspaceState {
+function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult, resetGuides = false): WorkspaceState {
   const { snapshot: fetchedSnapshot, mode } = result;
   const sameWorld = state.connectionMode === mode;
   const snapshot = { ...fetchedSnapshot };
@@ -425,8 +425,11 @@ function hydrate(state: WorkspaceState, result: WorkspaceHydrationResult): Works
     ...state,
     ...snapshot,
     messagesByThread,
-    // Demo artefacts must not survive a switch to the live daemon, and vice versa.
-    prGuidesById: sameWorld ? state.prGuidesById : {},
+    // Demo artefacts must not survive a switch to the live daemon, and vice versa. A
+    // reconnect or silently replaced auth session is equally a guide-cache boundary even
+    // though the mode never changed: the evidence and its in-flight markers both reset.
+    prGuidesById: sameWorld && !resetGuides ? state.prGuidesById : {},
+    prGuideLoadsInFlightById: sameWorld && !resetGuides ? state.prGuideLoadsInFlightById : {},
     activePairing: samePairingWorld ? state.activePairing : null,
     pairingPollError: samePairingWorld ? state.pairingPollError : null,
     pairingPollRetryNonce: samePairingWorld ? state.pairingPollRetryNonce : 0,
@@ -467,7 +470,7 @@ function upgradeEndedPairingIfTrusted(state: WorkspaceState, devices: ConnectDev
 export function workspaceReducer(state: WorkspaceState, action: Action): WorkspaceState {
   switch (action.type) {
     case 'hydrate':
-      return hydrate(state, action.result);
+      return hydrate(state, action.result, Boolean(action.resetGuides));
     case 'daemon-unreachable':
       return {
         ...state,
@@ -751,7 +754,7 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
       // Evidence is ordered by the server's generated_at, never by client arrival timing, so a
       // stale in-flight read can never overwrite newer (for example regenerated) evidence.
       const canonicalHead = state.forgePrs.find((pr) => pr.id === action.guide.pr_id)?.head_sha;
-      if (!shouldReplaceCachedGuide(state.prGuidesById[action.guide.pr_id], action.guide, canonicalHead)) return state;
+      if (!shouldReplaceCachedGuide(state.prGuidesById[action.guide.pr_id], action.guide, canonicalHead, action.advertisedSeq)) return state;
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
     }
     case 'pr-guide-load-started':

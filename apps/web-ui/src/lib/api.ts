@@ -212,6 +212,13 @@ let authMemory: AuthSessionMemory | null = null;
 /** True only after the cookie has been observed on an authenticated probe. */
 let preferCookieSession = false;
 let authBootstrap: Promise<AuthSessionStatusDto> | null = null;
+// Every successfully established auth session advances this generation: cookie continuation of
+// the same session does not. The workspace reads it around hydration bootstraps to detect a
+// silently replaced session — a world boundary for all evidence derived from the old one.
+let authSessionGeneration = 0;
+export function getAuthSessionGeneration(): number {
+  return authSessionGeneration;
+}
 let authOperationQueue: Promise<void> = Promise.resolve();
 const unauthorizedListeners = new Set<() => void>();
 
@@ -671,6 +678,7 @@ async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
     { skipAuthorization: true, suppressErrorBody: true, redactSecrets: [cleanToken] },
   );
   applySessionDto(reply);
+  authSessionGeneration += 1;
 
   // The cookie is invisible to JavaScript. Probe the session endpoint to learn whether the browser
   // attached it; if not (notably the cross-origin Tauri WebView), keep the bearer fallback strictly
@@ -771,6 +779,7 @@ export const api = {
   listProviders: () => request<ProviderCapability[]>('/api/providers'),
 
   bootstrapAuthSession,
+  getAuthSessionGeneration,
   createAuthSession,
   getAuthSession: () => bootstrapAuthSession(true),
   readAuthSession,

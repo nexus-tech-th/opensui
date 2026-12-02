@@ -111,8 +111,8 @@ describe('review-d15 extended world-epoch probes', () => {
     expect(harness.value().state.forgePrs[0]?.head_sha).toBe('head-world-b');
     expect(harness.value().state.prGuidesById[PR_ID]).toBeUndefined();
 
-    // The pre-expiry response now arrives. Because auth expiry/unlock never advances the
-    // captured epoch, current code accepts it into the post-unlock world.
+    // The pre-expiry response now arrives. Auth expiry, the unlock attempt, and the unlock
+    // completion each advanced the world epoch, so the dead world's write is discarded.
     requests[0].resolve(json(guideAtHead('head-world-a', 'expired-session world A evidence', 9)));
     await flush(80);
     console.log(`expiry-cross-world cache=${harness.value().state.prGuidesById[PR_ID]?.head_sha}/${harness.value().state.prGuidesById[PR_ID]?.generation_seq}`);
@@ -181,12 +181,13 @@ describe('review-d15 extended world-epoch probes', () => {
     await waitFor(() => expect(blockedAgents.length).toBeGreaterThan(0));
     expect(harness.value().state.connectionMode).toBe('live');
 
-    // Finish the old run inside that crack. The trailing run starts with the post-signout
-    // epoch while the stale public state still says live, so it sends a real guide request.
+    // Finish the old run inside that crack. The transition-start contract refuses to start the
+    // trailing run while the sign-out transition is in flight — no transition-gap request exists
+    // at all, so nothing can leak into either world from the interlude.
     requests[0].resolve(json(null, 500));
     await flush(90);
     console.log(`post-revocation trailing requests-before-lock=${requests.length}`);
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(1);
 
     for (const request of blockedAgents) request.resolve(json({ error: 'unauthorized' }, 401));
     await act(async () => { expect(await signOutPromise).toBe(true); });
@@ -199,8 +200,11 @@ describe('review-d15 extended world-epoch probes', () => {
     expect(harness.value().state.connectionMode).toBe('live');
     expect(harness.value().state.prGuidesById[PR_ID]).toBeUndefined();
 
-    // The trailing request belongs to the locked/revoked interlude, not the unlocked world.
-    requests[1].resolve(json(guideAtHead('head-world-a', 'post-revocation trailing evidence', 9)));
+    // The only further request is the post-unlock world's own chase. Even a foreign world-A
+    // generation-9 response to it contradicts the advertising world (latest 2) and is rejected
+    // by the foreign-ordering cap before any cache write.
+    await waitFor(() => expect(requests.length).toBeGreaterThan(1));
+    requests[requests.length - 1].resolve(json(guideAtHead('head-world-a', 'post-revocation trailing evidence', 9)));
     await flush(90);
     console.log(`post-revocation trailing cache=${harness.value().state.prGuidesById[PR_ID]?.head_sha}/${harness.value().state.prGuidesById[PR_ID]?.generation_seq}`);
     expect(harness.value().state.prGuidesById[PR_ID]).toBeUndefined();

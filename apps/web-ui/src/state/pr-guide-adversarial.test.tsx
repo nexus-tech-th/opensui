@@ -214,26 +214,35 @@ describe('review-d14 adversarial guide-cache/retry interactions', () => {
     await flush(80);
     expect(harness.value().state.connectionMode).toBe('live');
 
-    // The owner refreshes while the pre-signout request is still occupying the same per-PR chain.
-    // Only the trailing post-unlock manual run may count toward the new world's backoff epoch.
+    // The dead world-A chain is abandoned at the epoch boundary: the post-unlock world starts
+    // its own independent chase immediately instead of queueing behind the never-settling
+    // pre-signout read. That chase fails once — failure #1 in the post-unlock accounting.
+    await flush(30);
+    expect(requests).toHaveLength(2);
+    requests[1].resolve(json(null, 500));
+    await flush(70);
+
+    // With the chain drained, the owner's manual refresh starts a fresh load immediately and
+    // resets the backoff epoch — no trailing queue behind anything.
     let manual: Promise<unknown> | null = null;
     await act(async () => { manual = harness.value().refreshPrAndGuide(PR_ID); });
     await flush(20);
-    expect(requests).toHaveLength(1);
+    expect(requests).toHaveLength(3);
 
+    // The pre-signout failure arrives very late. It belongs to the dead world: discarded,
+    // never accounted, never resurfacing as a retry-timer step.
     requests[0].resolve(json(null, 500));
     await flush(70);
-    expect(requests).toHaveLength(2);
-    requests[1].resolve(json(null, 500));
+
+    // The manual new-world load fails: exactly failure #1 of the manual epoch, retry due at
+    // the 2 s step. Had the dead world's failure counted anywhere along the way, the ladder
+    // would sit at 10 s or beyond and stay silent here.
+    requests[2].resolve(json(null, 500));
     await act(async () => { await manual; });
     await flush(70);
-
-    // Correct accounting: old-world failure ignored, manual trailing failure is failure #1 and
-    // the retry is due after 2 s. If the old-world load is also counted, this stays silent at 2 s
-    // and instead uses the 10 s step.
     await advance(2001);
     console.log(`cross-world-accounting after-2s calls=${requests.length}`);
-    expect(requests).toHaveLength(3);
+    expect(requests).toHaveLength(4);
     harness.view.unmount();
   }, 15000);
 

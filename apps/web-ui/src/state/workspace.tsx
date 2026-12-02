@@ -147,7 +147,10 @@ interface PrGuideLoadTrailing {
 /** Serialization state for one PR's evidence loads: at most one run in flight, one trailing queued. */
 interface PrGuideLoadEntry {
   running: boolean;
-  trailing: PrGuideLoadTrailing | null;
+  trailing: { refreshPr: boolean; resolve: (guide: ForgePrGuideDto | null) => void; promise: Promise<ForgePrGuideDto | null> } | null;
+  // The world epoch of the chain's latest run. A chain rooted in a dead world never gates
+  // new-world work: enqueueing after a transition abandons it and starts an independent chain.
+  epoch?: number;
 }
 
 interface WorkspaceContextValue {
@@ -493,7 +496,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     await ensureRuntimeConfig(true);
     // Cookie sessions survive reloads without persisting the bearer token. A Tauri/bootstrap token,
     // when present in memory, is exchanged before the control-plane snapshot is requested.
+    const sessionGenerationBefore = api.getAuthSessionGeneration();
     await api.bootstrapAuthSession().catch(() => undefined);
+    const sessionGenerationAfter = api.getAuthSessionGeneration();
     const before = stateRef.current;
     const result = await loadWorkspaceSnapshotWithFallback(api, {
       previous: before.connectionMode === 'live' ? snapshotFromState(before) : undefined,
@@ -511,10 +516,29 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       dispatch({ type: 'set-refreshing', refreshing: false });
       return;
     }
-    // A hydration that changes the world mode is a world boundary: every in-flight load epoch
-    // captured before it is dead. Same-mode refreshes are the same world and never invalidate.
-    if (result.mode !== before.connectionMode) authEpochRef.current += 1;
-    dispatch({ type: 'hydrate', result });
+    // World boundaries for guide evidence:
+    // 1. A hydration that changes the world mode (live/locked/demo transitions).
+    // 2. An unreachable→live reconnect: the process answering afterwards cannot be proven to be
+    //    the same world — a restarted or restored daemon at the same endpoint must never inherit
+    //    foreign evidence. A harmless refetch after a same-daemon restart is the accepted cost.
+    // 3. A silently replaced auth session (e.g. a 401 re-authenticated through the bootstrap
+    //    credential without ever surfacing a locked mode): the old and new sessions are different
+    //    authentication worlds even though the mode stayed live throughout.
+    // Every boundary advances the world epoch — killing in-flight chains and direct writes —
+    // and resets the guide cache, the accepted mirror, attempt state, and retry timers.
+    const reconnectBoundary = result.mode === 'live' && before.daemonReachable === false;
+    const sessionBoundary = sessionGenerationAfter !== sessionGenerationBefore && before.connectionMode === 'live';
+    const worldBoundary = result.mode !== before.connectionMode || reconnectBoundary || sessionBoundary;
+    if (worldBoundary) {
+      authEpochRef.current += 1;
+      const attempts = invalidatedGuideSeqRef.current;
+      for (const entry of attempts.values()) {
+        if (entry.retryTimer) clearTimeout(entry.retryTimer);
+      }
+      attempts.clear();
+      prGuideAcceptedRef.current.clear();
+    }
+    dispatch({ type: 'hydrate', result, resetGuides: worldBoundary });
     const endedPairing = before.pairingEnd;
     if (result.mode === 'live' && endedPairing && endedPairing.reason !== 'paired') {
       void reconcilePairingOutcome(endedPairing.sessionId).catch(() => undefined);
@@ -654,10 +678,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'set-pinned', agentIds: next });
   }, []);
 
+  const authTransitionsInFlightRef = useRef(0);
   const serializeAuthTransition = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
     authEpochRef.current += 1;
+    authTransitionsInFlightRef.current += 1;
     const run = authTransitionQueueRef.current.then(operation, operation);
     authTransitionQueueRef.current = run.then(() => undefined, () => undefined);
+    void run.then(() => { authTransitionsInFlightRef.current -= 1; }, () => { authTransitionsInFlightRef.current -= 1; });
     return run;
   }, []);
 
@@ -1774,31 +1801,41 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // Acceptance is decided synchronously at dispatch time with the same pure rule the reducer
   // applies, against the mirror of the last accepted write — never against render-published
   // state. The mirror therefore always agrees with the reducer's decision.
-  const acceptGuideWrite = useCallback((guide: ForgePrGuideDto): boolean => {
+  const acceptGuideWrite = useCallback((guide: ForgePrGuideDto, advertisedSeq?: number | null): boolean => {
     const canonicalHead = stateRef.current.forgePrs.find((pr) => pr.id === guide.pr_id)?.head_sha;
     const mirror = prGuideAcceptedRef.current;
-    const accepted = shouldReplaceCachedGuide(mirror.get(guide.pr_id), guide, canonicalHead);
+    const accepted = shouldReplaceCachedGuide(mirror.get(guide.pr_id), guide, canonicalHead, advertisedSeq);
     if (accepted) mirror.set(guide.pr_id, { head_sha: guide.head_sha, generation_seq: guide.generation_seq });
     return accepted;
   }, []);
 
   const executeGuideLoad = useCallback(
     async (prId: string, refreshPr: boolean, epoch: number): Promise<ForgePrGuideDto | null> => {
-      // The epoch is captured when the run is enqueued. A response or failure that lands after
-      // a world reset (sign-out, lock, unlock) belongs to the old world: it is never written
-      // into the reset cache, never accounted in the new epoch, and never surfaces an error.
+      // The epoch is captured when the run STARTS (trailing runs re-stamp). A response or
+      // failure that lands after any world boundary — sign-out, lock, unlock, auth expiry,
+      // reconnect, a silently replaced session, or a hydration world change — belongs to a
+      // dead world: never written into the reset cache, never accounted, never surfaced.
       const staleWorld = () => authEpochRef.current !== epoch;
       try {
-        // A locked world never starts guide work — not even trailing runs queued before the
-        // lock landed. Runs may start while an auth transition is still in flight only because
-        // the public world is still live; their epoch-bound completion is discarded if any
-        // world boundary lands before they finish.
+        // The transition-start contract: a run refuses to start while the world is locked OR
+        // while a serialized auth transition (sign-out, lock, unlock attempt) is still in
+        // flight — the world it would read is about to die. The contract deliberately does NOT
+        // refuse during auth-failure rehydration: that hydration is not a transition of its own
+        // (if it publishes a world change, the publication itself bumps the epoch and discards
+        // in-flight work), and a slow or hung rehydration must never strand guide recovery —
+        // epoch binding alone makes such runs safe. Refused runs need no explicit retry: every
+        // serialized transition ends by publishing state, so the render-driven invalidation
+        // effect re-runs and chases whatever never converged.
         if (stateRef.current.connectionMode === 'locked') return null;
+        if (authTransitionsInFlightRef.current > 0) return null;
         if (refreshPr && isLive()) await retryPanel('forge');
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
         if (staleWorld()) return null;
-        acceptGuideWrite(guide);
-        dispatch({ type: 'set-pr-guide', guide });
+        // Chain reads are capped by the server's own advertised latest generation: anything
+        // beyond it is foreign ordering from a dead or replaced world, never evidence.
+        const advertisedSeq = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.latest_guide_seq ?? null;
+        acceptGuideWrite(guide, advertisedSeq);
+        dispatch({ type: 'set-pr-guide', guide, advertisedSeq });
         accountGuideLoadOutcome(prId);
         return guide;
       } catch (error) {
@@ -1814,6 +1851,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const startGuideLoadRun = useCallback(
     (prId: string, entry: PrGuideLoadEntry, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
       const epoch = authEpochRef.current;
+      entry.epoch = epoch;
       dispatch({ type: 'pr-guide-load-started', prId, epoch });
       return executeGuideLoad(prId, refreshPr, epoch).then((result) => {
         const trailing = entry.trailing;
@@ -1839,6 +1877,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const enqueueGuideLoad = useCallback(
     (prId: string, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
       let entry = prGuideLoadEntriesRef.current.get(prId);
+      if (entry && entry.epoch !== undefined && entry.epoch !== authEpochRef.current) {
+        // This chain is rooted in a dead world. Its runs can never write or account anything,
+        // and a never-settling old-world request must not strand post-transition recovery
+        // behind itself: abandon the entry (the orphaned fetch is discarded by its own epoch
+        // check whenever it settles) and let the new world start an independent chain now.
+        prGuideLoadEntriesRef.current.delete(prId);
+        entry = undefined;
+      }
       if (!entry) {
         entry = { running: false, trailing: null };
         prGuideLoadEntriesRef.current.set(prId, entry);
@@ -1874,13 +1920,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Evidence invalidation is driven by the server's own ordering signal: the PR summary's
-  // latest_guide_seq is the newest generation stored for the PR's current head. A fetch is
-  // attempted whenever it moves past the cached generation. Failure handling is explicit
-  // per-PR state — { advertisedSeq, failures, retryTimer, awaitingLoad } — with bounded
-  // backoff (2 s, 10 s, 60 s) and a hard stop after three failures until the server advertises
-  // a NEWER generation or the owner refreshes manually. Attempt state is cleared whenever
-  // convergence is observed, on success, for PRs no longer listed, and whenever the world
   // The retry machine has exactly one owner: the per-PR single-flight load chain. Every
   // serialized run — invalidation chase, manual refresh, panel open, 409 recovery — accounts
   // its outcome exactly once inside the chain completion, no matter how many callers coalesced
@@ -1928,8 +1967,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         return;
       }
       // An in-flight load is itself an attempt: its completion will account the outcome, so
-      // the timer simply does not fire a duplicate fetch.
-      if (live.prGuideLoadsInFlightById[prId] !== undefined) return;
+      // the timer simply does not fire a duplicate fetch. Only a marker from the CURRENT world
+      // epoch counts — a dead world's orphaned marker never gates recovery.
+      if (live.prGuideLoadsInFlightById[prId] === authEpochRef.current) return;
       void enqueueGuideLoad(prId, false);
     }, BACKOFF_MS[failures - 1]);
     attempts.set(prId, { advertisedSeq, failures, retryTimer });
@@ -2005,7 +2045,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       const cached = state.prGuidesById[pr.id];
       const cachedSeq = cached?.generation_seq ?? 0;
-      const inFlight = state.prGuideLoadsInFlightById[pr.id] !== undefined;
+      const inFlight = state.prGuideLoadsInFlightById[pr.id] !== undefined && state.prGuideLoadsInFlightById[pr.id] === authEpochRef.current;
       // One canonical-aware convergence predicate everywhere: the cached evidence must be for
       // the canonical PR head AND at-or-past the advertised generation. Sequence alone is not
       // convergence — wrong-head high-sequence evidence never satisfies it.
