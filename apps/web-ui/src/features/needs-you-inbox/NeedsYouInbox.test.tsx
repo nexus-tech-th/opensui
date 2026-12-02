@@ -354,7 +354,7 @@ describe('honest 60-second PR guide', () => {
     }));
 
     function StatefulGuide({ initial }: { initial: typeof degradedGuide }) {
-      const [guide, setGuide] = useState(initial);
+      const [guide, setGuide] = useState<ForgePrGuideDto>(initial);
       return <PrGuide guide={guide} onRegenerated={setGuide} />;
     }
     render(<StatefulGuide initial={degradedGuide} />);
@@ -377,7 +377,7 @@ describe('honest 60-second PR guide', () => {
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(regeneratedGuide));
 
     function ReloadingGuide({ initial }: { initial: typeof degradedGuide }) {
-      const [guide, setGuide] = useState(initial);
+      const [guide, setGuide] = useState<ForgePrGuideDto>(initial);
       return <PrGuide guide={guide} onRegenerated={setGuide} />;
     }
     render(<ReloadingGuide initial={degradedGuide} />);
@@ -697,7 +697,7 @@ describe('pull request decision hierarchy', () => {
     let guideCalls = 0;
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => {
       guideCalls += 1;
-      if (guideCalls === 1) return json(guideAtHead('head-live-7', 'Guide evidence for head seven', '2026-11-28T10:00:00Z'));
+      if (guideCalls === 1) return json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1));
       return new Promise<Response>((resolve) => {
         deferredGuides.push(resolve);
       });
@@ -715,9 +715,9 @@ describe('pull request decision hierarchy', () => {
 
     // The regenerated evidence is server-newer than anything the in-flight read can carry.
     await act(async () => {
-      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight', '2026-11-28T10:02:00Z'));
+      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight', 2));
     });
-    deferredGuides[0](json(guideAtHead('head-live-7', 'Stale in-flight evidence for head seven', '2026-11-28T10:01:00Z')));
+    deferredGuides[0](json(guideAtHead('head-live-7', 'Stale in-flight evidence for head seven', 1)));
     await act(async () => {
       for (let index = 0; index < 20; index += 1) await Promise.resolve();
     });
@@ -731,7 +731,7 @@ describe('pull request decision hierarchy', () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', '2026-11-28T10:00:00Z')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', 1)));
 
     const harness = await renderInbox();
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
@@ -751,14 +751,14 @@ describe('pull request decision hierarchy', () => {
       void harness.value().loadPrGuide('pr_live_7', true);
     });
     await act(async () => {
-      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight', '2026-11-28T10:02:00Z'));
+      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight', 2));
     });
     // Each chain run's fetch resolves with the same pre-regeneration copy; the trailing run only
     // starts after the first response lands, so resolve them as they appear.
     for (let round = 0; round < 2; round += 1) {
       await waitFor(() => expect(deferred.length).toBeGreaterThan(round));
       await act(async () => {
-        deferred[round](json(guideAtHead('head-live-7', 'Eventually consistent pre-regeneration copy', '2026-11-28T10:01:00Z')));
+        deferred[round](json(guideAtHead('head-live-7', 'Eventually consistent pre-regeneration copy', 1)));
         for (let index = 0; index < 12; index += 1) await Promise.resolve();
       });
     }

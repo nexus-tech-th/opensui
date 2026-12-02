@@ -119,7 +119,7 @@ describe('server-advertised invalidation in the workspace', () => {
     // stale-but-honest evidence stays visible with its mismatch warnings.
     setupLive(6);
     let calls = 0;
-    daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(null, { status: 500 }); });
+    daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(null, 500); });
     renderWithWorkspace(<div />);
     await act(async () => { await ticks(20); });
     expect(calls).toBe(1);
