@@ -488,11 +488,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const isLive = () => stateRef.current.connectionMode === 'live';
 
+  const hydrationActiveRef = useRef(0);
+  const boundaryHydrationQueuedRef = useRef(false);
   const hydrateWorkspace = useCallback(async () => {
     hydrateRunRef.current += 1;
     const run = hydrateRunRef.current;
+    hydrationActiveRef.current += 1;
     const authEpoch = authEpochRef.current;
     dispatch({ type: 'set-refreshing', refreshing: true });
+    try {
     await ensureRuntimeConfig(true);
     // Cookie sessions survive reloads without persisting the bearer token. A Tauri/bootstrap token,
     // when present in memory, is exchanged before the control-plane snapshot is requested.
@@ -533,6 +537,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       void reconcilePairingOutcome(endedPairing.sessionId).catch(() => undefined);
     }
     if (result.mode === 'live') void flushOfflineOutbox().catch(() => undefined);
+    } finally {
+      hydrationActiveRef.current -= 1;
+      // At most one trailing boundary hydration: alternating-world evidence coalesces here
+      // instead of stacking unboundedly, and each rerun re-reads the live state of the world.
+      if (hydrationActiveRef.current === 0 && boundaryHydrationQueuedRef.current && mountedRef.current) {
+        boundaryHydrationQueuedRef.current = false;
+        void hydrateWorkspace();
+      }
+    }
   }, [reconcilePairingOutcome]);
 
   useEffect(() => {
@@ -579,13 +592,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     let retry: number | undefined;
     let attempt = 0;
     let missedEvents = false;
-    const socketAuthEpoch = authEpochRef.current;
 
     const connect = async () => {
       const config = await ensureRuntimeConfig(attempt > 0);
       if (closed) return;
       dispatch({ type: 'live-socket', status: attempt > 0 ? 'reconnecting' : 'connecting' });
       socket = new WebSocket(websocketUrl(config));
+      // Captured per CONNECTION, not per effect install: a reconnect after any world transition
+      // is a fresh connection into the current world. The hello may move the epoch forward —
+      // the connection whose hello establishes the accepted world adopts that world.
+      let connectionEpoch = authEpochRef.current;
+      let helloBootId: string | null = null;
       socket.onopen = () => {
         attempt = 0;
         dispatch({ type: 'live-socket', status: 'open' });
@@ -602,13 +619,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         } catch {
           return;
         }
-        // The hello is world identity, not an ordering fact: report it even when this socket's
-        // own epoch is stale — a hot daemon replacement is precisely that situation.
+        // The hello is world identity, not an ordering fact: report it even when this
+        // connection's own epoch is stale — a hot daemon replacement is precisely that
+        // situation.
         if (event.type === 'server_hello') {
           api.reportDaemonBootId(event.boot_id);
+          helloBootId = event.boot_id;
+          // A connection whose hello matches the accepted world belongs to that world — even
+          // when this very hello caused the boundary that advanced the epoch. Its events must
+          // never be made stale by the world change it itself proved.
+          if (api.getAcceptedBootId() === event.boot_id) connectionEpoch = authEpochRef.current;
           return;
         }
-        if (socketAuthEpoch === authEpochRef.current) dispatch({ type: 'ws-event', event });
+        if (connectionEpoch !== authEpochRef.current) return;
+        // Once a hello established this connection's world, later drift (a boot boundary proven
+        // over HTTP, for instance) means these events belong to a foreign world: drop them.
+        if (helloBootId !== null && helloBootId !== api.getAcceptedBootId()) return;
+        dispatch({ type: 'ws-event', event });
       };
       socket.onclose = () => {
         if (closed) return;
@@ -674,14 +701,41 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const authTransitionsInFlightRef = useRef(0);
+
+  // The cancellation half of every guide-world boundary: dead chains are dropped with their
+  // trailing waiters RESOLVED (never left pending behind a hung dead-world request), retry
+  // attempts/timers and the accepted mirror clear, and the reducer resets both the cache and
+  // the in-flight markers. Shared by boot-id boundaries and explicit auth transitions.
+  const cancelGuideWorldWork = useCallback(() => {
+    for (const entry of prGuideLoadEntriesRef.current.values()) {
+      if (entry.trailing) {
+        entry.trailing.resolve(null);
+        entry.trailing = null;
+      }
+    }
+    prGuideLoadEntriesRef.current.clear();
+    const attempts = invalidatedGuideSeqRef.current;
+    for (const entry of attempts.values()) {
+      if (entry.retryTimer) clearTimeout(entry.retryTimer);
+    }
+    attempts.clear();
+    prGuideAcceptedRef.current.clear();
+    dispatch({ type: 'guide-world-reset' });
+  }, []);
+
   const serializeAuthTransition = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
     authEpochRef.current += 1;
+    // Every serialized auth transition — sign-out, lock, unlock attempt — abandons the chains
+    // of the world it leaves behind, exactly like a boot-id boundary. The cancellation is safe
+    // even when an unlock attempt fails: the world stays locked, nothing is visible, and the
+    // next successful entry revalidates with one bounded refetch.
+    cancelGuideWorldWork();
     authTransitionsInFlightRef.current += 1;
     const run = authTransitionQueueRef.current.then(operation, operation);
     authTransitionQueueRef.current = run.then(() => undefined, () => undefined);
     void run.then(() => { authTransitionsInFlightRef.current -= 1; }, () => { authTransitionsInFlightRef.current -= 1; });
     return run;
-  }, []);
+  }, [cancelGuideWorldWork]);
 
   // The world epoch advances on EVERY auth/world transition: at the start of every serialized
   // auth transition (sign-out, lock, unlock) and whenever a hydration result — live or locked —
@@ -1802,33 +1856,37 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // are cancelled including their trailing waiters, attempt state/timers/mirror clear, and the
   // reducer drops both the cache and the in-flight markers immediately rather than at the next
   // hydration.
+  // Replacement hydrations are single-flight with at most one trailing: if any hydration is
+  // already running, the boundary requests coalesce into exactly one rerun when it settles.
+  const requestBoundaryHydration = useCallback(() => {
+    if (hydrationActiveRef.current > 0) {
+      boundaryHydrationQueuedRef.current = true;
+      return;
+    }
+    void hydrateWorkspace();
+  }, [hydrateWorkspace]);
+
   const guideWorldBoundary = useCallback((reason: string) => {
     void reason;
     authEpochRef.current += 1;
-    for (const entry of prGuideLoadEntriesRef.current.values()) {
-      if (entry.trailing) {
-        entry.trailing.resolve(null);
-        entry.trailing = null;
-      }
-    }
-    prGuideLoadEntriesRef.current.clear();
-    const attempts = invalidatedGuideSeqRef.current;
-    for (const entry of attempts.values()) {
-      if (entry.retryTimer) clearTimeout(entry.retryTimer);
-    }
-    attempts.clear();
-    prGuideAcceptedRef.current.clear();
-    dispatch({ type: 'guide-world-reset' });
+    cancelGuideWorldWork();
     // The discovery invalidates whatever snapshot was in flight — its data may be torn across
     // the two worlds — but the new world must still be published without waiting for the owner
-    // or a socket event. Exactly one replacement hydration runs: every response in it carries
-    // the boot id already seen, so nothing here can loop.
-    void hydrateWorkspace();
-  }, [hydrateWorkspace]);
+    // or a socket event. Boot evidence is generation-bound (only a request that started in the
+    // accepted world can prove the next boundary) and flap-damped in the api layer, so this can
+    // never loop unboundedly even when worlds genuinely alternate.
+    requestBoundaryHydration();
+  }, [cancelGuideWorldWork, requestBoundaryHydration]);
 
   // A changed boot id on ANY channel is the server's own proof that the world changed:
   // the boundary runs synchronously, before the carrying response reaches its caller.
   useEffect(() => api.subscribeBootIdChange((bootId) => guideWorldBoundary(`boot-id:${bootId}`)), [guideWorldBoundary]);
+
+  // Genuinely alternating worlds are a visibly degraded state, not a hydration storm: the api
+  // layer stops accepting boundary evidence, and the viewer is told why updates pause.
+  useEffect(() => api.subscribeBootWorldDegraded(() => {
+    notify('The daemon connection is unstable — its identity keeps changing. Updates are paused until it stabilizes.', 'error');
+  }), [notify]);
 
   const acceptGuideWrite = useCallback((guide: ForgePrGuideDto): boolean => {
     const canonicalHead = stateRef.current.forgePrs.find((pr) => pr.id === guide.pr_id)?.head_sha;

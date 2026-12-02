@@ -217,19 +217,100 @@ let authBootstrap: Promise<AuthSessionStatusDto> | null = null;
 // CHANGE is provably a different daemon world (restart, restore, or replacement at the same
 // endpoint) and is reported to subscribers synchronously — before the carrying response reaches
 // its caller — so stale-world completions are dead on arrival.
-let lastSeenBootId: string | null = null;
+// World acceptance is generation-bound: every request captures the generation it started in,
+// and only a response whose request started in the CURRENTLY accepted generation may prove a new
+// boundary. A late old-world response (a straggler overlapping the transition) drains as dead
+// instead of dragging the client backwards through alternating worlds.
+let acceptedBootId: string | null = null;
+let worldGeneration = 0;
+// Whether this client has completed API contact with a headerless (pre-boot-id) daemon. The
+// first boot id appearing after such contact is itself the first proof of a process-world
+// change — treating it as benign initialization would pin pre-boot foreign evidence forever.
+let contactedHeaderlessDaemon = false;
+// Flap protection: genuinely alternating worlds (multi-daemon routing, restore loops) must
+// degrade visibly instead of hydrating on every response.
+const FLAP_WINDOW_MS = 30_000;
+const FLAP_MAX_BOUNDARIES = 3;
+let boundaryTimestamps: number[] = [];
+let bootWorldDegraded = false;
 const bootIdListeners = new Set<(bootId: string) => void>();
+const flapListeners = new Set<() => void>();
 
-export function reportDaemonBootId(bootId: string | null | undefined): void {
-  const clean = typeof bootId === 'string' ? bootId.trim() : '';
-  if (!clean) return;
-  if (lastSeenBootId === null) {
-    lastSeenBootId = clean;
+function enterDegradedFlapState(): void {
+  if (bootWorldDegraded) return;
+  bootWorldDegraded = true;
+  for (const listener of [...flapListeners]) listener();
+}
+
+/** Visible degraded state for alternating boot worlds. Clears after a quiet window with no
+ * boundary evidence, so a stabilized daemon recovers without a reload. */
+export function isBootWorldDegraded(): boolean {
+  if (!bootWorldDegraded) return false;
+  const now = Date.now();
+  if (!boundaryTimestamps.some((t) => now - t < FLAP_WINDOW_MS)) bootWorldDegraded = false;
+  return bootWorldDegraded;
+}
+
+export function subscribeBootWorldDegraded(listener: () => void): () => void {
+  flapListeners.add(listener);
+  return () => flapListeners.delete(listener);
+}
+
+export function getAcceptedBootId(): string | null {
+  return acceptedBootId;
+}
+
+function acceptBoundary(nextBootId: string | null): void {
+  const now = Date.now();
+  boundaryTimestamps = boundaryTimestamps.filter((t) => now - t < FLAP_WINDOW_MS);
+  if (boundaryTimestamps.length >= FLAP_MAX_BOUNDARIES) {
+    // Too many world transitions too fast: refuse further boundary evidence rather than
+    // hydrating on every response. The last accepted world remains in force.
+    enterDegradedFlapState();
     return;
   }
-  if (lastSeenBootId === clean) return;
-  lastSeenBootId = clean;
-  for (const listener of [...bootIdListeners]) listener(clean);
+  boundaryTimestamps.push(now);
+  acceptedBootId = nextBootId;
+  if (nextBootId === null) contactedHeaderlessDaemon = true;
+  worldGeneration += 1;
+  for (const listener of [...bootIdListeners]) listener(nextBootId ?? 'headerless');
+}
+
+/** Evaluate boot evidence of one world observation. `requestGeneration` binds HTTP responses to
+ * the world their request started in; pass the current generation for evidence that is fresh by
+ * construction (a websocket hello on a newly opened connection). */
+function observeBootEvidence(rawBootId: string | null | undefined, requestGeneration: number): void {
+  const clean = typeof rawBootId === 'string' && rawBootId.trim() ? rawBootId.trim() : null;
+  // A response to a pre-boundary request is evidence that a boundary happened — but once it has,
+  // it can never prove the NEXT one. Drain it as dead instead of moving the client backwards.
+  if (requestGeneration !== worldGeneration) return;
+  if (acceptedBootId === null && !contactedHeaderlessDaemon) {
+    // First contact of this client. A headerless daemon initializes the headerless world; a
+    // boot-capable one initializes tracking silently — there is no earlier world to protect.
+    if (clean === null) contactedHeaderlessDaemon = true;
+    else acceptedBootId = clean;
+    return;
+  }
+  if (acceptedBootId === null) {
+    // Headerless world. A stamped response is the first available proof the process world
+    // changed (upgrade/replacement): a conservative boundary. More headerless responses are
+    // simply the same unproven world.
+    if (clean !== null) acceptBoundary(clean);
+    return;
+  }
+  if (clean === null) {
+    // A known boot id followed by a headerless response: rollback, an older daemon, or a
+    // stripping intermediary — the world is unproven. Conservative boundary, exactly once.
+    acceptBoundary(null);
+    return;
+  }
+  if (clean !== acceptedBootId) acceptBoundary(clean);
+}
+
+export function reportDaemonBootId(bootId: string | null | undefined): void {
+  // A websocket hello arrives on a connection established in the present, so it is always
+  // current-generation evidence.
+  observeBootEvidence(bootId, worldGeneration);
 }
 
 export function subscribeBootIdChange(listener: (bootId: string) => void): () => void {
@@ -240,7 +321,11 @@ export function subscribeBootIdChange(listener: (bootId: string) => void): () =>
 // Test isolation: each installed fake daemon is a fresh process whose first contact must
 // initialize tracking rather than look like a world change carried over from the last test.
 export function resetBootIdTracking(): void {
-  lastSeenBootId = null;
+  acceptedBootId = null;
+  worldGeneration = 0;
+  contactedHeaderlessDaemon = false;
+  boundaryTimestamps = [];
+  bootWorldDegraded = false;
 }
 let authOperationQueue: Promise<void> = Promise.resolve();
 const unauthorizedListeners = new Set<() => void>();
@@ -311,11 +396,15 @@ async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, 
   if (options.idempotencyKey) headers['x-idempotency-key'] = options.idempotencyKey;
   try {
     // Cross-origin Tauri uses its memory-only bearer fallback and must not depend on credentialed CORS.
+    // Bind this request to the world generation it starts in: only a response to a request
+    // initiated in the currently accepted world may prove a boundary. Late stragglers from a
+    // dead world are drained by the generation check inside observeBootEvidence.
+    const requestGeneration = worldGeneration;
     const response = await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include' });
-    // Every response is world evidence: a changed boot id is reported synchronously, before
-    // this response's body ever reaches its caller, so stale-world completions are discarded
-    // by the epoch boundary the report triggers.
-    reportDaemonBootId(response.headers.get('x-opensui-boot-id'));
+    // Every response is world evidence, evaluated synchronously before this response's body
+    // ever reaches its caller — so the boundary a changed boot id triggers makes stale-world
+    // completions dead on arrival.
+    observeBootEvidence(response.headers.get('x-opensui-boot-id'), requestGeneration);
     return response;
   } catch {
     throw new ApiError('Cannot reach the OpenSUI daemon', 0);
@@ -808,6 +897,9 @@ export const api = {
   bootstrapAuthSession,
   reportDaemonBootId,
   subscribeBootIdChange,
+  getAcceptedBootId,
+  isBootWorldDegraded,
+  subscribeBootWorldDegraded,
   createAuthSession,
   getAuthSession: () => bootstrapAuthSession(true),
   readAuthSession,

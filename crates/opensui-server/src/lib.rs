@@ -780,14 +780,18 @@ pub fn build_router_with_web_dist_and_allowed_hosts(
         router = router.fallback(embedded_ui::embedded_web_ui_fallback);
     }
 
+    // Axum layers apply outside-in from the last call: tracing outermost, then the boot-id
+    // stamp, then loopback security. Security early returns (401/403/CSRF/origin/idempotency
+    // replay) therefore still pass back out through the boot-id layer and get stamped — even a
+    // rejection from a replacement daemon is world evidence the client must be able to see.
     router
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            boot_id_middleware,
+            loopback_security_middleware,
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            loopback_security_middleware,
+            boot_id_middleware,
         ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request<axum::body::Body>| {
@@ -4663,26 +4667,9 @@ mod boot_id_tests {
 
     #[tokio::test]
     async fn boot_id_differs_across_process_instances() {
-        let (_tmp_a, engine_a) = test_engine().await;
-        let (_tmp_b, engine_b) = test_engine().await;
-        for (label, router) in [("a", build_router(engine_a)), ("b", build_router(engine_b))] {
-            let resp = router
-                .oneshot(
-                    axum::http::Request::builder()
-                        .uri("/health")
-                        .header("host", "localhost")
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            std::mem::drop(label);
-            std::mem::forget(resp.status());
-        }
-        let id_a = {
-            let (_t, e) = test_engine().await;
-            let r = build_router(e);
-            let resp = r
+        let boot_of_fresh_instance = || async {
+            let (_tmp, engine) = test_engine().await;
+            let resp = build_router(engine)
                 .oneshot(
                     axum::http::Request::builder()
                         .uri("/health")
@@ -4694,22 +4681,92 @@ mod boot_id_tests {
                 .unwrap();
             boot_id_of(&resp).to_string()
         };
-        let id_b = {
-            let (_t, e) = test_engine().await;
-            let r = build_router(e);
-            let resp = r
-                .oneshot(
-                    axum::http::Request::builder()
-                        .uri("/health")
-                        .header("host", "localhost")
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            boot_id_of(&resp).to_string()
-        };
+        let id_a = boot_of_fresh_instance().await;
+        let id_b = boot_of_fresh_instance().await;
+        assert!(!id_a.is_empty());
         assert_ne!(id_a, id_b, "two daemon instances must never share a boot id");
+    }
+
+    #[tokio::test]
+    async fn boot_id_header_is_present_on_security_error_and_static_responses() {
+        let (_tmp, engine) = test_engine().await;
+        let token = engine.daemon_token().to_string();
+        let router = build_router(engine);
+
+        async fn stamped(router: Router, request: axum::http::Request<axum::body::Body>, label: &str) {
+            let resp = router
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert!(
+                !boot_id_of(&resp).is_empty(),
+                "{label}: status {} must carry the boot id header",
+                resp.status()
+            );
+        }
+
+        let bare = |uri: &str| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        // 401: an authenticated API path with no credentials is rejected by security, yet stamped.
+        stamped(router.clone(), bare("/api/agents"), "unauthorized api response").await;
+        // 403: a forbidden Host header never reaches the router inner layers, yet is stamped.
+        let forbidden_host = axum::http::Request::builder()
+            .uri("/api/agents")
+            .header("host", "evil.example.com")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        stamped(router.clone(), forbidden_host, "forbidden host response").await;
+        // 403: a forbidden cross-site Origin on an API path.
+        let forbidden_origin = axum::http::Request::builder()
+            .uri("/api/agents")
+            .header("host", "localhost")
+            .header("origin", "https://evil.example.com")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        stamped(router.clone(), forbidden_origin, "forbidden origin response").await;
+        // Unknown API 404: routed past security with a valid bearer token.
+        let unknown_api = axum::http::Request::builder()
+            .uri("/api/definitely-not-a-route")
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        stamped(router.clone(), unknown_api, "unknown api 404").await;
+        // Static/SPA fallback responses are stamped too.
+        stamped(router.clone(), bare("/"), "static root response").await;
+        // Tauri preflight: an OPTIONS from a Tauri origin is a security early return, yet stamped.
+        let preflight = axum::http::Request::builder()
+            .method("OPTIONS")
+            .uri("/api/agents")
+            .header("host", "localhost")
+            .header("origin", "tauri://localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        stamped(router.clone(), preflight, "tauri preflight response").await;
+        // Idempotent replay: a replayed response is a security-layer early return, yet stamped.
+        for attempt in 0..2 {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/forge/prs/pr_x/guide/regenerate")
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("x-idempotency-key", "boot-stamp-probe")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert!(
+                !boot_id_of(&resp).is_empty(),
+                "idempotency attempt {attempt}: status {} must carry the boot id header",
+                resp.status()
+            );
+        }
     }
 
     #[tokio::test]
