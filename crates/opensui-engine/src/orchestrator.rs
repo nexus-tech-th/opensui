@@ -631,6 +631,7 @@ impl Drop for PathLockGuard {
 /// the driver pauses after the fenced commit until the test releases it, letting
 /// tests prove the child cannot run before setup completes. Same shape as
 /// `GuardCleanupTestHook`.
+#[cfg(feature = "test-hooks")]
 pub struct PlaybookSetupTestHook {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
@@ -638,18 +639,21 @@ pub struct PlaybookSetupTestHook {
     pub child_driver_waiting: tokio::sync::Notify,
 }
 
+#[cfg(feature = "test-hooks")]
 pub struct DelegatedSpawnRekeyTestHook {
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
     pub finished: tokio::sync::Notify,
 }
 
+#[cfg(feature = "test-hooks")]
 pub struct PlaybookStepCommitTestHook {
     pub entered: std::sync::atomic::AtomicUsize,
     released: std::sync::atomic::AtomicUsize,
     release_changed: tokio::sync::Notify,
 }
 
+#[cfg(feature = "test-hooks")]
 impl PlaybookStepCommitTestHook {
     pub async fn wait_turn(&self) {
         let ticket = self
@@ -791,9 +795,12 @@ pub struct OrchestratorEngine {
     lose_next_turn_commit_ack: AtomicBool,
     #[cfg(test)]
     guard_cleanup_test_hooks: std::sync::Mutex<HashMap<String, Arc<GuardCleanupTestHook>>>,
+    #[cfg(feature = "test-hooks")]
     playbook_setup_test_hooks: std::sync::Mutex<HashMap<String, Arc<PlaybookSetupTestHook>>>,
+    #[cfg(feature = "test-hooks")]
     delegated_spawn_rekey_test_hooks:
         std::sync::Mutex<HashMap<String, Arc<DelegatedSpawnRekeyTestHook>>>,
+    #[cfg(feature = "test-hooks")]
     playbook_step_commit_test_hooks:
         std::sync::Mutex<HashMap<String, Arc<PlaybookStepCommitTestHook>>>,
     db: Database,
@@ -1397,8 +1404,11 @@ impl OrchestratorEngine {
             lose_next_turn_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
             guard_cleanup_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-hooks")]
             playbook_setup_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-hooks")]
             delegated_spawn_rekey_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-hooks")]
             playbook_step_commit_test_hooks: std::sync::Mutex::new(HashMap::new()),
             mission_repo: MissionRepository::from_database(&db),
             quota_repo: QuotaRepository::new(db.clone()),
@@ -1779,6 +1789,7 @@ impl OrchestratorEngine {
     /// Test-only: install a deterministic pause hook for the playbook delegated-spawn
     /// post-commit window of the given run. Integration tests drive the pause through
     /// the returned notifies; production never installs one.
+    #[cfg(feature = "test-hooks")]
     pub fn install_playbook_setup_test_hook(&self, run_id: &str) -> Arc<PlaybookSetupTestHook> {
         let hook = Arc::new(PlaybookSetupTestHook {
             entered: tokio::sync::Notify::new(),
@@ -1793,6 +1804,7 @@ impl OrchestratorEngine {
         hook
     }
 
+    #[cfg(feature = "test-hooks")]
     pub(crate) fn playbook_setup_test_hook(
         &self,
         run_id: &str,
@@ -1804,6 +1816,7 @@ impl OrchestratorEngine {
             .cloned()
     }
 
+    #[cfg(feature = "test-hooks")]
     pub fn install_delegated_spawn_rekey_test_hook(
         &self,
         client_request_id: &str,
@@ -1820,6 +1833,7 @@ impl OrchestratorEngine {
         hook
     }
 
+    #[cfg(feature = "test-hooks")]
     pub(crate) fn delegated_spawn_rekey_test_hook(
         &self,
         client_request_id: &str,
@@ -1831,6 +1845,7 @@ impl OrchestratorEngine {
             .cloned()
     }
 
+    #[cfg(feature = "test-hooks")]
     pub fn clear_playbook_driver_ownership_for_test(&self, run_id: &str) {
         self.driver_ownership
             .lock()
@@ -1838,6 +1853,12 @@ impl OrchestratorEngine {
             .remove(run_id);
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub fn path_locks_for_test(&self) -> &TargetPathLockRegistry {
+        self.path_locks()
+    }
+
+    #[cfg(feature = "test-hooks")]
     pub fn install_playbook_step_commit_test_hook(
         &self,
         run_id: &str,
@@ -1854,6 +1875,7 @@ impl OrchestratorEngine {
         hook
     }
 
+    #[cfg(feature = "test-hooks")]
     pub(crate) fn playbook_step_commit_test_hook(
         &self,
         run_id: &str,
@@ -4153,10 +4175,12 @@ impl OrchestratorEngine {
 
     /// Deliver one database claim. A quota deferral has already made the job pending
     /// again in the same transaction that marked the thread as waiting.
+    #[cfg(feature = "test-hooks")]
     pub fn boot_id(&self) -> &str {
         &self.boot_id
     }
 
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn register_live_claim_token_for_test(&self, token: &str) {
         self.live_claim_tokens
@@ -6238,10 +6262,12 @@ impl OrchestratorEngine {
         // guard is disarmed only after ownership has transferred: from this point the
         // running child owns the lock under its durable task id and terminal finalizers
         // are responsible for release.
+        #[cfg(feature = "test-hooks")]
         let rekey_hook = req
             .client_request_id
             .as_deref()
             .and_then(|request_id| self.delegated_spawn_rekey_test_hook(request_id));
+        #[cfg(feature = "test-hooks")]
         if let Some(hook) = &rekey_hook {
             hook.entered.notify_one();
             hook.release.notified().await;
@@ -6249,6 +6275,7 @@ impl OrchestratorEngine {
         self.path_locks
             .rekey(&repo_key, &lock_holder, &task.id, &normalized_lock_paths)?;
         hold_guard.disarm();
+        #[cfg(feature = "test-hooks")]
         if let Some(hook) = &rekey_hook {
             hook.finished.notify_one();
         }
@@ -6342,6 +6369,7 @@ impl OrchestratorEngine {
         claim: Option<&OutboxEffect>,
     ) -> EngineResult<()> {
         let task = self.db.get_delegated_task(task_id).await?;
+        #[cfg(feature = "test-hooks")]
         if let Some(run_id) = task
             .client_request_id
             .as_deref()

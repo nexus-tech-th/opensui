@@ -1831,6 +1831,7 @@ dependencies = [
  "opensui-acp",
  "opensui-connect",
  "opensui-db",
+ "opensui-engine",
  "opensui-forge",
  "opensui-github",
  "opensui-index",

@@ -378,11 +378,18 @@ impl AcpProtocolClient {
         )
         .await
         .map_err(|err| {
-            if err.is_timeout() {
+            if let RpcFailure::Timeout { cancel_confirmed } = err {
+                let confirmation = match cancel_confirmed {
+                    Some(true) => "session/cancel flushed before child termination",
+                    Some(false) => {
+                        "session/cancel could not be confirmed (agent stdin not draining)"
+                    }
+                    None => "session/cancel was not applicable",
+                };
                 provider_error(
                     provider,
                     format!(
-                        "ACP turn timed out after {} seconds; session/cancel was sent before child termination",
+                        "ACP turn timed out after {} seconds; {confirmation}",
                         self.timeout.as_secs()
                     ),
                 )
@@ -491,13 +498,7 @@ fn opensui_mcp_server(req: &ProviderTurnRequest) -> Value {
 enum RpcFailure {
     Transport(String),
     Remote { code: i64, message: String },
-    Timeout,
-}
-
-impl RpcFailure {
-    fn is_timeout(&self) -> bool {
-        matches!(self, Self::Timeout)
-    }
+    Timeout { cancel_confirmed: Option<bool> },
 }
 
 impl std::fmt::Display for RpcFailure {
@@ -505,7 +506,17 @@ impl std::fmt::Display for RpcFailure {
         match self {
             Self::Transport(message) => write!(f, "{message}"),
             Self::Remote { code, message } => write!(f, "JSON-RPC error {code}: {message}"),
-            Self::Timeout => write!(f, "request timed out"),
+            Self::Timeout { cancel_confirmed } => match cancel_confirmed {
+                Some(true) => write!(
+                    f,
+                    "request timed out; session/cancel flushed before child termination"
+                ),
+                Some(false) => write!(
+                    f,
+                    "request timed out; session/cancel could not be confirmed (agent stdin not draining)"
+                ),
+                None => write!(f, "request timed out"),
+            },
         }
     }
 }
@@ -524,7 +535,9 @@ async fn rpc_with_events(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(RpcFailure::Timeout);
+            return Err(RpcFailure::Timeout {
+                cancel_confirmed: None,
+            });
         }
         tokio::select! {
             response = &mut receiver => {
@@ -556,16 +569,29 @@ async fn rpc_with_events(
                 }
             }
             _ = tokio::time::sleep(remaining) => {
+                let mut cancel_confirmed = None;
                 if let Some(session_id) = cancel_session_id {
-                    let _ = connection
-                        .notify("session/cancel", json!({"sessionId": session_id}))
-                        .await;
-                    let grace = tokio::time::timeout(Duration::from_secs(2), &mut receiver).await;
-                    if let Ok(Ok(Ok(value))) = grace {
-                        return Ok(value);
+                    // The flush proof itself must be bounded: a child that stops reading
+                    // stdin can leave the writer blocked behind a large prompt. Confirming
+                    // forever would prevent the kill path below from ever running.
+                    let flush = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        connection.notify_flushed(
+                            "session/cancel",
+                            json!({"sessionId": session_id}),
+                        ),
+                    )
+                    .await;
+                    cancel_confirmed = Some(matches!(flush, Ok(Ok(()))));
+                    if cancel_confirmed == Some(true) {
+                        let grace =
+                            tokio::time::timeout(Duration::from_secs(2), &mut receiver).await;
+                        if let Ok(Ok(Ok(value))) = grace {
+                            return Ok(value);
+                        }
                     }
                 }
-                return Err(RpcFailure::Timeout);
+                return Err(RpcFailure::Timeout { cancel_confirmed });
             }
         }
     }
@@ -713,13 +739,22 @@ type PendingResult = Result<Value, RpcFailure>;
 type PendingSender = oneshot::Sender<PendingResult>;
 type PendingMap = Arc<Mutex<HashMap<String, PendingSender>>>;
 
+enum AcpWriterMessage {
+    Json(Value),
+    /// A synchronization point in the writer's FIFO queue. Receiving the completion
+    /// means every JSON message queued before it has been written and flushed to the
+    /// child stdin pipe; in particular a timeout cancellation can never still be mere
+    /// in-memory intent when the termination path starts.
+    Flushed(oneshot::Sender<()>),
+}
+
 struct AcpConnection {
     child: Child,
     _env_file: Option<EnvFileGuard>,
     container_cleanup: Option<ContainerCleanup>,
     handler: Arc<ClientRequestHandler>,
     next_id: AtomicU64,
-    write_tx: mpsc::UnboundedSender<Value>,
+    write_tx: mpsc::UnboundedSender<AcpWriterMessage>,
     pending: PendingMap,
     events: Arc<AsyncMutex<mpsc::UnboundedReceiver<Value>>>,
     stderr: Arc<Mutex<String>>,
@@ -738,10 +773,17 @@ impl AcpConnection {
         let stdin = child.stdin.take().expect("spawned ACP child stdin pipe");
         let stdout = child.stdout.take().expect("spawned ACP child stdout pipe");
         let stderr = child.stderr.take().expect("spawned ACP child stderr pipe");
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Value>();
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<AcpWriterMessage>();
         let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(message) = write_rx.recv().await {
+                let message = match message {
+                    AcpWriterMessage::Json(message) => message,
+                    AcpWriterMessage::Flushed(done) => {
+                        let _ = done.send(());
+                        continue;
+                    }
+                };
                 let Ok(mut encoded) = serde_json::to_string(&message) else {
                     continue;
                 };
@@ -799,7 +841,7 @@ impl AcpConnection {
             .expect("ACP pending lock")
             .insert(key.clone(), tx);
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if self.write_tx.send(message).is_err() {
+        if self.write_tx.send(AcpWriterMessage::Json(message)).is_err() {
             self.pending.lock().expect("ACP pending lock").remove(&key);
             return Err(RpcFailure::Transport(
                 "agent stdin is closed before request could be sent".into(),
@@ -810,8 +852,27 @@ impl AcpConnection {
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), RpcFailure> {
         self.write_tx
-            .send(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+            .send(AcpWriterMessage::Json(
+                json!({"jsonrpc": "2.0", "method": method, "params": params}),
+            ))
             .map_err(|_| RpcFailure::Transport("agent stdin is closed".into()))
+    }
+
+    /// Queue a notification and wait until the writer task has actually flushed every
+    /// byte ordered before the barrier into the child pipe. Timeout cancellation uses
+    /// this stronger ordering guarantee: returning from the timeout path is proof that
+    /// `session/cancel` was sent before `shutdown()` may kill the child.
+    async fn notify_flushed(&self, method: &str, params: Value) -> Result<(), RpcFailure> {
+        self.notify(method, params).await?;
+        let (done, flushed) = oneshot::channel();
+        self.write_tx
+            .send(AcpWriterMessage::Flushed(done))
+            .map_err(|_| RpcFailure::Transport("agent stdin is closed".into()))?;
+        flushed.await.map_err(|_| {
+            RpcFailure::Transport(
+                "agent stdin closed before the notification flush completed".into(),
+            )
+        })
     }
 
     async fn next_event(&self) -> Option<Value> {
@@ -899,7 +960,7 @@ async fn read_agent_stdout(
     stdout: tokio::process::ChildStdout,
     pending: PendingMap,
     event_tx: mpsc::UnboundedSender<Value>,
-    write_tx: mpsc::UnboundedSender<Value>,
+    write_tx: mpsc::UnboundedSender<AcpWriterMessage>,
     handler: Arc<ClientRequestHandler>,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -2105,7 +2166,11 @@ impl ClientRequestHandler {
             .clone()
     }
 
-    async fn handle_agent_request(&self, message: Value, write_tx: mpsc::UnboundedSender<Value>) {
+    async fn handle_agent_request(
+        &self,
+        message: Value,
+        write_tx: mpsc::UnboundedSender<AcpWriterMessage>,
+    ) {
         let Some(id) = message.get("id").cloned() else {
             return;
         };
@@ -2137,7 +2202,7 @@ impl ClientRequestHandler {
                 "error": {"code": code, "message": self.redaction.redact_text(&message)}
             }),
         };
-        let _ = write_tx.send(response);
+        let _ = write_tx.send(AcpWriterMessage::Json(response));
     }
 
     async fn handle_permission_request(&self, params: &Value) -> Result<Value, (i64, String)> {

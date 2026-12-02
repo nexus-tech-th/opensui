@@ -553,12 +553,17 @@ describe('serialized sign-out recovery', () => {
 
     // The recovery is in flight (retry sent, snapshot stalled); the owner unlocks the replacement.
     await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(2), { timeout: 2000 });
+    const unlockMintBaseline = daemon.callsTo('POST', '/api/auth/session').length;
+    const unlockSnapshotBaseline = daemon.callsTo('GET', '/api/agents').length;
     let unlockResult: boolean | undefined;
     const unlock = harness.value().unlockDaemon('daemon-token', false).then((value) => { unlockResult = value; });
     void unlock.catch(() => undefined);
     await flush(10);
 
-    // The unlock queues behind the recovery: it has not completed while the snapshot is stalled.
+    // The unlock queues behind the recovery: neither its mint nor its snapshot has started
+    // while the recovery snapshot is stalled.
+    expect(daemon.callsTo('POST', '/api/auth/session')).toHaveLength(unlockMintBaseline);
+    expect(daemon.callsTo('GET', '/api/agents')).toHaveLength(unlockSnapshotBaseline);
     releaseAgents();
     hangAgents = false;
     await act(async () => { await unlock; });
@@ -570,6 +575,76 @@ describe('serialized sign-out recovery', () => {
     const notices = harness.value().state.notices.map((notice) => notice.message);
     expect(notices[notices.length - 1]).toContain('Unlocked —');
     expect(harness.value().state.connectionMode).toBe('live');
+    harness.view.unmount();
+  }, 15000);
+
+  it('deduplicates concurrent boundary sign-outs into one recovery and one notice', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await flush(20);
+
+    let hangFirstLogout = true;
+    daemon.on('POST /api/auth/logout', () => hangFirstLogout
+      ? new Promise<Response>(() => {})
+      : json({ logged_out: true }));
+    const first = harness.value().signOut();
+    const second = harness.value().signOut();
+    void first.catch(() => undefined);
+    void second.catch(() => undefined);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(1));
+
+    daemon.rotateBootId('boot-replacement');
+    hangFirstLogout = false;
+    await act(async () => { await api.health(); });
+    await flush(50);
+
+    // Two user calls share one recovery in the accepted world: one hung pre-boundary attempt,
+    // one retry, and one honest boundary notice rather than a notice per caller.
+    expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(2);
+    const messages = harness.value().state.notices.map((notice) => notice.message);
+    expect(messages.filter((m) => m.includes('changed while signing out'))).toHaveLength(1);
+    await expect(first).resolves.toBe(true);
+    await expect(second).resolves.toBe(true);
+    harness.view.unmount();
+  }, 15000);
+
+  it('a 401 answered by an older world is downgraded when a newer boundary cancels the recovery', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await flush(20);
+
+    let hangFirstLogout = true;
+    let logoutCalls = 0;
+    daemon.on('POST /api/auth/logout', () => {
+      logoutCalls += 1;
+      if (logoutCalls === 1 && hangFirstLogout) return new Promise<Response>(() => {});
+      return json({ error: 'unauthenticated' }, 401);
+    });
+    daemon.on('GET /api/agents', () => new Promise<Response>(() => {}));
+    const signOut = harness.value().signOut();
+    void signOut.catch(() => undefined);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(1));
+
+    daemon.rotateBootId('boot-replacement');
+    hangFirstLogout = false;
+    await act(async () => { await api.health(); });
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(2), { timeout: 2000 });
+    await flush(10);
+
+    // The retry's 401 arrived from boot-replacement, but boot-newer cancels the recovery while
+    // its snapshot is still hung — before any notice. That older-world 401 cannot prove the
+    // newest world's credential state.
+    daemon.rotateBootId('boot-newer');
+    await act(async () => { await api.health(); });
+    await flush(50);
+
+    const messages = harness.value().state.notices.map((notice) => notice.message);
+    const boundaryNotices = messages.filter((m) => m.includes('changed while signing out'));
+    expect(boundaryNotices).toHaveLength(1);
+    expect(boundaryNotices[0]).toContain('could not be confirmed');
+    await expect(signOut).resolves.toBe(false);
     harness.view.unmount();
   }, 15000);
 
@@ -605,6 +680,7 @@ describe('serialized sign-out recovery', () => {
     const messages = harness.value().state.notices.map((notice) => notice.message);
     expect(messages.filter((m) => m.includes('signed out of the current daemon'))).toHaveLength(1);
     expect(messages.filter((m) => m.includes('could not be confirmed'))).toHaveLength(0);
+    expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(1);
     harness.view.unmount();
   }, 15000);
 });

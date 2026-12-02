@@ -1355,6 +1355,85 @@ async fn registry_installed_binary_is_immutably_executable_inside_tier1() {
 }
 
 #[tokio::test]
+async fn turn_timeout_when_stdin_stops_draining_is_bounded_honest_and_kills_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let pid_path = tmp.path().join("hanging-agent.pid");
+    let script_path = tmp.path().join("stdin-hanging-agent.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+with open(os.environ['HANGING_ACP_PID'], 'w', encoding='utf-8') as f:
+    f.write(str(os.getpid()))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get('method')
+    if method == 'initialize':
+        send({'jsonrpc':'2.0','id':msg.get('id'),'result':{'protocolVersion':1,'agentCapabilities':{},'agentInfo':{'name':'stdin-hang'},'authMethods':[]}})
+    elif method == 'session/new':
+        send({'jsonrpc':'2.0','id':msg.get('id'),'result':{'sessionId':'stdin-hang-session'}})
+        break
+
+while True:
+    time.sleep(3600)
+"#;
+    test_support::write_executable_file(&script_path, script, 0o755).unwrap();
+    let spec = AcpCommandSpec {
+        program: script_path.to_string_lossy().to_string(),
+        args: vec![],
+        env: [(
+            "HANGING_ACP_PID".to_string(),
+            pid_path.to_string_lossy().to_string(),
+        )]
+        .into_iter()
+        .collect(),
+        install_dir: None,
+    };
+    let mut req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
+    req.prompt = format!("hang\n{}", "x".repeat(1024 * 1024));
+
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        AcpProtocolClient::with_timeout(std::time::Duration::from_millis(350))
+            .execute_turn(&spec, req),
+    )
+    .await
+    .expect("a blocked stdin pipe must not hang the timeout/kill path");
+    let err = result.expect_err("the hanging agent cannot complete the turn");
+    let message = err.to_string();
+    assert!(
+        message.contains("session/cancel could not be confirmed (agent stdin not draining)"),
+        "timeout must honestly report the unconfirmed cancel: {message}"
+    );
+    assert!(
+        !message.contains("session/cancel flushed"),
+        "an unconfirmed cancel must never be reported as flushed: {message}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "timeout, cancellation attempt and kill must stay bounded"
+    );
+
+    let pid: i32 = std::fs::read_to_string(&pid_path)
+        .expect("hanging child wrote its pid")
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(!alive, "timed-out child process {pid} survived the kill path");
+}
+
+#[tokio::test]
 async fn turn_timeout_sends_session_cancel_before_killing_child() {
     let (_tmp, workspace, log_path, spec) = fake_protocol_fixture();
     let mut req = protocol_request(workspace, AccessPolicy::WorkspaceOnly);
@@ -1364,7 +1443,22 @@ async fn turn_timeout_sends_session_cancel_before_killing_child() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err}");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let log = read_jsonl(&log_path);
-    assert!(log.iter().any(|v| v.get("cancelled").is_some()));
+    assert!(
+        err.to_string().contains("session/cancel flushed before child termination"),
+        "a confirmed cancellation must be reported honestly: {err}"
+    );
+    // The client has already proved the cancel bytes were flushed before termination;
+    // the fake child still needs a scheduler quantum to read them and append its external
+    // witness. Poll that witness with a bounded deadline instead of baking in 100ms of
+    // load-sensitive wall-clock headroom. Because the child is already dead at this point,
+    // any witness that appears was necessarily written before the kill.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let log = read_jsonl(&log_path);
+        if log.iter().any(|v| v.get("cancelled").is_some()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "fake agent never observed session/cancel");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
