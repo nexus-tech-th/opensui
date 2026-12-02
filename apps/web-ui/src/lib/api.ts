@@ -135,6 +135,7 @@ import {
   isExplicitlyLocked,
   setExplicitlyLocked,
   setSessionToken,
+  currentSessionToken,
   type ApiRuntimeConfig,
 } from './runtime-config';
 import { isTauriRuntime } from './tauri';
@@ -990,10 +991,37 @@ function createAuthSession(token: string): Promise<AuthSessionDto> {
   return enqueueAuthOperation((signal) => createAuthSessionDirect(token, signal));
 }
 
-async function logoutAuthSession(): Promise<AuthLogoutDto> {
+export interface RevocationCredentials {
+  csrfToken: string | null;
+  bearerToken: string | null;
+}
+
+/** Capture the credentials a revocation needs BEFORE anything is cleared: the CSRF token the
+ * server demands of cookie-authenticated mutations, and the memory-only bearer the Tauri
+ * fallback relies on. A sign-out that outlives its own cleanup must never depend on ambient
+ * auth state being repopulated. */
+export function captureRevocationCredentials(): RevocationCredentials {
+  const memory = authMemory as AuthSessionMemory | null;
+  return {
+    csrfToken: memory?.csrfToken ?? null,
+    bearerToken: currentSessionToken(),
+  };
+}
+
+async function logoutAuthSession(credentials?: RevocationCredentials): Promise<AuthLogoutDto> {
   return enqueueAuthOperation(async (signal) => {
     try {
-      const reply = await post<AuthLogoutDto>('/api/auth/logout', {}, { signal });
+      // Explicit credentials, when given, are attached directly: ambient auth memory may already
+      // be cleared by the caller's own cleanup, and the server rejects a cookie-authenticated
+      // logout without matching CSRF — leaving the old session alive after an explicit sign-out.
+      const explicitHeaders: Record<string, string> = {};
+      if (credentials?.csrfToken) explicitHeaders[csrfHeaderName()] = credentials.csrfToken;
+      if (credentials?.bearerToken) explicitHeaders.authorization = `Bearer ${credentials.bearerToken}`;
+      const reply = await request<AuthLogoutDto>(
+        '/api/auth/logout',
+        { method: 'POST', body: '{}', headers: explicitHeaders },
+        { signal, skipAuthorization: Boolean(credentials?.bearerToken) },
+      );
       if (signal.aborted) throw new WorldMismatchError();
       authMemory = null;
       preferCookieSession = false;
@@ -1074,6 +1102,7 @@ export const api = {
   getAuthSession: () => bootstrapAuthSession(true),
   readAuthSession,
   logoutAuthSession,
+  captureRevocationCredentials,
   logout: logoutAuthSession,
   clearAuthSession,
   getAuthSessionSnapshot,

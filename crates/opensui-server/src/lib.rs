@@ -1231,7 +1231,7 @@ fn tauri_preflight_response(origin: &str) -> Response {
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         header::HeaderValue::from_static(
-            "authorization, content-type, x-opensui-token, x-opensui-csrf",
+            "authorization, content-type, x-opensui-token, x-opensui-csrf, x-opensui-expected-boot-id",
         ),
     );
     resp.headers_mut().insert(

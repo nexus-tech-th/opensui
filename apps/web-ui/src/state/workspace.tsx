@@ -796,7 +796,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'guide-world-reset' });
   }, []);
 
-  const serializeAuthTransition = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
+  const serializeAuthTransition = useCallback(<T,>(operation: (cancelled: { readonly cancelled: boolean }) => Promise<T>): Promise<T> => {
     authEpochRef.current += 1;
     // Every serialized auth transition — sign-out, lock, unlock attempt — abandons the chains
     // of the world it leaves behind, exactly like a boot-id boundary. The cancellation is safe
@@ -813,6 +813,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     const run = new Promise<T>((resolve, reject) => {
       let settled = false;
       let releaseChain!: () => void;
+      // Cooperative cancellation: abandonment marks the token BEFORE rejecting, and the
+      // operation body checks it after every await and before every mutation — an abandoned
+      // transition mutates nothing and emits nothing, however late its awaits complete.
+      const token = { cancelled: false };
       const chainReleaser = new Promise<void>((release) => { releaseChain = release; });
       const settle = (complete: () => void) => {
         if (settled) return;
@@ -822,12 +826,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         releaseChain();
         complete();
       };
-      abandonFn = (error) => settle(() => reject(error));
+      abandonFn = (error) => {
+        token.cancelled = true;
+        settle(() => reject(error));
+      };
       authTransitionEntriesRef.current.add(entry);
       const start = async () => {
         if (settled) return; // abandoned while still queued: never starts
         try {
-          const value = await operation();
+          const value = await operation(token);
           settle(() => resolve(value));
         } catch (error) {
           settle(() => reject(error instanceof Error ? error : new Error(String(error))));
@@ -848,13 +855,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const unlockDaemon = useCallback(
     async (token: string, _remember: boolean) => {
       try {
-        return await serializeAuthTransition(async () => {
+        return await serializeAuthTransition(async (cancelled) => {
       // `_remember` is retained for the existing UI contract but deliberately ignored: durable
       // authentication is the daemon-owned HttpOnly cookie, never browser key/value storage.
       // A failed attempt must not re-enable ambient host/Tauri bootstrap credentials.
+      const dead = () => cancelled.cancelled;
       try {
         await api.createAuthSession(token);
       } catch (error) {
+        if (dead()) throw error;
         api.clearAuthSession();
         notify(
           error instanceof WorldMismatchError
@@ -864,14 +873,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         );
         return false;
       }
+      if (dead()) throw new WorldMismatchError();
       const result = await loadWorkspaceSnapshotWithFallback(api);
-      if (!mountedRef.current) return false;
+      if (dead() || !mountedRef.current) return false;
       if (result.mode !== 'live') {
         api.clearAuthSession();
         notify(result.mode === 'locked' ? 'The daemon rejected that token.' : 'The daemon is not reachable right now.', 'error');
         return false;
       }
+      // Cancellation is cooperative: the lock flag, the dispatch, and the notice all belong to
+      // the world this transition started in — an abandoned transition emits nothing.
+      if (dead()) throw new WorldMismatchError();
       setExplicitlyLocked(false);
+      if (dead()) throw new WorldMismatchError();
       authEpochRef.current += 1;
       dispatch({ type: 'hydrate', result });
       void flushOfflineOutbox().catch(() => undefined);
@@ -893,24 +907,29 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     try {
-      return await serializeAuthTransition(async () => {
+      return await serializeAuthTransition(async (cancelled) => {
         // Suppress new ambient bootstrap exchanges before revocation starts; serialized auth operations
         // then let any already-running exchange finish so logout can revoke the session it minted.
         // Invalidating hydration is equally important: pre-revocation panel responses must not be
         // allowed to dispatch a stale live snapshot after the user has signed out.
+        const dead = () => cancelled.cancelled;
         hydrateRunRef.current += 1;
         authEpochRef.current += 1;
         setExplicitlyLocked(true);
         try {
           await api.logoutAuthSession();
         } catch (error) {
-          // A 401 means the server already considers the cookie/session invalid. Other failures are
-          // uncertain: the HttpOnly cookie may still be valid, so claiming sign-out would be false.
+          // A world mismatch or abort is owned by the outer boundary handler: it emits the one
+          // honest notice. A 401 means the server already considers the cookie/session invalid.
+          // Other failures are uncertain: the HttpOnly cookie may still be valid, so claiming
+          // sign-out would be false.
+          if (dead() || error instanceof WorldMismatchError) throw error;
           if (!(error instanceof ApiError) || error.status !== 401) {
             fail('Server-side sign-out could not be confirmed. This browser may still have workspace access', error);
             return false;
           }
         }
+        if (dead()) throw new WorldMismatchError();
         setSessionToken(null);
         api.clearAuthSession();
         // Revocation is the auth epoch boundary. Any hydration started while logout was pending may
@@ -919,6 +938,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         hydrateRunRef.current += 1;
         authEpochRef.current += 1;
         const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
+        if (dead()) throw new WorldMismatchError();
         if (result) {
           authEpochRef.current += 1;
           dispatch({ type: 'hydrate', result });
@@ -933,20 +953,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       // cleared, and (c) one fresh revocation runs in the ACCEPTED world — a restart that
       // reuses the same database keeps the old session cookie valid, so this revocation
       // matters. Exactly one honest notice, depending on whether it was confirmed.
+      // The revocation credentials are captured BEFORE anything is cleared: the server rejects
+      // a cookie-authenticated logout without matching CSRF, and the retry must never depend on
+      // a concurrent rehydration repopulating auth memory.
+      const revocationCredentials = api.captureRevocationCredentials();
       setExplicitlyLocked(true);
-      setSessionToken(null);
-      api.clearAuthSession();
       hydrateRunRef.current += 1;
       authEpochRef.current += 1;
       let revoked = false;
       try {
-        await api.logoutAuthSession();
+        await api.logoutAuthSession(revocationCredentials);
         revoked = true;
       } catch {
         revoked = false;
+      } finally {
+        setSessionToken(null);
+        api.clearAuthSession();
       }
-      setSessionToken(null);
-      api.clearAuthSession();
       const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
       if (result && mountedRef.current) {
         authEpochRef.current += 1;

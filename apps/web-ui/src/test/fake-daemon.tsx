@@ -976,7 +976,22 @@ export function createFakeDaemon() {
     const requestBootIdAtStart = bootId;
     const override = overrides.get(`${call.method} ${parsed.pathname}`);
     // A cancelled request rejects immediately, even when the handler's own promise is hung forever.
-    const work = Promise.resolve(override ? override(call) : builtIn(call));
+    // Model the real server at dispatch level: a cookie-authenticated logout — no bearer
+    // header — without the matching CSRF token is rejected before any handler runs, so no
+    // override can accidentally model a bare revocation succeeding.
+    const isLogout = call.method === 'POST' && parsed.pathname === '/api/auth/logout';
+    const logoutCsrfDenied = isLogout
+      && sessionActive && !call.headers.authorization
+      && call.headers['x-opensui-csrf'] !== 'fake_csrf';
+    // A logout that completes successfully revokes at dispatch level — overrides included — so
+    // a test's custom handler cannot accidentally model revocation not happening; a hung or
+    // rejected logout revokes nothing, exactly like the real server.
+    const work = logoutCsrfDenied
+      ? Promise.resolve(json({ error: 'csrf_required' }, 403))
+      : Promise.resolve(override ? override(call) : builtIn(call)).then((response) => {
+          if (isLogout && response.status < 300) sessionActive = false;
+          return response;
+        });
     const response = await new Promise<Response>((resolve, reject) => {
       const signal = init.signal;
       if (signal?.aborted) {

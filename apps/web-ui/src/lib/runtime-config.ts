@@ -204,6 +204,10 @@ export function isExplicitlyLocked(): boolean {
   return explicitlyLocked;
 }
 
+export function currentSessionToken(): string | null {
+  return sessionToken;
+}
+
 export function setSessionToken(token: string | null, _remember = false): void {
   // Memory-only by design. `_remember` remains for source compatibility with older callers and
   // deliberately does nothing; browser cookie sessions are the durable authentication mechanism.

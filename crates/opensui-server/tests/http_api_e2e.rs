@@ -836,22 +836,12 @@ async fn session_mint_enforces_the_expected_boot_id_before_creating_anything() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["error"], "auth_world_mismatch");
 
-    // No session exists for it: the logout-probe pair sees unauthenticated.
-    let probe = router
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method(Method::GET)
-                .uri("/api/auth/session")
-                .header("host", "127.0.0.1:4310")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
+    // No session exists for it — counted directly, not merely inferred from a probe.
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM browser_sessions")
+        .fetch_one(_engine.db().pool())
         .await
         .unwrap();
-    let body = to_bytes(probe.into_body(), usize::MAX).await.unwrap();
-    let value: Value = serde_json::from_slice(&body).unwrap();
-    assert_ne!(value["authenticated"], true, "the mismatched mint created nothing");
+    assert_eq!(rows, 0, "the mismatched mint created zero browser_sessions rows");
 
     // A matching expected boot id mints exactly as today, cookie included.
     let matching = router
@@ -886,4 +876,50 @@ async fn session_mint_enforces_the_expected_boot_id_before_creating_anything() {
         .await
         .unwrap();
     assert_eq!(absent.status(), StatusCode::OK);
+}
+
+
+#[tokio::test]
+async fn tauri_preflight_allows_the_complete_mint_header_set() {
+    let (_tmp, _engine, router, _canary) = fixture().await;
+    // The desktop app's session mint carries every one of these once a world is accepted;
+    // a single missing entry in allow-headers makes the browser block the preflighted POST
+    // and desktop bootstrap/unlock break on a healthy daemon.
+    let preflight = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/auth/session")
+                .header("host", "127.0.0.1:4310")
+                .header("origin", "http://tauri.localhost")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "authorization, content-type, x-opensui-token, x-opensui-csrf, x-opensui-expected-boot-id",
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    let allowed = preflight
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for required in [
+        "authorization",
+        "content-type",
+        "x-opensui-token",
+        "x-opensui-csrf",
+        "x-opensui-expected-boot-id",
+    ] {
+        assert!(
+            allowed.split(',').map(|h| h.trim()).any(|h| h == required),
+            "preflight must allow {required}; got: {allowed}"
+        );
+    }
 }

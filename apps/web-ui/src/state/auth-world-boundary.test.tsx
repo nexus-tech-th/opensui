@@ -1,6 +1,7 @@
 import { act, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
+import { agent, installFakeDaemon, json, renderWithWorkspace, type FakeDaemon } from '../test/fake-daemon';
+import { isExplicitlyLocked, setExplicitlyLocked } from '../lib/runtime-config';
 import { api, ApiError } from '../lib/api';
 
 let daemon: FakeDaemon;
@@ -321,4 +322,199 @@ describe('ApiError.code ownership', () => {
     expect(second).toBeInstanceOf(ApiError);
     expect((second as ApiError).code).toBeNull();
   }, 10000);
+});
+
+describe('cooperative cancellation of workspace transitions', () => {
+  it('a stalled post-mint snapshot completing after the boundary changes nothing: no dispatch, no unlock notice, lock unchanged', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await flush(20);
+
+    // The post-mint snapshot hangs once; the replacement agents payload is a canary that must
+    // never reach the state tree.
+    let hangAgents = false;
+    let releaseAgents: () => void = () => undefined;
+    const canaryAgent = agent({ id: 'canary-never-dispatched', name: 'canary-never-dispatched' });
+    daemon.on('GET /api/agents', () => hangAgents
+      ? new Promise<Response>((resolve) => { releaseAgents = () => resolve(json([canaryAgent])); })
+      : json([]));
+    hangAgents = true;
+
+    const agentsBaseline = daemon.callsTo('GET', '/api/agents').length;
+    const unlock = harness.value().unlockDaemon('daemon-token', false);
+    void unlock.catch(() => undefined);
+    // The mint completes and the transition's snapshot fetch is in flight before the boundary.
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/session').length).toBeGreaterThan(0));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(agentsBaseline));
+
+    // The hang turns off AT the boundary: the post-boundary hydration never hangs, so the only
+    // stalled request in the experiment is the abandoned transition's own snapshot.
+    hangAgents = false;
+    const noticesBefore = harness.value().state.notices.length;
+    daemon.rotateBootId('boot-replacement');
+    await act(async () => { await api.health(); });
+    await flush(20);
+
+    // The transition is abandoned: the unlock settles without success.
+    await waitFor(() => expect(harness.value().state.notices.length).toBeGreaterThan(noticesBefore), { timeout: 2000 });
+    // The stalled snapshot completes AFTER the boundary: nothing may change.
+    releaseAgents();
+    await flush(30);
+
+    const messages = harness.value().state.notices.map((notice) => notice.message).join('\n');
+    expect(messages).not.toContain('Unlocked —');
+    expect(JSON.stringify(harness.value().state.agents ?? [])).not.toContain('canary-never-dispatched');
+    expect(isExplicitlyLocked()).toBe(false);
+    harness.view.unmount();
+  }, 15000);
+
+  it('a stalled sign-out snapshot completing after the boundary dispatches nothing and emits no sign-out success', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await flush(20);
+
+    // Stall the post-revocation snapshot once the sign-out is in flight.
+    let hangAgents = false;
+    let releaseAgents: () => void = () => undefined;
+    daemon.on('GET /api/agents', () => hangAgents
+      ? new Promise<Response>((resolve) => { releaseAgents = () => resolve(json([])); })
+      : json([]));
+    hangAgents = true;
+
+    const signOut = harness.value().signOut();
+    void signOut.catch(() => undefined);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout').length).toBeGreaterThan(0));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(0));
+
+    hangAgents = false;
+    daemon.rotateBootId('boot-replacement');
+    await act(async () => { await api.health(); });
+    await flush(20);
+
+    releaseAgents();
+    await flush(40);
+
+    // Exactly one notice — the boundary handler's honest copy — and never the success copy the
+    // abandoned transition would have emitted after its stalled snapshot completed.
+    const messages = harness.value().state.notices.map((notice) => notice.message);
+    expect(messages.filter((m) => m.includes('Signed out. This browser no longer has workspace access.'))).toHaveLength(0);
+    expect(messages.filter((m) => m.includes('signed out of the current daemon'))).toHaveLength(1);
+    expect(messages.filter((m) => m.includes('Server-side sign-out could not be confirmed'))).toHaveLength(0);
+    harness.view.unmount();
+  }, 15000);
+
+  it('the boundary sign-out retry carries CSRF and actually revokes: a later probe is unauthenticated', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await flush(20);
+
+    // The original logout hangs forever — the retry is the only revocation that lands. A
+    // counter, not a flag: the retry may fire at any point after the boundary.
+    let logoutCalls = 0;
+    daemon.on('POST /api/auth/logout', () => {
+      logoutCalls += 1;
+      return logoutCalls === 1 ? new Promise<Response>(() => {}) : json({ logged_out: true });
+    });
+
+    const signOut = harness.value().signOut();
+    void signOut.catch(() => undefined);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(1));
+
+    // No re-mint may re-authenticate the probe: the end state purely measures revocation.
+    daemon.on('POST /api/auth/session', () => json({ error: 'unauthorized' }, 401));
+    daemon.rotateBootId('boot-replacement');
+    await act(async () => { await api.health(); });
+    await flush(10);
+
+    // Exactly one fresh logout in the accepted world, carrying the captured CSRF credentials.
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(2), { timeout: 2000 });
+    const retry = daemon.callsTo('POST', '/api/auth/logout')[1];
+    expect(retry.headers['x-opensui-csrf']).toBe('fake_csrf');
+    await flush(30);
+
+    // The revocation actually landed: a probe in the current world is unauthenticated.
+    const probe = await api.readAuthSession();
+    expect(probe.authenticated).not.toBe(true);
+    harness.view.unmount();
+  }, 15000);
+
+  it('a newer transition is never overwritten by a stale abandoned one', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await flush(20);
+
+    // The first unlock's snapshot stalls; the second unlock (in the accepted world) completes
+    // with a marker agents payload. The stale completion must never overwrite it.
+    let stallFirst = true;
+    let releaseFirst: () => void = () => undefined;
+    const staleAgent = agent({ id: 'stale-world-agent', name: 'stale-world-agent' });
+    const freshAgent = agent({ id: 'fresh-world-agent', name: 'fresh-world-agent' });
+    let agentsCalls = 0;
+    daemon.on('GET /api/agents', () => {
+      agentsCalls += 1;
+      if (stallFirst && agentsCalls === 1) {
+        return new Promise<Response>((resolve) => { releaseFirst = () => resolve(json([staleAgent])); });
+      }
+      return json([freshAgent]);
+    });
+
+    const first = harness.value().unlockDaemon('daemon-token', false);
+    void first.catch(() => undefined);
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(0));
+
+    daemon.rotateBootId('boot-replacement');
+    await act(async () => { await api.health(); });
+    await flush(20);
+    stallFirst = false;
+
+    // The newer transition completes in the accepted world.
+    let secondResult: boolean | undefined;
+    await act(async () => {
+      secondResult = await harness.value().unlockDaemon('daemon-token', false);
+    });
+    expect(secondResult).not.toBe(false);
+    expect(JSON.stringify(harness.value().state.agents ?? [])).toContain('fresh-world-agent');
+
+    // The stale snapshot completes late: the newer state is never overwritten.
+    releaseFirst();
+    await flush(30);
+    expect(JSON.stringify(harness.value().state.agents ?? [])).not.toContain('stale-world-agent');
+    const messages = harness.value().state.notices.map((notice) => notice.message).join('\n');
+    expect(messages.split('Unlocked —').length - 1).toBe(1);
+    harness.view.unmount();
+  }, 15000);
+
+  it('a mint response generated by the replacement world is rejected without storing credentials', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    await api.health();
+    expect(api.getAcceptedBootId()).toBe('boot-test-default');
+
+    daemon.setStampResponseWorld(true);
+    daemon.on('GET /api/auth/session', () => json({ authenticated: false, mode: 'none' }));
+    daemon.on('GET /api/auth/status', () => json({ authenticated: false, mode: 'none' }));
+    let releaseMint: () => void = () => undefined;
+    daemon.on('POST /api/auth/session', () => new Promise<Response>((resolve) => {
+      releaseMint = () => resolve(json({ session_id: 'replaced_session', csrf_token: 'replaced_csrf', expires_at: '2099-01-01T00:00:00.000Z' }));
+    }));
+    const bootstrap = api.bootstrapAuthSession(true);
+    void bootstrap.catch(() => undefined);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/session')).toHaveLength(1));
+
+    // The replacement takes over while the mint is unanswered; the response, when generated,
+    // carries the replacement world's stamp — the first evidence of the boundary.
+    daemon.rotateBootId('boot-replacement');
+    releaseMint();
+    await expect(bootstrap).rejects.toMatchObject({ name: 'WorldMismatchError' });
+    await ticks(20);
+
+    const snapshot = api.getAuthSessionSnapshot();
+    expect(snapshot.sessionId).not.toBe('replaced_session');
+    expect(snapshot.authenticated).not.toBe(true);
+    expect(api.getAcceptedBootId()).toBe('boot-replacement');
+    daemon.setStampResponseWorld(false);
+  }, 15000);
 });
