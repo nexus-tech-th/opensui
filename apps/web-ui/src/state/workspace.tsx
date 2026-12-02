@@ -906,6 +906,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
+    // Whether the in-transition revocation completed before any boundary: a success revokes,
+    // and a 401 means the server already considers the credential invalid — either way no retry
+    // is owed in the next world.
+    let firstRevocationConfirmed = false;
     try {
       return await serializeAuthTransition(async (cancelled) => {
         // Suppress new ambient bootstrap exchanges before revocation starts; serialized auth operations
@@ -918,6 +922,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         setExplicitlyLocked(true);
         try {
           await api.logoutAuthSession();
+          firstRevocationConfirmed = true;
         } catch (error) {
           // A world mismatch or abort is owned by the outer boundary handler: it emits the one
           // honest notice. A 401 means the server already considers the cookie/session invalid.
@@ -928,6 +933,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             fail('Server-side sign-out could not be confirmed. This browser may still have workspace access', error);
             return false;
           }
+          firstRevocationConfirmed = true;
         }
         if (dead()) throw new WorldMismatchError();
         setSessionToken(null);
@@ -960,28 +966,53 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setExplicitlyLocked(true);
       hydrateRunRef.current += 1;
       authEpochRef.current += 1;
-      let revoked = false;
+      setSessionToken(null);
+      api.clearAuthSession();
+      // The recovery is its own serialized auth transition in the accepted world: a later
+      // unlock queues behind it (never overwritten by its snapshot), a further boundary cancels
+      // it cooperatively, and it is counted as in-flight auth work.
+      let revoked = firstRevocationConfirmed;
+      let recoveryNotified = false;
+      const noticeFor = (confirmed: boolean): [string, 'success' | 'error'] => confirmed
+        ? ['The daemon changed while signing out. You are signed out of the current daemon.', 'success']
+        : ['The daemon changed while signing out. Server-side revocation could not be confirmed; this browser may still have workspace access.', 'error'];
       try {
-        await api.logoutAuthSession(revocationCredentials);
-        revoked = true;
-      } catch {
-        revoked = false;
-      } finally {
-        setSessionToken(null);
-        api.clearAuthSession();
+        return await serializeAuthTransition(async (cancelled) => {
+          const dead = () => cancelled.cancelled;
+          if (!revoked) {
+            try {
+              await api.logoutAuthSession(revocationCredentials);
+              revoked = true;
+            } catch (retryError) {
+              if (dead() || retryError instanceof WorldMismatchError) throw retryError;
+              // A 401 proves no valid credential remains in this world: the browser would have
+              // attached any still-valid cookie automatically — honestly signed out. A 403
+              // csrf_required means the server never processed it: not confirmed.
+              revoked = retryError instanceof ApiError && retryError.status === 401;
+            }
+          }
+          if (dead()) throw new WorldMismatchError();
+          const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
+          if (dead()) throw new WorldMismatchError();
+          if (result && mountedRef.current) {
+            authEpochRef.current += 1;
+            dispatch({ type: 'hydrate', result });
+          }
+          if (dead()) throw new WorldMismatchError();
+          const [copy, tone] = noticeFor(revoked);
+          recoveryNotified = true;
+          notify(copy, tone);
+          return revoked;
+        });
+      } catch (recoveryError) {
+        if (!(recoveryError instanceof WorldMismatchError)) throw recoveryError;
+        // A further boundary cancelled the recovery itself: one honest notice, nothing else.
+        if (!recoveryNotified) {
+          const [copy, tone] = noticeFor(revoked);
+          notify(copy, tone);
+        }
+        return revoked;
       }
-      const result = await loadWorkspaceSnapshotWithFallback(api).catch(() => null);
-      if (result && mountedRef.current) {
-        authEpochRef.current += 1;
-        dispatch({ type: 'hydrate', result });
-      }
-      notify(
-        revoked
-          ? 'The daemon changed while signing out. You are signed out of the current daemon.'
-          : 'The daemon changed while signing out. Server-side revocation could not be confirmed; this browser may still have workspace access.',
-        revoked ? 'success' : 'error',
-      );
-      return revoked;
     }
   }, [fail, notify, serializeAuthTransition]);
 

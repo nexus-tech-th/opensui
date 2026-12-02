@@ -383,10 +383,11 @@ describe('cooperative cancellation of workspace transitions', () => {
       : json([]));
     hangAgents = true;
 
+    const agentsBaseline = daemon.callsTo('GET', '/api/agents').length;
     const signOut = harness.value().signOut();
     void signOut.catch(() => undefined);
     await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout').length).toBeGreaterThan(0));
-    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(0));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(agentsBaseline));
 
     hangAgents = false;
     daemon.rotateBootId('boot-replacement');
@@ -462,9 +463,10 @@ describe('cooperative cancellation of workspace transitions', () => {
       return json([freshAgent]);
     });
 
+    const agentsBaseline = daemon.callsTo('GET', '/api/agents').length;
     const first = harness.value().unlockDaemon('daemon-token', false);
     void first.catch(() => undefined);
-    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(0));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(agentsBaseline));
 
     daemon.rotateBootId('boot-replacement');
     await act(async () => { await api.health(); });
@@ -516,5 +518,93 @@ describe('cooperative cancellation of workspace transitions', () => {
     expect(snapshot.authenticated).not.toBe(true);
     expect(api.getAcceptedBootId()).toBe('boot-replacement');
     daemon.setStampResponseWorld(false);
+  }, 15000);
+});
+
+describe('serialized sign-out recovery', () => {
+  it('the reviewer probe: a newer unlock wins over the in-flight recovery — live, agents present, final notice is the unlock notice', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await flush(20);
+
+    // First logout hangs; the retry (second) passes. The recovery snapshot stalls on agents,
+    // holding a window where the owner's unlock is queued behind it.
+    let logoutCalls = 0;
+    daemon.on('POST /api/auth/logout', () => {
+      logoutCalls += 1;
+      return logoutCalls === 1 ? new Promise<Response>(() => {}) : json({ logged_out: true });
+    });
+    let hangAgents = false;
+    let releaseAgents: () => void = () => undefined;
+    const freshAgent = agent({ id: 'unlock-world-agent', name: 'unlock-world-agent' });
+    daemon.on('GET /api/agents', () => hangAgents
+      ? new Promise<Response>((resolve) => { releaseAgents = () => resolve(json([])); })
+      : json([freshAgent]));
+
+    const signOut = harness.value().signOut();
+    void signOut.catch(() => undefined);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(1));
+
+    hangAgents = true;
+    daemon.rotateBootId('boot-replacement');
+    await act(async () => { await api.health(); });
+    await flush(10);
+
+    // The recovery is in flight (retry sent, snapshot stalled); the owner unlocks the replacement.
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(2), { timeout: 2000 });
+    let unlockResult: boolean | undefined;
+    const unlock = harness.value().unlockDaemon('daemon-token', false).then((value) => { unlockResult = value; });
+    void unlock.catch(() => undefined);
+    await flush(10);
+
+    // The unlock queues behind the recovery: it has not completed while the snapshot is stalled.
+    releaseAgents();
+    hangAgents = false;
+    await act(async () => { await unlock; });
+    await flush(30);
+
+    // The unlock wins: live state with its agents, and the final notice is the unlock notice.
+    expect(unlockResult).not.toBe(false);
+    expect(JSON.stringify(harness.value().state.agents ?? [])).toContain('unlock-world-agent');
+    const notices = harness.value().state.notices.map((notice) => notice.message);
+    expect(notices[notices.length - 1]).toContain('Unlocked —');
+    expect(harness.value().state.connectionMode).toBe('live');
+    harness.view.unmount();
+  }, 15000);
+
+  it('a revocation that already succeeded is not retried and not misreported: exactly one honest signed-out notice', async () => {
+    window.__OPENSUI_CONFIG__ = { apiBaseUrl: 'http://127.0.0.1:4310', token: 'daemon-token' };
+    const harness = renderWithWorkspace();
+    await harness.ready('live');
+    await flush(20);
+
+    // The first logout succeeds normally; the boundary lands during the follow-up snapshot.
+    let hangAgents = false;
+    let releaseAgents: () => void = () => undefined;
+    daemon.on('GET /api/agents', () => hangAgents
+      ? new Promise<Response>((resolve) => { releaseAgents = () => resolve(json([])); })
+      : json([]));
+    hangAgents = true;
+
+    const agentsBaseline = daemon.callsTo('GET', '/api/agents').length;
+    const signOut = harness.value().signOut();
+    void signOut.catch(() => undefined);
+    await waitFor(() => expect(daemon.callsTo('POST', '/api/auth/logout')).toHaveLength(1));
+    await waitFor(() => expect(daemon.callsTo('GET', '/api/agents').length).toBeGreaterThan(agentsBaseline));
+
+    hangAgents = false;
+    daemon.rotateBootId('boot-replacement');
+    await act(async () => { await api.health(); });
+    await flush(10);
+    releaseAgents();
+    await flush(40);
+
+    // No retry: the revocation was already confirmed, so exactly one logout total, and the one
+    // notice is the honest signed-out copy — never a false "could not be confirmed".
+    const messages = harness.value().state.notices.map((notice) => notice.message);
+    expect(messages.filter((m) => m.includes('signed out of the current daemon'))).toHaveLength(1);
+    expect(messages.filter((m) => m.includes('could not be confirmed'))).toHaveLength(0);
+    harness.view.unmount();
   }, 15000);
 });

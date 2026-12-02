@@ -9,7 +9,7 @@ use opensui_db::Database;
 use opensui_engine::OrchestratorEngine;
 use opensui_protocol::*;
 use opensui_quota::{ProbeEvidence, QuotaSnapshot, QuotaUnit, QuotaWindow, QuotaWindowKind};
-use opensui_server::build_router;
+use opensui_server::build_router_with_web_dist;
 use opensui_vault::RedactionRegistry;
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -90,7 +90,6 @@ async fn fixture() -> (
     )
     .unwrap();
     std::fs::write(dist.join("assets/app.js"), "window.opensuiTestPwa=true;").unwrap();
-    std::env::set_var("OPENSUI_WEB_DIST", &dist);
     std::env::set_var(
         "OPENSUI_DAEMON_TOKEN",
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -117,7 +116,9 @@ async fn fixture() -> (
             .allow_insecure_loopback_for_tests(),
     );
     engine.attach_acp_registry(acp_manager);
-    let router = build_router(Arc::clone(&engine));
+    // The dist path is passed explicitly: a process-global OPENSUI_WEB_DIST races when
+    // parallel tests drop their TempDirs at different times.
+    let router = build_router_with_web_dist(Arc::clone(&engine), Some(dist));
     (tmp, engine, router, canary)
 }
 
@@ -896,7 +897,7 @@ async fn tauri_preflight_allows_the_complete_mint_header_set() {
                 .header("access-control-request-method", "POST")
                 .header(
                     "access-control-request-headers",
-                    "authorization, content-type, x-opensui-token, x-opensui-csrf, x-opensui-expected-boot-id",
+                    "authorization, content-type, x-opensui-token, x-opensui-csrf, x-opensui-expected-boot-id, x-idempotency-key",
                 )
                 .body(axum::body::Body::empty())
                 .unwrap(),
@@ -910,12 +911,15 @@ async fn tauri_preflight_allows_the_complete_mint_header_set() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    // The complete inventory of custom client request headers; x-opensui-boot-id is
+    // response-only and needs no entry.
     for required in [
         "authorization",
         "content-type",
         "x-opensui-token",
         "x-opensui-csrf",
         "x-opensui-expected-boot-id",
+        "x-idempotency-key",
     ] {
         assert!(
             allowed.split(',').map(|h| h.trim()).any(|h| h == required),

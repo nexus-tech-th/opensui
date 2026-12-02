@@ -980,13 +980,22 @@ export function createFakeDaemon() {
     // header — without the matching CSRF token is rejected before any handler runs, so no
     // override can accidentally model a bare revocation succeeding.
     const isLogout = call.method === 'POST' && parsed.pathname === '/api/auth/logout';
-    const logoutCsrfDenied = isLogout
+    // Model the real server's authentication for the default handler: logout requires a valid
+    // cookie session or a bearer — a bare request is 401, exactly like lib.rs's auth-mode
+    // resolution — and a cookie-authenticated mutation needs matching CSRF. Tests that override
+    // the route own their modeling; the revocation flip below still applies to any successful
+    // response so no override can accidentally model revocation not happening.
+    const modelingApplies = isLogout && !override;
+    const logoutUnauthenticated = modelingApplies && !sessionActive && !call.headers.authorization;
+    const logoutCsrfDenied = modelingApplies
       && sessionActive && !call.headers.authorization
       && call.headers['x-opensui-csrf'] !== 'fake_csrf';
     // A logout that completes successfully revokes at dispatch level — overrides included — so
     // a test's custom handler cannot accidentally model revocation not happening; a hung or
     // rejected logout revokes nothing, exactly like the real server.
-    const work = logoutCsrfDenied
+    const work = logoutUnauthenticated
+      ? Promise.resolve(json({ error: 'unauthorized' }, 401))
+      : logoutCsrfDenied
       ? Promise.resolve(json({ error: 'csrf_required' }, 403))
       : Promise.resolve(override ? override(call) : builtIn(call)).then((response) => {
           if (isLogout && response.status < 300) sessionActive = false;

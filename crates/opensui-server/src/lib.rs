@@ -1231,7 +1231,10 @@ fn tauri_preflight_response(origin: &str) -> Response {
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         header::HeaderValue::from_static(
-            "authorization, content-type, x-opensui-token, x-opensui-csrf, x-opensui-expected-boot-id",
+            // Every custom request header the web/desktop client sends must be listed here or the
+            // browser blocks the preflighted request in the Tauri WebView. Response-only headers
+            // (x-opensui-boot-id) need no entry.
+            "authorization, content-type, x-opensui-token, x-opensui-csrf, x-opensui-expected-boot-id, x-idempotency-key",
         ),
     );
     resp.headers_mut().insert(
