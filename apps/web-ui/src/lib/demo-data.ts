@@ -1508,6 +1508,8 @@ export function createDemoForgePrGuide(prId: string): ForgePrGuideDto {
   const risky = prId.includes('ci');
   return {
     pr_id: prId,
+    generated_at: '2026-11-28T09:00:00.000Z',
+    guide_version: 1,
     summary: risky
       ? 'CI wrapper stabilization with one meaningful supply-chain checkpoint to verify before approval.'
       : 'Login parity slice is small, evidence-backed, and shaped for a fast mobile review.',

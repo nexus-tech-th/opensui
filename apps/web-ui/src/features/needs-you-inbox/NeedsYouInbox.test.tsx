@@ -389,10 +389,11 @@ describe('pull request decision hierarchy', () => {
     });
   }
 
-  function guideAtHead(headSha: string, summary: string): ForgePrGuideDto & Record<string, unknown> {
+  function guideAtHead(headSha: string, summary: string, generatedAt?: string): ForgePrGuideDto & Record<string, unknown> {
     return {
       pr_id: 'pr_live_7',
       head_sha: headSha,
+      generated_at: generatedAt ?? null,
       summary,
       risk_level: 'low',
       estimated_review_seconds: 45,
@@ -554,12 +555,14 @@ describe('pull request decision hierarchy', () => {
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
     currentGuide = guideAtHead('head-live-8', 'Guide evidence for head eight');
     await act(async () => harness.value().refreshWorkspace());
-    expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(1);
 
+    // The mismatch episode reconciles automatically: evidence converges to head eight without
+    // waiting for the panel to reopen, and reopening never displays the prior-head cache.
+    await waitFor(() => expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-8'));
     fireEvent.click(screen.getByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Guide evidence for head eight')).toBeTruthy();
-    expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide')).toHaveLength(2);
-    expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-8');
+    expect(screen.queryByText('Guide evidence for head seven')).toBeNull();
+    expect(daemon.callsTo('GET', '/api/forge/prs/pr_live_7/guide').length).toBeGreaterThanOrEqual(2);
   });
 
   it('keeps card-only decisions bound to the rendered head even when a closed guide is stale', async () => {
@@ -681,7 +684,7 @@ describe('pull request decision hierarchy', () => {
     let guideCalls = 0;
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => {
       guideCalls += 1;
-      if (guideCalls === 1) return json(guideAtHead('head-live-7', 'Guide evidence for head seven'));
+      if (guideCalls === 1) return json(guideAtHead('head-live-7', 'Guide evidence for head seven', '2026-11-28T10:00:00Z'));
       return new Promise<Response>((resolve) => {
         deferredGuides.push(resolve);
       });
@@ -694,15 +697,14 @@ describe('pull request decision hierarchy', () => {
     daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
     await act(async () => harness.value().refreshWorkspace());
     expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh PR + guide' }));
+    // The mismatch episode reconciles automatically; its fetch is in flight when the owner recomputes.
     await waitFor(() => expect(guideCalls).toBe(2));
 
-    // The owner recomputes while the refresh fetch is in flight; that explicit newer write wins.
+    // The regenerated evidence is server-newer than anything the in-flight read can carry.
     await act(async () => {
-      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight'));
+      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight', '2026-11-28T10:02:00Z'));
     });
-    deferredGuides[0](json(guideAtHead('head-live-7', 'Stale in-flight evidence for head seven')));
+    deferredGuides[0](json(guideAtHead('head-live-7', 'Stale in-flight evidence for head seven', '2026-11-28T10:01:00Z')));
     await act(async () => {
       for (let index = 0; index < 20; index += 1) await Promise.resolve();
     });
@@ -712,49 +714,45 @@ describe('pull request decision hierarchy', () => {
     expect((screen.getByRole('button', { name: 'Approve PR #7' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it('resolves a superseded trailing response to the explicit evidence and spawns no induced load', async () => {
+  it('keeps regenerated evidence canonical when a joiner and a stale trailing response race it', async () => {
     daemon.data.attention = [];
     daemon.data.forgePrs = [pullRequest()];
     daemon.on('GET /api/secrets/requests', () => json([]));
-    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven')));
+    daemon.on('GET /api/forge/prs/pr_live_7/guide', () => json(guideAtHead('head-live-7', 'Guide evidence for head seven', '2026-11-28T10:00:00Z')));
 
     const harness = await renderInbox();
     fireEvent.click(await screen.findByRole('button', { name: /60s review guide/ }));
     expect(await screen.findByText('Guide evidence for head seven')).toBeTruthy();
 
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
-    await act(async () => harness.value().refreshWorkspace());
-    expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
-
+    // Install deferred guide reads before the mismatch appears, so the automatic reconciliation
+    // fetch stays in flight while the joiner and the explicit regeneration race it.
     const deferred: Array<(response: Response) => void> = [];
     daemon.on('GET /api/forge/prs/pr_live_7/guide', () => new Promise<Response>((resolve) => {
       deferred.push(resolve);
     }));
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh PR + guide' }));
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8' })];
+    await act(async () => harness.value().refreshWorkspace());
+    expect(await screen.findByText("This guide doesn't match the PR head OpenSUI last loaded.")).toBeTruthy();
     await waitFor(() => expect(deferred).toHaveLength(1));
-
-    // A second surface joins the in-flight refresh, queueing exactly one trailing run.
     await act(async () => {
       void harness.value().loadPrGuide('pr_live_7', true);
     });
     await act(async () => {
-      deferred[0](json(guideAtHead('head-live-7', 'Stale first response')));
-      for (let index = 0; index < 12; index += 1) await Promise.resolve();
+      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight', '2026-11-28T10:02:00Z'));
     });
-    await waitFor(() => expect(deferred).toHaveLength(2));
-
-    // The owner regenerates while the trailing fetch is in flight: that explicit write is canonical.
+    // Each chain run's fetch resolves with the same pre-regeneration copy; the trailing run only
+    // starts after the first response lands, so resolve them as they appear.
+    for (let round = 0; round < 2; round += 1) {
+      await waitFor(() => expect(deferred.length).toBeGreaterThan(round));
+      await act(async () => {
+        deferred[round](json(guideAtHead('head-live-7', 'Eventually consistent pre-regeneration copy', '2026-11-28T10:01:00Z')));
+        for (let index = 0; index < 12; index += 1) await Promise.resolve();
+      });
+    }
     await act(async () => {
-      harness.value().setPrGuide(guideAtHead('head-live-8', 'Regenerated evidence for head eight'));
-    });
-    await act(async () => {
-      deferred[1](json(guideAtHead('head-live-7', 'Superseded trailing response')));
       for (let index = 0; index < 20; index += 1) await Promise.resolve();
     });
 
-    // The superseded response must neither overwrite the explicit evidence nor induce another load
-    // that could overwrite it with eventually-consistent stale evidence.
-    expect(deferred).toHaveLength(2);
     expect(harness.value().state.prGuidesById.pr_live_7?.head_sha).toBe('head-live-8');
     expect(harness.value().state.prGuidesById.pr_live_7?.summary).toBe('Regenerated evidence for head eight');
     expect(harness.value().state.prGuideLoadsInFlightById.pr_live_7).toBeUndefined();

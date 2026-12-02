@@ -147,11 +147,7 @@ interface PrGuideLoadTrailing {
 /** Serialization state for one PR's evidence loads: at most one run in flight, one trailing queued. */
 interface PrGuideLoadEntry {
   running: boolean;
-  /** Monotonic per-PR generation, allocated when a load starts; external newer writes bump it. */
-  generation: number;
   trailing: PrGuideLoadTrailing | null;
-  /** Newest explicit evidence write (e.g. regeneration). Responses it supersedes resolve to this, never to stale evidence. */
-  explicitGuide: ForgePrGuideDto | null;
 }
 
 interface WorkspaceContextValue {
@@ -335,7 +331,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const announcedPairingExpiryRef = useRef<string | null>(null);
   const announcedPairedDeviceRef = useRef<string | null>(null);
   const panelMutationEpochsRef = useRef<PanelMutationEpochs>({});
-  const automaticPrGuideReconciliationsRef = useRef(new Set<string>());
+  const reconciledPrGuideEpisodesRef = useRef(new Set<string>());
   const prGuideLoadEntriesRef = useRef(new Map<string, PrGuideLoadEntry>());
   const announcedStaleGuideEpisodesRef = useRef(new Set<string>());
   stateRef.current = state;
@@ -1750,22 +1746,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   );
 
   // Every evidence load for a PR — panel open, manual refresh, automatic reconciliation, or 409
-  // recovery — runs through one serialized per-PR chain. Overlapping requests never stack: at most
-  // one load is in flight per PR, joiners coalesce into a single trailing run, and each response is
-  // written only if no newer load (or explicit newer write, such as a regeneration) superseded it.
+  // recovery — runs through one serialized per-PR chain purely for request deduplication: at most
+  // one load in flight, joiners coalescing into a single trailing run. Evidence ordering is the
+  // reducer's monotonic generated_at acceptance rule, so client timing can never regress the cache.
   const executeGuideLoad = useCallback(
-    async (prId: string, refreshPr: boolean, generation: number): Promise<ForgePrGuideDto | null> => {
+    async (prId: string, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
       try {
         if (refreshPr && isLive()) await retryPanel('forge');
         const guide = isLive() ? await api.getForgePrGuide(prId) : createDemoForgePrGuide(prId);
-        const entry = prGuideLoadEntriesRef.current.get(prId);
-        if (!entry || generation >= entry.generation) {
-          dispatch({ type: 'set-pr-guide', guide });
-          return guide;
-        }
-        // Superseded by an explicit newer write: callers must reconcile only canonical evidence,
-        // so they receive the explicit guide (or nothing), never this stale response.
-        return entry.explicitGuide ?? null;
+        dispatch({ type: 'set-pr-guide', guide });
+        return guide;
       } catch (error) {
         fail('Unable to load the review guide', error);
         return null;
@@ -1776,9 +1766,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const startGuideLoadRun = useCallback(
     (prId: string, entry: PrGuideLoadEntry, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
-      entry.generation += 1;
-      const generation = entry.generation;
-      return executeGuideLoad(prId, refreshPr, generation).then((result) => {
+      return executeGuideLoad(prId, refreshPr).then((result) => {
         const trailing = entry.trailing;
         if (!trailing) {
           entry.running = false;
@@ -1803,7 +1791,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     (prId: string, refreshPr: boolean): Promise<ForgePrGuideDto | null> => {
       let entry = prGuideLoadEntriesRef.current.get(prId);
       if (!entry) {
-        entry = { running: false, generation: 0, trailing: null, explicitGuide: null };
+        entry = { running: false, trailing: null };
         prGuideLoadEntriesRef.current.set(prId, entry);
       }
       if (entry.running) {
@@ -1832,18 +1820,26 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const countPrGuideLoadEntries = useCallback(() => prGuideLoadEntriesRef.current.size, []);
 
-  const reconcilePrGuideHead = useCallback(
-    (prId: string, guide: ForgePrGuideDto) => {
-      if (!isLive()) return;
-      const currentHead = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.head_sha;
-      if (verifiableHeadsMatch(guide.head_sha, currentHead) || automaticPrGuideReconciliationsRef.current.has(prId)) return;
-      automaticPrGuideReconciliationsRef.current.add(prId);
-      void refreshPrAndGuide(prId).finally(() => {
-        automaticPrGuideReconciliationsRef.current.delete(prId);
-      });
-    },
-    [refreshPrAndGuide],
-  );
+  // Reconciliation is driven by canonical state, never promise payloads: whenever the cached
+  // guide and the canonical PR head disagree, exactly one automatic refresh is ever scheduled
+  // for that mismatch episode (PR id + cached guide head + cached generated_at + PR head). A new
+  // episode — for example one created by an explicit regenerated write — gets its own trailing
+  // refresh even while an older automatic one is active; a persisted episode never re-fires, so
+  // lagging snapshots stay honestly stale instead of looping. PRs with an in-flight chain are
+  // skipped because that chain is already refreshing the evidence; the state change it produces
+  // re-evaluates the episode when it settles.
+  useEffect(() => {
+    if (state.connectionMode !== 'live') return;
+    for (const pr of state.forgePrs) {
+      const guide = state.prGuidesById[pr.id];
+      if (!guide || verifiableHeadsMatch(guide.head_sha, pr.head_sha)) continue;
+      if (state.prGuideLoadsInFlightById[pr.id]) continue;
+      const episodeKey = [pr.id, guide.head_sha ?? '', guide.generated_at ?? '', pr.head_sha ?? ''].join('\u0000');
+      if (reconciledPrGuideEpisodesRef.current.has(episodeKey)) continue;
+      reconciledPrGuideEpisodesRef.current.add(episodeKey);
+      void refreshPrAndGuide(pr.id);
+    }
+  }, [state.connectionMode, state.forgePrs, state.prGuidesById, state.prGuideLoadsInFlightById, refreshPrAndGuide]);
 
   const announceStaleGuideEpisode = useCallback((episodeKey: string) => {
     if (announcedStaleGuideEpisodesRef.current.has(episodeKey)) return;
@@ -1871,27 +1867,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [state.prGuidesById, state.forgePrs]);
 
   const setPrGuide = useCallback((guide: ForgePrGuideDto) => {
-    // An explicit newer write (for example a regenerated guide) invalidates any older response
-    // still in flight, so the chain can never overwrite it with stale evidence.
-    const entry = prGuideLoadEntriesRef.current.get(guide.pr_id);
-    if (entry) {
-      entry.generation += 1;
-      entry.explicitGuide = guide;
-    }
     dispatch({ type: 'set-pr-guide', guide });
-    reconcilePrGuideHead(guide.pr_id, guide);
-  }, [reconcilePrGuideHead]);
+  }, []);
 
   const loadPrGuide = useCallback(
     async (prId: string, force = false): Promise<ForgePrGuideDto | null> => {
       const cached = stateRef.current.prGuidesById[prId];
       const currentHead = stateRef.current.forgePrs.find((pr) => pr.id === prId)?.head_sha;
       if (cached && !force && verifiableHeadsMatch(cached.head_sha, currentHead)) return cached;
-      const guide = await enqueueGuideLoad(prId, false);
-      if (guide) reconcilePrGuideHead(prId, guide);
-      return guide;
+      return enqueueGuideLoad(prId, false);
     },
-    [enqueueGuideLoad, reconcilePrGuideHead],
+    [enqueueGuideLoad],
   );
 
   const reviewPullRequest = useCallback(

@@ -803,6 +803,9 @@ export interface ForgePrWalkthroughStepDto {
 export interface ForgePrGuideDto {
   pr_id: string;
   head_sha: string;
+  /** Server-side generation ordering signal: a regeneration always carries a newer generated_at. */
+  generated_at?: string | null;
+  guide_version?: number;
   summary: string;
   risk_level: string;
   estimated_review_seconds: number;

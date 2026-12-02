@@ -1,4 +1,5 @@
 import { readChoice, readStringList } from '../lib/prefs';
+import { shouldReplaceCachedGuide } from '../lib/pr-guide-head';
 import { isoNow } from '../lib/utils';
 import { normalizeMissionSummary } from '../lib/wire';
 import { parseDevicePairingContext } from '../lib/pairing';
@@ -746,8 +747,12 @@ export function workspaceReducer(state: WorkspaceState, action: Action): Workspa
           device.device_id === action.deviceId ? { ...device, revoked: true } : device,
         ),
       };
-    case 'set-pr-guide':
+    case 'set-pr-guide': {
+      // Evidence is ordered by the server's generated_at, never by client arrival timing, so a
+      // stale in-flight read can never overwrite newer (for example regenerated) evidence.
+      if (!shouldReplaceCachedGuide(state.prGuidesById[action.guide.pr_id], action.guide)) return state;
       return { ...state, prGuidesById: { ...state.prGuidesById, [action.guide.pr_id]: action.guide } };
+    }
     case 'pr-guide-load-started':
       return { ...state, prGuideLoadsInFlightById: { ...state.prGuideLoadsInFlightById, [action.prId]: true } };
     case 'pr-guide-load-finished': {
