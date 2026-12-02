@@ -5274,6 +5274,143 @@ async fn playbook_redelivery_cannot_release_original_temp_hold() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn playbook_same_step_temp_lock_conflict_retries_to_one_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let agent = create_gate_operator(&engine, &tmp, "same-step-retry-operator").await;
+    let parent = db
+        .create_thread(
+            &agent,
+            None,
+            RelationshipToParent::Root,
+            "same-step retry parent",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            "mock",
+            "mock-model",
+            "high",
+            Some(tmp.path().to_string_lossy().as_ref()),
+            Some(tmp.path().to_string_lossy().as_ref()),
+            None,
+        )
+        .await
+        .unwrap();
+    let playbook = engine
+        .create_playbook("same-step-retry", "same-step-retry", "# probe
+")
+        .await
+        .unwrap();
+    let mut ir = gate_then_delegated_ir(&playbook.id);
+    ir["nodes"]["work"]["retry"] = json!({"max_attempts": 2, "backoff_seconds": 1});
+    let run = engine
+        .run_playbook(&playbook.id, &json!({
+            "ir": ir,
+            "agent_id": agent,
+            "thread_id": parent.id,
+            "repo_path": tmp.path(),
+        }))
+        .await
+        .unwrap();
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    let attention: String = sqlx::query_scalar(
+        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    engine
+        .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
+        .await
+        .unwrap();
+
+    let step_key = format!("{run_id}:work:1");
+    let predecessor_holder = format!("tmp:{step_key}:predecessor-unwinding");
+    let repo_key = tmp.path().to_string_lossy().to_string();
+    engine
+        .path_locks_for_test()
+        .acquire(&repo_key, &predecessor_holder, &[".".to_string()])
+        .unwrap();
+
+    let first_effect: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING' AND json_extract(payload_json,'$.run_id')=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&first_effect)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let first_claim = db.claim_due_outbox_by_id(&first_effect).await.unwrap().unwrap();
+    engine.run_claimed_outbox_effect(&first_claim).await.unwrap();
+
+    let state_after_conflict: (String, i64, Option<String>) = sqlx::query_as(
+        "SELECT json_extract(checkpoint_json,'$.node_states.work.status'), json_extract(checkpoint_json,'$.node_states.work.attempts'), json_extract(checkpoint_json,'$.node_states.work.last_error') FROM playbook_runs WHERE id=?",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(state_after_conflict.0, "READY", "same-step unwinding conflict must re-arm rather than fail: {:?}", state_after_conflict.2);
+    assert_eq!(state_after_conflict.1, 1, "the retry is bounded by the node's declared attempts: {:?}", state_after_conflict.2);
+    let child_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id=?",
+    )
+    .bind(&parent.id)
+    .bind(&step_key)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(child_count, 0, "the conflicting first attempt must not spawn a child");
+
+    engine.path_locks_for_test().release(&repo_key, &predecessor_holder);
+    let retry_effect = first_effect;
+    let retry_status: String = sqlx::query_scalar("SELECT status FROM outbox_effects WHERE id=?")
+        .bind(&retry_effect)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(retry_status, "PENDING", "the retryable conflict must reschedule its driver row");
+    // Make the durable node retry due as well as the driver row. The backoff itself is
+    // exercised by the rescheduled row above; this direct checkpoint adjustment keeps
+    // the regression test deterministic instead of sleeping for wall-clock backoff.
+    sqlx::query("UPDATE playbook_runs SET checkpoint_json=json_set(checkpoint_json,'$.node_states.work.not_before','2000-01-01T00:00:00Z') WHERE id=?")
+        .bind(&run_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&retry_effect)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let retry_claim = db.claim_due_outbox_by_id(&retry_effect).await.unwrap().unwrap();
+    engine.run_claimed_outbox_effect(&retry_claim).await.unwrap();
+
+    let child_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM delegated_tasks WHERE parent_thread_id=? AND client_request_id LIKE ?",
+    )
+    .bind(&parent.id)
+    .bind(format!("{run_id}:work:%"))
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(child_count, 1, "the retried attempt converges to exactly one logical child");
+    let statuses: (String, String) = sqlx::query_as(
+        "SELECT status, json_extract(checkpoint_json,'$.node_states.work.status') FROM playbook_runs WHERE id=?",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_ne!(statuses.0, "FAILED", "the transient same-step conflict must not fail the run");
+    assert_eq!(statuses.1, "COMPLETED");
+}
+
 #[tokio::test]
 async fn forge_escalation_for_missing_thread_goes_to_oldest_visible_agent() {
     let tmp = tempfile::tempdir().unwrap();

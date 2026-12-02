@@ -2037,32 +2037,62 @@ impl OrchestratorEngine {
                             .unwrap_or_else(|| agent.workspace_path.clone());
                         let normalized_lock_paths =
                             opensui_missions::driver::normalize_target_lock_paths(&request.target_paths);
+                        let mut same_step_lock_conflict = None;
                         if !already_applied {
                             let lock_holder = format!(
                                 "tmp:{}:{}",
                                 step.step_key,
                                 uuid::Uuid::new_v4().simple()
                             );
-                            self.path_locks()
-                                .acquire(&repo_key, &lock_holder, &normalized_lock_paths)?;
-                            let lock_guard = crate::orchestrator::PathLockGuard::arm(
-                                self.path_locks().clone(),
-                                repo_key.clone(),
-                                lock_holder.clone(),
-                            );
-                            delegated_spawn_plan = Some(DelegatedNodeSpawn {
-                                parent_thread_id: thread.id.clone(),
-                                child_thread_id,
-                                request,
-                                repo_key,
-                                lock_holder,
-                                normalized_lock_paths,
-                                lock_guard: Some(lock_guard),
-                            });
+                            match self.path_locks().acquire(
+                                &repo_key,
+                                &lock_holder,
+                                &normalized_lock_paths,
+                            ) {
+                                Ok(()) => {
+                                    let lock_guard = crate::orchestrator::PathLockGuard::arm(
+                                        self.path_locks().clone(),
+                                        repo_key.clone(),
+                                        lock_holder.clone(),
+                                    );
+                                    delegated_spawn_plan = Some(DelegatedNodeSpawn {
+                                        parent_thread_id: thread.id.clone(),
+                                        child_thread_id,
+                                        request,
+                                        repo_key,
+                                        lock_holder,
+                                        normalized_lock_paths,
+                                        lock_guard: Some(lock_guard),
+                                    });
+                                }
+                                Err(conflict)
+                                    if conflict.holder_id.starts_with(&format!(
+                                        "tmp:{}:",
+                                        step.step_key
+                                    )) =>
+                                {
+                                    // A predecessor attempt of THIS SAME logical step can still be
+                                    // unwinding its temporary hold. That is a transient handoff, not
+                                    // overlapping independent work: use the bounded playbook retry
+                                    // policy instead of terminal-failing the run. A different holder
+                                    // keeps the honest conflict failure below.
+                                    same_step_lock_conflict = Some(conflict);
+                                }
+                                Err(conflict) => return Err(conflict.into()),
+                            }
                         }
-                        outcome_success = true;
-                        PlaybookStepOutcome::Completed {
-                            outputs: port_outputs(&node, json!({"delegated_task_planned": true})),
+                        if let Some(conflict) = same_step_lock_conflict {
+                            let error = conflict.to_string();
+                            step_error = Some(EngineError::LockConflict(conflict));
+                            PlaybookStepOutcome::Failed {
+                                error,
+                                terminal: false,
+                            }
+                        } else {
+                            outcome_success = true;
+                            PlaybookStepOutcome::Completed {
+                                outputs: port_outputs(&node, json!({"delegated_task_planned": true})),
+                            }
                         }
                     } else {
                         outcome_success = true;
@@ -2109,6 +2139,7 @@ impl OrchestratorEngine {
                 }
             };
 
+            #[cfg(feature = "test-hooks")]
             if matches!(node.kind, PlaybookNodeKind::DelegatedAgents(_)) {
                 if let Some(hook) = self.playbook_step_commit_test_hook(&step.run_id) {
                     hook.wait_turn().await;
@@ -2154,6 +2185,7 @@ impl OrchestratorEngine {
             // Test hook: deterministic pause in the post-commit window (never installed
             // in production). The pause happens while the setup mutex is held, so a test
             // can prove the committed child cannot run until setup completes.
+            #[cfg(feature = "test-hooks")]
             if commit.spawned_delegation.is_some() {
                 if let Some(hook) = self.playbook_setup_test_hook(&step.run_id) {
                     hook.entered.notify_one();
@@ -2206,11 +2238,13 @@ impl OrchestratorEngine {
                 // Re-key the target-path lock from the temporary holder to the durable
                 // task id atomically; the outbox-driven child's terminal finalizer owns
                 // release. The RAII guard stays armed unless ownership transfers.
+                #[cfg(feature = "test-hooks")]
                 let rekey_hook = spawn
                     .request
                     .client_request_id
                     .as_deref()
                     .and_then(|request_id| self.delegated_spawn_rekey_test_hook(request_id));
+                #[cfg(feature = "test-hooks")]
                 if let Some(hook) = &rekey_hook {
                     hook.entered.notify_one();
                     hook.release.notified().await;
@@ -2225,6 +2259,7 @@ impl OrchestratorEngine {
                         if let Some(guard) = temp_lock_guard {
                             guard.disarm();
                         }
+                        #[cfg(feature = "test-hooks")]
                         if let Some(hook) = &rekey_hook {
                             hook.finished.notify_one();
                         }
@@ -2243,6 +2278,7 @@ impl OrchestratorEngine {
             }
             }
             drop(setup_guard);
+            #[cfg(feature = "test-hooks")]
             if commit.spawned_delegation.is_some() {
                 if let Some(hook) = self.playbook_setup_test_hook(&step.run_id) {
                     hook.finished.notify_one();
