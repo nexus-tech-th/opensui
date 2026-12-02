@@ -1611,6 +1611,7 @@ impl OrchestratorEngine {
             "pr_id": pr_id,
             "head_sha": head_sha,
             "guide_version": guide_version,
+            "generation_seq": row.get::<i64, _>("generation_seq"),
             "generated_at": generated_at,
             "summary": decision.get("one_liner").and_then(Value::as_str).unwrap_or("Review this pull request"),
             "risk_level": risk,
