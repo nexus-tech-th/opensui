@@ -5019,7 +5019,7 @@ async fn decision_with_the_correct_id_but_a_stale_seq_is_rejected() {
 }
 
 #[tokio::test]
-async fn decision_without_any_evidence_still_binds_to_the_current_head() {
+async fn decision_without_any_evidence_is_accepted_unscoped() {
     // Evidence-less callers (the CLI posts only decision/comment) keep working: head
     // freshness is then enforced by the expected-head mechanism alone.
     let tmp = tempfile::tempdir().unwrap();

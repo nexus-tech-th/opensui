@@ -167,16 +167,14 @@ export function isUnauthorizedError(error: unknown): boolean {
 const MAX_ERROR_LENGTH = 400;
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-let errorCode: string | null = null;
-
-function readErrorMessage(body: string, status: number, statusText: string, redactSecrets?: string[]): string {
-  errorCode = null;
+function readErrorDetails(body: string, status: number, statusText: string, redactSecrets?: string[]): { message: string; code: string | null } {
+  let code: string | null = null;
   let message = body;
   try {
     const parsed = JSON.parse(body) as { message?: unknown; error?: unknown };
     const candidate = typeof parsed.message === 'string' ? parsed.message : parsed.error;
     if (typeof candidate === 'string') message = candidate === 'not_found' ? 'Not found on this daemon' : candidate;
-    if (typeof parsed.error === 'string') errorCode = parsed.error;
+    if (typeof parsed.error === 'string') code = parsed.error;
   } catch {
     // Plain-text error bodies are used as they are.
   }
@@ -187,7 +185,7 @@ function readErrorMessage(body: string, status: number, statusText: string, reda
       cleaned = scrubSecret(cleaned, secret);
     }
   }
-  return cleaned.slice(0, MAX_ERROR_LENGTH);
+  return { message: cleaned.slice(0, MAX_ERROR_LENGTH), code };
 }
 
 function opaqueSecretError(status: number, fallback: string): ApiError {
@@ -303,12 +301,11 @@ function tryAcceptBoundary(nextBootId: string | null): boolean {
   acceptedBootId = nextBootId;
   if (nextBootId === null) contactedHeaderlessDaemon = true;
   worldGeneration += 1;
-  // Every in-flight auth operation belongs to the dead world: it may be hung forever on a
-  // blackholed connection, and its outcome is dead-world truth even if it completes. The serial
-  // queue is restarted so post-boundary auth work never waits behind it, and the shared
-  // in-flight bootstrap memo is dropped so the next central hydration probes the NEW world's
-  // authentication truth instead of inheriting a promise that can never settle.
-  authOperationQueue = Promise.resolve();
+  // Every in-flight auth operation belongs to the dead world. Ordering matters: abort the
+  // generation's fetches first so a late response and its Set-Cookie can never be processed,
+  // then reject every queued and in-flight waiter synchronously — nothing may hang — and only
+  // then drop the shared bootstrap memo so the next hydration probes the NEW world's truth.
+  abandonAuthOperationsAtBoundary();
   authBootstrap = null;
   for (const listener of [...bootIdListeners]) listener(nextBootId ?? 'headerless');
   return true;
@@ -376,10 +373,70 @@ export function resetBootIdTracking(): void {
 let authOperationQueue: Promise<void> = Promise.resolve();
 const unauthorizedListeners = new Set<() => void>();
 
-function enqueueAuthOperation<T>(operation: () => Promise<T>): Promise<T> {
-  const run = authOperationQueue.then(operation, operation);
-  authOperationQueue = run.then(() => undefined, () => undefined);
-  return run;
+type AuthQueueEntry = { abandon: (error: Error) => void };
+const liveAuthEntries = new Set<AuthQueueEntry>();
+const generationAuthControllers = new Map<number, AbortController>();
+
+function authControllerForGeneration(generation: number): AbortController {
+  let controller = generationAuthControllers.get(generation);
+  if (!controller) {
+    controller = new AbortController();
+    generationAuthControllers.set(generation, controller);
+  }
+  return controller;
+}
+
+/** Auth operations are world-scoped and cancellable. Every operation is bound to the world
+ * generation at enqueue time and carries that generation's AbortSignal into its fetches. The
+ * serial chain advances when an entry SETTLES for any reason — completion, failure, or
+ * abandonment at a world boundary — never when its underlying dead-world fetch happens to
+ * return, so a blackholed pre-boundary operation can never jam the queue. Abandonment rejects
+ * the caller immediately; if a transport cannot be aborted (a non-fetch Tauri path, say), the
+ * operation's late completion is discarded by the settled guard without touching caller state,
+ * and the operation bodies re-check `signal.aborted` before mutating any auth state. */
+function enqueueAuthOperation<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const generation = worldGeneration;
+  const controller = authControllerForGeneration(generation);
+  let abandonFn: (error: Error) => void = () => undefined;
+  const entry: AuthQueueEntry = { abandon: (error) => abandonFn(error) };
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let releaseChain!: () => void;
+    const chainReleaser = new Promise<void>((release) => { releaseChain = release; });
+    const settle = (complete: () => void) => {
+      if (settled) return;
+      settled = true;
+      liveAuthEntries.delete(entry);
+      releaseChain();
+      complete();
+    };
+    abandonFn = (error) => settle(() => reject(error));
+    liveAuthEntries.add(entry);
+    const start = async () => {
+      if (settled) return; // abandoned while still queued: never starts
+      try {
+        const value = await operation(controller.signal);
+        settle(() => resolve(value));
+      } catch (error) {
+        settle(() => reject(error instanceof Error ? error : new Error(String(error))));
+      }
+    };
+    const turn = authOperationQueue.then(start, start);
+    authOperationQueue = chainReleaser;
+    void turn;
+  });
+}
+
+/** Accepted boundary, auth teardown: (a) abort every live generation controller so in-flight
+ * auth fetches are cancelled and a late response — and its Set-Cookie — can never be processed;
+ * (b) reject every queued and in-flight waiter with the typed world-mismatch error, so nothing
+ * hangs and every waiter settles synchronously at the boundary; (c) the bootstrap memo is
+ * dropped by the caller. No queue swap is needed or permitted: the chain releases itself as
+ * each entry settles. */
+function abandonAuthOperationsAtBoundary() {
+  for (const controller of generationAuthControllers.values()) controller.abort();
+  generationAuthControllers.clear();
+  for (const entry of [...liveAuthEntries]) entry.abandon(new WorldMismatchError());
 }
 
 function emitUnauthorized(): void {
@@ -438,6 +495,8 @@ interface SendOptions {
   redactSecrets?: string[];
   /** Background pollers can observe auth failure without triggering a workspace-wide hydration. */
   suppressAuthFailure?: boolean;
+  /** World-scoped cancellation: auth operations carry their generation's abort signal. */
+  signal?: AbortSignal;
 }
 
 async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, options: SendOptions = {}): Promise<Response> {
@@ -466,7 +525,7 @@ async function send(path: string, config: ApiRuntimeConfig, init?: RequestInit, 
       const requestGeneration = worldGeneration;
       let response: Response;
       try {
-        response = await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include' });
+        response = await fetch(apiUrl(path, config), { ...init, headers, credentials: isTauriRuntime() ? 'omit' : 'include', signal: options.signal ?? init?.signal ?? null });
       } catch {
         if (attempt === maxAttempts) throw new ApiError('Cannot reach the OpenSUI daemon', 0);
         continue;
@@ -513,11 +572,13 @@ async function request<T>(path: string, init?: RequestInit, options: SendOptions
         }
       })()
     );
-    const message = options.suppressErrorBody
-      ? `Request failed (HTTP ${response.status})`
-      : readErrorMessage(body, response.status, response.statusText, options.redactSecrets);
-    const error = new ApiError(message, response.status);
-    error.code = errorCode;
+    // The error code belongs to THIS response alone: a suppressed body is never parsed, so no
+    // stale code from an unrelated earlier request can leak into this error.
+    const details = options.suppressErrorBody
+      ? { message: `Request failed (HTTP ${response.status})`, code: null }
+      : readErrorDetails(body, response.status, response.statusText, options.redactSecrets);
+    const error = new ApiError(details.message, response.status);
+    error.code = details.code;
     if (error.status === 401 || csrfRejected) {
       // A later central rehydrate must probe the daemon again rather than reusing stale auth memory
       // or a rejected memory-only bearer token. Ordinary permission/scope 403s are operation
@@ -787,15 +848,21 @@ function applySessionDto(dto: { session_id?: string | null; csrf_token?: string 
   };
 }
 
-async function readAuthSession(): Promise<AuthSessionStatusDto> {
+async function readAuthSession(signal?: AbortSignal): Promise<AuthSessionStatusDto> {
   try {
-    return await request<AuthSessionStatusDto>('/api/auth/session', undefined, { skipAuthorization: true });
+    return await request<AuthSessionStatusDto>('/api/auth/session', undefined, { skipAuthorization: true, signal });
   } catch (error) {
     // Older daemons only implement `/api/auth/status`. Unknown auth endpoints are auth-gated on
     // current mainline, so unauthenticated probes can produce 401 before routing ever yields 404/405.
     if (!(error instanceof ApiError) || ![401, 403, 404, 405].includes(error.status)) throw error;
-    return await request<AuthSessionStatusDto>('/api/auth/status', undefined, { skipAuthorization: true });
+    return await request<AuthSessionStatusDto>('/api/auth/status', undefined, { skipAuthorization: true, signal });
   }
+}
+
+function throwIfAuthWorldAbandoned(signal: AbortSignal): void {
+  // A transport that cannot be aborted still settles here: the late result is discarded without
+  // touching auth state, exactly as if the fetch itself had been cancelled.
+  if (signal.aborted) throw new WorldMismatchError();
 }
 
 /**
@@ -804,9 +871,10 @@ async function readAuthSession(): Promise<AuthSessionStatusDto> {
  */
 export async function bootstrapAuthSession(force = false): Promise<AuthSessionStatusDto> {
   if (!force && authBootstrap) return authBootstrap;
-  const bootstrap = enqueueAuthOperation(async () => {
+  const bootstrap = enqueueAuthOperation(async (signal) => {
     scrubPersistedDaemonTokens();
-    let status = await readAuthSession();
+    let status = await readAuthSession(signal);
+    throwIfAuthWorldAbandoned(signal);
     if (status.authenticated) {
       applySessionDto(status);
       preferCookieSession = true;
@@ -819,7 +887,7 @@ export async function bootstrapAuthSession(force = false): Promise<AuthSessionSt
     const config = await ensureRuntimeConfig();
     if (config.token && !isExplicitlyLocked()) {
       try {
-        await createAuthSessionDirect(config.token);
+        await createAuthSessionDirect(config.token, signal);
         const exchangedMemory = authMemory as AuthSessionMemory | null;
         status = {
           authenticated: true,
@@ -848,7 +916,7 @@ function exchangePathIsSafe(baseUrl: string): boolean {
   return isTokenSafeTarget(baseUrl);
 }
 
-async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
+async function createAuthSessionDirect(token: string, signal?: AbortSignal): Promise<AuthSessionDto> {
   const cleanToken = token.trim();
   if (!cleanToken) throw new ApiError('Enter the daemon bootstrap token', 400);
   const config = await ensureRuntimeConfig();
@@ -868,15 +936,16 @@ async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
     // Explicit bootstrap headers above replace, rather than duplicate, the ambient memory-only token.
     // The error body is never surfaced here: a misbehaving daemon or proxy could echo the bearer
     // token back, and the message ends up in a toast.
-    { skipAuthorization: true, suppressErrorBody: true, redactSecrets: [cleanToken] },
+    { skipAuthorization: true, suppressErrorBody: true, redactSecrets: [cleanToken], signal },
   );
+  if (signal) throwIfAuthWorldAbandoned(signal);
   applySessionDto(reply);
 
   // The cookie is invisible to JavaScript. Probe the session endpoint to learn whether the browser
   // attached it; if not (notably the cross-origin Tauri WebView), keep the bearer fallback strictly
   // in memory rather than persisting it anywhere.
   try {
-    const probe = await readAuthSession();
+    const probe = await readAuthSession(signal);
     if (probe.authenticated) {
       if (probe.csrf_token) applySessionDto({ ...reply, csrf_token: probe.csrf_token });
       preferCookieSession = true;
@@ -897,13 +966,14 @@ async function createAuthSessionDirect(token: string): Promise<AuthSessionDto> {
 }
 
 function createAuthSession(token: string): Promise<AuthSessionDto> {
-  return enqueueAuthOperation(() => createAuthSessionDirect(token));
+  return enqueueAuthOperation((signal) => createAuthSessionDirect(token, signal));
 }
 
 async function logoutAuthSession(): Promise<AuthLogoutDto> {
-  return enqueueAuthOperation(async () => {
+  return enqueueAuthOperation(async (signal) => {
     try {
-      const reply = await post<AuthLogoutDto>('/api/auth/logout');
+      const reply = await post<AuthLogoutDto>('/api/auth/logout', {}, { signal });
+      if (signal.aborted) throw new WorldMismatchError();
       authMemory = null;
       preferCookieSession = false;
       authBootstrap = null;

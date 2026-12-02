@@ -971,7 +971,22 @@ export function createFakeDaemon() {
     // response keeps world A's stamp even when it resolves after a replacement took over.
     const requestBootId = bootId;
     const override = overrides.get(`${call.method} ${parsed.pathname}`);
-    const response = await (override ? override(call) : builtIn(call));
+    // Honour AbortSignal exactly like a real fetch: a cancelled request rejects immediately,
+    // even when the handler's own promise is hung forever.
+    const work = Promise.resolve(override ? override(call) : builtIn(call));
+    const response = await new Promise<Response>((resolve, reject) => {
+      const signal = init.signal;
+      if (signal?.aborted) {
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+      const onAbort = () => reject(new DOMException('The operation was aborted.', 'AbortError'));
+      signal?.addEventListener('abort', onAbort, { once: true });
+      work.then(
+        (value) => { signal?.removeEventListener('abort', onAbort); resolve(value); },
+        (error) => { signal?.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
     try {
       response.headers.set('x-opensui-boot-id', requestBootId);
     } catch {

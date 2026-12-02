@@ -8,7 +8,7 @@ import {
   useRef,
   type ReactNode,
 } from 'react';
-import { api, ApiError, isOfflineQueueReceipt, isUnauthorizedError, websocketUrl } from '../lib/api';
+import { api, ApiError, isOfflineQueueReceipt, isUnauthorizedError, websocketUrl, WorldMismatchError } from '../lib/api';
 import { ensureRuntimeConfig, setExplicitlyLocked, setSessionToken } from '../lib/runtime-config';
 import { flushOfflineOutbox } from '../lib/offline-outbox';
 import { isTauriRuntime, TAURI_EVENT_AGENTS_PAUSED, TAURI_EVENT_OPEN_NEEDS_YOU, TAURI_EVENT_OPEN_ROUTE, useTauriEvent } from '../lib/tauri';
@@ -326,6 +326,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const hydrateRunRef = useRef(0);
   const authEpochRef = useRef(0);
   const authTransitionQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const authTransitionEntriesRef = useRef(new Set<{ abandon: (error: Error) => void }>());
   const noticeIdRef = useRef(0);
   const busyRef = useRef(new Set<string>());
   /** Opaque vault references awaiting a successful resolve. Deliberately outside React state. */
@@ -803,9 +804,39 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     // next successful entry revalidates with one bounded refetch.
     cancelGuideWorldWork();
     authTransitionsInFlightRef.current += 1;
-    const run = authTransitionQueueRef.current.then(operation, operation);
-    authTransitionQueueRef.current = run.then(() => undefined, () => undefined);
-    void run.then(() => { authTransitionsInFlightRef.current -= 1; }, () => { authTransitionsInFlightRef.current -= 1; });
+    // Cancellable, exactly like the api-level auth queue it wraps: the chain advances when this
+    // entry settles for ANY reason — completion, failure, or abandonment at an accepted boot
+    // boundary — so a transition whose inner work hung on the dead world can never jam the
+    // queue, and no waiter is ever left pending.
+    let abandonFn: (error: Error) => void = () => undefined;
+    const entry = { abandon: (error: Error) => abandonFn(error) };
+    const run = new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let releaseChain!: () => void;
+      const chainReleaser = new Promise<void>((release) => { releaseChain = release; });
+      const settle = (complete: () => void) => {
+        if (settled) return;
+        settled = true;
+        authTransitionEntriesRef.current.delete(entry);
+        authTransitionsInFlightRef.current -= 1;
+        releaseChain();
+        complete();
+      };
+      abandonFn = (error) => settle(() => reject(error));
+      authTransitionEntriesRef.current.add(entry);
+      const start = async () => {
+        if (settled) return; // abandoned while still queued: never starts
+        try {
+          const value = await operation();
+          settle(() => resolve(value));
+        } catch (error) {
+          settle(() => reject(error instanceof Error ? error : new Error(String(error))));
+        }
+      };
+      const turn = authTransitionQueueRef.current.then(start, start);
+      authTransitionQueueRef.current = chainReleaser;
+      void turn;
+    });
     return run;
   }, [cancelGuideWorldWork]);
 
@@ -815,7 +846,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // belongs to a dead world and is discarded without writes or accounting.
 
   const unlockDaemon = useCallback(
-    async (token: string, _remember: boolean) => serializeAuthTransition(async () => {
+    async (token: string, _remember: boolean) => {
+      try {
+        return await serializeAuthTransition(async () => {
       // `_remember` is retained for the existing UI contract but deliberately ignored: durable
       // authentication is the daemon-owned HttpOnly cookie, never browser key/value storage.
       // A failed attempt must not re-enable ambient host/Tauri bootstrap credentials.
@@ -823,7 +856,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         await api.createAuthSession(token);
       } catch (error) {
         api.clearAuthSession();
-        notify(isUnauthorizedError(error) ? 'The daemon rejected that token.' : describeError(error), 'error');
+        notify(
+          error instanceof WorldMismatchError
+            ? 'The daemon changed while unlocking. Try again.'
+            : isUnauthorizedError(error) ? 'The daemon rejected that token.' : describeError(error),
+          'error',
+        );
         return false;
       }
       const result = await loadWorkspaceSnapshotWithFallback(api);
@@ -839,7 +877,17 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       void flushOfflineOutbox().catch(() => undefined);
       notify('Unlocked — this browser now uses a secure session cookie.', 'success');
       return true;
-    }),
+        });
+      } catch (error) {
+        // The workspace-level boundary abandonment rejects the outer transition before the
+        // operation's own catch can run, so the honest copy must be guaranteed here.
+        if (error instanceof WorldMismatchError) {
+          notify('The daemon changed while unlocking. Try again.', 'error');
+          return false;
+        }
+        throw error;
+      }
+    },
     [notify, serializeAuthTransition],
   );
 
@@ -1948,6 +1996,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     void reason;
     authEpochRef.current += 1;
     cancelGuideWorldWork();
+    // Every queued and in-flight auth transition belongs to the dead world: reject them all
+    // synchronously so nothing hangs — the UnlockCard leaves "Unlocking…" with honest copy —
+    // and a post-boundary sign-out can never overtake a still-unsettled pre-boundary mutation.
+    for (const entry of [...authTransitionEntriesRef.current]) entry.abandon(new WorldMismatchError());
     // The discovery invalidates whatever snapshot was in flight — its data may be torn across
     // the two worlds — but the new world must still be published without waiting for the owner
     // or a socket event. Boot evidence is generation-bound (only a request that started in the
