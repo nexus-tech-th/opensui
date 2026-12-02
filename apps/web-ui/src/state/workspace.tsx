@@ -331,7 +331,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const announcedPairingExpiryRef = useRef<string | null>(null);
   const announcedPairedDeviceRef = useRef<string | null>(null);
   const panelMutationEpochsRef = useRef<PanelMutationEpochs>({});
-  const invalidatedGuideSeqRef = useRef(new Map<string, string>());
+    // Per-PR invalidation attempt state: which advertised generation is being chased, how many
+  // attempts have failed, and when the next retry may fire. Cleared on success, on world/cache
+  // resets, and for PRs no longer listed — never a permanent suppression.
+  const invalidatedGuideSeqRef = useRef(new Map<string, { advertisedSeq: number; failures: number; retryTimer: ReturnType<typeof setTimeout> | null }>());
   const prGuideLoadEntriesRef = useRef(new Map<string, PrGuideLoadEntry>());
   const announcedStaleGuideEpisodesRef = useRef(new Set<string>());
   stateRef.current = state;
@@ -1820,29 +1823,91 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const countPrGuideLoadEntries = useCallback(() => prGuideLoadEntriesRef.current.size, []);
 
+  // Retry timers never outlive the provider itself.
+  useEffect(() => {
+    const attempts = invalidatedGuideSeqRef.current;
+    return () => {
+      for (const entry of attempts.values()) {
+        if (entry.retryTimer) clearTimeout(entry.retryTimer);
+      }
+      attempts.clear();
+    };
+  }, []);
+
   // Evidence invalidation is driven by the server's own ordering signal: the PR summary's
   // latest_guide_seq is the newest generation stored for the PR's current head. A fetch is
-  // attempted whenever it moves past the cached generation. Attempts are deduplicated by the
-  // exact canonical summary that triggered them, never by a permanent ratchet: a failed or
-  // rejected attempt is retried once per later canonical summary (any content change in the
-  // PR's snapshot), so one transient failure can never strand existing newer evidence, while
-  // an unchanged summary never refires — there is no effect loop. A successful accepted write
-  // advances the cached generation past the advertisement and convergence is permanent.
+  // attempted whenever it moves past the cached generation. Failure handling is explicit
+  // per-PR state — { advertisedSeq, failures, retryTimer } — with bounded backoff (2 s, 10 s,
+  // 60 s) and a hard stop after three failures until the server advertises a NEWER generation
+  // or the owner refreshes manually. Attempt state is cleared on success, for PRs no longer
+  // listed, and whenever the world resets (lock, sign-out, hydration), so no transient failure
+  // or stale digest can ever strand already-advertised evidence — and because retries are
+  // single-flight, timer-scheduled, and capped, there is no loop.
   useEffect(() => {
-    if (state.connectionMode !== 'live') return;
     const attempts = invalidatedGuideSeqRef.current;
+    if (state.connectionMode !== 'live') {
+      for (const entry of attempts.values()) {
+        if (entry.retryTimer) clearTimeout(entry.retryTimer);
+      }
+      attempts.clear();
+      return;
+    }
+    const BACKOFF_MS = [2000, 10000, 60000];
+    const chase = (prId: string, advertisedSeq: number) => {
+      const prior = attempts.get(prId);
+      if (prior?.retryTimer) clearTimeout(prior.retryTimer);
+      const failures = prior?.advertisedSeq === advertisedSeq ? prior.failures : 0;
+      attempts.set(prId, { advertisedSeq, failures, retryTimer: null });
+      void enqueueGuideLoad(prId, false).then(() => {
+        const written = stateRef.current.prGuidesById[prId]?.generation_seq ?? 0;
+        const current = attempts.get(prId);
+        if (!current || current.advertisedSeq !== advertisedSeq) return;
+        if (written >= advertisedSeq) {
+          if (current.retryTimer) clearTimeout(current.retryTimer);
+          attempts.delete(prId);
+          return;
+        }
+        const nextFailures = current.failures + 1;
+        if (nextFailures > BACKOFF_MS.length) return;
+        const delay = BACKOFF_MS[nextFailures - 1];
+        const retryTimer = setTimeout(() => {
+          const live = stateRef.current;
+          const pr = live.forgePrs.find((item) => item.id === prId);
+          const latest = typeof pr?.latest_guide_seq === 'number' ? pr.latest_guide_seq : 0;
+          const cachedSeq = live.prGuidesById[prId]?.generation_seq ?? 0;
+          const entry = attempts.get(prId);
+          if (!entry || entry.advertisedSeq !== advertisedSeq) return;
+          if (live.connectionMode !== 'live') return;
+          if (!pr || latest !== advertisedSeq) return;
+          if (latest <= cachedSeq) return;
+          if (live.prGuideLoadsInFlightById[prId]) return;
+          chase(prId, advertisedSeq);
+        }, delay);
+        attempts.set(prId, { advertisedSeq, failures: nextFailures, retryTimer });
+      });
+    };
     for (const pr of state.forgePrs) {
       const latest = typeof pr.latest_guide_seq === 'number' ? pr.latest_guide_seq : 0;
       if (latest === 0) continue;
-      const cached = state.prGuidesById[pr.id];
-      const cachedSeq = cached?.generation_seq ?? 0;
+      const cachedSeq = state.prGuidesById[pr.id]?.generation_seq ?? 0;
       if (latest <= cachedSeq) continue;
       if (state.prGuideLoadsInFlightById[pr.id]) continue;
-      const digest = JSON.stringify(pr);
-      const key = `${digest}\u0000${latest}`;
-      if (attempts.get(pr.id) === key) continue;
-      attempts.set(pr.id, key);
-      void enqueueGuideLoad(pr.id, false);
+      const entry = attempts.get(pr.id);
+      // A newer advertisement always interrupts the old backoff; the same advertisement is
+      // either in flight, backing off, or capped — only manual refresh restarts a capped one.
+      if (entry && entry.advertisedSeq >= latest) {
+        if (entry.retryTimer === null && !state.prGuideLoadsInFlightById[pr.id] && entry.failures === 0) continue;
+        if (entry.advertisedSeq === latest) continue;
+      }
+      chase(pr.id, latest);
+    }
+    // Attempt state never outlives the PR it belongs to.
+    for (const key of [...attempts.keys()]) {
+      if (!state.forgePrs.some((pr) => pr.id === key)) {
+        const entry = attempts.get(key);
+        if (entry?.retryTimer) clearTimeout(entry.retryTimer);
+        attempts.delete(key);
+      }
     }
   }, [state.connectionMode, state.forgePrs, state.prGuidesById, state.prGuideLoadsInFlightById, enqueueGuideLoad]);
 

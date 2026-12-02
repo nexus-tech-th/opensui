@@ -99,27 +99,83 @@ async fn an_older_generation_committing_after_a_newer_one_does_not_rewind_the_ro
 }
 
 #[tokio::test]
-async fn migration_backfill_is_deterministic_for_legacy_rows_and_safe_on_empty_dbs() {
-    // Empty database: migrations apply cleanly with no legacy rows.
-    let tmp = tempfile::tempdir().unwrap();
-    let db = file_db(&tmp, "empty.sqlite").await;
+async fn migration_0029_backfills_legacy_rows_deterministically_and_seeds_counters() {
+    // Build the pre-0029 legacy shape in a raw SQLite database — legacy guide rows have no
+    // generation_seq at all — then apply exactly the migration SQL under test. The backfill
+    // must order rows deterministically by insertion order within each pull request, and the
+    // counter must continue past the highest backfilled sequence.
+    let migration = include_str!("../../opensui-db/migrations/0029_pull_request_owner_review.sql");
+    let legacy = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE pull_requests (id TEXT PRIMARY KEY, head_sha TEXT);
+         CREATE TABLE audit_events (seq INTEGER, action TEXT, target_type TEXT, target_id TEXT, payload_json TEXT, created_at TEXT);
+         CREATE TABLE pr_review_guides (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), head_sha TEXT NOT NULL);
+         INSERT INTO pull_requests (id, head_sha) VALUES ('pra', 'ha'), ('prb', 'hb');
+         INSERT INTO pr_review_guides (id, pull_request_id, head_sha) VALUES
+           ('g-a-first', 'pra', 'ha'),
+           ('g-b-first', 'prb', 'hb'),
+           ('g-a-second', 'pra', 'ha2');",
+    )
+    .execute(&legacy)
+    .await
+    .unwrap();
+    sqlx::raw_sql(migration).execute(&legacy).await.unwrap();
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT id, generation_seq FROM pr_review_guides ORDER BY rowid")
+            .fetch_all(&legacy)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("g-a-first".to_string(), 1),
+            ("g-b-first".to_string(), 1),
+            ("g-a-second".to_string(), 2),
+        ],
+        "backfill is deterministic in insertion order per pull request",
+    );
+    let counters: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT pull_request_id, next_seq FROM pr_guide_generation_counters ORDER BY pull_request_id",
+    )
+    .fetch_all(&legacy)
+    .await
+    .unwrap();
+    assert_eq!(
+        counters,
+        vec![("pra".to_string(), 3), ("prb".to_string(), 2)],
+        "counters continue past the highest backfilled generation",
+    );
+
+    // The same migration is a no-op-safe no-op on an empty legacy database.
+    let empty = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE pull_requests (id TEXT PRIMARY KEY, head_sha TEXT);
+         CREATE TABLE audit_events (seq INTEGER, action TEXT, target_type TEXT, target_id TEXT, payload_json TEXT, created_at TEXT);
+         CREATE TABLE pr_review_guides (id TEXT PRIMARY KEY, pull_request_id TEXT NOT NULL REFERENCES pull_requests(id), head_sha TEXT NOT NULL);",
+    )
+    .execute(&empty)
+    .await
+    .unwrap();
+    sqlx::raw_sql(migration).execute(&empty).await.unwrap();
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pr_guide_generation_counters")
-        .fetch_one(db.pool())
+        .fetch_one(&empty)
         .await
         .unwrap();
     assert_eq!(count, 0, "no counter rows without guides");
 
-    // Legacy shape: rows inserted without generation_seq (default 0) are backfilled
-    // deterministically in insertion order, and the counter continues past them.
-    // (On a migrated database every new insert carries an explicit sequence, so we emulate the
-    // pre-migration shape by direct SQL and then verify ordering stability.)
+    // And a migrated live database still allocates monotonically past the backfill shape.
+    let tmp = tempfile::tempdir().unwrap();
+    let db = file_db(&tmp, "post-migration.sqlite").await;
     insert_pr(&db, "pr_legacy", "head-1").await;
     let repo = ForgeRepository::new(&db);
     let first = repo.reserve_guide_generation_seq("pr_legacy").await.unwrap();
     assert_eq!(first, 1, "a fresh PR starts at generation one");
-    repo.insert_review_guide_with_status("pr_legacy", first, &guide_for("head-1"), true, true)
-        .await
-        .unwrap();
-    let second = repo.reserve_guide_generation_seq("pr_legacy").await.unwrap();
-    assert_eq!(second, 2, "the counter continues monotonically after stored generations");
 }

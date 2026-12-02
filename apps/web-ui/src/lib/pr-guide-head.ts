@@ -20,13 +20,13 @@ function seqOf(guide: SeqCarrying): number {
  *   harmless rewrite of the same generation).
  * - A cached guide that matches the canonical PR head is NEVER replaced by a guide for a
  *   different head, no matter how new: evidence for the wrong head is not an improvement.
- *
- * Documented edge (fail-closed, deliberate): a cached WRONG-head generation with a higher
- * sequence is likewise not displaced by current-head evidence carrying a lower sequence —
- * the sequence comparison wins once neither copy is canonical-protected. This is fail-closed
- * by choice: sequence regression is the one unforgivable outcome (it silently rewinds the
- * server's ordering), while a wrong-head cache is always surfaced honestly by the staleness
- * UI and healed by the next advertised generation, which is monotonic and therefore newer.
+ * - Head relevance ranks ahead of sequence: a guide whose head equals the canonical PR head
+ *   ALWAYS replaces a cached guide for a different head, even with a lower sequence. This is
+ *   safe because the server only ever serves current-head evidence and the decision
+ *   transaction verifies the generation's head, so "current head" is never a downgrade in
+ *   correctness — and it guarantees Refresh PR + guide can always recover from a wrong-head
+ *   cache instead of being stranded behind a higher wrong-head sequence. Within the same
+ *   head the sequence ordering still applies strictly and never rewinds.
  * - Otherwise the newer generation wins, so healed current-head evidence displaces a stale
  *   cached copy.
  */
@@ -41,6 +41,8 @@ export function shouldReplaceCachedGuide(
   const sameHead = Boolean(incoming.head_sha) && incoming.head_sha === cached.head_sha;
   if (sameHead) return incomingSeq >= cachedSeq;
   const cachedIsCanonical = verifiableHeadsMatch(cached.head_sha, canonicalHead);
-  if (cachedIsCanonical && !verifiableHeadsMatch(incoming.head_sha, canonicalHead)) return false;
+  const incomingIsCanonical = verifiableHeadsMatch(incoming.head_sha, canonicalHead);
+  if (cachedIsCanonical && !incomingIsCanonical) return false;
+  if (incomingIsCanonical && !cachedIsCanonical) return true;
   return incomingSeq >= cachedSeq;
 }

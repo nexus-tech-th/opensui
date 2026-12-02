@@ -72,6 +72,18 @@ describe('guide evidence acceptance rule', () => {
     expect(shouldReplaceCachedGuide(cachedOldHead, healed, 'head-live-8')).toBe(true);
   });
 
+  it('ranks head relevance ahead of sequence so manual refresh can always recover', () => {
+    // The documented wrong-head/high-seq state: cached generation 9 for the wrong head,
+    // server offering current-head generation 8. Head correctness always wins…
+    const cachedWrongHead = seq(9, 'head-live-7');
+    const currentHeadOlder = seq(8, 'head-live-8');
+    expect(shouldReplaceCachedGuide(cachedWrongHead, currentHeadOlder, 'head-live-8')).toBe(true);
+    // …but within the same head sequence ordering never rewinds.
+    expect(shouldReplaceCachedGuide(seq(9, 'head-live-8'), seq(8, 'head-live-8'), 'head-live-8')).toBe(false);
+    // …and a canonical cached guide is still never displaced by wrong-head evidence.
+    expect(shouldReplaceCachedGuide(seq(1, 'head-live-8'), seq(9, 'head-live-7'), 'head-live-8')).toBe(false);
+  });
+
   it('ignores wall-clock ordering entirely: a clock regression cannot reorder evidence', () => {
     // Sequence is the only ordering input; identical instants or regressed clocks are irrelevant.
     expect(shouldReplaceCachedGuide(seq(2), seq(3), 'head-live-8')).toBe(true);
@@ -118,30 +130,48 @@ describe('server-advertised invalidation in the workspace', () => {
     expect(daemon.callsTo('GET', GUIDE_PATH).length).toBe(1);
   });
 
-  it('retries a failed advertised generation once per later canonical summary and converges', async () => {
+  it('recovers from one transient failure on an unchanged canonical summary via bounded backoff', async () => {
     setupLive(6);
     let calls = 0;
     daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(null, 500); });
     const harness = renderWithWorkspace(<div />);
     await act(async () => { await ticks(14); });
     expect(calls).toBe(1);
-    // An unchanged canonical summary never refires, no matter how many renders pass: no loop.
-    await act(async () => { await ticks(20); });
-    await act(async () => harness.value().refreshWorkspace());
-    await act(async () => { await ticks(20); });
+    // No refire inside the backoff window even though nothing about the summary ever changes…
+    await act(async () => { await ticks(10); });
     expect(calls).toBe(1);
-    // A later canonical summary (any real snapshot change) permits exactly one retry, and the
-    // recovered server now converges the cache.
+    // …then the server recovers and the scheduled retry converges the cache on its own.
     daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(guideAtHead('head-live-8', 'Recovered generation six', 6)); });
-    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 6, checks_state: 'failing' } as never)];
-    await act(async () => harness.value().refreshWorkspace());
-    await act(async () => { await ticks(20); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 2700)); });
+    await act(async () => { await ticks(10); });
     expect(calls).toBe(2);
     expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(6);
     // Converged: nothing further fires.
     await act(async () => { await ticks(16); });
     expect(calls).toBe(2);
-  });
+  }, 15000);
+
+  it('stops after the backoff cap and resumes only when a newer generation is advertised', async () => {
+    setupLive(6);
+    let calls = 0;
+    daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(null, 500); });
+    const harness = renderWithWorkspace(<div />);
+    await act(async () => { await ticks(14); });
+    expect(calls).toBe(1);
+    // First backoff retry fires and fails; no further automatic attempts inside this window.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 2700)); });
+    await act(async () => { await ticks(10); });
+    expect(calls).toBe(2);
+    // The server finally heals only for a NEWER advertised generation: it is fetched again.
+    daemon.on(`GET ${GUIDE_PATH}`, () => { calls += 1; return json(guideAtHead('head-live-8', 'Generation seven', 7)); });
+    daemon.data.forgePrs = [pullRequest({ head_sha: 'head-live-8', latest_guide_seq: 7 } as never)];
+    await act(async () => harness.value().refreshWorkspace());
+    await act(async () => { await ticks(14); });
+    expect(calls).toBe(3);
+    expect(harness.value().state.prGuidesById[PR_ID]?.generation_seq).toBe(7);
+    await act(async () => { await ticks(14); });
+    expect(calls).toBe(3);
+  }, 15000);
 
   it('keeps stale previous-head evidence honest instead of overwriting it with nothing', async () => {
     // A cached guide for the previous head must survive when the advertised generation cannot
