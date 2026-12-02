@@ -40,6 +40,9 @@ pub(crate) struct DelegatedNodeSpawn {
     pub repo_key: String,
     pub lock_holder: String,
     pub normalized_lock_paths: Vec<String>,
+    /// RAII owner of the temporary target-path hold: armed from acquisition until the
+    /// post-commit rekey, so a dropped or panicking driver future can never leak it.
+    pub lock_guard: Option<crate::orchestrator::PathLockGuard>,
 }
 
 const WAITING_HUMAN_RESUME_NOTE: &str = "WAITING_HUMAN gates are bound to exactly one durable attention item; resume reconciles an existing resolution at most once and leaves unresolved gates waiting.";
@@ -2022,6 +2025,11 @@ impl OrchestratorEngine {
                             opensui_missions::driver::normalize_target_lock_paths(&request.target_paths);
                         self.path_locks()
                             .acquire(&repo_key, &step.step_key, &normalized_lock_paths)?;
+                        let lock_guard = crate::orchestrator::PathLockGuard::arm(
+                            self.path_locks().clone(),
+                            repo_key.clone(),
+                            step.step_key.clone(),
+                        );
                         delegated_spawn_plan = Some(DelegatedNodeSpawn {
                             parent_thread_id: thread.id.clone(),
                             child_thread_id,
@@ -2029,6 +2037,7 @@ impl OrchestratorEngine {
                             repo_key,
                             lock_holder: step.step_key.clone(),
                             normalized_lock_paths,
+                            lock_guard: Some(lock_guard),
                         });
                         outcome_success = true;
                         PlaybookStepOutcome::Completed {
@@ -2061,9 +2070,6 @@ impl OrchestratorEngine {
                     // without committing any run or node state. The newer owner or
                     // recovery classifies the interrupted node honestly.
                     if matches!(error, EngineError::DriverLeaseLost) {
-                        if let Some(spawn) = delegated_spawn_plan.as_ref() {
-                            self.path_locks().release(&spawn.repo_key, &spawn.lock_holder);
-                        }
                         return Err(error);
                     }
                     // Every other post-claim setup/execution error crosses the same
@@ -2071,9 +2077,6 @@ impl OrchestratorEngine {
                     // have partially run; either way the durable node must not be
                     // stranded RUNNING.
                     let reason = error.to_string();
-                    if let Some(spawn) = delegated_spawn_plan.take() {
-                        self.path_locks().release(&spawn.repo_key, &spawn.lock_holder);
-                    }
                     (
                         PlaybookStepOutcome::Failed {
                             error: reason,
@@ -2085,6 +2088,26 @@ impl OrchestratorEngine {
                 }
             };
 
+            // Canonical spawn ordering: when this step publishes a delegated child, the
+            // child slot's delegated_driver mutex is held across the fenced commit and
+            // the entire post-commit setup (projections, lineage, rekey, broadcast).
+            // drive_delegated_child takes the same mutex, so no worker can start the
+            // child — even though its runnable START_TURN is committed — until setup is
+            // complete. Lock order: this mutex is always taken BEFORE the path-lock
+            // registry, matching both canonical spawning and drive_delegated_child, so
+            // no inversion exists. Nothing here awaits child progress while holding it.
+            // The guard is RAII: every error path and driver drop releases it.
+            let setup_slot;
+            let setup_guard = if outcome_success {
+                if let Some(spawn) = delegated_spawn_plan.as_ref() {
+                    setup_slot = self.turn_slot(&spawn.child_thread_id);
+                    Some(setup_slot.delegated_driver.lock().await)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let commit = match self
                 .commit_playbook_step_result(
                     &step,
@@ -2099,17 +2122,29 @@ impl OrchestratorEngine {
             {
                 Ok(commit) => commit,
                 Err(error) => {
-                    if let Some(spawn) = delegated_spawn_plan.as_ref() {
-                        self.path_locks().release(&spawn.repo_key, &spawn.lock_holder);
-                    }
                     return Err(error);
                 }
             };
+            // Test hook: deterministic pause in the post-commit window (never installed
+            // in production). The pause happens while the setup mutex is held, so a test
+            // can prove the committed child cannot run until setup completes.
+            if commit.spawned_delegation.is_some() {
+                if let Some(hook) = self.playbook_setup_test_hook(&step.run_id) {
+                    hook.entered.notify_one();
+                    hook.release.notified().await;
+                }
+            }
             // Post-commit delegated-spawn actions, mirroring canonical spawning: the
-            // waiting/event/audit projections, teammate lineage propagation, path-lock
-            // rekeying, and the DelegationUpdated broadcast. Projection failures are
-            // best-effort here: the node and spawn committed atomically, and the
-            // canonical interrupted-setup recovery paths own any incomplete projection.
+            // waiting projections, teammate lineage propagation, path-lock rekeying,
+            // and the DelegationUpdated broadcast. The delegation.created event and the
+            // delegate.create audit record were written inside the fenced commit
+            // transaction itself, so they exist exactly once iff the node committed.
+            // The waiting projection remains post-commit by design: if it is lost to a
+            // crash here, the child still completes and its terminal wake rewrites the
+            // parent state — the canonical recovery semantics.
+            let temp_lock_guard = delegated_spawn_plan
+                .as_mut()
+                .and_then(|sp| sp.lock_guard.take());
             if let Some(outcome) = &commit.spawned_delegation {
             if let Some(spawn) = delegated_spawn_plan.as_ref() {
                 if let Err(error) = self
@@ -2118,13 +2153,14 @@ impl OrchestratorEngine {
                         &spawn.request,
                         outcome.child_ceiling,
                         None,
+                        false,
                     )
                     .await
                 {
                     tracing::warn!(
                         run_id = %step.run_id,
                         error = %self.redaction().redact_text(&error.to_string()),
-                        "playbook delegated spawn projections incomplete; recovery owns the rest"
+                        "playbook delegated waiting projection incomplete; the child terminal wake rewrites the parent state"
                     );
                 }
                 // Teammate lineage propagation (in-memory anti-loop causation).
@@ -2143,7 +2179,12 @@ impl OrchestratorEngine {
                 }
                 // Re-key the target-path lock from the temporary holder to the durable
                 // task id; the outbox-driven child's terminal finalizer owns release.
+                // drive_delegated_child re-acquires under the task id when the child
+                // runs, so the temporary hold can be dropped before rekeying.
                 self.path_locks().release(&spawn.repo_key, &spawn.lock_holder);
+                if let Some(guard) = temp_lock_guard {
+                    guard.disarm();
+                }
                 if let Err(error) = self.path_locks().acquire(
                     &spawn.repo_key,
                     &outcome.task.id,
@@ -2163,6 +2204,12 @@ impl OrchestratorEngine {
                 // The step committed without publishing a spawn (already-applied
                 // redelivery or a non-success outcome): release the temporary hold.
                 self.path_locks().release(&spawn.repo_key, &spawn.lock_holder);
+            }
+            drop(setup_guard);
+            if commit.spawned_delegation.is_some() {
+                if let Some(hook) = self.playbook_setup_test_hook(&step.run_id) {
+                    hook.finished.notify_one();
+                }
             }
             run = commit.run;
             for item in commit.created_attention_items {
@@ -2369,6 +2416,44 @@ impl OrchestratorEngine {
                 )
                 .await?;
             if outcome.freshly_published {
+                // The delegation.created event and the delegate.create audit record are
+                // written inside this same fenced transaction: they exist exactly once
+                // if and only if the node result commits, and never without it. Only
+                // the waiting-state projection is post-commit (canonical semantics).
+                self.db()
+                    .append_event_in_transaction(
+                        &mut tx,
+                        Some(&outcome.parent_thread_id),
+                        "delegation.created",
+                        json!({
+                            "task_id": outcome.task.id,
+                            "child_thread_id": outcome.child_thread_id,
+                            "provider": outcome.task.provider,
+                            "model": outcome.task.model,
+                            "isolation": spawn.request.isolation.as_str(),
+                            "worktree_path": null,
+                        }),
+                    )
+                    .await?;
+                self.audit()
+                    .record_in_transaction(
+                        &mut tx,
+                        "agent",
+                        &outcome.agent_id,
+                        "delegate.create",
+                        Some("delegated_task"),
+                        Some(&outcome.task.id),
+                        Some(&outcome.parent_thread_id),
+                        Some(&outcome.agent_id),
+                        json!({
+                            "child_thread_id": outcome.child_thread_id,
+                            "provider": outcome.task.provider,
+                            "model": outcome.task.model,
+                            "ceiling": outcome.child_ceiling.as_str(),
+                            "target_paths": spawn.request.target_paths,
+                        }),
+                    )
+                    .await?;
                 spawn_outcome = Some(outcome);
             }
         }

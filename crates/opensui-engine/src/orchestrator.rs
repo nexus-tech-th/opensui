@@ -558,7 +558,20 @@ pub(crate) struct PathLockGuard {
 }
 
 impl PathLockGuard {
-    fn disarm(mut self) {
+    pub(crate) fn arm(
+        registry: TargetPathLockRegistry,
+        repo_key: String,
+        holder: String,
+    ) -> Self {
+        Self {
+            registry,
+            repo_key,
+            holder,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(mut self) {
         self.armed = false;
     }
 }
@@ -571,9 +584,19 @@ impl Drop for PathLockGuard {
     }
 }
 
+/// Deterministic test hook for the playbook delegated-spawn post-commit window:
+/// the driver pauses after the fenced commit until the test releases it, letting
+/// tests prove the child cannot run before setup completes. Same shape as
+/// `GuardCleanupTestHook`.
+pub struct PlaybookSetupTestHook {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    pub finished: tokio::sync::Notify,
+}
+
 pub(crate) struct TurnSlot {
     pub lease: Arc<tokio::sync::Mutex<()>>,
-    delegated_driver: tokio::sync::Mutex<()>,
+    pub(crate) delegated_driver: tokio::sync::Mutex<()>,
     pub cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     /// Monotonic turn generation counter used to fence async drop-cleanup tasks so a stale
     /// aborted turn can never overwrite a replacement turn's `WorkState`.
@@ -599,6 +622,7 @@ pub struct OrchestratorEngine {
     lose_next_turn_commit_ack: AtomicBool,
     #[cfg(test)]
     guard_cleanup_test_hooks: std::sync::Mutex<HashMap<String, Arc<GuardCleanupTestHook>>>,
+    playbook_setup_test_hooks: std::sync::Mutex<HashMap<String, Arc<PlaybookSetupTestHook>>>,
     db: Database,
     providers: ProviderRegistry,
     worktrees: WorktreeManager,
@@ -1186,6 +1210,7 @@ impl OrchestratorEngine {
             lose_next_turn_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
             guard_cleanup_test_hooks: std::sync::Mutex::new(HashMap::new()),
+            playbook_setup_test_hooks: std::sync::Mutex::new(HashMap::new()),
             mission_repo: MissionRepository::from_database(&db),
             quota_repo: QuotaRepository::new(db.clone()),
             router_repo: RouterRepository::new(db.clone()),
@@ -1532,6 +1557,33 @@ impl OrchestratorEngine {
         }
         tx.commit().await?;
         Ok(terminal)
+    }
+
+    /// Test-only: install a deterministic pause hook for the playbook delegated-spawn
+    /// post-commit window of the given run. Integration tests drive the pause through
+    /// the returned notifies; production never installs one.
+    pub fn install_playbook_setup_test_hook(&self, run_id: &str) -> Arc<PlaybookSetupTestHook> {
+        let hook = Arc::new(PlaybookSetupTestHook {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            finished: tokio::sync::Notify::new(),
+        });
+        self.playbook_setup_test_hooks
+            .lock()
+            .expect("playbook setup hooks lock")
+            .insert(run_id.to_string(), hook.clone());
+        hook
+    }
+
+    pub(crate) fn playbook_setup_test_hook(
+        &self,
+        run_id: &str,
+    ) -> Option<Arc<PlaybookSetupTestHook>> {
+        self.playbook_setup_test_hooks
+            .lock()
+            .expect("playbook setup hooks lock")
+            .get(run_id)
+            .cloned()
     }
 
     #[cfg(test)]
@@ -5527,6 +5579,7 @@ impl OrchestratorEngine {
         req: &DelegateTaskRequest,
         child_ceiling: opensui_protocol::AccessPolicy,
         worktree_path: Option<&str>,
+        include_event_audit: bool,
     ) -> EngineResult<()> {
         let target = outcome.task.clone();
         self.db
@@ -5538,38 +5591,40 @@ impl OrchestratorEngine {
             &outcome.parent_thread_id,
         )
         .await?;
-        self.db
-            .append_event(
-                Some(&outcome.parent_thread_id),
-                "delegation.created",
-                json!({
-                    "task_id": outcome.task.id,
-                    "child_thread_id": outcome.child_thread_id,
-                    "provider": target.provider,
-                    "model": target.model,
-                    "isolation": req.isolation.as_str(),
-                    "worktree_path": worktree_path,
-                }),
-            )
-            .await?;
-        self.audit
-            .record(
-                "agent",
-                &outcome.agent_id,
-                "delegate.create",
-                Some("delegated_task"),
-                Some(&outcome.task.id),
-                Some(&outcome.parent_thread_id),
-                Some(&outcome.agent_id),
-                json!({
-                    "child_thread_id": outcome.child_thread_id,
-                    "provider": target.provider,
-                    "model": target.model,
-                    "ceiling": child_ceiling.as_str(),
-                    "target_paths": req.target_paths,
-                }),
-            )
-            .await?;
+        if include_event_audit {
+            self.db
+                .append_event(
+                    Some(&outcome.parent_thread_id),
+                    "delegation.created",
+                    json!({
+                        "task_id": outcome.task.id,
+                        "child_thread_id": outcome.child_thread_id,
+                        "provider": target.provider,
+                        "model": target.model,
+                        "isolation": req.isolation.as_str(),
+                        "worktree_path": worktree_path,
+                    }),
+                )
+                .await?;
+            self.audit
+                .record(
+                    "agent",
+                    &outcome.agent_id,
+                    "delegate.create",
+                    Some("delegated_task"),
+                    Some(&outcome.task.id),
+                    Some(&outcome.parent_thread_id),
+                    Some(&outcome.agent_id),
+                    json!({
+                        "child_thread_id": outcome.child_thread_id,
+                        "provider": target.provider,
+                        "model": target.model,
+                        "ceiling": child_ceiling.as_str(),
+                        "target_paths": req.target_paths,
+                    }),
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -5748,7 +5803,7 @@ impl OrchestratorEngine {
         }
         let task = outcome.task.clone();
 
-        self.finalize_delegation_spawn_projections(&outcome, &req, child_ceiling, worktree_path.as_deref())
+        self.finalize_delegation_spawn_projections(&outcome, &req, child_ceiling, worktree_path.as_deref(), true)
             .await?;
 
         // ---- Remaining post-commit actions (in-memory or external) ----

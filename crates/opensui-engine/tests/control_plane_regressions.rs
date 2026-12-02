@@ -4862,3 +4862,303 @@ async fn delegated_node_crash_midflight_is_crash_consistent() {
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Round 19: setup-mutex ordering, in-transaction event/audit, RAII path hold.
+// ---------------------------------------------------------------------------
+
+async fn start_gate_delegated_run(
+    engine: &Arc<OrchestratorEngine>,
+    db: &Database,
+    tmp: &tempfile::TempDir,
+    slug: &str,
+) -> (String, String, opensui_protocol::Thread) {
+    let agent = create_gate_operator(engine, tmp, &format!("{slug}-operator")).await;
+    let parent = db
+        .create_thread(
+            &agent,
+            None,
+            RelationshipToParent::Root,
+            "playbook parent",
+            RuntimeInstructionsProfile::Orchestrator,
+            AccessPolicy::AskFirst,
+            "mock",
+            "mock-model",
+            "high",
+            Some(tmp.path().to_string_lossy().as_ref()),
+            Some(tmp.path().to_string_lossy().as_ref()),
+            None,
+        )
+        .await
+        .unwrap();
+    let playbook = engine
+        .create_playbook(slug, slug, "# probe\n")
+        .await
+        .unwrap();
+    let run = engine
+        .run_playbook(&playbook.id, &json!({
+            "ir": gate_then_delegated_ir(&playbook.id),
+            "agent_id": agent,
+            "thread_id": parent.id,
+            "repo_path": tmp.path(),
+        }))
+        .await
+        .unwrap();
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    let attention: String = sqlx::query_scalar(
+        "SELECT attention_item_id FROM playbook_gate_instances WHERE run_id=?",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    engine
+        .resolve_playbook_gate_attention(&attention, &json!({"choice":"Approve"}), "opensui-owner")
+        .await
+        .unwrap();
+    (run_id, agent, parent)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_child_cannot_run_before_playbook_setup_completes() {
+    // Round-19 major: the committed child's runnable START_TURN must not execute
+    // until the driver's post-commit setup finishes. The test pauses the driver in
+    // the post-commit window through the deterministic Notify hook — no sleeps.
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let (run_id, _agent, parent) = start_gate_delegated_run(&engine, &db, &tmp, "r19-setup-order").await;
+    let hook = engine.install_playbook_setup_test_hook(&run_id);
+
+    let effect_id: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING' AND json_extract(payload_json,'$.run_id')=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&effect_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let driver_engine = engine.clone();
+    let driver = tokio::spawn(async move { driver_engine.run_claimed_outbox_effect(&claim).await });
+
+    // The driver commits the spawn atomically, then pauses inside the setup mutex.
+    hook.entered.notified().await;
+    let (task_id, child_thread_id): (String, String) = sqlx::query_as(
+        "SELECT id, child_thread_id FROM delegated_tasks WHERE parent_thread_id=?",
+    )
+    .bind(&parent.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+
+    // While the driver is paused, a worker claiming the committed START_TURN through
+    // the real dispatcher path cannot run the child: drive_delegated_child blocks on
+    // the same mutex the driver holds.
+    let start_id: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind='START_TURN' AND json_extract(payload_json,'$.delegated_task_id')=?",
+    )
+    .bind(&task_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&start_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let start_claim = db.claim_due_outbox_by_id(&start_id).await.unwrap().unwrap();
+    let worker_engine = engine.clone();
+    let worker = tokio::spawn(async move { worker_engine.run_claimed_outbox_effect(&start_claim).await });
+    let blocked = tokio::time::timeout(std::time::Duration::from_millis(300), worker).await;
+    assert!(blocked.is_err(), "the child must not run while the driver holds the setup mutex");
+    let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thread_messages WHERE thread_id=?")
+        .bind(&child_thread_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(messages, 0, "no child turn may start during the setup window");
+
+    // Release the driver: setup completes (projections, lineage — inside the guarded
+    // region so strictly before the child can run — rekey, broadcast), then the
+    // blocked worker proceeds.
+    hook.release.notify_one();
+    hook.finished.notified().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), driver).await;
+
+    // Drive any remaining outbox work to convergence: the child runs, completes, and
+    // the parent wake rewrites the waiting projection.
+    for _ in 0..200 {
+        let pending: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM outbox_effects WHERE status='PENDING' AND run_after < '2100-01-01T00:00:00Z'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        let mut parent_state: String = sqlx::query_scalar("SELECT work_state FROM threads WHERE id=?")
+            .bind(&parent.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let task_state: String = sqlx::query_scalar("SELECT work_state FROM delegated_tasks WHERE id=?")
+            .bind(&task_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        if parent_state != "waiting_for_children" && task_state != "working" {
+            break;
+        }
+        if pending.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            continue;
+        }
+        for id in pending {
+            sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+                .bind(&id)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            if let Some(claim) = db.claim_due_outbox_by_id(&id).await.unwrap() {
+                let _ = engine.run_claimed_outbox_effect(&claim).await;
+            }
+        }
+        parent_state = sqlx::query_scalar("SELECT work_state FROM threads WHERE id=?")
+            .bind(&parent.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        if parent_state != "waiting_for_children" {
+            let task_state2: String = sqlx::query_scalar("SELECT work_state FROM delegated_tasks WHERE id=?")
+                .bind(&task_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            if task_state2 != "working" {
+                break;
+            }
+        }
+    }
+    let parent_state: String = sqlx::query_scalar("SELECT work_state FROM threads WHERE id=?")
+        .bind(&parent.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_ne!(
+        parent_state, "waiting_for_children",
+        "the parent must never be stuck waiting after the child finishes"
+    );
+    let agent_status: String = sqlx::query_scalar(
+        "SELECT a.status FROM agents a JOIN threads t ON t.agent_id=a.id WHERE t.id=?",
+    )
+    .bind(&parent.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_ne!(agent_status, "waiting_for_children", "the agent must not be stuck waiting either");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_spawn_event_and_audit_survive_interrupted_projection() {
+    // Round-19 minor: the delegation.created event and delegate.create audit record
+    // are written inside the fenced commit transaction, so interrupting the
+    // post-commit waiting projection cannot lose them.
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let (run_id, _agent, parent) = start_gate_delegated_run(&engine, &db, &tmp, "r19-event-atomic").await;
+    sqlx::query("CREATE TRIGGER interrupt_projection BEFORE UPDATE OF work_state ON threads
+                 WHEN NEW.work_state='waiting_for_children' BEGIN SELECT RAISE(ABORT, 'projection interrupted'); END")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let effect_id: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING' AND json_extract(payload_json,'$.run_id')=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&effect_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let _ = engine.run_claimed_outbox_effect(&claim).await;
+    sqlx::query("DROP TRIGGER interrupt_projection")
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM orchestration_events WHERE event_type='delegation.created' AND thread_id=?",
+    )
+    .bind(&parent.id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(events, 1, "the delegation.created event commits with the node result even when the projection is interrupted");
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action='delegate.create'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(audits, 1, "the delegate.create audit record commits with the node result exactly once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_driver_releases_temporary_path_hold() {
+    // Round-19 minor: aborting the driver in the post-commit window must release the
+    // temporary target-path hold through RAII — a fresh canonical delegation can
+    // acquire the repo lock afterwards.
+    let tmp = tempfile::tempdir().unwrap();
+    let (engine, db) = engine_file_fixture(&tmp).await;
+    let (run_id, _agent, parent) = start_gate_delegated_run(&engine, &db, &tmp, "r19-hold-release").await;
+    let hook = engine.install_playbook_setup_test_hook(&run_id);
+    let effect_id: String = sqlx::query_scalar(
+        "SELECT id FROM outbox_effects WHERE kind='PLAYBOOK_ADVANCE' AND status='PENDING' AND json_extract(payload_json,'$.run_id')=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&run_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE outbox_effects SET run_after='2000-01-01T00:00:00Z' WHERE id=?")
+        .bind(&effect_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let claim = db.claim_due_outbox_by_id(&effect_id).await.unwrap().unwrap();
+    let driver_engine = engine.clone();
+    let driver = tokio::spawn(async move { driver_engine.run_claimed_outbox_effect(&claim).await });
+    hook.entered.notified().await;
+    // Abort inside the post-commit window: the RAII guard inside the dropped future
+    // must release the temporary repo-wide hold.
+    driver.abort();
+    let _ = driver.await;
+
+    let req = opensui_protocol::DelegateTaskRequest {
+        client_request_id: Some("r19-canonical-probe".into()),
+        title: "canonical probe".into(),
+        task: "prove the lock is free".into(),
+        role: opensui_protocol::DelegationRole::General,
+        target: None,
+        isolation: opensui_protocol::IsolationMode::Shared,
+        base_ref: None,
+        target_paths: vec![],
+        verify_command: None,
+        max_retries: 0,
+        requested_access_policy: None,
+        output_schema: None,
+        mode: opensui_protocol::DelegationMode::Async,
+    };
+    let spawned = engine.spawn_delegated_task(&parent.id, req).await;
+    assert!(
+        spawned.is_ok(),
+        "a fresh canonical delegation must acquire the repo lock after the abort: {:?}",
+        spawned.err().map(|e| e.to_string())
+    );
+}
