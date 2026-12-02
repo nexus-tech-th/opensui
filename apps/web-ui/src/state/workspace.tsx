@@ -493,6 +493,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const hydrationActiveRef = useRef(0);
   const activeHydrationEpochRef = useRef<number | null>(null);
   const boundaryHydrationQueuedRef = useRef(false);
+  const signOutRecoveryRef = useRef<Promise<boolean> | null>(null);
   const hydrateWorkspace = useCallback(async () => {
     hydrateRunRef.current += 1;
     const run = hydrateRunRef.current;
@@ -972,7 +973,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       // The recovery is its own serialized auth transition in the accepted world: a later
       // unlock queues behind it (never overwritten by its snapshot), a further boundary cancels
       // it cooperatively, and it is counted as in-flight auth work.
+      const existingRecovery = signOutRecoveryRef.current;
+      if (existingRecovery) return existingRecovery;
+      const recoveryPromise = (async () => {
       let revoked = firstRevocationConfirmed;
+      let recoveryRevokedBy401 = false;
       let recoveryNotified = false;
       const noticeFor = (confirmed: boolean): [string, 'success' | 'error'] => confirmed
         ? ['The daemon changed while signing out. You are signed out of the current daemon.', 'success']
@@ -989,7 +994,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
               // A 401 proves no valid credential remains in this world: the browser would have
               // attached any still-valid cookie automatically — honestly signed out. A 403
               // csrf_required means the server never processed it: not confirmed.
-              revoked = retryError instanceof ApiError && retryError.status === 401;
+              recoveryRevokedBy401 = retryError instanceof ApiError && retryError.status === 401;
+              revoked = recoveryRevokedBy401;
             }
           }
           if (dead()) throw new WorldMismatchError();
@@ -1007,13 +1013,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         });
       } catch (recoveryError) {
         if (!(recoveryError instanceof WorldMismatchError)) throw recoveryError;
-        // A further boundary cancelled the recovery itself: one honest notice, nothing else.
+        // A further boundary cancelled the recovery itself. A 401 observed in the older
+        // world is not proof about this newest world, so downgrade that one proof class to
+        // the honest unconfirmed copy; a successful revocation remains confirmed. Either way
+        // this recovery emits exactly one notice.
+        const confirmed = recoveryRevokedBy401 ? false : revoked;
         if (!recoveryNotified) {
-          const [copy, tone] = noticeFor(revoked);
+          const [copy, tone] = noticeFor(confirmed);
           notify(copy, tone);
         }
-        return revoked;
+        return confirmed;
       }
+      })();
+      signOutRecoveryRef.current = recoveryPromise;
+      const clearRecovery = () => {
+        if (signOutRecoveryRef.current === recoveryPromise) signOutRecoveryRef.current = null;
+      };
+      void recoveryPromise.then(clearRecovery, clearRecovery);
+      return recoveryPromise;
     }
   }, [fail, notify, serializeAuthTransition]);
 
