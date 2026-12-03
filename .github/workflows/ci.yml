@@ -200,6 +200,8 @@ jobs:
         run: pnpm --dir apps/web-ui exec playwright-core install --with-deps chromium-headless-shell
 
       - name: Run installer and first-run smoke test
+        # The script bounds every step itself; this is a second guard against a hang.
+        timeout-minutes: 10
         run: scripts/ci/smoke.sh
 
       - name: Upload smoke artifacts

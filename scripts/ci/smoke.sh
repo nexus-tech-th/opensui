@@ -42,22 +42,57 @@ with socket.socket() as sock:
 PY
 }
 
-wait_for_http() {
-    local url=$1
-    local description=$2
-    local pid=${3:-}
-    local ready=false
-    for ((attempt = 0; attempt < 200; attempt++)); do
-        if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
-            fail "$description exited before becoming ready"
-        fi
-        if curl -fsS --max-time 1 "$url" >/dev/null 2>&1; then
-            ready=true
-            break
-        fi
-        sleep 0.05
+# Every network call and child command below is time-bounded, so a stalled daemon, server,
+# installer or browser fails this script in minutes instead of burning the CI job timeout.
+CURL_LIMITS=(--connect-timeout 5 --max-time 20)
+
+# True while the process exists and is not a zombie. Linux-only, like the rest of this script.
+process_running() {
+    local stat
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    stat=${stat##*) }
+    [[ "${stat%% *}" != Z ]]
+}
+
+# SIGTERM, a bounded grace period, then SIGKILL. `wait` runs only once the child has exited,
+# so stopping a process that ignores SIGTERM can never block cleanup.
+stop_pid() {
+    local pid=$1
+    local attempt
+    [[ -n "$pid" ]] || return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        process_running "$pid" || break
+        sleep 0.1
     done
-    [[ "$ready" == true ]] || fail "$description did not become ready at $url"
+    if process_running "$pid"; then
+        printf 'smoke: pid %s ignored SIGTERM for 10s; sending SIGKILL\n' "$pid" >&2
+        kill -KILL "$pid" 2>/dev/null || true
+        for ((attempt = 0; attempt < 50; attempt++)); do
+            process_running "$pid" || break
+            sleep 0.1
+        done
+    fi
+    if ! process_running "$pid"; then
+        wait "$pid" 2>/dev/null || true
+    fi
+}
+
+# Polls url until it answers. Returns 0 when ready (body saved to $3), 1 if the process
+# exited first, 2 after about 15 seconds without an answer.
+probe_until_ready() {
+    local url=$1
+    local pid=$2
+    local body_file=$3
+    local attempt
+    for ((attempt = 0; attempt < 150; attempt++)); do
+        process_running "$pid" || return 1
+        if curl -fsS --connect-timeout 1 --max-time 2 "$url" -o "$body_file" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 2
 }
 
 assert_grep() {
@@ -67,14 +102,8 @@ assert_grep() {
 }
 
 cleanup() {
-    if [[ -n "$DAEMON_PID" ]]; then
-        kill "$DAEMON_PID" 2>/dev/null || true
-        wait "$DAEMON_PID" 2>/dev/null || true
-    fi
-    if [[ -n "$HTTP_PID" ]]; then
-        kill "$HTTP_PID" 2>/dev/null || true
-        wait "$HTTP_PID" 2>/dev/null || true
-    fi
+    stop_pid "$DAEMON_PID"
+    stop_pid "$HTTP_PID"
     if [[ -n "$RUN_SCRATCH" && -d "$RUN_SCRATCH" ]]; then
         rm -rf "$RUN_SCRATCH"
     fi
@@ -82,13 +111,16 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 need_command awk
+need_command cmp
 need_command curl
 need_command grep
 need_command node
 NODE_BIN=$(command -v node)
 need_command python3
+need_command sed
 need_command sha256sum
 need_command tar
+need_command timeout
 
 [[ "$(uname -s)" == Linux ]] || fail 'this smoke test packages the Linux x86_64 archive and must run on Linux'
 [[ "$(uname -m)" == x86_64 ]] || fail 'this smoke test installs the x86_64 archive and must run on x86_64'
@@ -141,12 +173,25 @@ tar -czf "$VERSION_DIR/$ARCHIVE_NAME" -C "$STAGE_DIR" opensui
 cp "$VERSION_DIR/$ARCHIVE_NAME" "$VERSION_DIR/SHA256SUMS.txt" "$LATEST_DIR/"
 printf 'smoke: verified canonical archive and SHA256SUMS.txt layout\n'
 
-HTTP_PORT=$(free_port)
-BASE_URL="http://127.0.0.1:$HTTP_PORT"
-python3 -m http.server --bind 127.0.0.1 "$HTTP_PORT" --directory "$RELEASE_ROOT" \
+# Port 0 lets the kernel pick the port atomically; the unbuffered server reports it, so no
+# other process can claim the port between choosing and binding it.
+python3 -u -m http.server --bind 127.0.0.1 0 --directory "$RELEASE_ROOT" \
     >"$ARTIFACTS_DIR/http-server.log" 2>&1 &
 HTTP_PID=$!
-wait_for_http "$BASE_URL/download/$VERSION_TAG/SHA256SUMS.txt" 'release HTTP server' "$HTTP_PID"
+HTTP_PORT=""
+for ((attempt = 0; attempt < 100; attempt++)); do
+    HTTP_PORT=$(sed -n -E 's/^Serving HTTP on [^ ]+ port ([0-9]+) .*/\1/p' "$ARTIFACTS_DIR/http-server.log" | head -n 1)
+    [[ -n "$HTTP_PORT" ]] && break
+    process_running "$HTTP_PID" || fail 'release HTTP server exited before reporting its port'
+    sleep 0.1
+done
+[[ -n "$HTTP_PORT" ]] || fail 'release HTTP server did not report its port within 10 seconds'
+BASE_URL="http://127.0.0.1:$HTTP_PORT"
+if ! probe_until_ready "$BASE_URL/download/$VERSION_TAG/SHA256SUMS.txt" "$HTTP_PID" "$RUN_SCRATCH/served-sums.txt"; then
+    fail "release HTTP server did not become ready at $BASE_URL"
+fi
+cmp -s "$RUN_SCRATCH/served-sums.txt" "$VERSION_DIR/SHA256SUMS.txt" ||
+    fail 'the loopback port answered with a different SHA256SUMS.txt than this run served'
 printf 'smoke: serving release layout at loopback port %s\n' "$HTTP_PORT"
 
 run_installer() {
@@ -157,7 +202,7 @@ run_installer() {
     local log_file=$5
     shift 5
     mkdir -p "$home_dir" "$tmp_dir"
-    env -i \
+    timeout --kill-after=10s 300 env -i \
         PATH=/usr/local/bin:/usr/bin:/bin \
         HOME="$home_dir" \
         LANG=C.UTF-8 \
@@ -174,7 +219,7 @@ VERSION_HOME="$RUN_SCRATCH/version-home"
 VERSION_TMP="$RUN_SCRATCH/version-tmp"
 if ! run_installer "$VERSION_PREFIX" "$VERSION_DATA" "$VERSION_HOME" "$VERSION_TMP" \
     "$ARTIFACTS_DIR/install-version.log" --version "$VERSION_TAG"; then
-    fail 'versioned installer run failed; see install-version.log artifact'
+    fail 'versioned installer run failed or timed out; see install-version.log artifact'
 fi
 assert_grep 'SHA-256 checksum verified' "$ARTIFACTS_DIR/install-version.log"
 assert_grep 'Initializing OpenSUI data directory' "$ARTIFACTS_DIR/install-version.log"
@@ -189,7 +234,7 @@ LATEST_HOME="$RUN_SCRATCH/latest-home"
 LATEST_TMP="$RUN_SCRATCH/latest-tmp"
 if ! run_installer "$LATEST_PREFIX" "$LATEST_DATA" "$LATEST_HOME" "$LATEST_TMP" \
     "$ARTIFACTS_DIR/install-latest.log"; then
-    fail 'latest installer run failed; see install-latest.log artifact'
+    fail 'latest installer run failed or timed out; see install-latest.log artifact'
 fi
 assert_grep "Resolved latest release: $VERSION_TAG" "$ARTIFACTS_DIR/install-latest.log"
 assert_grep 'SHA-256 checksum verified' "$ARTIFACTS_DIR/install-latest.log"
@@ -198,25 +243,51 @@ assert_grep 'SHA-256 checksum verified' "$ARTIFACTS_DIR/install-latest.log"
 [[ -s "$LATEST_DATA/daemon.token" ]] || fail 'latest install did not initialize the daemon token'
 printf 'smoke: latest installer path passed\n'
 
-DAEMON_PORT=$(free_port)
-DAEMON_URL="http://127.0.0.1:$DAEMON_PORT"
 DAEMON_HOME="$RUN_SCRATCH/daemon-home"
 mkdir -p "$DAEMON_HOME"
-env -i \
-    PATH=/usr/local/bin:/usr/bin:/bin \
-    HOME="$DAEMON_HOME" \
-    LANG=C.UTF-8 \
-    OPENSUI_DATA_DIR="$VERSION_DATA" \
-    "$VERSION_PREFIX/opensui" serve --bind "127.0.0.1:$DAEMON_PORT" \
-    >"$ARTIFACTS_DIR/daemon.log" 2>&1 &
-DAEMON_PID=$!
-wait_for_http "$DAEMON_URL/health" 'OpenSUI daemon' "$DAEMON_PID"
+# `opensui serve` does not report an OS-assigned port, so pick a free one and retry if another
+# process takes it before the daemon binds. The /health identity check plus the liveness check
+# below make sure every later request reaches this run's daemon, not some other listener.
+DAEMON_PORT=""
+DAEMON_URL=""
+for ((attempt = 1; attempt <= 5; attempt++)); do
+    candidate_port=$(free_port)
+    printf '=== daemon start attempt %s on loopback port %s\n' "$attempt" "$candidate_port" >>"$ARTIFACTS_DIR/daemon.log"
+    env -i \
+        PATH=/usr/local/bin:/usr/bin:/bin \
+        HOME="$DAEMON_HOME" \
+        LANG=C.UTF-8 \
+        OPENSUI_DATA_DIR="$VERSION_DATA" \
+        "$VERSION_PREFIX/opensui" serve --bind "127.0.0.1:$candidate_port" \
+        >>"$ARTIFACTS_DIR/daemon.log" 2>&1 &
+    DAEMON_PID=$!
+    probe_status=0
+    probe_until_ready "http://127.0.0.1:$candidate_port/health" "$DAEMON_PID" "$RUN_SCRATCH/health.json" ||
+        probe_status=$?
+    if [[ "$probe_status" -eq 0 ]]; then
+        DAEMON_PORT=$candidate_port
+        DAEMON_URL="http://127.0.0.1:$DAEMON_PORT"
+        break
+    fi
+    if [[ "$probe_status" -eq 1 ]] && grep -qiE 'address already in use|os error 98' "$ARTIFACTS_DIR/daemon.log"; then
+        stop_pid "$DAEMON_PID"
+        DAEMON_PID=""
+        printf 'smoke: loopback port %s was taken before the daemon bound it; retrying\n' "$candidate_port"
+        continue
+    fi
+    fail 'OpenSUI daemon exited or did not become ready; see daemon.log artifact'
+done
+[[ -n "$DAEMON_URL" ]] || fail 'could not start the OpenSUI daemon on a free loopback port after 5 attempts'
+grep -q '"service":"opensui-server"' "$RUN_SCRATCH/health.json" ||
+    fail "the process answering $DAEMON_URL/health is not an OpenSUI daemon"
+process_running "$DAEMON_PID" || fail 'the OpenSUI daemon exited right after becoming healthy'
 printf 'smoke: daemon is healthy at loopback port %s\n' "$DAEMON_PORT"
 
-curl -fsS "$DAEMON_URL/" -o "$RUN_SCRATCH/root.html"
+curl -fsS "${CURL_LIMITS[@]}" "$DAEMON_URL/" -o "$RUN_SCRATCH/root.html" || fail 'GET / failed or timed out'
 grep -qi '<html' "$RUN_SCRATCH/root.html" || fail 'GET / did not return HTML'
 
-UNAUTHORIZED_CODE=$(curl -sS -o "$RUN_SCRATCH/agents-unauthorized.json" -w '%{http_code}' "$DAEMON_URL/api/agents")
+UNAUTHORIZED_CODE=$(curl -sS "${CURL_LIMITS[@]}" -o "$RUN_SCRATCH/agents-unauthorized.json" -w '%{http_code}' "$DAEMON_URL/api/agents") ||
+    fail 'unauthenticated /api/agents request failed or timed out'
 [[ "$UNAUTHORIZED_CODE" == 401 ]] || fail "unauthenticated /api/agents returned $UNAUTHORIZED_CODE, expected 401"
 
 PREVIOUS_UMASK=$(umask)
@@ -228,27 +299,28 @@ chmod 0600 "$AUTH_HEADER_FILE"
 unset TOKEN_VALUE
 umask "$PREVIOUS_UMASK"
 [[ $(stat -c '%a' "$AUTH_HEADER_FILE") == 600 ]] || fail 'daemon Authorization header file is not mode 0600'
-AUTHORIZED_CODE=$(curl -sS -H @"$AUTH_HEADER_FILE" -o "$RUN_SCRATCH/agents-authorized.json" -w '%{http_code}' "$DAEMON_URL/api/agents")
+AUTHORIZED_CODE=$(curl -sS "${CURL_LIMITS[@]}" -H @"$AUTH_HEADER_FILE" -o "$RUN_SCRATCH/agents-authorized.json" -w '%{http_code}' "$DAEMON_URL/api/agents") ||
+    fail 'authenticated /api/agents request failed or timed out'
 [[ "$AUTHORIZED_CODE" == 200 ]] || fail "authenticated /api/agents returned $AUTHORIZED_CODE, expected 200"
 printf 'smoke: daemon bearer authorization boundary passed\n'
 
-if ! env -i \
+if ! timeout --kill-after=10s 120 env -i \
     PATH=/usr/local/bin:/usr/bin:/bin \
     HOME="$DAEMON_HOME" \
     LANG=C.UTF-8 \
     OPENSUI_DATA_DIR="$VERSION_DATA" \
     OPENSUI_DAEMON_URL="$DAEMON_URL" \
     "$VERSION_PREFIX/opensui" status >"$ARTIFACTS_DIR/status.log" 2>&1; then
-    fail 'opensui status failed; see status.log artifact'
+    fail 'opensui status failed or timed out; see status.log artifact'
 fi
-if ! env -i \
+if ! timeout --kill-after=10s 120 env -i \
     PATH=/usr/local/bin:/usr/bin:/bin \
     HOME="$DAEMON_HOME" \
     LANG=C.UTF-8 \
     OPENSUI_DATA_DIR="$VERSION_DATA" \
     OPENSUI_DAEMON_URL="$DAEMON_URL" \
     "$VERSION_PREFIX/opensui" doctor >"$ARTIFACTS_DIR/doctor.log" 2>&1; then
-    fail 'opensui doctor failed; see doctor.log artifact'
+    fail 'opensui doctor failed or timed out; see doctor.log artifact'
 fi
 printf 'smoke: opensui status and doctor passed\n'
 
@@ -277,8 +349,8 @@ elif [[ -z "${CHROMIUM_PATH:-}" && -n "${HOME:-}" ]]; then
     # invoking this script. The daemon itself still uses only the isolated HOME above.
     browser_env+=("PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright")
 fi
-if ! "${browser_env[@]}" "$NODE_BIN" scripts/ci/smoke-browser.mjs >"$ARTIFACTS_DIR/browser.log" 2>&1; then
-    fail 'headless browser smoke failed; see browser.log and screenshot artifacts'
+if ! timeout --kill-after=15s 300 "${browser_env[@]}" "$NODE_BIN" scripts/ci/smoke-browser.mjs >"$ARTIFACTS_DIR/browser.log" 2>&1; then
+    fail 'headless browser smoke failed or timed out; see browser.log and screenshot artifacts'
 fi
 for screenshot in 01-locked.png 02-unlocked.png 03-reloaded.png; do
     [[ -s "$ARTIFACTS_DIR/$screenshot" ]] || fail "browser smoke did not save $screenshot"
