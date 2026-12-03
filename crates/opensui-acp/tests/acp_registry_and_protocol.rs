@@ -1402,7 +1402,9 @@ while True:
     req.prompt = format!("hang\n{}", "x".repeat(1024 * 1024));
 
     let setup_timeout = std::time::Duration::from_secs(10);
-    let overall_bound = setup_timeout + std::time::Duration::from_secs(6);
+    // `initialize` and `session/new` each get their own setup deadline, so the worst case
+    // before the prompt phase is two setup deadlines; the original 6 s bound covers the rest.
+    let overall_bound = setup_timeout * 2 + std::time::Duration::from_secs(6);
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
         overall_bound,

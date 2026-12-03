@@ -3471,6 +3471,13 @@ for line in sys.stdin:
         send({'jsonrpc':'2.0','id':msg.get('id'),'result':{'protocolVersion':1,'agentCapabilities':{},'agentInfo':{'name':'timeout-independent'},'authMethods':[]}})
     elif method == 'session/new':
         send({'jsonrpc':'2.0','id':msg.get('id'),'result':{'sessionId':'timeout-independent-session'}})
+    elif method == 'session/prompt':
+        # Answer only after the 100 ms turn timeout, the bounded cancel flush and the 2 s
+        # post-cancel grace have all expired, yet well inside the 10 s setup deadline. Correct
+        # wiring times out first; a prompt wrongly bounded by the setup deadline would receive
+        # this end_turn answer and fail the test.
+        time.sleep(6)
+        send({'jsonrpc':'2.0','id':msg.get('id'),'result':{'stopReason':'end_turn'}})
     elif method == 'session/cancel':
         sys.exit(0)
 "#;
@@ -3489,7 +3496,7 @@ for line in sys.stdin:
             resume_session_id: None,
             portable_handoff: None,
             turn_context_deltas: Vec::new(),
-            prompt: "never answer".into(),
+            prompt: "answer after the turn deadline".into(),
             mcp_endpoint_url: None,
             mcp_session_token: None,
             permission_ceiling: AccessPolicy::WorkspaceOnly,
@@ -3509,7 +3516,7 @@ for line in sys.stdin:
         )
         .await
         .expect("independent timeout test must stay bounded")
-        .expect_err("the prompt must use the short turn timeout");
+        .expect_err("the prompt must use the short turn timeout, not the setup deadline");
         let message = err.to_string();
         assert!(
             message.contains("ACP turn timed out"),
