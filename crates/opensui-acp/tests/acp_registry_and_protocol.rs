@@ -1354,6 +1354,8 @@ async fn registry_installed_binary_is_immutably_executable_inside_tier1() {
     assert!(log_path.exists());
 }
 
+// Unix-only: proves the timed-out child is gone with kill(pid, 0).
+#[cfg(unix)]
 #[tokio::test]
 async fn turn_timeout_when_stdin_stops_draining_is_bounded_honest_and_kills_child() {
     let tmp = tempfile::tempdir().unwrap();
