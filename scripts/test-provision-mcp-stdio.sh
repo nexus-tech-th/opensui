@@ -22,6 +22,7 @@ assert_grep() {
 
 sh -n "$ROOT_DIR/scripts/provision-mcp-stdio.sh"
 node --check "$ROOT_DIR/scripts/provision-mcp-stdio.mjs" >/dev/null
+NODE_BIN_DIR=$(dirname "$(command -v node)")
 pass 'POSIX wrapper and Node provisioning script parse'
 
 node "$ROOT_DIR/scripts/provision-mcp-stdio.mjs" --validate-sources >"$TMPROOT/validate.out"
@@ -111,7 +112,7 @@ chmod 0755 "$TMPROOT/bin/npm"
 
 export FAKE_NPM_ARGS="$TMPROOT/npm.args" FAKE_NPM_ENV="$TMPROOT/npm.env"
 TARGET_ROOT="$TMPROOT/target"
-PATH="$TMPROOT/bin:/opt/node24/bin:/usr/local/bin:/usr/bin:/bin" \
+PATH="$TMPROOT/bin:$NODE_BIN_DIR:/usr/local/bin:/usr/bin:/bin" \
 OPENSUI_MCP_PROVISION_SOURCE_ROOT="$FIXTURE_SOURCE" \
 NPM_CONFIG_TOKEN=fixture-should-not-propagate npm_config_token=fixture-should-not-propagate \
 node "$ROOT_DIR/scripts/provision-mcp-stdio.mjs" --root "$TARGET_ROOT" --app fixture >"$TMPROOT/install.out"
@@ -128,14 +129,14 @@ if grep -Ei 'token|password|secret' "$FAKE_NPM_ENV" >/dev/null; then
 fi
 pass 'offline fixture installs with ignore-scripts engine-strict and a scrubbed npm environment'
 
-PATH="$TMPROOT/bin:/opt/node24/bin:/usr/local/bin:/usr/bin:/bin" \
+PATH="$TMPROOT/bin:$NODE_BIN_DIR:/usr/local/bin:/usr/bin:/bin" \
 OPENSUI_MCP_PROVISION_SOURCE_ROOT="$FIXTURE_SOURCE" \
 node "$ROOT_DIR/scripts/provision-mcp-stdio.mjs" --root "$TARGET_ROOT" --app fixture >"$TMPROOT/reuse.out"
 assert_grep 'already provisioned' "$TMPROOT/reuse.out"
 pass 'existing valid versioned runtime is reused without reinstalling'
 
 provision_fixture() {
-  PATH="$TMPROOT/bin:/usr/local/bin:/usr/bin:/bin" OPENSUI_MCP_PROVISION_SOURCE_ROOT="$FIXTURE_SOURCE" \
+  PATH="$TMPROOT/bin:$NODE_BIN_DIR:/usr/local/bin:/usr/bin:/bin" OPENSUI_MCP_PROVISION_SOURCE_ROOT="$FIXTURE_SOURCE" \
     node "$ROOT_DIR/scripts/provision-mcp-stdio.mjs" --root "$1" --app fixture "${@:2}"
 }
 
