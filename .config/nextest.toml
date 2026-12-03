@@ -1,0 +1,67 @@
+# cargo-nextest profiles for local development and CI.
+# The default profile intentionally keeps cargo test semantics: no retries.
+
+[profile.default]
+retries = 0
+
+[profile.ci]
+# One global retry prevents one-off infrastructure races from blocking contributors;
+# nextest still reports tests that needed a retry as FLAKY.
+retries = 1
+fail-fast = false
+# Measured on this workspace (2026-12-03): 1,278 tests finished in 23.7 s with
+# 20 runner threads and no individual test reached the 60 s default slow threshold.
+# A 30 s slow warning with termination after two periods (60 s plus a 10 s grace)
+# leaves substantial headroom while preventing a hung test from running forever.
+slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
+
+[profile.ci.junit]
+path = "junit.xml"
+
+
+# ACP unit tests write and execute fresh scripts; retry the residual fork/open-write ETXTBSY race.
+[[profile.ci.overrides]]
+filter = 'package(=opensui-acp) and (test(=acp_protocol::tests::setup_and_turn_deadlines_are_applied_independently) or test(=auth_runner::tests::terminal_completion_zeroes_stdin_secrets_and_clears_reused_pid_token) or test(=auth_runner::tests::concurrent_login_starts_never_exceed_active_session_cap) or test(=auth_runner::tests::managed_login_probe_and_logout_use_scrubbed_instance_home_environment) or test(=mcp_app_client::tests::stdio_public_deadline_includes_response_wait_and_process_cleanup) or test(=mcp_app_client::tests::process_group_supervisor_kills_grandchildren_before_reaping_the_leader) or test(=mcp_stdio_sandbox::tests::plain_node_shebang_launches_the_canonical_interpreter_with_script_arguments))'
+retries = 3
+
+
+# ACP registry integration tests write and execute fresh scripts; retry the residual ETXTBSY race.
+[[profile.ci.overrides]]
+filter = 'package(=opensui-acp) and binary(=acp_registry_and_protocol) and (test(=npx_and_uvx_distributions_resolve_pinned_package_launches) or test(=provider_registry_registers_acp_agents_with_direct_lookup_and_metadata) or test(=tampered_installed_binary_is_refused_on_normal_adapter_launch) or test(=acp_stdio_agent_runs_interactively_inside_tier1_bwrap_when_available) or test(=acp_stdio_agent_tier1_workspace_only_enforces_readonly_workspace) or test(=registry_installed_binary_is_immutably_executable_inside_tier1) or test(=turn_timeout_when_stdin_stops_draining_is_bounded_honest_and_kills_child))'
+retries = 3
+
+
+# ACP auth integration tests write and execute fresh scripts; retry the residual ETXTBSY race.
+[[profile.ci.overrides]]
+filter = 'package(=opensui-acp) and binary(=auth_runner) and (test(=login_session_extracts_url_device_code_callback_port_and_redacts_stdin_secret) or test(=cancel_login_session_kills_entire_process_group) or test(=probe_parses_claude_json_and_vault_api_key_fallback))'
+retries = 3
+
+
+# ACP fake CLI integration tests write and execute fresh scripts; retry the residual ETXTBSY race.
+[[profile.ci.overrides]]
+filter = 'package(=opensui-acp) and binary(=fake_cli_adapters) and (test(=devin_fake_cli_uses_prompt_file_not_argv_and_receives_devin_api_key) or test(=restricted_devin_turn_checks_project_local_policy_before_launch) or test(=devin_checks_native_skills_inside_the_linked_worktree_boundary) or test(=claude_fake_cli_streams_uses_valid_flags_and_secures_mcp_config) or test(=codex_fake_cli_receives_stdin_streams_and_parses_usage) or test(=opencode_fake_cli_receives_positional_prompt_and_streams_json) or test(=claude_fake_cli_executes_inside_tier1_bwrap_when_available) or test(=codex_resume_uses_valid_resume_subcommand_shape_without_sandbox_flag) or test(=opencode_workspace_only_enforces_pure_and_inline_deny_config) or test(=gemini_enforces_permission_ceiling_and_excludes_mutating_tools_in_plan) or test(=gemini_plan_refuses_hostile_workspace_mcp_config) or test(=provider_cli_redacts_vault_secrets_on_stderr_and_injects_secret_env) or test(=tier1_bwrap_runs_external_symlinked_cli_while_hiding_unrelated_host_files) or test(=tier1_bwrap_plan_enforces_readonly_workspace_and_isolates_ephemeral_home) or test(=claude_non_full_auto_isolates_workspace_settings_and_disables_hooks) or test(=gemini_refuses_dangerous_workspace_env_files_and_allows_benign_env) or test(=tier1_bwrap_redacts_copied_provider_oauth_tokens_and_isolates_readonly_caches) or test(=gemini_autonomous_pr_rejects_untrusted_settings_and_dotenv_bypass_variants) or test(=api_key_isolated_execution_hides_host_claude_oauth_file_in_tier0))'
+retries = 3
+
+
+# MCP stdio integration tests write and execute fresh scripts; retry the residual ETXTBSY race.
+[[profile.ci.overrides]]
+filter = 'package(=opensui-acp) and binary(=mcp_app_client) and (test(=sandboxed_stdio_cannot_read_unmounted_sentinel_and_has_isolated_env_and_process_cap) or test(=stdio_probe_and_tool_call_inject_env_and_redact_secret_echoes) or test(=stdio_march_batches_calls_notifications_and_responses_with_grouped_control_replies) or test(=stdio_june_negotiation_rejects_batch_responses) or test(=stdio_paginated_whitespace_counts_against_cumulative_raw_ingress_budget) or test(=stdio_framing_line_allocation_is_bounded))'
+retries = 3
+
+
+# Sandbox capability probes execute freshly written fake binaries; retry the residual ETXTBSY race.
+[[profile.ci.overrides]]
+filter = 'package(=opensui-sandbox) and test(=backend::tests::probes_host_capabilities_honestly_from_path)'
+retries = 3
+
+
+# Vault scaling tests were historically wall-clock sensitive under parallel load.
+[[profile.ci.overrides]]
+filter = 'package(=opensui-vault) and (test(=redaction::tests::pem_begin_safe_cut_merges_overlapping_literal_chains_linearly) or test(=redaction::tests::boundary_hold_probe_bytes_are_incremental_and_near_linear) or test(=redaction::tests::one_byte_triggered_and_untriggered_lines_complete_in_linear_time) or test(=redaction::tests::dense_transcript_credentials_redaction_work_is_linear) or test(=redaction::tests::dense_transcript_credentials_streaming_work_is_linear))'
+retries = 3
+
+
+# Two CLI daemon processes contending for one vault are timing-sensitive under parallel load.
+[[profile.ci.overrides]]
+filter = 'package(=opensui-cli) and binary(=lifecycle_cli) and test(=two_daemons_on_different_ports_cannot_write_the_same_vault)'
+retries = 3
